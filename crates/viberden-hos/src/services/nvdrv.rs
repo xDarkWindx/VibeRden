@@ -1,0 +1,3605 @@
+//! Horizon OS `nvdrv` / `nvdrv:a` / `nvdrv:s` / `nvdrv:t` pure Layer 1 service
+//! (`#![forbid(unsafe_code)]`).
+//!
+//! Implements `nvdrv::INvDrvServices` and the 5 Tegra X1 character devices required for Phase 1
+//! homebrew and Switch 1 GPU initialization:
+//! - `/dev/nvmap` (group `0x01`)
+//! - `/dev/nvhost-ctrl` (group `0x00`)
+//! - `/dev/nvhost-ctrl-gpu` (group `'G'` = `0x47`)
+//! - `/dev/nvhost-as-gpu` (group `'A'` = `0x41`)
+//! - `/dev/nvhost-gpu` (groups `0x00`, `'H'` = `0x48`, `'G'` = `0x47`)
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use viberden_types::KernelObjectHandle;
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+
+/// Invalid file descriptor sentinel returned by `nvdrv::Open` on failure.
+pub const INVALID_NVDRV_FD: i32 = -1;
+/// Number of Host1x hardware syncpoint slots on Tegra X1.
+pub const MAX_SYNCPOINTS: usize = 192;
+/// Maximum concurrent `/dev/nvhost-ctrl` syncpoint wait events.
+pub const MAX_NV_EVENTS: usize = 64;
+/// Standard 4 KiB page size used by `nvmap` and `/dev/nvhost-as-gpu`.
+pub const NVDRV_PAGE_SIZE: u64 = 0x1000;
+
+const DEFAULT_BIG_PAGE_SIZE: u32 = 0x2_0000;
+const SUPPORTED_BIG_PAGE_SIZES: u32 = 0x3_0000;
+const VA_START_SHIFT: u32 = 10;
+const DEFAULT_VA_SPLIT: u64 = 1u64 << 34;
+const DEFAULT_VA_RANGE: u64 = 1u64 << 37;
+const SMALL_PAGE_BITS: u32 = 12;
+
+const MAPPING_FLAG_FIXED: u32 = 1 << 0;
+const MAPPING_FLAG_SPARSE: u32 = 1 << 1;
+const MAPPING_FLAG_REMAP: u32 = 1 << 8;
+
+const SUBMIT_FLAG_FENCE_WAIT: u32 = 1 << 0;
+const SUBMIT_FLAG_FENCE_INCREMENT: u32 = 1 << 1;
+const SUBMIT_FLAG_INCREMENT_VALUE: u32 = 1 << 8;
+
+const GPU_CHAR_STRUCT_SIZE: usize = 0xA0;
+const GPU_CHAR_PACKET_SIZE: usize = 0x10 + GPU_CHAR_STRUCT_SIZE;
+const VA_REGION_SIZE: usize = 24;
+const GET_VA_REGIONS_SIZE: usize = 16 + VA_REGION_SIZE * 2;
+const REMAP_ENTRY_SIZE: usize = 20;
+const GPFIFO_ENTRY_SIZE: u64 = 8;
+
+/// Static command table for `nvdrv::INvDrvServices` (matches `hos_catalog` 1:1).
+pub const NVDRV_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Open",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Ioctl",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Close",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "Initialize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "QueryEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "GetStatus",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "SetAruid",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "DumpGraphicsMemoryInfo",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "Ioctl2",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "Ioctl3",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 13,
+        name: "SetGraphicsFirmwareMemoryMarginEnabled",
+        status: ServiceCmdStatus::StubOk,
+    },
+];
+
+/// Nvidia driver status codes returned in `nvdrv` IPC payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum NvResult {
+    /// Operation succeeded.
+    Success = 0x0,
+    /// Operation is not implemented.
+    NotImplemented = 0x1,
+    /// Operation is not supported.
+    NotSupported = 0x2,
+    /// `nvdrv` session has not been initialized yet.
+    NotInitialized = 0x3,
+    /// Invalid parameter supplied by guest.
+    BadParameter = 0x4,
+    /// Wait timed out.
+    Timeout = 0x5,
+    /// Out of memory or VA space.
+    InsufficientMemory = 0x6,
+    /// Attempted write to read-only attribute.
+    ReadOnlyAttribute = 0x7,
+    /// Device or object is in an invalid state for the operation.
+    InvalidState = 0x8,
+    /// Invalid address supplied.
+    InvalidAddress = 0x9,
+    /// Invalid buffer or structure size.
+    InvalidSize = 0xA,
+    /// Invalid value supplied.
+    BadValue = 0xB,
+    /// Resource is already allocated.
+    AlreadyAllocated = 0xD,
+    /// Resource is busy.
+    Busy = 0xE,
+    /// Generic resource error.
+    ResourceError = 0xF,
+    /// Element count mismatch.
+    CountMismatch = 0x10,
+    /// Numeric or table overflow.
+    OverFlow = 0x11,
+    /// Character device open/close failure.
+    FileOperationFailed = 0x3_0003,
+    /// Configuration variable not found.
+    ConfigVarNotFound = 0x3_0006,
+    /// Generic ioctl failure.
+    IoctlFailed = 0x3_000F,
+    /// Access denied.
+    AccessDenied = 0x3_0010,
+    /// Device not found.
+    DeviceNotFound = 0x3_0011,
+    /// File descriptor not found.
+    FileNotFound = 0x3_0013,
+}
+
+impl NvResult {
+    /// Returns the raw `u32` wire value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Encodes this result code as 4 little-endian bytes.
+    #[must_use]
+    pub const fn to_le_bytes(self) -> [u8; 4] {
+        (self as u32).to_le_bytes()
+    }
+}
+
+/// Decoded Linux/HOS `ioctl` command word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ioctl {
+    /// Raw 32-bit ioctl code.
+    pub raw: u32,
+    /// Command number (bits `0..=7`).
+    pub cmd: u8,
+    /// Device group / magic byte (bits `8..=15`).
+    pub group: u8,
+    /// Parameter length in bytes (bits `16..=29`).
+    pub length: u16,
+    /// Whether the ioctl reads input from guest (bit `30`).
+    pub is_in: bool,
+    /// Whether the ioctl writes output back to guest (bit `31`).
+    pub is_out: bool,
+}
+
+impl Ioctl {
+    /// Decodes a raw 32-bit `ioctl` command word.
+    #[must_use]
+    pub const fn decode(raw: u32) -> Self {
+        let [cmd, group, b2, b3] = raw.to_le_bytes();
+        let length = u16::from_le_bytes([b2, b3 & 0x3F]);
+        Self {
+            raw,
+            cmd,
+            group,
+            length,
+            is_in: (raw & (1u32 << 30)) != 0,
+            is_out: (raw & (1u32 << 31)) != 0,
+        }
+    }
+}
+
+/// Metadata for a single `/dev/nvmap` handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvMapHandle {
+    /// Handle ID (always non-zero).
+    pub id: u32,
+    /// 4 KiB-aligned size in bytes.
+    pub size: u64,
+    /// Original unaligned size requested in `IocCreate`.
+    pub orig_size: u32,
+    /// Effective alignment (>= 4 KiB once allocated).
+    pub align: u32,
+    /// Raw allocation flags from `IocAlloc`.
+    pub flags: u32,
+    /// Tegra PTE kind byte.
+    pub kind: u8,
+    /// Guest virtual address supplied in `IocAlloc`.
+    pub guest_va: u64,
+    /// Whether `IocAlloc` has been called on this handle.
+    pub allocated: bool,
+    /// Reference count of user duplicates (`IocCreate` starts at 1, `IocFromId` increments).
+    pub dups: u32,
+    /// Active pin count from GPU AS mappings.
+    pub pins: u32,
+}
+
+/// Shared `/dev/nvmap` handle table owned by [`NvDrvState`].
+#[derive(Debug, Clone)]
+pub struct NvMapTable {
+    next_id: u32,
+    handles: BTreeMap<u32, NvMapHandle>,
+}
+
+impl Default for NvMapTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NvMapTable {
+    /// Creates an empty [`NvMapTable`] starting handle IDs at `1`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_id: 1,
+            handles: BTreeMap::new(),
+        }
+    }
+
+    /// Returns a handle by ID, if live.
+    #[must_use]
+    pub fn get(&self, id: u32) -> Option<&NvMapHandle> {
+        self.handles.get(&id)
+    }
+
+    /// Returns the number of live handles.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Returns `true` when no handles are live.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    fn create_handle(&mut self, orig_size: u32) -> Result<u32, NvResult> {
+        if orig_size == 0 {
+            return Err(NvResult::BadValue);
+        }
+        let aligned_size = align_up_u64(u64::from(orig_size), NVDRV_PAGE_SIZE)
+            .ok_or(NvResult::InsufficientMemory)?;
+        let id = self.next_id;
+        if id == 0 {
+            return Err(NvResult::InsufficientMemory);
+        }
+        self.next_id = id.checked_add(1).unwrap_or(0);
+        self.handles.insert(
+            id,
+            NvMapHandle {
+                id,
+                size: aligned_size,
+                orig_size,
+                align: 0,
+                flags: 0,
+                kind: 0,
+                guest_va: 0,
+                allocated: false,
+                dups: 1,
+                pins: 0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn pin(&mut self, id: u32) -> Option<u64> {
+        let h = self.handles.get_mut(&id)?;
+        h.pins = h.pins.saturating_add(1);
+        Some(h.guest_va)
+    }
+
+    fn unpin(&mut self, id: u32) {
+        if let Some(h) = self.handles.get_mut(&id) {
+            h.pins = h.pins.saturating_sub(1);
+        }
+    }
+}
+
+/// State for one Host1x syncpoint slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncpointSlot {
+    /// Whether this syncpoint is currently allocated to a channel.
+    pub allocated: bool,
+    /// Completed hardware value.
+    pub min_val: u32,
+    /// Submitted threshold value.
+    pub max_val: u32,
+}
+
+/// Shared 192-slot Host1x syncpoint table owned by [`NvDrvState`].
+#[derive(Debug, Clone)]
+pub struct SyncpointTable {
+    slots: Box<[SyncpointSlot; MAX_SYNCPOINTS]>,
+}
+
+impl Default for SyncpointTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncpointTable {
+    /// Creates a fresh [`SyncpointTable`] with all 192 slots unallocated.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: Box::new([SyncpointSlot::default(); MAX_SYNCPOINTS]),
+        }
+    }
+
+    /// Allocates the lowest free syncpoint ID (starting at `1`), returning `None` if exhausted.
+    pub fn allocate_syncpoint(&mut self) -> Option<u32> {
+        for (idx, slot) in self.slots.iter_mut().enumerate().skip(1) {
+            if !slot.allocated {
+                slot.allocated = true;
+                slot.min_val = 0;
+                slot.max_val = 0;
+                return u32::try_from(idx).ok();
+            }
+        }
+        None
+    }
+
+    /// Frees syncpoint `id` and resets its counters.
+    pub fn free_syncpoint(&mut self, id: u32) {
+        if let Ok(idx) = usize::try_from(id)
+            && let Some(slot) = self.slots.get_mut(idx)
+        {
+            *slot = SyncpointSlot::default();
+        }
+    }
+
+    /// Returns the slot at `id`, if in bounds.
+    #[must_use]
+    pub fn slot(&self, id: u32) -> Option<SyncpointSlot> {
+        let idx = usize::try_from(id).ok()?;
+        self.slots.get(idx).copied()
+    }
+
+    /// Synchronously advances both `max_val` and `min_val` for `id` by `delta`, returning the new
+    /// threshold value.
+    pub fn increment_sync(&mut self, id: u32, delta: u32) -> Option<u32> {
+        let idx = usize::try_from(id).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        let next = slot.max_val.wrapping_add(delta);
+        slot.max_val = next;
+        slot.min_val = next;
+        Some(next)
+    }
+
+    /// Counts currently allocated syncpoints.
+    #[must_use]
+    pub fn allocated_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.allocated).count()
+    }
+}
+
+/// Zero-Bandwidth Clear (ZBC) color table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZbcColorEntry {
+    /// DS clear color values.
+    pub color_ds: [u32; 4],
+    /// L2 clear color values.
+    pub color_l2: [u32; 4],
+    /// Clear color format.
+    pub format: u32,
+    /// Reference count for deduplicated registrations.
+    pub ref_cnt: u32,
+}
+
+/// Zero-Bandwidth Clear (ZBC) depth table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZbcDepthEntry {
+    /// Clear depth value.
+    pub depth: u32,
+    /// Clear depth format.
+    pub format: u32,
+    /// Reference count for deduplicated registrations.
+    pub ref_cnt: u32,
+}
+
+/// Shared ZBC color/depth table owned by [`NvDrvState`].
+#[derive(Debug, Clone, Default)]
+pub struct ZbcTable {
+    /// Registered ZBC color entries.
+    pub colors: Vec<ZbcColorEntry>,
+    /// Registered ZBC depth entries.
+    pub depths: Vec<ZbcDepthEntry>,
+}
+
+/// Deterministic page-granularity free-list allocator for `/dev/nvhost-as-gpu`.
+#[derive(Debug, Clone)]
+struct GpuVaAllocator {
+    start_page: u32,
+    limit_page: u32,
+    /// Sorted, non-overlapping, coalesced half-open intervals `[begin, end)`.
+    free_ranges: Vec<(u32, u32)>,
+}
+
+impl GpuVaAllocator {
+    fn new(start_page: u32, limit_page: u32) -> Self {
+        let free_ranges = if start_page < limit_page {
+            vec![(start_page, limit_page)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            start_page,
+            limit_page,
+            free_ranges,
+        }
+    }
+
+    fn allocate(&mut self, pages: u32) -> Option<u32> {
+        if pages == 0 {
+            return None;
+        }
+        let pos = self
+            .free_ranges
+            .iter()
+            .position(|&(begin, end)| end.saturating_sub(begin) >= pages)?;
+        let (begin, end) = *self.free_ranges.get(pos)?;
+        let new_begin = begin.checked_add(pages)?;
+        if new_begin == end {
+            self.free_ranges.remove(pos);
+        } else if let Some(slot) = self.free_ranges.get_mut(pos) {
+            slot.0 = new_begin;
+        }
+        Some(begin)
+    }
+
+    fn allocate_fixed(&mut self, page_offset: u32, pages: u32) -> bool {
+        if pages == 0 {
+            return false;
+        }
+        let Some(req_end) = page_offset.checked_add(pages) else {
+            return false;
+        };
+        if page_offset < self.start_page || req_end > self.limit_page {
+            return false;
+        }
+        let Some(pos) = self
+            .free_ranges
+            .iter()
+            .position(|&(begin, end)| begin <= page_offset && req_end <= end)
+        else {
+            return false;
+        };
+        let Some(&(begin, end)) = self.free_ranges.get(pos) else {
+            return false;
+        };
+        match (begin < page_offset, req_end < end) {
+            (false, false) => {
+                self.free_ranges.remove(pos);
+            }
+            (false, true) => {
+                if let Some(slot) = self.free_ranges.get_mut(pos) {
+                    slot.0 = req_end;
+                }
+            }
+            (true, false) => {
+                if let Some(slot) = self.free_ranges.get_mut(pos) {
+                    slot.1 = page_offset;
+                }
+            }
+            (true, true) => {
+                if let Some(slot) = self.free_ranges.get_mut(pos) {
+                    slot.1 = page_offset;
+                }
+                if let Some(insert_pos) = pos.checked_add(1) {
+                    self.free_ranges.insert(insert_pos, (req_end, end));
+                }
+            }
+        }
+        true
+    }
+
+    fn free(&mut self, page_offset: u32, pages: u32) {
+        if pages == 0 {
+            return;
+        }
+        let Some(req_end) = page_offset.checked_add(pages) else {
+            return;
+        };
+        let insert_pos = self
+            .free_ranges
+            .partition_point(|&(begin, _)| begin < page_offset);
+        self.free_ranges.insert(insert_pos, (page_offset, req_end));
+
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free_ranges.len());
+        for (begin, end) in self.free_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && begin <= last.1
+            {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+            merged.push((begin, end));
+        }
+        self.free_ranges = merged;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AsAllocation {
+    mappings: Vec<u64>,
+    size: u64,
+    page_size: u32,
+    sparse: bool,
+    big_pages: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AsMapping {
+    handle: u32,
+    #[expect(dead_code, reason = "retained for GPU memory table wiring in Wave 5+")]
+    guest_va: u64,
+    gpu_va: u64,
+    size: u64,
+    fixed: bool,
+    big_page: bool,
+    #[expect(dead_code, reason = "retained for sparse unmap state tracking")]
+    sparse_alloc: bool,
+}
+
+#[derive(Debug, Clone)]
+struct NvHostAsGpuState {
+    initialised: bool,
+    big_page_size: u32,
+    big_page_size_bits: u32,
+    va_range_start: u64,
+    va_range_split: u64,
+    va_range_end: u64,
+    small_page_allocator: Option<GpuVaAllocator>,
+    big_page_allocator: Option<GpuVaAllocator>,
+    allocation_map: BTreeMap<u64, AsAllocation>,
+    mapping_map: BTreeMap<u64, AsMapping>,
+}
+
+impl Default for NvHostAsGpuState {
+    fn default() -> Self {
+        Self {
+            initialised: false,
+            big_page_size: DEFAULT_BIG_PAGE_SIZE,
+            big_page_size_bits: DEFAULT_BIG_PAGE_SIZE.trailing_zeros(),
+            va_range_start: u64::from(DEFAULT_BIG_PAGE_SIZE) << VA_START_SHIFT,
+            va_range_split: DEFAULT_VA_SPLIT,
+            va_range_end: DEFAULT_VA_RANGE,
+            small_page_allocator: None,
+            big_page_allocator: None,
+            allocation_map: BTreeMap::new(),
+            mapping_map: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct NvHostCtrlState {
+    events_mask: u64,
+}
+
+#[derive(Debug, Clone)]
+struct NvHostGpuState {
+    channel_syncpoint: u32,
+    nvmap_fd: i32,
+    timeout: u32,
+    priority: u32,
+    timeslice: u32,
+    user_data: u64,
+    zcull_gpu_va: u64,
+    zcull_mode: u32,
+    error_notifier_offset: u64,
+    error_notifier_size: u64,
+    error_notifier_mem: u32,
+    bound_as_fd: Option<i32>,
+    gpfifo_allocated: bool,
+    next_obj_id: u64,
+    ctx_objs: [Option<u64>; 6],
+    submit_count: u64,
+}
+
+impl NvHostGpuState {
+    const fn new(channel_syncpoint: u32) -> Self {
+        Self {
+            channel_syncpoint,
+            nvmap_fd: INVALID_NVDRV_FD,
+            timeout: 0,
+            priority: 0,
+            timeslice: 0,
+            user_data: 0,
+            zcull_gpu_va: 0,
+            zcull_mode: 0,
+            error_notifier_offset: 0,
+            error_notifier_size: 0,
+            error_notifier_mem: 0,
+            bound_as_fd: None,
+            gpfifo_allocated: false,
+            next_obj_id: 1,
+            ctx_objs: [None; 6],
+            submit_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OpenDevice {
+    Map,
+    HostCtrl(NvHostCtrlState),
+    HostCtrlGpu,
+    HostAsGpu(Box<NvHostAsGpuState>),
+    HostGpu(Box<NvHostGpuState>),
+}
+
+/// Per-emulator-session shared `nvdrv` driver state (`Arc<Mutex<NvDrvState>>`).
+#[derive(Debug, Clone)]
+pub struct NvDrvState {
+    next_fd: i32,
+    open_fds: BTreeMap<i32, OpenDevice>,
+    nvmap: NvMapTable,
+    syncpoints: SyncpointTable,
+    zbc: ZbcTable,
+}
+
+impl Default for NvDrvState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NvDrvState {
+    /// Creates a deterministic fresh [`NvDrvState`] with zero open file descriptors.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_fd: 1,
+            open_fds: BTreeMap::new(),
+            nvmap: NvMapTable::new(),
+            syncpoints: SyncpointTable::new(),
+            zbc: ZbcTable::default(),
+        }
+    }
+
+    /// Returns the number of currently open device file descriptors.
+    #[must_use]
+    pub fn open_fd_count(&self) -> usize {
+        self.open_fds.len()
+    }
+
+    /// Returns a reference to the shared [`NvMapTable`].
+    #[must_use]
+    pub const fn nvmap(&self) -> &NvMapTable {
+        &self.nvmap
+    }
+
+    /// Returns a reference to the shared [`SyncpointTable`].
+    #[must_use]
+    pub const fn syncpoints(&self) -> &SyncpointTable {
+        &self.syncpoints
+    }
+
+    /// Returns a reference to the shared [`ZbcTable`].
+    #[must_use]
+    pub const fn zbc(&self) -> &ZbcTable {
+        &self.zbc
+    }
+
+    fn open_device(&mut self, path: &str) -> Result<i32, NvResult> {
+        let device = match path {
+            "/dev/nvmap" => OpenDevice::Map,
+            "/dev/nvhost-ctrl" => OpenDevice::HostCtrl(NvHostCtrlState::default()),
+            "/dev/nvhost-ctrl-gpu" => OpenDevice::HostCtrlGpu,
+            "/dev/nvhost-as-gpu" => OpenDevice::HostAsGpu(Box::default()),
+            "/dev/nvhost-gpu" => {
+                let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
+                    return Err(NvResult::InsufficientMemory);
+                };
+                OpenDevice::HostGpu(Box::new(NvHostGpuState::new(syncpt)))
+            }
+            _ => return Err(NvResult::FileOperationFailed),
+        };
+
+        let fd = self.next_fd;
+        let Some(next_fd) = fd.checked_add(1) else {
+            if let OpenDevice::HostGpu(gpu) = device {
+                self.syncpoints.free_syncpoint(gpu.channel_syncpoint);
+            }
+            return Err(NvResult::ResourceError);
+        };
+        self.next_fd = next_fd;
+        self.open_fds.insert(fd, device);
+        Ok(fd)
+    }
+
+    fn close_fd(&mut self, fd: i32) -> NvResult {
+        let Some(dev) = self.open_fds.remove(&fd) else {
+            return NvResult::FileNotFound;
+        };
+        match dev {
+            OpenDevice::HostGpu(gpu) => {
+                self.syncpoints.free_syncpoint(gpu.channel_syncpoint);
+            }
+            OpenDevice::HostAsGpu(as_gpu) => {
+                for mapping in as_gpu.mapping_map.values() {
+                    self.nvmap.unpin(mapping.handle);
+                }
+            }
+            OpenDevice::Map | OpenDevice::HostCtrl(_) | OpenDevice::HostCtrlGpu => {}
+        }
+        NvResult::Success
+    }
+
+    fn validate_query_event(&self, fd: i32, event_id: u32) -> Result<bool, NvResult> {
+        let Some(dev) = self.open_fds.get(&fd) else {
+            return Err(NvResult::FileNotFound);
+        };
+        match dev {
+            OpenDevice::HostCtrl(_) => {
+                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
+                    Ok(true)
+                } else {
+                    Err(NvResult::BadParameter)
+                }
+            }
+            OpenDevice::HostCtrlGpu => match event_id {
+                1 | 2 => Ok(false),
+                _ => Err(NvResult::BadParameter),
+            },
+            OpenDevice::HostGpu(_) => match event_id {
+                1..=3 => Ok(false),
+                _ => Err(NvResult::BadParameter),
+            },
+            OpenDevice::Map | OpenDevice::HostAsGpu(_) => Err(NvResult::BadParameter),
+        }
+    }
+
+    fn dispatch_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        gpu_time_ns: u64,
+    ) -> NvResult {
+        let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
+            return NvResult::FileNotFound;
+        };
+        match dev_tag {
+            DeviceKind::Map => self.nvmap_ioctl1(ioctl, input, output),
+            DeviceKind::HostCtrl => self.nvhost_ctrl_ioctl1(fd, ioctl, input, output),
+            DeviceKind::HostCtrlGpu => {
+                self.nvhost_ctrl_gpu_ioctl1(ioctl, input, output, gpu_time_ns)
+            }
+            DeviceKind::HostAsGpu => self.nvhost_as_gpu_ioctl1(fd, ioctl, input, output),
+            DeviceKind::HostGpu => self.nvhost_gpu_ioctl1(fd, ioctl, input, output),
+        }
+    }
+
+    fn dispatch_ioctl2(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        inline_input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
+            return NvResult::FileNotFound;
+        };
+        match dev_tag {
+            DeviceKind::HostGpu => self.nvhost_gpu_ioctl2(fd, ioctl, input, inline_input, output),
+            DeviceKind::Map
+            | DeviceKind::HostCtrl
+            | DeviceKind::HostCtrlGpu
+            | DeviceKind::HostAsGpu => NvResult::NotImplemented,
+        }
+    }
+
+    fn dispatch_ioctl3(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        inline_output: &mut [u8],
+    ) -> NvResult {
+        let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
+            return NvResult::FileNotFound;
+        };
+        match dev_tag {
+            DeviceKind::HostCtrlGpu => {
+                Self::nvhost_ctrl_gpu_ioctl3(ioctl, input, output, inline_output)
+            }
+            DeviceKind::HostAsGpu => {
+                self.nvhost_as_gpu_ioctl3(fd, ioctl, input, output, inline_output)
+            }
+            DeviceKind::Map | DeviceKind::HostCtrl | DeviceKind::HostGpu => {
+                NvResult::NotImplemented
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Device 1: /dev/nvmap (group 0x01)
+    // -------------------------------------------------------------------------
+
+    fn nvmap_ioctl1(&mut self, ioctl: Ioctl, input: &[u8], output: &mut [u8]) -> NvResult {
+        if ioctl.group != 0x01 {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x01 => self.nvmap_ioc_create(input, output),
+            0x03 => self.nvmap_ioc_from_id(input, output),
+            0x04 => self.nvmap_ioc_alloc(input, output),
+            0x05 => self.nvmap_ioc_free(input, output),
+            0x09 => self.nvmap_ioc_param(input, output),
+            0x0E => self.nvmap_ioc_get_id(input, output),
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvmap_ioc_create(&mut self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<8>(input);
+        let size = get_u32_le(&buf, 0);
+        let res = match self.nvmap.create_handle(size) {
+            Ok(id) => {
+                put_u32_le(&mut buf, 4, id);
+                NvResult::Success
+            }
+            Err(e) => e,
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn nvmap_ioc_from_id(&mut self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<8>(input);
+        let id = get_u32_le(&buf, 0);
+        let res = if id == 0 {
+            NvResult::BadValue
+        } else if let Some(h) = self.nvmap.handles.get_mut(&id) {
+            if let Some(next_dups) = h.dups.checked_add(1) {
+                h.dups = next_dups;
+                put_u32_le(&mut buf, 4, h.id);
+                NvResult::Success
+            } else {
+                NvResult::OverFlow
+            }
+        } else {
+            NvResult::BadValue
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn nvmap_ioc_alloc(&mut self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<32>(input);
+        let handle = get_u32_le(&buf, 0);
+        let flags = get_u32_le(&buf, 8);
+        let raw_align = get_u32_le(&buf, 12);
+        let kind = buf.get(16).copied().unwrap_or(0);
+        let address = get_u64_le(&buf, 24);
+
+        let res = if handle == 0 || (raw_align != 0 && !raw_align.is_power_of_two()) {
+            NvResult::BadValue
+        } else {
+            let eff_align = raw_align.max(0x1000);
+            put_u32_le(&mut buf, 12, eff_align);
+            if let Some(h) = self.nvmap.handles.get_mut(&handle) {
+                if h.allocated {
+                    NvResult::InsufficientMemory
+                } else {
+                    h.flags = flags;
+                    h.align = eff_align;
+                    h.kind = kind;
+                    h.guest_va = address;
+                    h.allocated = true;
+                    NvResult::Success
+                }
+            } else {
+                NvResult::BadValue
+            }
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn nvmap_ioc_free(&mut self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<24>(input);
+        let handle = get_u32_le(&buf, 0);
+        if handle != 0
+            && let Some(h) = self.nvmap.handles.get_mut(&handle)
+        {
+            h.dups = h.dups.saturating_sub(1);
+            let should_remove = h.dups == 0;
+            let addr = h.guest_va;
+            let size = u32::try_from(h.size).unwrap_or(u32::MAX);
+            let out_flags = h.flags & 1;
+            if should_remove {
+                self.nvmap.handles.remove(&handle);
+                put_u64_le(&mut buf, 8, addr);
+                put_u32_le(&mut buf, 16, size);
+                put_u32_le(&mut buf, 20, out_flags);
+            }
+        }
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn nvmap_ioc_param(&self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<12>(input);
+        let handle = get_u32_le(&buf, 0);
+        let param = get_u32_le(&buf, 4);
+        let res = if handle == 0 {
+            NvResult::BadValue
+        } else if let Some(h) = self.nvmap.handles.get(&handle) {
+            let val = match param {
+                1 => Some(h.orig_size),
+                2 => Some(h.align),
+                3 => Some(u32::from_ne_bytes((-22_i32).to_ne_bytes())),
+                4 => Some(if h.allocated { 0x4000_0000 } else { 0 }),
+                5 => Some(u32::from(h.kind)),
+                6 => Some(0),
+                _ => None,
+            };
+            if let Some(v) = val {
+                put_u32_le(&mut buf, 8, v);
+                NvResult::Success
+            } else {
+                NvResult::BadValue
+            }
+        } else {
+            NvResult::BadValue
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn nvmap_ioc_get_id(&self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<8>(input);
+        let handle = get_u32_le(&buf, 4);
+        let res = if handle == 0 {
+            NvResult::BadValue
+        } else if let Some(h) = self.nvmap.handles.get(&handle) {
+            put_u32_le(&mut buf, 0, h.id);
+            NvResult::Success
+        } else {
+            NvResult::AccessDenied
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    // -------------------------------------------------------------------------
+    // Device 2: /dev/nvhost-ctrl (group 0x00)
+    // -------------------------------------------------------------------------
+
+    fn nvhost_ctrl_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group != 0x00 {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x1B => {
+                // NvOsGetConfigU32 (387 B) always returns ConfigVarNotFound in production.
+                let buf = load_fixed::<387>(input);
+                store_fixed(output, &buf);
+                NvResult::ConfigVarNotFound
+            }
+            0x1C => {
+                let buf = load_fixed::<4>(input);
+                let slot = get_u32_le(&buf, 0) & 0xFFFF;
+                store_fixed(output, &buf);
+                if usize::try_from(slot).is_ok_and(|s| s < MAX_NV_EVENTS) {
+                    NvResult::Success
+                } else {
+                    NvResult::BadParameter
+                }
+            }
+            0x1D | 0x1E => self.nvhost_ctrl_event_wait(input, output),
+            0x1F => {
+                let buf = load_fixed::<4>(input);
+                let event_id = get_u32_le(&buf, 0);
+                store_fixed(output, &buf);
+                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
+                    if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
+                        ctrl.events_mask |= 1u64 << event_id;
+                    }
+                    NvResult::Success
+                } else {
+                    NvResult::BadParameter
+                }
+            }
+            0x20 => {
+                let buf = load_fixed::<4>(input);
+                let event_id = get_u32_le(&buf, 0) & 0xFF;
+                store_fixed(output, &buf);
+                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
+                    if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
+                        ctrl.events_mask &= !(1u64 << event_id);
+                    }
+                    NvResult::Success
+                } else {
+                    NvResult::BadParameter
+                }
+            }
+            0x21 => {
+                let buf = load_fixed::<8>(input);
+                let mask = get_u64_le(&buf, 0);
+                store_fixed(output, &buf);
+                if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
+                    ctrl.events_mask &= !mask;
+                }
+                NvResult::Success
+            }
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvhost_ctrl_event_wait(&self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<16>(input);
+        let fence_id = get_i32_le(&buf, 0);
+        let Ok(id_u32) = u32::try_from(fence_id) else {
+            store_fixed(output, &buf);
+            return NvResult::BadParameter;
+        };
+        let Some(slot) = self.syncpoints.slot(id_u32) else {
+            store_fixed(output, &buf);
+            return NvResult::BadParameter;
+        };
+        // In Phase 1 headless synchronous execution, submitted syncpoints complete immediately.
+        put_u32_le(&mut buf, 12, slot.min_val);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    // -------------------------------------------------------------------------
+    // Device 3: /dev/nvhost-ctrl-gpu (group 'G' = 0x47)
+    // -------------------------------------------------------------------------
+
+    fn nvhost_ctrl_gpu_ioctl1(
+        &mut self,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        gpu_time_ns: u64,
+    ) -> NvResult {
+        if ioctl.group != b'G' {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x01 => {
+                let mut buf = load_fixed::<4>(input);
+                put_u32_le(&mut buf, 0, 1);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x02 => {
+                const INFO: [u32; 10] =
+                    [0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xC0, 0x20, 0x40, 0x10];
+                let mut buf = [0u8; 40];
+                for (i, &val) in INFO.iter().enumerate() {
+                    if let Some(off) = i.checked_mul(4) {
+                        put_u32_le(&mut buf, off, val);
+                    }
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x03 => self.zbc_set_table(input, output),
+            0x04 => self.zbc_query_table(input, output),
+            0x05 => {
+                let packet = build_gpu_characteristics_packet();
+                store_fixed(output, &packet);
+                NvResult::Success
+            }
+            0x06 => {
+                let mut buf = load_fixed::<24>(input);
+                let mask_buf_size = get_u32_le(&buf, 0);
+                if mask_buf_size != 0 {
+                    put_u32_le(&mut buf, 16, 3);
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x07 => {
+                let buf = load_fixed::<8>(input);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x14 => {
+                let mut buf = [0u8; 8];
+                put_u32_le(&mut buf, 0, 7);
+                put_u32_le(&mut buf, 4, 1);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x15 => {
+                let mut buf = [0u8; 4];
+                put_u32_le(&mut buf, 0, 100);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            0x1C => {
+                let mut buf = [0u8; 16];
+                put_u64_le(&mut buf, 0, gpu_time_ns);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvhost_ctrl_gpu_ioctl3(
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        inline_output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group != b'G' {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x05 => {
+                let packet = build_gpu_characteristics_packet();
+                store_fixed(output, &packet);
+                let gc = build_gpu_characteristics_struct();
+                store_fixed(inline_output, &gc);
+                NvResult::Success
+            }
+            0x06 => {
+                let mut buf = load_fixed::<24>(input);
+                let mask_buf_size = get_u32_le(&buf, 0);
+                if mask_buf_size != 0 {
+                    put_u32_le(&mut buf, 16, 3);
+                }
+                let tcp_mask = get_u32_le(&buf, 16);
+                store_fixed(output, &buf);
+                store_fixed(inline_output, &tcp_mask.to_le_bytes());
+                NvResult::Success
+            }
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn zbc_set_table(&mut self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<44>(input);
+        let color_ds = [
+            get_u32_le(&buf, 0),
+            get_u32_le(&buf, 4),
+            get_u32_le(&buf, 8),
+            get_u32_le(&buf, 12),
+        ];
+        let color_l2 = [
+            get_u32_le(&buf, 16),
+            get_u32_le(&buf, 20),
+            get_u32_le(&buf, 24),
+            get_u32_le(&buf, 28),
+        ];
+        let depth = get_u32_le(&buf, 32);
+        let format = get_u32_le(&buf, 36);
+        let zbc_type = get_u32_le(&buf, 40);
+
+        let res = match zbc_type {
+            1 => {
+                if let Some(existing) = self.zbc.colors.iter_mut().find(|e| {
+                    e.format == format && e.color_ds == color_ds && e.color_l2 == color_l2
+                }) {
+                    existing.ref_cnt = existing.ref_cnt.saturating_add(1);
+                } else {
+                    self.zbc.colors.push(ZbcColorEntry {
+                        color_ds,
+                        color_l2,
+                        format,
+                        ref_cnt: 1,
+                    });
+                }
+                NvResult::Success
+            }
+            2 => {
+                if let Some(existing) = self
+                    .zbc
+                    .depths
+                    .iter_mut()
+                    .find(|e| e.format == format && e.depth == depth)
+                {
+                    existing.ref_cnt = existing.ref_cnt.saturating_add(1);
+                } else {
+                    self.zbc.depths.push(ZbcDepthEntry {
+                        depth,
+                        format,
+                        ref_cnt: 1,
+                    });
+                }
+                NvResult::Success
+            }
+            _ => NvResult::BadParameter,
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn zbc_query_table(&self, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<52>(input);
+        let zbc_type = get_u32_le(&buf, 44);
+        let index = get_u32_le(&buf, 48);
+
+        let res = match zbc_type {
+            1 => {
+                if let Ok(idx) = usize::try_from(index)
+                    && let Some(entry) = self.zbc.colors.get(idx)
+                {
+                    for (i, &c) in entry.color_ds.iter().enumerate() {
+                        if let Some(off) = i.checked_mul(4) {
+                            put_u32_le(&mut buf, off, c);
+                        }
+                    }
+                    for (i, &c) in entry.color_l2.iter().enumerate() {
+                        if let Some(off) = i.checked_mul(4).and_then(|v| v.checked_add(16)) {
+                            put_u32_le(&mut buf, off, c);
+                        }
+                    }
+                    put_u32_le(&mut buf, 32, 0);
+                    put_u32_le(&mut buf, 36, entry.ref_cnt);
+                    put_u32_le(&mut buf, 40, entry.format);
+                    put_u32_le(
+                        &mut buf,
+                        48,
+                        u32::try_from(self.zbc.colors.len()).unwrap_or(u32::MAX),
+                    );
+                    NvResult::Success
+                } else {
+                    NvResult::BadParameter
+                }
+            }
+            2 => {
+                if let Ok(idx) = usize::try_from(index)
+                    && let Some(entry) = self.zbc.depths.get(idx)
+                {
+                    if let Some(head) = buf.get_mut(0..32) {
+                        head.fill(0);
+                    }
+                    put_u32_le(&mut buf, 32, entry.depth);
+                    put_u32_le(&mut buf, 36, entry.ref_cnt);
+                    put_u32_le(&mut buf, 40, entry.format);
+                    put_u32_le(
+                        &mut buf,
+                        48,
+                        u32::try_from(self.zbc.depths.len()).unwrap_or(u32::MAX),
+                    );
+                    NvResult::Success
+                } else {
+                    NvResult::BadParameter
+                }
+            }
+            _ => NvResult::BadParameter,
+        };
+        store_fixed(output, &buf);
+        res
+    }
+
+    // -------------------------------------------------------------------------
+    // Device 4: /dev/nvhost-as-gpu (group 'A' = 0x41)
+    // -------------------------------------------------------------------------
+
+    fn nvhost_as_gpu_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group != b'A' {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x01 => self.as_bind_channel(fd, input, output),
+            0x02 => self.as_allocate_space(fd, input, output),
+            0x03 => self.as_free_space(fd, input, output),
+            0x05 => self.as_unmap_buffer(fd, input, output),
+            0x06 => self.as_map_buffer_ex(fd, input, output),
+            0x08 => self.as_get_va_regions(fd, input, output, None),
+            0x09 => self.as_alloc_as_ex(fd, input, output),
+            0x0B => {
+                let buf = load_fixed::<16>(input);
+                store_fixed(output, &buf);
+                NvResult::NotSupported
+            }
+            0x14 => self.as_remap(fd, input),
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvhost_as_gpu_ioctl3(
+        &self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        inline_output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group != b'A' {
+            return NvResult::NotImplemented;
+        }
+        match ioctl.cmd {
+            0x08 => self.as_get_va_regions(fd, input, output, Some(inline_output)),
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn as_bind_channel(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<4>(input);
+        let channel_fd = get_i32_le(&buf, 0);
+        store_fixed(output, &buf);
+
+        let as_init = matches!(
+            self.open_fds.get(&fd),
+            Some(OpenDevice::HostAsGpu(as_gpu)) if as_gpu.initialised
+        );
+        if !as_init {
+            return NvResult::InvalidState;
+        }
+        let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd) else {
+            return NvResult::BadParameter;
+        };
+        if gpu.gpfifo_allocated && gpu.bound_as_fd.is_some_and(|bound| bound != fd) {
+            return NvResult::InvalidState;
+        }
+        gpu.bound_as_fd = Some(fd);
+        NvResult::Success
+    }
+
+    fn as_alloc_as_ex(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<40>(input);
+        let big_page_size_in = get_u32_le(&buf, 8);
+        let va_start_in = get_u64_le(&buf, 16);
+        let va_end_in = get_u64_le(&buf, 24);
+        let va_split_in = get_u64_le(&buf, 32);
+        store_fixed(output, &buf);
+
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+            return NvResult::FileNotFound;
+        };
+        if as_gpu.initialised {
+            return NvResult::InvalidState;
+        }
+
+        let big_page_size = if big_page_size_in == 0 {
+            DEFAULT_BIG_PAGE_SIZE
+        } else {
+            if !big_page_size_in.is_power_of_two()
+                || (big_page_size_in & SUPPORTED_BIG_PAGE_SIZES) == 0
+            {
+                return NvResult::BadValue;
+            }
+            big_page_size_in
+        };
+        let big_page_bits = big_page_size.trailing_zeros();
+
+        let (va_start, va_split, va_end) = if va_start_in != 0 {
+            if va_start_in > va_split_in || va_split_in > va_end_in {
+                return NvResult::BadValue;
+            }
+            (va_start_in, va_split_in, va_end_in)
+        } else {
+            (
+                u64::from(big_page_size) << VA_START_SHIFT,
+                DEFAULT_VA_SPLIT,
+                DEFAULT_VA_RANGE,
+            )
+        };
+
+        let Ok(small_start) = u32::try_from(va_start >> SMALL_PAGE_BITS) else {
+            return NvResult::BadValue;
+        };
+        let Ok(small_limit) = u32::try_from(va_split >> SMALL_PAGE_BITS) else {
+            return NvResult::BadValue;
+        };
+        let Ok(big_start) = u32::try_from(va_split >> big_page_bits) else {
+            return NvResult::BadValue;
+        };
+        let Ok(big_limit) = u32::try_from(va_end >> big_page_bits) else {
+            return NvResult::BadValue;
+        };
+
+        as_gpu.big_page_size = big_page_size;
+        as_gpu.big_page_size_bits = big_page_bits;
+        as_gpu.va_range_start = va_start;
+        as_gpu.va_range_split = va_split;
+        as_gpu.va_range_end = va_end;
+        as_gpu.small_page_allocator = Some(GpuVaAllocator::new(small_start, small_limit));
+        as_gpu.big_page_allocator = Some(GpuVaAllocator::new(big_start, big_limit));
+        as_gpu.initialised = true;
+        NvResult::Success
+    }
+
+    fn as_allocate_space(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<24>(input);
+        let pages = get_u32_le(&buf, 0);
+        let page_size = get_u32_le(&buf, 4);
+        let flags = get_u32_le(&buf, 8);
+        let req_offset = get_u64_le(&buf, 16);
+
+        let res = (|| {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised || pages == 0 {
+                return NvResult::BadValue;
+            }
+            let is_small = u64::from(page_size) == NVDRV_PAGE_SIZE;
+            let is_big = page_size == as_gpu.big_page_size;
+            if !is_small && !is_big {
+                return NvResult::BadValue;
+            }
+            let is_fixed = (flags & MAPPING_FLAG_FIXED) != 0;
+            let is_sparse = (flags & MAPPING_FLAG_SPARSE) != 0;
+            if is_sparse && !is_big {
+                return NvResult::NotImplemented;
+            }
+            let Some(size) = u64::from(pages).checked_mul(u64::from(page_size)) else {
+                return NvResult::BadValue;
+            };
+
+            let bits = if is_big {
+                as_gpu.big_page_size_bits
+            } else {
+                SMALL_PAGE_BITS
+            };
+            let allocator = if is_big {
+                as_gpu.big_page_allocator.as_mut()
+            } else {
+                as_gpu.small_page_allocator.as_mut()
+            };
+            let Some(allocator) = allocator else {
+                return NvResult::InvalidState;
+            };
+
+            let assigned_offset = if is_fixed {
+                let ps_u64 = u64::from(page_size);
+                if req_offset.checked_rem(ps_u64) != Some(0) {
+                    return NvResult::BadValue;
+                }
+                let Ok(page_off) = u32::try_from(req_offset >> bits) else {
+                    return NvResult::BadValue;
+                };
+                if !allocator.allocate_fixed(page_off, pages) {
+                    return NvResult::InsufficientMemory;
+                }
+                req_offset
+            } else {
+                let Some(page_off) = allocator.allocate(pages) else {
+                    return NvResult::InsufficientMemory;
+                };
+                u64::from(page_off) << bits
+            };
+
+            as_gpu.allocation_map.insert(
+                assigned_offset,
+                AsAllocation {
+                    mappings: Vec::new(),
+                    size,
+                    page_size,
+                    sparse: is_sparse,
+                    big_pages: is_big,
+                },
+            );
+            put_u64_le(&mut buf, 16, assigned_offset);
+            NvResult::Success
+        })();
+
+        store_fixed(output, &buf);
+        res
+    }
+
+    fn as_free_space(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<16>(input);
+        let offset = get_u64_le(&buf, 0);
+        let pages = get_u32_le(&buf, 8);
+        let page_size = get_u32_le(&buf, 12);
+        store_fixed(output, &buf);
+
+        let Some(expected_size) = u64::from(pages).checked_mul(u64::from(page_size)) else {
+            return NvResult::BadValue;
+        };
+
+        let mut handles_to_unpin = Vec::new();
+        let res = {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised {
+                return NvResult::BadValue;
+            }
+            let valid = as_gpu
+                .allocation_map
+                .get(&offset)
+                .is_some_and(|a| a.page_size == page_size && a.size == expected_size);
+            if !valid {
+                return NvResult::BadValue;
+            }
+            let Some(alloc) = as_gpu.allocation_map.remove(&offset) else {
+                return NvResult::BadValue;
+            };
+            for mapping_offset in alloc.mappings {
+                if let Some(m) = as_gpu.mapping_map.remove(&mapping_offset) {
+                    handles_to_unpin.push(m.handle);
+                }
+            }
+            let bits = if alloc.big_pages {
+                as_gpu.big_page_size_bits
+            } else {
+                SMALL_PAGE_BITS
+            };
+            let allocator = if alloc.big_pages {
+                as_gpu.big_page_allocator.as_mut()
+            } else {
+                as_gpu.small_page_allocator.as_mut()
+            };
+            if let Some(allocator) = allocator
+                && let Ok(page_off) = u32::try_from(offset >> bits)
+            {
+                allocator.free(page_off, pages);
+            }
+            NvResult::Success
+        };
+
+        for handle in handles_to_unpin {
+            self.nvmap.unpin(handle);
+        }
+        res
+    }
+
+    fn as_map_buffer_ex(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<40>(input);
+        let flags = get_u32_le(&buf, 0);
+        let handle_id = get_u32_le(&buf, 8);
+        let buffer_offset = get_i64_le(&buf, 16);
+        let mapping_size = get_u64_le(&buf, 24);
+        let offset = get_i64_le(&buf, 32);
+
+        if (flags & MAPPING_FLAG_REMAP) != 0 {
+            let res = self.as_map_buffer_ex_remap(fd, offset, mapping_size);
+            store_fixed(output, &buf);
+            return res;
+        }
+
+        let Some((orig_size, handle_align, handle_guest_va)) = self
+            .nvmap
+            .get(handle_id)
+            .map(|h| (h.orig_size, h.align, h.guest_va))
+        else {
+            store_fixed(output, &buf);
+            return NvResult::BadValue;
+        };
+        let size = if mapping_size != 0 {
+            mapping_size
+        } else {
+            u64::from(orig_size)
+        };
+        let (Ok(buf_off_u64), true) = (u64::try_from(buffer_offset), size != 0) else {
+            store_fixed(output, &buf);
+            return NvResult::BadValue;
+        };
+        let Some(device_va) = handle_guest_va.checked_add(buf_off_u64) else {
+            store_fixed(output, &buf);
+            return NvResult::BadValue;
+        };
+
+        let is_fixed = (flags & MAPPING_FLAG_FIXED) != 0;
+        let assigned = match self.as_map_buffer_ex_commit(
+            fd,
+            handle_id,
+            handle_align,
+            device_va,
+            size,
+            offset,
+            is_fixed,
+        ) {
+            Ok(va) => va,
+            Err(err) => {
+                store_fixed(output, &buf);
+                return err;
+            }
+        };
+
+        let _ = self.nvmap.pin(handle_id);
+        let Ok(assigned_i64) = i64::try_from(assigned) else {
+            store_fixed(output, &buf);
+            return NvResult::OverFlow;
+        };
+        put_i64_le(&mut buf, 32, assigned_i64);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn as_map_buffer_ex_remap(&self, fd: i32, offset: i64, mapping_size: u64) -> NvResult {
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+            return NvResult::FileNotFound;
+        };
+        if !as_gpu.initialised {
+            return NvResult::BadValue;
+        }
+        if let Ok(va) = u64::try_from(offset)
+            && let Some(existing) = as_gpu.mapping_map.get(&va)
+            && existing.size >= mapping_size
+        {
+            NvResult::Success
+        } else {
+            NvResult::BadValue
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper splitting MapBufferEx commit from validation"
+    )]
+    fn as_map_buffer_ex_commit(
+        &mut self,
+        fd: i32,
+        handle_id: u32,
+        handle_align: u32,
+        device_va: u64,
+        size: u64,
+        offset: i64,
+        is_fixed: bool,
+    ) -> Result<u64, NvResult> {
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+            return Err(NvResult::FileNotFound);
+        };
+        if !as_gpu.initialised {
+            return Err(NvResult::BadValue);
+        }
+        let big_page = handle_align != 0
+            && u64::from(handle_align).checked_rem(u64::from(as_gpu.big_page_size)) == Some(0);
+
+        if is_fixed {
+            let va = u64::try_from(offset).map_err(|_| NvResult::BadValue)?;
+            let (&alloc_base, alloc) = as_gpu
+                .allocation_map
+                .range_mut(..=va)
+                .next_back()
+                .ok_or(NvResult::BadValue)?;
+            let rel = va.checked_sub(alloc_base).ok_or(NvResult::BadValue)?;
+            let end_rel = rel.checked_add(size).ok_or(NvResult::BadValue)?;
+            if end_rel > alloc.size {
+                return Err(NvResult::BadValue);
+            }
+            let use_big = alloc.big_pages && big_page;
+            let is_sparse = alloc.sparse;
+            alloc.mappings.push(va);
+            as_gpu.mapping_map.insert(
+                va,
+                AsMapping {
+                    handle: handle_id,
+                    guest_va: device_va,
+                    gpu_va: va,
+                    size,
+                    fixed: true,
+                    big_page: use_big,
+                    sparse_alloc: is_sparse,
+                },
+            );
+            Ok(va)
+        } else {
+            let (ps, bits) = if big_page {
+                (u64::from(as_gpu.big_page_size), as_gpu.big_page_size_bits)
+            } else {
+                (NVDRV_PAGE_SIZE, SMALL_PAGE_BITS)
+            };
+            let aligned = align_up_u64(size, ps).ok_or(NvResult::BadValue)?;
+            let pages = u32::try_from(aligned >> bits).map_err(|_| NvResult::BadValue)?;
+            let allocator = if big_page {
+                as_gpu.big_page_allocator.as_mut()
+            } else {
+                as_gpu.small_page_allocator.as_mut()
+            };
+            let page_off = allocator
+                .and_then(|a| a.allocate(pages))
+                .ok_or(NvResult::InsufficientMemory)?;
+            let va = u64::from(page_off) << bits;
+            as_gpu.mapping_map.insert(
+                va,
+                AsMapping {
+                    handle: handle_id,
+                    guest_va: device_va,
+                    gpu_va: va,
+                    size,
+                    fixed: false,
+                    big_page,
+                    sparse_alloc: false,
+                },
+            );
+            Ok(va)
+        }
+    }
+
+    fn as_unmap_buffer(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<8>(input);
+        let offset = get_i64_le(&buf, 0);
+        store_fixed(output, &buf);
+
+        let unpinned_handle = {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised {
+                return NvResult::BadValue;
+            }
+            if let Ok(va) = u64::try_from(offset)
+                && let Some(mapping) = as_gpu.mapping_map.remove(&va)
+            {
+                if !mapping.fixed {
+                    let (ps, bits) = if mapping.big_page {
+                        (u64::from(as_gpu.big_page_size), as_gpu.big_page_size_bits)
+                    } else {
+                        (NVDRV_PAGE_SIZE, SMALL_PAGE_BITS)
+                    };
+                    if let Some(aligned) = align_up_u64(mapping.size, ps)
+                        && let Ok(page_off) = u32::try_from(mapping.gpu_va >> bits)
+                        && let Ok(pages) = u32::try_from(aligned >> bits)
+                    {
+                        let allocator = if mapping.big_page {
+                            as_gpu.big_page_allocator.as_mut()
+                        } else {
+                            as_gpu.small_page_allocator.as_mut()
+                        };
+                        if let Some(allocator) = allocator {
+                            allocator.free(page_off, pages);
+                        }
+                    }
+                }
+                Some(mapping.handle)
+            } else {
+                None
+            }
+        };
+
+        if let Some(handle) = unpinned_handle {
+            self.nvmap.unpin(handle);
+        }
+        NvResult::Success
+    }
+
+    fn as_get_va_regions(
+        &self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        inline_output: Option<&mut [u8]>,
+    ) -> NvResult {
+        let mut buf = load_fixed::<GET_VA_REGIONS_SIZE>(input);
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+            store_fixed(output, &buf);
+            return NvResult::FileNotFound;
+        };
+        if !as_gpu.initialised {
+            store_fixed(output, &buf);
+            return NvResult::BadValue;
+        }
+        let (Some(small), Some(big)) = (
+            as_gpu.small_page_allocator.as_ref(),
+            as_gpu.big_page_allocator.as_ref(),
+        ) else {
+            store_fixed(output, &buf);
+            return NvResult::InvalidState;
+        };
+
+        let small_offset = u64::from(small.start_page) << SMALL_PAGE_BITS;
+        let small_pages = u64::from(small.limit_page.saturating_sub(small.start_page));
+        let big_offset = u64::from(big.start_page) << as_gpu.big_page_size_bits;
+        let big_pages = u64::from(big.limit_page.saturating_sub(big.start_page));
+
+        put_u32_le(&mut buf, 8, 48);
+        put_u32_le(&mut buf, 12, 0);
+
+        let mut regions = [0u8; VA_REGION_SIZE * 2];
+        put_u64_le(&mut regions, 0, small_offset);
+        put_u32_le(&mut regions, 8, 0x1000);
+        put_u32_le(&mut regions, 12, 0);
+        put_u64_le(&mut regions, 16, small_pages);
+
+        put_u64_le(&mut regions, 24, big_offset);
+        put_u32_le(&mut regions, 32, as_gpu.big_page_size);
+        put_u32_le(&mut regions, 36, 0);
+        put_u64_le(&mut regions, 40, big_pages);
+
+        if let Some(dst) = buf.get_mut(16..64) {
+            dst.copy_from_slice(&regions);
+        }
+        store_fixed(output, &buf);
+        if let Some(inl) = inline_output {
+            store_fixed(inl, &regions);
+        }
+        NvResult::Success
+    }
+
+    fn as_remap(&mut self, fd: i32, input: &[u8]) -> NvResult {
+        let mut handles_to_pin = Vec::new();
+        {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised {
+                return NvResult::BadValue;
+            }
+            let big_bits = as_gpu.big_page_size_bits;
+            for chunk in input.as_chunks::<REMAP_ENTRY_SIZE>().0 {
+                let handle = get_u32_le(chunk, 4);
+                let as_off_pages = get_u32_le(chunk, 12);
+                let big_pages = get_u32_le(chunk, 16);
+
+                let va = u64::from(as_off_pages) << big_bits;
+                let size = u64::from(big_pages) << big_bits;
+                let Some((&alloc_base, alloc)) = as_gpu.allocation_map.range(..=va).next_back()
+                else {
+                    return NvResult::BadValue;
+                };
+                let Some(rel) = va.checked_sub(alloc_base) else {
+                    return NvResult::BadValue;
+                };
+                let Some(end_rel) = rel.checked_add(size) else {
+                    return NvResult::BadValue;
+                };
+                if end_rel > alloc.size || !alloc.sparse {
+                    return NvResult::BadValue;
+                }
+                if handle != 0 {
+                    if self.nvmap.get(handle).is_none() {
+                        return NvResult::BadValue;
+                    }
+                    handles_to_pin.push(handle);
+                }
+            }
+        }
+        for handle in handles_to_pin {
+            let _ = self.nvmap.pin(handle);
+        }
+        NvResult::Success
+    }
+
+    // -------------------------------------------------------------------------
+    // Device 5: /dev/nvhost-gpu (groups 0x00, 'H' = 0x48, 'G' = 0x47)
+    // -------------------------------------------------------------------------
+
+    fn nvhost_gpu_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        match (ioctl.group, ioctl.cmd) {
+            (0x00, 0x03) => {
+                let mut buf = load_fixed::<8>(input);
+                put_u32_le(&mut buf, 4, 0);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x01) => {
+                let buf = load_fixed::<4>(input);
+                let nvmap_fd = get_i32_le(&buf, 0);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.nvmap_fd = nvmap_fd;
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x03) => {
+                let buf = load_fixed::<4>(input);
+                let timeout = get_u32_le(&buf, 0);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.timeout = timeout;
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x08) => self.gpu_submit_gpfifo(fd, input, None, output, false),
+            (b'H', 0x09) => self.gpu_alloc_obj_ctx(fd, input, output),
+            (b'H', 0x0B) => {
+                let buf = load_fixed::<16>(input);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.zcull_gpu_va = get_u64_le(&buf, 0);
+                    gpu.zcull_mode = get_u32_le(&buf, 8);
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x0C) => {
+                let buf = load_fixed::<24>(input);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.error_notifier_offset = get_u64_le(&buf, 0);
+                    gpu.error_notifier_size = get_u64_le(&buf, 8);
+                    gpu.error_notifier_mem = get_u32_le(&buf, 16);
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x0D) => {
+                let buf = load_fixed::<4>(input);
+                let prio = get_u32_le(&buf, 0);
+                store_fixed(output, &buf);
+                let timeslice = match prio {
+                    0x32 => 1300,
+                    0x64 => 2600,
+                    0x96 => 5200,
+                    _ => return NvResult::BadParameter,
+                };
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.priority = prio;
+                    gpu.timeslice = timeslice;
+                }
+                NvResult::Success
+            }
+            (b'H', 0x18 | 0x1A) => self.gpu_alloc_gpfifo_ex(fd, input, output),
+            (b'H', 0x1B) => self.gpu_submit_gpfifo(fd, input, None, output, true),
+            (b'H', 0x1D) => {
+                let buf = load_fixed::<4>(input);
+                let ts = get_u32_le(&buf, 0);
+                store_fixed(output, &buf);
+                if !(1000..=5000).contains(&ts) {
+                    return NvResult::BadParameter;
+                }
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.timeslice = ts;
+                }
+                NvResult::Success
+            }
+            (b'G', 0x14) => {
+                let buf = load_fixed::<8>(input);
+                let data = get_u64_le(&buf, 0);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+                    gpu.user_data = data;
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'G', 0x15) => {
+                let mut buf = load_fixed::<8>(input);
+                if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get(&fd) {
+                    put_u64_le(&mut buf, 0, gpu.user_data);
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvhost_gpu_ioctl2(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        inline_input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group == b'H' && ioctl.cmd == 0x1B {
+            self.gpu_submit_gpfifo(fd, input, Some(inline_input), output, false)
+        } else {
+            NvResult::NotImplemented
+        }
+    }
+
+    fn gpu_alloc_obj_ctx(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<16>(input);
+        let class_num = get_u32_le(&buf, 0);
+        let slot_idx: usize = match class_num {
+            0x902D => 0,
+            0xB197 => 1,
+            0xB1C0 => 2,
+            0xA140 => 3,
+            0xB0B5 => 4,
+            0xB06F => 5,
+            _ => {
+                store_fixed(output, &buf);
+                return NvResult::BadParameter;
+            }
+        };
+        let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+            store_fixed(output, &buf);
+            return NvResult::FileNotFound;
+        };
+        let Some(slot) = gpu.ctx_objs.get_mut(slot_idx) else {
+            store_fixed(output, &buf);
+            return NvResult::BadParameter;
+        };
+        if slot.is_some() {
+            store_fixed(output, &buf);
+            return NvResult::AlreadyAllocated;
+        }
+        let obj_id = gpu.next_obj_id;
+        gpu.next_obj_id = obj_id.saturating_add(1);
+        *slot = Some(obj_id);
+        put_u32_le(&mut buf, 4, 0);
+        put_u64_le(&mut buf, 8, obj_id);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn gpu_alloc_gpfifo_ex(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<32>(input);
+        let syncpoint_id = {
+            let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+                store_fixed(output, &buf);
+                return NvResult::FileNotFound;
+            };
+            if gpu.gpfifo_allocated {
+                store_fixed(output, &buf);
+                return NvResult::AlreadyAllocated;
+            }
+            gpu.gpfifo_allocated = true;
+            gpu.channel_syncpoint
+        };
+        let max_val = self
+            .syncpoints
+            .slot(syncpoint_id)
+            .map_or(0, |slot| slot.max_val);
+        let fence_id = i32::try_from(syncpoint_id).unwrap_or(0);
+        put_i32_le(&mut buf, 12, fence_id);
+        put_u32_le(&mut buf, 16, max_val);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn gpu_submit_gpfifo(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        inline_input: Option<&[u8]>,
+        output: &mut [u8],
+        kickoff: bool,
+    ) -> NvResult {
+        let mut buf = load_fixed::<24>(input);
+        let num_entries = get_u32_le(&buf, 8);
+        let flags = get_u32_le(&buf, 12);
+        let fence_val_in = get_u32_le(&buf, 20);
+
+        let fence_wait = (flags & SUBMIT_FLAG_FENCE_WAIT) != 0;
+        let fence_increment = (flags & SUBMIT_FLAG_FENCE_INCREMENT) != 0;
+        let increment_value = (flags & SUBMIT_FLAG_INCREMENT_VALUE) != 0;
+
+        if fence_wait && increment_value {
+            store_fixed(output, &buf);
+            return NvResult::BadParameter;
+        }
+
+        if let Some(inl) = inline_input {
+            let avail_entries = u64::try_from(inl.len())
+                .unwrap_or(0)
+                .checked_div(GPFIFO_ENTRY_SIZE)
+                .unwrap_or(0);
+            if u64::from(num_entries) > avail_entries {
+                store_fixed(output, &buf);
+                return NvResult::InvalidSize;
+            }
+        } else if !kickoff {
+            let trailing = input.len().saturating_sub(24);
+            let avail_entries = u64::try_from(trailing)
+                .unwrap_or(0)
+                .checked_div(GPFIFO_ENTRY_SIZE)
+                .unwrap_or(0);
+            if u64::from(num_entries) > avail_entries {
+                store_fixed(output, &buf);
+                return NvResult::InvalidSize;
+            }
+        }
+
+        let syncpoint_id = {
+            let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+                store_fixed(output, &buf);
+                return NvResult::FileNotFound;
+            };
+            gpu.submit_count = gpu.submit_count.saturating_add(1);
+            gpu.channel_syncpoint
+        };
+
+        let inc_base = if fence_increment { 2u32 } else { 0u32 };
+        let inc_extra = if increment_value { fence_val_in } else { 0u32 };
+        let delta = inc_base.wrapping_add(inc_extra);
+        let new_val = self
+            .syncpoints
+            .increment_sync(syncpoint_id, delta)
+            .unwrap_or(0);
+
+        let fence_id = i32::try_from(syncpoint_id).unwrap_or(0);
+        put_u32_le(&mut buf, 12, 0);
+        put_i32_le(&mut buf, 16, fence_id);
+        put_u32_le(&mut buf, 20, new_val);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceKind {
+    Map,
+    HostCtrl,
+    HostCtrlGpu,
+    HostAsGpu,
+    HostGpu,
+}
+
+const fn device_kind(dev: &OpenDevice) -> DeviceKind {
+    match dev {
+        OpenDevice::Map => DeviceKind::Map,
+        OpenDevice::HostCtrl(_) => DeviceKind::HostCtrl,
+        OpenDevice::HostCtrlGpu => DeviceKind::HostCtrlGpu,
+        OpenDevice::HostAsGpu(_) => DeviceKind::HostAsGpu,
+        OpenDevice::HostGpu(_) => DeviceKind::HostGpu,
+    }
+}
+
+/// Horizon OS `nvdrv::INvDrvServices` session handler (`"nvdrv"`, `"nvdrv:a"`, `"nvdrv:s"`,
+/// `"nvdrv:t"`).
+#[derive(Debug)]
+pub struct NvDrvService {
+    service_name: &'static str,
+    state: Arc<Mutex<NvDrvState>>,
+    initialized: bool,
+    aruid: u64,
+    session_fds: Vec<i32>,
+    owned_events: BTreeMap<(i32, u32), KernelObjectHandle>,
+}
+
+impl NvDrvService {
+    /// Creates a new `nvdrv::INvDrvServices` handler for `service_name` sharing `state`.
+    #[must_use]
+    pub const fn new(service_name: &'static str, state: Arc<Mutex<NvDrvState>>) -> Self {
+        Self {
+            service_name,
+            state,
+            initialized: false,
+            aruid: 0,
+            session_fds: Vec::new(),
+            owned_events: BTreeMap::new(),
+        }
+    }
+
+    /// Returns whether `Initialize` has been completed on this session.
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Returns the ARUID registered via `SetAruid`.
+    #[must_use]
+    pub const fn aruid(&self) -> u64 {
+        self.aruid
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, NvDrvState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handle_open(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        if !self.initialized {
+            return open_response(0, NvResult::NotInitialized);
+        }
+        let raw_path = read_auto_in(req, 0);
+        let path_len = raw_path
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_path.len());
+        let path_bytes = raw_path.get(..path_len).unwrap_or(&[]);
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            return open_response(INVALID_NVDRV_FD, NvResult::FileOperationFailed);
+        };
+        if path == "/dev/nvhost-prof-gpu" {
+            return open_response(0, NvResult::NotSupported);
+        }
+        let res = self.lock_state().open_device(path);
+        match res {
+            Ok(fd) => {
+                self.session_fds.push(fd);
+                open_response(fd, NvResult::Success)
+            }
+            Err(err) => open_response(INVALID_NVDRV_FD, err),
+        }
+    }
+
+    fn handle_ioctl1(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.initialized {
+            return nv_response(NvResult::NotInitialized);
+        }
+        let ioctl = Ioctl::decode(raw_ioctl);
+        let input = read_auto_in(req, 0);
+        let out_cap = auto_out_cap(req, 0);
+        let mut out_buf = vec![0u8; out_cap];
+        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
+
+        let nv_res = self
+            .lock_state()
+            .dispatch_ioctl1(fd, ioctl, input, &mut out_buf, gpu_time_ns);
+        let mut resp = nv_response(nv_res);
+        if ioctl.is_out {
+            push_auto_out(req, &mut resp, 0, out_buf);
+        }
+        resp
+    }
+
+    fn handle_ioctl2(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.initialized {
+            return nv_response(NvResult::NotInitialized);
+        }
+        let ioctl = Ioctl::decode(raw_ioctl);
+        let input = read_auto_in(req, 0);
+        let inline_input = read_auto_in(req, 1);
+        let out_cap = auto_out_cap(req, 0);
+        let mut out_buf = vec![0u8; out_cap];
+
+        let nv_res =
+            self.lock_state()
+                .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
+        let mut resp = nv_response(nv_res);
+        if ioctl.is_out {
+            push_auto_out(req, &mut resp, 0, out_buf);
+        }
+        resp
+    }
+
+    fn handle_ioctl3(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.initialized {
+            return nv_response(NvResult::NotInitialized);
+        }
+        let ioctl = Ioctl::decode(raw_ioctl);
+        let input = read_auto_in(req, 0);
+        let out_cap = auto_out_cap(req, 0);
+        let inl_out_cap = auto_out_cap(req, 1);
+        let mut out_buf = vec![0u8; out_cap];
+        let mut inl_out_buf = vec![0u8; inl_out_cap];
+
+        let nv_res =
+            self.lock_state()
+                .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
+        let mut resp = nv_response(nv_res);
+        if ioctl.is_out {
+            push_auto_out(req, &mut resp, 0, out_buf);
+            push_auto_out(req, &mut resp, 1, inl_out_buf);
+        }
+        resp
+    }
+
+    fn handle_close(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(fd) = read_i32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.initialized {
+            return nv_response(NvResult::NotInitialized);
+        }
+        let nv_res = self.lock_state().close_fd(fd);
+        self.session_fds.retain(|&open_fd| open_fd != fd);
+        let stale_keys: Vec<(i32, u32)> = self
+            .owned_events
+            .keys()
+            .copied()
+            .filter(|&(ev_fd, _)| ev_fd == fd)
+            .collect();
+        for key in stale_keys {
+            if let Some(obj_h) = self.owned_events.remove(&key) {
+                let _ = ctx.release_service_ref(obj_h);
+            }
+        }
+        nv_response(nv_res)
+    }
+
+    fn handle_initialize(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.raw_in.len() < 4 {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        if req.copy_handles.len() < 2 {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        self.initialized = true;
+        nv_response(NvResult::Success)
+    }
+
+    fn handle_query_event(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let (Some(fd), Some(event_id)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.initialized {
+            return nv_response(NvResult::NotInitialized);
+        }
+        let signaled = match self.lock_state().validate_query_event(fd, event_id) {
+            Ok(s) => s,
+            Err(nv_err) => return nv_response(nv_err),
+        };
+        let key = (fd, event_id);
+        let obj_h = if let Some(&existing) = self.owned_events.get(&key) {
+            existing
+        } else {
+            match ctx.create_owned_event(signaled) {
+                Ok(h) => {
+                    self.owned_events.insert(key, h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: NvResult::Success.to_le_bytes().to_vec(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_set_aruid(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(aruid) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        self.aruid = aruid;
+        nv_response(NvResult::Success)
+    }
+}
+
+impl ServiceHandler for NvDrvService {
+    fn service_name(&self) -> &'static str {
+        self.service_name
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nvdrv::INvDrvServices"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NVDRV_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_open(req),
+            1 => self.handle_ioctl1(ctx, req),
+            2 => self.handle_close(ctx, req),
+            3 => self.handle_initialize(req),
+            4 => self.handle_query_event(ctx, req),
+            6 => {
+                ctx.record_stub_ok(self.interface_name(), 6);
+                nv_response(NvResult::Success)
+            }
+            8 => self.handle_set_aruid(req),
+            9 => {
+                ctx.record_stub_ok(self.interface_name(), 9);
+                IpcResponse::ok()
+            }
+            11 => self.handle_ioctl2(req),
+            12 => self.handle_ioctl3(req),
+            13 => {
+                ctx.record_stub_ok(self.interface_name(), 13);
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        let events: Vec<KernelObjectHandle> = self.owned_events.values().copied().collect();
+        self.owned_events.clear();
+        for obj_h in events {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+        let fds = std::mem::take(&mut self.session_fds);
+        let mut state = self.lock_state();
+        for fd in fds {
+            let _ = state.close_fd(fd);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Wire & AutoSelect helpers
+// -----------------------------------------------------------------------------
+
+fn open_response(fd: i32, res: NvResult) -> IpcResponse {
+    let mut raw = Vec::with_capacity(8);
+    raw.extend_from_slice(&fd.to_le_bytes());
+    raw.extend_from_slice(&res.to_le_bytes());
+    IpcResponse::ok_raw(raw)
+}
+
+fn nv_response(res: NvResult) -> IpcResponse {
+    IpcResponse::ok_raw(res.to_le_bytes().to_vec())
+}
+
+fn read_auto_in<'a>(req: &'a IpcRequest<'a>, idx: usize) -> &'a [u8] {
+    if let Some(buf) = req.buffers_a.get(idx)
+        && !buf.is_empty()
+    {
+        return buf.as_slice();
+    }
+    if let Some(buf) = req.buffers_x.get(idx)
+        && !buf.is_empty()
+    {
+        return buf.as_slice();
+    }
+    &[]
+}
+
+fn auto_out_cap(req: &IpcRequest<'_>, idx: usize) -> usize {
+    if let Some(&len) = req.buffer_b_lens.get(idx)
+        && len > 0
+    {
+        return len;
+    }
+    req.buffer_c_lens.get(idx).copied().unwrap_or(0)
+}
+
+fn push_auto_out(req: &IpcRequest<'_>, resp: &mut IpcResponse, idx: usize, mut bytes: Vec<u8>) {
+    if let Some(&cap) = req.buffer_b_lens.get(idx)
+        && cap > 0
+    {
+        bytes.truncate(cap);
+        resp.out_buffers_b.push((idx, bytes));
+    } else if let Some(&cap) = req.buffer_c_lens.get(idx)
+        && cap > 0
+    {
+        bytes.truncate(cap);
+        resp.out_buffers_c.push((idx, bytes));
+    }
+}
+
+fn deterministic_gpu_time_ns(ctx: &IpcContext<'_>) -> u64 {
+    let tick = u128::from(ctx.system_tick());
+    let freq = u128::from(ctx.platform().cntfrq_hz.max(1));
+    let ns = tick
+        .saturating_mul(1_000_000_000)
+        .checked_div(freq)
+        .unwrap_or(0);
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align.checked_sub(1)?;
+    val.checked_add(mask).map(|v| v & !mask)
+}
+
+fn load_fixed<const N: usize>(input: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let n = input.len().min(N);
+    if let (Some(dst), Some(src)) = (out.get_mut(..n), input.get(..n)) {
+        dst.copy_from_slice(src);
+    }
+    out
+}
+
+fn store_fixed(output: &mut [u8], src: &[u8]) {
+    let n = output.len().min(src.len());
+    if let (Some(dst), Some(s)) = (output.get_mut(..n), src.get(..n)) {
+        dst.copy_from_slice(s);
+    }
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice = buf.get(off..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
+    read_u32_le(buf, off).map(|v| i32::from_le_bytes(v.to_le_bytes()))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let slice = buf.get(off..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn get_u32_le(buf: &[u8], off: usize) -> u32 {
+    read_u32_le(buf, off).unwrap_or(0)
+}
+
+fn get_i32_le(buf: &[u8], off: usize) -> i32 {
+    read_i32_le(buf, off).unwrap_or(0)
+}
+
+fn get_u64_le(buf: &[u8], off: usize) -> u64 {
+    read_u64_le(buf, off).unwrap_or(0)
+}
+
+fn get_i64_le(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes(get_u64_le(buf, off).to_le_bytes())
+}
+
+fn put_u32_le(buf: &mut [u8], off: usize, val: u32) {
+    if let Some(end) = off.checked_add(4)
+        && let Some(dst) = buf.get_mut(off..end)
+    {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn put_i32_le(buf: &mut [u8], off: usize, val: i32) {
+    put_u32_le(buf, off, u32::from_le_bytes(val.to_le_bytes()));
+}
+
+fn put_u64_le(buf: &mut [u8], off: usize, val: u64) {
+    if let Some(end) = off.checked_add(8)
+        && let Some(dst) = buf.get_mut(off..end)
+    {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn put_i64_le(buf: &mut [u8], off: usize, val: i64) {
+    put_u64_le(buf, off, u64::from_le_bytes(val.to_le_bytes()));
+}
+
+/// Builds the exact 160-byte Switch 1 GM20B `IoctlGpuCharacteristics` payload.
+fn build_gpu_characteristics_struct() -> [u8; GPU_CHAR_STRUCT_SIZE] {
+    let mut gc = [0u8; GPU_CHAR_STRUCT_SIZE];
+    put_u32_le(&mut gc, 0x00, 0x120); // arch (NVGPU_GPU_ARCH_GM200)
+    put_u32_le(&mut gc, 0x04, 0xB); // impl (NVGPU_GPU_IMPL_GM20B)
+    put_u32_le(&mut gc, 0x08, 0xA1); // rev
+    put_u32_le(&mut gc, 0x0C, 0x1); // num_gpc
+    put_u64_le(&mut gc, 0x10, 0x4_0000); // l2_cache_size
+    put_u64_le(&mut gc, 0x18, 0x0); // on_board_video_memory_size
+    put_u32_le(&mut gc, 0x20, 0x2); // num_tpc_per_gpc
+    put_u32_le(&mut gc, 0x24, 0x20); // bus_type (AXI)
+    put_u32_le(&mut gc, 0x28, 0x2_0000); // big_page_size
+    put_u32_le(&mut gc, 0x2C, 0x2_0000); // compression_page_size
+    put_u32_le(&mut gc, 0x30, 0x1B); // pde_coverage_bit_count
+    put_u32_le(&mut gc, 0x34, 0x3_0000); // available_big_page_sizes
+    put_u32_le(&mut gc, 0x38, 0x1); // gpc_mask
+    put_u32_le(&mut gc, 0x3C, 0x503); // sm_arch_sm_version
+    put_u32_le(&mut gc, 0x40, 0x503); // sm_arch_spa_version
+    put_u32_le(&mut gc, 0x44, 0x80); // sm_arch_warp_count
+    put_u32_le(&mut gc, 0x48, 0x28); // gpu_va_bit_count
+    put_u32_le(&mut gc, 0x4C, 0x0); // reserved
+    put_u64_le(&mut gc, 0x50, 0x55); // flags
+    put_u32_le(&mut gc, 0x58, 0x902D); // twod_class
+    put_u32_le(&mut gc, 0x5C, 0xB197); // threed_class
+    put_u32_le(&mut gc, 0x60, 0xB1C0); // compute_class
+    put_u32_le(&mut gc, 0x64, 0xB06F); // gpfifo_class
+    put_u32_le(&mut gc, 0x68, 0xA140); // inline_to_memory_class
+    put_u32_le(&mut gc, 0x6C, 0xB0B5); // dma_copy_class
+    put_u32_le(&mut gc, 0x70, 0x1); // max_fbps_count
+    put_u32_le(&mut gc, 0x74, 0x0); // fbp_en_mask
+    put_u32_le(&mut gc, 0x78, 0x2); // max_ltc_per_fbp
+    put_u32_le(&mut gc, 0x7C, 0x1); // max_lts_per_ltc
+    put_u32_le(&mut gc, 0x80, 0x0); // max_tex_per_tpc
+    put_u32_le(&mut gc, 0x84, 0x1); // max_gpc_count
+    put_u32_le(&mut gc, 0x88, 0x2_1D70); // rop_l2_en_mask_0
+    put_u32_le(&mut gc, 0x8C, 0x0); // rop_l2_en_mask_1
+    put_u64_le(&mut gc, 0x90, 0x62_3032_6D67); // chipname ("gm20b")
+    put_u64_le(&mut gc, 0x98, 0x0); // gr_compbit_store_base_hw
+    gc
+}
+
+fn build_gpu_characteristics_packet() -> [u8; GPU_CHAR_PACKET_SIZE] {
+    let mut pkt = [0u8; GPU_CHAR_PACKET_SIZE];
+    put_u64_le(&mut pkt, 0x00, 0xA0);
+    put_u64_le(&mut pkt, 0x08, 0xDEAD_BEEF);
+    let gc = build_gpu_characteristics_struct();
+    if let Some(dst) = pkt.get_mut(0x10..GPU_CHAR_PACKET_SIZE) {
+        dst.copy_from_slice(&gc);
+    }
+    pkt
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "unit tests for nvdrv service and devices"
+)]
+mod tests {
+    use viberden_hw_spec::{PlatformFacts, hos_catalog};
+    use viberden_types::KernelObjectHandle;
+
+    use super::*;
+    use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+    use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::services::test_harness::{
+        BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, BUF_X1_VA, MockGuestMem, build_cmif_req,
+        make_kernel, open_direct_session, send_cmif,
+    };
+    use crate::svc::KernelState;
+
+    const BUF_A1_VA: u64 = 0x2011_0000;
+    const BUF_B1_VA: u64 = 0x2021_0000;
+
+    const fn make_ioctl(group: u8, cmd: u8, len: u16, is_in: bool, is_out: bool) -> u32 {
+        (cmd as u32)
+            | ((group as u32) << 8)
+            | (((len as u32) & 0x3FFF) << 16)
+            | (if is_in { 1u32 << 30 } else { 0 })
+            | (if is_out { 1u32 << 31 } else { 0 })
+    }
+
+    struct NvTestEnv {
+        kernel: KernelState,
+        caller: KernelObjectHandle,
+        router: IpcRouter,
+        mem: MockGuestMem,
+        session: KernelObjectHandle,
+        state: Arc<Mutex<NvDrvState>>,
+        tmem_handle: u32,
+    }
+
+    impl NvTestEnv {
+        fn new(service_name: &'static str) -> Self {
+            let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+            let mut router = IpcRouter::new().expect("router");
+            let state = Arc::new(Mutex::new(NvDrvState::new()));
+            let st_clone = Arc::clone(&state);
+            router
+                .registry_mut()
+                .register(service_name, move || {
+                    Box::new(NvDrvService::new(service_name, Arc::clone(&st_clone)))
+                })
+                .expect("register nvdrv");
+            let (_gh, session) = open_direct_session(&mut kernel, &mut router, service_name);
+            let tmem_obj = kernel.create_event_object(false).expect("tmem placeholder");
+            let tmem_handle = kernel
+                .insert_ipc_handle(tmem_obj)
+                .expect("insert tmem")
+                .raw();
+            Self {
+                kernel,
+                caller,
+                router,
+                mem: MockGuestMem::new(),
+                session,
+                state,
+                tmem_handle,
+            }
+        }
+
+        fn initialize(&mut self) -> u32 {
+            let req = build_cmif_req(
+                false,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS, self.tmem_handle],
+                &[],
+                &[],
+                &[],
+                &[],
+                3,
+                &0x0001_0000_u32.to_le_bytes(),
+            );
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"))
+        }
+
+        fn open(&mut self, path: &str) -> (i32, u32) {
+            let mut bytes = path.as_bytes().to_vec();
+            bytes.push(0);
+            self.mem.write_raw(BUF_A0_VA, &bytes);
+            let desc_a = BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: bytes.len() as u64,
+                flags: 0,
+            };
+            let req = build_cmif_req(false, &[], &[], &[desc_a], &[], &[], 0, &[]);
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let fd = i32::from_le_bytes(resp.raw_out[0..4].try_into().expect("fd"));
+            let nv_res = u32::from_le_bytes(resp.raw_out[4..8].try_into().expect("nvres"));
+            (fd, nv_res)
+        }
+
+        fn close(&mut self, fd: i32) -> u32 {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &fd.to_le_bytes());
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"))
+        }
+
+        fn ioctl1(&mut self, fd: i32, ioctl: u32, input: &[u8], out_len: usize) -> (u32, Vec<u8>) {
+            self.mem.write_raw(BUF_A0_VA, input);
+            self.mem.write_raw(BUF_B0_VA, &vec![0xAA; out_len]);
+            let a = BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: input.len() as u64,
+                flags: 0,
+            };
+            let b = BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: out_len as u64,
+                flags: 0,
+            };
+            let mut raw_in = Vec::with_capacity(8);
+            raw_in.extend_from_slice(&fd.to_le_bytes());
+            raw_in.extend_from_slice(&ioctl.to_le_bytes());
+            let req = build_cmif_req(false, &[], &[], &[a], &[b], &[], 1, &raw_in);
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
+            let out = self.mem.read_raw(BUF_B0_VA, out_len);
+            (nv_res, out)
+        }
+
+        fn ioctl2(
+            &mut self,
+            fd: i32,
+            ioctl: u32,
+            input: &[u8],
+            inline_in: &[u8],
+            out_len: usize,
+        ) -> (u32, Vec<u8>) {
+            self.mem.write_raw(BUF_A0_VA, input);
+            self.mem.write_raw(BUF_A1_VA, inline_in);
+            self.mem.write_raw(BUF_B0_VA, &vec![0xAA; out_len]);
+            let a0 = BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: input.len() as u64,
+                flags: 0,
+            };
+            let a1 = BufferDescriptorABW {
+                address: BUF_A1_VA,
+                size: inline_in.len() as u64,
+                flags: 0,
+            };
+            let b0 = BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: out_len as u64,
+                flags: 0,
+            };
+            let mut raw_in = Vec::with_capacity(8);
+            raw_in.extend_from_slice(&fd.to_le_bytes());
+            raw_in.extend_from_slice(&ioctl.to_le_bytes());
+            let req = build_cmif_req(false, &[], &[], &[a0, a1], &[b0], &[], 11, &raw_in);
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
+            let out = self.mem.read_raw(BUF_B0_VA, out_len);
+            (nv_res, out)
+        }
+
+        fn ioctl3(
+            &mut self,
+            fd: i32,
+            ioctl: u32,
+            input: &[u8],
+            out_len: usize,
+            inl_out_len: usize,
+        ) -> (u32, Vec<u8>, Vec<u8>) {
+            self.mem.write_raw(BUF_A0_VA, input);
+            self.mem.write_raw(BUF_B0_VA, &vec![0xAA; out_len]);
+            self.mem.write_raw(BUF_B1_VA, &vec![0xBB; inl_out_len]);
+            let a0 = BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: input.len() as u64,
+                flags: 0,
+            };
+            let b0 = BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: out_len as u64,
+                flags: 0,
+            };
+            let b1 = BufferDescriptorABW {
+                address: BUF_B1_VA,
+                size: inl_out_len as u64,
+                flags: 0,
+            };
+            let mut raw_in = Vec::with_capacity(8);
+            raw_in.extend_from_slice(&fd.to_le_bytes());
+            raw_in.extend_from_slice(&ioctl.to_le_bytes());
+            let req = build_cmif_req(false, &[], &[], &[a0], &[b0, b1], &[], 12, &raw_in);
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
+            let out0 = self.mem.read_raw(BUF_B0_VA, out_len);
+            let out1 = self.mem.read_raw(BUF_B1_VA, inl_out_len);
+            (nv_res, out0, out1)
+        }
+
+        fn query_event(&mut self, fd: i32, event_id: u32) -> (u32, Vec<u32>) {
+            let mut raw_in = Vec::with_capacity(8);
+            raw_in.extend_from_slice(&fd.to_le_bytes());
+            raw_in.extend_from_slice(&event_id.to_le_bytes());
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], 4, &raw_in);
+            let resp = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.session,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
+            (nv_res, resp.copy_handles)
+        }
+    }
+
+    #[test]
+    fn nvdrv_command_table_matches_hos_catalog() {
+        for cmd in NVDRV_COMMANDS {
+            assert_eq!(
+                hos_catalog::lookup_command("nvdrv::INvDrvServices", cmd.cmd_id),
+                Some(cmd.name)
+            );
+        }
+        let decoded = Ioctl::decode(make_ioctl(b'G', 0x05, 0xB0, true, true));
+        assert_eq!(decoded.group, b'G');
+        assert_eq!(decoded.cmd, 0x05);
+        assert_eq!(decoded.length, 0xB0);
+        assert!(decoded.is_in);
+        assert!(decoded.is_out);
+    }
+
+    #[test]
+    fn open_uninitialized_all_devices_prof_gpu_and_unknown() {
+        let mut env = NvTestEnv::new("nvdrv");
+        // Before Initialize -> (0, NotInitialized)
+        assert_eq!(
+            env.open("/dev/nvmap"),
+            (0, NvResult::NotInitialized.as_u32())
+        );
+
+        // Initialize requires 2 copy handles
+        let bad_init = build_cmif_req(
+            false,
+            &[PSEUDO_HANDLE_CURRENT_PROCESS],
+            &[],
+            &[],
+            &[],
+            &[],
+            3,
+            &0x1000_u32.to_le_bytes(),
+        );
+        let bad_resp = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.session,
+            &mut env.mem,
+            &bad_init,
+        );
+        assert_eq!(bad_resp.result, ResultCode::KERNEL_INVALID_ARGUMENT);
+
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+
+        // /dev/nvhost-prof-gpu -> (0, NotSupported)
+        assert_eq!(
+            env.open("/dev/nvhost-prof-gpu"),
+            (0, NvResult::NotSupported.as_u32())
+        );
+
+        // Unknown -> (-1, FileOperationFailed)
+        assert_eq!(
+            env.open("/dev/nonexistent"),
+            (INVALID_NVDRV_FD, NvResult::FileOperationFailed.as_u32())
+        );
+
+        // Open all 5 valid devices
+        let mut fds = Vec::new();
+        for dev in [
+            "/dev/nvmap",
+            "/dev/nvhost-ctrl",
+            "/dev/nvhost-ctrl-gpu",
+            "/dev/nvhost-as-gpu",
+            "/dev/nvhost-gpu",
+        ] {
+            let (fd, res) = env.open(dev);
+            assert_eq!(res, NvResult::Success.as_u32(), "failed to open {dev}");
+            assert!(fd > 0);
+            fds.push(fd);
+        }
+        assert_eq!(env.state.lock().expect("lock").open_fd_count(), 5);
+
+        for fd in fds {
+            assert_eq!(env.close(fd), NvResult::Success.as_u32());
+        }
+        assert_eq!(env.state.lock().expect("lock").open_fd_count(), 0);
+    }
+
+    #[test]
+    fn nvmap_full_lifecycle() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, res) = env.open("/dev/nvmap");
+        assert_eq!(res, NvResult::Success.as_u32());
+
+        // Create handle (orig_size = 0x1234 -> aligned to 0x2000)
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, 0x1234);
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let handle = get_u32_le(&out, 4);
+        assert_eq!(handle, 1);
+
+        // GetId
+        let mut get_id_in = [0u8; 8];
+        put_u32_le(&mut get_id_in, 4, handle);
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x0E, 8, true, true), &get_id_in, 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 0), handle);
+
+        // GetId missing -> AccessDenied; handle 0 -> BadValue
+        put_u32_le(&mut get_id_in, 4, 999);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x0E, 8, true, true), &get_id_in, 8);
+        assert_eq!(res, NvResult::AccessDenied.as_u32());
+        put_u32_le(&mut get_id_in, 4, 0);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x0E, 8, true, true), &get_id_in, 8);
+        assert_eq!(res, NvResult::BadValue.as_u32());
+
+        // Alloc with invalid non-power-of-2 align -> BadValue
+        let mut alloc_in = [0u8; 32];
+        put_u32_le(&mut alloc_in, 0, handle);
+        put_u32_le(&mut alloc_in, 8, 1); // uncached flag
+        put_u32_le(&mut alloc_in, 12, 3000);
+        alloc_in[16] = 0xFE;
+        put_u64_le(&mut alloc_in, 24, 0x8000_0000);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x04, 32, true, true), &alloc_in, 32);
+        assert_eq!(res, NvResult::BadValue.as_u32());
+
+        // Alloc with align 0x100 -> clamped to 0x1000
+        put_u32_le(&mut alloc_in, 12, 0x100);
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x04, 32, true, true), &alloc_in, 32);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 12), 0x1000);
+
+        // Duplicate alloc -> InsufficientMemory
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x04, 32, true, true), &alloc_in, 32);
+        assert_eq!(res, NvResult::InsufficientMemory.as_u32());
+
+        // Param queries (1..=6 + invalid 7)
+        for (param, expected) in [
+            (1u32, 0x1234u32),
+            (2, 0x1000),
+            (3, u32::from_ne_bytes((-22_i32).to_ne_bytes())),
+            (4, 0x4000_0000),
+            (5, 0xFE),
+            (6, 0),
+        ] {
+            let mut p_in = [0u8; 12];
+            put_u32_le(&mut p_in, 0, handle);
+            put_u32_le(&mut p_in, 4, param);
+            let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x09, 12, true, true), &p_in, 12);
+            assert_eq!(res, NvResult::Success.as_u32());
+            assert_eq!(get_u32_le(&out, 8), expected);
+        }
+        let mut p_bad = [0u8; 12];
+        put_u32_le(&mut p_bad, 0, handle);
+        put_u32_le(&mut p_bad, 4, 7);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x09, 12, true, true), &p_bad, 12);
+        assert_eq!(res, NvResult::BadValue.as_u32());
+
+        // FromId duplicates handle (dups: 1 -> 2)
+        let mut from_in = [0u8; 8];
+        put_u32_le(&mut from_in, 0, handle);
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x03, 8, true, true), &from_in, 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 4), handle);
+
+        // First Free decrements dups (2 -> 1), handle still live
+        let mut free_in = [0u8; 24];
+        put_u32_le(&mut free_in, 0, handle);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x01, 0x05, 24, true, true), &free_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(env.state.lock().expect("lock").nvmap().len(), 1);
+
+        // Second Free drops dups to 0, removes handle and writes freed info
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x01, 0x05, 24, true, true), &free_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&out, 8), 0x8000_0000);
+        assert_eq!(get_u32_le(&out, 16), 0x2000);
+        assert_eq!(get_u32_le(&out, 20), 1);
+        assert!(env.state.lock().expect("lock").nvmap().is_empty());
+    }
+
+    #[test]
+    fn nvhost_ctrl_config_events_and_wait() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, res) = env.open("/dev/nvhost-ctrl");
+        assert_eq!(res, NvResult::Success.as_u32());
+
+        // NvOsGetConfigU32 -> ConfigVarNotFound
+        let cfg_in = [0u8; 387];
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x00, 0x1B, 387, true, true), &cfg_in, 387);
+        assert_eq!(res, NvResult::ConfigVarNotFound.as_u32());
+
+        // Register / Unregister / UnregisterBatch
+        let ev_in = 5u32.to_le_bytes();
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x00, 0x1F, 4, true, false), &ev_in, 4);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x00, 0x20, 4, true, false), &ev_in, 4);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let (res, _) = env.ioctl1(
+            fd,
+            make_ioctl(0x00, 0x21, 8, true, false),
+            &0xFFu64.to_le_bytes(),
+            8,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+
+        // EventWait valid syncpoint -> Success; out-of-range -> BadParameter
+        let mut wait_in = [0u8; 16];
+        put_i32_le(&mut wait_in, 0, 1);
+        put_u32_le(&mut wait_in, 4, 0);
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x00, 0x1D, 16, true, true), &wait_in, 16);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 12), 0);
+
+        put_i32_le(&mut wait_in, 0, 192);
+        let (res, _) = env.ioctl1(fd, make_ioctl(0x00, 0x1E, 16, true, true), &wait_in, 16);
+        assert_eq!(res, NvResult::BadParameter.as_u32());
+
+        // QueryEvent valid (< 64) returns signaled KEvent; 64 -> BadParameter
+        let (res, handles) = env.query_event(fd, 0);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(handles.len(), 1);
+        let (res, handles) = env.query_event(fd, 64);
+        assert_eq!(res, NvResult::BadParameter.as_u32());
+        assert_eq!(handles, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn nvhost_ctrl_gpu_characteristics_tpc_zcull_zbc_time_and_events() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, res) = env.open("/dev/nvhost-ctrl-gpu");
+        assert_eq!(res, NvResult::Success.as_u32());
+
+        // GetCharacteristics Ioctl1 & Ioctl3
+        let (res, out1) = env.ioctl1(
+            fd,
+            make_ioctl(b'G', 0x05, 176, true, true),
+            &[0u8; 176],
+            176,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&out1, 0), 0xA0);
+        assert_eq!(get_u64_le(&out1, 8), 0xDEAD_BEEF);
+        assert_eq!(get_u32_le(&out1, 0x10), 0x120); // arch
+        assert_eq!(get_u32_le(&out1, 0x10 + 0x5C), 0xB197); // threed_class
+        assert_eq!(get_u64_le(&out1, 0x10 + 0x90), 0x62_3032_6D67); // gm20b
+
+        let (res, out3, inl3) = env.ioctl3(
+            fd,
+            make_ioctl(b'G', 0x05, 176, true, true),
+            &[0u8; 176],
+            176,
+            160,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(&out3[0x10..0xB0], inl3.as_slice());
+
+        // GetTPCMasks Ioctl1 & Ioctl3
+        let mut tpc_in = [0u8; 24];
+        put_u32_le(&mut tpc_in, 0, 4);
+        let (res, out1) = env.ioctl1(fd, make_ioctl(b'G', 0x06, 24, true, true), &tpc_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out1, 16), 3);
+
+        let (res, out3, inl3) =
+            env.ioctl3(fd, make_ioctl(b'G', 0x06, 24, true, true), &tpc_in, 24, 4);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out3, 16), 3);
+        assert_eq!(get_u32_le(&inl3, 0), 3);
+
+        // ZCullGetCtxSize & ZCullGetInfo
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x01, 4, false, true), &[], 4);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 0), 1);
+
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x02, 40, false, true), &[], 40);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 8), 0x400);
+        assert_eq!(get_u32_le(&out, 36), 0x10);
+
+        // ZBCSetTable & ZBCQueryTable (color dedup + depth + invalid)
+        let mut zbc_set = [0u8; 44];
+        put_u32_le(&mut zbc_set, 0, 0x3F80_0000);
+        put_u32_le(&mut zbc_set, 36, 0x28);
+        put_u32_le(&mut zbc_set, 40, 1); // color
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x03, 44, true, false), &zbc_set, 44)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x03, 44, true, false), &zbc_set, 44)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let mut zbc_q = [0u8; 52];
+        put_u32_le(&mut zbc_q, 44, 1);
+        put_u32_le(&mut zbc_q, 48, 0);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x04, 52, true, true), &zbc_q, 52);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 0), 0x3F80_0000);
+        assert_eq!(get_u32_le(&out, 36), 2); // deduplicated ref_cnt
+        assert_eq!(get_u32_le(&out, 48), 1); // table len
+
+        put_u32_le(&mut zbc_set, 40, 0);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x03, 44, true, false), &zbc_set, 44)
+                .0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // GetActiveSlotMask, PmuGetGpuLoad, FlushL2
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x14, 8, false, true), &[], 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!((get_u32_le(&out, 0), get_u32_le(&out, 4)), (7, 1));
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x15, 4, false, true), &[], 4);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 0), 100);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x07, 8, true, false), &[1u8; 8], 8)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // GetGpuTime determinism from system_tick
+        let _ = env.kernel.advance_ticks(19_200_000);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x1C, 16, false, true), &[], 16);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&out, 0), 1_000_000_000);
+
+        // QueryEvent 1 & 2 succeed; 3 fails
+        assert_eq!(env.query_event(fd, 1).0, NvResult::Success.as_u32());
+        assert_eq!(env.query_event(fd, 2).0, NvResult::Success.as_u32());
+        assert_eq!(env.query_event(fd, 3).0, NvResult::BadParameter.as_u32());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end AS lifecycle test covering AllocAsEx, BindChannel, GetVARegions, MapBufferEx, Remap, and FreeSpace"
+    )]
+    fn nvhost_as_gpu_alloc_map_unmap_free_remap_and_bind() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+
+        // Create + alloc nvmap handle (0x20000 bytes, 0x20000 align)
+        let mut c_in = [0u8; 8];
+        put_u32_le(&mut c_in, 0, 0x2_0000);
+        let (_, c_out) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &c_in, 8);
+        let h_big = get_u32_le(&c_out, 4);
+        let mut a_in = [0u8; 32];
+        put_u32_le(&mut a_in, 0, h_big);
+        put_u32_le(&mut a_in, 12, 0x2_0000);
+        put_u64_le(&mut a_in, 24, 0x9000_0000);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x04, 32, true, true), &a_in, 32)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // AllocAsEx (default big_page_size = 0x20000)
+        let as_ex_in = [0u8; 40];
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, true), &as_ex_in, 40)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        // Duplicate AllocAsEx -> InvalidState
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, true), &as_ex_in, 40)
+                .0,
+            NvResult::InvalidState.as_u32()
+        );
+
+        // BindChannel
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &gpu_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &nvmap_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // GetVARegions Ioctl1 & Ioctl3
+        let (res, out1) = env.ioctl1(
+            as_fd,
+            make_ioctl(b'A', 0x08, 64, true, true),
+            &[0u8; 64],
+            64,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out1, 8), 48);
+        assert_eq!(get_u32_le(&out1, 24), 0x1000);
+        assert_eq!(get_u32_le(&out1, 48), 0x2_0000);
+
+        let (res, out3, inl3) = env.ioctl3(
+            as_fd,
+            make_ioctl(b'A', 0x08, 64, true, true),
+            &[0u8; 64],
+            64,
+            48,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(&out3[16..64], inl3.as_slice());
+
+        // Auto MapBufferEx + UnmapBuffer
+        let mut map_in = [0u8; 40];
+        put_u32_le(&mut map_in, 8, h_big);
+        let (res, out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x06, 40, true, true), &map_in, 40);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let auto_va = get_i64_le(&out, 32);
+        assert!(auto_va >= (1i64 << 34));
+
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x05, 8, true, true),
+                &auto_va.to_le_bytes(),
+                8
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        // AllocateSpace (sparse big pages) + MapBufferEx (Fixed) + Remap + FreeSpace
+        let mut sp_in = [0u8; 24];
+        put_u32_le(&mut sp_in, 0, 4); // 4 big pages
+        put_u32_le(&mut sp_in, 4, 0x2_0000);
+        put_u32_le(&mut sp_in, 8, MAPPING_FLAG_SPARSE);
+        let (res, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let reserved_va = get_u64_le(&sp_out, 16);
+
+        let mut fixed_map = [0u8; 40];
+        put_u32_le(&mut fixed_map, 0, MAPPING_FLAG_FIXED);
+        put_u32_le(&mut fixed_map, 8, h_big);
+        put_i64_le(&mut fixed_map, 32, i64::try_from(reserved_va).expect("i64"));
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x06, 40, true, true),
+                &fixed_map,
+                40
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        // Remap (0x14) into sparse big-page reservation
+        let mut remap_entry = [0u8; 20];
+        put_u32_le(&mut remap_entry, 4, h_big);
+        put_u32_le(&mut remap_entry, 12, (reserved_va >> 17) as u32);
+        put_u32_le(&mut remap_entry, 16, 1);
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x14, 20, true, false),
+                &remap_entry,
+                0
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        // GetSyncpointShimInfo -> NotSupported
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x0B, 16, true, true),
+                &[0u8; 16],
+                16
+            )
+            .0,
+            NvResult::NotSupported.as_u32()
+        );
+
+        // FreeSpace
+        let mut free_sp = [0u8; 16];
+        put_u64_le(&mut free_sp, 0, reserved_va);
+        put_u32_le(&mut free_sp, 8, 4);
+        put_u32_le(&mut free_sp, 12, 0x2_0000);
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x03, 16, true, true), &free_sp, 16)
+                .0,
+            NvResult::Success.as_u32()
+        );
+    }
+
+    #[test]
+    fn nvhost_gpu_gpfifo_obj_ctx_submit_client_data_and_is_out_gating() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvhost-gpu");
+
+        // AllocGpfifoEx2
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1A, 32, true, true), &[0u8; 32], 32);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let syncpt_id = get_i32_le(&out, 12);
+        assert!(syncpt_id > 0);
+        assert_eq!(get_u32_le(&out, 16), 0);
+
+        // Duplicate AllocGpfifoEx -> AlreadyAllocated
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x18, 32, true, true), &[0u8; 32], 32)
+                .0,
+            NvResult::AlreadyAllocated.as_u32()
+        );
+
+        // AllocObjCtx (Maxwell 3D = 0xB197) + duplicate + invalid
+        let mut obj_in = [0u8; 16];
+        put_u32_le(&mut obj_in, 0, 0xB197);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x09, 16, true, true), &obj_in, 16);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&out, 8), 1);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x09, 16, true, true), &obj_in, 16)
+                .0,
+            NvResult::AlreadyAllocated.as_u32()
+        );
+        put_u32_le(&mut obj_in, 0, 0x1234);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x09, 16, true, true), &obj_in, 16)
+                .0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // SubmitGpfifo via Ioctl1 (kickoff 0x1B) and Ioctl2 (inline 0x1B)
+        let mut sub_in = [0u8; 24];
+        put_u32_le(&mut sub_in, 8, 1);
+        put_u32_le(&mut sub_in, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_i32_le(&out, 16), syncpt_id);
+        assert_eq!(get_u32_le(&out, 20), 2);
+
+        let inline_entries = 0xDEAD_BEEF_CAFE_BABE_u64.to_le_bytes();
+        let (res, out) = env.ioctl2(
+            fd,
+            make_ioctl(b'H', 0x1B, 24, true, true),
+            &sub_in,
+            &inline_entries,
+            24,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_i32_le(&out, 16), syncpt_id);
+        assert_eq!(get_u32_le(&out, 20), 4);
+
+        // SetClientData & GetClientData
+        let data = 0x1122_3344_5566_7788_u64.to_le_bytes();
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x14, 8, true, false), &data, 8)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x15, 8, false, true), &[], 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&out, 0), 0x1122_3344_5566_7788);
+
+        // Verify is_out == false does NOT overwrite guest output buffer!
+        let (res, untouched) = env.ioctl1(fd, make_ioctl(b'G', 0x15, 8, false, false), &[], 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(untouched, vec![0xAA; 8]);
+
+        // SetChannelPriority & ChannelSetTimeslice
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x0D, 4, true, false),
+                &0x64u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x0D, 4, true, false),
+                &0x99u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::BadParameter.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x1D, 4, true, false),
+                &2000u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+    }
+
+    #[test]
+    fn autoselect_x_and_c_buffers_and_on_close_cleanup_zero_leaks() {
+        let mut env = NvTestEnv::new("nvdrv:a");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+
+        // Open /dev/nvhost-ctrl-gpu using X buffer instead of A buffer
+        let path = b"/dev/nvhost-ctrl-gpu\0";
+        env.mem.write_raw(BUF_X0_VA, path);
+        let x0 = BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: path.len() as u16,
+            counter: 0,
+        };
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 0, &[]);
+        let resp = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.session,
+            &mut env.mem,
+            &req,
+        );
+        let ctrl_gpu_fd = i32::from_le_bytes(resp.raw_out[0..4].try_into().expect("fd"));
+        assert!(ctrl_gpu_fd > 0);
+
+        // Call ZCullGetCtxSize using C output buffer instead of B buffer
+        env.mem.write_raw(BUF_C0_VA, &[0u8; 4]);
+        let c0 = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 4,
+        };
+        let mut raw_in = Vec::with_capacity(8);
+        raw_in.extend_from_slice(&ctrl_gpu_fd.to_le_bytes());
+        raw_in.extend_from_slice(&make_ioctl(b'G', 0x01, 4, false, true).to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[c0], 1, &raw_in);
+        let resp = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.session,
+            &mut env.mem,
+            &req,
+        );
+        assert_eq!(
+            u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("res")),
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(get_u32_le(&env.mem.read_raw(BUF_C0_VA, 4), 0), 1);
+
+        // Open /dev/nvhost-gpu and query events (creating owned KEvents + channel syncpoint)
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+        let (res, h1) = env.query_event(ctrl_gpu_fd, 1);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let (res, h2) = env.query_event(gpu_fd, 1);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .syncpoints()
+                .allocated_count(),
+            1
+        );
+
+        // Close guest copies of events, then close session -> on_close releases all service refs & fds
+        for h in h1.into_iter().chain(h2) {
+            let _ = env.kernel.dispatch_svc(
+                env.caller,
+                crate::svc::SvcRequest::CloseHandle { handle: h },
+                None,
+            );
+        }
+        let baseline_objects = env.kernel.objects().len();
+        env.router.reclaim_session(&mut env.kernel, env.session);
+        assert_eq!(env.state.lock().expect("lock").open_fd_count(), 0);
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .syncpoints()
+                .allocated_count(),
+            0
+        );
+        // Both owned KEvents must be fully reclaimed (objects count decreased by 2)
+        assert_eq!(env.kernel.objects().len(), baseline_objects - 2);
+        let _ = BUF_X1_VA;
+    }
+}

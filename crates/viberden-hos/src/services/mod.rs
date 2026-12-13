@@ -6,6 +6,7 @@
 pub mod applet;
 pub mod fsp_srv;
 pub mod hid;
+pub mod nvdrv;
 pub mod sd_fs;
 pub mod set;
 pub mod stubs;

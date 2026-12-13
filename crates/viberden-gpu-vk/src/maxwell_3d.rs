@@ -83,6 +83,7 @@ impl AsyncPipelineCompileMode {
 pub enum Maxwell3dTopology {
     PointList,
     LineList,
+    LineStrip,
     TriangleList,
     TriangleStrip,
 }
@@ -93,6 +94,7 @@ impl Maxwell3dTopology {
         match raw {
             0x1 => Ok(Self::PointList),
             0x2 => Ok(Self::LineList),
+            0x3 => Ok(Self::LineStrip),
             0x4 => Ok(Self::TriangleList),
             0x5 => Ok(Self::TriangleStrip),
             _ => Err(E::UnsupportedPacket("unsupported_maxwell_topology")),
@@ -103,6 +105,7 @@ impl Maxwell3dTopology {
         match self {
             Self::PointList => vk::PrimitiveTopology::POINT_LIST,
             Self::LineList => vk::PrimitiveTopology::LINE_LIST,
+            Self::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
             Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
             Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
         }
@@ -112,6 +115,7 @@ impl Maxwell3dTopology {
 /// Vertex attribute formats supported by Maxwell 3D `ALD` generic inputs (`vec4<f32>` in SPIR-V).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Maxwell3dVertexFormat {
+    Float1,
     Float2,
     Float3,
     Float4,
@@ -122,6 +126,7 @@ impl Maxwell3dVertexFormat {
     #[must_use]
     pub const fn byte_size(self) -> u32 {
         match self {
+            Self::Float1 => 4,
             Self::Float2 => 8,
             Self::Float3 => 12,
             Self::Float4 => 16,
@@ -130,6 +135,7 @@ impl Maxwell3dVertexFormat {
 
     pub(crate) const fn to_vk(self) -> vk::Format {
         match self {
+            Self::Float1 => vk::Format::R32_SFLOAT,
             Self::Float2 => vk::Format::R32G32_SFLOAT,
             Self::Float3 => vk::Format::R32G32B32_SFLOAT,
             Self::Float4 => vk::Format::R32G32B32A32_SFLOAT,

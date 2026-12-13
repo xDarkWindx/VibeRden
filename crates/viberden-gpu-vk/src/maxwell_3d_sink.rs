@@ -1,0 +1,3348 @@
+#![forbid(unsafe_code)]
+
+//! Safe `Send` [`Maxwell3dDrawSink`] bridging pure Layer 1 [`viberden_gpu_core::MaxwellChannelExecutor`]
+//! to a lazily spawned single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread
+//! (`docs/architecture.md` §3, §8.1, §8.3).
+//!
+//! This module contains zero `unsafe` code; all Vulkan FFI stays isolated on the dedicated owner
+//! thread inside [`Maxwell3dVkSession`].
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
+
+use viberden_gpu_core::PixelFormat;
+use viberden_gpu_core::maxwell::{
+    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, GpuExecError,
+    GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewportSnapshot,
+    block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
+};
+use viberden_hw_spec::maxwell::{
+    ComponentType, TextureFilter, TextureFormat, TextureHandle, TextureType, TicDescriptor,
+    TicHeaderVersion, TscDescriptor, WrapMode,
+};
+use viberden_policy::PolicySet;
+use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
+use viberden_shader::{
+    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderStage,
+    Texture2dBinding, TranslateConfig, texture_2d_descriptor_binding, translate_maxwell_to_spirv,
+};
+use viberden_types::{ByteLen, GpuVAddr};
+
+use crate::maxwell_3d::{
+    Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig,
+    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout,
+    Maxwell3dViewport, Maxwell3dVkSession,
+};
+use crate::maxwell_3d_state::{
+    BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
+    Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+};
+use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
+
+/// Maximum Maxwell SASS code bytes fetched after the 80-byte SPH header (`64 KiB`).
+pub const MAX_SHADER_CODE_BYTES: u32 = 0x0001_0000;
+
+/// Maxwell `DepthFormat::Z32_FLOAT` raw code (`maxwell_3d.h`).
+const MAXWELL_ZETA_Z32_FLOAT: u32 = 0x0A;
+/// Maxwell 3D `BIND_GROUPS` index for the Vertex stage.
+const BIND_GROUP_STAGE_VERTEX: usize = 0;
+/// Maxwell 3D `BIND_GROUPS` index for the Fragment stage.
+const BIND_GROUP_STAGE_FRAGMENT: usize = 4;
+/// Size of one Maxwell SASS bundle in bytes (1 scheduler word + 3 instruction words).
+const SASS_BUNDLE_BYTES: u32 = 32;
+/// Size of one Maxwell TIC or TSC descriptor in bytes (8 `u32` words).
+const DESCRIPTOR_BYTES: u64 = 32;
+/// Byte length of the Maxwell SPH header as `u64`.
+const SPH_HEADER_BYTES_U64: u64 = 80;
+
+/// Configuration for [`VkMaxwell3dSink`].
+#[derive(Debug, Clone)]
+pub struct VkMaxwell3dSinkConfig {
+    /// Immutable policy snapshot used for shader translation and pipeline compilation.
+    pub policies: PolicySet,
+    /// Require `VK_LAYER_KHRONOS_validation` on the dedicated Vulkan owner thread.
+    pub validation: bool,
+    /// Constant buffer slot index holding bindless 32-bit `TextureHandle` words (default: `0`).
+    pub tex_cb_index: u32,
+}
+
+impl Default for VkMaxwell3dSinkConfig {
+    fn default() -> Self {
+        Self {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: false,
+            tex_cb_index: 0,
+        }
+    }
+}
+
+/// Decoded guest 2D texture ready for upload into [`Maxwell3dVkSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTexture2d {
+    pub stage: ShaderStage,
+    pub slot: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: Vec<u8>,
+    pub sampler: Maxwell3dSamplerConfig,
+}
+
+/// Maps a raw Maxwell `RenderTargetFormat` code to [`PixelFormat`], failing closed on unknown codes.
+pub const fn map_maxwell_rt_format(raw: u32) -> Result<PixelFormat, GpuExecError> {
+    match raw {
+        0xD5 => Ok(PixelFormat::Rgba8Unorm),
+        0xCF => Ok(PixelFormat::Bgra8Unorm),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_rt_format",
+        }),
+    }
+}
+
+/// Maps a raw Maxwell `PrimitiveTopology` code (`maxwell_3d.h:896-903`) to [`Maxwell3dTopology`].
+pub const fn map_maxwell_topology(raw: u32) -> Result<Maxwell3dTopology, GpuExecError> {
+    match raw {
+        0 => Ok(Maxwell3dTopology::PointList),
+        1 => Ok(Maxwell3dTopology::LineList),
+        3 => Ok(Maxwell3dTopology::LineStrip),
+        4 => Ok(Maxwell3dTopology::TriangleList),
+        5 => Ok(Maxwell3dTopology::TriangleStrip),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_topology",
+        }),
+    }
+}
+
+/// Maps a raw Maxwell `ComparisonOp` code (D3D `1..=8` or GL `0x200..=0x207`, `maxwell_3d.h:963-980`).
+pub const fn map_maxwell_compare_op(raw: u32) -> Result<CompareOp, GpuExecError> {
+    match raw {
+        1 | 0x200 => Ok(CompareOp::Never),
+        2 | 0x201 => Ok(CompareOp::Less),
+        3 | 0x202 => Ok(CompareOp::Equal),
+        4 | 0x203 => Ok(CompareOp::LessOrEqual),
+        5 | 0x204 => Ok(CompareOp::Greater),
+        6 | 0x205 => Ok(CompareOp::NotEqual),
+        7 | 0x206 => Ok(CompareOp::GreaterOrEqual),
+        8 | 0x207 => Ok(CompareOp::Always),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_compare_op",
+        }),
+    }
+}
+
+/// Maps a raw Maxwell `Blend::Equation` code (D3D `1..=5` or GL `0x8006..=0x800B`, `maxwell_3d.h:1016-1028`).
+pub const fn map_maxwell_blend_op(raw: u32) -> Result<BlendOp, GpuExecError> {
+    match raw {
+        1 | 0x8006 => Ok(BlendOp::Add),
+        2 | 0x800A => Ok(BlendOp::Subtract),
+        3 | 0x800B => Ok(BlendOp::ReverseSubtract),
+        4 | 0x8007 => Ok(BlendOp::Min),
+        5 | 0x8008 => Ok(BlendOp::Max),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_blend_op",
+        }),
+    }
+}
+
+/// Maps a raw Maxwell `Blend::Factor` code (D3D `0x1..=0xA` or GL `0x4000..=0x4307`, `maxwell_3d.h:1030-1065`).
+pub const fn map_maxwell_blend_factor(raw: u32) -> Result<BlendFactor, GpuExecError> {
+    match raw {
+        0x1 | 0x4000 => Ok(BlendFactor::Zero),
+        0x2 | 0x4001 => Ok(BlendFactor::One),
+        0x3 | 0x4300 => Ok(BlendFactor::SrcColor),
+        0x4 | 0x4301 => Ok(BlendFactor::OneMinusSrcColor),
+        0x5 | 0x4302 => Ok(BlendFactor::SrcAlpha),
+        0x6 | 0x4303 => Ok(BlendFactor::OneMinusSrcAlpha),
+        0x7 | 0x4304 => Ok(BlendFactor::DstAlpha),
+        0x8 | 0x4305 => Ok(BlendFactor::OneMinusDstAlpha),
+        0x9 | 0x4306 => Ok(BlendFactor::DstColor),
+        0xA | 0x4307 => Ok(BlendFactor::OneMinusDstColor),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_blend_factor",
+        }),
+    }
+}
+
+/// Translates active Maxwell vertex streams and attributes (`maxwell_3d.h:580-619`) into a
+/// single-binding [`Maxwell3dVertexLayout`], failing closed on multi-stream, constant, or
+/// unsupported attribute encodings.
+pub fn map_maxwell_vertex_layout(
+    vertex_streams: &[Maxwell3dVertexStream],
+    vertex_attribs: &[Maxwell3dVertexAttrib],
+) -> Result<Maxwell3dVertexLayout, GpuExecError> {
+    if vertex_attribs.is_empty() {
+        return Ok(Maxwell3dVertexLayout {
+            stride: 0,
+            attributes: Vec::new(),
+        });
+    }
+    let stream0 =
+        vertex_streams
+            .iter()
+            .find(|s| s.index == 0)
+            .ok_or(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_vertex_stream",
+            })?;
+    let mut attributes = Vec::with_capacity(vertex_attribs.len());
+    for attr in vertex_attribs {
+        if attr.stream != 0 || attr.constant || attr.bgra {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_vertex_attrib",
+            });
+        }
+        let format = match (attr.format, attr.size) {
+            (7, 0x12) => Maxwell3dVertexFormat::Float1,
+            (7, 0x04) => Maxwell3dVertexFormat::Float2,
+            (7, 0x02) => Maxwell3dVertexFormat::Float3,
+            (7, 0x01) => Maxwell3dVertexFormat::Float4,
+            _ => {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_format",
+                });
+            }
+        };
+        attributes.push(Maxwell3dVertexAttribute {
+            location: u32::from(attr.location),
+            format,
+            offset: u32::from(attr.offset),
+        });
+    }
+    Ok(Maxwell3dVertexLayout {
+        stride: u32::from(stream0.stride),
+        attributes,
+    })
+}
+
+/// Translates a Maxwell viewport transform + clip snapshot into [`Maxwell3dViewport`], failing
+/// closed on non-finite values, non-positive scales, or out-of-range depths.
+pub fn map_maxwell_viewport(
+    vp: &Maxwell3dViewportSnapshot,
+) -> Result<Maxwell3dViewport, GpuExecError> {
+    let sx = vp.scale[0];
+    let sy = vp.scale[1];
+    let tx = vp.translate[0];
+    let ty = vp.translate[1];
+    let min_depth = f32::from_bits(vp.clip.depth_near_bits);
+    let max_depth = f32::from_bits(vp.clip.depth_far_bits);
+    if sx <= 0.0
+        || sy <= 0.0
+        || !(0.0..=1.0).contains(&min_depth)
+        || !(0.0..=1.0).contains(&max_depth)
+    {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
+    }
+    let x = tx - sx;
+    let y = ty - sy;
+    let width = 2.0 * sx;
+    let height = 2.0 * sy;
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
+    }
+    Ok(Maxwell3dViewport {
+        x,
+        y,
+        width,
+        height,
+        min_depth,
+        max_depth,
+    })
+}
+
+fn forward_bra_target(word_offset: u32, raw: u64) -> Option<u32> {
+    let raw_off = u32::try_from((raw >> 20) & 0x00FF_FFFF).ok()?;
+    let signed_off = if (raw_off & 0x0080_0000) != 0 {
+        i64::from(raw_off).saturating_sub(0x0100_0000)
+    } else {
+        i64::from(raw_off)
+    };
+    let next_pc = i64::from(word_offset).saturating_add(8);
+    let target = next_pc.saturating_add(signed_off);
+    if target > i64::from(word_offset) {
+        u32::try_from(target).ok()
+    } else {
+        None
+    }
+}
+
+/// Fetches an 80-byte Maxwell SPH header followed by 32-byte SASS bundles from `bus` up to
+/// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward `BRA`
+/// targets (or if the next bundle is unmapped after a valid `EXIT` was seen).
+pub fn fetch_maxwell_shader_bytecode(
+    gpu_va: GpuVAddr,
+    expected_stage: ShaderStage,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    if gpu_va.get() == 0 {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(SPH_HEADER_BYTES_U64),
+        });
+    }
+    let mut header_bytes = [0u8; MAXWELL_HEADER_BYTES];
+    bus.read_gpu(gpu_va, &mut header_bytes)?;
+    let header = MaxwellHeader::parse(&header_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_shader_header"))?;
+    if header.stage != expected_stage {
+        return Err(GpuExecError::InvalidSurface(
+            "maxwell3d_shader_stage_mismatch",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(MAXWELL_HEADER_BYTES.saturating_add(256));
+    out.extend_from_slice(&header_bytes);
+
+    let mut code_off: u32 = 0;
+    let mut max_bra_target: u32 = 0;
+    let mut saw_exit = false;
+    let mut reached_final_exit = false;
+
+    while code_off < MAX_SHADER_CODE_BYTES {
+        let bundle_va = gpu_va
+            .get()
+            .checked_add(SPH_HEADER_BYTES_U64)
+            .and_then(|v| v.checked_add(u64::from(code_off)))
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
+            })?;
+        let mut bundle = [0u8; 32];
+        match bus.read_gpu(GpuVAddr::new(bundle_va), &mut bundle) {
+            Ok(()) => {}
+            Err(GpuExecError::UnmappedGpuVa { .. }) if saw_exit => break,
+            Err(e) => return Err(e),
+        }
+        out.extend_from_slice(&bundle);
+
+        for slot_idx in 0u32..3u32 {
+            let slot_byte = slot_idx.saturating_add(1).saturating_mul(8);
+            let word_off = code_off.saturating_add(slot_byte);
+            let start = usize::try_from(slot_byte).unwrap_or(8);
+            let end = start.saturating_add(8);
+            let word_slice = bundle
+                .get(start..end)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
+            let raw_arr: [u8; 8] = word_slice
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
+            let raw = u64::from_le_bytes(raw_arr);
+            if let Ok(insn) = decode_instruction(word_off, raw) {
+                if insn.opcode == MaxwellOpcode::Bra
+                    && !insn.pred.is_always_false()
+                    && let Some(target) = forward_bra_target(word_off, raw)
+                {
+                    max_bra_target = max_bra_target.max(target);
+                }
+                if insn.opcode == MaxwellOpcode::Exit
+                    && insn.pred.is_always_true()
+                    && (raw & 0x1F) == 0x0F
+                {
+                    saw_exit = true;
+                    if word_off >= max_bra_target {
+                        reached_final_exit = true;
+                    }
+                }
+            }
+        }
+
+        if reached_final_exit {
+            break;
+        }
+        code_off = code_off.saturating_add(SASS_BUNDLE_BYTES);
+    }
+
+    if !saw_exit {
+        return Err(GpuExecError::InvalidSurface(
+            "maxwell3d_shader_missing_exit",
+        ));
+    }
+    Ok(out)
+}
+
+fn map_tsc_filter(filter: TextureFilter) -> Maxwell3dFilter {
+    match filter {
+        TextureFilter::Nearest => Maxwell3dFilter::Nearest,
+        TextureFilter::Linear => Maxwell3dFilter::Linear,
+    }
+}
+
+fn map_tsc_wrap(mode: WrapMode) -> Result<Maxwell3dAddressMode, GpuExecError> {
+    match mode {
+        WrapMode::Wrap => Ok(Maxwell3dAddressMode::Repeat),
+        WrapMode::Mirror => Ok(Maxwell3dAddressMode::MirroredRepeat),
+        WrapMode::ClampToEdge => Ok(Maxwell3dAddressMode::ClampToEdge),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tsc_wrap_mode",
+        }),
+    }
+}
+
+fn read_descriptor_words(
+    pool: Maxwell3dDescriptorPool,
+    index: u32,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<[u32; 8], GpuExecError> {
+    if pool.address.get() == 0 || index > pool.limit {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_descriptor_oob"));
+    }
+    let byte_off = u64::from(index)
+        .checked_mul(DESCRIPTOR_BYTES)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_descriptor_oob"))?;
+    let desc_va = pool
+        .address
+        .get()
+        .checked_add(byte_off)
+        .ok_or(GpuExecError::UnmappedGpuVa {
+            gpu_va: pool.address,
+            len: ByteLen::new(DESCRIPTOR_BYTES),
+        })?;
+    let mut raw = [0u8; 32];
+    bus.read_gpu(GpuVAddr::new(desc_va), &mut raw)?;
+    let mut words = [0u32; 8];
+    for (dst, chunk) in words.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
+    }
+    Ok(words)
+}
+
+fn check_surface_limit(actual: usize) -> Result<(), GpuExecError> {
+    if actual > DEFAULT_MAX_SURFACE_BYTES {
+        return Err(GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual,
+            limit: DEFAULT_MAX_SURFACE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn read_tic_pixels(
+    tic: &TicDescriptor,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    if tic.format != TextureFormat::A8B8G8R8
+        || tic.component_types != [ComponentType::Unorm; 4]
+        || !matches!(
+            tic.texture_type,
+            TextureType::Texture2D | TextureType::Texture2DNoMipmap
+        )
+        || tic.srgb
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_format",
+        });
+    }
+    if tic.address.get() == 0 {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
+    }
+    let row_bytes = tic
+        .width
+        .checked_mul(4)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    let total_u64 = u64::from(row_bytes)
+        .checked_mul(u64::from(tic.height))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    let total_usize = usize::try_from(total_u64)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    check_surface_limit(total_usize)?;
+
+    match tic.header_version {
+        TicHeaderVersion::Pitch => {
+            if tic.pitch_bytes < row_bytes {
+                return Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_tic_pitch_too_small",
+                ));
+            }
+            let row_usize = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let mut linear = vec![0u8; total_usize];
+            for y in 0..tic.height {
+                let src_off = u64::from(y)
+                    .checked_mul(u64::from(tic.pitch_bytes))
+                    .and_then(|o| tic.address.get().checked_add(o))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: tic.address,
+                        len: ByteLen::new(u64::from(row_bytes)),
+                    })?;
+                let dst_start = usize::try_from(y)
+                    .ok()
+                    .and_then(|yi| yi.checked_mul(row_usize))
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+                let dst_end = dst_start
+                    .checked_add(row_usize)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+                let dst_row = linear
+                    .get_mut(dst_start..dst_end)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+                bus.read_gpu(GpuVAddr::new(src_off), dst_row)?;
+            }
+            Ok(linear)
+        }
+        TicHeaderVersion::BlockLinear => {
+            let block_h = tic.block_size_log2[1];
+            let block_d = tic.block_size_log2[2];
+            let footprint =
+                block_linear_footprint_bytes(row_bytes, tic.height, 1, block_h, block_d)?;
+            let foot_usize = usize::try_from(footprint.get())
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            check_surface_limit(foot_usize)?;
+            let mut tiled = vec![0u8; foot_usize];
+            bus.read_gpu(tic.address, &mut tiled)?;
+            let mut linear = vec![0u8; total_usize];
+            let rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: row_bytes,
+                    height: tic.height,
+                    depth: 1,
+                    block_height_log2: block_h,
+                    block_depth_log2: block_d,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: row_bytes,
+                num_lines: tic.height,
+                pitch_linear: row_bytes,
+                reverse_linear_rows: false,
+            };
+            unswizzle_subrect(&mut linear, &tiled, rect)?;
+            Ok(linear)
+        }
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_layout",
+        }),
+    }
+}
+
+/// Fetches and decodes all referenced 2D textures for `stage` from guest TIC/TSC descriptor pools
+/// and GPU memory.
+pub fn fetch_maxwell_textures_2d(
+    stage: ShaderStage,
+    bindings: &[Texture2dBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    tex_cb_index: u32,
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cb_idx = usize::try_from(tex_cb_index)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tex_cb_out_of_range"))?;
+    let tex_cb = stage_cbufs
+        .get(cb_idx)
+        .and_then(|c| *c)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
+    let base_binding = texture_2d_descriptor_binding(stage, 0);
+    let mut out = Vec::with_capacity(bindings.len());
+
+    for tex in bindings {
+        let slot = tex
+            .binding
+            .checked_sub(base_binding)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_slot_invalid"))?;
+        if slot >= MAX_TEXTURE_2D_SLOTS {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tex_slot_invalid"));
+        }
+        let end_off = tex
+            .cbuf_byte_offset
+            .checked_add(4)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))?;
+        if end_off > tex_cb.size {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"));
+        }
+        let handle_va = tex_cb
+            .address
+            .get()
+            .checked_add(u64::from(tex.cbuf_byte_offset))
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va: tex_cb.address,
+                len: ByteLen::new(4),
+            })?;
+        let mut handle_bytes = [0u8; 4];
+        bus.read_gpu(GpuVAddr::new(handle_va), &mut handle_bytes)?;
+        let handle = TextureHandle::decode(u32::from_le_bytes(handle_bytes));
+
+        let header_words = read_descriptor_words(header_pool, handle.tic_id, bus)?;
+        let sampler_words = read_descriptor_words(sampler_pool, handle.tsc_id, bus)?;
+        let tic = TicDescriptor::decode(header_words)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
+        let tsc = TscDescriptor::decode(sampler_words)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
+
+        let pixels = read_tic_pixels(&tic, bus)?;
+        let sampler = Maxwell3dSamplerConfig {
+            min_filter: map_tsc_filter(tsc.min_filter),
+            mag_filter: map_tsc_filter(tsc.mag_filter),
+            address_u: map_tsc_wrap(tsc.wrap[0])?,
+            address_v: map_tsc_wrap(tsc.wrap[1])?,
+        };
+        out.push(DecodedTexture2d {
+            stage,
+            slot,
+            width: tic.width,
+            height: tic.height,
+            format: PixelFormat::Rgba8Unorm,
+            pixels,
+            sampler,
+        });
+    }
+    Ok(out)
+}
+
+fn rt_pixel_width_and_format(
+    rt: &Maxwell3dRenderTarget,
+) -> Result<(u32, PixelFormat), GpuExecError> {
+    let format = map_maxwell_rt_format(rt.format)?;
+    if rt.height == 0 || rt.address.get() == 0 {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_rt_invalid_dims"));
+    }
+    let pixel_width = match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => {
+            if rt.width < 4 || !rt.width.is_multiple_of(4) {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_rt_linear_pitch"));
+            }
+            rt.width / 4
+        }
+        Maxwell3dSurfaceLayout::BlockLinear { .. } => {
+            if rt.width == 0 {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_rt_invalid_dims"));
+            }
+            rt.width
+        }
+    };
+    Ok((pixel_width, format))
+}
+
+/// Writes RGBA8 readback pixels from Vulkan back into guest GPU RAM for `rt`, swizzling RGBA ->
+/// BGRA for `0xCF` (`Bgra8Unorm`) and swizzling into Tegra X1 block-linear layout when tiled.
+pub fn write_rt_readback_to_bus(
+    rt: &Maxwell3dRenderTarget,
+    rgba_pixels: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
+    let row_bytes = pixel_width
+        .checked_mul(4)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let expected_u64 = u64::from(row_bytes)
+        .checked_mul(u64::from(rt.height))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let expected_usize = usize::try_from(expected_u64)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    if rgba_pixels.len() != expected_usize {
+        return Err(GpuExecError::InvalidSurface(
+            "maxwell3d_readback_size_mismatch",
+        ));
+    }
+
+    let bgra_owned: Vec<u8>;
+    let encoded_pixels: &[u8] = if format == PixelFormat::Bgra8Unorm {
+        let mut buf = Vec::with_capacity(rgba_pixels.len());
+        for px in rgba_pixels.as_chunks::<4>().0 {
+            buf.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        bgra_owned = buf;
+        &bgra_owned
+    } else {
+        rgba_pixels
+    };
+
+    match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => {
+            let row_usize = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            for y in 0..rt.height {
+                let dst_va = u64::from(y)
+                    .checked_mul(u64::from(rt.width))
+                    .and_then(|o| rt.address.get().checked_add(o))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: rt.address,
+                        len: ByteLen::new(u64::from(row_bytes)),
+                    })?;
+                let src_start = usize::try_from(y)
+                    .ok()
+                    .and_then(|yi| yi.checked_mul(row_usize))
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                let src_end = src_start
+                    .checked_add(row_usize)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                let row_slice = encoded_pixels
+                    .get(src_start..src_end)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                bus.write_gpu(GpuVAddr::new(dst_va), row_slice)?;
+            }
+            Ok(())
+        }
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => {
+            let footprint = block_linear_footprint_bytes(
+                row_bytes,
+                rt.height,
+                1,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            let foot_usize = usize::try_from(footprint.get())
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            check_surface_limit(foot_usize)?;
+            let mut swizzled = vec![0u8; foot_usize];
+            let rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: row_bytes,
+                    height: rt.height,
+                    depth: 1,
+                    block_height_log2,
+                    block_depth_log2,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: row_bytes,
+                num_lines: rt.height,
+                pitch_linear: row_bytes,
+                reverse_linear_rows: false,
+            };
+            swizzle_subrect(&mut swizzled, encoded_pixels, rect)?;
+            bus.write_gpu(rt.address, &swizzled)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveTargetKey {
+    rt_gpu_va: u64,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+}
+
+enum WorkerDrawKind {
+    Arrays {
+        vertex_count: u32,
+        first_vertex: u32,
+    },
+    Indexed {
+        indices: Vec<u8>,
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+    },
+}
+
+struct WorkerDrawReq {
+    target: ActiveTargetKey,
+    vs_bytecode: Vec<u8>,
+    fs_bytecode: Vec<u8>,
+    topology: Maxwell3dTopology,
+    vertex_layout: Maxwell3dVertexLayout,
+    vertex_data: Vec<u8>,
+    cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
+    textures_2d: Vec<DecodedTexture2d>,
+    viewport: Maxwell3dViewport,
+    scissor: Maxwell3dScissor,
+    depth_state: DepthState,
+    blend_state: BlendState,
+    kind: WorkerDrawKind,
+}
+
+enum WorkerMsg {
+    Clear {
+        target: ActiveTargetKey,
+        clear_color: Option<[f32; 4]>,
+        clear_depth: Option<f32>,
+        reply: SyncSender<Result<Option<Vec<u8>>, VkBackendError>>,
+    },
+    Draw {
+        req: Box<WorkerDrawReq>,
+        reply: SyncSender<Result<Vec<u8>, VkBackendError>>,
+    },
+    Shutdown {
+        reply: SyncSender<Result<ValidationReport, VkBackendError>>,
+    },
+}
+
+struct WorkerState {
+    config: VkMaxwell3dSinkConfig,
+    active: Option<(ActiveTargetKey, Maxwell3dVkSession)>,
+    cached_pipeline_bytes: Option<Vec<u8>>,
+}
+
+impl WorkerState {
+    fn ensure_session(
+        &mut self,
+        target: ActiveTargetKey,
+    ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        let needs_recreate = match self.active.as_ref() {
+            Some((key, _)) => *key != target,
+            None => true,
+        };
+        if needs_recreate {
+            if let Some((_, old_session)) = self.active.take() {
+                if let Ok(bytes) = old_session.export_pipeline_cache_bytes() {
+                    self.cached_pipeline_bytes = Some(bytes);
+                }
+                let _ = old_session.finish()?;
+            }
+            let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: self.config.validation,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            })?;
+            let mut session_cfg = Maxwell3dSessionConfig::from_policy_set(
+                target.width,
+                target.height,
+                target.format,
+                &self.config.policies,
+            );
+            session_cfg
+                .initial_pipeline_cache
+                .clone_from(&self.cached_pipeline_bytes);
+            let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            self.active = Some((target, session));
+        }
+        self.active
+            .as_mut()
+            .map(|(_, s)| s)
+            .ok_or(VkBackendError::RecorderStateViolation(
+                "missing_active_vk_session",
+            ))
+    }
+
+    fn handle_clear(
+        &mut self,
+        target: ActiveTargetKey,
+        clear_color: Option<[f32; 4]>,
+        clear_depth: Option<f32>,
+    ) -> Result<Option<Vec<u8>>, VkBackendError> {
+        let session = self.ensure_session(target)?;
+        session.clear_target(clear_color, clear_depth)?;
+        if clear_color.is_some() {
+            session.readback_rgba().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn handle_draw(&mut self, req: &WorkerDrawReq) -> Result<Vec<u8>, VkBackendError> {
+        let session = self.ensure_session(req.target)?;
+        for tex in &req.textures_2d {
+            let upload = Maxwell3dTexture2dUpload {
+                width: tex.width,
+                height: tex.height,
+                format: tex.format,
+                pixels: &tex.pixels,
+                sampler: tex.sampler,
+            };
+            session.upload_texture_2d(tex.stage, tex.slot, &upload)?;
+        }
+        let cbuf_refs: Vec<(ShaderStage, u32, &[u8])> = req
+            .cbufs
+            .iter()
+            .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
+            .collect();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &req.vs_bytecode,
+            fs_bytecode: &req.fs_bytecode,
+            topology: req.topology,
+            vertex_layout: &req.vertex_layout,
+            vertex_data: &req.vertex_data,
+            cbufs: &cbuf_refs,
+            viewport: req.viewport,
+            scissor: req.scissor,
+            depth_state: req.depth_state,
+            blend_state: req.blend_state,
+        };
+        match &req.kind {
+            WorkerDrawKind::Arrays {
+                vertex_count,
+                first_vertex,
+            } => session.draw_arrays(&desc, *vertex_count, *first_vertex)?,
+            WorkerDrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                first_index,
+                vertex_offset,
+            } => session.draw_indexed(
+                &desc,
+                indices,
+                *index_type,
+                *index_count,
+                *first_index,
+                *vertex_offset,
+            )?,
+        }
+        session.readback_rgba()
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                WorkerMsg::Clear {
+                    target,
+                    clear_color,
+                    clear_depth,
+                    reply,
+                } => {
+                    let res = self.handle_clear(target, clear_color, clear_depth);
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::Draw { req, reply } => {
+                    let res = self.handle_draw(&req);
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::Shutdown { reply } => {
+                    let res = match self.active.take() {
+                        Some((_, session)) => session.finish(),
+                        None => Ok(ValidationReport::default()),
+                    };
+                    let _ = reply.send(res);
+                    break;
+                }
+            }
+        }
+        if let Some((_, session)) = self.active.take() {
+            let _ = session.finish();
+        }
+    }
+}
+
+struct WorkerHandle {
+    tx: SyncSender<WorkerMsg>,
+    alive: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
+/// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
+pub struct VkMaxwell3dSink {
+    config: VkMaxwell3dSinkConfig,
+    translate_config: TranslateConfig,
+    worker: Option<WorkerHandle>,
+}
+
+impl fmt::Debug for VkMaxwell3dSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkMaxwell3dSink")
+            .field("validation", &self.config.validation)
+            .field("tex_cb_index", &self.config.tex_cb_index)
+            .field("worker_spawned", &self.worker.is_some())
+            .field(
+                "worker_alive",
+                &self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.alive.load(Ordering::Acquire)),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<VkMaxwell3dSink>();
+};
+
+impl VkMaxwell3dSink {
+    /// Constructs a new [`VkMaxwell3dSink`] without opening Vulkan or spawning any OS thread.
+    #[must_use]
+    pub fn new(config: VkMaxwell3dSinkConfig) -> Self {
+        let translate_config =
+            TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
+        Self {
+            config,
+            translate_config,
+            worker: None,
+        }
+    }
+
+    /// Returns `true` if the dedicated Vulkan owner thread has been lazily spawned.
+    #[must_use]
+    pub const fn has_spawned_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    #[cfg(test)]
+    fn worker_alive_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.worker.as_ref().map(|w| Arc::clone(&w.alive))
+    }
+
+    fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
+        if self.worker.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
+            let cfg = self.config.clone();
+            let alive = Arc::new(AtomicBool::new(true));
+            let worker_alive = Arc::clone(&alive);
+            let join = thread::Builder::new()
+                .name(String::from("viberden-vk-maxwell3d"))
+                .spawn(move || {
+                    let state = WorkerState {
+                        config: cfg,
+                        active: None,
+                        cached_pipeline_bytes: None,
+                    };
+                    state.run(&rx);
+                    worker_alive.store(false, Ordering::Release);
+                })
+                .map_err(|_| GpuExecError::InvalidSurface("vk_worker_spawn_failed"))?;
+            self.worker = Some(WorkerHandle {
+                tx,
+                alive,
+                join: Some(join),
+            });
+        }
+        self.worker
+            .as_ref()
+            .map(|w| &w.tx)
+            .ok_or(GpuExecError::InvalidSurface("vk_worker_unavailable"))
+    }
+
+    /// Explicitly shuts down the dedicated Vulkan owner thread (if spawned) and returns its final
+    /// [`ValidationReport`].
+    pub fn finish(mut self) -> Result<ValidationReport, VkBackendError> {
+        let Some(mut worker) = self.worker.take() else {
+            return Ok(ValidationReport::default());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = worker.tx.send(WorkerMsg::Shutdown { reply: reply_tx });
+        let report = if send_res.is_ok() {
+            reply_rx.recv().unwrap_or_else(|_| {
+                Err(VkBackendError::ReadbackError(String::from(
+                    "vk_worker_disconnected",
+                )))
+            })
+        } else {
+            Err(VkBackendError::ReadbackError(String::from(
+                "vk_worker_disconnected",
+            )))
+        };
+        if let Some(handle) = worker.join.take() {
+            let _ = handle.join();
+        }
+        report
+    }
+}
+
+impl Drop for VkMaxwell3dSink {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .tx
+                .send(WorkerMsg::Shutdown { reply: reply_tx })
+                .is_ok()
+            {
+                let _ = reply_rx.recv();
+            }
+            if let Some(handle) = worker.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
+    match err {
+        VkBackendError::UnsupportedPacket(_) | VkBackendError::UnsupportedSwapchainFormat(_) => {
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_vk_unsupported",
+            }
+        }
+        _ => GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
+    }
+}
+
+fn fetch_stage_cbufs(
+    stage: ShaderStage,
+    bindings: &[CbufBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    bus: &mut dyn GpuMemoryBus,
+    out: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
+) -> Result<(), GpuExecError> {
+    for cbuf in bindings {
+        let slot_idx = usize::try_from(cbuf.binding)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_slot_oob"))?;
+        let bound = stage_cbufs
+            .get(slot_idx)
+            .and_then(|c| *c)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_cbuf"))?;
+        let min_bytes = u64::from(cbuf.max_byte_offset / 16)
+            .saturating_add(1)
+            .saturating_mul(16);
+        if min_bytes > u64::from(bound.size) {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"));
+        }
+        let len_usize = usize::try_from(min_bytes)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))?;
+        check_surface_limit(len_usize)?;
+        let mut data = vec![0u8; len_usize];
+        bus.read_gpu(bound.address, &mut data)?;
+        out.push((stage, cbuf.binding, data));
+    }
+    Ok(())
+}
+
+fn read_bounded_gpu_buffer(
+    gpu_va: GpuVAddr,
+    len_bytes: u64,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    let len_usize = usize::try_from(len_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_buffer_size_overflow"))?;
+    check_surface_limit(len_usize)?;
+    let mut buf = vec![0u8; len_usize];
+    bus.read_gpu(gpu_va, &mut buf)?;
+    Ok(buf)
+}
+
+fn validate_zeta_matches(
+    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    width: u32,
+    height: u32,
+) -> Result<(), GpuExecError> {
+    let z = zeta.ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+    if z.format != MAXWELL_ZETA_Z32_FLOAT {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_zeta_format",
+        });
+    }
+    if z.width != width || z.height != height {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
+    }
+    Ok(())
+}
+
+fn map_draw_scissor(
+    scissor: viberden_gpu_core::Maxwell3dScissor,
+    width: u32,
+    height: u32,
+) -> Result<Maxwell3dScissor, GpuExecError> {
+    if !scissor.enabled {
+        return Ok(Maxwell3dScissor::full_target(width, height));
+    }
+    let w = scissor
+        .max_x
+        .checked_sub(scissor.min_x)
+        .filter(|&v| v > 0)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"))?;
+    let h = scissor
+        .max_y
+        .checked_sub(scissor.min_y)
+        .filter(|&v| v > 0)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"))?;
+    Ok(Maxwell3dScissor {
+        x: i32::from(scissor.min_x),
+        y: i32::from(scissor.min_y),
+        width: u32::from(w),
+        height: u32::from(h),
+    })
+}
+
+fn map_draw_blend_state(
+    blend: viberden_gpu_core::Maxwell3dBlendState,
+) -> Result<BlendState, GpuExecError> {
+    if !blend.enable {
+        return Ok(BlendState {
+            color_write_mask: blend.color_write_mask & 0x0F,
+            ..BlendState::default()
+        });
+    }
+    Ok(BlendState {
+        enable: true,
+        src_color: map_maxwell_blend_factor(blend.src_color_factor)?,
+        dst_color: map_maxwell_blend_factor(blend.dst_color_factor)?,
+        color_op: map_maxwell_blend_op(blend.color_op)?,
+        src_alpha: map_maxwell_blend_factor(blend.src_alpha_factor)?,
+        dst_alpha: map_maxwell_blend_factor(blend.dst_alpha_factor)?,
+        alpha_op: map_maxwell_blend_op(blend.alpha_op)?,
+        color_write_mask: blend.color_write_mask & 0x0F,
+    })
+}
+
+impl Maxwell3dDrawSink for VkMaxwell3dSink {
+    fn clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if cmd.rt_index != 0 || cmd.layer != 0 || cmd.scissor.is_some() || cmd.clear_s {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_clear_unsupported_mode",
+            });
+        }
+        let any_color = cmd.clear_r || cmd.clear_g || cmd.clear_b || cmd.clear_a;
+        let all_color = cmd.clear_r && cmd.clear_g && cmd.clear_b && cmd.clear_a;
+        if any_color != all_color {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_partial_color_clear",
+            });
+        }
+        let rt = cmd
+            .rt
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
+        let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+        if cmd.clear_z {
+            validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
+        }
+        let target = ActiveTargetKey {
+            rt_gpu_va: rt.address.get(),
+            width: pixel_width,
+            height: rt.height,
+            format,
+        };
+        let clear_color = all_color.then_some(cmd.clear_color);
+        let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
+
+        let tx = self.ensure_worker()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::Clear {
+            target,
+            clear_color,
+            clear_depth,
+            reply: reply_tx,
+        })
+        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+        let readback = reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+            .map_err(|e| vk_err_to_exec_err(&e))?;
+        if let Some(rgba) = readback {
+            write_rt_readback_to_bus(&rt, &rgba, bus)?;
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if cmd.base_instance != 0 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_base_instance",
+            });
+        }
+        if cmd.index_buffer.is_none() && cmd.base_vertex != 0 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_base_vertex",
+            });
+        }
+        if cmd.render_targets.len() != 1
+            || !cmd.vertex_program.enabled
+            || !cmd.fragment_program.enabled
+            || cmd.instance_count != 1
+        {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_draw_unsupported_mode",
+            });
+        }
+        let rt = cmd
+            .rt0
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
+        let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+        if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
+            validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
+        }
+
+        let topology = map_maxwell_topology(cmd.topology)?;
+        let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
+        let viewport = map_maxwell_viewport(&cmd.viewport)?;
+        let scissor = map_draw_scissor(cmd.scissor, pixel_width, rt.height)?;
+        let depth_state = DepthState {
+            test_enable: cmd.depth_state.test_enable,
+            write_enable: cmd.depth_state.write_enable,
+            compare_op: if cmd.depth_state.test_enable {
+                map_maxwell_compare_op(cmd.depth_state.compare_func)?
+            } else {
+                CompareOp::Less
+            },
+        };
+        let blend_state = map_draw_blend_state(cmd.blend_state)?;
+
+        let vs_bytecode =
+            fetch_maxwell_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
+        let fs_bytecode =
+            fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
+
+        let vs_tr = translate_maxwell_to_spirv(&vs_bytecode, &self.translate_config)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed"))?;
+        let fs_tr = translate_maxwell_to_spirv(&fs_bytecode, &self.translate_config)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed"))?;
+
+        let mut cbufs = Vec::new();
+        fetch_stage_cbufs(
+            ShaderStage::Vertex,
+            &vs_tr.resources.cbufs,
+            &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+            bus,
+            &mut cbufs,
+        )?;
+        fetch_stage_cbufs(
+            ShaderStage::Fragment,
+            &fs_tr.resources.cbufs,
+            &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+            bus,
+            &mut cbufs,
+        )?;
+
+        let mut textures_2d = fetch_maxwell_textures_2d(
+            ShaderStage::Vertex,
+            &vs_tr.resources.textures_2d,
+            &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+            self.config.tex_cb_index,
+            cmd.tic_pool,
+            cmd.tsc_pool,
+            bus,
+        )?;
+        let mut fs_textures = fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &fs_tr.resources.textures_2d,
+            &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+            self.config.tex_cb_index,
+            cmd.tic_pool,
+            cmd.tsc_pool,
+            bus,
+        )?;
+        textures_2d.append(&mut fs_textures);
+
+        let vertex_data = if vertex_layout.attributes.is_empty() {
+            Vec::new()
+        } else {
+            let stream0 = cmd.vertex_streams.iter().find(|s| s.index == 0).ok_or(
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_stream",
+                },
+            )?;
+            read_bounded_gpu_buffer(stream0.gpu_va, stream0.range.len().get(), bus)?
+        };
+
+        let kind = if let Some(ib) = cmd.index_buffer {
+            let index_type = match ib.format_bytes {
+                2 => Maxwell3dIndexType::U16,
+                4 => Maxwell3dIndexType::U32,
+                _ => {
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell3d_index_format",
+                    });
+                }
+            };
+            let indices = read_bounded_gpu_buffer(ib.gpu_va, ib.range.len().get(), bus)?;
+            WorkerDrawKind::Indexed {
+                indices,
+                index_type,
+                index_count: ib.count,
+                first_index: ib.first,
+                vertex_offset: cmd.base_vertex,
+            }
+        } else {
+            WorkerDrawKind::Arrays {
+                vertex_count: cmd.vertex_count,
+                first_vertex: cmd.vertex_first,
+            }
+        };
+
+        let target = ActiveTargetKey {
+            rt_gpu_va: rt.address.get(),
+            width: pixel_width,
+            height: rt.height,
+            format,
+        };
+        let req = Box::new(WorkerDrawReq {
+            target,
+            vs_bytecode,
+            fs_bytecode,
+            topology,
+            vertex_layout,
+            vertex_data,
+            cbufs,
+            textures_2d,
+            viewport,
+            scissor,
+            depth_state,
+            blend_state,
+            kind,
+        });
+
+        let tx = self.ensure_worker()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::Draw {
+            req,
+            reply: reply_tx,
+        })
+        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
+        let rgba = reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+            .map_err(|e| vk_err_to_exec_err(&e))?;
+        write_rt_readback_to_bus(&rt, &rgba, bus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    use viberden_gpu_core::PixelFormat;
+    use viberden_gpu_core::maxwell::{
+        BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, GpuExecError,
+        GpuExecLimits, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, Maxwell3dBlendState,
+        Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
+        Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
+        Maxwell3dIndexBufferSnapshot, Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor,
+        Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
+        Maxwell3dVertexStream, Maxwell3dViewport as CoreViewport, Maxwell3dViewportSnapshot,
+        Maxwell3dZetaTarget, MaxwellChannelExecutor, NUM_BIND_GROUP_STAGES,
+        block_linear_footprint_bytes, maxwell3d_reg, swizzle_subrect, unswizzle_subrect,
+    };
+    use viberden_gpu_core::pipeline::GpuVAddrRange;
+    use viberden_policy::PolicySet;
+    use viberden_shader::frontend::maxwell::pack_bundles;
+    use viberden_shader::{
+        CbufBinding, MaxwellHeader, PixelImap, ShaderStage, Texture2dBinding,
+        texture_2d_descriptor_binding,
+    };
+    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+
+    use super::{
+        MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, check_surface_limit,
+        fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d, fetch_stage_cbufs,
+        forward_bra_target, map_draw_blend_state, map_draw_scissor, map_maxwell_blend_factor,
+        map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology,
+        map_maxwell_vertex_layout, map_maxwell_viewport, rt_pixel_width_and_format,
+        vk_err_to_exec_err, write_rt_readback_to_bus,
+    };
+    use crate::VkBackendError;
+    use crate::maxwell_3d::{
+        Maxwell3dScissor, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
+        Maxwell3dVertexLayout, Maxwell3dViewport,
+    };
+    use crate::maxwell_3d_state::{
+        BlendFactor, BlendOp, CompareOp, Maxwell3dAddressMode, Maxwell3dFilter,
+        Maxwell3dSamplerConfig,
+    };
+
+    const PRED_PT: u64 = 7 << 16;
+
+    fn enc_exit() -> u64 {
+        (0xE300u64 << 48) | PRED_PT | 0x0F
+    }
+
+    fn enc_nop() -> u64 {
+        (0x50B0u64 << 48) | PRED_PT
+    }
+
+    fn enc_bra(pred_idx: u8, negated: bool, rel_bytes: i32) -> u64 {
+        let field = u64::from(pred_idx & 7) | (u64::from(negated) << 3);
+        let imm24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+        (0xE240u64 << 48) | (imm24 << 20) | (field << 16) | 0x0F
+    }
+
+    fn enc_ald(dest: u8, byte_off: u16, size_code: u8) -> u64 {
+        (0xEFD8u64 << 48)
+            | (u64::from(size_code & 3) << 47)
+            | (u64::from(byte_off & 0x3FF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_ast(src: u8, byte_off: u16, size_code: u8) -> u64 {
+        (0xEFF0u64 << 48)
+            | (u64::from(size_code & 3) << 47)
+            | (u64::from(byte_off & 0x3FF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(src)
+    }
+
+    fn enc_ipa(dest: u8, attr_word: u8) -> u64 {
+        (0xE000u64 << 48) | (u64::from(attr_word) << 30) | PRED_PT | (255u64 << 8) | u64::from(dest)
+    }
+
+    fn enc_ldc_b32(dest: u8, binding: u8, byte_off: u16) -> u64 {
+        (0xEF90u64 << 48)
+            | (4u64 << 48)
+            | (u64::from(binding & 0x1F) << 36)
+            | (u64::from(byte_off) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_texs_rgba_2d(dest_a: u8, dest_b: u8, reg_u: u8, reg_v: u8, cbuf_word_off: u16) -> u64 {
+        (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (1u64 << 53)
+            | (4u64 << 50)
+            | (u64::from(cbuf_word_off & 0x1FFF) << 36)
+            | (u64::from(dest_b) << 28)
+            | (u64::from(reg_v) << 20)
+            | PRED_PT
+            | (u64::from(reg_u) << 8)
+            | u64::from(dest_a)
+    }
+
+    fn build_shader_stream(header: [u8; 80], insns: &[u64]) -> Vec<u8> {
+        let mut out = Vec::from(header);
+        out.extend_from_slice(&pack_bundles(insns));
+        out
+    }
+
+    #[derive(Default)]
+    struct SparseBus {
+        mem: BTreeMap<u64, u8>,
+        syncpoints: Vec<u32>,
+    }
+
+    impl SparseBus {
+        fn map_zero(&mut self, va: u64, len: usize) {
+            for i in 0..len {
+                self.mem.insert(va.wrapping_add(i as u64), 0);
+            }
+        }
+
+        fn write_bytes(&mut self, va: u64, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                self.mem.insert(va.wrapping_add(i as u64), b);
+            }
+        }
+
+        fn write_words(&mut self, va: u64, words: &[u32]) {
+            for (i, &w) in words.iter().enumerate() {
+                let off = u64::try_from(i).unwrap().wrapping_mul(4);
+                self.write_bytes(va.wrapping_add(off), &w.to_le_bytes());
+            }
+        }
+
+        fn read_bytes(&self, va: u64, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| *self.mem.get(&va.wrapping_add(i as u64)).unwrap())
+                .collect()
+        }
+    }
+
+    impl GpuMemoryBus for SparseBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let len = ByteLen::new(dst.len() as u64);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let addr = gpu_va.get().wrapping_add(i as u64);
+                *slot = *self
+                    .mem
+                    .get(&addr)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
+            }
+            Ok(())
+        }
+
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let len = ByteLen::new(src.len() as u64);
+            for (i, &b) in src.iter().enumerate() {
+                let addr = gpu_va.get().wrapping_add(i as u64);
+                let slot = self
+                    .mem
+                    .get_mut(&addr)
+                    .ok_or(GpuExecError::UnmappedGpuVa { gpu_va, len })?;
+                *slot = b;
+            }
+            Ok(())
+        }
+
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.syncpoints.push(id);
+            Ok(())
+        }
+
+        fn timestamp_ns(&self) -> u64 {
+            1_000_000
+        }
+    }
+
+    fn make_gpfifo_entry(addr: u64, word_count: usize) -> u64 {
+        let lo = u32::try_from(addr & 0xFFFF_FFFC).unwrap();
+        let hi = u32::try_from((addr >> 32) & 0xFF).unwrap();
+        let len_bits = (u32::try_from(word_count).unwrap() & 0x001F_FFFF) << 10;
+        u64::from(lo) | (u64::from(hi | len_bits) << 32)
+    }
+
+    fn push_one(words: &mut Vec<u32>, method: u16, arg: u32) {
+        let hdr = (1u32 << 29) | (1u32 << 16) | u32::from(method);
+        words.push(hdr);
+        words.push(arg);
+    }
+
+    fn push_inc(words: &mut Vec<u32>, method: u16, args: &[u32]) {
+        let count = u32::try_from(args.len()).unwrap();
+        let hdr = (1u32 << 29) | (count << 16) | u32::from(method);
+        words.push(hdr);
+        words.extend_from_slice(args);
+    }
+
+    fn push_non_inc(words: &mut Vec<u32>, method: u16, args: &[u32]) {
+        let count = u32::try_from(args.len()).unwrap();
+        let hdr = (3u32 << 29) | (count << 16) | u32::from(method);
+        words.push(hdr);
+        words.extend_from_slice(args);
+    }
+
+    fn va_hi(va: u64) -> u32 {
+        u32::try_from((va >> 32) & 0xFFFF_FFFF).unwrap()
+    }
+
+    fn va_lo(va: u64) -> u32 {
+        u32::try_from(va & 0xFFFF_FFFF).unwrap()
+    }
+
+    fn encode_f32s(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len().saturating_mul(4));
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_tic_a8b8g8r8(
+        addr: u64,
+        width: u32,
+        height: u32,
+        is_block_linear: bool,
+        pitch_or_block_h: u32,
+        tex_type: u32,
+    ) -> [u32; 8] {
+        // format=0x08 (A8B8G8R8), comp=[Unorm(2);4], swizzle=[R(2),G(3),B(4),A(5)]
+        let w0 = 0x08u32
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        let w1 = va_lo(addr);
+        let hdr_ver = if is_block_linear { 3u32 } else { 2u32 };
+        let w2 = (va_hi(addr) & 0xFFFF) | (hdr_ver << 21);
+        let w3 = if is_block_linear {
+            (pitch_or_block_h & 7) << 3
+        } else {
+            (pitch_or_block_h >> 5) & 0xFFFF
+        };
+        let w4 = (width.wrapping_sub(1) & 0xFFFF) | ((tex_type & 0xF) << 23);
+        let w5 = (height.wrapping_sub(1) & 0xFFFF) | (1 << 31);
+        [w0, w1, w2, w3, w4, w5, 0, 0]
+    }
+
+    fn make_tsc(wrap_u: u32, wrap_v: u32, mag: u32, min: u32) -> [u32; 8] {
+        let w0 = (wrap_u & 7) | ((wrap_v & 7) << 3) | (2 << 6);
+        let w1 = (mag & 3) | ((min & 3) << 4) | (1 << 6);
+        [w0, w1, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn encode_vertex_attrib(location: u8, stream: u8, offset: u16, size: u8, format: u8) -> u32 {
+        let _ = location;
+        u32::from(stream & 0x1F)
+            | (u32::from(offset & 0x3FFF) << 7)
+            | (u32::from(size & 0x3F) << 21)
+            | (u32::from(format & 0x07) << 27)
+    }
+
+    fn push_bind_rt0(
+        words: &mut Vec<u32>,
+        addr: u64,
+        width_or_pitch: u32,
+        height: u32,
+        format: u32,
+        tile_mode: u32,
+    ) {
+        push_inc(
+            words,
+            maxwell3d_reg::RT_BASE,
+            &[
+                va_hi(addr),
+                va_lo(addr),
+                width_or_pitch,
+                height,
+                format,
+                tile_mode,
+                1,
+            ],
+        );
+        push_one(words, maxwell3d_reg::RT_CONTROL, 1);
+    }
+
+    fn push_bind_viewport(words: &mut Vec<u32>, w: u32, h: u32) {
+        let half_w = f32::from(u16::try_from(w).unwrap()) * 0.5;
+        let half_h = f32::from(u16::try_from(h).unwrap()) * 0.5;
+        push_inc(
+            words,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                half_w.to_bits(),
+                half_h.to_bits(),
+                1.0f32.to_bits(),
+                half_w.to_bits(),
+                half_h.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        );
+        push_inc(
+            words,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+    }
+
+    fn push_programs_and_vb(
+        words: &mut Vec<u32>,
+        prog_base: u64,
+        vs_off: u32,
+        fs_off: u32,
+        vb_va: u64,
+        vb_len: usize,
+        stride: u32,
+    ) {
+        push_inc(
+            words,
+            maxwell3d_reg::PROGRAM_REGION_BASE,
+            &[va_hi(prog_base), va_lo(prog_base)],
+        );
+        push_inc(words, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, vs_off]);
+        push_inc(words, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, fs_off]);
+        push_inc(
+            words,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | stride, va_hi(vb_va), va_lo(vb_va)],
+        );
+        let vb_limit = vb_va
+            .wrapping_add(u64::try_from(vb_len).unwrap())
+            .wrapping_sub(1);
+        push_inc(
+            words,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[va_hi(vb_limit), va_lo(vb_limit)],
+        );
+    }
+
+    fn bl_full_rect(width_bytes: u32, height: u32) -> BlockLinearSubrect {
+        BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes,
+                height,
+                depth: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: width_bytes,
+            num_lines: height,
+            pitch_linear: width_bytes,
+            reverse_linear_rows: false,
+        }
+    }
+
+    #[test]
+    fn mapping_helpers_cover_all_valid_and_fail_closed_codes() {
+        assert_eq!(map_maxwell_rt_format(0xD5), Ok(PixelFormat::Rgba8Unorm));
+        assert_eq!(map_maxwell_rt_format(0xCF), Ok(PixelFormat::Bgra8Unorm));
+        assert_eq!(
+            map_maxwell_rt_format(0x00),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_rt_format"
+            })
+        );
+
+        assert_eq!(map_maxwell_topology(0), Ok(Maxwell3dTopology::PointList));
+        assert_eq!(map_maxwell_topology(1), Ok(Maxwell3dTopology::LineList));
+        assert_eq!(map_maxwell_topology(3), Ok(Maxwell3dTopology::LineStrip));
+        assert_eq!(map_maxwell_topology(4), Ok(Maxwell3dTopology::TriangleList));
+        assert_eq!(
+            map_maxwell_topology(5),
+            Ok(Maxwell3dTopology::TriangleStrip)
+        );
+        assert_eq!(
+            map_maxwell_topology(2),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_topology"
+            })
+        );
+
+        let cmp_cases = [
+            (1, 0x200, CompareOp::Never),
+            (2, 0x201, CompareOp::Less),
+            (3, 0x202, CompareOp::Equal),
+            (4, 0x203, CompareOp::LessOrEqual),
+            (5, 0x204, CompareOp::Greater),
+            (6, 0x205, CompareOp::NotEqual),
+            (7, 0x206, CompareOp::GreaterOrEqual),
+            (8, 0x207, CompareOp::Always),
+        ];
+        for (d3d, gl, expected) in cmp_cases {
+            assert_eq!(map_maxwell_compare_op(d3d), Ok(expected));
+            assert_eq!(map_maxwell_compare_op(gl), Ok(expected));
+        }
+        assert!(map_maxwell_compare_op(0).is_err());
+        assert!(map_maxwell_compare_op(9).is_err());
+
+        let bop_cases = [
+            (1, 0x8006, BlendOp::Add),
+            (2, 0x800A, BlendOp::Subtract),
+            (3, 0x800B, BlendOp::ReverseSubtract),
+            (4, 0x8007, BlendOp::Min),
+            (5, 0x8008, BlendOp::Max),
+        ];
+        for (d3d, gl, expected) in bop_cases {
+            assert_eq!(map_maxwell_blend_op(d3d), Ok(expected));
+            assert_eq!(map_maxwell_blend_op(gl), Ok(expected));
+        }
+        assert!(map_maxwell_blend_op(0).is_err());
+        assert!(map_maxwell_blend_op(0x8009).is_err());
+
+        let bf_cases = [
+            (0x1, 0x4000, BlendFactor::Zero),
+            (0x2, 0x4001, BlendFactor::One),
+            (0x3, 0x4300, BlendFactor::SrcColor),
+            (0x4, 0x4301, BlendFactor::OneMinusSrcColor),
+            (0x5, 0x4302, BlendFactor::SrcAlpha),
+            (0x6, 0x4303, BlendFactor::OneMinusSrcAlpha),
+            (0x7, 0x4304, BlendFactor::DstAlpha),
+            (0x8, 0x4305, BlendFactor::OneMinusDstAlpha),
+            (0x9, 0x4306, BlendFactor::DstColor),
+            (0xA, 0x4307, BlendFactor::OneMinusDstColor),
+        ];
+        for (d3d, gl, expected) in bf_cases {
+            assert_eq!(map_maxwell_blend_factor(d3d), Ok(expected));
+            assert_eq!(map_maxwell_blend_factor(gl), Ok(expected));
+        }
+        assert!(map_maxwell_blend_factor(0).is_err());
+        assert!(map_maxwell_blend_factor(0x4308).is_err());
+    }
+
+    #[test]
+    fn vertex_layout_and_viewport_mapping_validate_and_fail_closed() {
+        assert_eq!(
+            map_maxwell_vertex_layout(&[], &[]),
+            Ok(Maxwell3dVertexLayout {
+                stride: 0,
+                attributes: Vec::new(),
+            })
+        );
+
+        let stream0 = Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: GpuVAddr::new(0x1000),
+            limit: GpuVAddr::new(0x1FFF),
+            stride: 40,
+            divisor: 0,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(0x1000)).unwrap(),
+        };
+        let attribs = vec![
+            Maxwell3dVertexAttrib {
+                location: 0,
+                stream: 0,
+                offset: 0,
+                size: 0x12,
+                format: 7,
+                constant: false,
+                bgra: false,
+            },
+            Maxwell3dVertexAttrib {
+                location: 1,
+                stream: 0,
+                offset: 4,
+                size: 0x04,
+                format: 7,
+                constant: false,
+                bgra: false,
+            },
+            Maxwell3dVertexAttrib {
+                location: 2,
+                stream: 0,
+                offset: 12,
+                size: 0x02,
+                format: 7,
+                constant: false,
+                bgra: false,
+            },
+            Maxwell3dVertexAttrib {
+                location: 3,
+                stream: 0,
+                offset: 24,
+                size: 0x01,
+                format: 7,
+                constant: false,
+                bgra: false,
+            },
+        ];
+        let layout = map_maxwell_vertex_layout(&[stream0], &attribs).unwrap();
+        assert_eq!(layout.stride, 40);
+        assert_eq!(
+            layout.attributes,
+            vec![
+                Maxwell3dVertexAttribute {
+                    location: 0,
+                    format: Maxwell3dVertexFormat::Float1,
+                    offset: 0
+                },
+                Maxwell3dVertexAttribute {
+                    location: 1,
+                    format: Maxwell3dVertexFormat::Float2,
+                    offset: 4
+                },
+                Maxwell3dVertexAttribute {
+                    location: 2,
+                    format: Maxwell3dVertexFormat::Float3,
+                    offset: 12
+                },
+                Maxwell3dVertexAttribute {
+                    location: 3,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 24
+                },
+            ]
+        );
+
+        // Missing stream 0, wrong stream, constant, bgra, unsupported format/size all fail closed.
+        assert!(map_maxwell_vertex_layout(&[], &attribs).is_err());
+        let mut bad = attribs[0];
+        bad.stream = 1;
+        assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
+        bad.stream = 0;
+        bad.constant = true;
+        assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
+        bad.constant = false;
+        bad.bgra = true;
+        assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
+        bad.bgra = false;
+        bad.format = 1;
+        assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
+
+        let vp = Maxwell3dViewportSnapshot {
+            scale: [8.0, 4.0, 1.0],
+            translate: [10.0, 6.0, 0.0],
+            clip: CoreViewport {
+                x: 0,
+                width: 16,
+                y: 0,
+                height: 8,
+                depth_near_bits: 0.0f32.to_bits(),
+                depth_far_bits: 1.0f32.to_bits(),
+            },
+        };
+        assert_eq!(
+            map_maxwell_viewport(&vp),
+            Ok(Maxwell3dViewport {
+                x: 2.0,
+                y: 2.0,
+                width: 16.0,
+                height: 8.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            })
+        );
+        let mut bad_vp = vp;
+        bad_vp.scale[0] = 0.0;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.scale[1] = -1.0;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.scale[0] = f32::NAN;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.scale[0] = f32::MAX;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.clip.depth_near_bits = (-0.1f32).to_bits();
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.clip.depth_far_bits = 1.5f32.to_bits();
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+    }
+
+    #[test]
+    fn shader_fetcher_handles_bra_unmapped_tail_and_fail_closed_cases() {
+        let mut bus = SparseBus::default();
+        // Zero VA and unmapped VA fail closed.
+        assert!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::ZERO, ShaderStage::Vertex, &mut bus).is_err()
+        );
+        assert!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x1000), ShaderStage::Vertex, &mut bus)
+                .is_err()
+        );
+
+        // Stage mismatch fails closed.
+        let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let fs_stream = build_shader_stream(fs_hdr, &[enc_exit()]);
+        bus.write_bytes(0x2000, &fs_stream);
+        assert!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x2000), ShaderStage::Vertex, &mut bus)
+                .is_err()
+        );
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x2000), ShaderStage::Fragment, &mut bus)
+                .unwrap(),
+            fs_stream
+        );
+
+        // Forward BRA jumping past an earlier EXIT continues fetching through the target EXIT.
+        // Bundle 0: slot0(off=8)=BRA +24 -> target 40 (bundle 1 slot0), slot1(off=16)=EXIT, slot2(off=24)=NOP
+        // Bundle 1: slot0(off=40)=NOP, slot1(off=48)=EXIT
+        let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+        let bra_stream = build_shader_stream(
+            vs_hdr,
+            &[
+                enc_bra(0, false, 24),
+                enc_exit(),
+                enc_nop(),
+                enc_nop(),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(0x4000, &bra_stream);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x4000), ShaderStage::Vertex, &mut bus)
+                .unwrap(),
+            bra_stream
+        );
+
+        // Forward BRA targeting unmapped memory after an earlier EXIT stops cleanly on unmapped bundle.
+        let unmapped_tail_stream =
+            build_shader_stream(vs_hdr, &[enc_bra(0, false, 64), enc_exit(), enc_nop()]);
+        bus.write_bytes(0x6000, &unmapped_tail_stream);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x6000), ShaderStage::Vertex, &mut bus)
+                .unwrap(),
+            unmapped_tail_stream
+        );
+
+        // Missing EXIT within ceiling fails closed.
+        let mut no_exit = Vec::from(vs_hdr);
+        let bundle_count = usize::try_from(MAX_SHADER_CODE_BYTES / 32).unwrap();
+        let nop_bundle = pack_bundles(&[enc_nop(), enc_nop(), enc_nop()]);
+        for _ in 0..bundle_count {
+            no_exit.extend_from_slice(&nop_bundle);
+        }
+        bus.write_bytes(0x10_0000, &no_exit);
+        assert!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x10_0000), ShaderStage::Vertex, &mut bus)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn texture_fetcher_and_rt_readback_cover_pitch_block_linear_and_fail_closed() {
+        let mut bus = SparseBus::default();
+        let cb_va = 0x1000u64;
+        let header_va = 0x2000u64;
+        let sampler_va = 0x3000u64;
+        let pitch_tex_va = 0x4000u64;
+        let bl_tex_va = 0x8000u64;
+
+        let px: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, // row 0
+            70, 80, 90, 255, 100, 110, 120, 255, // row 1
+        ];
+        bus.map_zero(pitch_tex_va, 64);
+        bus.write_bytes(pitch_tex_va, &px[0..8]);
+        bus.write_bytes(pitch_tex_va + 32, &px[8..16]);
+
+        let bl_foot =
+            usize::try_from(block_linear_footprint_bytes(8, 2, 1, 0, 0).unwrap().get()).unwrap();
+        let mut tiled = vec![0u8; bl_foot];
+        swizzle_subrect(&mut tiled, &px, bl_full_rect(8, 2)).unwrap();
+        bus.write_bytes(bl_tex_va, &tiled);
+
+        bus.write_words(
+            header_va,
+            &make_tic_a8b8g8r8(pitch_tex_va, 2, 2, false, 32, 1),
+        );
+        bus.write_words(
+            header_va + 32,
+            &make_tic_a8b8g8r8(bl_tex_va, 2, 2, true, 0, 7),
+        );
+        bus.write_words(sampler_va, &make_tsc(0, 1, 1, 2));
+        bus.write_words(sampler_va + 32, &make_tsc(2, 0, 2, 1));
+        bus.write_words(sampler_va + 64, &make_tsc(3, 0, 1, 1));
+        bus.write_words(cb_va, &[0u32, 1u32 | (1u32 << 20), 2u32 << 20]);
+
+        let mut cbufs = [None; MAX_CONST_BUFFER_SLOTS];
+        cbufs[0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 16,
+        });
+        let header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 4,
+        };
+        let sampler_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_va),
+            limit: 4,
+        };
+        let b0 = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
+        let b1 = texture_2d_descriptor_binding(ShaderStage::Fragment, 1);
+
+        let decoded = fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &[
+                Texture2dBinding {
+                    binding: b0,
+                    cbuf_byte_offset: 0,
+                },
+                Texture2dBinding {
+                    binding: b1,
+                    cbuf_byte_offset: 4,
+                },
+            ],
+            &cbufs,
+            0,
+            header_pool,
+            sampler_pool,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].slot, 0);
+        assert_eq!(decoded[0].pixels, px);
+        assert_eq!(
+            decoded[0].sampler,
+            Maxwell3dSamplerConfig {
+                min_filter: Maxwell3dFilter::Linear,
+                mag_filter: Maxwell3dFilter::Nearest,
+                address_u: Maxwell3dAddressMode::Repeat,
+                address_v: Maxwell3dAddressMode::MirroredRepeat,
+            }
+        );
+        assert_eq!(decoded[1].slot, 1);
+        assert_eq!(decoded[1].pixels, px);
+        assert_eq!(
+            decoded[1].sampler,
+            Maxwell3dSamplerConfig {
+                min_filter: Maxwell3dFilter::Nearest,
+                mag_filter: Maxwell3dFilter::Linear,
+                address_u: Maxwell3dAddressMode::ClampToEdge,
+                address_v: Maxwell3dAddressMode::Repeat,
+            }
+        );
+
+        let single_b0 = |off: u32| {
+            [Texture2dBinding {
+                binding: b0,
+                cbuf_byte_offset: off,
+            }]
+        };
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &single_b0(8),
+                &cbufs,
+                0,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_err()
+        );
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &single_b0(0),
+                &cbufs,
+                1,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_err()
+        );
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &single_b0(4),
+                &cbufs,
+                0,
+                Maxwell3dDescriptorPool {
+                    address: GpuVAddr::new(header_va),
+                    limit: 0,
+                },
+                sampler_pool,
+                &mut bus,
+            )
+            .is_err()
+        );
+
+        let rt_va = 0x2_0000u64;
+        bus.map_zero(rt_va, 16);
+        let rt_lin = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 8,
+            height: 2,
+            depth: 1,
+            format: 0xCF,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(16)).unwrap(),
+        };
+        write_rt_readback_to_bus(&rt_lin, &px, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(rt_va, 4), vec![30, 20, 10, 255]);
+        assert!(write_rt_readback_to_bus(&rt_lin, &px[..12], &mut bus).is_err());
+    }
+
+    fn sample_draw_snapshot(rt: Maxwell3dRenderTarget) -> Maxwell3dDrawSnapshot {
+        Maxwell3dDrawSnapshot {
+            rt0: Some(rt),
+            render_targets: vec![Some(rt)],
+            zeta: None,
+            viewport: Maxwell3dViewportSnapshot {
+                scale: [2.0, 2.0, 1.0],
+                translate: [2.0, 2.0, 0.0],
+                clip: CoreViewport {
+                    x: 0,
+                    width: 4,
+                    y: 0,
+                    height: 4,
+                    depth_near_bits: 0.0f32.to_bits(),
+                    depth_far_bits: 1.0f32.to_bits(),
+                },
+            },
+            scissor: CoreScissor {
+                enabled: false,
+                min_x: 0,
+                max_x: 0,
+                min_y: 0,
+                max_y: 0,
+            },
+            depth_state: Maxwell3dDepthState {
+                test_enable: false,
+                write_enable: false,
+                compare_func: 2,
+            },
+            blend_state: Maxwell3dBlendState {
+                enable: false,
+                color_op: 1,
+                src_color_factor: 2,
+                dst_color_factor: 1,
+                alpha_op: 1,
+                src_alpha_factor: 2,
+                dst_alpha_factor: 1,
+                color_write_mask: 0x0F,
+            },
+            vertex_program: Maxwell3dShaderProgramSnapshot {
+                enabled: true,
+                gpu_va: GpuVAddr::new(0x9000),
+                offset: 0,
+            },
+            fragment_program: Maxwell3dShaderProgramSnapshot {
+                enabled: true,
+                gpu_va: GpuVAddr::new(0xA000),
+                offset: 0,
+            },
+            const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
+            tic_pool: Maxwell3dDescriptorPool {
+                address: GpuVAddr::ZERO,
+                limit: 0,
+            },
+            tsc_pool: Maxwell3dDescriptorPool {
+                address: GpuVAddr::ZERO,
+                limit: 0,
+            },
+            vertex_streams: Vec::new(),
+            vertex_attribs: Vec::new(),
+            index_buffer: None,
+            topology: 4,
+            vertex_first: 0,
+            vertex_count: 3,
+            instance_count: 1,
+            base_vertex: 0,
+            base_instance: 0,
+        }
+    }
+
+    #[test]
+    fn lazy_worker_never_spawns_without_3d_ops_and_rejects_invalid_snapshots() {
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert!(!sink.has_spawned_worker());
+        assert!(format!("{sink:?}").contains("worker_spawned: false"));
+
+        let mut bus = SparseBus::default();
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
+        };
+        let base_clear = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+        };
+
+        let mut bad = base_clear.clone();
+        bad.clear_a = false;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad = base_clear.clone();
+        bad.clear_s = true;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad = base_clear.clone();
+        bad.rt_index = 1;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad = base_clear.clone();
+        bad.scissor = Some(CoreScissor {
+            enabled: true,
+            min_x: 0,
+            max_x: 2,
+            min_y: 0,
+            max_y: 2,
+        });
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad = base_clear.clone();
+        bad.rt = None;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad = base_clear.clone();
+        bad.clear_z = true;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad.zeta = Some(Maxwell3dZetaTarget {
+            address: GpuVAddr::new(0x2000),
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: 0x0B,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap(),
+        });
+        assert!(sink.clear(&bad, &mut bus).is_err());
+        bad.zeta.as_mut().unwrap().format = 0x0A;
+        bad.zeta.as_mut().unwrap().width = 8;
+        assert!(sink.clear(&bad, &mut bus).is_err());
+
+        let base_draw = sample_draw_snapshot(rt);
+        let mut bad_draw = base_draw.clone();
+        bad_draw.instance_count = 2;
+        assert!(sink.draw(&bad_draw, &mut bus).is_err());
+        bad_draw = base_draw.clone();
+        bad_draw.scissor = CoreScissor {
+            enabled: true,
+            min_x: 4,
+            max_x: 2,
+            min_y: 0,
+            max_y: 4,
+        };
+        assert!(sink.draw(&bad_draw, &mut bus).is_err());
+        bad_draw = base_draw;
+        bad_draw.index_buffer = Some(Maxwell3dIndexBufferSnapshot {
+            gpu_va: GpuVAddr::new(0xB000),
+            limit: GpuVAddr::new(0xB003),
+            format_bytes: 1,
+            first: 0,
+            count: 3,
+            range: GpuVAddrRange::new(GpuVAddr::new(0xB000), ByteLen::new(3)).unwrap(),
+        });
+        assert!(sink.draw(&bad_draw, &mut bus).is_err());
+
+        assert!(!sink.has_spawned_worker());
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        assert!(matches!(
+            vk_err_to_exec_err(&VkBackendError::UnsupportedPacket("x")),
+            GpuExecError::UnsupportedOp { .. }
+        ));
+        assert!(matches!(
+            vk_err_to_exec_err(&VkBackendError::FenceExhausted),
+            GpuExecError::InvalidSurface(_)
+        ));
+    }
+
+    #[test]
+    fn rtx_e2e_clear_cbuf_upload_and_draw_arrays_pitch_and_block_linear() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+
+        let (w, h) = (16u32, 16u32);
+        let prog_base = 0x0010_0000u64;
+        let (vs_off, fs_off) = (0x0000u32, 0x0400u32);
+        let (vb_va, cb_va) = (0x0020_0000u64, 0x0021_0000u64);
+        let (rt_pitch_va, rt_bl_va) = (0x0030_0000u64, 0x0040_0000u64);
+        let (pb1_va, pb2_va) = (0x0050_0000u64, 0x0051_0000u64);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ldc_b32(0, 0, 0),
+                enc_ldc_b32(1, 0, 4),
+                enc_ldc_b32(2, 0, 8),
+                enc_ldc_b32(3, 0, 12),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_base + u64::from(vs_off), &vs);
+        bus.write_bytes(prog_base + u64::from(fs_off), &fs);
+
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ]);
+        bus.write_bytes(vb_va, &verts);
+        bus.map_zero(cb_va, 16);
+        bus.map_zero(rt_pitch_va, usize::try_from(w * h * 4).unwrap());
+        let bl_foot = usize::try_from(
+            block_linear_footprint_bytes(w * 4, h, 1, 0, 0)
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+        bus.map_zero(rt_bl_va, bl_foot);
+
+        let mut pb1 = Vec::new();
+        push_one(&mut pb1, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb1, rt_pitch_va, w * 4, h, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb1, w, h);
+        push_inc(
+            &mut pb1,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+        push_one(&mut pb1, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb1, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_one(
+            &mut pb1,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH,
+            va_hi(cb_va),
+        );
+        push_one(
+            &mut pb1,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+            va_lo(cb_va),
+        );
+        push_one(&mut pb1, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb1,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+        push_one(&mut pb1, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+        push_programs_and_vb(
+            &mut pb1,
+            prog_base,
+            vs_off,
+            fs_off,
+            vb_va,
+            verts.len(),
+            0x10,
+        );
+        push_one(
+            &mut pb1,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            encode_vertex_attrib(0, 0, 0, 0x01, 7),
+        );
+        push_one(&mut pb1, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb1, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb1, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb1, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb1, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb1_va, &pb1);
+        let stats1 = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb1_va, pb1.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!((stats1.clears_3d, stats1.draws_3d), (1, 1));
+        assert!(sink.has_spawned_worker());
+        assert_eq!(
+            bus.read_bytes(rt_pitch_va + u64::from((8 * w + 8) * 4), 4),
+            vec![0, 255, 0, 255]
+        );
+
+        let mut pb2 = Vec::new();
+        push_bind_rt0(&mut pb2, rt_bl_va, w, h, 0xCF, 0);
+        push_one(&mut pb2, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb2, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb2,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb2_va, &pb2);
+        let stats2 = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb2_va, pb2.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!((stats2.clears_3d, stats2.draws_3d), (1, 1));
+
+        let tiled_out = bus.read_bytes(rt_bl_va, bl_foot);
+        let mut linear_bgra = vec![0u8; usize::try_from(w * h * 4).unwrap()];
+        unswizzle_subrect(&mut linear_bgra, &tiled_out, bl_full_rect(w * 4, h)).unwrap();
+        let center_off = usize::try_from((8 * w + 8) * 4).unwrap();
+        assert_eq!(&linear_bgra[center_off..center_off + 4], &[0, 0, 255, 255]);
+        let alive = sink.worker_alive_flag().unwrap();
+        assert!(alive.load(Ordering::Acquire));
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+        assert!(!alive.load(Ordering::Acquire));
+    }
+
+    fn setup_texs_depth_blend_bus(bus: &mut SparseBus, w: u32, h: u32) -> (usize, usize) {
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0x3)], 0xF, &[(0, 0x3)]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_ald(4, 0x90, 1),
+                enc_ast(4, 0x80, 1),
+                enc_exit(),
+            ],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(
+                &[(
+                    0,
+                    [
+                        PixelImap::Perspective,
+                        PixelImap::Perspective,
+                        PixelImap::Unused,
+                        PixelImap::Unused,
+                    ],
+                )],
+                0xF,
+                false,
+            ),
+            &[
+                enc_ipa(4, 0x20),
+                enc_ipa(5, 0x21),
+                enc_texs_rgba_2d(0, 2, 4, 5, 0),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(0x0010_0000, &vs);
+        bus.write_bytes(0x0010_0400, &fs);
+
+        let tex_px: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, // row 0
+            255, 0, 0, 255, 0, 255, 0, 128, // row 1
+        ];
+        let tex_foot =
+            usize::try_from(block_linear_footprint_bytes(8, 2, 1, 0, 0).unwrap().get()).unwrap();
+        let mut tex_tiled = vec![0u8; tex_foot];
+        swizzle_subrect(&mut tex_tiled, &tex_px, bl_full_rect(8, 2)).unwrap();
+        bus.write_bytes(0x0025_0000, &tex_tiled);
+        bus.write_words(
+            0x0023_0000,
+            &make_tic_a8b8g8r8(0x0025_0000, 2, 2, true, 0, 1),
+        );
+        bus.write_words(0x0024_0000, &make_tsc(2, 2, 1, 1));
+        bus.write_words(0x0022_0000, &[0u32, 0, 0, 0]);
+
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.5, 1.0, 0.25, 0.25, 3.0, -1.0, 0.5, 1.0, 0.25, 0.25, -1.0, 3.0, 0.5, 1.0,
+            0.25, 0.25, // Tri 0 (z=0.5, red)
+            -1.0, -1.0, 0.8, 1.0, 0.75, 0.25, 3.0, -1.0, 0.8, 1.0, 0.75, 0.25, -1.0, 3.0, 0.8, 1.0,
+            0.75, 0.25, // Tri 1 (z=0.8, occluded)
+            -1.0, -1.0, 0.2, 1.0, 0.75, 0.25, 3.0, -1.0, 0.2, 1.0, 0.75, 0.25, -1.0, 3.0, 0.2, 1.0,
+            0.75, 0.25, // Tri 2 (z=0.2, alpha-blended green)
+        ]);
+        bus.write_bytes(0x0020_0000, &verts);
+        let idx_bytes: Vec<u8> = (0u16..9u16).flat_map(u16::to_le_bytes).collect();
+        bus.write_bytes(0x0021_0000, &idx_bytes);
+        let rt_bytes = usize::try_from(w.wrapping_mul(h).wrapping_mul(4)).unwrap();
+        bus.map_zero(0x0030_0000, rt_bytes);
+        bus.map_zero(0x0031_0000, rt_bytes);
+        (verts.len(), idx_bytes.len())
+    }
+
+    #[test]
+    fn rtx_e2e_draw_indexed_texs_block_linear_depth_and_alpha_blend() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 2).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+        let (w, h) = (16u32, 16u32);
+        let (vb_len, ib_len) = setup_texs_depth_blend_bus(&mut bus, w, h);
+
+        let (rt_va, zeta_va, pb_va) = (0x0030_0000u64, 0x0031_0000u64, 0x0050_0000u64);
+        let (ib_va, cb_va, header_va, sampler_va) = (
+            0x0021_0000u64,
+            0x0022_0000u64,
+            0x0023_0000u64,
+            0x0024_0000u64,
+        );
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, w * 4, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[va_hi(zeta_va), va_lo(zeta_va), 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, w, h);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 1.0f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::TEX_HEADER_BASE,
+            &[va_hi(header_va), va_lo(header_va), 4],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::TEX_SAMPLER_BASE,
+            &[va_hi(sampler_va), va_lo(sampler_va), 4],
+        );
+        push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH,
+            va_hi(cb_va),
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+            va_lo(cb_va),
+        );
+        let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+        push_one(&mut pb, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+        push_programs_and_vb(&mut pb, 0x0010_0000, 0, 0x0400, 0x0020_0000, vb_len, 0x18);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            encode_vertex_attrib(0, 0, 0, 0x01, 7),
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE + 1,
+            encode_vertex_attrib(1, 0, 16, 0x04, 7),
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 2);
+
+        let ib_limit = ib_va
+            .wrapping_add(u64::try_from(ib_len).unwrap())
+            .wrapping_sub(1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::INDEX_BUFFER_BASE,
+            &[
+                va_hi(ib_va),
+                va_lo(ib_va),
+                va_hi(ib_limit),
+                va_lo(ib_limit),
+                1,
+                0,
+            ],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_BASE + 5, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        push_one(&mut pb, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 0);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::BLEND_BASE,
+            &[1, 1, 5, 6, 1, 2, 0, 6],
+        );
+        push_one(&mut pb, maxwell3d_reg::BLEND_ENABLE_BASE, 1);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_BASE + 5, 6);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &pb);
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, pb.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!((stats.clears_3d, stats.draws_3d), (1, 3));
+
+        let px = bus.read_bytes(rt_va + u64::from((8 * w + 8) * 4), 4);
+        assert!((126..=129).contains(&px[0]), "expected R~127, got {px:?}");
+        assert!((126..=129).contains(&px[1]), "expected G~128, got {px:?}");
+        assert_eq!(px[2], 0, "expected B=0, got {px:?}");
+        assert_eq!(px[3], 255, "expected A=255, got {px:?}");
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn edge_cases_cover_shader_tic_viewport_scissor_blend_and_limits() {
+        assert_eq!(
+            Maxwell3dTopology::from_maxwell_raw(0x3),
+            Ok(Maxwell3dTopology::LineStrip)
+        );
+        assert_eq!(Maxwell3dVertexFormat::Float1.byte_size(), 4);
+        assert!(check_surface_limit(DEFAULT_MAX_SURFACE_BYTES).is_ok());
+        assert!(check_surface_limit(DEFAULT_MAX_SURFACE_BYTES + 1).is_err());
+
+        // Viewport non-finite & overflow guards
+        let base_vp = Maxwell3dViewportSnapshot {
+            scale: [8.0, 4.0, 1.0],
+            translate: [8.0, 4.0, 0.0],
+            clip: CoreViewport {
+                x: 0,
+                width: 16,
+                y: 0,
+                height: 8,
+                depth_near_bits: 0.0f32.to_bits(),
+                depth_far_bits: 1.0f32.to_bits(),
+            },
+        };
+        let bad_vps = [
+            Maxwell3dViewportSnapshot {
+                scale: [8.0, f32::NAN, 1.0],
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                translate: [f32::NAN, 4.0, 0.0],
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                translate: [8.0, f32::NAN, 0.0],
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                clip: CoreViewport {
+                    depth_near_bits: f32::NAN.to_bits(),
+                    ..base_vp.clip
+                },
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                clip: CoreViewport {
+                    depth_far_bits: f32::NAN.to_bits(),
+                    ..base_vp.clip
+                },
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                scale: [8.0, f32::MAX, 1.0],
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                scale: [f32::MAX * 0.5, 4.0, 1.0],
+                translate: [-f32::MAX, 4.0, 0.0],
+                ..base_vp
+            },
+            Maxwell3dViewportSnapshot {
+                scale: [8.0, f32::MAX * 0.5, 1.0],
+                translate: [8.0, -f32::MAX, 0.0],
+                ..base_vp
+            },
+        ];
+        for vp in &bad_vps {
+            assert!(map_maxwell_viewport(vp).is_err());
+        }
+
+        // forward_bra_target boundary: target == word_offset returns None
+        assert_eq!(forward_bra_target(8, enc_bra(0, false, -8)), None);
+        assert_eq!(forward_bra_target(8, enc_bra(0, false, 0)), Some(16));
+
+        // Shader fetcher edge cases
+        let mut bus = SparseBus::default();
+        let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+        // 1) Unmapped bundle BEFORE any EXIT fails closed with UnmappedGpuVa (not treated as clean stop).
+        let nop_only = build_shader_stream(vs_hdr, &[enc_nop()]);
+        bus.write_bytes(0x1000, &nop_only);
+        assert!(matches!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x1000), ShaderStage::Vertex, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        // 2) Non-BRA instruction with bits [43:20] set does NOT extend max_bra_target past EXIT.
+        let fake_bra_nop = enc_nop() | (0x40u64 << 20);
+        let two_bundle =
+            build_shader_stream(vs_hdr, &[fake_bra_nop, enc_exit(), enc_nop(), enc_exit()]);
+        bus.write_bytes(0x2000, &two_bundle);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x2000), ShaderStage::Vertex, &mut bus)
+                .unwrap()
+                .len(),
+            80 + 32
+        );
+        // 3) Predicated EXIT and non-T flow_test EXIT do NOT terminate fetch early.
+        let pred_exit = (0xE300u64 << 48) | 0x0F; // @P0 EXIT
+        let non_t_exit = (0xE300u64 << 48) | PRED_PT; // flow_test=0
+        let multi_exit =
+            build_shader_stream(vs_hdr, &[pred_exit, non_t_exit, enc_nop(), enc_exit()]);
+        bus.write_bytes(0x3000, &multi_exit);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x3000), ShaderStage::Vertex, &mut bus)
+                .unwrap()
+                .len(),
+            80 + 64
+        );
+        // 4) EXIT placed strictly AT MAX_SHADER_CODE_BYTES is beyond ceiling and fails closed.
+        let mut at_ceiling = Vec::from(vs_hdr);
+        let nop_b = pack_bundles(&[enc_nop(), enc_nop(), enc_nop()]);
+        for _ in 0..(MAX_SHADER_CODE_BYTES / 32) {
+            at_ceiling.extend_from_slice(&nop_b);
+        }
+        at_ceiling.extend_from_slice(&pack_bundles(&[enc_exit()]));
+        bus.write_bytes(0x10_0000, &at_ceiling);
+        assert!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x10_0000), ShaderStage::Vertex, &mut bus)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edge_cases_cover_scissor_blend_and_clear_draw_guards() {
+        assert_eq!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 1,
+                    max_x: 5,
+                    min_y: 2,
+                    max_y: 7
+                },
+                16,
+                16,
+            ),
+            Ok(Maxwell3dScissor {
+                x: 1,
+                y: 2,
+                width: 4,
+                height: 5
+            })
+        );
+        assert!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 4,
+                    max_x: 4,
+                    min_y: 0,
+                    max_y: 4
+                },
+                16,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 0,
+                    max_x: 4,
+                    min_y: 4,
+                    max_y: 4
+                },
+                16,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 0,
+                    max_x: 4,
+                    min_y: 5,
+                    max_y: 2
+                },
+                16,
+                16
+            )
+            .is_err()
+        );
+
+        let disabled_blend = map_draw_blend_state(Maxwell3dBlendState {
+            enable: false,
+            color_op: 0,
+            src_color_factor: 0,
+            dst_color_factor: 0,
+            alpha_op: 0,
+            src_alpha_factor: 0,
+            dst_alpha_factor: 0,
+            color_write_mask: 0xF5,
+        })
+        .unwrap();
+        assert!(!disabled_blend.enable);
+        assert_eq!(disabled_blend.color_write_mask, 0x05);
+        let enabled_blend = map_draw_blend_state(Maxwell3dBlendState {
+            enable: true,
+            color_op: 1,
+            src_color_factor: 2,
+            dst_color_factor: 1,
+            alpha_op: 1,
+            src_alpha_factor: 2,
+            dst_alpha_factor: 1,
+            color_write_mask: 0xFA,
+        })
+        .unwrap();
+        assert!(enabled_blend.enable);
+        assert_eq!(enabled_blend.color_write_mask, 0x0A);
+    }
+
+    #[test]
+    fn edge_cases_cover_tic_rt_cbuf_clear_and_draw_boundaries() {
+        let mut bus = SparseBus::default();
+        let (cb_va, header_va, sampler_va, tex_va) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
+        bus.map_zero(tex_va, 128);
+        bus.write_words(cb_va, &[0u32]);
+        bus.write_words(sampler_va, &make_tsc(0, 0, 1, 1));
+        let mut cbufs = [None; MAX_CONST_BUFFER_SLOTS];
+        cbufs[0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 4,
+        });
+        let header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 0,
+        };
+        let sampler_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_va),
+            limit: 0,
+        };
+        let b0 = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
+
+        // Exact boundary: index == pool.limit (0 == 0), end_off == size (4 == 4), pitch_bytes == row_bytes (32 == 8*4)
+        bus.write_words(header_va, &make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1));
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_byte_offset: 0
+                }],
+                &cbufs,
+                0,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_ok()
+        );
+        // end_off > size fails
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_byte_offset: 4
+                }],
+                &cbufs,
+                0,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_err()
+        );
+        // pitch_bytes < row_bytes (width=16 => row_bytes=64 > pitch=32) fails
+        bus.write_words(header_va, &make_tic_a8b8g8r8(tex_va, 16, 2, false, 32, 1));
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_byte_offset: 0
+                }],
+                &cbufs,
+                0,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_err()
+        );
+        // Reject unsupported format, component type, texture type, sRGB, zero address
+        let mut bad_tics = [
+            make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
+            make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
+            make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 0), // Texture1D
+            make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
+            make_tic_a8b8g8r8(0, 8, 2, false, 32, 1), // zero addr
+        ];
+        bad_tics[0][0] = (bad_tics[0][0] & !0x7F) | 0x0F; // R32 format
+        bad_tics[1][0] = (bad_tics[1][0] & !(7 << 7)) | (7 << 7); // Float component
+        bad_tics[3][4] |= 1 << 22; // sRGB
+        for tic_w in &bad_tics {
+            bus.write_words(header_va, tic_w);
+            assert!(
+                fetch_maxwell_textures_2d(
+                    ShaderStage::Fragment,
+                    &[Texture2dBinding {
+                        binding: b0,
+                        cbuf_byte_offset: 0
+                    }],
+                    &cbufs,
+                    0,
+                    header_pool,
+                    sampler_pool,
+                    &mut bus,
+                )
+                .is_err()
+            );
+        }
+
+        // rt_pixel_width_and_format boundaries
+    }
+
+    #[test]
+    fn edge_cases_cover_rt_cbuf_clear_and_draw_boundaries() {
+        let mut bus = SparseBus::default();
+        let cb_va = 0x1000u64;
+        let mut cbufs = [None; MAX_CONST_BUFFER_SLOTS];
+        cbufs[0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 4,
+        });
+        let mut rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 4,
+            height: 1,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(4)).unwrap(),
+        };
+        assert_eq!(
+            rt_pixel_width_and_format(&rt),
+            Ok((1, PixelFormat::Rgba8Unorm))
+        );
+        rt.width = 2;
+        assert!(rt_pixel_width_and_format(&rt).is_err());
+        rt.width = 6;
+        assert!(rt_pixel_width_and_format(&rt).is_err());
+        rt.width = 4;
+        rt.height = 0;
+        assert!(rt_pixel_width_and_format(&rt).is_err());
+        rt.height = 1;
+        rt.address = GpuVAddr::ZERO;
+        assert!(rt_pixel_width_and_format(&rt).is_err());
+
+        // fetch_stage_cbufs: min_bytes > bound.size fails, min_bytes < bound.size succeeds
+        bus.map_zero(cb_va, 32);
+        let mut out_cbufs = Vec::new();
+        assert_eq!(
+            fetch_stage_cbufs(
+                ShaderStage::Fragment,
+                &[CbufBinding {
+                    binding: 0,
+                    descriptor_binding: 0,
+                    max_byte_offset: 0
+                }],
+                &cbufs, // size=4 < min_bytes=16
+                &mut bus,
+                &mut out_cbufs,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))
+        );
+        cbufs[0].as_mut().unwrap().size = 32; // size=32 > min_bytes=16
+        assert!(
+            fetch_stage_cbufs(
+                ShaderStage::Fragment,
+                &[CbufBinding {
+                    binding: 0,
+                    descriptor_binding: 0,
+                    max_byte_offset: 0
+                }],
+                &cbufs,
+                &mut bus,
+                &mut out_cbufs,
+            )
+            .is_ok()
+        );
+
+        // Clear partial-channel & layer guards + draw mode/depth guards
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let valid_rt = Maxwell3dRenderTarget {
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            ..rt
+        };
+        let base_clear = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(valid_rt),
+            zeta: None,
+            clear_color: [0.0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+        };
+        for mask in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let mut c = base_clear.clone();
+            (c.clear_r, c.clear_g, c.clear_b, c.clear_a) = mask;
+            assert!(sink.clear(&c, &mut bus).is_err());
+        }
+        let mut c_layer = base_clear;
+        c_layer.layer = 1;
+        assert!(sink.clear(&c_layer, &mut bus).is_err());
+        assert!(!sink.has_spawned_worker());
+    }
+
+    #[test]
+    fn edge_cases_cover_draw_base_vertex_instance_rt_and_finish() {
+        let mut bus = SparseBus::default();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let valid_rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
+        };
+        let base_draw = sample_draw_snapshot(valid_rt);
+        let unsupported_mode = Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_draw_unsupported_mode",
+        });
+        let mut d = base_draw.clone();
+        d.base_instance = 1;
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_base_instance",
+            })
+        );
+        d = base_draw.clone();
+        d.base_vertex = -1;
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_base_vertex",
+            })
+        );
+        d = base_draw.clone();
+        d.rt0 = None;
+        d.render_targets = vec![None, Some(valid_rt)]; // RT_CONTROL = 0x82
+        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        d = base_draw.clone();
+        d.rt0 = None;
+        d.render_targets = vec![None];
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))
+        );
+        d = base_draw.clone();
+        d.render_targets.clear();
+        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        d = base_draw.clone();
+        d.vertex_program.enabled = false;
+        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        d = base_draw.clone();
+        d.fragment_program.enabled = false;
+        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        d = base_draw.clone();
+        d.instance_count = 2;
+        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        d = base_draw;
+        d.depth_state.write_enable = true;
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))
+        );
+        assert!(!sink.has_spawned_worker());
+
+        // finish() propagates disconnected worker error instead of returning Ok(Default).
+        let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel(1);
+        drop(dead_rx);
+        let mut dead_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        dead_sink.worker = Some(super::WorkerHandle {
+            tx: dead_tx,
+            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            join: None,
+        });
+        assert!(dead_sink.finish().is_err());
+    }
+
+    #[test]
+    fn rtx_u32_indexed_draw_and_drop_shuts_down_worker_cleanly() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 3).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+        let (w, h) = (8u32, 8u32);
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ldc_b32(0, 0, 0),
+                enc_ldc_b32(1, 0, 4),
+                enc_ldc_b32(2, 0, 8),
+                enc_ldc_b32(3, 0, 12),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(0x0010_0000, &vs);
+        bus.write_bytes(0x0010_0400, &fs);
+        // Vertices 0..3 are degenerate/offscreen; vertices 3..6 form the fullscreen triangle,
+        // selected via GLOBAL_BASE_VERTEX_INDEX (0x050D) = 3 with U32 indices [0, 1, 2].
+        let verts = encode_f32s(&[
+            -2.0, -2.0, 0.0, 1.0, -2.0, -2.0, 0.0, 1.0, -2.0, -2.0, 0.0,
+            1.0, // 0..3 offscreen
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, // 3..6 fullscreen
+        ]);
+        bus.write_bytes(0x0020_0000, &verts);
+        bus.write_words(0x0021_0000, &[0u32, 1, 2]);
+        bus.write_words(0x0022_0000, &[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
+        bus.map_zero(
+            0x0030_0000,
+            usize::try_from(w.wrapping_mul(h).wrapping_mul(4)).unwrap(),
+        );
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, 0x0030_0000, w * 4, h, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb, w, h);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH, 0);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+            0x0022_0000,
+        );
+        let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+        push_one(&mut pb, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+        push_programs_and_vb(
+            &mut pb,
+            0x0010_0000,
+            0,
+            0x0400,
+            0x0020_0000,
+            verts.len(),
+            0x10,
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            encode_vertex_attrib(0, 0, 0, 0x01, 7),
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        // Index buffer format=2 => U32 (4 bytes), GLOBAL_BASE_VERTEX_INDEX (0x050D) = 3
+        push_one(&mut pb, 0x050D, 3);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::INDEX_BUFFER_BASE,
+            &[0, 0x0021_0000, 0, 0x0021_000B, 2, 0],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(
+            bus.read_bytes(0x0030_0000 + u64::from((4 * w + 4) * 4), 4),
+            vec![0, 0, 255, 255]
+        );
+        let alive = sink.worker_alive_flag().unwrap();
+        assert!(alive.load(Ordering::Acquire));
+        drop(sink);
+        assert!(!alive.load(Ordering::Acquire));
+    }
+}

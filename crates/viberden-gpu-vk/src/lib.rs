@@ -10,6 +10,7 @@ pub mod device_policy;
 pub mod headless;
 pub mod maxwell_3d;
 pub(crate) mod maxwell_3d_pool;
+pub mod maxwell_3d_sink;
 pub mod maxwell_3d_state;
 pub mod recorder;
 pub(crate) mod resources;
@@ -39,6 +40,12 @@ pub use maxwell_3d::{
     Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
 };
 pub use maxwell_3d_pool::MAX_PREFETCH_QUEUE_DEPTH;
+pub use maxwell_3d_sink::{
+    MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, fetch_maxwell_shader_bytecode,
+    fetch_maxwell_textures_2d, map_maxwell_blend_factor, map_maxwell_blend_op,
+    map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology, map_maxwell_vertex_layout,
+    map_maxwell_viewport, write_rt_readback_to_bus,
+};
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
     Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,

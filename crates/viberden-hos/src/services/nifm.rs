@@ -163,6 +163,7 @@ pub struct NifmState {
     wireless_enabled: bool,
     ethernet_enabled: bool,
     background_request_enabled: bool,
+    offline_rejections: u64,
 }
 
 impl NifmState {
@@ -173,7 +174,15 @@ impl NifmState {
             wireless_enabled: false,
             ethernet_enabled: false,
             background_request_enabled: false,
+            offline_rejections: 0,
         }
+    }
+
+    /// Returns the number of deterministic offline rejections (`NIFM_NO_INTERNET_CONNECTION`)
+    /// returned by `IGeneralService` and `IRequest` so far.
+    #[must_use]
+    pub const fn offline_rejections(&self) -> u64 {
+        self.offline_rejections
     }
 }
 
@@ -268,12 +277,18 @@ impl ServiceHandler for NifmGeneralService {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(NifmRequest::new(
+                out_objects: vec![OutObject::Interface(Box::new(NifmRequest::with_state(
                     self.service_name,
+                    Arc::clone(&self.state),
                 )))],
                 always_move_handles: false,
             },
-            12 | 15 => IpcResponse::err(NIFM_NO_INTERNET_CONNECTION),
+            12 | 15 => {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.offline_rejections = guard.offline_rejections.saturating_add(1);
+                }
+                IpcResponse::err(NIFM_NO_INTERNET_CONNECTION)
+            }
             16 => {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -332,6 +347,7 @@ impl ServiceHandler for NifmGeneralService {
 #[derive(Debug)]
 pub struct NifmRequest {
     service_name: &'static str,
+    nifm_state: Option<Arc<Mutex<NifmState>>>,
     state: NifmRequestState,
     requirement_preset: u32,
     confirmation_option: u8,
@@ -346,6 +362,22 @@ impl NifmRequest {
     pub const fn new(service_name: &'static str) -> Self {
         Self {
             service_name,
+            nifm_state: None,
+            state: NifmRequestState::NotSubmitted,
+            requirement_preset: 0,
+            confirmation_option: 0,
+            event1: None,
+            event1_pending_signal: false,
+            event2: None,
+        }
+    }
+
+    /// Creates a new unsubmitted offline `nifm::IRequest` linked to shared [`NifmState`].
+    #[must_use]
+    pub const fn with_state(service_name: &'static str, state: Arc<Mutex<NifmState>>) -> Self {
+        Self {
+            service_name,
+            nifm_state: Some(state),
             state: NifmRequestState::NotSubmitted,
             requirement_preset: 0,
             confirmation_option: 0,
@@ -419,7 +451,14 @@ impl ServiceHandler for NifmRequest {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             0 => IpcResponse::ok_raw((self.state as u32).to_le_bytes().to_vec()),
-            1 => IpcResponse::err(NIFM_NO_INTERNET_CONNECTION),
+            1 => {
+                if let Some(state) = &self.nifm_state
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.offline_rejections = guard.offline_rejections.saturating_add(1);
+                }
+                IpcResponse::err(NIFM_NO_INTERNET_CONNECTION)
+            }
             2 => self.handle_get_events(ctx),
             3 => {
                 if self.state != NifmRequestState::NotSubmitted {
@@ -1246,5 +1285,88 @@ mod tests {
             let _ = kernel.dispatch_svc(caller, SvcRequest::CloseHandle { handle: h }, None);
         }
         router.reclaim_session(&mut kernel, req_sess);
+    }
+
+    #[test]
+    fn nifm_tracks_offline_rejections_across_general_and_request() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let state = Arc::new(Mutex::new(NifmState::new()));
+        let state_ref = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("nifm:u", move || {
+                Box::new(NifmStaticService::new("nifm:u", Arc::clone(&state_ref)))
+            })
+            .unwrap();
+        let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "nifm:u");
+        let mut mem = MockGuestMem::new();
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        let gen_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        let gen_sess = resolve_move_session(&kernel, gen_resp.move_handles[0]);
+
+        // Non-error queries do not increment offline_rejections.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                gen_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        // GetCurrentIpAddress (12) and GetCurrentIpConfigInfo (15) increment offline_rejections.
+        for (expected, cmd) in [(1_u64, 12_u32), (2, 15)] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    gen_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                NIFM_NO_INTERNET_CONNECTION
+            );
+            assert_eq!(state.lock().unwrap().offline_rejections(), expected);
+        }
+
+        // IRequest::GetResult (1) increments shared NifmState::offline_rejections.
+        let req_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            gen_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        let req_sess = resolve_move_session(&kernel, req_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                req_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+        assert_eq!(state.lock().unwrap().offline_rejections(), 3);
     }
 }

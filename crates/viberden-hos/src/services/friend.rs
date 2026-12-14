@@ -3,6 +3,8 @@
 //! Implements `friend::IServiceCreator`, `friend::IFriendService`, and
 //! `friend::INotificationService` with an empty offline friend list and zero host network access.
 
+use std::sync::{Arc, Mutex};
+
 use viberden_types::KernelObjectHandle;
 
 use crate::ipc::{
@@ -116,15 +118,46 @@ pub const FRIEND_NOTIFICATION_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
+/// Shared per-session offline friend service state.
+#[derive(Debug, Default)]
+pub struct FriendState {
+    offline_rejections: u64,
+}
+
+impl FriendState {
+    /// Creates a new offline [`FriendState`] with zero rejections.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            offline_rejections: 0,
+        }
+    }
+
+    /// Returns the number of deterministic offline rejections (`FRIEND_NOTIFICATION_QUEUE_EMPTY`)
+    /// returned by `friend::INotificationService::Pop` so far.
+    #[must_use]
+    pub const fn offline_rejections(&self) -> u64 {
+        self.offline_rejections
+    }
+}
+
 /// Horizon OS `friend:u` root service (`friend::IServiceCreator`).
 #[derive(Debug, Default)]
-pub struct FriendServiceCreator;
+pub struct FriendServiceCreator {
+    state: Option<Arc<Mutex<FriendState>>>,
+}
 
 impl FriendServiceCreator {
     /// Creates a new `friend:u` service creator.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { state: None }
+    }
+
+    /// Creates a new `friend:u` service creator sharing `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<FriendState>>) -> Self {
+        Self { state: Some(state) }
     }
 }
 
@@ -155,14 +188,16 @@ impl ServiceHandler for FriendServiceCreator {
                 if req.raw_in.len() < 16 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
+                let notif = match &self.state {
+                    Some(state) => FriendNotificationService::with_state(Arc::clone(state)),
+                    None => FriendNotificationService::new(),
+                };
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(
-                        FriendNotificationService::new(),
-                    ))],
+                    out_objects: vec![OutObject::Interface(Box::new(notif))],
                     always_move_handles: false,
                 }
             }
@@ -249,6 +284,7 @@ impl ServiceHandler for FriendService {
 /// Horizon OS `friend::INotificationService` deterministic offline implementation.
 #[derive(Debug, Default)]
 pub struct FriendNotificationService {
+    state: Option<Arc<Mutex<FriendState>>>,
     event: Option<KernelObjectHandle>,
 }
 
@@ -256,7 +292,19 @@ impl FriendNotificationService {
     /// Creates a new offline `friend::INotificationService`.
     #[must_use]
     pub const fn new() -> Self {
-        Self { event: None }
+        Self {
+            state: None,
+            event: None,
+        }
+    }
+
+    /// Creates a new offline `friend::INotificationService` sharing `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<FriendState>>) -> Self {
+        Self {
+            state: Some(state),
+            event: None,
+        }
     }
 
     fn handle_get_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
@@ -299,7 +347,14 @@ impl ServiceHandler for FriendNotificationService {
         match req.cmd_id {
             0 => self.handle_get_event(ctx),
             1 => IpcResponse::ok(),
-            2 => IpcResponse::err(FRIEND_NOTIFICATION_QUEUE_EMPTY),
+            2 => {
+                if let Some(state) = &self.state
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.offline_rejections = guard.offline_rejections.saturating_add(1);
+                }
+                IpcResponse::err(FRIEND_NOTIFICATION_QUEUE_EMPTY)
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -590,5 +645,65 @@ mod tests {
         }
         router.reclaim_session(&mut kernel, notif_sess);
         assert!(kernel.objects().get(ne_obj).is_err());
+    }
+
+    #[test]
+    fn friend_tracks_offline_rejections_on_notification_pop() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let state = Arc::new(Mutex::new(FriendState::new()));
+        let state_ref = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("friend:u", move || {
+                Box::new(FriendServiceCreator::with_state(Arc::clone(&state_ref)))
+            })
+            .unwrap();
+        let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "friend:u");
+        let mut mem = MockGuestMem::new();
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        let notif_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1_u8; 16]),
+        );
+        assert_eq!(notif_resp.result, ResultCode::SUCCESS);
+        let notif_sess = resolve_move_session(&kernel, notif_resp.move_handles[0]);
+
+        // Clear (1) succeeds and does not increment offline_rejections.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        // Pop (2) returns FRIEND_NOTIFICATION_QUEUE_EMPTY and increments offline_rejections.
+        for expected in [1_u64, 2] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    notif_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+                )
+                .result,
+                FRIEND_NOTIFICATION_QUEUE_EMPTY
+            );
+            assert_eq!(state.lock().unwrap().offline_rejections(), expected);
+        }
     }
 }

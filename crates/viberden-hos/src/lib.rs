@@ -92,16 +92,18 @@ pub use runner::{
 };
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use services::{
-    AudioState, BsdState, FSP_STORAGE_COMMANDS, FriendState, HidInputSample, HidKeyboardSample,
-    HidNpadPublicationConfig, HidSharedState, LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES,
-    LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE, LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState,
-    LogManager, Logger, MemoryStorage, NifmState, PCTL_FACTORY_COMMANDS, PCTL_SERVICE_COMMANDS,
-    ParentalControlService, ParentalControlServiceFactory, PctlState, PresentedFrameInfo,
-    ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry, RomFsFileMeta,
-    RomFsFileSpan, RomFsLayout, RomFsView, ServiceDiagnostics, ServiceSet, StorageHandle,
-    VirtualStorage, apply_hid_npad_publication, build_romfs_image, build_romfs_layout,
-    encode_hid_shared_memory_for_config, extract_text_log, npad_button, push_hid_keyboard_sample,
-    push_hid_npad_sample, romfs_hash_name,
+    AudioState, BsdState, FSP_STORAGE_COMMANDS, FontRegion, FriendState, HidInputSample,
+    HidKeyboardSample, HidNpadPublicationConfig, HidSharedState, LM_DEFAULT_DESTINATION,
+    LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE, LOG_MANAGER_COMMANDS,
+    LOGGER_COMMANDS, LmState, LogManager, Logger, MemoryStorage, NifmState, PCTL_FACTORY_COMMANDS,
+    PCTL_SERVICE_COMMANDS, PL_LOAD_STATE_LOADED, PL_SHARED_FONT_COUNT,
+    PL_SHARED_FONT_MANAGER_COMMANDS, PL_SHARED_MEMORY_SIZE, ParentalControlService,
+    ParentalControlServiceFactory, PctlState, PlState, PresentedFrameInfo, ROMFS_ENTRY_EMPTY,
+    ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry, RomFsFileMeta, RomFsFileSpan,
+    RomFsLayout, RomFsView, ServiceDiagnostics, ServiceSet, SharedFontManager, SharedFontType,
+    StorageHandle, VirtualStorage, apply_hid_npad_publication, build_romfs_image,
+    build_romfs_layout, default_shared_font_regions, encode_hid_shared_memory_for_config,
+    extract_text_log, npad_button, push_hid_keyboard_sample, push_hid_npad_sample, romfs_hash_name,
 };
 pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,

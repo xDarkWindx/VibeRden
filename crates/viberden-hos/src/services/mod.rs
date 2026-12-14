@@ -16,6 +16,7 @@ pub mod lm;
 pub mod nifm;
 pub mod nvdrv;
 pub mod pctl;
+pub mod pl;
 pub mod romfs;
 pub mod sd_fs;
 pub mod set;
@@ -107,6 +108,10 @@ pub use pctl::{
     PCTL_FACTORY_COMMANDS, PCTL_SERVICE_COMMANDS, ParentalControlService,
     ParentalControlServiceFactory, PctlState,
 };
+pub use pl::{
+    FontRegion, PL_LOAD_STATE_LOADED, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_MANAGER_COMMANDS,
+    PL_SHARED_MEMORY_SIZE, PlState, SharedFontManager, SharedFontType, default_shared_font_regions,
+};
 pub use romfs::{
     MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
     RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView, VirtualStorage, build_romfs_image,
@@ -195,6 +200,7 @@ pub struct ServiceSet {
     nifm_state: Arc<Mutex<NifmState>>,
     friend_state: Arc<Mutex<FriendState>>,
     pctl_state: Arc<Mutex<PctlState>>,
+    pl_state: Arc<Mutex<PlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
     serial_number: String,
@@ -235,6 +241,7 @@ impl ServiceSet {
             nifm_state: Arc::new(Mutex::new(NifmState::new())),
             friend_state: Arc::new(Mutex::new(FriendState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
+            pl_state: Arc::new(Mutex::new(PlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
             ))),
@@ -309,6 +316,12 @@ impl ServiceSet {
     #[must_use]
     pub fn hid_state(&self) -> Arc<HidSharedState> {
         Arc::clone(&self.hid_state)
+    }
+
+    /// Returns a shared handle to the per-session [`PlState`].
+    #[must_use]
+    pub fn pl_state(&self) -> Arc<Mutex<PlState>> {
+        Arc::clone(&self.pl_state)
     }
 
     /// Captures a point-in-time [`ServiceDiagnostics`] snapshot of offline network rejection and
@@ -455,6 +468,11 @@ impl ServiceSet {
                 ))
             })?;
         }
+
+        let pl_state = Arc::clone(&self.pl_state);
+        registry.register("pl:u", move || {
+            Box::new(SharedFontManager::with_state(Arc::clone(&pl_state)))
+        })?;
 
         registry.register("aoc:u", || Box::new(AddOnContentManager::new()))?;
 
@@ -924,8 +942,8 @@ mod tests {
         ));
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
-            "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
-            "nvdrv:s", "nvdrv:t",
+            "hid", "apm", "apm:sys", "csrng", "pl:u", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv",
+            "nvdrv:a", "nvdrv:s", "nvdrv:t",
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
@@ -996,6 +1014,10 @@ mod tests {
             ("apm::ISession", stubs::APM_SESSION_COMMANDS),
             ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
             ("spl::IRandomInterface", csrng::CSRNG_COMMANDS),
+            (
+                "pl::ISharedFontManager",
+                pl::PL_SHARED_FONT_MANAGER_COMMANDS,
+            ),
             ("aoc::IAddOnContentManager", aoc::AOC_MANAGER_COMMANDS),
             (
                 "vi::IApplicationRootService",
@@ -1049,7 +1071,7 @@ mod tests {
         );
 
         // Requesting unimplemented catalog services returns SM_NOT_REGISTERED and logs MissingService.
-        for name in ["pl:u", "spsm", "bpc", "pcv", "clkrst"] {
+        for name in ["spsm", "bpc", "pcv", "clkrst"] {
             assert_eq!(service_status(name), ServiceSupportStatus::Unimplemented);
             let encoded = encode_service_name(name).expect("encode name");
             let get_req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &encoded);

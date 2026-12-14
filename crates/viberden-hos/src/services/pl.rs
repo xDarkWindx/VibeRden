@@ -1,0 +1,834 @@
+//! Horizon OS `pl:u` (`pl::ISharedFontManager`) shared font service (`#![forbid(unsafe_code)]`).
+//!
+//! Pure Layer 1 deterministic implementation of Horizon OS shared font management:
+//! - `RequestLoad` (cmd 0)
+//! - `GetLoadState` (cmd 1 -> `Loaded` = 1)
+//! - `GetSize` (cmd 2)
+//! - `GetSharedMemoryAddressOffset` (cmd 3)
+//! - `GetSharedMemoryNativeHandle` (cmd 4 -> service-owned `KSharedMemory` copy handle)
+//! - `GetSharedFontInOrderOfPriority` (cmd 5) / `GetSharedFontInOrderOfPriorityForSystem` (cmd 6)
+//!
+//! Reference: `Vibeden/src/core/hle/service/ns/platform_service_manager.cpp`.
+
+use std::sync::{Arc, Mutex};
+
+use viberden_types::{ByteLen, GuestPAddr, KernelObjectHandle};
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::kernel_objects::KSharedMemory;
+use crate::memory_types::MemoryPermission;
+use crate::result::ResultCode;
+
+/// Horizon OS shared font backing memory size (`0x0110_0000` = 17 MiB).
+pub const PL_SHARED_MEMORY_SIZE: usize = 0x0110_0000;
+
+/// Page alignment mask (`4 KiB - 1`) required for shared font physical memory backing.
+const PL_SHARED_MEMORY_PAGE_MASK: u64 = 0xFFF;
+
+/// Number of built-in Horizon OS shared font types (`0..6`).
+pub const PL_SHARED_FONT_COUNT: usize = 6;
+
+/// `nn::pl::LoadState::Loaded` (`1`).
+pub const PL_LOAD_STATE_LOADED: u32 = 1;
+
+/// Default per-font stride in synthetic shared font memory (`4 KiB`).
+const DEFAULT_FONT_SLOT_STRIDE: u32 = 0x1000;
+/// BFTTF header size preceding decrypted font payload (`8` bytes).
+const DEFAULT_FONT_HEADER_BYTES: u32 = 8;
+
+/// Horizon OS `nn::pl::SharedFontType` (`0..6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum SharedFontType {
+    /// Standard (Japan/US/Europe).
+    Standard = 0,
+    /// Chinese Simplified.
+    ChineseSimplified = 1,
+    /// Extended Chinese Simplified.
+    ExtendedChineseSimplified = 2,
+    /// Chinese Traditional.
+    ChineseTraditional = 3,
+    /// Korean.
+    Korean = 4,
+    /// Nintendo Extended (button glyphs / symbols).
+    NintendoExtended = 5,
+}
+
+impl SharedFontType {
+    /// Parses a raw `u32` into a valid [`SharedFontType`], returning `None` for out-of-range
+    /// values (`>= 6`).
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Standard),
+            1 => Some(Self::ChineseSimplified),
+            2 => Some(Self::ExtendedChineseSimplified),
+            3 => Some(Self::ChineseTraditional),
+            4 => Some(Self::Korean),
+            5 => Some(Self::NintendoExtended),
+            _ => None,
+        }
+    }
+
+    /// Returns the zero-based table index (`0..6`) for this font type.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Byte span of a single shared font inside the `pl:u` shared memory region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontRegion {
+    /// Byte offset inside the `PL_SHARED_MEMORY_SIZE` shared memory object.
+    pub offset: u32,
+    /// Byte length of the font payload.
+    pub size: u32,
+}
+
+/// Static command table for `pl::ISharedFontManager` (`pl:u`), matching `hos_catalog`.
+pub const PL_SHARED_FONT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "RequestLoad",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetLoadState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetSharedMemoryAddressOffset",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "GetSharedMemoryNativeHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "GetSharedFontInOrderOfPriority",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "GetSharedFontInOrderOfPriorityForSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Returns deterministic non-overlapping default [`FontRegion`] descriptors for all 6 shared fonts.
+#[must_use]
+pub const fn default_shared_font_regions() -> [FontRegion; PL_SHARED_FONT_COUNT] {
+    let payload_size = DEFAULT_FONT_SLOT_STRIDE.saturating_sub(DEFAULT_FONT_HEADER_BYTES);
+    [
+        FontRegion {
+            offset: DEFAULT_FONT_HEADER_BYTES,
+            size: payload_size,
+        },
+        FontRegion {
+            offset: DEFAULT_FONT_SLOT_STRIDE.saturating_add(DEFAULT_FONT_HEADER_BYTES),
+            size: payload_size,
+        },
+        FontRegion {
+            offset: DEFAULT_FONT_SLOT_STRIDE
+                .saturating_mul(2)
+                .saturating_add(DEFAULT_FONT_HEADER_BYTES),
+            size: payload_size,
+        },
+        FontRegion {
+            offset: DEFAULT_FONT_SLOT_STRIDE
+                .saturating_mul(3)
+                .saturating_add(DEFAULT_FONT_HEADER_BYTES),
+            size: payload_size,
+        },
+        FontRegion {
+            offset: DEFAULT_FONT_SLOT_STRIDE
+                .saturating_mul(4)
+                .saturating_add(DEFAULT_FONT_HEADER_BYTES),
+            size: payload_size,
+        },
+        FontRegion {
+            offset: DEFAULT_FONT_SLOT_STRIDE
+                .saturating_mul(5)
+                .saturating_add(DEFAULT_FONT_HEADER_BYTES),
+            size: payload_size,
+        },
+    ]
+}
+
+/// Shared per-session state for `pl:u` (`pl::ISharedFontManager`).
+#[derive(Debug, Clone)]
+pub struct PlState {
+    regions: [FontRegion; PL_SHARED_FONT_COUNT],
+    shared_memory_paddr: Option<GuestPAddr>,
+    load_requests: [u64; PL_SHARED_FONT_COUNT],
+}
+
+impl Default for PlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlState {
+    /// Creates a deterministic default [`PlState`] with all 6 shared fonts pre-loaded and no
+    /// host-backed physical shared memory address configured yet (`None`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            regions: default_shared_font_regions(),
+            shared_memory_paddr: None,
+            load_requests: [0; PL_SHARED_FONT_COUNT],
+        }
+    }
+
+    /// Configures the guest physical address backing the shared font `KSharedMemory` object.
+    ///
+    /// Fails closed with [`ResultCode::KERNEL_INVALID_ADDRESS`] if `paddr` is not 4 KiB-aligned
+    /// or if `paddr + PL_SHARED_MEMORY_SIZE` overflows `u64`.
+    pub const fn set_shared_memory_paddr(&mut self, paddr: GuestPAddr) -> Result<(), ResultCode> {
+        if (paddr.get() & PL_SHARED_MEMORY_PAGE_MASK) != 0 {
+            return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if paddr
+            .get()
+            .checked_add(PL_SHARED_MEMORY_SIZE as u64)
+            .is_none()
+        {
+            return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        self.shared_memory_paddr = Some(paddr);
+        Ok(())
+    }
+
+    /// Returns the guest physical address backing the shared font `KSharedMemory` object, if
+    /// configured.
+    #[must_use]
+    pub const fn shared_memory_paddr(&self) -> Option<GuestPAddr> {
+        self.shared_memory_paddr
+    }
+
+    /// Returns the [`FontRegion`] descriptor for `font_type`.
+    #[must_use]
+    pub fn region(&self, font_type: SharedFontType) -> FontRegion {
+        self.regions
+            .get(font_type.index())
+            .copied()
+            .unwrap_or(FontRegion { offset: 0, size: 0 })
+    }
+
+    /// Returns the number of `RequestLoad` calls recorded for `font_type`.
+    #[must_use]
+    pub fn load_requests(&self, font_type: SharedFontType) -> u64 {
+        self.load_requests
+            .get(font_type.index())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Horizon OS `pl:u` (`pl::ISharedFontManager`) service handler.
+#[derive(Debug)]
+pub struct SharedFontManager {
+    state: Arc<Mutex<PlState>>,
+    shm_handle: Option<KernelObjectHandle>,
+}
+
+impl Default for SharedFontManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedFontManager {
+    /// Creates a standalone `pl:u` service with fresh [`PlState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(PlState::new())))
+    }
+
+    /// Creates a `pl:u` service sharing `state` across the session.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<PlState>>) -> Self {
+        Self {
+            state,
+            shm_handle: None,
+        }
+    }
+
+    fn parse_font_type(raw_in: &[u8]) -> Result<SharedFontType, ResultCode> {
+        let raw = read_u32_le(raw_in, 0).ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+        SharedFontType::from_u32(raw).ok_or(ResultCode::KERNEL_INVALID_ENUM_VALUE)
+    }
+
+    fn handle_request_load(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let font_type = match Self::parse_font_type(req.raw_in) {
+            Ok(ft) => ft,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let idx = font_type.index();
+        if let Some(slot) = guard.load_requests.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+        IpcResponse::ok()
+    }
+
+    fn handle_get_load_state(req: &IpcRequest<'_>) -> IpcResponse {
+        if let Err(rc) = Self::parse_font_type(req.raw_in) {
+            return IpcResponse::err(rc);
+        }
+        IpcResponse::ok_raw(PL_LOAD_STATE_LOADED.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_size(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let font_type = match Self::parse_font_type(req.raw_in) {
+            Ok(ft) => ft,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        IpcResponse::ok_raw(guard.region(font_type).size.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_shared_memory_offset(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let font_type = match Self::parse_font_type(req.raw_in) {
+            Ok(ft) => ft,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        IpcResponse::ok_raw(guard.region(font_type).offset.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_shared_memory_handle(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let obj_h = if let Some(existing) = self.shm_handle {
+            existing
+        } else {
+            let paddr = {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(paddr) = guard.shared_memory_paddr() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                paddr
+            };
+            let shm = KSharedMemory {
+                paddr,
+                size: ByteLen::new(PL_SHARED_MEMORY_SIZE as u64),
+                owner_permission: MemoryPermission::READ_WRITE,
+                user_permission: MemoryPermission::READ,
+            };
+            match ctx.create_owned_shared_memory(shm) {
+                Ok(h) => {
+                    self.shm_handle = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_get_shared_font_in_order_of_priority(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        // Input: u64 language_code.
+        if req.raw_in.len() < 8 {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        let (Some(&types_cap), Some(&offsets_cap), Some(&sizes_cap)) = (
+            req.buffer_b_lens.first(),
+            req.buffer_b_lens.get(1),
+            req.buffer_b_lens.get(2),
+        ) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let max_count = PL_SHARED_FONT_COUNT
+            .min(types_cap / 4)
+            .min(offsets_cap / 4)
+            .min(sizes_cap / 4);
+        let mut out_types = Vec::with_capacity(max_count.saturating_mul(4));
+        let mut out_offsets = Vec::with_capacity(max_count.saturating_mul(4));
+        let mut out_sizes = Vec::with_capacity(max_count.saturating_mul(4));
+        for (idx, region) in guard.regions.iter().take(max_count).enumerate() {
+            let code = u32::try_from(idx).unwrap_or(0);
+            out_types.extend_from_slice(&code.to_le_bytes());
+            out_offsets.extend_from_slice(&region.offset.to_le_bytes());
+            out_sizes.extend_from_slice(&region.size.to_le_bytes());
+        }
+        // Output raw: Out<bool> fonts_are_loaded (aligned to 4 bytes) + Out<u32> font_count.
+        let mut raw_out = Vec::with_capacity(8);
+        raw_out.extend_from_slice(&[1_u8, 0, 0, 0]);
+        let count_u32 = u32::try_from(max_count).unwrap_or(0);
+        raw_out.extend_from_slice(&count_u32.to_le_bytes());
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out,
+            out_buffers_b: vec![(0, out_types), (1, out_offsets), (2, out_sizes)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for SharedFontManager {
+    fn service_name(&self) -> &'static str {
+        "pl:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "pl::ISharedFontManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        PL_SHARED_FONT_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_request_load(req),
+            1 => Self::handle_get_load_state(req),
+            2 => self.handle_get_size(req),
+            3 => self.handle_get_shared_memory_offset(req),
+            4 => self.handle_get_shared_memory_handle(ctx),
+            5 | 6 => self.handle_get_shared_font_in_order_of_priority(req),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(obj_h) = self.shm_handle.take() {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+    }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::PlatformFacts;
+
+    use super::*;
+    use crate::handle_table::ResolvedHandle;
+    use crate::ipc::wire::BufferDescriptorABW;
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::kernel_objects::KObject;
+    use crate::services::test_harness::{
+        MockGuestMem, build_cmif_req, make_kernel, open_direct_session, send_cmif,
+    };
+
+    fn b_desc(address: u64, size: u64) -> BufferDescriptorABW {
+        BufferDescriptorABW {
+            address,
+            size,
+            flags: 0,
+        }
+    }
+
+    fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+        read_u32_le(bytes, offset).expect("u32")
+    }
+
+    #[test]
+    fn pl_shared_font_manager_all_six_commands_and_handle_lifecycle() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(PlState::new()));
+        state
+            .lock()
+            .expect("lock")
+            .set_shared_memory_paddr(GuestPAddr::new(0x0200_0000))
+            .expect("valid aligned paddr");
+        let st_clone = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("pl:u", move || {
+                Box::new(SharedFontManager::with_state(Arc::clone(&st_clone)))
+            })
+            .expect("register pl:u");
+        let (_gh, pl_sess) = open_direct_session(&mut kernel, &mut router, "pl:u");
+        let mut mem = MockGuestMem::new();
+
+        // Commands 0..=3 across all 6 valid font types.
+        let expected_regions = default_shared_font_regions();
+        for (idx, expected) in expected_regions.iter().enumerate() {
+            let ft = u32::try_from(idx).expect("idx");
+            let ft_bytes = ft.to_le_bytes();
+            let font_enum = SharedFontType::from_u32(ft).expect("valid font");
+            assert_eq!(state.lock().expect("lock").load_requests(font_enum), 0);
+
+            // cmd 0: RequestLoad (twice so load_requests increments past 1).
+            let req0 = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &ft_bytes);
+            assert_eq!(
+                send_cmif(&mut router, &mut kernel, caller, pl_sess, &mut mem, &req0).result,
+                ResultCode::SUCCESS
+            );
+            assert_eq!(state.lock().expect("lock").load_requests(font_enum), 1);
+            assert_eq!(
+                send_cmif(&mut router, &mut kernel, caller, pl_sess, &mut mem, &req0).result,
+                ResultCode::SUCCESS
+            );
+            assert_eq!(state.lock().expect("lock").load_requests(font_enum), 2);
+
+            // cmd 1: GetLoadState -> Loaded (1)
+            let r1 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &ft_bytes),
+            );
+            assert_eq!(r1.result, ResultCode::SUCCESS);
+            assert_eq!(read_u32(&r1.raw_out, 0), PL_LOAD_STATE_LOADED);
+
+            // cmd 2 & 3: GetSize & GetSharedMemoryAddressOffset
+            let r2 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &ft_bytes),
+            );
+            assert_eq!(r2.result, ResultCode::SUCCESS);
+            assert_eq!(read_u32(&r2.raw_out, 0), expected.size);
+            let r3 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &ft_bytes),
+            );
+            assert_eq!(r3.result, ResultCode::SUCCESS);
+            assert_eq!(read_u32(&r3.raw_out, 0), expected.offset);
+            assert!(expected.size > 0);
+            assert!(
+                usize::try_from(expected.offset)
+                    .expect("off")
+                    .saturating_add(usize::try_from(expected.size).expect("sz"))
+                    <= PL_SHARED_MEMORY_SIZE
+            );
+        }
+
+        // cmd 4: GetSharedMemoryNativeHandle returns a cached KSharedMemory handle.
+        let r4a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(r4a.result, ResultCode::SUCCESS);
+        assert_eq!(r4a.copy_handles.len(), 1);
+        let ResolvedHandle::Object(obj_a) = kernel
+            .handle_table()
+            .resolve(r4a.copy_handles[0])
+            .expect("resolve shm a")
+        else {
+            panic!("expected kernel object handle");
+        };
+        let Some(&KObject::SharedMemory(shm)) = kernel.objects().get(obj_a).ok() else {
+            panic!("expected KSharedMemory");
+        };
+        assert_eq!(shm.paddr, GuestPAddr::new(0x0200_0000));
+        assert_eq!(shm.size, ByteLen::new(PL_SHARED_MEMORY_SIZE as u64));
+        assert_eq!(shm.user_permission, MemoryPermission::READ);
+
+        // Second call reuses the same underlying KSharedMemory kernel object.
+        let r4b = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(r4b.result, ResultCode::SUCCESS);
+        let ResolvedHandle::Object(obj_b) = kernel
+            .handle_table()
+            .resolve(r4b.copy_handles[0])
+            .expect("resolve shm b")
+        else {
+            panic!("expected kernel object handle");
+        };
+        assert_eq!(obj_a, obj_b);
+        assert_eq!(kernel.service_ref_count(obj_a), 1);
+
+        // cmd 5 & 6: GetSharedFontInOrderOfPriority populates all 6 fonts into 3 B-buffers.
+        let lang = crate::services::LANG_EN_US.to_le_bytes();
+        let (addr_t, addr_o, addr_s) = (0x0010_0000_u64, 0x0010_1000_u64, 0x0010_2000_u64);
+        for cmd in [5_u32, 6_u32] {
+            let r5 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[b_desc(addr_t, 24), b_desc(addr_o, 24), b_desc(addr_s, 24)],
+                    &[],
+                    cmd,
+                    &lang,
+                ),
+            );
+            assert_eq!(r5.result, ResultCode::SUCCESS);
+            assert_eq!(r5.raw_out[0], 1);
+            assert_eq!(read_u32(&r5.raw_out, 4), 6);
+            let types_buf = mem.read_raw(addr_t, 24);
+            let offsets_buf = mem.read_raw(addr_o, 24);
+            let sizes_buf = mem.read_raw(addr_s, 24);
+            for (idx, expected) in expected_regions.iter().enumerate() {
+                let off = idx.saturating_mul(4);
+                assert_eq!(read_u32(&types_buf, off), u32::try_from(idx).expect("idx"));
+                assert_eq!(read_u32(&offsets_buf, off), expected.offset);
+                assert_eq!(read_u32(&sizes_buf, off), expected.size);
+            }
+        }
+
+        // Closing the session releases the service ref on the cached shared memory object.
+        router.reclaim_session(&mut kernel, pl_sess);
+        assert_eq!(kernel.service_ref_count(obj_a), 0);
+    }
+
+    #[test]
+    fn pl_shared_font_manager_rejects_invalid_font_type_and_truncated_buffers() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("pl:u", || Box::new(SharedFontManager::new()))
+            .expect("register pl:u");
+        let (_gh, pl_sess) = open_direct_session(&mut kernel, &mut router, "pl:u");
+        let mut mem = MockGuestMem::new();
+
+        // Invalid font_type (6 and u32::MAX) rejected fail-closed on cmds 0..=3.
+        for cmd in 0..=3 {
+            for bad in [6_u32, u32::MAX] {
+                let resp = send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    pl_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &bad.to_le_bytes()),
+                );
+                assert_eq!(resp.result, ResultCode::KERNEL_INVALID_ENUM_VALUE);
+            }
+            // Truncated raw_in (< 4 bytes) rejected with CMIF_INVALID_IN_RAW_SIZE.
+            assert_eq!(
+                SharedFontManager::parse_font_type(&[0_u8; 2]),
+                Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
+            );
+        }
+
+        // cmd 5 with truncated raw_in (< 8 bytes) rejected.
+        let mgr_direct = SharedFontManager::new();
+        let short_req = IpcRequest {
+            is_tipc: false,
+            cmd_id: 5,
+            caller_pid: None,
+            raw_in: &[0_u8; 4],
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: &[24, 24, 24],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        };
+        assert_eq!(
+            mgr_direct
+                .handle_get_shared_font_in_order_of_priority(&short_req)
+                .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        // Exact 8-byte raw_in succeeds (kills < vs <= mutant).
+        let exact_req = IpcRequest {
+            raw_in: &[0_u8; 8],
+            ..short_req
+        };
+        assert_eq!(
+            mgr_direct
+                .handle_get_shared_font_in_order_of_priority(&exact_req)
+                .result,
+            ResultCode::SUCCESS
+        );
+
+        // cmd 5 with fewer than 3 output B-buffers rejected with KERNEL_INVALID_SIZE.
+        let missing_buf = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[b_desc(0x0010_0000, 24), b_desc(0x0010_1000, 24)],
+                &[],
+                5,
+                &[0_u8; 8],
+            ),
+        );
+        assert_eq!(missing_buf.result, ResultCode::KERNEL_INVALID_SIZE);
+
+        // cmd 5 with truncated/asymmetric output buffers clamps safely to min(cap/4) without panic.
+        let (a_t, a_o, a_s) = (0x0020_0000_u64, 0x0020_1000_u64, 0x0020_2000_u64);
+        let trunc5 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[b_desc(a_t, 12), b_desc(a_o, 10), b_desc(a_s, 24)],
+                &[],
+                5,
+                &[0_u8; 8],
+            ),
+        );
+        assert_eq!(trunc5.result, ResultCode::SUCCESS);
+        assert_eq!(trunc5.raw_out[0], 1);
+        assert_eq!(read_u32(&trunc5.raw_out, 4), 2);
+        let types_buf = mem.read_raw(a_t, 8);
+        assert_eq!(read_u32(&types_buf, 0), 0);
+        assert_eq!(read_u32(&types_buf, 4), 1);
+
+        // Also clamp when types_cap or sizes_cap is the smallest buffer (kills / -> * mutants).
+        for caps in [[4_u64, 24, 24], [24, 24, 4]] {
+            let r_clamp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[
+                        b_desc(a_t, caps[0]),
+                        b_desc(a_o, caps[1]),
+                        b_desc(a_s, caps[2]),
+                    ],
+                    &[],
+                    5,
+                    &[0_u8; 8],
+                ),
+            );
+            assert_eq!(r_clamp.result, ResultCode::SUCCESS);
+            assert_eq!(read_u32(&r_clamp.raw_out, 4), 1);
+        }
+
+        // Unknown command fails closed and records gap.
+        let unk = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 9999, &[]),
+        );
+        assert_eq!(unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        assert!(!router.gaps().is_empty());
+    }
+
+    #[test]
+    fn pl_shared_memory_paddr_validation_and_unconfigured_fail_closed() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("pl:u", || Box::new(SharedFontManager::new()))
+            .expect("register pl:u");
+        let (_gh, pl_sess) = open_direct_session(&mut kernel, &mut router, "pl:u");
+        let mut mem = MockGuestMem::new();
+
+        // cmd 4 fails closed with KERNEL_INVALID_STATE when no backing paddr is configured.
+        let no_paddr_r4 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(no_paddr_r4.result, ResultCode::KERNEL_INVALID_STATE);
+
+        // set_shared_memory_paddr rejects unaligned and overflowing addresses fail-closed.
+        let mut pl_st = PlState::default();
+        assert_eq!(pl_st.shared_memory_paddr(), None);
+        assert_eq!(
+            pl_st.set_shared_memory_paddr(GuestPAddr::new(0x0100_0001)),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        assert_eq!(
+            pl_st.set_shared_memory_paddr(GuestPAddr::new(0x0100_0FFF)),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        let overflow_paddr = u64::MAX
+            .saturating_sub(PL_SHARED_MEMORY_SIZE as u64)
+            .saturating_add(0x1000)
+            & !0xFFF;
+        assert_eq!(
+            pl_st.set_shared_memory_paddr(GuestPAddr::new(overflow_paddr)),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        assert_eq!(pl_st.shared_memory_paddr(), None);
+
+        let standalone = SharedFontManager::default();
+        assert_eq!(standalone.service_name(), "pl:u");
+        assert_eq!(standalone.interface_name(), "pl::ISharedFontManager");
+        assert_eq!(standalone.command_table(), PL_SHARED_FONT_MANAGER_COMMANDS);
+    }
+}

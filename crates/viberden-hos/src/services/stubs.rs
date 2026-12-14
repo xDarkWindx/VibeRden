@@ -467,7 +467,7 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     },
     DeclaredServiceEntry {
         name: "pl:u",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "set",
@@ -791,6 +791,7 @@ mod tests {
         );
         assert_eq!(service_status("hid"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("aoc:u"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("pl:u"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("csrng"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("apm"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("sm:"), ServiceSupportStatus::Implemented);
@@ -804,7 +805,7 @@ mod tests {
             );
         }
 
-        for name in ["pl:u", "spsm", "bpc", "pcv", "clkrst"] {
+        for name in ["spsm", "bpc", "pcv", "clkrst"] {
             assert_eq!(
                 service_status(name),
                 ServiceSupportStatus::Unimplemented,

@@ -1147,11 +1147,29 @@ fn validate_fixed_point_size(
         if !ps.is_finite() || ps <= 0.0 {
             return Err(E::RecorderStateViolation("invalid_point_size"));
         }
-        if ps > 1.0 && !limits.large_points {
+        if bits != 1.0_f32.to_bits() && !limits.large_points {
             return Err(E::UnsupportedDeviceFeature(
                 "maxwell3d_large_points_unsupported",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_programmable_point_size(
+    topology: Maxwell3dTopology,
+    fixed_point_size_bits: Option<u32>,
+    vs_output_attrs: &[viberden_shader::AttrId],
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if topology == Maxwell3dTopology::PointList
+        && fixed_point_size_bits.is_none()
+        && vs_output_attrs.contains(&viberden_shader::AttrId::PointSize)
+        && !limits.large_points
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_large_points_unsupported",
+        ));
     }
     Ok(())
 }
@@ -1311,6 +1329,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         return Err(E::Shader(ShaderError::UnsupportedStage(vs_res.stage)));
     }
     validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
+    validate_programmable_point_size(
+        inputs.topology,
+        inputs.rasterizer_state.fixed_point_size_bits,
+        &vs_res.resources.output_attrs,
+        inputs.device_limits,
+    )?;
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
@@ -7811,12 +7835,14 @@ mod tests {
         }
         limits.large_points = false;
         assert!(super::validate_fixed_point_size(Some(1.0_f32.to_bits()), &limits).is_ok());
-        assert_eq!(
-            super::validate_fixed_point_size(Some(3.0_f32.to_bits()), &limits),
-            Err(VkBackendError::UnsupportedDeviceFeature(
-                "maxwell3d_large_points_unsupported"
-            ))
-        );
+        for non_unit in [0.5_f32, 3.0_f32] {
+            assert_eq!(
+                super::validate_fixed_point_size(Some(non_unit.to_bits()), &limits),
+                Err(VkBackendError::UnsupportedDeviceFeature(
+                    "maxwell3d_large_points_unsupported"
+                ))
+            );
+        }
         // compute_pipeline_key must propagate fixed_point_size_bits into vs_cache_key.
         limits.large_points = true;
         let vs = vs_passthrough_pos();
@@ -7922,5 +7948,151 @@ mod tests {
         let db_report = ctx_no_db.finish().unwrap();
         assert_eq!(db_report.error_count, 0);
         assert_eq!(db_report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w18_delta_large_points_disabled_rejects_fixed_half_and_programmable_vs() {
+        let mut limits = test_device_limits();
+        limits.large_points = false;
+        let ps_attr = [viberden_shader::AttrId::PointSize];
+        assert_eq!(
+            super::validate_programmable_point_size(
+                Maxwell3dTopology::PointList,
+                None,
+                &ps_attr,
+                &limits
+            ),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported"
+            ))
+        );
+        assert!(
+            super::validate_programmable_point_size(
+                Maxwell3dTopology::TriangleList,
+                None,
+                &ps_attr,
+                &limits
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_programmable_point_size(
+                Maxwell3dTopology::PointList,
+                Some(1.0_f32.to_bits()),
+                &ps_attr,
+                &limits
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_programmable_point_size(
+                Maxwell3dTopology::PointList,
+                None,
+                &[],
+                &limits
+            )
+            .is_ok()
+        );
+
+        let ctx = VkHeadlessContext::new_with_large_points(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!ctx.large_points_enabled());
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            8,
+            8,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            &PolicySet::default(),
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        let sentinel = [0x11_u8, 0x22, 0x33, 0xFF];
+        let initial_rt: Vec<u8> = sentinel.repeat(64);
+        session.upload_color_target_raw(&initial_rt).unwrap();
+
+        // VS writing gl_Position from attr0 + programmable gl_PointSize = 4.0 (AST 0x6C).
+        let vs_hdr = viberden_shader::MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+        let pred_pt: u64 = 7 << 16;
+        let ald_pos_v4 =
+            (0xEFD8_u64 << 48) | (3_u64 << 47) | (0x80_u64 << 20) | pred_pt | (255_u64 << 8);
+        let mov_ps4 = (0x0100_u64 << 48)
+            | (u64::from(4.0_f32.to_bits()) << 20)
+            | pred_pt
+            | (0x0F_u64 << 12)
+            | 4;
+        let ast_pos_v4 =
+            (0xEFF0_u64 << 48) | (3_u64 << 47) | (0x70_u64 << 20) | pred_pt | (255_u64 << 8);
+        let ast_ps = (0xEFF0_u64 << 48) | (0x6C_u64 << 20) | pred_pt | (255_u64 << 8) | 4;
+        let exit = (0xE300_u64 << 48) | pred_pt | 0x0F;
+        let mut vs_prog_ps = vs_hdr.to_vec();
+        vs_prog_ps.extend_from_slice(&viberden_shader::frontend::maxwell::pack_bundles(&[
+            ald_pos_v4, mov_ps4, ast_pos_v4, ast_ps, exit,
+        ]));
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let mut verts = Vec::with_capacity(16);
+        for v in [0.0_f32, 0.0, 0.0, 1.0] {
+            verts.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // 1. Programmable VS AST 0x6C=4.0 on PointList with large_points=false -> rejected, RT untouched.
+        let desc_prog = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_prog_ps,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::PointList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(8, 8).unwrap(),
+            scissor: Maxwell3dScissor::full_target(8, 8),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays(&desc_prog, 1, 0),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported"
+            ))
+        );
+        assert_eq!(session.readback_rgba().unwrap(), initial_rt);
+
+        // 2. Fixed POINT_SIZE = 0.5 on PointList with large_points=false -> rejected, RT untouched.
+        let desc_half = Maxwell3dDrawDesc {
+            rasterizer_state: RasterizerState {
+                fixed_point_size_bits: Some(0.5_f32.to_bits()),
+                ..RasterizerState::default()
+            },
+            ..desc_prog
+        };
+        assert_eq!(
+            session.draw_arrays(&desc_half, 1, 0),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported"
+            ))
+        );
+        assert_eq!(session.readback_rgba().unwrap(), initial_rt);
+
+        // 3. Fixed POINT_SIZE = 1.0 on PointList with large_points=false -> succeeds.
+        let desc_one = Maxwell3dDrawDesc {
+            rasterizer_state: RasterizerState {
+                fixed_point_size_bits: Some(1.0_f32.to_bits()),
+                ..RasterizerState::default()
+            },
+            ..desc_prog
+        };
+        session.draw_arrays(&desc_one, 1, 0).unwrap();
+        let after_one = session.readback_rgba().unwrap();
+        assert_ne!(after_one, initial_rt);
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

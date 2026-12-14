@@ -251,6 +251,23 @@ fn render_library_section(
             actions.rescan_library = true;
         }
     });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Pasta de metadados e capas (Vibeden user/config):");
+        ui.label(settings.metadata_dir.as_deref().unwrap_or("(automático)"));
+        if ui.button("Escolher...").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            settings.metadata_dir = Some(dir.to_string_lossy().into_owned());
+            actions.save_settings = true;
+            actions.rescan_library = true;
+        }
+        if settings.metadata_dir.is_some() && ui.small_button("Limpar").clicked() {
+            settings.metadata_dir = None;
+            actions.save_settings = true;
+            actions.rescan_library = true;
+        }
+    });
 }
 
 fn render_emulation_section(

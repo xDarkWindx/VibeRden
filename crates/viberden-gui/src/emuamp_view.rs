@@ -10,7 +10,7 @@ use viberden_theme::{
 
 use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{paint_nine_slice, paint_title_bar, to_color32};
+use crate::nine_slice::{paint_contained_art, paint_nine_slice, paint_title_bar, to_color32};
 use crate::overlay_view::paint_overlay_panel;
 use crate::runner::CliRunner;
 
@@ -52,6 +52,36 @@ impl EmuAmpPanelState {
     }
 }
 
+/// Sort mode for `EmuAmp`'s playlist column.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaylistSort {
+    /// Alphabetical by display title.
+    #[default]
+    Name,
+    /// Grouped by executable format (`NRO`, `ExeFS`, `NSP`, `XCI`).
+    Kind,
+    /// Largest file size first.
+    Size,
+}
+
+impl PlaylistSort {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Nome",
+            Self::Kind => "Tipo",
+            Self::Size => "Tamanho",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Kind,
+            Self::Kind => Self::Size,
+            Self::Size => Self::Name,
+        }
+    }
+}
+
 /// Discrete command emitted by `EmuAmp`'s tactile buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmuAmpCommand {
@@ -81,6 +111,7 @@ pub(crate) fn show_emuamp_view(
     assets: &mut ThemeAssetCache,
     settings: &GuiSettings,
     panel_state: &mut EmuAmpPanelState,
+    sort_mode: &mut PlaylistSort,
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
@@ -152,6 +183,7 @@ pub(crate) fn show_emuamp_view(
                 lib_res,
                 assets,
                 settings,
+                sort_mode,
                 games,
                 selected_idx,
                 search,
@@ -449,6 +481,7 @@ fn render_screen_panel(
     lib_res: &ResolvedLibrary,
     assets: &mut ThemeAssetCache,
     settings: &GuiSettings,
+    sort_mode: &mut PlaylistSort,
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
@@ -478,18 +511,26 @@ fn render_screen_panel(
 
     let total_w = child_ui.available_width();
     let gap = 8.0_f32;
-    let preview_w = (total_w * 0.30).clamp(240.0, 340.0);
+    let preview_w = (total_w * 0.33).clamp(260.0, 370.0);
     let list_w = (total_w - preview_w - gap).max(200.0);
     let title_font = assets.font_id(lib_res.style.font.as_deref(), 15.0);
     let meta_font = assets.font_id(lib_res.style.font.as_deref(), 13.0);
     let hero_font = assets.font_id(lib_res.style.font.as_deref(), 19.0);
 
     let needle = search.trim().to_lowercase();
-    let filtered: Vec<(usize, &GameEntry)> = games
+    let mut filtered: Vec<(usize, &GameEntry)> = games
         .iter()
         .enumerate()
         .filter(|(_, g)| needle.is_empty() || g.title.to_lowercase().contains(&needle))
         .collect();
+    match *sort_mode {
+        PlaylistSort::Name => filtered.sort_by_key(|(_, g)| g.title.to_lowercase()),
+        PlaylistSort::Kind => filtered.sort_by_key(|(_, g)| (g.kind, g.title.to_lowercase())),
+        PlaylistSort::Size => {
+            filtered
+                .sort_by_key(|(_, g)| (std::cmp::Reverse(g.size_bytes), g.title.to_lowercase()));
+        }
+    }
 
     child_ui.spacing_mut().item_spacing.x = 0.0;
     child_ui.horizontal_top(|ui| {
@@ -499,6 +540,7 @@ fn render_screen_panel(
             &filtered,
             selected_idx,
             search,
+            sort_mode,
             &palette,
             &title_font,
             &meta_font,
@@ -511,6 +553,7 @@ fn render_screen_panel(
             &filtered,
             *selected_idx,
             settings,
+            assets,
             &palette,
             &hero_font,
             &title_font,
@@ -567,7 +610,7 @@ impl EmuAmpLibColors {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "playlist column takes filtered games, resolved palette, and font handles"
+    reason = "playlist column takes filtered games, sort mode, resolved palette, and font handles"
 )]
 fn render_emuamp_playlist(
     ui: &mut egui::Ui,
@@ -575,6 +618,7 @@ fn render_emuamp_playlist(
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     search: &mut String,
+    sort_mode: &mut PlaylistSort,
     palette: &EmuAmpLibColors,
     title_font: &FontId,
     meta_font: &FontId,
@@ -585,13 +629,20 @@ fn render_emuamp_playlist(
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.set_width(list_w);
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(search)
-                        .hint_text("Filtrar playlist (.nro / ExeFS)...")
-                        .desired_width((list_w - 132.0).max(100.0)),
+                        .hint_text("Filtrar playlist...")
+                        .desired_width((list_w - 208.0).max(90.0)),
                 );
+                if ui
+                    .button(format!("↕ {}", sort_mode.label()))
+                    .on_hover_text("Alternar ordenação (Nome / Tipo / Tamanho)")
+                    .clicked()
+                {
+                    *sort_mode = sort_mode.next();
+                }
                 if ui.button("+ Pasta").clicked() {
                     actions.push(EmuAmpCommand::AddFolder);
                 }
@@ -617,54 +668,63 @@ fn render_emuamp_playlist(
                     }
                     for (row_num, &(idx, game)) in filtered.iter().enumerate() {
                         let is_sel = *selected_idx == Some(idx);
+                        let row_w = ui.available_width();
+                        let row_h = 28.0_f32;
+                        let (row_rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let hovered = resp.hovered();
                         let row_bg = if is_sel {
                             palette.accent
+                        } else if hovered {
+                            Color32::from_rgba_unmultiplied(
+                                palette.accent.r(),
+                                palette.accent.g(),
+                                palette.accent.b(),
+                                90,
+                            )
                         } else if row_num % 2 == 1 {
                             palette.alt
                         } else {
                             palette.bg
                         };
-                        let resp = egui::Frame::NONE
-                            .fill(row_bg)
-                            .stroke(if is_sel {
-                                Stroke::new(1.0_f32, palette.focus)
-                            } else {
-                                Stroke::NONE
-                            })
-                            .inner_margin(Margin::symmetric(6, 3))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let num = row_num.saturating_add(1);
-                                    let meta_w = 130.0_f32;
-                                    let title_w = (ui.available_width() - meta_w).max(80.0);
-                                    ui.add_sized(
-                                        Vec2::new(title_w, 18.0),
-                                        egui::Label::new(
-                                            RichText::new(format!("{num:02}. {}", game.title))
-                                                .font(title_font.clone())
-                                                .color(palette.text),
-                                        )
-                                        .truncate(),
+                        ui.painter().rect_filled(row_rect, 0.0, row_bg);
+                        if is_sel {
+                            ui.painter().rect_stroke(
+                                row_rect,
+                                0.0,
+                                Stroke::new(1.0_f32, palette.focus),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let inner_rect = row_rect.shrink2(Vec2::new(8.0, 5.0));
+                        let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+                        row_ui.horizontal(|ui| {
+                            let badge_w = 128.0_f32;
+                            let title_w = (ui.available_width() - badge_w).max(80.0);
+                            ui.add_sized(
+                                Vec2::new(title_w, 18.0),
+                                egui::Label::new(
+                                    RichText::new(&game.title)
+                                        .font(title_font.clone())
+                                        .color(palette.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  [{}]",
+                                            format_size(game.size_bytes),
+                                            game.kind.label()
+                                        ))
+                                        .font(meta_font.clone())
+                                        .color(if is_sel { palette.text } else { palette.muted }),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}  [{}]",
-                                                    format_size(game.size_bytes),
-                                                    game.kind.label()
-                                                ))
-                                                .font(meta_font.clone())
-                                                .color(palette.muted),
-                                            );
-                                        },
-                                    );
-                                });
-                            })
-                            .response
-                            .interact(Sense::click());
+                                },
+                            );
+                        });
                         if resp.clicked() {
                             *selected_idx = Some(idx);
                         }
@@ -680,7 +740,7 @@ fn render_emuamp_playlist(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "preview pane takes selected game, resolved palette, and font handles"
+    reason = "preview pane takes selected game, asset cache, resolved palette, and font handles"
 )]
 fn render_emuamp_preview(
     ui: &mut egui::Ui,
@@ -688,38 +748,65 @@ fn render_emuamp_preview(
     filtered: &[(usize, &GameEntry)],
     selected_idx: Option<usize>,
     settings: &GuiSettings,
+    assets: &mut ThemeAssetCache,
     palette: &EmuAmpLibColors,
     hero_font: &FontId,
     title_font: &FontId,
     meta_font: &FontId,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
+    let total_h = ui.available_height();
     ui.allocate_ui_with_layout(
-        Vec2::new(preview_w, ui.available_height()),
+        Vec2::new(preview_w, total_h),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.set_width(preview_w);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             egui::Frame::NONE
                 .fill(palette.alt)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(
-                        (preview_w - 18.0).max(120.0),
-                        (ui.available_height() - 18.0).max(80.0),
-                    ));
+                    let inner_w = (preview_w - 18.0).max(120.0);
+                    let inner_h = (total_h - 18.0).max(120.0);
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_size(Vec2::new(inner_w, inner_h));
+
                     let chosen = selected_idx
                         .and_then(|sel| filtered.iter().find(|(i, _)| *i == sel).copied())
                         .or_else(|| filtered.first().copied());
                     let Some((idx, game)) = chosen else {
-                        ui.label(
-                            RichText::new("SELECIONE UM TÍTULO")
-                                .font(title_font.clone())
-                                .color(palette.muted),
-                        );
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("SELECIONE UM TÍTULO")
+                                    .font(title_font.clone())
+                                    .color(palette.muted),
+                            );
+                        });
                         return;
                     };
+
+                    // Top: real centered Cover / Screenshot / Icon art (`contain`)
+                    let art_w = inner_w.min(300.0);
+                    let art_h = (inner_h * 0.36).clamp(110.0, 180.0);
+                    let tex = game
+                        .artwork
+                        .preview
+                        .as_ref()
+                        .and_then(|src| assets.get_game_art(ui.ctx(), src));
+                    ui.vertical_centered(|ui| {
+                        paint_contained_art(
+                            ui,
+                            Vec2::new(art_w, art_h),
+                            tex,
+                            palette.bg,
+                            palette.border,
+                            4,
+                            game.kind.label(),
+                            palette.muted,
+                        );
+                    });
+
+                    ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(&game.title)
@@ -728,7 +815,6 @@ fn render_emuamp_preview(
                         )
                         .wrap(),
                     );
-                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
                             "{}  •  {}  •  {}",
@@ -739,16 +825,41 @@ fn render_emuamp_preview(
                         .font(meta_font.clone())
                         .color(palette.focus),
                     );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(game.path.to_string_lossy().as_ref())
+                    let extra_meta = format_meta_line(&game.metadata);
+                    if !extra_meta.is_empty() {
+                        ui.label(
+                            RichText::new(extra_meta)
                                 .font(meta_font.clone())
                                 .color(palette.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(12.0);
+                        );
+                    }
+                    ui.add_space(4.0);
+
+                    // Middle: scrollable synopsis filling remaining vertical height above bottom buttons
+                    let btn_row_h = 32.0_f32;
+                    let desc_h = (ui.available_height() - btn_row_h - 6.0).max(36.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("emuamp_desc_scroll")
+                        .max_height(desc_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let desc = game
+                                .metadata
+                                .description
+                                .as_deref()
+                                .unwrap_or("Sem sinopse disponível. Configure a pasta de metadados em Ajustes para exibir capas e descrições.");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(desc)
+                                        .font(meta_font.clone())
+                                        .color(palette.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+
+                    // Bottom-pinned PLAY (primary) + DETALHES buttons
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add(
@@ -758,17 +869,21 @@ fn render_emuamp_preview(
                                         .color(palette.text),
                                 )
                                 .fill(palette.accent)
-                                .stroke(Stroke::new(1.0_f32, palette.focus)),
+                                .stroke(Stroke::new(1.0_f32, palette.focus))
+                                .min_size(Vec2::new(96.0, 26.0)),
                             )
                             .clicked()
                         {
                             actions.push(EmuAmpCommand::LaunchIndex(idx));
                         }
                         if ui
-                            .button(
-                                RichText::new("DETALHES")
-                                    .font(meta_font.clone())
-                                    .color(palette.text),
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("DETALHES")
+                                        .font(meta_font.clone())
+                                        .color(palette.text),
+                                )
+                                .min_size(Vec2::new(84.0, 26.0)),
                             )
                             .clicked()
                         {
@@ -778,6 +893,20 @@ fn render_emuamp_preview(
                 });
         },
     );
+}
+
+fn format_meta_line(meta: &viberden_theme::LibraryMetadata) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(ref dev) = meta.developer {
+        parts.push(dev.as_str());
+    }
+    if let Some(ref genre) = meta.genre {
+        parts.push(genre.as_str());
+    }
+    if let Some(ref date) = meta.release_date {
+        parts.push(date.as_str());
+    }
+    parts.join("  •  ")
 }
 
 fn render_emuamp_console(

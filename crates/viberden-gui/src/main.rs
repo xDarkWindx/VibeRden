@@ -6,6 +6,7 @@ mod app;
 mod assets;
 mod emuamp_view;
 mod library;
+mod metadata;
 mod nine_slice;
 mod overlay_view;
 mod runner;

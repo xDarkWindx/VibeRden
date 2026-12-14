@@ -8,7 +8,10 @@
 
 use viberden_types::GpuVAddr;
 
-use super::{MaxwellSpecError, bits_u32, sign_extend_13, u32_to_u8_masked, u32_to_u16_masked};
+use super::{
+    MaxwellFormatAspect, MaxwellFormatInfo, MaxwellSpecError, bits_u32, sign_extend_13,
+    u32_to_u8_masked, u32_to_u16_masked,
+};
 
 /// Packed 32-bit bindless texture handle (`tic_id` `[0..20)`, `tsc_id` `[20..32)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +85,115 @@ impl TextureFormat {
     pub const fn raw(self) -> u8 {
         self.0
     }
+
+    /// Returns canonical hardware format metadata (`block_w`, `block_h`, `bytes_per_block`,
+    /// aspect, compression, channel count) for catalogued Maxwell TIC formats, or `None` for
+    /// uncatalogued 7-bit codes.
+    ///
+    /// Note: TIC sRGB conversion is controlled separately by [`TicDescriptor::srgb`], so
+    /// `is_srgb` is always `false` on the base format code.
+    #[must_use]
+    pub const fn format_info(self) -> Option<MaxwellFormatInfo> {
+        let info = match self.0 {
+            0x01 => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 16,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 4,
+            },
+            0x03 => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 8,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 4,
+            },
+            0x08 => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 4,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 4,
+            },
+            0x0F => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 4,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 1,
+            },
+            0x1D => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 1,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 1,
+            },
+            0x24 => MaxwellFormatInfo {
+                block_w: 4,
+                block_h: 4,
+                bytes_per_block: 8,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: true,
+                channel_count: 4,
+            },
+            0x29 => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 4,
+                aspect: MaxwellFormatAspect::DepthStencil,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 2,
+            },
+            0x2F => MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block: 4,
+                aspect: MaxwellFormatAspect::Depth,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count: 1,
+            },
+            0x40 => MaxwellFormatInfo {
+                block_w: 4,
+                block_h: 4,
+                bytes_per_block: 16,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: true,
+                channel_count: 4,
+            },
+            _ => return None,
+        };
+        Some(info)
+    }
 }
+
+/// All 9 catalogued [`TextureFormat`] constants in ascending raw code order.
+pub const ALL_KNOWN_TEXTURE_FORMATS: [TextureFormat; 9] = [
+    TextureFormat::R32G32B32A32,
+    TextureFormat::R16G16B16A16,
+    TextureFormat::A8B8G8R8,
+    TextureFormat::R32,
+    TextureFormat::R8,
+    TextureFormat::DXT1,
+    TextureFormat::Z24S8,
+    TextureFormat::Z32,
+    TextureFormat::ASTC_2D_4X4,
+];
 
 /// TIC header layout version (`w2[21..24)`, `gm107_texture.xml`, `texture.h:107-113`).
 #[repr(u8)]
@@ -1050,5 +1161,39 @@ mod tests {
                 raw: 3,
             })
         );
+    }
+
+    #[test]
+    fn texture_format_info_covers_all_known_formats_and_rejects_uncatalogued() {
+        use super::{ALL_KNOWN_TEXTURE_FORMATS, MaxwellFormatAspect as A, MaxwellFormatInfo};
+
+        let expected: &[(TextureFormat, u8, u8, u32, A, bool, u8)] = &[
+            (TextureFormat::R32G32B32A32, 1, 1, 16, A::Color, false, 4),
+            (TextureFormat::R16G16B16A16, 1, 1, 8, A::Color, false, 4),
+            (TextureFormat::A8B8G8R8, 1, 1, 4, A::Color, false, 4),
+            (TextureFormat::R32, 1, 1, 4, A::Color, false, 1),
+            (TextureFormat::R8, 1, 1, 1, A::Color, false, 1),
+            (TextureFormat::DXT1, 4, 4, 8, A::Color, true, 4),
+            (TextureFormat::Z24S8, 1, 1, 4, A::DepthStencil, false, 2),
+            (TextureFormat::Z32, 1, 1, 4, A::Depth, false, 1),
+            (TextureFormat::ASTC_2D_4X4, 4, 4, 16, A::Color, true, 4),
+        ];
+        assert_eq!(ALL_KNOWN_TEXTURE_FORMATS.len(), expected.len());
+        for (i, &(fmt, bw, bh, bpb, aspect, compressed, channels)) in expected.iter().enumerate() {
+            assert_eq!(ALL_KNOWN_TEXTURE_FORMATS[i], fmt);
+            assert_eq!(
+                fmt.format_info(),
+                Some(MaxwellFormatInfo {
+                    block_w: bw,
+                    block_h: bh,
+                    bytes_per_block: bpb,
+                    aspect,
+                    is_srgb: false,
+                    is_compressed: compressed,
+                    channel_count: channels,
+                })
+            );
+        }
+        assert_eq!(TextureFormat::from_raw(0x7F).unwrap().format_info(), None);
     }
 }

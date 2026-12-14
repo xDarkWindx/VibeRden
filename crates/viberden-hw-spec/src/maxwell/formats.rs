@@ -4,6 +4,52 @@
 //! - Primary: `Vibeden/src/video_core/gpu.h:38-95` (`RenderTargetFormat`).
 //! - Independent hardware references: `NVIDIA/open-gpu-doc/classes/3d/clb197.h`, `deko3d`.
 
+/// Format aspect classification shared across Maxwell RT, Zeta, and TIC formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaxwellFormatAspect {
+    /// Color channels (R/G/B/A).
+    Color,
+    /// Depth-only channel.
+    Depth,
+    /// Stencil-only channel.
+    Stencil,
+    /// Combined depth and stencil channels.
+    DepthStencil,
+}
+
+impl MaxwellFormatAspect {
+    /// Returns `true` when this aspect carries a depth channel.
+    #[must_use]
+    pub const fn has_depth(self) -> bool {
+        matches!(self, Self::Depth | Self::DepthStencil)
+    }
+
+    /// Returns `true` when this aspect carries a stencil channel.
+    #[must_use]
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, Self::Stencil | Self::DepthStencil)
+    }
+}
+
+/// Canonical Layer 1 guest hardware format metadata shared across Maxwell RT, Zeta, and TIC formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MaxwellFormatInfo {
+    /// Compression block width in texels (`1` for uncompressed, `4` for BC/ASTC 4x4).
+    pub block_w: u8,
+    /// Compression block height in texels (`1` for uncompressed, `4` for BC/ASTC 4x4).
+    pub block_h: u8,
+    /// Memory footprint of a single block (or single pixel when uncompressed) in bytes.
+    pub bytes_per_block: u32,
+    /// Format aspect classification (color, depth, stencil, depth+stencil).
+    pub aspect: MaxwellFormatAspect,
+    /// Whether the format uses sRGB transfer encoding.
+    pub is_srgb: bool,
+    /// Whether the format is block-compressed (`block_w > 1 || block_h > 1`).
+    pub is_compressed: bool,
+    /// Active channel count (`1..=4`).
+    pub channel_count: u8,
+}
+
 /// Numeric interpretation class of a Maxwell 3D color render-target format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderTargetNumericClass {
@@ -533,6 +579,149 @@ impl MaxwellRtFormat {
             has_ignored_alpha: self.has_ignored_alpha(),
         }
     }
+
+    /// Returns the unified [`MaxwellFormatInfo`] hardware metadata for this render-target format.
+    #[must_use]
+    pub const fn format_info(self) -> MaxwellFormatInfo {
+        let channel_count = match self.channel_mask() {
+            0b0001 => 1,
+            0b0011 => 2,
+            0b0111 => 3,
+            _ => 4,
+        };
+        MaxwellFormatInfo {
+            block_w: 1,
+            block_h: 1,
+            bytes_per_block: self.bytes_per_pixel(),
+            aspect: MaxwellFormatAspect::Color,
+            is_srgb: matches!(self.numeric(), RenderTargetNumericClass::Srgb),
+            is_compressed: false,
+            channel_count,
+        }
+    }
+}
+
+/// Complete table of canonical Maxwell 3D `DepthFormat` (`ZETA`) codes (`0x0A`, `0x13..=0x19`).
+///
+/// Sources:
+/// - Primary: `Vibeden/src/video_core/gpu.h:113-121` (`DepthFormat`).
+/// - Independent hardware references: `NVIDIA/open-gpu-doc/classes/3d/clb197.h`, `deko3d`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaxwellZetaFormat {
+    /// `0x0A`: 4-byte `Z32_FLOAT` (depth only).
+    Z32Float = 0x0A,
+    /// `0x13`: 2-byte `Z16_UNORM` (depth only).
+    Z16Unorm = 0x13,
+    /// `0x14`: 4-byte `Z24_UNORM_S8_UINT` (NVIDIA MSB->LSB: byte `0` stencil, bytes `[1..4]` depth).
+    Z24UnormS8Uint = 0x14,
+    /// `0x15`: 4-byte `X8Z24_UNORM` (depth only, ignored high byte).
+    X8Z24Unorm = 0x15,
+    /// `0x16`: 4-byte `S8Z24_UNORM` (NVIDIA MSB->LSB: bytes `[0..3]` depth, byte `3` stencil).
+    S8Z24Unorm = 0x16,
+    /// `0x17`: 1-byte `S8_UINT` (stencil only).
+    S8Uint = 0x17,
+    /// `0x18`: 4-byte `V8Z24_UNORM` (depth only).
+    V8Z24Unorm = 0x18,
+    /// `0x19`: 8-byte `Z32_FLOAT_X24S8_UINT` (bytes `[0..4]` f32 depth, `[4]` u8 stencil).
+    Z32FloatX24S8Uint = 0x19,
+}
+
+/// All 8 canonical [`MaxwellZetaFormat`] variants in ascending raw code order.
+pub const ALL_MAXWELL_ZETA_FORMATS: [MaxwellZetaFormat; 8] = [
+    MaxwellZetaFormat::Z32Float,
+    MaxwellZetaFormat::Z16Unorm,
+    MaxwellZetaFormat::Z24UnormS8Uint,
+    MaxwellZetaFormat::X8Z24Unorm,
+    MaxwellZetaFormat::S8Z24Unorm,
+    MaxwellZetaFormat::S8Uint,
+    MaxwellZetaFormat::V8Z24Unorm,
+    MaxwellZetaFormat::Z32FloatX24S8Uint,
+];
+
+impl MaxwellZetaFormat {
+    /// Decodes a raw Maxwell 3D `DepthFormat` (`ZETA`) code, returning `None` on unsupported gaps.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0x0A => Some(Self::Z32Float),
+            0x13 => Some(Self::Z16Unorm),
+            0x14 => Some(Self::Z24UnormS8Uint),
+            0x15 => Some(Self::X8Z24Unorm),
+            0x16 => Some(Self::S8Z24Unorm),
+            0x17 => Some(Self::S8Uint),
+            0x18 => Some(Self::V8Z24Unorm),
+            0x19 => Some(Self::Z32FloatX24S8Uint),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw Maxwell 3D `DepthFormat` code.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns the bytes-per-pixel footprint (`1`, `2`, `4`, or `8`).
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::S8Uint => 1,
+            Self::Z16Unorm => 2,
+            Self::Z32Float
+            | Self::Z24UnormS8Uint
+            | Self::X8Z24Unorm
+            | Self::S8Z24Unorm
+            | Self::V8Z24Unorm => 4,
+            Self::Z32FloatX24S8Uint => 8,
+        }
+    }
+
+    /// Returns the depth/stencil aspect of this Zeta format.
+    #[must_use]
+    pub const fn aspect(self) -> MaxwellFormatAspect {
+        match self {
+            Self::Z32Float | Self::Z16Unorm | Self::X8Z24Unorm | Self::V8Z24Unorm => {
+                MaxwellFormatAspect::Depth
+            }
+            Self::S8Uint => MaxwellFormatAspect::Stencil,
+            Self::Z24UnormS8Uint | Self::S8Z24Unorm | Self::Z32FloatX24S8Uint => {
+                MaxwellFormatAspect::DepthStencil
+            }
+        }
+    }
+
+    /// Returns `true` when this Zeta format carries a depth channel.
+    #[must_use]
+    pub const fn has_depth(self) -> bool {
+        self.aspect().has_depth()
+    }
+
+    /// Returns `true` when this Zeta format carries a stencil channel.
+    #[must_use]
+    pub const fn has_stencil(self) -> bool {
+        self.aspect().has_stencil()
+    }
+
+    /// Returns the unified [`MaxwellFormatInfo`] hardware metadata for this Zeta format.
+    #[must_use]
+    pub const fn format_info(self) -> MaxwellFormatInfo {
+        let aspect = self.aspect();
+        let channel_count = match aspect {
+            MaxwellFormatAspect::DepthStencil => 2,
+            MaxwellFormatAspect::Depth | MaxwellFormatAspect::Stencil => 1,
+            MaxwellFormatAspect::Color => 4,
+        };
+        MaxwellFormatInfo {
+            block_w: 1,
+            block_h: 1,
+            bytes_per_block: self.bytes_per_pixel(),
+            aspect,
+            is_srgb: false,
+            is_compressed: false,
+            channel_count,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +854,73 @@ mod tests {
             0x00, 0xBF, 0xD3, 0xD4, 0xE1, 0xE2, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF, 0x100,
         ] {
             assert_eq!(F::from_raw(gap), None, "gap=0x{gap:02x}");
+        }
+    }
+
+    #[test]
+    fn rt_and_zeta_unified_format_info_and_aspect_cover_all_variants() {
+        use super::{
+            ALL_MAXWELL_ZETA_FORMATS, MaxwellFormatAspect as A, MaxwellFormatInfo,
+            MaxwellZetaFormat as Z,
+        };
+
+        assert!(!A::Color.has_depth() && !A::Color.has_stencil());
+        assert!(A::Depth.has_depth() && !A::Depth.has_stencil());
+        assert!(!A::Stencil.has_depth() && A::Stencil.has_stencil());
+        assert!(A::DepthStencil.has_depth() && A::DepthStencil.has_stencil());
+
+        for fmt in ALL_MAXWELL_RT_FORMATS {
+            let fi = fmt.format_info();
+            assert_eq!(fi.block_w, 1);
+            assert_eq!(fi.block_h, 1);
+            assert_eq!(fi.bytes_per_block, fmt.bytes_per_pixel());
+            assert_eq!(fi.aspect, A::Color);
+            assert_eq!(
+                fi.is_srgb,
+                matches!(fmt.numeric(), RenderTargetNumericClass::Srgb)
+            );
+            assert!(!fi.is_compressed);
+            assert_eq!(
+                u32::from(fi.channel_count),
+                fmt.channel_mask().count_ones(),
+                "{fmt:?}"
+            );
+        }
+
+        let expected_zeta: &[(u32, Z, u32, A, u8)] = &[
+            (0x0A, Z::Z32Float, 4, A::Depth, 1),
+            (0x13, Z::Z16Unorm, 2, A::Depth, 1),
+            (0x14, Z::Z24UnormS8Uint, 4, A::DepthStencil, 2),
+            (0x15, Z::X8Z24Unorm, 4, A::Depth, 1),
+            (0x16, Z::S8Z24Unorm, 4, A::DepthStencil, 2),
+            (0x17, Z::S8Uint, 1, A::Stencil, 1),
+            (0x18, Z::V8Z24Unorm, 4, A::Depth, 1),
+            (0x19, Z::Z32FloatX24S8Uint, 8, A::DepthStencil, 2),
+        ];
+        assert_eq!(ALL_MAXWELL_ZETA_FORMATS.len(), expected_zeta.len());
+        for (i, &(raw, fmt, bpp, aspect, channels)) in expected_zeta.iter().enumerate() {
+            assert_eq!(ALL_MAXWELL_ZETA_FORMATS[i], fmt);
+            assert_eq!(Z::from_raw(raw), Some(fmt));
+            assert_eq!(fmt.raw(), raw);
+            assert_eq!(fmt.bytes_per_pixel(), bpp);
+            assert_eq!(fmt.aspect(), aspect);
+            assert_eq!(fmt.has_depth(), aspect.has_depth());
+            assert_eq!(fmt.has_stencil(), aspect.has_stencil());
+            assert_eq!(
+                fmt.format_info(),
+                MaxwellFormatInfo {
+                    block_w: 1,
+                    block_h: 1,
+                    bytes_per_block: bpp,
+                    aspect,
+                    is_srgb: false,
+                    is_compressed: false,
+                    channel_count: channels,
+                }
+            );
+        }
+        for gap in [0x00, 0x09, 0x0B, 0x12, 0x1A, 0x1D, 0xFF] {
+            assert_eq!(Z::from_raw(gap), None, "gap=0x{gap:02x}");
         }
     }
 }

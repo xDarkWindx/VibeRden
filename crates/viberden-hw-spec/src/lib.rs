@@ -17,6 +17,8 @@ pub mod maxwell;
 pub mod platform;
 
 pub use maxwell::{
-    ALL_MAXWELL_RT_FORMATS, MaxwellRtFormat, MaxwellRtFormatInfo, RenderTargetNumericClass,
+    ALL_KNOWN_TEXTURE_FORMATS, ALL_MAXWELL_RT_FORMATS, ALL_MAXWELL_ZETA_FORMATS,
+    MaxwellFormatAspect, MaxwellFormatInfo, MaxwellRtFormat, MaxwellRtFormatInfo,
+    MaxwellZetaFormat, RenderTargetNumericClass,
 };
 pub use platform::{DramLayout, PlatformFacts, TickConversionError};

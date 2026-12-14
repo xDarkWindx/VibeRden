@@ -12,9 +12,9 @@ pub mod fifo;
 pub mod formats;
 
 pub use descriptors::{
-    ComponentType, DepthCompareFunc, MsaaMode, SamplerReduction, SwizzleSource, TextureFilter,
-    TextureFormat, TextureHandle, TextureMipmapFilter, TextureType, TicDescriptor,
-    TicHeaderVersion, TscDescriptor, WrapMode,
+    ALL_KNOWN_TEXTURE_FORMATS, ComponentType, DepthCompareFunc, MsaaMode, SamplerReduction,
+    SwizzleSource, TextureFilter, TextureFormat, TextureHandle, TextureMipmapFilter, TextureType,
+    TicDescriptor, TicHeaderVersion, TscDescriptor, WrapMode,
 };
 pub use engines::{
     DmaBlockSize, DmaMemoryLayout, DmaRemapControl, DmaRemapSwizzle, DmaSemaphoreType,
@@ -25,7 +25,8 @@ pub use fifo::{
     SubmissionMode, puller_method,
 };
 pub use formats::{
-    ALL_MAXWELL_RT_FORMATS, MaxwellRtFormat, MaxwellRtFormatInfo, RenderTargetNumericClass,
+    ALL_MAXWELL_RT_FORMATS, ALL_MAXWELL_ZETA_FORMATS, MaxwellFormatAspect, MaxwellFormatInfo,
+    MaxwellRtFormat, MaxwellRtFormatInfo, MaxwellZetaFormat, RenderTargetNumericClass,
 };
 
 /// Error returned when decoding malformed or reserved Maxwell hardware encodings.

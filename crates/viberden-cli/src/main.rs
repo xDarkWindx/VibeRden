@@ -1,8 +1,10 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-//! Command-line frontend (`viberden-cli`, Layer 3) for deterministic headless `.vrtrace` replay.
+//! Command-line frontend (`viberden-cli`, Layer 3) for deterministic headless `.vrtrace` replay,
+//! guest execution, static inspection, and local control-plane debugging.
 
 mod args;
+mod control_server;
 mod host_romfs;
 pub(crate) mod host_sd_fs;
 mod inspect;
@@ -36,6 +38,11 @@ pub(crate) fn run_cli(
         }
         Ok(CliCommand::Inspect(inspect_args)) => {
             inspect::run_inspect(&inspect_args, out).map(|()| (String::new(), ExitCode::SUCCESS))
+        }
+        Ok(CliCommand::ControlSchema) => {
+            let mut s = viberden_control::wire::schema_json();
+            s.push('\n');
+            Ok((s, ExitCode::SUCCESS))
         }
         Err(msg) => Err(msg),
     };
@@ -152,6 +159,20 @@ mod tests {
         assert!(info_str.starts_with("VibeRden build="));
         assert!(info_str.contains("opt=unknown"));
         assert!(info_str.contains("binary_confirmed=false benchmark_clean=false\n"));
+        assert_eq!(err, b"");
+
+        let mut schema_out = Vec::new();
+        assert_eq!(
+            run_cli(
+                &s_args(&["control", "--schema"]),
+                Ok(None),
+                &mut schema_out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        let schema_str = String::from_utf8(schema_out).unwrap();
+        assert!(schema_str.contains("\"methods\"") && schema_str.ends_with('\n'));
         assert_eq!(err, b"");
 
         let mut fail_out = FailingWriter;

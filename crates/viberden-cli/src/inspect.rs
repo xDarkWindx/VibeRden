@@ -8,13 +8,14 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Write as _};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
+use viberden_hos::container::{KeySet, NspProgramExtractor, PFS0_MAGIC};
 use viberden_hos::loader::{
-    AcidLayout, LoaderError, Mod0Header, NpdmMetadata, NroImage, NroSegment, NsoImage,
-    NsoSegmentKind,
+    AcidLayout, EXEFS_NSO_LOAD_ORDER, ExefsModuleInput, LoaderError, Mod0Header, NpdmMetadata,
+    NroImage, NroSegment, NsoImage, NsoSegmentKind,
 };
 use viberden_hos::memory_types::AddressSpaceKind;
 use viberden_hos::services::{ServiceSupportStatus, service_status};
@@ -29,8 +30,19 @@ const NRO0_MAGIC_OFFSET: usize = 0x10;
 const MIN_MAGIC_BYTES: usize = 4;
 /// Maximum input file size accepted by `viberden-cli inspect` (`256 MiB`).
 pub(crate) const MAX_INSPECT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum `prod.keys` file size accepted (`1 MiB`).
+pub(crate) const MAX_KEYS_FILE_BYTES: u64 = 0x0010_0000;
 /// Maximum decompressed `.rodata` size accepted during `NSO0` inspection (`128 MiB`).
 pub(crate) const MAX_INSPECT_RODATA_BYTES: u32 = 128 * 1024 * 1024;
+
+/// Loads a [`KeySet`] from a host `prod.keys` file without ever printing key material.
+pub(crate) fn load_keyset_from_path(path: &Path) -> Result<KeySet, String> {
+    let bytes = read_bounded_inspect_file(path, MAX_KEYS_FILE_BYTES)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| format!("invalid UTF-8 in keys file `{}`", path.display()))?;
+    KeySet::parse_prod_keys(text)
+        .map_err(|err| format!("failed to parse keys file `{}`: {err}", path.display()))
+}
 
 /// Failure returned by [`inspect_bytes`] when input bytes are truncated, unrecognized, or invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,12 +179,39 @@ pub(crate) enum InspectReport {
     Nso(Box<NsoInspectReport>),
 }
 
-/// Reads `args.path` up to [`MAX_INSPECT_FILE_BYTES`], inspects its binary contents, and writes
-/// either text or JSON to `out`.
+/// Reads `args.path` (single binary, `ExeFS` directory, or streaming `.nsp` with `--keys`) and
+/// writes either text or JSON to `out`.
 pub(crate) fn run_inspect<W: Write + ?Sized>(
     args: &InspectArgs,
     out: &mut W,
 ) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(&args.path)
+        && meta.is_dir()
+    {
+        let rendered = inspect_exefs_dir(&args.path, args.json)?;
+        return out
+            .write_all(rendered.as_bytes())
+            .map_err(|err| format!("failed to write inspect output: {err}"));
+    }
+
+    let mut head = [0u8; 4];
+    let is_pfs0 = File::open(&args.path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && head == PFS0_MAGIC;
+    if is_pfs0 {
+        let keys_path = args.keys.as_deref().ok_or_else(|| {
+            format!(
+                "inspecting `.nsp` `{}` requires `--keys <prod.keys>`",
+                args.path.display()
+            )
+        })?;
+        let rendered = inspect_nsp_file(&args.path, keys_path, args.json)?;
+        return out
+            .write_all(rendered.as_bytes())
+            .map_err(|err| format!("failed to write inspect output: {err}"));
+    }
+
     let bytes = read_bounded_inspect_file(&args.path, MAX_INSPECT_FILE_BYTES)?;
     let report = inspect_bytes(&bytes)
         .map_err(|err| format!("failed to inspect `{}`: {err}", args.path.display()))?;
@@ -183,6 +222,106 @@ pub(crate) fn run_inspect<W: Write + ?Sized>(
     };
     out.write_all(rendered.as_bytes())
         .map_err(|err| format!("failed to write inspect output: {err}"))
+}
+
+fn format_bundle_report(
+    format_tag: &str,
+    npdm: &NpdmInspectReport,
+    modules: &[(String, NsoInspectReport)],
+    romfs_size: Option<u64>,
+    json: bool,
+) -> String {
+    if json {
+        let mut out = String::with_capacity(512);
+        let _ = write!(out, "{{\"format\":\"{format_tag}\"");
+        if let Some(size) = romfs_size {
+            let _ = write!(out, ",\"romfs_size\":{size}");
+        }
+        out.push_str(",\"npdm\":");
+        let npdm_json = format_report_json(&InspectReport::Npdm(npdm.clone()));
+        out.push_str(npdm_json.trim_end_matches('\n'));
+        out.push_str(",\"modules\":[");
+        for (idx, (name, nso)) in modules.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            write_json_str(&mut out, name);
+            out.push_str(",\"nso\":");
+            let nso_json = format_report_json(&InspectReport::Nso(Box::new(nso.clone())));
+            out.push_str(nso_json.trim_end_matches('\n'));
+            out.push('}');
+        }
+        out.push_str("]}\n");
+        out
+    } else {
+        let mut out = format!("format: {format_tag}\n");
+        if let Some(size) = romfs_size {
+            let _ = writeln!(out, "romfs_size: {size}");
+        }
+        out.push_str(&format_report_text(&InspectReport::Npdm(npdm.clone())));
+        for (name, nso) in modules {
+            let _ = writeln!(out, "module: {name}");
+            out.push_str(&format_report_text(&InspectReport::Nso(Box::new(
+                nso.clone(),
+            ))));
+        }
+        out
+    }
+}
+
+fn inspect_bundle_parts(
+    format_tag: &str,
+    npdm_bytes: &[u8],
+    modules: &[ExefsModuleInput],
+    romfs_size: Option<u64>,
+    json: bool,
+) -> Result<String, String> {
+    let npdm = inspect_npdm(npdm_bytes).map_err(|err| format!("invalid `main.npdm`: {err}"))?;
+    let mut parsed_modules = Vec::with_capacity(modules.len());
+    for m in modules {
+        let nso =
+            inspect_nso(&m.bytes).map_err(|err| format!("invalid NSO `{}`: {err}", m.name))?;
+        parsed_modules.push((m.name.clone(), nso));
+    }
+    Ok(format_bundle_report(
+        format_tag,
+        &npdm,
+        &parsed_modules,
+        romfs_size,
+        json,
+    ))
+}
+
+fn inspect_exefs_dir(dir: &Path, json: bool) -> Result<String, String> {
+    let npdm_bytes = read_bounded_inspect_file(&dir.join("main.npdm"), MAX_KEYS_FILE_BYTES)?;
+    let mut modules = Vec::new();
+    for &name in &EXEFS_NSO_LOAD_ORDER {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            let bytes = read_bounded_inspect_file(&candidate, MAX_INSPECT_FILE_BYTES)?;
+            modules.push(ExefsModuleInput {
+                name: String::from(name),
+                bytes,
+            });
+        }
+    }
+    inspect_bundle_parts("exefs", &npdm_bytes, &modules, None, json)
+}
+
+fn inspect_nsp_file(nsp_path: &Path, keys_path: &Path, json: bool) -> Result<String, String> {
+    let keys = load_keyset_from_path(keys_path)?;
+    let file = File::open(nsp_path)
+        .map_err(|err| format!("failed to open `.nsp` `{}`: {err}", nsp_path.display()))?;
+    let extracted = NspProgramExtractor::extract(file, &keys)
+        .map_err(|err| format!("failed to inspect `.nsp` `{}`: {err}", nsp_path.display()))?;
+    inspect_bundle_parts(
+        "nsp",
+        &extracted.exefs.npdm_bytes,
+        &extracted.exefs.modules,
+        extracted.romfs_region.as_ref().map(|r| r.size),
+        json,
+    )
 }
 
 fn read_bounded_inspect_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
@@ -730,7 +869,7 @@ fn write_json_str(out: &mut String, value: &str) {
     clippy::arithmetic_side_effects,
     reason = "synthetic binary builders and assertions in unit tests"
 )]
-mod tests {
+pub(crate) mod tests {
     use std::env;
     use std::fs;
     use std::io::{self, Write};
@@ -1394,6 +1533,7 @@ mod tests {
         run_inspect(
             &InspectArgs {
                 path: tmp.0.clone(),
+                keys: None,
                 json: false,
             },
             &mut text_out,
@@ -1407,6 +1547,7 @@ mod tests {
         run_inspect(
             &InspectArgs {
                 path: tmp.0.clone(),
+                keys: None,
                 json: true,
             },
             &mut json_out,
@@ -1421,6 +1562,7 @@ mod tests {
             run_inspect(
                 &InspectArgs {
                     path: tmp.0.clone(),
+                    keys: None,
                     json: false,
                 },
                 &mut failing,
@@ -1434,6 +1576,7 @@ mod tests {
         let err = run_inspect(
             &InspectArgs {
                 path: missing,
+                keys: None,
                 json: false,
             },
             &mut sink,
@@ -1452,5 +1595,239 @@ mod tests {
         let mut escaped = String::new();
         write_json_str(&mut escaped, "ok \"\\\n\r\t\x1f");
         assert_eq!(escaped, "\"ok \\\"\\\\\\n\\r\\t\\u001f\"");
+    }
+
+    pub(crate) fn build_synthetic_pfs0(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut strtab = Vec::new();
+        let mut name_offsets = Vec::with_capacity(files.len());
+        for (name, _) in files {
+            name_offsets.push(u32::try_from(strtab.len()).unwrap());
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+        while strtab.len() % 0x20 != 0 {
+            strtab.push(0);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PFS0");
+        out.extend_from_slice(&u32::try_from(files.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(strtab.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        let mut data_off = 0_u64;
+        for ((_, data), name_off) in files.iter().zip(name_offsets.iter()) {
+            out.extend_from_slice(&data_off.to_le_bytes());
+            out.extend_from_slice(&u64::try_from(data.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&name_off.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            data_off += u64::try_from(data.len()).unwrap();
+        }
+        out.extend_from_slice(&strtab);
+        for (_, data) in files {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    pub(crate) fn build_synthetic_nocrypto_nsp(
+        npdm: &[u8],
+        main_nso: &[u8],
+        romfs_payload: Option<&[u8]>,
+        header_key: [u8; 32],
+    ) -> Vec<u8> {
+        use viberden_hos::container::crypto::NintendoAes128Xts;
+        use viberden_hos::container::{NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE, NcaContentType};
+
+        let exefs_pfs0 = build_synthetic_pfs0(&[("main.npdm", npdm), ("main", main_nso)]);
+        let mu_size = usize::try_from(NCA_MEDIA_UNIT_SIZE).unwrap();
+        let exefs_media_units = u32::try_from(exefs_pfs0.len().div_ceil(mu_size)).unwrap();
+        let exefs_start_mu: u32 = 6; // 0xC00 / 0x200 = 6
+        let exefs_end_mu = exefs_start_mu + exefs_media_units;
+
+        let (romfs_start_mu, romfs_end_mu, romfs_len) = match romfs_payload {
+            Some(r) => {
+                let mu = u32::try_from(r.len().div_ceil(mu_size)).unwrap();
+                (
+                    exefs_end_mu,
+                    exefs_end_mu + mu,
+                    u64::try_from(r.len()).unwrap(),
+                )
+            }
+            None => (0, 0, 0),
+        };
+        let total_mu = if romfs_payload.is_some() {
+            romfs_end_mu
+        } else {
+            exefs_end_mu
+        };
+        let nca_size = u64::from(total_mu) * NCA_MEDIA_UNIT_SIZE;
+
+        let mut hdr = vec![0u8; NCA_HEADER_SIZE];
+        hdr[0x200..0x204].copy_from_slice(b"NCA3");
+        hdr[0x205] = NcaContentType::Program as u8;
+        hdr[0x208..0x210].copy_from_slice(&nca_size.to_le_bytes());
+        hdr[0x210..0x218].copy_from_slice(&0x0100_0000_0000_0099_u64.to_le_bytes());
+        // Section 0 (ExeFS): media_start, media_end
+        hdr[0x240..0x244].copy_from_slice(&exefs_start_mu.to_le_bytes());
+        hdr[0x244..0x248].copy_from_slice(&exefs_end_mu.to_le_bytes());
+        // FS header 0 at 0x400: version=2, fs_type=1 (PFS0), hash_type=2 (HierarchicalSha256), enc=1 (None)
+        hdr[0x400..0x402].copy_from_slice(&2_u16.to_le_bytes());
+        hdr[0x402] = 1; // PFS0
+        hdr[0x403] = 2; // HierarchicalSha256
+        hdr[0x404] = 1; // None
+        // HierarchicalSha256: layer_count=2 at fs_hdr+0x2C, layer 1 (pfs0) at fs_hdr+0x40..+0x50
+        hdr[0x42C..0x430].copy_from_slice(&2_u32.to_le_bytes());
+        hdr[0x440..0x448].copy_from_slice(&0_u64.to_le_bytes());
+        hdr[0x448..0x450].copy_from_slice(&u64::try_from(exefs_pfs0.len()).unwrap().to_le_bytes());
+
+        if romfs_payload.is_some() {
+            // Section 1 (RomFS)
+            hdr[0x250..0x254].copy_from_slice(&romfs_start_mu.to_le_bytes());
+            hdr[0x254..0x258].copy_from_slice(&romfs_end_mu.to_le_bytes());
+            // FS header 1 at 0x600: version=2, fs_type=0 (RomFS), hash_type=3 (Ivfc), enc=1 (None)
+            hdr[0x600..0x602].copy_from_slice(&2_u16.to_le_bytes());
+            hdr[0x602] = 0; // RomFS
+            hdr[0x603] = 3; // Ivfc
+            hdr[0x604] = 1; // None
+            // IVFC header at fs_hdr+0x08: magic "IVFC", version=0x20000, max_layers=7 at +0x14,
+            // level 6 (index 5) at fs_hdr+0x18 + 5*0x18 = fs_hdr+0x90.
+            hdr[0x608..0x60C].copy_from_slice(b"IVFC");
+            hdr[0x60C..0x610].copy_from_slice(&0x20000_u32.to_le_bytes());
+            hdr[0x614..0x618].copy_from_slice(&7_u32.to_le_bytes());
+            hdr[0x690..0x698].copy_from_slice(&0_u64.to_le_bytes());
+            hdr[0x698..0x6A0].copy_from_slice(&romfs_len.to_le_bytes());
+        }
+
+        let xts = NintendoAes128Xts::new(&header_key);
+        xts.encrypt_sectors(0, &mut hdr).unwrap();
+
+        let mut nca = vec![0u8; usize::try_from(nca_size).unwrap()];
+        nca[..NCA_HEADER_SIZE].copy_from_slice(&hdr);
+        let exefs_off = usize::try_from(u64::from(exefs_start_mu) * NCA_MEDIA_UNIT_SIZE).unwrap();
+        nca[exefs_off..exefs_off + exefs_pfs0.len()].copy_from_slice(&exefs_pfs0);
+        if let Some(r) = romfs_payload {
+            let romfs_off =
+                usize::try_from(u64::from(romfs_start_mu) * NCA_MEDIA_UNIT_SIZE).unwrap();
+            nca[romfs_off..romfs_off + r.len()].copy_from_slice(r);
+        }
+
+        build_synthetic_pfs0(&[("program.nca", &nca)])
+    }
+
+    #[test]
+    fn run_inspect_handles_exefs_dir_and_synthetic_nsp_without_leaking_keys() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "viberden-inspect-bundle-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let exefs_dir = dir.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+
+        let npdm = build_npdm(
+            ACID_BODY_OFFSET_SWITCH1,
+            &[(false, "apm"), (false, "fsp-srv")],
+            0x07,
+            "nsp_test",
+            0x0100_0000_0000_0099,
+        );
+        let mut nso = vec![0u8; NSO_HEADER_SIZE + 16];
+        nso[0..4].copy_from_slice(b"NSO0");
+        write_u32(&mut nso, 0x10, u32::try_from(NSO_HEADER_SIZE).unwrap());
+        write_u32(&mut nso, 0x18, 16);
+        write_u32(&mut nso, 0x60, 16);
+        fs::write(exefs_dir.join("main.npdm"), &npdm).unwrap();
+        fs::write(exefs_dir.join("rtld"), &nso).unwrap();
+        fs::write(exefs_dir.join("main"), &nso).unwrap();
+
+        // 1. Inspect ExeFS directory (text & JSON).
+        let mut exefs_txt = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: exefs_dir.clone(),
+                keys: None,
+                json: false,
+            },
+            &mut exefs_txt,
+        )
+        .unwrap();
+        let exefs_txt_s = String::from_utf8(exefs_txt).unwrap();
+        assert!(exefs_txt_s.contains("format: exefs\n"));
+        assert!(exefs_txt_s.contains("module: main\n"));
+
+        let mut exefs_json = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: exefs_dir,
+                keys: None,
+                json: true,
+            },
+            &mut exefs_json,
+        )
+        .unwrap();
+        let exefs_json_s = String::from_utf8(exefs_json).unwrap();
+        assert!(exefs_json_s.contains("\"format\":\"exefs\""));
+        assert!(exefs_json_s.contains("\"modules\":[{\"name\":\"rtld\""));
+        assert!(exefs_json_s.contains("},{\"name\":\"main\""));
+
+        // 2. Inspect synthetic `.nsp` with dummy keys (must require --keys and never print keys).
+        let header_key = [0x11_u8; 32];
+        let header_key_hex = "11".repeat(32);
+        let kak_hex = "22".repeat(16);
+        let keys_path = dir.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!("header_key = {header_key_hex}\nkey_area_key_application_00 = {kak_hex}\n"),
+        )
+        .unwrap();
+        let nsp_bytes =
+            build_synthetic_nocrypto_nsp(&npdm, &nso, Some(b"SYNTH_ROMFS_PAYLOAD"), header_key);
+        let nsp_path = dir.join("synth.nsp");
+        fs::write(&nsp_path, &nsp_bytes).unwrap();
+
+        let mut sink = Vec::new();
+        let no_keys_err = run_inspect(
+            &InspectArgs {
+                path: nsp_path.clone(),
+                keys: None,
+                json: false,
+            },
+            &mut sink,
+        )
+        .unwrap_err();
+        assert!(no_keys_err.contains("--keys"));
+
+        let mut nsp_txt = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: nsp_path.clone(),
+                keys: Some(keys_path.clone()),
+                json: false,
+            },
+            &mut nsp_txt,
+        )
+        .unwrap();
+        let nsp_txt_s = String::from_utf8(nsp_txt).unwrap();
+        assert!(nsp_txt_s.contains("format: nsp\n"));
+        assert!(nsp_txt_s.contains("romfs_size: 19\n"));
+        assert!(!nsp_txt_s.contains(&header_key_hex));
+        assert!(!nsp_txt_s.contains(&kak_hex));
+
+        let mut nsp_json = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: nsp_path,
+                keys: Some(keys_path),
+                json: true,
+            },
+            &mut nsp_json,
+        )
+        .unwrap();
+        let nsp_json_s = String::from_utf8(nsp_json).unwrap();
+        assert!(nsp_json_s.contains("\"format\":\"nsp\""));
+        assert!(nsp_json_s.contains("\"romfs_size\":19"));
+        assert!(!nsp_json_s.contains(&header_key_hex));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

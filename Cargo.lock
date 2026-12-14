@@ -266,6 +266,7 @@ name = "viberden-cli"
 version = "0.1.0"
 dependencies = [
  "viberden-build-info",
+ "viberden-control",
  "viberden-cpu-dynarmic",
  "viberden-cpu-interp",
  "viberden-cpu-oracle",
@@ -276,6 +277,7 @@ dependencies = [
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",
+ "viberden-shader",
  "viberden-types",
 ]
 

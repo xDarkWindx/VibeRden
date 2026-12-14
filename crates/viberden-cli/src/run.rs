@@ -9,11 +9,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -94,8 +95,10 @@ use viberden_cpu_dynarmic::{
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
+use crate::control_server::{ControlServerHandle, ControlSessionState};
 use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::HostSdFs;
+use crate::inspect::load_keyset_from_path;
 use crate::replay::format_build_info_line;
 use crate::session_log::{
     ExitMarker, FrametimeSample, HealthSummary, SessionLogWriter, resolve_log_selection,
@@ -4048,8 +4051,44 @@ fn append_json_verify_section(out: &mut String, compared_steps: u64) {
     out.push_str("]}");
 }
 
-/// Executes `viberden-cli run (<file.nro> | --exefs-dir <dir> [--romfs-dir <dir>]) ...` and
-/// returns the formatted text or `--json` report paired with its exit status.
+/// Streaming `VirtualStorage` backed by an encrypted/plaintext NCA `RomFS` section inside a host
+/// `.nsp` file (zero multi-GB RAM load).
+struct NspRomFsStorage {
+    size: u64,
+    reader: Mutex<viberden_hos::container::NcaSectionReader<File>>,
+}
+
+impl VirtualStorage for NspRomFsStorage {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+        let len_u64 = u64::try_from(dst.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+        let end = offset
+            .checked_add(len_u64)
+            .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
+        if end > self.size {
+            return Err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let mut reader = self
+            .reader
+            .lock()
+            .map_err(|_| ResultCode::KERNEL_INVALID_STATE)?;
+        let _ = reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|_| ResultCode::KERNEL_INVALID_STATE)?;
+        reader
+            .read_exact(dst)
+            .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
+    }
+}
+
+/// Executes `viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) ...`
+/// and returns the formatted text or `--json` report paired with its exit status.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
@@ -4072,6 +4111,60 @@ pub(crate) fn run_nro(
                 args,
                 &resolved,
                 &GuestImage::Nro(&raw_nro),
+                None,
+                sd_fs,
+                &sd_display,
+                DEFAULT_CLI_DRAM_BYTES,
+            )
+        }
+        RunTarget::Nsp {
+            nsp_path,
+            keys_path,
+        } => {
+            let keys_file = keys_path.as_deref().ok_or_else(|| {
+                format!(
+                    "booting `.nsp` `{}` requires `--keys <prod.keys>`",
+                    nsp_path.display()
+                )
+            })?;
+            let keys = load_keyset_from_path(keys_file)?;
+            let file = File::open(nsp_path)
+                .map_err(|err| format!("failed to open `.nsp` `{}`: {err}", nsp_path.display()))?;
+            let extracted = viberden_hos::container::NspProgramExtractor::extract(file, &keys)
+                .map_err(|err| {
+                    format!("failed to extract `.nsp` `{}`: {err}", nsp_path.display())
+                })?;
+            let romfs_storage: Option<Arc<dyn VirtualStorage>> =
+                if let Some(region) = &extracted.romfs_region {
+                    let romfs_file = File::open(nsp_path).map_err(|err| {
+                        format!(
+                            "failed to open `.nsp` `{}` for RomFS streaming: {err}",
+                            nsp_path.display()
+                        )
+                    })?;
+                    let reader = region
+                        .open_reader(romfs_file, extracted.program_nca_offset)
+                        .map_err(|err| {
+                            format!(
+                                "failed to open RomFS stream in `.nsp` `{}`: {err}",
+                                nsp_path.display()
+                            )
+                        })?;
+                    Some(Arc::new(NspRomFsStorage {
+                        size: region.size,
+                        reader: Mutex::new(reader),
+                    }))
+                } else {
+                    None
+                };
+            run_guest_image(
+                args,
+                &resolved,
+                &GuestImage::Exefs {
+                    npdm_bytes: &extracted.exefs.npdm_bytes,
+                    modules: &extracted.exefs.modules,
+                    romfs_storage,
+                },
                 None,
                 sd_fs,
                 &sd_display,
@@ -4247,6 +4340,17 @@ fn run_guest_image(
     dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
     let run_started = Instant::now();
+    let control_server = if let Some(pipe_path) = args.log.control_pipe.as_deref() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let ctrl_state = Arc::new(Mutex::new(ControlSessionState::new(
+            resolved.policies.format_effective_log(),
+            args.log.allow_read_mem,
+            Arc::clone(&quit),
+        )));
+        Some(ControlServerHandle::spawn(pipe_path, ctrl_state, quit)?)
+    } else {
+        None
+    };
     let (report, gpu_exec_diag, verify_ok) = match resolved.cpu {
         CpuBackend::Interp => {
             let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
@@ -4334,6 +4438,9 @@ fn run_guest_image(
         }
     };
 
+    if let Some(server) = control_server {
+        server.shutdown();
+    }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     emit_run_session_artifacts(
         args,
@@ -11164,6 +11271,7 @@ mod tests {
                     frametimes_csv: Some(csv_path.clone()),
                     service_gaps: Some(gaps_path.clone()),
                     dump_failed_shaders: None,
+                    ..RunLogArgs::default()
                 },
             },
             Ok(None),
@@ -11263,6 +11371,7 @@ mod tests {
                 frametimes_csv: None,
                 service_gaps: None,
                 dump_failed_shaders: None,
+                ..RunLogArgs::default()
             },
         };
         let resolved = resolve_run_config(&base_args, Ok(None)).unwrap();
@@ -11281,6 +11390,7 @@ mod tests {
                 frametimes_csv: Some(csv_only.clone()),
                 service_gaps: None,
                 dump_failed_shaders: None,
+                ..RunLogArgs::default()
             },
             ..base_args
         };
@@ -11290,6 +11400,111 @@ mod tests {
             fs::read_to_string(&csv_only)
                 .unwrap()
                 .contains("1.500000,1500.000,0,0")
+        );
+    }
+
+    #[test]
+    fn e2e_direct_nsp_boot_with_dummy_keys_and_streaming_romfs_storage() {
+        let tmp = RunTempDir::new("w16_nsp_direct_boot");
+        let romfs_payload = b"hello-from-streaming-nsp-romfs!";
+        let romfs_img =
+            viberden_hos::services::build_romfs_image(&[viberden_hos::services::RomFsEntry {
+                path: String::from("msg.txt"),
+                data: romfs_payload.to_vec(),
+            }])
+            .unwrap();
+        let file_offset = romfs_img
+            .windows(romfs_payload.len())
+            .position(|w| w == romfs_payload)
+            .unwrap();
+        let main_nso = build_exefs_romfs_reader_nso(
+            viberden_hos::HOS_ASLR_START_39,
+            u64::try_from(romfs_img.len()).unwrap(),
+            file_offset,
+            romfs_payload.len(),
+        );
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_0099, 0x20_0000);
+        let header_key = [0x33_u8; 32];
+        let nsp_bytes = crate::inspect::tests::build_synthetic_nocrypto_nsp(
+            &npdm,
+            &main_nso,
+            Some(&romfs_img),
+            header_key,
+        );
+        let nsp_path = tmp.0.join("game.nsp");
+        fs::write(&nsp_path, &nsp_bytes).unwrap();
+        let keys_path = tmp.0.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "33".repeat(32),
+                "44".repeat(16)
+            ),
+        )
+        .unwrap();
+
+        // Missing --keys fails closed.
+        let missing_err = run_nro(
+            &RunArgs {
+                target: RunTarget::Nsp {
+                    nsp_path: nsp_path.clone(),
+                    keys_path: None,
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(200_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: true,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("--keys"));
+
+        // Direct .nsp boot with dummy keys + streaming NspRomFsStorage reads exact RomFS payload!
+        let out = run_nro(
+            &RunArgs {
+                target: RunTarget::Nsp {
+                    nsp_path: nsp_path.clone(),
+                    keys_path: Some(keys_path.clone()),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(200_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: true,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
+        assert!(out.text.contains("hello-from-streaming-nsp-romfs!"));
+
+        // Verify `NspRomFsStorage::read_at` exact-EOF boundary (`end == size` Ok, `end > size` Err).
+        let keys = crate::inspect::load_keyset_from_path(&keys_path).unwrap();
+        let file = std::fs::File::open(&nsp_path).unwrap();
+        let extracted = viberden_hos::container::NspProgramExtractor::extract(file, &keys).unwrap();
+        let region = extracted.romfs_region.unwrap();
+        let romfs_file = std::fs::File::open(&nsp_path).unwrap();
+        let reader = region
+            .open_reader(romfs_file, extracted.program_nca_offset)
+            .unwrap();
+        let storage = super::NspRomFsStorage {
+            size: region.size,
+            reader: std::sync::Mutex::new(reader),
+        };
+        let mut exact_buf = vec![0u8; usize::try_from(region.size).unwrap()];
+        viberden_hos::VirtualStorage::read_at(&storage, 0, &mut exact_buf).unwrap();
+        assert_eq!(exact_buf, romfs_img);
+        let mut oob = [0u8; 1];
+        assert_eq!(
+            viberden_hos::VirtualStorage::read_at(&storage, region.size, &mut oob),
+            Err(viberden_hos::ResultCode::FS_OUT_OF_RANGE)
         );
     }
 }

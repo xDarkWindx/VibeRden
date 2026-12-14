@@ -21,8 +21,9 @@ pub(crate) enum CliCommand {
     Help,
     BuildInfo,
     Replay(ReplayArgs),
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     Inspect(InspectArgs),
+    ControlSchema,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +46,17 @@ impl CpuBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunTarget {
     Nro(PathBuf),
+    Nsp {
+        nsp_path: PathBuf,
+        keys_path: Option<PathBuf>,
+    },
     Exefs {
         exefs_dir: PathBuf,
         romfs_dir: Option<PathBuf>,
     },
 }
 
-/// Logging, telemetry, and artifact output flags for `viberden-cli run`.
+/// Logging, telemetry, debug control-pipe, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RunLogArgs {
     pub(crate) stats: Option<String>,
@@ -60,6 +65,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) frametimes_csv: Option<PathBuf>,
     pub(crate) service_gaps: Option<PathBuf>,
     pub(crate) dump_failed_shaders: Option<PathBuf>,
+    pub(crate) control_pipe: Option<PathBuf>,
+    pub(crate) allow_read_mem: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +84,7 @@ pub(crate) struct RunArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InspectArgs {
     pub(crate) path: PathBuf,
+    pub(crate) keys: Option<PathBuf>,
     pub(crate) json: bool,
 }
 
@@ -107,12 +115,14 @@ pub(crate) struct ReplayArgs {
 
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
-     viberden-cli run (<file.nro> | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
+     viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
-     [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>]\n  \
-     viberden-cli inspect <file> [--json]\n  \
+     [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
+     [--control-pipe <path>] [--allow-read-mem]\n  \
+     viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
+     viberden-cli control --schema\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
      [--record <out.vrtrace>] [--record-from K]\n  \
@@ -220,7 +230,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         return Ok(CliCommand::Help);
     }
 
-    let (mut nro_path, mut exefs_dir, mut romfs_dir) = (None, None, None);
+    let (mut pos_path, mut exefs_dir, mut romfs_dir, mut keys_path) = (None, None, None, None);
     let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
         (None, None, None, None, None);
     let mut log = RunLogArgs::default();
@@ -238,6 +248,13 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             "--romfs-dir" => {
                 set_once(
                     &mut romfs_dir,
+                    parse_path(next_arg(&mut it, arg)?, arg)?,
+                    arg,
+                )?;
+            }
+            "--keys" => {
+                set_once(
+                    &mut keys_path,
                     parse_path(next_arg(&mut it, arg)?, arg)?,
                     arg,
                 )?;
@@ -282,22 +299,49 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 parse_path(next_arg(&mut it, arg)?, arg)?,
                 arg,
             )?,
+            "--control-pipe" => set_once(
+                &mut log.control_pipe,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
-            pos => set_once(&mut nro_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
+            pos => set_once(&mut pos_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
         }
     }
 
-    let target = match (nro_path, exefs_dir) {
+    let target = match (pos_path, exefs_dir) {
         (Some(path), None) => {
             if romfs_dir.is_some() {
                 return Err(String::from("`--romfs-dir` requires `--exefs-dir`"));
             }
-            RunTarget::Nro(path)
+            let is_nsp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+            if is_nsp {
+                RunTarget::Nsp {
+                    nsp_path: path,
+                    keys_path,
+                }
+            } else {
+                if keys_path.is_some() {
+                    return Err(String::from("`--keys` requires an `.nsp` target"));
+                }
+                RunTarget::Nro(path)
+            }
         }
-        (None, Some(exefs_dir)) => RunTarget::Exefs {
-            exefs_dir,
-            romfs_dir,
-        },
+        (None, Some(exefs_dir)) => {
+            if keys_path.is_some() {
+                return Err(String::from(
+                    "`--keys` cannot be combined with `--exefs-dir`",
+                ));
+            }
+            RunTarget::Exefs {
+                exefs_dir,
+                romfs_dir,
+            }
+        }
         (Some(_), Some(_)) => {
             return Err(String::from(
                 "`--exefs-dir` cannot be combined with `<file.nro>`",
@@ -305,11 +349,11 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         }
         (None, None) => {
             return Err(String::from(
-                "missing required `<file.nro>` or `--exefs-dir <dir>`",
+                "missing required `<file.nro>`, `<file.nsp>`, or `--exefs-dir <dir>`",
             ));
         }
     };
-    Ok(CliCommand::Run(RunArgs {
+    Ok(CliCommand::Run(Box::new(RunArgs {
         target,
         cpu,
         sd_dir,
@@ -318,7 +362,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         platform,
         json,
         log,
-    }))
+    })))
 }
 
 fn parse_inspect_args(rest: &[String]) -> Result<CliCommand, String> {
@@ -329,17 +373,28 @@ fn parse_inspect_args(rest: &[String]) -> Result<CliCommand, String> {
     }
 
     let mut path = None;
+    let mut keys = None;
     let mut json = false;
-    for arg in rest {
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => set_bool(&mut json, arg)?,
+            "--keys" => set_once(&mut keys, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             pos => set_once(&mut path, parse_path(pos, "<file>")?, "<file>")?,
         }
     }
 
     let path = path.ok_or_else(|| String::from("missing required `<file>`"))?;
-    Ok(CliCommand::Inspect(InspectArgs { path, json }))
+    Ok(CliCommand::Inspect(InspectArgs { path, keys, json }))
+}
+
+fn parse_control_args(rest: &[String]) -> Result<CliCommand, String> {
+    match rest {
+        [only] if matches!(only.as_str(), "-h" | "--help") => Ok(CliCommand::Help),
+        [only] if only == "--schema" => Ok(CliCommand::ControlSchema),
+        _ => Err(String::from("usage: `viberden-cli control --schema`")),
+    }
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
@@ -361,6 +416,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "run" => return parse_run_args(rest),
         "inspect" => return parse_inspect_args(rest),
+        "control" => return parse_control_args(rest),
         "replay" => {}
         other => return Err(format!("unknown subcommand `{other}`")),
     }
@@ -835,7 +891,7 @@ mod tests {
         let def = parse_args(&args(&["run", "nxdiag.nro"])).unwrap();
         assert_eq!(
             def,
-            CliCommand::Run(RunArgs {
+            CliCommand::Run(Box::new(RunArgs {
                 target: RunTarget::Nro(PathBuf::from("nxdiag.nro")),
                 cpu: None,
                 sd_dir: None,
@@ -844,7 +900,7 @@ mod tests {
                 platform: None,
                 json: false,
                 log: RunLogArgs::default(),
-            })
+            }))
         );
         assert_eq!(CpuBackend::Interp.as_str(), "interp");
         assert_eq!(CpuBackend::Dynarmic.as_str(), "dynarmic");
@@ -880,7 +936,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             full,
-            CliCommand::Run(RunArgs {
+            CliCommand::Run(Box::new(RunArgs {
                 target: RunTarget::Nro(PathBuf::from("nxdiag.nro")),
                 cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: Some(PathBuf::from("sd_root")),
@@ -895,8 +951,10 @@ mod tests {
                     frametimes_csv: Some(PathBuf::from("out/run.frametimes.csv")),
                     service_gaps: Some(PathBuf::from("out/gaps.json")),
                     dump_failed_shaders: Some(PathBuf::from("out/bad_shaders")),
+                    control_pipe: None,
+                    allow_read_mem: false,
                 },
-            })
+            }))
         );
 
         let dyn_cpu = parse_args(&args(&[
@@ -910,7 +968,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             dyn_cpu,
-            CliCommand::Run(RunArgs {
+            CliCommand::Run(Box::new(RunArgs {
                 target: RunTarget::Nro(PathBuf::from("a.nro")),
                 cpu: Some(CpuBackend::Dynarmic),
                 sd_dir: None,
@@ -919,13 +977,16 @@ mod tests {
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
-            })
+            }))
         );
+    }
 
+    #[test]
+    fn run_exefs_and_nsp_target_overrides() {
         let exefs_only = parse_args(&args(&["run", "--exefs-dir", "game/exefs"])).unwrap();
         assert_eq!(
             exefs_only,
-            CliCommand::Run(RunArgs {
+            CliCommand::Run(Box::new(RunArgs {
                 target: RunTarget::Exefs {
                     exefs_dir: PathBuf::from("game/exefs"),
                     romfs_dir: None,
@@ -937,7 +998,7 @@ mod tests {
                 platform: None,
                 json: false,
                 log: RunLogArgs::default(),
-            })
+            }))
         );
 
         let exefs_romfs = parse_args(&args(&[
@@ -953,7 +1014,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             exefs_romfs,
-            CliCommand::Run(RunArgs {
+            CliCommand::Run(Box::new(RunArgs {
                 target: RunTarget::Exefs {
                     exefs_dir: PathBuf::from("game/exefs"),
                     romfs_dir: Some(PathBuf::from("game/romfs")),
@@ -965,7 +1026,38 @@ mod tests {
                 platform: None,
                 json: true,
                 log: RunLogArgs::default(),
-            })
+            }))
+        );
+
+        let nsp_run = parse_args(&args(&[
+            "run",
+            "game.NSP",
+            "--keys",
+            "prod.keys",
+            "--control-pipe",
+            r"\\.\pipe\viberden",
+            "--allow-read-mem",
+        ]))
+        .unwrap();
+        assert_eq!(
+            nsp_run,
+            CliCommand::Run(Box::new(RunArgs {
+                target: RunTarget::Nsp {
+                    nsp_path: PathBuf::from("game.NSP"),
+                    keys_path: Some(PathBuf::from("prod.keys")),
+                },
+                cpu: None,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: None,
+                json: false,
+                log: RunLogArgs {
+                    control_pipe: Some(PathBuf::from(r"\\.\pipe\viberden")),
+                    allow_read_mem: true,
+                    ..RunLogArgs::default()
+                },
+            }))
         );
 
         let exact_argv = "a".repeat(MAX_ARGV_BYTES);
@@ -1066,6 +1158,13 @@ mod tests {
                 "--dump-failed-shaders",
                 "b",
             ],
+            &["run", "a.nro", "--keys", "prod.keys"],
+            &["run", "--exefs-dir", "exefs", "--keys", "prod.keys"],
+            &["run", "game.nsp", "--keys"],
+            &["run", "game.nsp", "--keys", "k1", "--keys", "k2"],
+            &["run", "a.nro", "--control-pipe"],
+            &["run", "a.nro", "--control-pipe", "a", "--control-pipe", "b"],
+            &["run", "a.nro", "--allow-read-mem", "--allow-read-mem"],
         ]);
     }
 
@@ -1075,6 +1174,7 @@ mod tests {
             parse_args(&args(&["inspect", "nxdiag.nro"])),
             Ok(CliCommand::Inspect(InspectArgs {
                 path: PathBuf::from("nxdiag.nro"),
+                keys: None,
                 json: false,
             }))
         );
@@ -1082,8 +1182,25 @@ mod tests {
             parse_args(&args(&["inspect", "--json", "main.npdm"])),
             Ok(CliCommand::Inspect(InspectArgs {
                 path: PathBuf::from("main.npdm"),
+                keys: None,
                 json: true,
             }))
+        );
+        assert_eq!(
+            parse_args(&args(&["inspect", "game.nsp", "--keys", "prod.keys"])),
+            Ok(CliCommand::Inspect(InspectArgs {
+                path: PathBuf::from("game.nsp"),
+                keys: Some(PathBuf::from("prod.keys")),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&["control", "--schema"])),
+            Ok(CliCommand::ControlSchema)
+        );
+        assert_eq!(
+            parse_args(&args(&["control", "--help"])),
+            Ok(CliCommand::Help)
         );
         let unk_err = parse_args(&args(&["inspect", "a.nro", "--bogus"])).unwrap_err();
         assert!(unk_err.contains("unknown flag"), "got: {unk_err}");
@@ -1094,7 +1211,12 @@ mod tests {
             &["inspect", ""],
             &["inspect", "bad\0.nro"],
             &["inspect", "a.nro", "--json", "--json"],
+            &["inspect", "a.nro", "--keys"],
+            &["inspect", "a.nro", "--keys", "k1", "--keys", "k2"],
             &["inspect", "a.nro", "--unknown"],
+            &["control"],
+            &["control", "--bogus"],
+            &["control", "--schema", "extra"],
         ]);
     }
 }

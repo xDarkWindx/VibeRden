@@ -8,9 +8,9 @@ use viberden_theme::{
 
 use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{paint_contained_art, to_color32, to_color32_alpha};
+use crate::nine_slice::{paint_contained_art, paint_live_video, to_color32, to_color32_alpha};
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::CliRunner;
+use crate::runner::{CliRunner, LiveTelemetry};
 use crate::settings_ui::{
     first_overlay_palette_default, library_view_label, overlay_palette_choices, sync_linked_layers,
     theme_display_name, ui_palette_choices,
@@ -92,6 +92,9 @@ pub(crate) fn show_standard_view(
     selected_idx: &mut Option<usize>,
     search: &mut String,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
     status_banner: Option<&str>,
 ) -> Vec<StandardCommand> {
     let mut actions = Vec::new();
@@ -139,8 +142,28 @@ pub(crate) fn show_standard_view(
                 ui.colored_label(Color32::from_rgb(255, 185, 80), msg);
                 ui.add_space(6.0);
             }
-            if runner.is_running() || !runner.log_lines.is_empty() {
-                render_runner_panel(ui, runner, &pal, &mut actions);
+            if runner.is_running() {
+                render_runner_panel(
+                    ui,
+                    runner,
+                    telemetry,
+                    live_texture,
+                    show_console_log,
+                    &pal,
+                    &mut actions,
+                );
+                return;
+            }
+            if !runner.log_lines.is_empty() {
+                render_runner_panel(
+                    ui,
+                    runner,
+                    telemetry,
+                    None,
+                    show_console_log,
+                    &pal,
+                    &mut actions,
+                );
                 ui.add_space(8.0);
             }
 
@@ -378,6 +401,9 @@ fn render_overlay_pickers(
 fn render_runner_panel(
     ui: &mut egui::Ui,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
@@ -388,30 +414,58 @@ fn render_runner_panel(
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
+                let header = if telemetry.frame_num > 0 && runner.is_running() {
+                    format!(
+                        "▶ {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
+                        runner.active_title(),
+                        telemetry.frame_num,
+                        telemetry.width,
+                        telemetry.height,
+                        telemetry.fps
+                    )
+                } else {
+                    format!(
                         "▶ {} ({})",
                         runner.active_title(),
                         runner.formatted_active_time()
-                    ))
-                    .strong()
-                    .color(pal.accent),
-                );
-                if runner.is_running() && ui.button("Parar").clicked() {
-                    actions.push(StandardCommand::StopGame);
-                }
-                if ui.button("Reiniciar").clicked() {
-                    actions.push(StandardCommand::RestartGame);
-                }
-            });
-            egui::ScrollArea::vertical()
-                .max_height(140.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &runner.log_lines {
-                        ui.label(RichText::new(line).monospace().size(11.5).color(pal.text));
+                    )
+                };
+                ui.label(RichText::new(header).strong().color(pal.accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if runner.is_running() {
+                        let lbl = if *show_console_log { "Vídeo" } else { "Log" };
+                        if ui.button(lbl).clicked() {
+                            *show_console_log = !*show_console_log;
+                        }
+                    }
+                    if ui.button("Reiniciar").clicked() {
+                        actions.push(StandardCommand::RestartGame);
+                    }
+                    if runner.is_running() && ui.button("Parar").clicked() {
+                        actions.push(StandardCommand::StopGame);
                     }
                 });
+            });
+            ui.separator();
+            if runner.is_running()
+                && !*show_console_log
+                && let Some((tex, size)) = live_texture
+            {
+                paint_live_video(ui, tex, *size);
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(if runner.is_running() {
+                        ui.available_height()
+                    } else {
+                        140.0
+                    })
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &runner.log_lines {
+                            ui.label(RichText::new(line).monospace().size(11.5).color(pal.text));
+                        }
+                    });
+            }
         });
 }
 
@@ -852,7 +906,7 @@ fn render_details_sidebar(
                 ui.separator();
                 ui.label(RichText::new("Prévia do Overlay").small().color(pal.muted));
                 ui.add_space(4.0);
-                paint_overlay_panel(ui, ov, assets, 0.0, false, true);
+                paint_overlay_panel(ui, ov, assets, 0.0, false, &LiveTelemetry::default(), true);
             }
         });
 }

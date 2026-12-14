@@ -10,9 +10,11 @@ use viberden_theme::{
 
 use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{paint_contained_art, paint_nine_slice, paint_title_bar, to_color32};
+use crate::nine_slice::{
+    paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
+};
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::CliRunner;
+use crate::runner::{CliRunner, LiveTelemetry};
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +118,9 @@ pub(crate) fn show_emuamp_view(
     selected_idx: &mut Option<usize>,
     search: &mut String,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
     status_banner: Option<&str>,
 ) -> Vec<EmuAmpCommand> {
     let mut actions = Vec::new();
@@ -163,6 +168,7 @@ pub(crate) fn show_emuamp_view(
                     assets,
                     panel_state,
                     runner,
+                    telemetry,
                     &mut actions,
                 );
             });
@@ -188,6 +194,9 @@ pub(crate) fn show_emuamp_view(
                 selected_idx,
                 search,
                 runner,
+                telemetry,
+                live_texture,
+                show_console_log,
                 status_banner,
                 &mut actions,
             );
@@ -208,6 +217,7 @@ fn render_top_strip(
     assets: &mut ThemeAssetCache,
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
     let both_open = panel_state.controls != PanelVisibility::Closed
@@ -241,11 +251,22 @@ fn render_top_strip(
             assets,
             panel_state,
             runner,
+            telemetry,
         );
     } else if panel_state.controls != PanelVisibility::Closed {
         render_controls_panel(ui, avail, pkg, ui_res, assets, panel_state, runner, actions);
     } else if panel_state.monitor != PanelVisibility::Closed {
-        render_monitor_panel(ui, avail, pkg, ui_res, ov_res, assets, panel_state, runner);
+        render_monitor_panel(
+            ui,
+            avail,
+            pkg,
+            ui_res,
+            ov_res,
+            assets,
+            panel_state,
+            runner,
+            telemetry,
+        );
     }
 }
 
@@ -366,6 +387,7 @@ fn render_monitor_panel(
     assets: &mut ThemeAssetCache,
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
 ) {
     let Some(node) = ui_res.find_node("monitor") else {
         return;
@@ -388,6 +410,7 @@ fn render_monitor_panel(
             assets,
             runner.elapsed_secs(),
             runner.is_running(),
+            telemetry,
             true,
         );
         return;
@@ -486,6 +509,9 @@ fn render_screen_panel(
     selected_idx: &mut Option<usize>,
     search: &mut String,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
     status_banner: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
@@ -505,7 +531,16 @@ fn render_screen_panel(
         child_ui.add_space(4.0);
     }
     if runner.is_running() {
-        render_emuamp_console(&mut child_ui, runner, palette.text, palette.focus, actions);
+        render_emuamp_running_screen(
+            &mut child_ui,
+            runner,
+            telemetry,
+            live_texture,
+            show_console_log,
+            palette.text,
+            palette.focus,
+            actions,
+        );
         return;
     }
 
@@ -909,38 +944,63 @@ fn format_meta_line(meta: &viberden_theme::LibraryMetadata) -> String {
     parts.join("  •  ")
 }
 
-fn render_emuamp_console(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "running screen shows slim telemetry bar plus live framebuffer video or console log"
+)]
+fn render_emuamp_running_screen(
     ui: &mut egui::Ui,
     runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
     text_col: Color32,
     accent: Color32,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "EXECUTANDO: {}  ({})",
+        let info = if telemetry.frame_num > 0 {
+            format!(
+                "EXECUTANDO: {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
+                runner.active_title(),
+                telemetry.frame_num,
+                telemetry.width,
+                telemetry.height,
+                telemetry.fps
+            )
+        } else {
+            format!(
+                "EXECUTANDO: {}  ({})  •  Aguardando primeiro quadro...",
                 runner.active_title(),
                 runner.formatted_active_time()
-            ))
-            .strong()
-            .color(accent),
-        );
-        if ui.button("PARAR").clicked() {
-            actions.push(EmuAmpCommand::StopGame);
-        }
-        if ui.button("REINICIAR").clicked() {
-            actions.push(EmuAmpCommand::RestartGame);
-        }
-    });
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            for line in &runner.log_lines {
-                ui.label(RichText::new(line).monospace().size(12.0).color(text_col));
+            )
+        };
+        ui.label(RichText::new(info).strong().color(accent));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let toggle_lbl = if *show_console_log { "Vídeo" } else { "Log" };
+            if ui.button(toggle_lbl).clicked() {
+                *show_console_log = !*show_console_log;
+            }
+            if ui.button("REINICIAR").clicked() {
+                actions.push(EmuAmpCommand::RestartGame);
+            }
+            if ui.button("PARAR").clicked() {
+                actions.push(EmuAmpCommand::StopGame);
             }
         });
+    });
+    ui.separator();
+    if !*show_console_log && let Some((tex, size)) = live_texture {
+        paint_live_video(ui, tex, *size);
+    } else {
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &runner.log_lines {
+                    ui.label(RichText::new(line).monospace().size(12.0).color(text_col));
+                }
+            });
+    }
 }
 
 fn render_status_deck(

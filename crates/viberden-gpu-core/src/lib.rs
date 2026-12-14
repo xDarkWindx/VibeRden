@@ -21,11 +21,11 @@ pub use maxwell::{
     Maxwell3dDrawSnapshot, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dIndexBufferSnapshot,
     Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRegisterTransaction, Maxwell3dRenderTarget,
     Maxwell3dScissor, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportSnapshot,
-    Maxwell3dZetaTarget, MaxwellMmeState, MaxwellRtFormat, MaxwellRtFormatInfo, MmeCounters,
-    MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
-    NUM_BIND_GROUP_STAGES, RegisterBank, RenderTargetNumericClass, ShadowRamControl,
-    depth_format_bpp, fermi2d_reg, maxwell3d_reg, render_target_format_bpp,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl,
+    Maxwell3dViewportSnapshot, Maxwell3dZetaTarget, MaxwellMmeState, MaxwellRtFormat,
+    MaxwellRtFormatInfo, MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress,
+    MmeRegisterFile, NUM_BIND_GROUP_STAGES, RegisterBank, RenderTargetNumericClass,
+    ShadowRamControl, depth_format_bpp, fermi2d_reg, maxwell3d_reg, render_target_format_bpp,
 };
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,

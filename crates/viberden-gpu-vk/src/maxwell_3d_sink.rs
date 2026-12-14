@@ -4107,6 +4107,7 @@ mod tests {
                 height: 8,
                 depth_near_bits: 0.0f32.to_bits(),
                 depth_far_bits: 1.0f32.to_bits(),
+                clip_control: viberden_gpu_core::Maxwell3dViewportClipControl::default(),
             },
         };
         assert_eq!(
@@ -4428,6 +4429,7 @@ mod tests {
                     height: 4,
                     depth_near_bits: 0.0f32.to_bits(),
                     depth_far_bits: 1.0f32.to_bits(),
+                    clip_control: viberden_gpu_core::Maxwell3dViewportClipControl::default(),
                 },
             },
             viewport_swizzle_raw: 0x6420,

@@ -192,6 +192,8 @@ pub mod maxwell3d_reg {
     pub const GL_CULL_FACE: u16 = 0x0648;
     /// `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x192C / 4`, power-on default `1`).
     pub const VIEWPORT_SCALE_OFFSET_ENABLED: u16 = 0x064B;
+    /// `VIEWPORT_CLIP_CONTROL` (`0x193C / 4`, power-on default `FrustumXYZ` = `3 << 11`).
+    pub const VIEWPORT_CLIP_CONTROL: u16 = 0x064F;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `LOGIC_OP.enable` (`0x19C4 / 4`).
@@ -314,7 +316,63 @@ pub struct Maxwell3dZetaTarget {
     pub range: GpuVAddrRange,
 }
 
-/// Decoded Maxwell 3D viewport (`VIEWPORTS[0]`).
+/// Decoded Maxwell 3D `VIEWPORT_CLIP_CONTROL` register (`0x193C` / `0x064F`).
+///
+/// Bitfields verified against `Vibeden/src/video_core/engines/maxwell_3d.h:2294-2322`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dViewportClipControl {
+    /// Bit 0 (`MIN_Z_ZERO_MAX_Z_ONE` / `depth_0_to_1`): clamp Z to `[0.0, 1.0]` instead of viewport clip Z.
+    pub min_z_zero_max_z_one: bool,
+    /// Bits 1..=2 (`GEOMETRY_GUARDBAND_Z`): `0 = SameAsXY`, `1 = Scale256`, `2 = Scale1`.
+    pub geometry_guardband_z: u8,
+    /// Bit 3 (`PIXEL_MIN_Z`): `0 = Clip`, `1 = Clamp`.
+    pub pixel_min_z_clamp: bool,
+    /// Bit 4 (`PIXEL_MAX_Z`): `0 = Clip`, `1 = Clamp`.
+    pub pixel_max_z_clamp: bool,
+    /// Bit 7 (`GEOMETRY_GUARDBAND`): `0 = Scale256`, `1 = Scale1`.
+    pub geometry_guardband: u8,
+    /// Bits 11..=13 (`GEOMETRY_CLIP`):
+    /// `0=WZero, 1=Passthrough, 2=FrustumXY, 3=FrustumXYZ, 4=WZeroNoZCull, 5=FrustumZ, 6=WZeroTriFillOrClip`.
+    pub geometry_clip: u8,
+}
+
+impl Maxwell3dViewportClipControl {
+    /// Power-on default raw register value (`GeometryClip::FrustumXYZ` = `3 << 11`, depth clamp off).
+    pub const DEFAULT_RAW: u32 = 3 << 11;
+
+    /// Decodes a raw 32-bit `VIEWPORT_CLIP_CONTROL` (`0x064F`) register value.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self {
+            min_z_zero_max_z_one: (raw & 1) != 0,
+            geometry_guardband_z: ((raw >> 1) & 0x3) as u8,
+            pixel_min_z_clamp: ((raw >> 3) & 1) != 0,
+            pixel_max_z_clamp: ((raw >> 4) & 1) != 0,
+            geometry_guardband: ((raw >> 7) & 1) as u8,
+            geometry_clip: ((raw >> 11) & 0x7) as u8,
+        }
+    }
+
+    /// Resolves whether Vulkan `depthClampEnable` is enabled for this `geometry_clip` mode
+    /// (`Vibeden fixed_pipeline_state.cpp:388-393`, `vk_rasterizer.cpp:10609-10614`).
+    /// Returns `None` for the reserved encoding `7` so callers fail closed.
+    #[must_use]
+    pub const fn depth_clamp_enable(self) -> Option<bool> {
+        match self.geometry_clip {
+            0 | 2 | 4 | 6 => Some(true),
+            1 | 3 | 5 => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl Default for Maxwell3dViewportClipControl {
+    fn default() -> Self {
+        Self::from_raw(Self::DEFAULT_RAW)
+    }
+}
+
+/// Decoded Maxwell 3D viewport (`VIEWPORTS[0]` + `VIEWPORT_CLIP_CONTROL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dViewport {
     /// Viewport X origin in pixels.
@@ -325,10 +383,12 @@ pub struct Maxwell3dViewport {
     pub y: u16,
     /// Viewport height in pixels.
     pub height: u16,
-    /// IEEE-754 bit pattern of `depth_range_near`.
+    /// IEEE-754 bit pattern of `depth_range_near` (`VIEWPORT_CLIP_MIN_Z[0]`, default `0.0`).
     pub depth_near_bits: u32,
-    /// IEEE-754 bit pattern of `depth_range_far`.
+    /// IEEE-754 bit pattern of `depth_range_far` (`VIEWPORT_CLIP_MAX_Z[0]`, default `1.0`).
     pub depth_far_bits: u32,
+    /// Decoded `VIEWPORT_CLIP_CONTROL` (`0x193C` / `0x064F`).
+    pub clip_control: Maxwell3dViewportClipControl,
 }
 
 /// Decoded Maxwell 3D scissor rectangle (`SCISSOR_TEST[0]`).
@@ -868,6 +928,14 @@ impl Maxwell3dEngine {
         let mut regs = RegisterBank::new();
         regs.set_reset_default(maxwell3d_reg::RASTERIZE_ENABLE, 1);
         regs.set_reset_default(maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED, 1);
+        regs.set_reset_default(
+            maxwell3d_reg::VIEWPORT_CLIP_CONTROL,
+            Maxwell3dViewportClipControl::DEFAULT_RAW,
+        );
+        regs.set_reset_default(
+            maxwell3d_reg::VIEWPORT_BASE.wrapping_add(3),
+            1.0_f32.to_bits(),
+        );
         regs.set_reset_default(maxwell3d_reg::DEPTH_MODE, 1); // ZeroToOne
         regs.set_reset_default(
             maxwell3d_reg::VIEWPORT_TRANSFORM_BASE.wrapping_add(6),
@@ -1658,6 +1726,9 @@ impl Maxwell3dEngine {
             height: high_u16(vp_wh),
             depth_near_bits: self.regs.read(vp_base.wrapping_add(2)),
             depth_far_bits: self.regs.read(vp_base.wrapping_add(3)),
+            clip_control: Maxwell3dViewportClipControl::from_raw(
+                self.regs.read(maxwell3d_reg::VIEWPORT_CLIP_CONTROL),
+            ),
         };
 
         let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
@@ -4705,6 +4776,95 @@ mod tests {
         assert_eq!(state.primitive_restart.index, 0xFFFF);
         assert!(state.logic_op.enable);
         assert_eq!(state.logic_op.op, 0x1506);
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_clip_control_decodes_all_fields_and_power_on_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::Maxwell3dViewportClipControl;
+        // Default power-on state: depth_range_far = 1.0, geometry_clip = FrustumXYZ (3) -> clamp off.
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for default viewport clip control".into());
+        };
+        assert_eq!(state.viewport.depth_near_bits, 0.0_f32.to_bits());
+        assert_eq!(state.viewport.depth_far_bits, 1.0_f32.to_bits());
+        assert_eq!(
+            state.viewport.clip_control,
+            Maxwell3dViewportClipControl::default()
+        );
+        assert_eq!(
+            state.viewport.clip_control.depth_clamp_enable(),
+            Some(false)
+        );
+
+        // Decode all bitfields from a packed raw register word.
+        let raw = 1u32 | (2u32 << 1) | (1u32 << 3) | (1u32 << 4) | (1u32 << 7) | (2u32 << 11);
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VIEWPORT_CLIP_CONTROL,
+            raw,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VIEWPORT_BASE + 2,
+            0.25_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VIEWPORT_BASE + 3,
+            0.75_f32.to_bits(),
+            &mut ops,
+        )?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for explicit viewport clip control".into());
+        };
+        assert_eq!(state.viewport.depth_near_bits, 0.25_f32.to_bits());
+        assert_eq!(state.viewport.depth_far_bits, 0.75_f32.to_bits());
+        assert!(state.viewport.clip_control.min_z_zero_max_z_one);
+        assert_eq!(state.viewport.clip_control.geometry_guardband_z, 2);
+        assert!(state.viewport.clip_control.pixel_min_z_clamp);
+        assert!(state.viewport.clip_control.pixel_max_z_clamp);
+        assert_eq!(state.viewport.clip_control.geometry_guardband, 1);
+        assert_eq!(state.viewport.clip_control.geometry_clip, 2);
+        assert_eq!(state.viewport.clip_control.depth_clamp_enable(), Some(true));
+
+        // Verify all 8 3-bit geometry_clip values.
+        for (gc, expected) in [
+            (0u32, Some(true)),
+            (1, Some(false)),
+            (2, Some(true)),
+            (3, Some(false)),
+            (4, Some(true)),
+            (5, Some(false)),
+            (6, Some(true)),
+            (7, None),
+        ] {
+            let decoded = Maxwell3dViewportClipControl::from_raw(gc << 11);
+            assert_eq!(decoded.geometry_clip, u8::try_from(gc).unwrap());
+            assert_eq!(decoded.depth_clamp_enable(), expected);
+        }
         Ok(())
     }
 

@@ -14,7 +14,7 @@ use crate::nine_slice::{
     paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
 };
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry};
+use crate::runner::{CliRunner, LiveTelemetry, format_active_buttons};
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -470,6 +470,12 @@ fn render_monitor_panel(
             .unwrap_or("SHADERS: READY");
         let shd_w = 148.0;
         let in_w = (ui.available_width() - shd_w - 4.0).max(80.0);
+        let active_btns = runner.active_input_buttons();
+        let input_text = if active_btns != 0 {
+            format!("INPUT: Teclado [{}]", format_active_buttons(active_btns))
+        } else {
+            String::from("INPUT: Teclado")
+        };
         paint_lcd_box(
             ui,
             Vec2::new(in_w, row_h),
@@ -478,7 +484,7 @@ fn render_monitor_panel(
                 .find_node("standby-input")
                 .and_then(|n| n.look.as_ref()),
             assets,
-            "INPUT: Teclado",
+            &input_text,
             false,
         );
         paint_lcd_box_with_icon(
@@ -989,6 +995,22 @@ fn render_emuamp_running_screen(
             }
         });
     });
+    let active_btns = runner.active_input_buttons();
+    let hint = if active_btns != 0 {
+        format!(
+            "INPUT: Teclado [{}]  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Espaço: +",
+            format_active_buttons(active_btns)
+        )
+    } else {
+        String::from(
+            "INPUT: Teclado  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Q/E: L/R • Espaço: +",
+        )
+    };
+    ui.label(
+        RichText::new(hint)
+            .size(11.0)
+            .color(text_col.linear_multiply(0.75)),
+    );
     ui.separator();
     if !*show_console_log && let Some((tex, size)) = live_texture {
         paint_live_video(ui, tex, *size);

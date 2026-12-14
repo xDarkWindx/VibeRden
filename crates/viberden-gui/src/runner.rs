@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, Read, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -21,9 +21,101 @@ const MAX_LOG_LINES: usize = 500;
 const INTERACTIVE_MAX_STEPS: u64 = 500_000_000_000;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRFR_HEADER_SIZE: usize = 36;
+const VRIN_MAGIC: &[u8; 4] = b"VRIN";
+const VRIN_PACKET_SIZE: usize = 28;
 const MAX_VIDEO_WIDTH: usize = 3840;
 const MAX_VIDEO_HEIGHT: usize = 2160;
 const FPS_HISTORY_CAP: usize = 60;
+
+/// Switch `HidNpadButton` bitmask constants matching Horizon OS (`hid_types.h`).
+pub(crate) const BTN_A: u64 = 1 << 0;
+pub(crate) const BTN_B: u64 = 1 << 1;
+pub(crate) const BTN_X: u64 = 1 << 2;
+pub(crate) const BTN_Y: u64 = 1 << 3;
+pub(crate) const BTN_L: u64 = 1 << 6;
+pub(crate) const BTN_R: u64 = 1 << 7;
+pub(crate) const BTN_ZL: u64 = 1 << 8;
+pub(crate) const BTN_ZR: u64 = 1 << 9;
+pub(crate) const BTN_PLUS: u64 = 1 << 10;
+pub(crate) const BTN_MINUS: u64 = 1 << 11;
+pub(crate) const BTN_LEFT: u64 = 1 << 12;
+pub(crate) const BTN_UP: u64 = 1 << 13;
+pub(crate) const BTN_RIGHT: u64 = 1 << 14;
+pub(crate) const BTN_DOWN: u64 = 1 << 15;
+
+/// Fixed 28-byte `VRIN` live controller input state sent from GUI -> CLI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControllerInputState {
+    /// Switch `HidNpadButton` bitmask.
+    pub(crate) buttons: u64,
+    /// Left analog stick X (`-32767..=32767`).
+    pub(crate) left_x: i32,
+    /// Left analog stick Y (`-32767..=32767`).
+    pub(crate) left_y: i32,
+    /// Right analog stick X (`-32767..=32767`).
+    pub(crate) right_x: i32,
+    /// Right analog stick Y (`-32767..=32767`).
+    pub(crate) right_y: i32,
+}
+
+impl ControllerInputState {
+    /// Serializes this controller state into a 28-byte little-endian `VRIN` packet.
+    #[must_use]
+    pub(crate) fn encode_vrin(&self) -> [u8; VRIN_PACKET_SIZE] {
+        let mut out = [0u8; VRIN_PACKET_SIZE];
+        copy_bytes(&mut out, 0, VRIN_MAGIC);
+        copy_bytes(&mut out, 4, &self.buttons.to_le_bytes());
+        copy_bytes(&mut out, 12, &self.left_x.to_le_bytes());
+        copy_bytes(&mut out, 16, &self.left_y.to_le_bytes());
+        copy_bytes(&mut out, 20, &self.right_x.to_le_bytes());
+        copy_bytes(&mut out, 24, &self.right_y.to_le_bytes());
+        out
+    }
+
+    /// Decodes a 28-byte `VRIN` packet, rejecting malformed magic or truncated buffers.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn decode_vrin(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < VRIN_PACKET_SIZE || bytes.get(0..4) != Some(VRIN_MAGIC.as_slice()) {
+            return None;
+        }
+        Some(Self {
+            buttons: read_le_u64(bytes, 4)?,
+            left_x: read_le_i32(bytes, 12)?,
+            left_y: read_le_i32(bytes, 16)?,
+            right_x: read_le_i32(bytes, 20)?,
+            right_y: read_le_i32(bytes, 24)?,
+        })
+    }
+}
+
+/// Formats a short human-readable label for currently pressed HID buttons (e.g. `"A+↑"`).
+#[must_use]
+pub(crate) fn format_active_buttons(buttons: u64) -> String {
+    const MAP: &[(u64, &str)] = &[
+        (BTN_UP, "↑"),
+        (BTN_DOWN, "↓"),
+        (BTN_LEFT, "←"),
+        (BTN_RIGHT, "→"),
+        (BTN_A, "A"),
+        (BTN_B, "B"),
+        (BTN_X, "X"),
+        (BTN_Y, "Y"),
+        (BTN_L, "L"),
+        (BTN_R, "R"),
+        (BTN_ZL, "ZL"),
+        (BTN_ZR, "ZR"),
+        (BTN_PLUS, "+"),
+        (BTN_MINUS, "-"),
+    ];
+    let mut parts = Vec::new();
+    for &(mask, name) in MAP {
+        if (buttons & mask) != 0 {
+            parts.push(name);
+        }
+    }
+    parts.join("+")
+}
 
 /// Latest decoded `RGBA8` framebuffer streamed from `viberden-cli`.
 #[derive(Debug, Clone)]
@@ -97,6 +189,8 @@ pub(crate) struct CliRunner {
     child: Arc<Mutex<Option<Child>>>,
     latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
     telemetry: Arc<Mutex<LiveTelemetry>>,
+    input_stream: Arc<Mutex<Option<TcpStream>>>,
+    last_input: ControllerInputState,
 }
 
 impl std::fmt::Debug for CliRunner {
@@ -119,6 +213,8 @@ impl Default for CliRunner {
             child: Arc::new(Mutex::new(None)),
             latest_frame: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(LiveTelemetry::default())),
+            input_stream: Arc::new(Mutex::new(None)),
+            last_input: ControllerInputState::default(),
         }
     }
 }
@@ -169,6 +265,27 @@ impl CliRunner {
         self.telemetry
             .lock()
             .map_or_else(|_| LiveTelemetry::default(), |t| t.clone())
+    }
+
+    /// Sends a 28-byte `VRIN` packet over the loopback TCP stream whenever input state changes.
+    pub(crate) fn send_input_if_changed(&mut self, state: ControllerInputState) {
+        if state == self.last_input {
+            return;
+        }
+        self.last_input = state;
+        let pkt = state.encode_vrin();
+        if let Ok(mut guard) = self.input_stream.lock()
+            && let Some(ref mut stream) = *guard
+            && stream.write_all(&pkt).is_err()
+        {
+            *guard = None;
+        }
+    }
+
+    /// Returns the currently active HID button bitmask sent to the running guest.
+    #[must_use]
+    pub(crate) const fn active_input_buttons(&self) -> u64 {
+        self.last_input.buttons
     }
 
     /// Polls queued output lines and exit events without blocking the UI thread.
@@ -226,6 +343,10 @@ impl CliRunner {
         if let Ok(mut t) = self.telemetry.lock() {
             *t = LiveTelemetry::default();
         }
+        if let Ok(mut s) = self.input_stream.lock() {
+            *s = None;
+        }
+        self.last_input = ControllerInputState::default();
         self.last_target = Some((title.clone(), target.to_path_buf()));
         self.started_at = Some(Instant::now());
         self.status = RunStatus::Running {
@@ -240,6 +361,7 @@ impl CliRunner {
                         listener,
                         Arc::clone(&self.latest_frame),
                         Arc::clone(&self.telemetry),
+                        Arc::clone(&self.input_stream),
                         egui_ctx.clone(),
                     );
                     Some(addr)
@@ -335,6 +457,10 @@ impl CliRunner {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Ok(mut s) = self.input_stream.lock() {
+            *s = None;
+        }
+        self.last_input = ControllerInputState::default();
         self.rx = None;
         self.started_at = None;
         self.status = RunStatus::Idle;
@@ -359,13 +485,20 @@ fn spawn_frame_receiver(
     listener: TcpListener,
     latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
     telemetry: Arc<Mutex<LiveTelemetry>>,
+    input_stream: Arc<Mutex<Option<TcpStream>>>,
     egui_ctx: egui::Context,
 ) {
     thread::spawn(move || {
         let Ok((mut stream, _)) = listener.accept() else {
             return;
         };
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        if let Ok(write_half) = stream.try_clone()
+            && let Ok(mut slot) = input_stream.lock()
+        {
+            *slot = Some(write_half);
+        }
         let mut hdr_buf = [0u8; VRFR_HEADER_SIZE];
         loop {
             if stream.read_exact(&mut hdr_buf).is_err() {
@@ -413,6 +546,9 @@ fn spawn_frame_receiver(
             }
             egui_ctx.request_repaint();
         }
+        if let Ok(mut slot) = input_stream.lock() {
+            *slot = None;
+        }
     });
 }
 
@@ -435,6 +571,20 @@ fn decode_vrfr_header(
     Some((
         width, height, frame_num, fps_x10, ft_us, draws_3d, clears_3d,
     ))
+}
+
+fn copy_bytes(dst: &mut [u8], off: usize, src: &[u8]) {
+    if let Some(end) = off.checked_add(src.len())
+        && let Some(slot) = dst.get_mut(off..end)
+    {
+        slot.copy_from_slice(src);
+    }
+}
+
+#[cfg(test)]
+fn read_le_i32(bytes: &[u8], off: usize) -> Option<i32> {
+    let arr: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
 }
 
 fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
@@ -712,5 +862,27 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vrin_input_packet_roundtrip_and_bad_magic_rejection() {
+        let state = ControllerInputState {
+            buttons: BTN_A | BTN_UP | BTN_PLUS,
+            left_x: -12_000,
+            left_y: 24_000,
+            right_x: 300,
+            right_y: -300,
+        };
+        let encoded = state.encode_vrin();
+        assert_eq!(encoded.len(), VRIN_PACKET_SIZE);
+        assert_eq!(ControllerInputState::decode_vrin(&encoded), Some(state));
+
+        let mut bad = encoded;
+        bad[0] = b'X';
+        assert_eq!(ControllerInputState::decode_vrin(&bad), None);
+        assert_eq!(
+            ControllerInputState::decode_vrin(&encoded[..VRIN_PACKET_SIZE - 1]),
+            None
+        );
     }
 }

@@ -1215,4 +1215,163 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn oracle_wave21b_mrs_daif_and_crc32_families() {
+        // MRS X0, DAIF (0xD53B_4220)
+        // CRC32X W1, W1, X2 (0x9AC2_4C21) + CRC32B W1, W1, W3 (0x1AC3_4021)
+        // CRC32CX W4, W4, X2 (0x9AC2_5C84) + CRC32CB W4, W4, W3 (0x1AC3_5084)
+        // CRC32W W5, W5, W6 (0x1AC6_48A5) + CRC32H W5, W5, W7 (0x1AC7_44A5)
+        // CRC32CW W8, W8, W6 (0x1AC6_5908) + CRC32CH W8, W8, W7 (0x1AC7_5508)
+        // SVC #0x21
+        let insns = [
+            0xD53B_4220,
+            0x9AC2_4C21,
+            0x1AC3_4021,
+            0x9AC2_5C84,
+            0x1AC3_5084,
+            0x1AC6_48A5,
+            0x1AC7_44A5,
+            0x1AC6_5908,
+            0x1AC7_5508,
+            OP_SVC_21,
+        ];
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 0xDEAD_BEEF_CAFE_BABE;
+        ctx.x[1] = 0xFFFF_FFFF;
+        ctx.x[2] = u64::from_le_bytes(*b"12345678");
+        ctx.x[3] = u64::from(b'9');
+        ctx.x[4] = 0xFFFF_FFFF;
+        ctx.x[5] = 0xFFFF_FFFF;
+        ctx.x[6] = u64::from(u32::from_le_bytes(*b"1234"));
+        ctx.x[7] = u64::from(u16::from_le_bytes(*b"56"));
+        ctx.x[8] = 0xFFFF_FFFF;
+
+        let mut h_step = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let mut h_budget = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let (step_sum, budget_sum) =
+            verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 32, 100, |halt| {
+                matches!(halt, HaltReason::Svc { .. })
+            })
+            .unwrap();
+        assert_eq!(step_sum.compared_steps, 10);
+        assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x21 });
+
+        let final_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h_step.reference()).unwrap();
+        assert_eq!(final_ctx.x[0], 0);
+        assert_eq!(final_ctx.x[1] ^ 0xFFFF_FFFF, 0xCBF4_3926);
+        assert_eq!(final_ctx.x[4] ^ 0xFFFF_FFFF, 0xE306_9283);
+        assert_ne!(final_ctx.x[5], 0xFFFF_FFFF);
+        assert_ne!(final_ctx.x[8], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn oracle_wave21b_neon_umaxp_6ebea7de_and_sat_shift_qc() {
+        let pack_4s = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+            u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+        };
+        // 0x6EBE_A7DE: UMAXP V30.4S, V30.4S, V30.4S (exact nxdiag verify-base opcode)
+        // 0x6EA2_3420: CMHI  V0.4S, V1.4S, V2.4S   (Q=1, U=1, size=2, opc=00110)
+        // 0x4EA2_9C23: MUL   V3.4S, V1.4S, V2.4S   (Q=1, U=0, size=2, opc=10011)
+        // 0x6EA0_4824: CLZ   V4.4S, V1.4S          (Q=1, U=1, size=2, opc=00100)
+        // 0x4EA0_B825: ABS   V5.4S, V1.4S          (Q=1, U=0, size=2, opc=01011)
+        // 0x4EA2_0C26: SQADD V6.4S, V1.4S, V2.4S   (Q=1, U=0, size=2, opc=00001 -> saturates, sets QC)
+        // 0x6EA2_5C27: UQRSHL V7.4S, V1.4S, V2.4S  (Q=1, U=1, size=2, opc=01011)
+        // SVC #0x21
+        let insns = [
+            0x6EBE_A7DE,
+            0x6EA2_3420,
+            0x4EA2_9C23,
+            0x6EA0_4824,
+            0x4EA0_B825,
+            0x4EA2_0C26,
+            0x6EA2_5C27,
+            OP_SVC_21,
+        ];
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.v[30] = pack_4s(10, 0xFFFF_FFF0, 7, 42);
+        ctx.v[1] = pack_4s(
+            i32::MAX.cast_unsigned(),
+            (-5i32).cast_unsigned(),
+            5,
+            0x0010_0000,
+        );
+        ctx.v[2] = pack_4s(1, 2, (-1i32).cast_unsigned(), 3);
+
+        let mut h_step = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let mut h_budget = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let (step_sum, budget_sum) =
+            verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 32, 100, |halt| {
+                matches!(halt, HaltReason::Svc { .. })
+            })
+            .unwrap();
+        assert_eq!(step_sum.compared_steps, 8);
+        assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x21 });
+
+        let final_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h_step.reference()).unwrap();
+        assert_eq!(final_ctx.v[30], pack_4s(0xFFFF_FFF0, 42, 0xFFFF_FFF0, 42));
+        assert_eq!(final_ctx.v[0], pack_4s(u32::MAX, u32::MAX, 0, u32::MAX));
+        assert_eq!(
+            final_ctx.v[3],
+            pack_4s(
+                i32::MAX.cast_unsigned(),
+                (-10i32).cast_unsigned(),
+                (-5i32).cast_unsigned(),
+                0x0030_0000,
+            )
+        );
+        assert_eq!(final_ctx.v[4], pack_4s(1, 0, 29, 11));
+        assert_eq!(
+            final_ctx.v[5],
+            pack_4s(i32::MAX.cast_unsigned(), 5, 5, 0x0010_0000)
+        );
+        assert_eq!(
+            final_ctx.v[6],
+            pack_4s(
+                i32::MAX.cast_unsigned(),
+                (-3i32).cast_unsigned(),
+                4,
+                0x0010_0003,
+            )
+        );
+        assert_eq!(
+            final_ctx.v[7],
+            pack_4s(u32::MAX - 1, u32::MAX, 3, 0x0080_0000)
+        );
+        assert!(final_ctx.fpsr.qc());
+    }
 }

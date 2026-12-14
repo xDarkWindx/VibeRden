@@ -39,6 +39,7 @@ pub(crate) enum TwoSrcOp {
     Lsrv,
     Asrv,
     Rorv,
+    Crc32 { bytes: u8, castagnoli: bool },
 }
 
 /// Data-processing 1-source operation kind.
@@ -244,8 +245,39 @@ fn decode_two_or_one_src(op: u32, is_64: bool, rd: u8, rn: u8, rm: u8) -> Decode
             9 => TwoSrcOp::Lsrv,
             10 => TwoSrcOp::Asrv,
             11 => TwoSrcOp::Rorv,
-            12 | 19 | 23 if is_64 => return DecodeOutcome::Unsupported, // PACGA (A78C) & CRC32{C}X
-            16..=18 | 20..=22 if !is_64 => return DecodeOutcome::Unsupported, // CRC32{C}{B,H,W}
+            12 if is_64 => return DecodeOutcome::Unsupported, // PACGA (A78C)
+            16 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 1,
+                castagnoli: false,
+            },
+            17 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 2,
+                castagnoli: false,
+            },
+            18 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 4,
+                castagnoli: false,
+            },
+            19 if is_64 => TwoSrcOp::Crc32 {
+                bytes: 8,
+                castagnoli: false,
+            },
+            20 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 1,
+                castagnoli: true,
+            },
+            21 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 2,
+                castagnoli: true,
+            },
+            22 if !is_64 => TwoSrcOp::Crc32 {
+                bytes: 4,
+                castagnoli: true,
+            },
+            23 if is_64 => TwoSrcOp::Crc32 {
+                bytes: 8,
+                castagnoli: true,
+            },
             _ => return DecodeOutcome::Undefined,
         };
         return DecodeOutcome::Decoded(DecodedInst::DpReg(DpRegInst::TwoSrc {
@@ -427,6 +459,26 @@ fn extend_reg(val: u64, kind: ExtendKind, amount: u32) -> u64 {
     extended.wrapping_shl(amount)
 }
 
+fn crc32_step(acc: u32, val: u64, bytes: u8, castagnoli: bool) -> u32 {
+    let poly = if castagnoli {
+        0x82F6_3B78u32
+    } else {
+        0xEDB8_8320u32
+    };
+    let mut crc = acc;
+    for &byte in val.to_le_bytes().iter().take(usize::from(bytes)) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let lsb = crc & 1;
+            crc >>= 1;
+            if lsb != 0 {
+                crc ^= poly;
+            }
+        }
+    }
+    crc
+}
+
 fn exec_two_src(core: &mut InterpA64, rd: u8, rn: u8, rm: u8, is_64: bool, op: TwoSrcOp) {
     let lhs = core.read_gpr_or_zr(rn);
     let rhs = core.read_gpr_or_zr(rm);
@@ -487,6 +539,9 @@ fn exec_two_src(core: &mut InterpA64, rd: u8, rn: u8, rm: u8, is_64: bool, op: T
             low_u32(rhs) & if is_64 { 63 } else { 31 },
             is_64,
         ),
+        TwoSrcOp::Crc32 { bytes, castagnoli } => {
+            u64::from(crc32_step(low_u32(lhs), rhs, bytes, castagnoli))
+        }
     };
     core.write_gpr_or_zr(rd, res);
 }
@@ -1187,22 +1242,28 @@ mod tests {
             decode_a64(enc_two_src(true, 1, 1, 2, 0)),
             DecodeOutcome::Undefined // unknown 2-src opcode
         );
-        // CRC32*: valid sf=0 B/H/W & sf=1 X -> Unsupported; unallocated sf=1 B/H/W & sf=0 X -> Undefined
+        // CRC32*: valid sf=0 B/H/W & sf=1 X -> Decoded; unallocated sf=1 B/H/W & sf=0 X -> Undefined
         for opc in [16u32, 17, 18, 20, 21, 22] {
-            assert_eq!(
+            assert!(matches!(
                 decode_a64(enc_two_src(false, opc, 1, 2, 0)),
-                DecodeOutcome::Unsupported
-            );
+                DecodeOutcome::Decoded(DecodedInst::DpReg(DpRegInst::TwoSrc {
+                    op: TwoSrcOp::Crc32 { .. },
+                    ..
+                }))
+            ));
             assert_eq!(
                 decode_a64(enc_two_src(true, opc, 1, 2, 0)),
                 DecodeOutcome::Undefined
             );
         }
         for opc in [19u32, 23] {
-            assert_eq!(
+            assert!(matches!(
                 decode_a64(enc_two_src(true, opc, 1, 2, 0)),
-                DecodeOutcome::Unsupported
-            );
+                DecodeOutcome::Decoded(DecodedInst::DpReg(DpRegInst::TwoSrc {
+                    op: TwoSrcOp::Crc32 { .. },
+                    ..
+                }))
+            ));
             assert_eq!(
                 decode_a64(enc_two_src(false, opc, 1, 2, 0)),
                 DecodeOutcome::Undefined
@@ -1270,6 +1331,54 @@ mod tests {
         );
         run_dp_reg(&mut core, enc_two_src(false, 11, 2, 1, 0));
         assert_eq!(core.ctx().x[0], u64::from(0x8000_0001u32.rotate_right(4)));
+    }
+
+    #[test]
+    fn crc32_and_crc32c_match_standard_check_vectors() {
+        // Standard "123456789" check values: IEEE 802.3 = 0xCBF4_3926, Castagnoli = 0xE306_9283.
+        let mut core = InterpA64::new();
+        let bytes = b"123456789";
+
+        // Byte-by-byte via CRC32B (opc=16) and CRC32CB (opc=20).
+        for (opc, want) in [(16u32, 0xCBF4_3926u64), (20u32, 0xE306_9283u64)] {
+            core.ctx_mut().x[0] = 0xFFFF_FFFF_FFFF_FFFF; // upper 32 bits must be ignored/zeroed
+            for &b in bytes {
+                core.ctx_mut().x[1] = 0xFFFF_FF00 | u64::from(b);
+                run_dp_reg(&mut core, enc_two_src(false, opc, 1, 0, 0));
+            }
+            assert_eq!(core.ctx().x[0] ^ 0xFFFF_FFFF, want);
+        }
+
+        // Combined X (8 bytes) + B (1 byte) via CRC32X/CRC32B and CRC32CX/CRC32CB.
+        let first8 = u64::from_le_bytes(*b"12345678");
+        for (opc_x, opc_b, want) in [
+            (19u32, 16u32, 0xCBF4_3926u64),
+            (23u32, 20u32, 0xE306_9283u64),
+        ] {
+            core.ctx_mut().x[0] = 0xFFFF_FFFF;
+            core.ctx_mut().x[1] = first8;
+            run_dp_reg(&mut core, enc_two_src(true, opc_x, 1, 0, 0));
+            core.ctx_mut().x[1] = u64::from(b'9');
+            run_dp_reg(&mut core, enc_two_src(false, opc_b, 1, 0, 0));
+            assert_eq!(core.ctx().x[0] ^ 0xFFFF_FFFF, want);
+        }
+
+        // Combined W (4 bytes) + H (2 bytes) + H (2 bytes) + B (1 byte).
+        for (opc_w, opc_h, opc_b, want) in [
+            (18u32, 17u32, 16u32, 0xCBF4_3926u64),
+            (22u32, 21u32, 20u32, 0xE306_9283u64),
+        ] {
+            core.ctx_mut().x[0] = 0xFFFF_FFFF;
+            core.ctx_mut().x[1] = u64::from(u32::from_le_bytes(*b"1234"));
+            run_dp_reg(&mut core, enc_two_src(false, opc_w, 1, 0, 0));
+            core.ctx_mut().x[1] = u64::from(u16::from_le_bytes(*b"56"));
+            run_dp_reg(&mut core, enc_two_src(false, opc_h, 1, 0, 0));
+            core.ctx_mut().x[1] = u64::from(u16::from_le_bytes(*b"78"));
+            run_dp_reg(&mut core, enc_two_src(false, opc_h, 1, 0, 0));
+            core.ctx_mut().x[1] = u64::from(b'9');
+            run_dp_reg(&mut core, enc_two_src(false, opc_b, 1, 0, 0));
+            assert_eq!(core.ctx().x[0] ^ 0xFFFF_FFFF, want);
+        }
     }
 
     #[test]

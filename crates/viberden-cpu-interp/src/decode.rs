@@ -21,6 +21,7 @@ pub(crate) enum SysReg {
     CtrEl0,
     DczidEl0,
     Nzcv,
+    Daif,
     Fpcr,
     Fpsr,
 }
@@ -371,6 +372,10 @@ const fn decode_sysreg(op: u32) -> DecodeOutcome {
             rt,
             reg: WritableSysReg::Nzcv,
         })),
+        (4, 2, 1, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+            rt,
+            reg: SysReg::Daif,
+        })),
         (4, 4, 0, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::Fpcr,
@@ -695,6 +700,13 @@ mod tests {
                 reg: SysReg::CntvctEl0,
             }))
         );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 4, 2, 1, 3)),
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+                rt: 3,
+                reg: SysReg::Daif,
+            }))
+        );
         // RO writes -> Undefined
         for (crn, crm, op2) in [
             (13, 0, 3), // TPIDRRO_EL0
@@ -703,6 +715,7 @@ mod tests {
             (0, 0, 7),  // DCZID_EL0
             (0, 0, 1),  // CTR_EL0
             (14, 0, 2), // CNTVCT_EL0
+            (4, 2, 1),  // DAIF (EL0 read-only in dynarmic)
         ] {
             assert_eq!(
                 decode_a64(encode_sysreg(false, 3, 3, crn, crm, op2, 0)),

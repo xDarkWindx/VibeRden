@@ -935,38 +935,40 @@ impl HidServer {
                 _ => return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE),
             },
         };
-        if !handles_buf.len().is_multiple_of(4) || !values_buf.len().is_multiple_of(16) {
+        let (handle_chunks, handle_rem) = handles_buf.as_chunks::<4>();
+        let (value_chunks, value_rem) = values_buf.as_chunks::<16>();
+        if !handle_rem.is_empty() || !value_rem.is_empty() {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
         }
-        let handle_count = handles_buf.len() / 4;
-        let value_count = values_buf.len() / 16;
-        if handle_count != value_count {
+        if handle_chunks.len() != value_chunks.len() {
             return IpcResponse::err(HID_VIBRATION_ARRAY_SIZE_MISMATCH);
         }
-        let mut parsed = Vec::with_capacity(handle_count);
-        let mut new_keys = 0_usize;
-        for idx in 0..handle_count {
-            let Some(handle) = read_u32_le(handles_buf, idx.saturating_mul(4)) else {
-                return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
-            };
-            let Some(val) = VibrationValue::from_le_bytes(values_buf, idx.saturating_mul(16))
-            else {
+        for v_chunk in value_chunks {
+            let Some(val) = VibrationValue::from_le_bytes(v_chunk, 0) else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
             };
             if !val.is_finite() {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
             }
-            if !self.vibration_values.contains_key(&handle)
-                && !parsed.iter().any(|&(h, _)| h == handle)
-            {
+        }
+        let mut staged: BTreeMap<u32, VibrationValue> = BTreeMap::new();
+        let mut new_keys = 0_usize;
+        for (h_chunk, v_chunk) in handle_chunks.iter().zip(value_chunks.iter()) {
+            let handle = u32::from_le_bytes(*h_chunk);
+            let Some(val) = VibrationValue::from_le_bytes(v_chunk, 0) else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+            };
+            if !self.vibration_values.contains_key(&handle) && !staged.contains_key(&handle) {
                 new_keys = new_keys.saturating_add(1);
+                if self.vibration_values.len().saturating_add(new_keys)
+                    > MAX_ACTIVE_VIBRATION_DEVICES
+                {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
             }
-            parsed.push((handle, val));
+            staged.insert(handle, val);
         }
-        if self.vibration_values.len().saturating_add(new_keys) > MAX_ACTIVE_VIBRATION_DEVICES {
-            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
-        }
-        for (handle, val) in parsed {
+        for (handle, val) in staged {
             let effective = if self.vibration_permitted {
                 val
             } else {
@@ -1494,8 +1496,9 @@ mod tests {
         fn cmd_206_x(&mut self, h_bytes: &[u8], v_bytes: &[u8]) -> ResultCode {
             use crate::ipc::wire::BufferDescriptorX;
             use crate::services::test_harness::BUF_X0_VA;
+            let v_va = BUF_X0_VA.saturating_add(u64::try_from(h_bytes.len()).unwrap().max(0x400));
             self.mem.write_raw(BUF_X0_VA, h_bytes);
-            self.mem.write_raw(BUF_X0_VA.saturating_add(0x400), v_bytes);
+            self.mem.write_raw(v_va, v_bytes);
             let x = [
                 BufferDescriptorX {
                     counter: 0,
@@ -1505,7 +1508,7 @@ mod tests {
                 BufferDescriptorX {
                     counter: 1,
                     size: u16::try_from(v_bytes.len()).unwrap(),
-                    address: BUF_X0_VA.saturating_add(0x400),
+                    address: v_va,
                 },
             ];
             let req = build_cmif_req(false, &[], &x, &[], &[], &[], 206, &[]);
@@ -1909,25 +1912,63 @@ mod tests {
             &super::VibrationValue::DEFAULT.to_le_bytes()
         );
 
-        // Fill to 99 slots (handles 10, 12 + 100..197), then send a batch via cmd 206 with
-        // duplicate new handle 500 + existing handle 10 to hit exact capacity 100 without overflow.
+        // Fill to 99 slots (handles 10, 12 + 100..197).
         for h in 100..197_u32 {
             let mut raw = Vec::new();
             raw.extend_from_slice(&h.to_le_bytes());
             raw.extend_from_slice(&v1.to_le_bytes());
             assert_eq!(env.cmd(201, &raw).result, ResultCode::SUCCESS);
         }
+        let v2 = super::VibrationValue {
+            amp_low: 0.75,
+            freq_low: 200.0,
+            amp_high: 0.25,
+            freq_high: 350.0,
+        };
+        // Atomic rejection on cap overflow: existing handle 10 + 100th handle 500 + 101st handle 501
+        // must fail with KERNEL_OUT_OF_RESOURCE without mutating handle 10 or inserting handle 500.
+        let mut over_batch_h = Vec::new();
+        for h in [10_u32, 500_u32, 501_u32] {
+            over_batch_h.extend_from_slice(&h.to_le_bytes());
+        }
+        let mut over_batch_v = Vec::new();
+        for v in [v2, v2, v2] {
+            over_batch_v.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            env.cmd_206_x(&over_batch_h, &over_batch_v),
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v1.to_le_bytes()
+        );
+        assert_eq!(
+            &env.cmd(202, &500_u32.to_le_bytes()).raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
+        );
+
+        // Send a batch via cmd 206 with duplicate new handle 500 (v1 then v2 -> last-write-wins) +
+        // existing handle 10 to hit exact capacity 100 without overflow.
         let mut exact_cap_h = Vec::new();
         for h in [500_u32, 500_u32, 10_u32] {
             exact_cap_h.extend_from_slice(&h.to_le_bytes());
         }
         let mut exact_cap_v = Vec::new();
-        for _ in 0..3 {
-            exact_cap_v.extend_from_slice(&v1.to_le_bytes());
+        for v in [v1, v2, v2] {
+            exact_cap_v.extend_from_slice(&v.to_le_bytes());
         }
         assert_eq!(
             env.cmd_206_x(&exact_cap_h, &exact_cap_v),
             ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &env.cmd(202, &500_u32.to_le_bytes()).raw_out[0..16],
+            &v2.to_le_bytes()
+        );
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v2.to_le_bytes()
         );
         let mut over = Vec::new();
         over.extend_from_slice(&999_u32.to_le_bytes());
@@ -1939,6 +1980,90 @@ mod tests {
         assert_eq!(
             env.cmd_206_x(&999_u32.to_le_bytes(), &v1.to_le_bytes()),
             ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        // PermitVibration(false) also gates cmd 206 writes to DEFAULT.
+        assert_eq!(env.cmd(204, &[0, 0, 0, 0]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd_206_x(&500_u32.to_le_bytes(), &v1.to_le_bytes()),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.cmd(204, &[1, 0, 0, 0]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            &env.cmd(202, &500_u32.to_le_bytes()).raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
+        );
+        assert_eq!(env.router.gaps().ranked_entries().len(), 0);
+    }
+
+    #[test]
+    fn hid_send_vibration_values_precedence_and_bounded_duplicates() {
+        let mut env = HidTestEnv::new();
+        let v1 = super::VibrationValue {
+            amp_low: 0.3,
+            freq_low: 155.0,
+            amp_high: 0.5,
+            freq_high: 315.0,
+        };
+        let v2 = super::VibrationValue {
+            amp_low: 0.9,
+            freq_low: 190.0,
+            amp_high: 0.1,
+            freq_high: 360.0,
+        };
+        let mut raw_10 = Vec::new();
+        raw_10.extend_from_slice(&10_u32.to_le_bytes());
+        raw_10.extend_from_slice(&v1.to_le_bytes());
+        assert_eq!(env.cmd(201, &raw_10).result, ResultCode::SUCCESS);
+
+        // Batch that both exceeds MAX_ACTIVE_VIBRATION_DEVICES and contains a later non-finite
+        // entry must reject with KERNEL_INVALID_ARGUMENT (not OUT_OF_RESOURCE) atomically.
+        let mut mixed_h = Vec::new();
+        let mut mixed_v = Vec::new();
+        mixed_h.extend_from_slice(&10_u32.to_le_bytes());
+        mixed_v.extend_from_slice(&v2.to_le_bytes());
+        for h in
+            1_000_u32..(1_000 + u32::try_from(super::MAX_ACTIVE_VIBRATION_DEVICES).unwrap() + 8)
+        {
+            mixed_h.extend_from_slice(&h.to_le_bytes());
+            mixed_v.extend_from_slice(&v2.to_le_bytes());
+        }
+        let inf_val = super::VibrationValue {
+            freq_high: f32::INFINITY,
+            ..v2
+        };
+        mixed_h.extend_from_slice(&2_000_u32.to_le_bytes());
+        mixed_v.extend_from_slice(&inf_val.to_le_bytes());
+        assert_eq!(
+            env.cmd_206_x(&mixed_h, &mixed_v),
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v1.to_le_bytes()
+        );
+        assert_eq!(
+            &env.cmd(202, &1_000_u32.to_le_bytes()).raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
+        );
+
+        // Large batch (> MAX_ACTIVE_VIBRATION_DEVICES entries) repeating 2 handles succeeds with
+        // bounded temporary staging and last-write-wins semantics.
+        let mut dup_h = Vec::new();
+        let mut dup_v = Vec::new();
+        for idx in 0..512_u32 {
+            let h = if idx % 2 == 0 { 10_u32 } else { 20_u32 };
+            let val = if idx >= 510 { v2 } else { v1 };
+            dup_h.extend_from_slice(&h.to_le_bytes());
+            dup_v.extend_from_slice(&val.to_le_bytes());
+        }
+        assert_eq!(env.cmd_206_x(&dup_h, &dup_v), ResultCode::SUCCESS);
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v2.to_le_bytes()
+        );
+        assert_eq!(
+            &env.cmd(202, &20_u32.to_le_bytes()).raw_out[0..16],
+            &v2.to_le_bytes()
         );
         assert_eq!(env.router.gaps().ranked_entries().len(), 0);
     }

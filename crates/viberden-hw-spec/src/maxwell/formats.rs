@@ -707,10 +707,10 @@ impl MaxwellZetaFormat {
     #[must_use]
     pub const fn format_info(self) -> MaxwellFormatInfo {
         let aspect = self.aspect();
-        let channel_count = match aspect {
-            MaxwellFormatAspect::DepthStencil => 2,
-            MaxwellFormatAspect::Depth | MaxwellFormatAspect::Stencil => 1,
-            MaxwellFormatAspect::Color => 4,
+        let channel_count = if self.has_depth() && self.has_stencil() {
+            2
+        } else {
+            1
         };
         MaxwellFormatInfo {
             block_w: 1,

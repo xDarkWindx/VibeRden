@@ -54,20 +54,86 @@ impl TextureFormat {
     pub const R32G32B32A32: Self = Self(0x01);
     /// `R16G16B16A16` (`0x03`).
     pub const R16G16B16A16: Self = Self(0x03);
+    /// `R32G32` (`0x04`).
+    pub const R32G32: Self = Self(0x04);
     /// `A8B8G8R8` (`0x08`).
     pub const A8B8G8R8: Self = Self(0x08);
+    /// `A2B10G10R10` (`0x09`).
+    pub const A2B10G10R10: Self = Self(0x09);
+    /// `R16G16` (`0x0C`).
+    pub const R16G16: Self = Self(0x0C);
     /// `R32` (`0x0F`).
     pub const R32: Self = Self(0x0F);
+    /// `BC6H_SF16` / `BC6H_S16` (`0x10`).
+    pub const BC6H_SF16: Self = Self(0x10);
+    /// `BC6H_UF16` / `BC6H_U16` (`0x11`).
+    pub const BC6H_UF16: Self = Self(0x11);
+    /// `A4B4G4R4` (`0x12`).
+    pub const A4B4G4R4: Self = Self(0x12);
+    /// `A1B5G5R5` (`0x14`).
+    pub const A1B5G5R5: Self = Self(0x14);
+    /// `B5G6R5` (`0x15`).
+    pub const B5G6R5: Self = Self(0x15);
+    /// `BC7U` (`0x17`).
+    pub const BC7U: Self = Self(0x17);
+    /// `G8R8` (`0x18`).
+    pub const G8R8: Self = Self(0x18);
+    /// `R16` (`0x1B`).
+    pub const R16: Self = Self(0x1B);
     /// `R8` (`0x1D`).
     pub const R8: Self = Self(0x1D);
+    /// `E5B9G9R9` (`0x20`).
+    pub const E5B9G9R9: Self = Self(0x20);
+    /// `B10G11R11` / `BF10GF11RF11` (`0x21`).
+    pub const B10G11R11: Self = Self(0x21);
     /// `DXT1` / BC1 (`0x24`).
     pub const DXT1: Self = Self(0x24);
+    /// `DXT23` / BC2 (`0x25`).
+    pub const DXT23: Self = Self(0x25);
+    /// `DXT45` / BC3 (`0x26`).
+    pub const DXT45: Self = Self(0x26);
+    /// `DXN1` / BC4 (`0x27`).
+    pub const DXN1: Self = Self(0x27);
+    /// `DXN2` / BC5 (`0x28`).
+    pub const DXN2: Self = Self(0x28);
     /// `Z24S8` (`0x29`).
     pub const Z24S8: Self = Self(0x29);
+    /// `S8Z24` (`0x2B`).
+    pub const S8Z24: Self = Self(0x2B);
     /// `Z32` (`0x2F`).
     pub const Z32: Self = Self(0x2F);
+    /// `ZF32_X24S8` / `Z32_X24S8` (`0x30`).
+    pub const ZF32_X24S8: Self = Self(0x30);
+    /// `Z16` (`0x3A`).
+    pub const Z16: Self = Self(0x3A);
     /// `ASTC_2D_4X4` (`0x40`).
     pub const ASTC_2D_4X4: Self = Self(0x40);
+    /// `ASTC_2D_5X5` (`0x41`).
+    pub const ASTC_2D_5X5: Self = Self(0x41);
+    /// `ASTC_2D_6X6` (`0x42`).
+    pub const ASTC_2D_6X6: Self = Self(0x42);
+    /// `ASTC_2D_8X8` (`0x44`).
+    pub const ASTC_2D_8X8: Self = Self(0x44);
+    /// `ASTC_2D_10X10` (`0x45`).
+    pub const ASTC_2D_10X10: Self = Self(0x45);
+    /// `ASTC_2D_12X12` (`0x46`).
+    pub const ASTC_2D_12X12: Self = Self(0x46);
+    /// `ASTC_2D_5X4` (`0x50`).
+    pub const ASTC_2D_5X4: Self = Self(0x50);
+    /// `ASTC_2D_6X5` (`0x51`).
+    pub const ASTC_2D_6X5: Self = Self(0x51);
+    /// `ASTC_2D_8X6` (`0x52`).
+    pub const ASTC_2D_8X6: Self = Self(0x52);
+    /// `ASTC_2D_10X8` (`0x53`).
+    pub const ASTC_2D_10X8: Self = Self(0x53);
+    /// `ASTC_2D_12X10` (`0x54`).
+    pub const ASTC_2D_12X10: Self = Self(0x54);
+    /// `ASTC_2D_8X5` (`0x55`).
+    pub const ASTC_2D_8X5: Self = Self(0x55);
+    /// `ASTC_2D_10X5` (`0x56`).
+    pub const ASTC_2D_10X5: Self = Self(0x56);
+    /// `ASTC_2D_10X6` (`0x57`).
+    pub const ASTC_2D_10X6: Self = Self(0x57);
 
     /// Validates a 7-bit hardware format code (`1..=0x7F`; `0` and `>= 0x80` fail closed).
     pub const fn from_raw(raw: u32) -> Result<Self, MaxwellSpecError> {
@@ -94,105 +160,134 @@ impl TextureFormat {
     /// `is_srgb` is always `false` on the base format code.
     #[must_use]
     pub const fn format_info(self) -> Option<MaxwellFormatInfo> {
+        const fn color(bytes_per_block: u32, channel_count: u8) -> MaxwellFormatInfo {
+            MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count,
+            }
+        }
+        const fn compressed(
+            block_w: u8,
+            block_h: u8,
+            bytes_per_block: u32,
+            channel_count: u8,
+        ) -> MaxwellFormatInfo {
+            MaxwellFormatInfo {
+                block_w,
+                block_h,
+                bytes_per_block,
+                aspect: MaxwellFormatAspect::Color,
+                is_srgb: false,
+                is_compressed: true,
+                channel_count,
+            }
+        }
+        const fn depth_stencil(
+            bytes_per_block: u32,
+            aspect: MaxwellFormatAspect,
+            channel_count: u8,
+        ) -> MaxwellFormatInfo {
+            MaxwellFormatInfo {
+                block_w: 1,
+                block_h: 1,
+                bytes_per_block,
+                aspect,
+                is_srgb: false,
+                is_compressed: false,
+                channel_count,
+            }
+        }
+
         let info = match self.0 {
-            0x01 => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 16,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 4,
-            },
-            0x03 => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 8,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 4,
-            },
-            0x08 => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 4,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 4,
-            },
-            0x0F => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 4,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 1,
-            },
-            0x1D => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 1,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 1,
-            },
-            0x24 => MaxwellFormatInfo {
-                block_w: 4,
-                block_h: 4,
-                bytes_per_block: 8,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: true,
-                channel_count: 4,
-            },
-            0x29 => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 4,
-                aspect: MaxwellFormatAspect::DepthStencil,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 2,
-            },
-            0x2F => MaxwellFormatInfo {
-                block_w: 1,
-                block_h: 1,
-                bytes_per_block: 4,
-                aspect: MaxwellFormatAspect::Depth,
-                is_srgb: false,
-                is_compressed: false,
-                channel_count: 1,
-            },
-            0x40 => MaxwellFormatInfo {
-                block_w: 4,
-                block_h: 4,
-                bytes_per_block: 16,
-                aspect: MaxwellFormatAspect::Color,
-                is_srgb: false,
-                is_compressed: true,
-                channel_count: 4,
-            },
+            0x01 => color(16, 4),
+            0x03 => color(8, 4),
+            0x04 => color(8, 2),
+            0x08 | 0x09 => color(4, 4),
+            0x0C => color(4, 2),
+            0x0F => color(4, 1),
+            0x10 | 0x11 => compressed(4, 4, 16, 3),
+            0x12 | 0x14 => color(2, 4),
+            0x15 => color(2, 3),
+            0x17 | 0x25 | 0x26 | 0x40 => compressed(4, 4, 16, 4),
+            0x18 => color(2, 2),
+            0x1B => color(2, 1),
+            0x1D => color(1, 1),
+            0x20 | 0x21 => color(4, 3),
+            0x24 => compressed(4, 4, 8, 4),
+            0x27 => compressed(4, 4, 8, 1),
+            0x28 => compressed(4, 4, 16, 2),
+            0x29 | 0x2B => depth_stencil(4, MaxwellFormatAspect::DepthStencil, 2),
+            0x2F => depth_stencil(4, MaxwellFormatAspect::Depth, 1),
+            0x30 => depth_stencil(8, MaxwellFormatAspect::DepthStencil, 2),
+            0x3A => depth_stencil(2, MaxwellFormatAspect::Depth, 1),
+            0x41 => compressed(5, 5, 16, 4),
+            0x42 => compressed(6, 6, 16, 4),
+            0x44 => compressed(8, 8, 16, 4),
+            0x45 => compressed(10, 10, 16, 4),
+            0x46 => compressed(12, 12, 16, 4),
+            0x50 => compressed(5, 4, 16, 4),
+            0x51 => compressed(6, 5, 16, 4),
+            0x52 => compressed(8, 6, 16, 4),
+            0x53 => compressed(10, 8, 16, 4),
+            0x54 => compressed(12, 10, 16, 4),
+            0x55 => compressed(8, 5, 16, 4),
+            0x56 => compressed(10, 5, 16, 4),
+            0x57 => compressed(10, 6, 16, 4),
             _ => return None,
         };
         Some(info)
     }
 }
 
-/// All 9 catalogued [`TextureFormat`] constants in ascending raw code order.
-pub const ALL_KNOWN_TEXTURE_FORMATS: [TextureFormat; 9] = [
+/// All 42 catalogued [`TextureFormat`] constants in strictly ascending raw code order.
+pub const ALL_KNOWN_TEXTURE_FORMATS: [TextureFormat; 42] = [
     TextureFormat::R32G32B32A32,
     TextureFormat::R16G16B16A16,
+    TextureFormat::R32G32,
     TextureFormat::A8B8G8R8,
+    TextureFormat::A2B10G10R10,
+    TextureFormat::R16G16,
     TextureFormat::R32,
+    TextureFormat::BC6H_SF16,
+    TextureFormat::BC6H_UF16,
+    TextureFormat::A4B4G4R4,
+    TextureFormat::A1B5G5R5,
+    TextureFormat::B5G6R5,
+    TextureFormat::BC7U,
+    TextureFormat::G8R8,
+    TextureFormat::R16,
     TextureFormat::R8,
+    TextureFormat::E5B9G9R9,
+    TextureFormat::B10G11R11,
     TextureFormat::DXT1,
+    TextureFormat::DXT23,
+    TextureFormat::DXT45,
+    TextureFormat::DXN1,
+    TextureFormat::DXN2,
     TextureFormat::Z24S8,
+    TextureFormat::S8Z24,
     TextureFormat::Z32,
+    TextureFormat::ZF32_X24S8,
+    TextureFormat::Z16,
     TextureFormat::ASTC_2D_4X4,
+    TextureFormat::ASTC_2D_5X5,
+    TextureFormat::ASTC_2D_6X6,
+    TextureFormat::ASTC_2D_8X8,
+    TextureFormat::ASTC_2D_10X10,
+    TextureFormat::ASTC_2D_12X12,
+    TextureFormat::ASTC_2D_5X4,
+    TextureFormat::ASTC_2D_6X5,
+    TextureFormat::ASTC_2D_8X6,
+    TextureFormat::ASTC_2D_10X8,
+    TextureFormat::ASTC_2D_12X10,
+    TextureFormat::ASTC_2D_8X5,
+    TextureFormat::ASTC_2D_10X5,
+    TextureFormat::ASTC_2D_10X6,
 ];
 
 /// TIC header layout version (`w2[21..24)`, `gm107_texture.xml`, `texture.h:107-113`).
@@ -1163,37 +1258,300 @@ mod tests {
         );
     }
 
+    struct ExpectedTicFormat {
+        fmt: TextureFormat,
+        raw: u8,
+        block_w: u8,
+        block_h: u8,
+        bytes_per_block: u32,
+        aspect: super::MaxwellFormatAspect,
+        is_compressed: bool,
+        channel_count: u8,
+    }
+
+    const EXPECTED_TIC_FORMATS: &[ExpectedTicFormat] = {
+        use super::MaxwellFormatAspect as A;
+        const fn e(
+            fmt: TextureFormat,
+            raw: u8,
+            block: (u8, u8),
+            bytes_per_block: u32,
+            aspect: A,
+            is_compressed: bool,
+            channel_count: u8,
+        ) -> ExpectedTicFormat {
+            ExpectedTicFormat {
+                fmt,
+                raw,
+                block_w: block.0,
+                block_h: block.1,
+                bytes_per_block,
+                aspect,
+                is_compressed,
+                channel_count,
+            }
+        }
+        &[
+            e(
+                TextureFormat::R32G32B32A32,
+                0x01,
+                (1, 1),
+                16,
+                A::Color,
+                false,
+                4,
+            ),
+            e(
+                TextureFormat::R16G16B16A16,
+                0x03,
+                (1, 1),
+                8,
+                A::Color,
+                false,
+                4,
+            ),
+            e(TextureFormat::R32G32, 0x04, (1, 1), 8, A::Color, false, 2),
+            e(TextureFormat::A8B8G8R8, 0x08, (1, 1), 4, A::Color, false, 4),
+            e(
+                TextureFormat::A2B10G10R10,
+                0x09,
+                (1, 1),
+                4,
+                A::Color,
+                false,
+                4,
+            ),
+            e(TextureFormat::R16G16, 0x0C, (1, 1), 4, A::Color, false, 2),
+            e(TextureFormat::R32, 0x0F, (1, 1), 4, A::Color, false, 1),
+            e(
+                TextureFormat::BC6H_SF16,
+                0x10,
+                (4, 4),
+                16,
+                A::Color,
+                true,
+                3,
+            ),
+            e(
+                TextureFormat::BC6H_UF16,
+                0x11,
+                (4, 4),
+                16,
+                A::Color,
+                true,
+                3,
+            ),
+            e(TextureFormat::A4B4G4R4, 0x12, (1, 1), 2, A::Color, false, 4),
+            e(TextureFormat::A1B5G5R5, 0x14, (1, 1), 2, A::Color, false, 4),
+            e(TextureFormat::B5G6R5, 0x15, (1, 1), 2, A::Color, false, 3),
+            e(TextureFormat::BC7U, 0x17, (4, 4), 16, A::Color, true, 4),
+            e(TextureFormat::G8R8, 0x18, (1, 1), 2, A::Color, false, 2),
+            e(TextureFormat::R16, 0x1B, (1, 1), 2, A::Color, false, 1),
+            e(TextureFormat::R8, 0x1D, (1, 1), 1, A::Color, false, 1),
+            e(TextureFormat::E5B9G9R9, 0x20, (1, 1), 4, A::Color, false, 3),
+            e(
+                TextureFormat::B10G11R11,
+                0x21,
+                (1, 1),
+                4,
+                A::Color,
+                false,
+                3,
+            ),
+            e(TextureFormat::DXT1, 0x24, (4, 4), 8, A::Color, true, 4),
+            e(TextureFormat::DXT23, 0x25, (4, 4), 16, A::Color, true, 4),
+            e(TextureFormat::DXT45, 0x26, (4, 4), 16, A::Color, true, 4),
+            e(TextureFormat::DXN1, 0x27, (4, 4), 8, A::Color, true, 1),
+            e(TextureFormat::DXN2, 0x28, (4, 4), 16, A::Color, true, 2),
+            e(
+                TextureFormat::Z24S8,
+                0x29,
+                (1, 1),
+                4,
+                A::DepthStencil,
+                false,
+                2,
+            ),
+            e(
+                TextureFormat::S8Z24,
+                0x2B,
+                (1, 1),
+                4,
+                A::DepthStencil,
+                false,
+                2,
+            ),
+            e(TextureFormat::Z32, 0x2F, (1, 1), 4, A::Depth, false, 1),
+            e(
+                TextureFormat::ZF32_X24S8,
+                0x30,
+                (1, 1),
+                8,
+                A::DepthStencil,
+                false,
+                2,
+            ),
+            e(TextureFormat::Z16, 0x3A, (1, 1), 2, A::Depth, false, 1),
+            e(
+                TextureFormat::ASTC_2D_4X4,
+                0x40,
+                (4, 4),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_5X5,
+                0x41,
+                (5, 5),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_6X6,
+                0x42,
+                (6, 6),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_8X8,
+                0x44,
+                (8, 8),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_10X10,
+                0x45,
+                (10, 10),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_12X12,
+                0x46,
+                (12, 12),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_5X4,
+                0x50,
+                (5, 4),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_6X5,
+                0x51,
+                (6, 5),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_8X6,
+                0x52,
+                (8, 6),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_10X8,
+                0x53,
+                (10, 8),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_12X10,
+                0x54,
+                (12, 10),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_8X5,
+                0x55,
+                (8, 5),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_10X5,
+                0x56,
+                (10, 5),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+            e(
+                TextureFormat::ASTC_2D_10X6,
+                0x57,
+                (10, 6),
+                16,
+                A::Color,
+                true,
+                4,
+            ),
+        ]
+    };
+
     #[test]
     fn texture_format_info_covers_all_known_formats_and_rejects_uncatalogued() {
-        use super::{ALL_KNOWN_TEXTURE_FORMATS, MaxwellFormatAspect as A, MaxwellFormatInfo};
+        use super::{ALL_KNOWN_TEXTURE_FORMATS, MaxwellFormatInfo};
 
-        let expected: &[(TextureFormat, u8, u8, u32, A, bool, u8)] = &[
-            (TextureFormat::R32G32B32A32, 1, 1, 16, A::Color, false, 4),
-            (TextureFormat::R16G16B16A16, 1, 1, 8, A::Color, false, 4),
-            (TextureFormat::A8B8G8R8, 1, 1, 4, A::Color, false, 4),
-            (TextureFormat::R32, 1, 1, 4, A::Color, false, 1),
-            (TextureFormat::R8, 1, 1, 1, A::Color, false, 1),
-            (TextureFormat::DXT1, 4, 4, 8, A::Color, true, 4),
-            (TextureFormat::Z24S8, 1, 1, 4, A::DepthStencil, false, 2),
-            (TextureFormat::Z32, 1, 1, 4, A::Depth, false, 1),
-            (TextureFormat::ASTC_2D_4X4, 4, 4, 16, A::Color, true, 4),
-        ];
-        assert_eq!(ALL_KNOWN_TEXTURE_FORMATS.len(), expected.len());
-        for (i, &(fmt, bw, bh, bpb, aspect, compressed, channels)) in expected.iter().enumerate() {
-            assert_eq!(ALL_KNOWN_TEXTURE_FORMATS[i], fmt);
+        assert_eq!(ALL_KNOWN_TEXTURE_FORMATS.len(), EXPECTED_TIC_FORMATS.len());
+        let mut prev_raw = 0u8;
+        for (i, exp) in EXPECTED_TIC_FORMATS.iter().enumerate() {
+            assert_eq!(ALL_KNOWN_TEXTURE_FORMATS[i], exp.fmt);
+            assert_eq!(exp.fmt.raw(), exp.raw);
+            assert!(
+                exp.raw > prev_raw,
+                "ALL_KNOWN_TEXTURE_FORMATS must be strictly ascending"
+            );
+            prev_raw = exp.raw;
             assert_eq!(
-                fmt.format_info(),
+                exp.fmt.format_info(),
                 Some(MaxwellFormatInfo {
-                    block_w: bw,
-                    block_h: bh,
-                    bytes_per_block: bpb,
-                    aspect,
+                    block_w: exp.block_w,
+                    block_h: exp.block_h,
+                    bytes_per_block: exp.bytes_per_block,
+                    aspect: exp.aspect,
                     is_srgb: false,
-                    is_compressed: compressed,
-                    channel_count: channels,
+                    is_compressed: exp.is_compressed,
+                    channel_count: exp.channel_count,
                 })
             );
         }
-        assert_eq!(TextureFormat::from_raw(0x7F).unwrap().format_info(), None);
+        for code in 1u32..=0x7F {
+            let tf = TextureFormat::from_raw(code).unwrap();
+            let in_catalog = ALL_KNOWN_TEXTURE_FORMATS.contains(&tf);
+            assert_eq!(tf.format_info().is_some(), in_catalog, "code=0x{code:02x}");
+        }
     }
 }

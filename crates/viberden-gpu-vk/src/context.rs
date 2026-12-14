@@ -369,20 +369,13 @@ fn query_physical_device(
 struct LogicalDeviceFeatureFlags(u32);
 
 impl LogicalDeviceFeatureFlags {
-    const INDEPENDENT_BLEND: u32 = 1 << 0;
-    const LARGE_POINTS: u32 = 1 << 1;
-    const DEPTH_BOUNDS: u32 = 1 << 2;
-    const FILL_MODE_NON_SOLID: u32 = 1 << 3;
-    const DEPTH_BIAS_CLAMP: u32 = 1 << 4;
-    const LOGIC_OP: u32 = 1 << 5;
-    const ALL: Self = Self(
-        Self::INDEPENDENT_BLEND
-            | Self::LARGE_POINTS
-            | Self::DEPTH_BOUNDS
-            | Self::FILL_MODE_NON_SOLID
-            | Self::DEPTH_BIAS_CLAMP
-            | Self::LOGIC_OP,
-    );
+    const INDEPENDENT_BLEND: u32 = 0x01;
+    const LARGE_POINTS: u32 = 0x02;
+    const DEPTH_BOUNDS: u32 = 0x04;
+    const FILL_MODE_NON_SOLID: u32 = 0x08;
+    const DEPTH_BIAS_CLAMP: u32 = 0x10;
+    const LOGIC_OP: u32 = 0x20;
+    const ALL: Self = Self(0x3F);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -398,26 +391,10 @@ impl LogicalDeviceFeatureFlags {
     }
 }
 
-fn init_logical_device(
-    h: &mut VkContextHandles,
-    pdev: vk::PhysicalDevice,
-    qfi: u32,
-    dev_exts: &[String],
-    enable_maint1: bool,
+fn select_enabled_10_features(
     allow_features: LogicalDeviceFeatureFlags,
-) -> Res<LogicalDeviceFeatureFlags> {
-    let mut final_exts = dev_exts.to_vec();
-    if enable_maint1 {
-        append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
-    }
-    let e_cs = to_cstrings(&final_exts)?;
-    let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
-    let prio = [1.0_f32];
-    let q_info = vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(qfi)
-        .queue_priorities(&prio);
-    // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
-    let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
+    supported_10: &vk::PhysicalDeviceFeatures,
+) -> (LogicalDeviceFeatureFlags, vk::PhysicalDeviceFeatures) {
     let mut enabled_bits = 0u32;
     let mut en10 = vk::PhysicalDeviceFeatures::default();
     if allow_features.contains(LogicalDeviceFeatureFlags::INDEPENDENT_BLEND)
@@ -456,6 +433,30 @@ fn init_logical_device(
         enabled_bits |= LogicalDeviceFeatureFlags::LOGIC_OP;
         en10 = en10.logic_op(true);
     }
+    (LogicalDeviceFeatureFlags(enabled_bits), en10)
+}
+
+fn init_logical_device(
+    h: &mut VkContextHandles,
+    pdev: vk::PhysicalDevice,
+    qfi: u32,
+    dev_exts: &[String],
+    enable_maint1: bool,
+    allow_features: LogicalDeviceFeatureFlags,
+) -> Res<LogicalDeviceFeatureFlags> {
+    let mut final_exts = dev_exts.to_vec();
+    if enable_maint1 {
+        append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
+    }
+    let e_cs = to_cstrings(&final_exts)?;
+    let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
+    let prio = [1.0_f32];
+    let q_info = vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(qfi)
+        .queue_priorities(&prio);
+    // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
+    let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
+    let (enabled_flags, en10) = select_enabled_10_features(allow_features, &supported_10);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
     let mut en_maint1 =
@@ -505,7 +506,7 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok(LogicalDeviceFeatureFlags(enabled_bits))
+    Ok(enabled_flags)
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
@@ -1326,5 +1327,68 @@ mod tests {
         let ctx_off = VkHeadlessContext::new_with_independent_blend(&cfg, false).unwrap();
         assert!(!ctx_off.independent_blend_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w19_device_feature_flags_selection_and_context_getters() {
+        use super::{LogicalDeviceFeatureFlags as F, select_enabled_10_features};
+        let all_sup = vk::PhysicalDeviceFeatures::default()
+            .independent_blend(true)
+            .large_points(true)
+            .depth_bounds(true)
+            .fill_mode_non_solid(true)
+            .depth_bias_clamp(true)
+            .logic_op(true);
+        let none_sup = vk::PhysicalDeviceFeatures::default();
+
+        // None allowed -> none enabled even when all supported; none supported -> none enabled even when all allowed.
+        assert_eq!(select_enabled_10_features(F(0), &all_sup).0, F(0));
+        assert_eq!(select_enabled_10_features(F::ALL, &none_sup).0, F(0));
+
+        // All allowed + all supported -> all 6 enabled in both bitmask and PhysicalDeviceFeatures.
+        let (flags, en10) = select_enabled_10_features(F::ALL, &all_sup);
+        assert_eq!(flags, F::ALL);
+        assert_eq!(en10.independent_blend, vk::TRUE);
+        assert_eq!(en10.large_points, vk::TRUE);
+        assert_eq!(en10.depth_bounds, vk::TRUE);
+        assert_eq!(en10.fill_mode_non_solid, vk::TRUE);
+        assert_eq!(en10.depth_bias_clamp, vk::TRUE);
+        assert_eq!(en10.logic_op, vk::TRUE);
+
+        // Each bit independently gated by both `allow` and `supported`.
+        for bit in [
+            F::INDEPENDENT_BLEND,
+            F::LARGE_POINTS,
+            F::DEPTH_BOUNDS,
+            F::FILL_MODE_NON_SOLID,
+            F::DEPTH_BIAS_CLAMP,
+            F::LOGIC_OP,
+        ] {
+            let (only, _) = select_enabled_10_features(F(bit), &all_sup);
+            assert_eq!(only, F(bit));
+            assert!(only.contains(bit));
+            let (without, _) = select_enabled_10_features(F::ALL.with(bit, false), &all_sup);
+            assert!(!without.contains(bit));
+        }
+
+        // Live context getters reflect both enabled (ALL) and disabled (F(0)) states.
+        let cfg = base_config(true);
+        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_on.independent_blend_enabled());
+        assert!(ctx_on.large_points_enabled());
+        assert!(ctx_on.depth_bounds_enabled());
+        assert!(ctx_on.fill_mode_non_solid_enabled());
+        assert!(ctx_on.depth_bias_clamp_enabled());
+        assert!(ctx_on.logic_op_enabled());
+        assert_eq!(ctx_on.finish().unwrap().error_count, 0);
+
+        let ctx_none = VkHeadlessContext::new_internal(&cfg, true, F(0)).unwrap();
+        assert!(!ctx_none.independent_blend_enabled());
+        assert!(!ctx_none.large_points_enabled());
+        assert!(!ctx_none.depth_bounds_enabled());
+        assert!(!ctx_none.fill_mode_non_solid_enabled());
+        assert!(!ctx_none.depth_bias_clamp_enabled());
+        assert!(!ctx_none.logic_op_enabled());
+        assert_eq!(ctx_none.finish().unwrap().error_count, 0);
     }
 }

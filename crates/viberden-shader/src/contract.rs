@@ -249,13 +249,10 @@ impl ViewportSwizzle {
         self.lanes[0] == 0 && self.lanes[1] == 2 && self.lanes[2] == 4 && self.lanes[3] == 6
     }
 
-    /// Packs the 4 3-bit lanes into a 12-bit integer for deterministic cache-key hashing.
+    /// Packs the 4 lane codes into a `u64` for deterministic cache-key hashing.
     #[must_use]
     pub const fn packed(self) -> u64 {
-        (self.lanes[0] as u64)
-            | ((self.lanes[1] as u64) << 3)
-            | ((self.lanes[2] as u64) << 6)
-            | ((self.lanes[3] as u64) << 9)
+        u32::from_le_bytes(self.lanes) as u64
     }
 }
 
@@ -474,12 +471,8 @@ impl ShaderCacheKey {
                 if !config.viewport_swizzle.is_identity()
                     || config.convert_depth_mode_minus_one_to_one
                 {
-                    let depth_bit = if config.convert_depth_mode_minus_one_to_one {
-                        1u64 << 16
-                    } else {
-                        0
-                    };
-                    hasher.write_u64(config.viewport_swizzle.packed().wrapping_add(depth_bit));
+                    hasher.write_u64(config.viewport_swizzle.packed());
+                    hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
                 }
             }
             _ => hasher.write_u64(0),
@@ -1020,6 +1013,17 @@ mod tests {
             &hdr,
             &cfg_at_ref2
         )));
+    }
+
+    #[test]
+    fn viewport_swizzle_and_depth_mode_cache_key_for_config() {
+        let code = [0xAAu8; 32];
+        let hdr = [0x11u8; 80];
+        let cfg_float = TranslateConfig::default();
+        let frag_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_float);
+        let vert_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_float);
 
         // Vertex stage keys MUST differ for non-identity viewport_swizzle and depth_mode; Fragment invariant.
         assert!(ViewportSwizzle::IDENTITY.is_identity());
@@ -1030,11 +1034,20 @@ mod tests {
         let swiz_negy = ViewportSwizzle::from_maxwell_raw(0x6430);
         assert!(!swiz_negy.is_identity());
         assert_eq!(swiz_negy.lanes, [0, 3, 4, 6]);
+        assert_eq!(
+            swiz_negy.packed(),
+            u64::from(u32::from_le_bytes([0, 3, 4, 6]))
+        );
         let mut cfg_swiz = cfg_float;
         cfg_swiz.viewport_swizzle = swiz_negy;
         let vert_swiz =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_swiz);
+        let mut cfg_swap = cfg_float;
+        cfg_swap.viewport_swizzle = ViewportSwizzle::from_maxwell_raw(0x6402);
+        let vert_swap =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_swap);
         assert_ne!(vert_float, vert_swiz);
+        assert_ne!(vert_swiz, vert_swap);
         assert_eq!(
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_swiz),
             frag_float
@@ -1045,5 +1058,11 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_depth);
         assert_ne!(vert_float, vert_depth);
         assert_ne!(vert_swiz, vert_depth);
+        let mut cfg_both = cfg_swiz;
+        cfg_both.convert_depth_mode_minus_one_to_one = true;
+        let vert_both =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_both);
+        assert_ne!(vert_swiz, vert_both);
+        assert_ne!(vert_depth, vert_both);
     }
 }

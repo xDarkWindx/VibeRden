@@ -272,11 +272,10 @@ pub struct Maxwell3dDeviceLimits {
 }
 
 impl Maxwell3dDeviceLimits {
-    pub const FEAT_FILL_MODE_NON_SOLID: u8 = 1 << 0;
-    pub const FEAT_DEPTH_BIAS_CLAMP: u8 = 1 << 1;
-    pub const FEAT_LOGIC_OP: u8 = 1 << 2;
-    pub const FEAT_ALL_EXTRA: u8 =
-        Self::FEAT_FILL_MODE_NON_SOLID | Self::FEAT_DEPTH_BIAS_CLAMP | Self::FEAT_LOGIC_OP;
+    pub const FEAT_FILL_MODE_NON_SOLID: u8 = 0x01;
+    pub const FEAT_DEPTH_BIAS_CLAMP: u8 = 0x02;
+    pub const FEAT_LOGIC_OP: u8 = 0x04;
+    pub const FEAT_ALL_EXTRA: u8 = 0x07;
 
     #[must_use]
     pub const fn fill_mode_non_solid(&self) -> bool {
@@ -8185,23 +8184,199 @@ mod tests {
                 "maxwell3d_depth_bias_clamp_unsupported"
             ))
         );
-        let nan_bias = DepthBiasParams {
-            constant_factor_bits: f32::NAN.to_bits(),
-            clamp_bits: 0,
-            slope_factor_bits: 0,
-        };
-        assert_eq!(
-            super::validate_depth_bias_params(DepthBiasMode::Enabled, nan_bias, &limits),
-            Err(VkBackendError::RecorderStateViolation("invalid_depth_bias"))
-        );
+        for nan_bias in [
+            DepthBiasParams {
+                constant_factor_bits: f32::NAN.to_bits(),
+                clamp_bits: 0,
+                slope_factor_bits: 0,
+            },
+            DepthBiasParams {
+                constant_factor_bits: 0,
+                clamp_bits: f32::NAN.to_bits(),
+                slope_factor_bits: 0,
+            },
+            DepthBiasParams {
+                constant_factor_bits: 0,
+                clamp_bits: 0,
+                slope_factor_bits: f32::NAN.to_bits(),
+            },
+        ] {
+            assert_eq!(
+                super::validate_depth_bias_params(DepthBiasMode::Enabled, nan_bias, &limits),
+                Err(VkBackendError::RecorderStateViolation("invalid_depth_bias"))
+            );
+        }
         limits.extra_features = Maxwell3dDeviceLimits::FEAT_ALL_EXTRA;
         assert_eq!(
             super::validate_depth_bias_params(DepthBiasMode::Enabled, bias, &limits),
             Ok((2.0, 0.1, 1.0))
         );
         assert_eq!(
-            super::validate_depth_bias_params(DepthBiasMode::Disabled, nan_bias, &limits),
+            super::validate_depth_bias_params(DepthBiasMode::Disabled, bias, &limits),
             Ok((0.0, 0.0, 0.0))
         );
+
+        // Live Maxwell3dDeviceLimits::from_context enables all 3 extra features on RTX.
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let live_limits = Maxwell3dDeviceLimits::from_context(&ctx).unwrap();
+        assert!(live_limits.fill_mode_non_solid());
+        assert!(live_limits.depth_bias_clamp());
+        assert!(live_limits.logic_op());
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w19_restart_bounds_and_swizzle_pipeline_key() {
+        use crate::maxwell_3d_state::PrimitiveRestartMode;
+        let limits = test_device_limits();
+        // validate_indexed_vertex_bounds_with_restart handles U16 (0xFFFF) and U32 (u32::MAX) sentinels.
+        let layout = Maxwell3dVertexLayout::single_stream(
+            16,
+            vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: Maxwell3dVertexFormat::Float4,
+                offset: 0,
+            }],
+        );
+        let vb = vec![0u8; 48]; // 3 vertices
+        let u16_idx: Vec<u8> = [0u16, 1, 2, u16::MAX]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(
+            super::validate_indexed_vertex_bounds_with_restart(
+                &layout,
+                &[(0, &vb)],
+                &u16_idx,
+                Maxwell3dIndexType::U16,
+                0,
+                4,
+                0,
+                0,
+                1,
+                PrimitiveRestartMode::Enabled,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_indexed_vertex_bounds_with_restart(
+                &layout,
+                &[(0, &vb)],
+                &u16_idx,
+                Maxwell3dIndexType::U16,
+                0,
+                4,
+                0,
+                0,
+                1,
+                PrimitiveRestartMode::Disabled,
+            )
+            .is_err()
+        );
+        let u32_idx: Vec<u8> = [0u32, 1, 2, u32::MAX]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(
+            super::validate_indexed_vertex_bounds_with_restart(
+                &layout,
+                &[(0, &vb)],
+                &u32_idx,
+                Maxwell3dIndexType::U32,
+                0,
+                4,
+                0,
+                0,
+                1,
+                PrimitiveRestartMode::Enabled,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_indexed_vertex_bounds_with_restart(
+                &layout,
+                &[(0, &vb)],
+                &u32_idx,
+                Maxwell3dIndexType::U32,
+                0,
+                4,
+                0,
+                0,
+                1,
+                PrimitiveRestartMode::Disabled,
+            )
+            .is_err()
+        );
+
+        // compute_pipeline_key distinguishes viewport_swizzle and convert_depth_mode_minus_one_to_one.
+        let vs = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_exit()],
+        );
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_exit()],
+        );
+        let tcfg = viberden_shader::TranslateConfig::default();
+        let k_base = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        let k_swiz = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                viewport_swizzle: viberden_shader::ViewportSwizzle::from_maxwell_raw(0x6430),
+                ..RasterizerState::default()
+            },
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        let k_depth = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                convert_depth_mode_minus_one_to_one: true,
+                ..RasterizerState::default()
+            },
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_ne!(k_base.vs_key, k_swiz.vs_key);
+        assert_ne!(k_base.vs_key, k_depth.vs_key);
+        assert_ne!(k_swiz.vs_key, k_depth.vs_key);
     }
 }

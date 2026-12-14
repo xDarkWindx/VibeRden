@@ -597,34 +597,43 @@ fn render_list_rows(
                                     egui::Label::new(
                                         RichText::new(&game.title).strong().color(pal.text),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(false),
                                 );
                                 let sub = format_row_subtitle(game, settings);
                                 ui.add(
                                     egui::Label::new(RichText::new(sub).small().color(pal.muted))
-                                        .truncate(),
+                                        .truncate()
+                                        .selectable(false),
                                 );
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(
-                                        RichText::new(format_size(game.size_bytes))
-                                            .small()
-                                            .color(pal.muted),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format_size(game.size_bytes))
+                                                .small()
+                                                .color(pal.muted),
+                                        )
+                                        .selectable(false),
                                     );
-                                    ui.label(
-                                        RichText::new(game.kind.label())
-                                            .small()
-                                            .strong()
-                                            .color(pal.accent),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(game.kind.label())
+                                                .small()
+                                                .strong()
+                                                .color(pal.accent),
+                                        )
+                                        .selectable(false),
                                     );
                                 },
                             );
                         });
                     })
                     .response
-                    .interact(egui::Sense::click());
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() {
                     *selected_idx = Some(idx);
                 }

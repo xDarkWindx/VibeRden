@@ -720,6 +720,7 @@ fn render_emuamp_playlist(
                         let row_h = 28.0_f32;
                         let (row_rect, resp) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let hovered = resp.hovered();
                         let row_bg = if is_sel {
                             palette.accent
@@ -744,35 +745,38 @@ fn render_emuamp_playlist(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let inner_rect = row_rect.shrink2(Vec2::new(8.0, 5.0));
-                        let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
-                        row_ui.horizontal(|ui| {
-                            let badge_w = 128.0_f32;
-                            let title_w = (ui.available_width() - badge_w).max(80.0);
-                            ui.add_sized(
-                                Vec2::new(title_w, 18.0),
-                                egui::Label::new(
-                                    RichText::new(&game.title)
-                                        .font(title_font.clone())
-                                        .color(palette.text),
-                                )
-                                .truncate(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  [{}]",
-                                            format_size(game.size_bytes),
-                                            game.kind.label()
-                                        ))
-                                        .font(meta_font.clone())
-                                        .color(if is_sel { palette.text } else { palette.muted }),
-                                    );
-                                },
-                            );
+                        let badge_text =
+                            format!("{}  [{}]", format_size(game.size_bytes), game.kind.label());
+                        let badge_color = if is_sel { palette.text } else { palette.muted };
+                        let badge_galley = ui.fonts(|f| {
+                            f.layout_no_wrap(badge_text, meta_font.clone(), badge_color)
                         });
+                        let badge_w = badge_galley.size().x;
+                        let badge_pos = egui::Pos2::new(
+                            (row_rect.right() - 10.0 - badge_w).max(row_rect.left() + 8.0),
+                            row_rect.center().y - badge_galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(badge_pos, badge_galley, badge_color);
+
+                        let title_clip_rect = Rect::from_min_max(
+                            egui::Pos2::new(row_rect.left() + 8.0, row_rect.top()),
+                            egui::Pos2::new(
+                                (row_rect.right() - badge_w - 18.0).max(row_rect.left() + 40.0),
+                                row_rect.bottom(),
+                            ),
+                        );
+                        let title_galley = ui.fonts(|f| {
+                            f.layout_no_wrap(game.title.clone(), title_font.clone(), palette.text)
+                        });
+                        let title_pos = egui::Pos2::new(
+                            row_rect.left() + 10.0,
+                            row_rect.center().y - title_galley.size().y * 0.5,
+                        );
+                        ui.painter().with_clip_rect(title_clip_rect).galley(
+                            title_pos,
+                            title_galley,
+                            palette.text,
+                        );
                         if resp.clicked() {
                             *selected_idx = Some(idx);
                         }

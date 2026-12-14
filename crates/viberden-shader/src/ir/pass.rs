@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::contract::{
     ShaderCacheKey, ShaderError, cbuf_descriptor_binding, texture_2d_descriptor_binding,
 };
-use crate::ir::{AttrId, CbufBinding, Inst, IrProgram, SysVal, Texture2dBinding, ValueId};
+use crate::ir::{
+    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SysVal, Texture2dBinding,
+    ValueId,
+};
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,7 @@ pub fn collect_resources(
     budget: &mut IrPassBudget,
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dynamic_cbuf_mask: u32 = 0;
     let mut tex_keys: BTreeSet<(Option<u32>, u32)> = BTreeSet::new();
     let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
@@ -135,6 +139,13 @@ pub fn collect_resources(
                 } => {
                     let entry = cbuf_max.entry(binding).or_insert(0);
                     *entry = (*entry).max(byte_offset);
+                }
+                Inst::LoadCbufDynamic { binding, .. } => {
+                    if let Some(bit) = 1u32.checked_shl(binding) {
+                        dynamic_cbuf_mask |= bit;
+                    }
+                    let entry = cbuf_max.entry(binding).or_insert(0);
+                    *entry = (*entry).max(DYNAMIC_CBUF_MAX_BYTE_OFFSET);
                 }
                 Inst::SampleTex2d {
                     cbuf_binding,
@@ -187,6 +198,7 @@ pub fn collect_resources(
             max_byte_offset,
         })
         .collect();
+    program.resources.dynamic_cbuf_mask = dynamic_cbuf_mask;
     program.resources.textures_2d = tex_keys
         .into_iter()
         .enumerate()

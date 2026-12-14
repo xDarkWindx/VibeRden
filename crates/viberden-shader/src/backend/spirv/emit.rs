@@ -246,7 +246,7 @@ struct SpirvBuilder<'a> {
     consts_f32: BTreeMap<u32, u32>,
     io_vars: BTreeMap<VarKey, u32>,
     interface_order: Vec<u32>,
-    cbuf_vars: BTreeMap<u32, u32>,
+    cbuf_vars: BTreeMap<u32, (u32, u32)>,
     tex2d_vars: BTreeMap<(Option<u32>, u32), u32>,
 }
 
@@ -926,7 +926,7 @@ impl<'a> SpirvBuilder<'a> {
             OP_VARIABLE,
             &[ptr_ty, var_id, STORAGE_UNIFORM],
         );
-        self.cbuf_vars.insert(guest_slot, var_id);
+        self.cbuf_vars.insert(guest_slot, (var_id, vec4_count));
     }
 }
 
@@ -1356,6 +1356,75 @@ fn emit_switch_terminator(
     push_op(&mut b.body, OP_SELECTION_MERGE, &[ml, 0]);
     push_op(&mut b.body, OP_SWITCH, &ops);
     Ok(true)
+}
+
+fn emit_load_cbuf_dynamic(
+    b: &mut SpirvBuilder,
+    binding: u32,
+    byte_offset: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (var_id, vec4_count) =
+        b.cbuf_vars
+            .get(&binding)
+            .copied()
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared cbuf binding (run collect_resources first)",
+            })?;
+    let off_id = lookup_val(byte_offset, val_map)?;
+    let zero_id = b.const_u32(0);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c4 = b.const_u32(4);
+    let max_vec_id = b.const_u32(vec4_count.saturating_sub(1));
+    let raw_vec_idx = b.alloc_id();
+    let vec_idx = b.alloc_id();
+    let word_idx = b.alloc_id();
+    let comp_idx = b.alloc_id();
+    let ptr_id = b.alloc_id();
+    let res_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, raw_vec_idx, off_id, c4],
+    );
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            b.ty_u32,
+            vec_idx,
+            b.glsl_ext_id,
+            GLSL_UMIN,
+            raw_vec_idx,
+            max_vec_id,
+        ],
+    );
+    push_op(
+        &mut b.body,
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, word_idx, off_id, c2],
+    );
+    push_op(
+        &mut b.body,
+        OP_BITWISE_AND,
+        &[b.ty_u32, comp_idx, word_idx, c3],
+    );
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[
+            b.ty_ptr_uniform_u32,
+            ptr_id,
+            var_id,
+            zero_id,
+            vec_idx,
+            comp_idx,
+        ],
+    );
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res_id, ptr_id]);
+    Ok(res_id)
 }
 
 fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError> {
@@ -1795,14 +1864,14 @@ fn emit_block_inst(
             binding,
             byte_offset,
         } => {
-            let var_id = b
-                .cbuf_vars
-                .get(&binding)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "undeclared cbuf binding (run collect_resources first)",
-                })?;
+            let (var_id, _) =
+                b.cbuf_vars
+                    .get(&binding)
+                    .copied()
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared cbuf binding (run collect_resources first)",
+                    })?;
             let zero_id = b.const_u32(0);
             let vec_idx = b.const_u32(byte_offset / 16);
             let comp_idx = b.const_u32((byte_offset % 16) / 4);
@@ -1823,6 +1892,15 @@ fn emit_block_inst(
             push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res_id, ptr_id]);
             Ok(Some(res_id))
         }
+        &Inst::LoadCbufDynamic {
+            binding,
+            byte_offset,
+        } => Ok(Some(emit_load_cbuf_dynamic(
+            b,
+            binding,
+            byte_offset,
+            val_map,
+        )?)),
         &Inst::LoadSysVal(sv) => Ok(Some(emit_sysval_inst(b, sv)?)),
         _ => {
             if let Some(id) = emit_tex_inst(b, inst, val_map)? {

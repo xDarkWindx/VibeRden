@@ -96,6 +96,11 @@ pub enum Inst {
         binding: u32,
         byte_offset: u32,
     },
+    /// Dynamically indexed constant buffer load (`LDC Rd, c[binding][Ra + imm]`), returning `U32`.
+    LoadCbufDynamic {
+        binding: u32,
+        byte_offset: ValueId,
+    },
     LoadSysVal(SysVal),
     /// Samples a 2D combined image sampler with implicit LOD (`TEX`/`TEX_b`/`TEXS`), returning `Vec4F32`.
     SampleTex2d {
@@ -334,10 +339,16 @@ pub struct BindlessMeta {
     pub dynamic_pointer_tables: u32,
 }
 
+/// Maximum byte offset reserved for dynamically indexed constant buffers (`16 KiB`, matching
+/// Vulkan 1.3 minimum `maxUniformBufferRange`).
+pub const DYNAMIC_CBUF_MAX_BYTE_OFFSET: u32 = 0x3FF0;
+
 /// Summary of all shader I/O and descriptor resources used by an [`IrProgram`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceInfo {
     pub cbufs: Vec<CbufBinding>,
+    /// Bitmask of guest constant buffer banks (`0..18`) accessed via dynamic register offsets (`LDC`).
+    pub dynamic_cbuf_mask: u32,
     pub textures_2d: Vec<Texture2dBinding>,
     pub input_attrs: Vec<AttrId>,
     pub output_attrs: Vec<AttrId>,

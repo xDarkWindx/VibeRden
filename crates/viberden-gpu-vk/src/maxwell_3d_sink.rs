@@ -2043,6 +2043,7 @@ fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
 fn fetch_stage_cbufs(
     stage: ShaderStage,
     bindings: &[CbufBinding],
+    dynamic_cbuf_mask: u32,
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
     bus: &mut dyn GpuMemoryBus,
     out: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
@@ -2057,14 +2058,26 @@ fn fetch_stage_cbufs(
         let min_bytes = u64::from(cbuf.max_byte_offset / 16)
             .saturating_add(1)
             .saturating_mul(16);
-        if min_bytes > u64::from(bound.size) {
-            return Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"));
-        }
+        let is_dynamic = 1u32
+            .checked_shl(cbuf.binding)
+            .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
+        let read_bytes = if is_dynamic {
+            min_bytes.min(u64::from(bound.size))
+        } else {
+            if min_bytes > u64::from(bound.size) {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"));
+            }
+            min_bytes
+        };
         let len_usize = usize::try_from(min_bytes)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))?;
+        let read_usize = usize::try_from(read_bytes)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))?;
         check_surface_limit(len_usize)?;
         let mut data = vec![0u8; len_usize];
-        bus.read_gpu(bound.address, &mut data)?;
+        if let Some(dst) = data.get_mut(..read_usize) {
+            bus.read_gpu(bound.address, dst)?;
+        }
         out.push((stage, cbuf.binding, data));
     }
     Ok(())
@@ -2889,6 +2902,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         fetch_stage_cbufs(
             ShaderStage::Vertex,
             &vs_tr.resources.cbufs,
+            vs_tr.resources.dynamic_cbuf_mask,
             &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
             bus,
             &mut cbufs,
@@ -2896,6 +2910,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         fetch_stage_cbufs(
             ShaderStage::Fragment,
             &fs_tr.resources.cbufs,
+            fs_tr.resources.dynamic_cbuf_mask,
             &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
             bus,
             &mut cbufs,
@@ -5071,12 +5086,14 @@ mod tests {
                     descriptor_binding: 0,
                     max_byte_offset: 0
                 }],
+                0,
                 &cbufs, // size=4 < min_bytes=16
                 &mut bus,
                 &mut out_cbufs,
             ),
             Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))
         );
+
         cbufs[0].as_mut().unwrap().size = 32; // size=32 > min_bytes=16
         assert!(
             fetch_stage_cbufs(
@@ -5086,6 +5103,7 @@ mod tests {
                     descriptor_binding: 0,
                     max_byte_offset: 0
                 }],
+                0,
                 &cbufs,
                 &mut bus,
                 &mut out_cbufs,
@@ -10894,5 +10912,36 @@ mod tests {
                 .is_some_and(|e| e.contains("failed shader error report"))
         );
         let _ = std::fs::remove_dir_all(&err_dir);
+    }
+
+    #[test]
+    fn fetch_stage_cbufs_zero_pads_dynamic_indexed_cbuf() {
+        let mut bus = SparseBus::default();
+        let cb_va = 0x4000u64;
+        bus.map_zero(cb_va, 16);
+        bus.write_words(cb_va, &[0x1234_5678]);
+        let mut cbufs = [None; 18];
+        cbufs[2] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 4,
+        });
+        let mut dyn_cbufs = Vec::new();
+        fetch_stage_cbufs(
+            ShaderStage::Fragment,
+            &[CbufBinding {
+                binding: 2,
+                descriptor_binding: 514,
+                max_byte_offset: 0x3FF0,
+            }],
+            1u32 << 2,
+            &cbufs,
+            &mut bus,
+            &mut dyn_cbufs,
+        )
+        .unwrap();
+        assert_eq!(dyn_cbufs.len(), 1);
+        assert_eq!(dyn_cbufs[0].2.len(), 0x4000);
+        assert_eq!(&dyn_cbufs[0].2[0..4], &0x1234_5678u32.to_le_bytes());
+        assert!(dyn_cbufs[0].2[4..].iter().all(|&b| b == 0));
     }
 }

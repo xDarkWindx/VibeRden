@@ -818,9 +818,9 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
 
     let bad_fs_insns: &[u64] = &[
-        (0x5C98u64 << 48) | PRED_PT,                // MOV bad mask
-        (0x0100u64 << 48) | PRED_PT,                // MOV32I bad mask
-        (0xEF90u64 << 48) | (4u64 << 48) | PRED_PT, // LDC src_reg != RZ
+        (0x5C98u64 << 48) | PRED_PT,                    // MOV bad mask
+        (0x0100u64 << 48) | PRED_PT,                    // MOV32I bad mask
+        (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | 1, // LDC dynamic B64 unaligned dest
         (0xEF90u64 << 48) | (4u64 << 48) | (1u64 << 44) | PRED_PT | (255u64 << 8), // LDC mode != 0
         (0xEF90u64 << 48) | (4u64 << 48) | (20u64 << 36) | PRED_PT | (255u64 << 8), // LDC binding>=18
         (0xEF90u64 << 48) | (1u64 << 48) | PRED_PT | (255u64 << 8), // LDC sub-32 size
@@ -2569,4 +2569,21 @@ fn spirv_val_validates_w16_c2_f2f_f16_conversions() {
     ];
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w16_c2_f2f_f16_conversions", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_w16_c4_dynamic_ldc() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(4, 16),
+        // LDC.32 R0, c[0][R4 + 0x10] (exact amberlith pattern at offset 0x00e8)
+        (0xEF90u64 << 48) | (4u64 << 48) | (0x10u64 << 20) | PRED_PT | (4u64 << 8),
+        // LDC.64 R2, c[1][R4 + 0x00]
+        (0xEF90u64 << 48) | (5u64 << 48) | (1u64 << 36) | PRED_PT | (4u64 << 8) | 2,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_eq!(res.resources.dynamic_cbuf_mask, 0b11);
+    assert_spirv_val_ok("w16_c4_dynamic_ldc", &res.spirv);
 }

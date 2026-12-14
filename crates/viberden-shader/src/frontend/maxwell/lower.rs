@@ -1412,55 +1412,117 @@ impl LowerCtx<'_> {
                 let src_reg = reg_field(raw, 8);
                 let mode = (raw >> 44) & 3;
                 let size = (raw >> 48) & 7;
-                if usize::from(src_reg) != REG_RZ || mode != 0 {
+                if mode != 0 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "LDC dynamic register offset or non-default mode",
+                        detail: "LDC non-default addressing mode not supported",
                     });
                 }
                 let binding = u32::try_from((raw >> 36) & 0x1F).unwrap_or(0);
-                let byte_offset = u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
-                if binding >= 18 || !byte_offset.is_multiple_of(4) {
+                if binding >= 18 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
                         detail: "LDC out-of-range binding or unaligned offset",
                     });
                 }
                 let dest = reg_field(raw, 0);
-                match size {
-                    4 => {
-                        let v = self.emit(
-                            Some(IrType::U32),
-                            Inst::LoadCbuf {
-                                binding,
-                                byte_offset,
-                            },
-                        );
-                        self.write_u32(dest, v, guard);
-                    }
-                    5 => {
-                        let v0 = self.emit(
-                            Some(IrType::U32),
-                            Inst::LoadCbuf {
-                                binding,
-                                byte_offset,
-                            },
-                        );
-                        let v1 = self.emit(
-                            Some(IrType::U32),
-                            Inst::LoadCbuf {
-                                binding,
-                                byte_offset: byte_offset.saturating_add(4),
-                            },
-                        );
-                        self.write_u32(dest, v0, guard);
-                        self.write_u32(dest.saturating_add(1), v1, guard);
-                    }
-                    _ => {
+                if usize::from(src_reg) == REG_RZ {
+                    let byte_offset = u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    if !byte_offset.is_multiple_of(4) {
                         return Err(ShaderError::UnsupportedFeature {
                             offset: off,
-                            detail: "LDC sub-32-bit size",
+                            detail: "LDC out-of-range binding or unaligned offset",
                         });
+                    }
+                    match size {
+                        4 => {
+                            let v = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset,
+                                },
+                            );
+                            self.write_u32(dest, v, guard);
+                        }
+                        5 => {
+                            let v0 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset,
+                                },
+                            );
+                            let v1 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset: byte_offset.saturating_add(4),
+                                },
+                            );
+                            self.write_u32(dest, v0, guard);
+                            self.write_u32(dest.saturating_add(1), v1, guard);
+                        }
+                        _ => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "LDC sub-32-bit size",
+                            });
+                        }
+                    }
+                } else {
+                    let imm16 = u16::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    let imm_sext = i32::from(imm16.cast_signed()).cast_unsigned();
+                    let base = self.read_u32(src_reg);
+                    let addr = if imm_sext == 0 {
+                        base
+                    } else {
+                        let imm_v = self.const_u32(imm_sext);
+                        self.emit(Some(IrType::U32), Inst::IAdd(base, imm_v))
+                    };
+                    match size {
+                        4 => {
+                            let v = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr,
+                                },
+                            );
+                            self.write_u32(dest, v, guard);
+                        }
+                        5 => {
+                            if !dest.is_multiple_of(2) {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "unaligned LDC B64 destination register",
+                                });
+                            }
+                            let v0 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr,
+                                },
+                            );
+                            let c4 = self.const_u32(4);
+                            let addr4 = self.emit(Some(IrType::U32), Inst::IAdd(addr, c4));
+                            let v1 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr4,
+                                },
+                            );
+                            self.write_u32(dest, v0, guard);
+                            self.write_u32(dest.saturating_add(1), v1, guard);
+                        }
+                        _ => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "LDC sub-32-bit size",
+                            });
+                        }
                     }
                 }
             }
@@ -2964,6 +3026,103 @@ mod tests {
                 res.stats.watchdog_alerts.len(),
             );
             assert_eq!(res.stats.watchdog_alerts.len(), 0);
+        }
+    }
+
+    #[test]
+    fn dynamic_ldc_b32_b64_sign_extension_and_fail_closed() {
+        use crate::ir::DYNAMIC_CBUF_MAX_BYTE_OFFSET;
+        use crate::ir::pass::collect_resources;
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x000F, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // LDC.32 R4, c[2][R4 + 0x10] (exact amberlith pattern with bank=2, imm=0x10).
+        let ldc_b32 = (0xEF90u64 << 48)
+            | (4u64 << 48)
+            | (2u64 << 36)
+            | (0x10u64 << 20)
+            | (7u64 << 16)
+            | (4u64 << 8)
+            | 4;
+        let mut p1 = lower_maxwell(&fs_hdr, &pack_bundles(&[ldc_b32, exit_pt()]), &cfg)
+            .unwrap()
+            .program;
+        collect_resources(&mut p1, &mut IrPassBudget::new(256)).unwrap();
+        assert_eq!(p1.resources.dynamic_cbuf_mask, 1u32 << 2);
+        assert_eq!(
+            p1.resources.cbufs[0].max_byte_offset,
+            DYNAMIC_CBUF_MAX_BYTE_OFFSET
+        );
+        assert!(
+            p1.blocks[0]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::LoadCbufDynamic { binding: 2, .. }))
+        );
+        assert!(
+            p1.blocks[0]
+                .insts
+                .iter()
+                .any(|n| n.inst == Inst::ConstU32(0x10))
+        );
+
+        // LDC.32 R4, c[0][R4 + 0] (imm=0 skips IAdd) and negative imm 0xFFF0 (-16) sign-extends to 0xFFFF_FFF0.
+        let ldc_zero = (0xEF90u64 << 48) | (4u64 << 48) | (7u64 << 16) | (4u64 << 8) | 4;
+        let p0 = lower_maxwell(&fs_hdr, &pack_bundles(&[ldc_zero, exit_pt()]), &cfg)
+            .unwrap()
+            .program;
+        assert!(
+            !p0.blocks[0]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::IAdd(_, _)))
+        );
+
+        let ldc_neg =
+            (0xEF90u64 << 48) | (4u64 << 48) | (0xFFF0u64 << 20) | (7u64 << 16) | (4u64 << 8) | 4;
+        let pn = lower_maxwell(&fs_hdr, &pack_bundles(&[ldc_neg, exit_pt()]), &cfg)
+            .unwrap()
+            .program;
+        assert!(
+            pn.blocks[0]
+                .insts
+                .iter()
+                .any(|n| n.inst == Inst::ConstU32(0xFFFF_FFF0))
+        );
+
+        // LDC.64 R2, c[0][R4 + 0x10] emits two LoadCbufDynamic (addr and addr + 4).
+        let ldc_b64 =
+            (0xEF90u64 << 48) | (5u64 << 48) | (0x10u64 << 20) | (7u64 << 16) | (4u64 << 8) | 2;
+        let p64 = lower_maxwell(&fs_hdr, &pack_bundles(&[ldc_b64, exit_pt()]), &cfg)
+            .unwrap()
+            .program;
+        assert_eq!(
+            p64.blocks[0]
+                .insts
+                .iter()
+                .filter(|n| matches!(n.inst, Inst::LoadCbufDynamic { binding: 0, .. }))
+                .count(),
+            2
+        );
+        assert!(
+            p64.blocks[0]
+                .insts
+                .iter()
+                .any(|n| n.inst == Inst::ConstU32(4))
+        );
+
+        // Fail-closed: non-default mode (IS=1), unaligned B64 dest (R1), sub-32-bit size (2), OOB bank (18).
+        for bad in [
+            ldc_b32 | (1u64 << 44),
+            (ldc_b64 & !0xFF) | 1,
+            (ldc_b32 & !(7u64 << 48)) | (2u64 << 48),
+            (ldc_b32 & !(0x1Fu64 << 36)) | (18u64 << 36),
+        ] {
+            assert!(matches!(
+                lower_maxwell(&fs_hdr, &pack_bundles(&[bad, exit_pt()]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
         }
     }
 }

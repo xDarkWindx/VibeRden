@@ -109,6 +109,17 @@ pub enum PendingSvcWriteback {
     ResultOnly,
 }
 
+/// Progress snapshot passed to [`GuestMachine::run_until_stop_with_observer`] at each quantum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunnerQuantumProgress {
+    /// Cumulative retired instructions/steps executed so far.
+    pub total_steps: u64,
+    /// Current guest `CNTPCT_EL0` / kernel system tick.
+    pub total_ticks: u64,
+    /// Cumulative `svcBreak` events recorded by the kernel so far.
+    pub svc_breaks: u64,
+}
+
 /// Configuration parameters for [`GuestMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunnerConfig {
@@ -525,7 +536,7 @@ where
         self.run_until_stop_with_observer(max_steps, |_| false)
     }
 
-    /// Runs the guest machine deterministically, invoking `on_quantum(total_steps)` at each quantum
+    /// Runs the guest machine deterministically, invoking `on_quantum(progress)` at each quantum
     /// boundary. Returning `true` from `on_quantum` halts cleanly with
     /// [`StopReason::QuitRequested`].
     pub fn run_until_stop_with_observer<F>(
@@ -534,12 +545,17 @@ where
         mut on_quantum: F,
     ) -> Result<RunReport, RunnerError>
     where
-        F: FnMut(u64) -> bool,
+        F: FnMut(RunnerQuantumProgress) -> bool,
     {
         let mut total_steps: u64 = 0;
 
         loop {
-            if on_quantum(total_steps) {
+            let progress = RunnerQuantumProgress {
+                total_steps,
+                total_ticks: self.kernel.system_tick(),
+                svc_breaks: u64::try_from(self.kernel.break_events().len()).unwrap_or(u64::MAX),
+            };
+            if on_quantum(progress) {
                 return Ok(self.build_report(StopReason::QuitRequested, total_steps));
             }
             // Step 1: Pre-check `max_steps` before executing the next instruction (`#50 [B]`).
@@ -3283,7 +3299,7 @@ mod tests {
         let entry = GuestVAddr::new(0x0010_0000);
         let mut env = MockRunnerEnv::new();
         env.load_code(entry, &[0xD503_201F; 16]);
-        let (mut m, _h) = build_machine(
+        let (mut m, h) = build_machine(
             entry,
             env,
             RunnerConfig {
@@ -3294,13 +3310,55 @@ mod tests {
         );
         let mut observed = Vec::new();
         let rep = m
-            .run_until_stop_with_observer(100, |steps| {
-                observed.push(steps);
-                steps >= 4
+            .run_until_stop_with_observer(100, |p| {
+                observed.push(p);
+                p.total_steps >= 4
             })
             .unwrap();
         assert_eq!(rep.stop_reason, StopReason::QuitRequested);
         assert_eq!(rep.total_steps, 4);
-        assert_eq!(observed, vec![0, 2, 4]);
+        assert_eq!(
+            observed,
+            vec![
+                super::RunnerQuantumProgress {
+                    total_steps: 0,
+                    total_ticks: 0,
+                    svc_breaks: 0,
+                },
+                super::RunnerQuantumProgress {
+                    total_steps: 2,
+                    total_ticks: 2,
+                    svc_breaks: 0,
+                },
+                super::RunnerQuantumProgress {
+                    total_steps: 4,
+                    total_ticks: 4,
+                    svc_breaks: 0,
+                },
+            ]
+        );
+
+        // Record a break event on the kernel and verify the observer reports `svc_breaks == 1`.
+        let _ = m.kernel_mut().dispatch_svc(
+            h,
+            SvcRequest::Break {
+                reason: 0x8000_0000,
+                address: 0,
+                size: 0,
+                payload_u32: None,
+            },
+            None,
+        );
+        let mut observed_after = Vec::new();
+        let rep2 = m
+            .run_until_stop_with_observer(100, |p| {
+                observed_after.push(p);
+                true
+            })
+            .unwrap();
+        assert_eq!(rep2.stop_reason, StopReason::QuitRequested);
+        assert_eq!(observed_after.len(), 1);
+        assert_eq!(observed_after[0].svc_breaks, 1);
+        assert_eq!(observed_after[0].total_ticks, 4);
     }
 }

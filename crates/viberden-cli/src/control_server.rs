@@ -38,6 +38,33 @@ pub(crate) struct LiveControlMetrics {
     pub(crate) benchmark_valid: AtomicBool,
     pub(crate) dirty: AtomicBool,
     pub(crate) hid_attached: AtomicBool,
+    pub(crate) log_tail_attached: AtomicBool,
+    pub(crate) gaps_attached: AtomicBool,
+}
+
+impl LiveControlMetrics {
+    pub(crate) fn record_gpu_device_error(&self) {
+        self.gpu_device_errors.fetch_add(1, Ordering::Relaxed);
+        self.benchmark_valid.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_svc_breaks(&self, count: u64) {
+        self.svc_breaks.store(count, Ordering::Relaxed);
+        if count > 0 {
+            self.benchmark_valid.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn record_unmapped_fault(&self) {
+        self.unmapped_faults.fetch_add(1, Ordering::Relaxed);
+        self.benchmark_valid.store(false, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "dynarmic"))]
+    pub(crate) fn record_verify_mismatch(&self) {
+        self.verify_mismatches.fetch_add(1, Ordering::Relaxed);
+        self.benchmark_valid.store(false, Ordering::Release);
+    }
 }
 
 /// Live session snapshot and mutable queues shared between the control server thread and runner.
@@ -46,6 +73,7 @@ pub(crate) struct ControlSessionState {
     pub(crate) status_label: String,
     pub(crate) effective_policies: String,
     pub(crate) tail_lines: Vec<String>,
+    pub(crate) live_log: Option<Arc<Mutex<crate::session_log::SessionLogWriter>>>,
     pub(crate) gaps_json: String,
     pub(crate) allow_read_mem: bool,
     pub(crate) pending_inputs: VecDeque<InputCommand>,
@@ -65,6 +93,7 @@ impl ControlSessionState {
             status_label: String::from("running"),
             effective_policies,
             tail_lines: Vec::new(),
+            live_log: None,
             gaps_json: String::from("{\"overflow\":0,\"entries\":[]}"),
             allow_read_mem,
             pending_inputs: VecDeque::new(),
@@ -120,6 +149,52 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn format_json_string_array(lines: &[String], skip: usize) -> String {
+    let mut result_json = String::from("[");
+    for (idx, line) in lines.iter().skip(skip).enumerate() {
+        if idx > 0 {
+            result_json.push(',');
+        }
+        let _ = write!(result_json, "\"{}\"", json_escape(line));
+    }
+    result_json.push(']');
+    result_json
+}
+
+fn dispatch_log_tail(
+    id: Option<u64>,
+    lines: usize,
+    guard: std::sync::MutexGuard<'_, ControlSessionState>,
+) -> WireResponse {
+    if let Some(log_arc) = guard.live_log.as_ref().map(Arc::clone) {
+        // Drop `ControlSessionState` lock before locking `SessionLogWriter` (acyclic order).
+        drop(guard);
+        let Ok(log_guard) = log_arc.lock() else {
+            return WireResponse::Err {
+                id,
+                code: "internal_error",
+                message: String::from("session log mutex poisoned"),
+            };
+        };
+        let live_lines = log_guard.tail_lines(lines);
+        return WireResponse::Ok {
+            id,
+            result_json: format_json_string_array(&live_lines, 0),
+        };
+    }
+    if !guard.live.log_tail_attached.load(Ordering::Acquire) {
+        return WireResponse::from_control_error(
+            id,
+            &ControlError::NotImplemented("log_tail requires --log-file"),
+        );
+    }
+    let skip = guard.tail_lines.len().saturating_sub(lines);
+    WireResponse::Ok {
+        id,
+        result_json: format_json_string_array(&guard.tail_lines, skip),
+    }
+}
+
 /// Dispatches a single validated [`WireRequest`] against `state` and returns a [`WireResponse`].
 pub(crate) fn dispatch_wire_request(
     req: WireRequest,
@@ -157,22 +232,21 @@ pub(crate) fn dispatch_wire_request(
             let result_json = format!("\"{}\"", json_escape(&guard.effective_policies));
             WireResponse::Ok { id, result_json }
         }
-        WireCommand::LogTail { lines } => {
-            let skip = guard.tail_lines.len().saturating_sub(lines);
-            let mut result_json = String::from("[");
-            for (idx, line) in guard.tail_lines.iter().skip(skip).enumerate() {
-                if idx > 0 {
-                    result_json.push(',');
-                }
-                let _ = write!(result_json, "\"{}\"", json_escape(line));
+        WireCommand::LogTail { lines } => dispatch_log_tail(id, lines, guard),
+        WireCommand::Gaps => {
+            if !guard.live.gaps_attached.load(Ordering::Acquire) {
+                return WireResponse::from_control_error(
+                    id,
+                    &ControlError::NotImplemented(
+                        "live gaps query is not connected during execution",
+                    ),
+                );
             }
-            result_json.push(']');
-            WireResponse::Ok { id, result_json }
+            WireResponse::Ok {
+                id,
+                result_json: guard.gaps_json.trim().to_owned(),
+            }
         }
-        WireCommand::Gaps => WireResponse::Ok {
-            id,
-            result_json: guard.gaps_json.trim().to_owned(),
-        },
         WireCommand::Input(cmd) => {
             if !guard.live.hid_attached.load(Ordering::Acquire) {
                 return WireResponse::from_control_error(
@@ -282,18 +356,59 @@ fn is_retryable_io_kind(kind: std::io::ErrorKind) -> bool {
     )
 }
 
+/// Device/inode identity of a Unix domain socket created by this control server (`#169 [B7]`).
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "used by Unix socket ownership checks on non-Windows targets"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnixSocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 #[cfg_attr(
     all(windows, not(test)),
     expect(dead_code, reason = "used by Unix socket bind on non-Windows targets")
 )]
-fn validate_existing_unix_socket(is_socket: bool, path: &Path) -> Result<(), String> {
-    if !is_socket {
+fn reject_existing_unix_control_path(
+    exists: bool,
+    is_socket: bool,
+    path: &Path,
+) -> Result<(), String> {
+    if !exists {
+        return Ok(());
+    }
+    if is_socket {
         return Err(format!(
-            "refusing to overwrite non-socket control path `{}`",
+            "control socket path `{}` is already occupied",
             path.display()
         ));
     }
-    Ok(())
+    Err(format!(
+        "refusing to overwrite non-socket control path `{}`",
+        path.display()
+    ))
+}
+
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "used by Unix socket cleanup on non-Windows targets"
+    )
+)]
+fn should_unlink_unix_socket(
+    owned: Option<UnixSocketIdentity>,
+    current: Option<(bool, UnixSocketIdentity)>,
+) -> bool {
+    matches!(
+        (owned, current),
+        (Some(expected), Some((true, observed))) if expected == observed
+    )
 }
 
 /// Serves newline-delimited JSON-RPC requests over an already-connected local stream.
@@ -514,7 +629,7 @@ pub(crate) struct ControlServerHandle {
     #[cfg(not(windows))]
     socket_path: std::path::PathBuf,
     #[cfg(not(windows))]
-    owned_socket: bool,
+    owned_socket: Option<UnixSocketIdentity>,
     quit_requested: Arc<AtomicBool>,
 }
 
@@ -586,21 +701,43 @@ impl ControlServerHandle {
         finished: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         use std::fs;
-        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
         use std::os::unix::net::UnixListener;
 
         let socket_path = std::path::PathBuf::from(pipe_str);
         if let Ok(meta) = fs::symlink_metadata(&socket_path) {
-            validate_existing_unix_socket(meta.file_type().is_socket(), &socket_path)?;
-            let _ = fs::remove_file(&socket_path);
+            reject_existing_unix_control_path(true, meta.file_type().is_socket(), &socket_path)?;
         }
         let listener = UnixListener::bind(&socket_path)
             .map_err(|err| format!("UnixListener::bind failed: {err}"))?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("failed to chmod control socket 0600: {err}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|err| format!("failed to set control socket nonblocking: {err}"))?;
+        let owned_socket = fs::symlink_metadata(&socket_path)
+            .ok()
+            .map(|meta| UnixSocketIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            });
+        let unlink_if_owned = |owned: Option<UnixSocketIdentity>| {
+            let current = fs::symlink_metadata(&socket_path).ok().map(|meta| {
+                (
+                    meta.file_type().is_socket(),
+                    UnixSocketIdentity {
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    },
+                )
+            });
+            if should_unlink_unix_socket(owned, current) {
+                let _ = fs::remove_file(&socket_path);
+            }
+        };
+        if let Err(err) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
+            unlink_if_owned(owned_socket);
+            return Err(format!("failed to chmod control socket 0600: {err}"));
+        }
+        if let Err(err) = listener.set_nonblocking(true) {
+            unlink_if_owned(owned_socket);
+            return Err(format!("failed to set control socket nonblocking: {err}"));
+        }
         let loop_quit = Arc::clone(&quit_requested);
         let loop_done = Arc::clone(&finished);
         let thread = thread::spawn(move || {
@@ -635,7 +772,7 @@ impl ControlServerHandle {
             finished,
             last_error: None,
             socket_path,
-            owned_socket: true,
+            owned_socket,
             quit_requested,
         })
     }
@@ -679,9 +816,22 @@ impl ControlServerHandle {
         }
         #[cfg(not(windows))]
         {
-            if self.owned_socket {
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+            let owned = self.owned_socket.take();
+            let current = std::fs::symlink_metadata(&self.socket_path)
+                .ok()
+                .map(|meta| {
+                    (
+                        meta.file_type().is_socket(),
+                        UnixSocketIdentity {
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                        },
+                    )
+                });
+            if should_unlink_unix_socket(owned, current) {
                 let _ = std::fs::remove_file(&self.socket_path);
-                self.owned_socket = false;
             }
         }
     }
@@ -767,7 +917,7 @@ mod tests {
         st.mem_snapshot.push((0x1000, vec![0xDE, 0xAD, 0xBE, 0xEF]));
         let shared = Arc::new(Mutex::new(st));
 
-        // While HID is detached, `input` and `input_sequence` must fail closed (`not_implemented`).
+        // Detached `log_tail`, `gaps`, `input`, and `input_sequence` must fail closed (`not_implemented`).
         let detached_reqs = concat!(
             "{\"id\":1,\"method\":\"status\"}\n",
             "{\"id\":2,\"method\":\"effective_policies\"}\n",
@@ -797,9 +947,8 @@ mod tests {
         assert!(lines[0].contains("\"benchmark_valid\":false"));
         assert!(lines[0].contains("\"dirty\":true"));
         assert!(lines[1].contains("[Policy] effective: default"));
-        assert!(lines[2].contains("[\"line2\\t\\\"quoted\\\"\\u0001\",\"line3\"]"));
-        assert!(!lines[2].contains("line1"));
-        assert!(lines[3].contains("\"overflow\":0"));
+        assert!(lines[2].contains("\"code\":\"not_implemented\""));
+        assert!(lines[3].contains("\"code\":\"not_implemented\""));
         assert!(lines[4].contains("\"code\":\"not_implemented\""));
         assert!(lines[5].contains("\"code\":\"not_implemented\""));
         assert!(lines[6].contains("\"code\":\"memory_inspection_disabled\""));
@@ -808,6 +957,51 @@ mod tests {
         assert!(lines[9].contains("\"code\":\"invalid_request\""));
         assert!(lines[10].contains("\"quit_requested\":true"));
         assert!(quit.load(Ordering::Acquire));
+
+        // Attach `log_tail` (static buffer) and `gaps`, then verify live `SessionLogWriter` takes precedence.
+        quit.store(false, Ordering::Release);
+        live.log_tail_attached.store(true, Ordering::Release);
+        live.gaps_attached.store(true, Ordering::Release);
+        let attached_reqs = concat!(
+            "{\"id\":30,\"method\":\"log_tail\",\"params\":{\"lines\":2}}\n",
+            "{\"id\":31,\"method\":\"gaps\"}\n",
+        );
+        let mut out_att = Vec::new();
+        handle_client_stream(Cursor::new(attached_reqs.as_bytes()), &mut out_att, &shared).unwrap();
+        let att_text = String::from_utf8(out_att).unwrap();
+        let att_lines: Vec<&str> = att_text.lines().collect();
+        assert_eq!(att_lines.len(), 2);
+        assert!(att_lines[0].contains("[\"line2\\t\\\"quoted\\\"\\u0001\",\"line3\"]"));
+        assert!(!att_lines[0].contains("line1"));
+        assert!(att_lines[1].contains("\"overflow\":0"));
+
+        let live_writer = Arc::new(Mutex::new(
+            crate::session_log::SessionLogWriter::create(
+                viberden_policy::LogSelection::off(),
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        live_writer
+            .lock()
+            .unwrap()
+            .write_header("hdr_line", "pol_line")
+            .unwrap();
+        shared.lock().unwrap().live_log = Some(Arc::clone(&live_writer));
+        let mut out_live = Vec::new();
+        handle_client_stream(
+            Cursor::new(
+                b"{\"id\":32,\"method\":\"log_tail\",\"params\":{\"lines\":2}}\n".as_slice(),
+            ),
+            &mut out_live,
+            &shared,
+        )
+        .unwrap();
+        let live_text = String::from_utf8(out_live).unwrap();
+        assert!(live_text.contains("\"pol_line\""));
+        assert!(live_text.contains("[Log] selection: off"));
+        assert!(!live_text.contains("hdr_line"));
 
         // Now attach HID and verify `input`, `input_sequence`, and exact MAX_PENDING_INPUTS cap.
         quit.store(false, Ordering::Release);
@@ -890,6 +1084,19 @@ mod tests {
             .unwrap();
             std::thread::sleep(Duration::from_millis(25));
 
+            // Second `ControlServerHandle::spawn` on the same active pipe must fail closed
+            // without disrupting the active first session!
+            let dup_quit = Arc::new(AtomicBool::new(false));
+            let dup_state = Arc::new(Mutex::new(ControlSessionState::new(
+                String::from("dup"),
+                false,
+                Arc::clone(&dup_quit),
+                Arc::new(LiveControlMetrics::default()),
+            )));
+            assert!(
+                ControlServerHandle::spawn(Path::new(&pipe_name), dup_state, dup_quit).is_err()
+            );
+
             // Client 1: connect -> status -> disconnect.
             {
                 let mut c1 = OpenOptions::new()
@@ -939,12 +1146,7 @@ mod tests {
             drop(r2);
             drop(c2);
 
-            // Verify `last_error` returns recorded error and `validate_existing_unix_socket`
-            // rejects non-socket paths without deleting them.
-            assert!(
-                super::validate_existing_unix_socket(false, Path::new("/tmp/regular")).is_err()
-            );
-            assert!(super::validate_existing_unix_socket(true, Path::new("/tmp/sock")).is_ok());
+            // Verify `last_error` returns recorded error and Unix socket ownership helpers.
             let err_handle = ControlServerHandle {
                 thread: None,
                 finished: Arc::new(AtomicBool::new(true)),
@@ -990,5 +1192,105 @@ mod tests {
             let second = super::win_pipe::LocalPipeListener::bind(&drop_pipe).unwrap();
             drop(second);
         }
+    }
+
+    #[test]
+    fn live_metrics_and_unix_socket_ownership_helpers() {
+        let m = LiveControlMetrics::default();
+        m.benchmark_valid.store(true, Ordering::Release);
+        m.set_svc_breaks(0);
+        assert_eq!(m.svc_breaks.load(Ordering::Relaxed), 0);
+        assert!(m.benchmark_valid.load(Ordering::Acquire));
+
+        m.set_svc_breaks(2);
+        assert_eq!(m.svc_breaks.load(Ordering::Relaxed), 2);
+        assert!(!m.benchmark_valid.load(Ordering::Acquire));
+
+        m.benchmark_valid.store(true, Ordering::Release);
+        m.record_gpu_device_error();
+        assert_eq!(m.gpu_device_errors.load(Ordering::Relaxed), 1);
+        assert!(!m.benchmark_valid.load(Ordering::Acquire));
+
+        m.benchmark_valid.store(true, Ordering::Release);
+        m.record_unmapped_fault();
+        assert_eq!(m.unmapped_faults.load(Ordering::Relaxed), 1);
+        assert!(!m.benchmark_valid.load(Ordering::Acquire));
+
+        m.benchmark_valid.store(true, Ordering::Release);
+        m.record_verify_mismatch();
+        assert_eq!(m.verify_mismatches.load(Ordering::Relaxed), 1);
+        assert!(!m.benchmark_valid.load(Ordering::Acquire));
+
+        assert!(
+            super::reject_existing_unix_control_path(false, false, Path::new("/tmp/a")).is_ok()
+        );
+        let occ =
+            super::reject_existing_unix_control_path(true, true, Path::new("/tmp/a")).unwrap_err();
+        assert!(occ.contains("already occupied"));
+        let non =
+            super::reject_existing_unix_control_path(true, false, Path::new("/tmp/a")).unwrap_err();
+        assert!(non.contains("non-socket"));
+
+        let id1 = super::UnixSocketIdentity { dev: 1, ino: 100 };
+        let id_dev = super::UnixSocketIdentity { dev: 2, ino: 100 };
+        let id_ino = super::UnixSocketIdentity { dev: 1, ino: 200 };
+        assert!(!super::should_unlink_unix_socket(None, Some((true, id1))));
+        assert!(!super::should_unlink_unix_socket(Some(id1), None));
+        assert!(!super::should_unlink_unix_socket(
+            Some(id1),
+            Some((false, id1))
+        ));
+        assert!(!super::should_unlink_unix_socket(
+            Some(id1),
+            Some((true, id_dev))
+        ));
+        assert!(!super::should_unlink_unix_socket(
+            Some(id1),
+            Some((true, id_ino))
+        ));
+        assert!(super::should_unlink_unix_socket(
+            Some(id1),
+            Some((true, id1))
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_socket_refuses_occupied_path_and_preserves_replaced_socket() {
+        use std::os::unix::net::UnixStream;
+
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sock = std::env::temp_dir().join(format!(
+            "viberden-unix-own-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+
+        let quit1 = Arc::new(AtomicBool::new(false));
+        let st1 = Arc::new(Mutex::new(ControlSessionState::new(
+            String::from("ok"),
+            false,
+            Arc::clone(&quit1),
+            Arc::new(LiveControlMetrics::default()),
+        )));
+        let mut s1 = ControlServerHandle::spawn(&sock, st1, quit1).unwrap();
+
+        // Second session on occupied socket fails without disrupting first.
+        let quit2 = Arc::new(AtomicBool::new(false));
+        let st2 = Arc::new(Mutex::new(ControlSessionState::new(
+            String::from("dup"),
+            false,
+            Arc::clone(&quit2),
+            Arc::new(LiveControlMetrics::default()),
+        )));
+        assert!(ControlServerHandle::spawn(&sock, st2, quit2).is_err());
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        // Replace socket path externally; shutdown of `s1` must NOT unlink replacement.
+        std::fs::remove_file(&sock).unwrap();
+        std::fs::write(&sock, b"replacement").unwrap();
+        s1.shutdown();
+        assert_eq!(std::fs::read(&sock).unwrap(), b"replacement");
+        let _ = std::fs::remove_file(&sock);
     }
 }

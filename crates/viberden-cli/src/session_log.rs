@@ -155,6 +155,7 @@ impl CategoryBudget {
 
 /// Session-owned `.log` and `.frametimes.csv` writer with bounded ring-buffer tail and
 /// per-category [`CategoryBudget`] throttling.
+#[derive(Debug)]
 pub(crate) struct SessionLogWriter {
     selection: LogSelection,
     log_file: Option<BufWriter<File>>,
@@ -202,10 +203,6 @@ impl SessionLogWriter {
     }
 
     /// Returns the most recent `limit` emitted log lines (newest last).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by control_server log_tail and tests")
-    )]
     pub(crate) fn tail_lines(&self, limit: usize) -> Vec<String> {
         let skip = self.tail.len().saturating_sub(limit);
         self.tail.iter().skip(skip).cloned().collect()

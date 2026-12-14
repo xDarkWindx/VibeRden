@@ -1143,6 +1143,7 @@ struct CliMaxwellGpuBackend {
     executors: BTreeMap<i32, MaxwellChannelExecutor>,
     sink_3d: VkMaxwell3dSink,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
+    live_control: Option<Arc<LiveControlMetrics>>,
     next_work_seq: u64,
 }
 
@@ -1152,6 +1153,7 @@ impl CliMaxwellGpuBackend {
         policies: PolicySet,
         vk_validation: bool,
         failed_shader_dump_dir: Option<PathBuf>,
+        live_control: Option<Arc<LiveControlMetrics>>,
     ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
@@ -1171,13 +1173,14 @@ impl CliMaxwellGpuBackend {
             executors: BTreeMap::new(),
             sink_3d,
             diag,
+            live_control,
             next_work_seq: 0,
         })
     }
 
     #[cfg(test)]
     fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
-        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None)
+        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None, None)
     }
 
     fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
@@ -1243,6 +1246,9 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                     d.record_err(label);
                     d.sync_sink_diag(&self.sink_3d);
                 }
+                if let Some(live) = &self.live_control {
+                    live.record_gpu_device_error();
+                }
                 map_gpu_exec_error(err)
             }
         }
@@ -1271,12 +1277,14 @@ fn attach_maxwell_gpu_backend_with_options(
     policies: &PolicySet,
     vk_validation: bool,
     failed_shader_dump_dir: Option<PathBuf>,
+    live_control: Option<Arc<LiveControlMetrics>>,
 ) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
     let backend = CliMaxwellGpuBackend::new_with_options(
         hosts,
         policies.clone(),
         vk_validation,
         failed_shader_dump_dir,
+        live_control,
     )?;
     let diag = backend.diagnostics();
     let mut guard = nvdrv_state
@@ -1286,7 +1294,7 @@ fn attach_maxwell_gpu_backend_with_options(
     Ok(diag)
 }
 
-#[cfg(any(test, feature = "dynarmic"))]
+#[cfg(test)]
 fn attach_maxwell_gpu_backend(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     hosts: Vec<Arc<CliHostMemory>>,
@@ -1297,6 +1305,7 @@ fn attach_maxwell_gpu_backend(
         hosts,
         policies,
         cfg!(debug_assertions),
+        None,
         None,
     )
 }
@@ -2190,6 +2199,12 @@ struct SingleCpuRuntimeOptions<'a> {
     run_started: Instant,
 }
 
+impl SingleCpuRuntimeOptions<'_> {
+    fn live_control(&self) -> Option<Arc<LiveControlMetrics>> {
+        self.control.map(|(live, _)| Arc::clone(live))
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
@@ -2268,6 +2283,7 @@ where
         policies,
         opts.vk_validation,
         opts.failed_shader_dump_dir.take(),
+        opts.live_control(),
     )?;
     install_vi_present_hook(&booted.vi_state, &gpu_diag, &opts);
     let platform_facts = booted.kernel.platform();
@@ -2300,8 +2316,9 @@ where
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
         if let Some((live, quit)) = opts.control {
             machine
-                .run_until_stop_with_observer(max_steps, |steps| {
-                    live.steps.store(steps, Ordering::Relaxed);
+                .run_until_stop_with_observer(max_steps, |progress| {
+                    live.steps.store(progress.total_steps, Ordering::Relaxed);
+                    live.set_svc_breaks(progress.svc_breaks);
                     quit.load(Ordering::Acquire)
                 })
                 .map_err(|err| format!("guest execution failed: {err}"))?
@@ -2311,6 +2328,12 @@ where
                 .map_err(|err| format!("guest execution failed: {err}"))?
         }
     };
+    if let Some((live, _)) = opts.control {
+        live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
+        if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
+            live.record_unmapped_fault();
+        }
+    }
     if let Some(err) = write_log_error.borrow_mut().take() {
         return Err(err);
     }
@@ -3163,8 +3186,27 @@ where
     }
 
     fn run_until_stop(&mut self, max_steps: u64) -> Result<VerifyOutcome, String> {
+        self.run_until_stop_with_observer(max_steps, |_| false)
+    }
+
+    fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        mut on_step: F,
+    ) -> Result<VerifyOutcome, String>
+    where
+        F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
+    {
         let mut total_steps: u64 = 0;
         loop {
+            let progress = viberden_hos::RunnerQuantumProgress {
+                total_steps,
+                total_ticks: self.kernel.system_tick(),
+                svc_breaks: u64::try_from(self.kernel.break_events().len()).unwrap_or(u64::MAX),
+            };
+            if on_step(progress) {
+                return Ok(self.matched_report(StopReason::QuitRequested, total_steps));
+            }
             if total_steps >= max_steps {
                 return Ok(self.matched_report(StopReason::StepLimitReached, total_steps));
             }
@@ -3268,7 +3310,7 @@ where
 
 /// Runs a single authoritative `KernelState` + `IpcRouter` + `ServiceSet` driving two lock-step
 /// CPUs (`ref_core` over `host_a` and `cand_core` over `host_b`, `single_step = true`).
-#[cfg(any(test, feature = "dynarmic"))]
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "binds both HostMemory instances, guest boot params, and dual-core factory explicitly"
@@ -3283,6 +3325,49 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     argv: Option<&str>,
     max_steps: u64,
     sd_fs: Box<dyn VirtualSdFs>,
+    make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
+) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
+where
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+{
+    execute_verify_dual_cpu_on_hosts_with_options(
+        host_a,
+        host_b,
+        image,
+        platform,
+        dram_layout,
+        policies,
+        argv,
+        max_steps,
+        sd_fs,
+        SingleCpuRuntimeOptions {
+            vk_validation: cfg!(debug_assertions),
+            failed_shader_dump_dir: None,
+            control: None,
+            frame_samples: None,
+            run_started: Instant::now(),
+        },
+        make_cores,
+    )
+}
+
+#[cfg(any(test, feature = "dynarmic"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds both HostMemory instances, guest boot params, runtime options, and dual-core factory explicitly"
+)]
+fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
+    host_a: &'h Arc<CliHostMemory>,
+    host_b: &'h Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    mut opts: SingleCpuRuntimeOptions<'_>,
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
 ) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
 where
@@ -3304,11 +3389,15 @@ where
         sd_fs,
         &mut publisher,
     )?;
-    let gpu_diag = attach_maxwell_gpu_backend(
+    let gpu_diag = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
         policies,
+        opts.vk_validation,
+        opts.failed_shader_dump_dir.take(),
+        opts.live_control(),
     )?;
+    install_vi_present_hook(&booted.vi_state, &gpu_diag, &opts);
     let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
     let cpu_a = HostCpuMemoryAdapter::new(host_a.as_ref(), 0, 0, platform_facts.cntfrq_hz)
@@ -3360,7 +3449,28 @@ where
         icache_scratch_b: Vec::new(),
         policy: ComparePolicy::x64_verify(),
     };
-    let outcome = session.run_until_stop(max_steps)?;
+    let outcome = if let Some((live, quit)) = opts.control {
+        session.run_until_stop_with_observer(max_steps, |progress| {
+            live.steps.store(progress.total_steps, Ordering::Relaxed);
+            live.set_svc_breaks(progress.svc_breaks);
+            quit.load(Ordering::Acquire)
+        })?
+    } else {
+        session.run_until_stop(max_steps)?
+    };
+    if let Some((live, _)) = opts.control {
+        match &outcome {
+            VerifyOutcome::Matched(report) => {
+                live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
+                if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
+                    live.record_unmapped_fault();
+                }
+            }
+            VerifyOutcome::Diverged(_) => {
+                live.record_verify_mismatch();
+            }
+        }
+    }
     Ok((outcome, snapshot_gpu_exec_diag(&gpu_diag)))
 }
 
@@ -4410,12 +4520,14 @@ fn install_vi_present_hook(
 }
 
 fn finish_session_log_on_error(
-    session_log: &mut Option<SessionLogWriter>,
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
     category: &str,
     err_msg: &str,
     verify_mismatches: u64,
 ) {
-    if let Some(writer) = session_log.as_mut() {
+    if let Some(log_arc) = session_log
+        && let Ok(mut writer) = log_arc.lock()
+    {
         let _ = writer.record_critical_error(category, err_msg);
         // `HealthSummary::default()` keeps `benchmark_valid: false` and `exit_marker: None`,
         // which `SessionLogWriter::finish` writes as `[Exit] status=unclean`.
@@ -4437,10 +4549,13 @@ struct RunArtifactSummary<'a> {
 
 fn finish_run_session_artifacts(
     args: &RunArgs,
-    mut session_log: Option<SessionLogWriter>,
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
     summary: &RunArtifactSummary<'_>,
 ) -> Result<(), String> {
-    if let Some(writer) = session_log.as_mut() {
+    if let Some(log_arc) = session_log {
+        let mut writer = log_arc
+            .lock()
+            .map_err(|_| String::from("session log mutex poisoned while finishing artifacts"))?;
         for ev in &summary.report.break_events {
             writer.record_critical_error(
                 "svc_break",
@@ -4500,7 +4615,7 @@ fn open_run_session_log(
     selection: viberden_policy::LogSelection,
     build_info: &viberden_build_info::BuildIdentity,
     vk_validation: bool,
-) -> Result<Option<SessionLogWriter>, String> {
+) -> Result<Option<Arc<Mutex<SessionLogWriter>>>, String> {
     if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
         return Ok(None);
     }
@@ -4518,7 +4633,7 @@ fn open_run_session_log(
         build_info.is_benchmark_clean(),
         vk_validation,
     )?;
-    Ok(Some(writer))
+    Ok(Some(Arc::new(Mutex::new(writer))))
 }
 
 struct ActiveControlServer {
@@ -4533,6 +4648,7 @@ fn spawn_run_control_server(
     selection: viberden_policy::LogSelection,
     build_info: &viberden_build_info::BuildIdentity,
     vk_validation: bool,
+    live_log: Option<Arc<Mutex<SessionLogWriter>>>,
 ) -> Result<Option<ActiveControlServer>, String> {
     let Some(pipe_path) = args.log.control_pipe.as_deref() else {
         return Ok(None);
@@ -4544,12 +4660,16 @@ fn spawn_run_control_server(
         build_info.is_benchmark_clean() && !vk_validation && selection.benchmark_valid(),
         Ordering::Release,
     );
-    let ctrl_state = Arc::new(Mutex::new(ControlSessionState::new(
+    live.log_tail_attached
+        .store(live_log.is_some(), Ordering::Release);
+    let mut state = ControlSessionState::new(
         resolved.policies.format_effective_log(),
         args.log.allow_read_mem,
         Arc::clone(&quit),
         Arc::clone(&live),
-    )));
+    );
+    state.live_log = live_log;
+    let ctrl_state = Arc::new(Mutex::new(state));
     let server = ControlServerHandle::spawn(pipe_path, ctrl_state, Arc::clone(&quit))?;
     Ok(Some(ActiveControlServer { server, live, quit }))
 }
@@ -4633,11 +4753,10 @@ fn execute_run_guest_backend(
             }
         }
         CpuBackend::VerifyBase => {
-            let _ = runtime;
             #[cfg(feature = "dynarmic")]
             {
                 match run_with_dual_hosts(dram_bytes, |host_a, host_b| {
-                    execute_verify_dual_cpu_on_hosts(
+                    execute_verify_dual_cpu_on_hosts_with_options(
                         host_a,
                         host_b,
                         image,
@@ -4647,6 +4766,7 @@ fn execute_run_guest_backend(
                         args.argv.as_deref(),
                         args.max_steps.get(),
                         sd_fs,
+                        runtime,
                         |facts| {
                             let cand = create_dynarmic_base_core(facts, CoreExecutionMode::Verify)?;
                             Ok((InterpA64::new(), cand))
@@ -4662,7 +4782,7 @@ fn execute_run_guest_backend(
             }
             #[cfg(not(feature = "dynarmic"))]
             {
-                let _ = sd_display;
+                let _ = (runtime, sd_display);
                 Err((
                     String::from(
                         "`--cpu verify-base` requires building `viberden-cli` with the `dynarmic` feature enabled",
@@ -4693,16 +4813,25 @@ fn run_guest_image(
     let vk_validation = cfg!(debug_assertions)
         || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
     let build_info = crate::replay::build_identity();
-    let mut session_log =
-        open_run_session_log(args, resolved, selection, build_info, vk_validation)?;
-    let control_ctx =
-        match spawn_run_control_server(args, resolved, selection, build_info, vk_validation) {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                finish_session_log_on_error(&mut session_log, "control_server", &err, 0);
-                return Err(err);
-            }
-        };
+    let session_log = open_run_session_log(args, resolved, selection, build_info, vk_validation)?;
+    let control_ctx = match spawn_run_control_server(
+        args,
+        resolved,
+        selection,
+        build_info,
+        vk_validation,
+        args.log
+            .log_file
+            .is_some()
+            .then(|| session_log.clone())
+            .flatten(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            finish_session_log_on_error(session_log.as_ref(), "control_server", &err, 0);
+            return Err(err);
+        }
+    };
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
     let frame_samples = args
         .log
@@ -4732,14 +4861,14 @@ fn run_guest_image(
         ctrl.server.shutdown();
         if let Some(err) = ctrl.server.last_error() {
             let msg = format!("control server error: {err}");
-            finish_session_log_on_error(&mut session_log, "control_server", &msg, 0);
+            finish_session_log_on_error(session_log.as_ref(), "control_server", &msg, 0);
             return Err(msg);
         }
     }
     let (report, gpu_exec_diag, verify_ok) = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
-            finish_session_log_on_error(&mut session_log, "run_error", &err, verify_mismatches);
+            finish_session_log_on_error(session_log.as_ref(), "run_error", &err, verify_mismatches);
             return Err(err);
         }
     };
@@ -4749,7 +4878,7 @@ fn run_guest_image(
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     finish_run_session_artifacts(
         args,
-        session_log,
+        session_log.as_ref(),
         &RunArtifactSummary {
             selection,
             frame_samples: &captured_frames,
@@ -11756,14 +11885,17 @@ mod tests {
                 ..RunLogArgs::default()
             },
         };
-        let mut lo_writer =
-            crate::session_log::SessionLogWriter::create(base_sel, Some(&log_only), None).unwrap();
+        let lo_writer = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(base_sel, Some(&log_only), None).unwrap(),
+        ));
         lo_writer
+            .lock()
+            .unwrap()
             .write_header("VibeRden build=t", "[Policy] effective: d")
             .unwrap();
         super::finish_run_session_artifacts(
             &base_args,
-            Some(lo_writer),
+            Some(&lo_writer),
             &super::RunArtifactSummary {
                 selection: base_sel,
                 frame_samples: &[],
@@ -11779,11 +11911,12 @@ mod tests {
         assert!(lo_txt.contains("elapsed_ms=1500.000"));
         assert!(lo_txt.contains("[Exit] status=unclean"));
 
-        let csv_writer =
-            crate::session_log::SessionLogWriter::create(base_sel, None, Some(&csv_only)).unwrap();
+        let csv_writer = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(base_sel, None, Some(&csv_only)).unwrap(),
+        ));
         super::finish_run_session_artifacts(
             &base_args,
-            Some(csv_writer),
+            Some(&csv_writer),
             &super::RunArtifactSummary {
                 selection: base_sel,
                 frame_samples: &[crate::session_log::FrametimeSample {
@@ -11807,10 +11940,10 @@ mod tests {
 
         // Verify `finish_session_log_on_error` preserves non-zero `verify_mismatches`.
         let div_log = tmp.0.join("div.log");
-        let mut div_writer = Some(
+        let div_writer = Some(std::sync::Arc::new(std::sync::Mutex::new(
             crate::session_log::SessionLogWriter::create(ok_sel, Some(&div_log), None).unwrap(),
-        );
-        super::finish_session_log_on_error(&mut div_writer, "verify", "diverged", 2);
+        )));
+        super::finish_session_log_on_error(div_writer.as_ref(), "verify", "diverged", 2);
         let div_txt = fs::read_to_string(&div_log).unwrap();
         assert!(div_txt.contains("verify_mismatches=2 benchmark_valid=false"));
         assert!(div_txt.contains("[Exit] status=unclean"));
@@ -11877,10 +12010,16 @@ mod tests {
                     ..RunLogArgs::default()
                 },
             };
-            let mut active =
-                super::spawn_run_control_server(&ctrl_args, &resolved_ctrl, sel, build, vk_val)
-                    .unwrap()
-                    .expect("active control server");
+            let mut active = super::spawn_run_control_server(
+                &ctrl_args,
+                &resolved_ctrl,
+                sel,
+                build,
+                vk_val,
+                None,
+            )
+            .unwrap()
+            .expect("active control server");
             assert_eq!(
                 active.live.benchmark_valid.load(Ordering::Acquire),
                 expected_valid
@@ -12171,6 +12310,24 @@ mod tests {
                 resp2.contains("\"code\":\"not_implemented\""),
                 "resp2={resp2}"
             );
+
+            // Detached `log_tail` (no `--log-file`) and `gaps` must fail closed (`not_implemented`).
+            for (req_id, method_req) in [
+                (
+                    21_u64,
+                    "{\"id\":21,\"method\":\"log_tail\",\"params\":{\"lines\":4}}",
+                ),
+                (22_u64, "{\"id\":22,\"method\":\"gaps\"}"),
+            ] {
+                writeln!(f, "{method_req}").unwrap();
+                f.flush().unwrap();
+                let mut rline = String::new();
+                r.read_line(&mut rline).unwrap();
+                assert!(
+                    rline.contains("\"code\":\"not_implemented\""),
+                    "req_id={req_id} rline={rline}"
+                );
+            }
         }
 
         // Connect #2 (reconnect): query `status` again, then send `quit`!
@@ -12205,5 +12362,280 @@ mod tests {
             "out={}",
             out.text
         );
+    }
+
+    #[test]
+    fn e2e_control_pipe_live_svc_break_and_gpu_error_before_exit() {
+        // `svcBreak` NRO updates `live.svc_breaks == 1` and flips `live.benchmark_valid = false`.
+        let break_code: [u32; 4] = [
+            0xD2B0_0000, // movz x0, #0x8000, lsl #16
+            0xD280_0001, // movz x1, #0
+            0xD280_0002, // movz x2, #0
+            0xD400_04C1, // svc #0x26 (svcBreak)
+        ];
+        let (break_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &break_code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5B; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let live_brk = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        live_brk.benchmark_valid.store(true, Ordering::Release);
+        let quit_brk = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rep, _) = run_with_single_host(super::DEFAULT_CLI_DRAM_BYTES, |host| {
+            super::execute_single_cpu_on_host_with_control(
+                host,
+                &GuestImage::Nro(&break_nro),
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &policies,
+                None,
+                100,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_brk, &quit_brk)),
+                    frame_samples: None,
+                    run_started: std::time::Instant::now(),
+                },
+                |_facts| Ok(InterpA64::new()),
+            )
+        })
+        .unwrap();
+        assert!(matches!(rep.stop_reason, StopReason::GuestBreak(_)));
+        assert_eq!(live_brk.svc_breaks.load(Ordering::Relaxed), 1);
+        assert!(!live_brk.benchmark_valid.load(Ordering::Acquire));
+
+        // Live GPU error propagation into `LiveControlMetrics` on rejected `submit_gpfifo`.
+        let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        live.benchmark_valid.store(true, Ordering::Release);
+        let mut backend = super::CliMaxwellGpuBackend::new_with_options(
+            vec![std::sync::Arc::clone(&host)],
+            policies,
+            false,
+            None,
+            Some(std::sync::Arc::clone(&live)),
+        )
+        .unwrap();
+        let as_view = viberden_hos::services::nvdrv::OwnedNvGpuAsView::unbound();
+        let mut syncpoints = viberden_hos::services::nvdrv::SyncpointTable::new();
+        let bad_entry = 0x0000_0000_0001_0000_u64 | (4_u64 << 42);
+        let res = viberden_hos::services::nvdrv::NvGpuChannelBackend::submit_gpfifo(
+            &mut backend,
+            1,
+            &[bad_entry],
+            &as_view,
+            &mut syncpoints,
+            0,
+        );
+        assert_ne!(res, viberden_hos::services::nvdrv::NvResult::Success);
+        assert_eq!(live.gpu_device_errors.load(Ordering::Relaxed), 1);
+        assert!(!live.benchmark_valid.load(Ordering::Acquire));
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn verify_base_propagates_runtime_options_live_metrics_and_quit() {
+        // Loop NRO (`nop; b -4`): dual InterpA64 verify-base honors `quit` and updates live `steps`.
+        let loop_code: [u32; 2] = [0xD503_201F, 0x17FF_FFFF];
+        let (loop_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &loop_code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5C; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quit_trigger = std::sync::Arc::clone(&quit);
+        let live_poll = std::sync::Arc::clone(&live);
+        let killer = std::thread::spawn(move || {
+            for _ in 0..200_usize {
+                if live_poll.steps.load(Ordering::Relaxed) >= 4 {
+                    quit_trigger.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            quit_trigger.store(true, Ordering::Release);
+        });
+        let policies = PolicySet::resolve(&[], None).effective;
+        let (outcome, gpu_diag) =
+            super::run_with_dual_hosts(super::DEFAULT_CLI_DRAM_BYTES, |host_a, host_b| {
+                super::execute_verify_dual_cpu_on_hosts_with_options(
+                    host_a,
+                    host_b,
+                    &GuestImage::Nro(&loop_nro),
+                    Platform::Switch1,
+                    DramLayout::Gb4,
+                    &policies,
+                    None,
+                    1_000_000,
+                    Box::new(MemorySdFs::new()),
+                    super::SingleCpuRuntimeOptions {
+                        vk_validation: false,
+                        failed_shader_dump_dir: None,
+                        control: Some((&live, &quit)),
+                        frame_samples: None,
+                        run_started: std::time::Instant::now(),
+                    },
+                    |_facts| Ok((InterpA64::new(), InterpA64::new())),
+                )
+            })
+            .unwrap();
+        killer.join().unwrap();
+        assert!(!gpu_diag.vk_validation);
+        match outcome {
+            VerifyOutcome::Matched(rep) => {
+                assert_eq!(rep.stop_reason, StopReason::QuitRequested);
+                assert!(rep.total_steps >= 4);
+            }
+            VerifyOutcome::Diverged(div) => panic!("unexpected divergence: {div:?}"),
+        }
+        assert!(live.steps.load(Ordering::Relaxed) >= 4);
+
+        // Faulting NRO updates `unmapped_faults` in both single-CPU and verify-base paths.
+        let fault_code: [u32; 2] = [0xD280_0000, 0xF940_0000]; // mov x0,#0; ldr x0,[x0]
+        let (fault_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &fault_code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5D; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let live_f1 = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        live_f1.benchmark_valid.store(true, Ordering::Release);
+        let quit_f1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = run_with_single_host(super::DEFAULT_CLI_DRAM_BYTES, |host| {
+            super::execute_single_cpu_on_host_with_control(
+                host,
+                &GuestImage::Nro(&fault_nro),
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &policies,
+                None,
+                100,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_f1, &quit_f1)),
+                    frame_samples: None,
+                    run_started: std::time::Instant::now(),
+                },
+                |_facts| Ok(InterpA64::new()),
+            )
+        })
+        .unwrap();
+        assert_eq!(live_f1.unmapped_faults.load(Ordering::Relaxed), 1);
+        assert!(!live_f1.benchmark_valid.load(Ordering::Acquire));
+
+        let live_f2 = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        live_f2.benchmark_valid.store(true, Ordering::Release);
+        let quit_f2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = super::run_with_dual_hosts(super::DEFAULT_CLI_DRAM_BYTES, |host_a, host_b| {
+            super::execute_verify_dual_cpu_on_hosts_with_options(
+                host_a,
+                host_b,
+                &GuestImage::Nro(&fault_nro),
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &policies,
+                None,
+                100,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_f2, &quit_f2)),
+                    frame_samples: None,
+                    run_started: std::time::Instant::now(),
+                },
+                |_facts| Ok((InterpA64::new(), InterpA64::new())),
+            )
+        })
+        .unwrap();
+        assert_eq!(live_f2.unmapped_faults.load(Ordering::Relaxed), 1);
+        assert!(!live_f2.benchmark_valid.load(Ordering::Acquire));
+    }
+
+    #[cfg(all(windows, feature = "dynarmic"))]
+    #[test]
+    fn e2e_verify_base_control_pipe_quit_halts_looping_guest() {
+        use std::fs::OpenOptions;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::time::Duration;
+
+        let loop_code: [u32; 2] = [0xD503_201F, 0x17FF_FFFF];
+        let (loop_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &loop_code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5E; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let dir = RunTempDir::new("w16d2_verify_ctrl");
+        let nro_path = dir.0.join("loop.nro");
+        fs::write(&nro_path, &loop_nro).unwrap();
+        let pipe_name = format!(r"\\.\pipe\viberden-e2e-verify-{}", std::process::id());
+        let run_args = RunArgs {
+            target: RunTarget::Nro(nro_path),
+            cpu: Some(CpuBackend::VerifyBase),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(5_000_000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                control_pipe: Some(PathBuf::from(&pipe_name)),
+                ..RunLogArgs::default()
+            },
+        };
+        let h = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
+        let mut client = None;
+        for _ in 0..80_usize {
+            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                client = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let mut f = client.expect("verify-base control pipe ready");
+        let mut r = BufReader::new(f.try_clone().unwrap());
+        let mut resp = String::new();
+        for _ in 0..150_usize {
+            resp.clear();
+            writeln!(f, "{{\"id\":1,\"method\":\"status\"}}").unwrap();
+            f.flush().unwrap();
+            r.read_line(&mut resp).unwrap();
+            if !resp.contains("\"steps\":0,") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!resp.contains("\"steps\":0,"), "resp={resp}");
+        writeln!(f, "{{\"id\":2,\"method\":\"quit\"}}").unwrap();
+        f.flush().unwrap();
+        let mut qresp = String::new();
+        r.read_line(&mut qresp).unwrap();
+        assert!(qresp.contains("\"quit_requested\":true"), "qresp={qresp}");
+        drop(r);
+        drop(f);
+        let out = h.join().unwrap().unwrap();
+        assert!(out.text.contains("stop_reason: quit_requested"));
     }
 }

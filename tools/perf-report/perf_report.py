@@ -285,6 +285,8 @@ class PerfMetrics:
     health: Dict[str, int]
     shaders: Dict[str, float]
     benchmark_valid: bool
+    session_healthy: bool
+    has_perf_samples: bool
     benchmark_clean: bool
     dirty_tree: bool
     disqualifiers: List[str]
@@ -294,11 +296,10 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
     frametimes = [s.frametime_ms for s in data.samples]
     if frametimes:
         frame_count = len(frametimes)
-        if len(data.samples) >= 2:
-            span = data.samples[-1].timestamp_s - data.samples[0].timestamp_s
-            duration_s = span if span > 0.0 else (sum(frametimes) / 1000.0)
-        else:
-            duration_s = sum(frametimes) / 1000.0
+        # Each CSV row records an interval ending at `timestamp_s` with length `frametime_ms`.
+        # Summing the selected intervals includes the first sample's duration across 1, 2, N,
+        # and `--from`/`--to` slices, keeping `frame_count / duration_s == mean_fps`.
+        duration_s = sum(frametimes) / 1000.0
         mean_ft = sum(frametimes) / frame_count
         mean_fps = 1000.0 / mean_ft if mean_ft > 0.0 else 0.0
 
@@ -387,8 +388,12 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         if val > 0:
             disqualifiers.append(f"{key}={val}")
 
+    has_perf_samples = bool(frametimes) or (mean_ft > 0.0 and mean_fps > 0.0)
     bench_clean = (data.benchmark_clean is True) and (not data.dirty_tree)
-    bench_ok = (data.benchmark_valid is True) and bench_clean and (not disqualifiers)
+    session_healthy = (data.benchmark_valid is True) and bench_clean and (not disqualifiers)
+    if not has_perf_samples:
+        disqualifiers.append("no_perf_samples")
+    bench_ok = session_healthy and has_perf_samples
 
     return PerfMetrics(
         frame_count=frame_count,
@@ -405,6 +410,8 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         health=dict(data.health),
         shaders=dict(sorted(data.shaders.items())),
         benchmark_valid=bench_ok,
+        session_healthy=session_healthy,
+        has_perf_samples=has_perf_samples,
         benchmark_clean=bench_clean,
         dirty_tree=data.dirty_tree,
         disqualifiers=disqualifiers,
@@ -449,7 +456,7 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
             f"Spikes (/min)   : >40ms={metrics.gt40_per_min:.2f}  "
             f">50ms={metrics.gt50_per_min:.2f}  >100ms={metrics.gt100_per_min:.2f}"
         ),
-        f"Benchmark Valid : {valid_str} (clean={str(metrics.benchmark_clean).lower()}, dirty={dirty_str})",
+        f"Benchmark Valid : {valid_str} (session_healthy={str(metrics.session_healthy).lower()}, clean={str(metrics.benchmark_clean).lower()}, dirty={dirty_str})",
     ]
     if metrics.mean_draws is not None or metrics.mean_clears is not None:
         d_txt = f"{metrics.mean_draws:.2f}" if metrics.mean_draws is not None else "n/a"
@@ -541,6 +548,7 @@ def run_self_test() -> int:
             "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 "
             "oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
         )
+        perf_sample_line = "[0.50s] [Perf] fps=60.0 frametime_ms=16.67\n"
         clean_exit = "[2.00s] [Exit] status=clean\n"
 
         # Verify EACH disqualifier fails by default and passes only with --allow-invalid.
@@ -548,6 +556,7 @@ def run_self_test() -> int:
             (
                 "dirty_tag",
                 "[0.00s] build commit=abc1234-dirty benchmark_valid=true benchmark_clean=true\n"
+                + perf_sample_line
                 + full_health_zero
                 + clean_exit,
                 "dirty=true",
@@ -555,6 +564,7 @@ def run_self_test() -> int:
             (
                 "dirty_kv",
                 "[0.00s] build commit=abc1234 dirty=true benchmark_valid=true benchmark_clean=true\n"
+                + perf_sample_line
                 + full_health_zero
                 + clean_exit,
                 "dirty=true",
@@ -562,6 +572,7 @@ def run_self_test() -> int:
             (
                 "bench_clean",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=false\n"
+                + perf_sample_line
                 + full_health_zero
                 + clean_exit,
                 "benchmark_clean=false",
@@ -569,6 +580,7 @@ def run_self_test() -> int:
             (
                 "bench_valid",
                 "[0.00s] build commit=abc1234 benchmark_valid=false benchmark_clean=true\n"
+                + perf_sample_line
                 + full_health_zero
                 + clean_exit,
                 "benchmark_valid=false",
@@ -576,35 +588,40 @@ def run_self_test() -> int:
             (
                 "svc_breaks",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-                "[1.00s] [Health] svc_breaks=1 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+                + perf_sample_line
+                + "[1.00s] [Health] svc_breaks=1 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
                 + clean_exit,
                 "svc_breaks=1",
             ),
             (
                 "unmapped",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-                "[1.00s] [Health] svc_breaks=0 unmapped_faults=1 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+                + perf_sample_line
+                + "[1.00s] [Health] svc_breaks=0 unmapped_faults=1 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
                 + clean_exit,
                 "unmapped_faults=1",
             ),
             (
                 "oom",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=1 gpu_device_errors=0 verify_mismatches=0\n"
+                + perf_sample_line
+                + "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=1 gpu_device_errors=0 verify_mismatches=0\n"
                 + clean_exit,
                 "oom_alloc_failures=1",
             ),
             (
                 "gpu_err",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=1 verify_mismatches=0\n"
+                + perf_sample_line
+                + "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=1 verify_mismatches=0\n"
                 + clean_exit,
                 "gpu_device_errors=1",
             ),
             (
                 "verify_mm",
                 "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=1\n"
+                + perf_sample_line
+                + "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=1\n"
                 + clean_exit,
                 "verify_mismatches=1",
             ),
@@ -656,6 +673,7 @@ def run_self_test() -> int:
         no_exit_log = root / "no_exit.log"
         no_exit_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + perf_sample_line
             + full_health_zero,
             encoding="utf-8",
         )
@@ -668,6 +686,7 @@ def run_self_test() -> int:
         no_health_log = root / "no_health.log"
         no_health_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + perf_sample_line
             + clean_exit,
             encoding="utf-8",
         )
@@ -680,7 +699,8 @@ def run_self_test() -> int:
         incomp_log = root / "incomplete_health.log"
         incomp_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
-            "[1.00s] [Health] svc_breaks=0\n"
+            + perf_sample_line
+            + "[1.00s] [Health] svc_breaks=0\n"
             + clean_exit,
             encoding="utf-8",
         )
@@ -694,6 +714,7 @@ def run_self_test() -> int:
         unclean_log = root / "unclean_exit.log"
         unclean_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + perf_sample_line
             + full_health_zero
             + "[2.00s] [Exit] status=unclean\n",
             encoding="utf-8",
@@ -707,6 +728,7 @@ def run_self_test() -> int:
         no_clean_log = root / "no_clean.log"
         no_clean_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true\n"
+            + perf_sample_line
             + full_health_zero
             + clean_exit,
             encoding="utf-8",
@@ -716,18 +738,153 @@ def run_self_test() -> int:
         assert m_no_clean.benchmark_valid is False
         assert main([str(no_clean_log), "--summary"]) != 0
 
-        # 7. Complete healthy log with [Exit] status=quit_requested + benchmark_valid=true -> passes.
+        # 7. Complete healthy log with [Exit] status=quit_requested + benchmark_valid=true + samples -> passes.
         quit_log = root / "quit_requested.log"
+        quit_csv = root / "quit_requested.frametimes.csv"
         quit_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
             + full_health_zero
             + "[2.00s] [Exit] status=quit_requested\n",
             encoding="utf-8",
         )
+        quit_csv.write_text(
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n1.016,16.0,4,1\n",
+            encoding="utf-8",
+        )
         m_quit = analyze_run(quit_log)
         assert m_quit.disqualifiers == []
+        assert m_quit.session_healthy is True
+        assert m_quit.has_perf_samples is True
         assert m_quit.benchmark_valid is True
         assert main([str(quit_log), "--summary"]) == 0
+
+        # 8. #173 [B1]: Empty --from window on healthy session -> fails with no_perf_samples.
+        empty_win_log = root / "empty_win.log"
+        empty_win_csv = root / "empty_win.frametimes.csv"
+        empty_win_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        empty_win_csv.write_text(
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n"
+            "2.000,16.0,10,2\n"
+            "2.016,16.0,10,2\n",
+            encoding="utf-8",
+        )
+        m_ew = analyze_run(empty_win_log, t_from=10.0)
+        assert m_ew.frame_count == 0
+        assert m_ew.session_healthy is True
+        assert m_ew.has_perf_samples is False
+        assert m_ew.benchmark_valid is False
+        assert m_ew.disqualifiers == ["no_perf_samples"]
+        assert main([str(empty_win_log), "--from", "10", "--summary"]) != 0
+        assert main([str(empty_win_log), "--from", "10", "--summary", "--allow-invalid"]) == 0
+
+        # 9. #173 [B1]: Header-only CSV (0 or 1 present) on healthy session without [Perf] -> fails.
+        hdr_only_log = root / "header_only.log"
+        hdr_only_csv = root / "header_only.frametimes.csv"
+        hdr_only_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        hdr_only_csv.write_text("timestamp_s,frametime_ms,draws_3d,clears_3d\n", encoding="utf-8")
+        m_ho = analyze_run(hdr_only_log)
+        assert m_ho.frame_count == 0
+        assert m_ho.session_healthy is True
+        assert m_ho.has_perf_samples is False
+        assert m_ho.benchmark_valid is False
+        assert m_ho.disqualifiers == ["no_perf_samples"]
+        assert main([str(hdr_only_log), "--summary"]) != 0
+        assert main([str(hdr_only_log), "--summary", "--allow-invalid"]) == 0
+
+        # 10. #173 [B1]: Zero [Perf] fallback without CSV -> fails with no_perf_samples.
+        zero_perf_log = root / "zero_perf.log"
+        zero_perf_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            "[0.50s] [Perf] fps=0.0 frametime_ms=0.0\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        m_zp = analyze_run(zero_perf_log)
+        assert m_zp.session_healthy is True
+        assert m_zp.has_perf_samples is False
+        assert m_zp.benchmark_valid is False
+        assert m_zp.disqualifiers == ["no_perf_samples"]
+        assert main([str(zero_perf_log), "--summary"]) != 0
+
+        # 11. #173 [B2]: Exact spike rate across 1, 2, N intervals and a windowed slice.
+        # 1 interval: 120ms -> 0.120s -> 1 / (0.120/60) = 500.0/m.
+        one_iv_log = root / "one_iv.log"
+        one_iv_csv = root / "one_iv.frametimes.csv"
+        one_iv_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        one_iv_csv.write_text(
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n1.120,120,12,3\n",
+            encoding="utf-8",
+        )
+        m_1 = analyze_run(one_iv_log)
+        assert m_1.frame_count == 1
+        assert abs(m_1.duration_s - 0.120) < 1e-9
+        assert abs(m_1.gt100_per_min - 500.0) < 0.01
+        assert main([str(one_iv_log), "--summary"]) == 0
+
+        # 2 intervals (exact #173 repro): 120ms + 16ms -> 0.136s -> 1 / (0.136/60) = 441.18/m.
+        two_iv_log = root / "two_iv.log"
+        two_iv_csv = root / "two_iv.frametimes.csv"
+        two_iv_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        two_iv_csv.write_text(
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n"
+            "1.120,120,12,3\n"
+            "1.136,16,8,1\n",
+            encoding="utf-8",
+        )
+        m_2 = analyze_run(two_iv_log)
+        assert m_2.frame_count == 2
+        assert abs(m_2.duration_s - 0.136) < 1e-9
+        assert abs(m_2.gt100_per_min - (60.0 / 0.136)) < 0.01
+        assert main([str(two_iv_log), "--summary"]) == 0
+
+        # N=10 contiguous intervals (1x120ms + 9x16ms = 0.264s) and 3-interval slice (0.152s).
+        n_iv_log = root / "n_iv.log"
+        n_iv_csv = root / "n_iv.frametimes.csv"
+        n_iv_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        n_rows = ["timestamp_s,frametime_ms,draws_3d,clears_3d"]
+        t_cur = 1.000
+        for idx in range(10):
+            ft = 120.0 if idx == 3 else 16.0
+            t_cur += ft / 1000.0
+            n_rows.append(f"{t_cur:.3f},{ft:.1f},10,2")
+        n_iv_csv.write_text("\n".join(n_rows) + "\n", encoding="utf-8")
+        m_n = analyze_run(n_iv_log)
+        assert m_n.frame_count == 10
+        assert abs(m_n.duration_s - 0.264) < 1e-9
+        assert abs(m_n.gt100_per_min - (60.0 / 0.264)) < 0.01
+        assert abs(m_n.mean_fps - (10.0 / 0.264)) < 1e-6
+
+        # Slice selecting idx 3, 4, 5 (timestamps 1.168, 1.184, 1.200 -> 120 + 16 + 16 = 0.152s).
+        m_slice = analyze_run(n_iv_log, t_from=1.160, t_to=1.205)
+        assert m_slice.frame_count == 3
+        assert abs(m_slice.duration_s - 0.152) < 1e-9
+        assert abs(m_slice.gt100_per_min - (60.0 / 0.152)) < 0.01
 
     print("perf_report.py --self-test: OK (all assertions passed)")
     return 0

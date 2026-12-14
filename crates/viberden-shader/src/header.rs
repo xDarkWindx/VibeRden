@@ -52,6 +52,10 @@ pub struct MaxwellHeader {
     pub kills_pixels: bool,
     pub does_global_store: bool,
     pub sass_version: u8,
+    /// `common0[26]`: shader executes global/local/shared load or store instructions (`Vibeden program_header.h:42`).
+    pub does_load_or_store: bool,
+    /// `common0[27]`: shader executes FP64 instructions (`Vibeden program_header.h:43`).
+    pub does_fp64: bool,
     pub local_memory_size: u64,
     pub local_memory_crs_size: u32,
     /// VTG input position mask (`[7:4]` of `imap_systemb`) or PS position mask.
@@ -176,6 +180,8 @@ impl MaxwellHeader {
         let kills_pixels = ((common0 >> 15) & 1) != 0;
         let does_global_store = ((common0 >> 16) & 1) != 0;
         let sass_version = u8::try_from((common0 >> 17) & 0x0F).unwrap_or(0);
+        let does_load_or_store = ((common0 >> 26) & 1) != 0;
+        let does_fp64 = ((common0 >> 27) & 1) != 0;
 
         let low = u64::from(common1 & 0x00FF_FFFF);
         let high = u64::from(common2 & 0x00FF_FFFF);
@@ -235,6 +241,8 @@ impl MaxwellHeader {
             kills_pixels,
             does_global_store,
             sass_version,
+            does_load_or_store,
+            does_fp64,
             local_memory_size,
             local_memory_crs_size,
             imap_position_mask,
@@ -378,6 +386,8 @@ mod tests {
         assert!(!hdr.mrt_enable);
         assert!(!hdr.kills_pixels);
         assert!(!hdr.does_global_store);
+        assert!(!hdr.does_load_or_store);
+        assert!(!hdr.does_fp64);
         assert_eq!(hdr.sass_version, 1);
         assert_eq!(hdr.local_memory_size, 0x100 | (0x2u64 << 24));
         assert_eq!(hdr.local_memory_crs_size, 0x40);
@@ -494,5 +504,18 @@ mod tests {
         assert_eq!(ps.ps_render_target_mask(1), 0xF);
         assert!(ps.ps_omap_sample_mask);
         assert!(ps.ps_omap_depth);
+
+        // Isolate common0[26] (does_load_or_store) and common0[27] (does_fp64).
+        let mut ls_raw = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let base_c0 = u32::from_le_bytes(ls_raw[0..4].try_into().unwrap());
+        ls_raw[0..4].copy_from_slice(&(base_c0 | (1u32 << 26)).to_le_bytes());
+        let ls_hdr = MaxwellHeader::parse(&ls_raw).unwrap();
+        assert!(ls_hdr.does_load_or_store);
+        assert!(!ls_hdr.does_fp64);
+
+        ls_raw[0..4].copy_from_slice(&(base_c0 | (1u32 << 27)).to_le_bytes());
+        let fp64_hdr = MaxwellHeader::parse(&ls_raw).unwrap();
+        assert!(!fp64_hdr.does_load_or_store);
+        assert!(fp64_hdr.does_fp64);
     }
 }

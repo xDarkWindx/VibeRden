@@ -5,22 +5,23 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Stroke, Visuals};
 use viberden_theme::{
-    GuiSettings, ResolvedLibrary, ResolvedOverlay, ResolvedUi, ThemeCatalog, resolve_library,
-    resolve_overlay, resolve_ui,
+    GuiSettings, KeyAction, ResolvedLibrary, ResolvedOverlay, ResolvedUi, ThemeCatalog,
+    resolve_library, resolve_overlay, resolve_ui,
 };
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
 use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, PlaylistSort, show_emuamp_view};
+use crate::gamepad::{
+    GamepadPoller, format_input_source_label, merge_controller_inputs, sample_keyboard_input,
+};
 use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
 use crate::runner::{
-    BTN_A, BTN_B, BTN_DOWN, BTN_L, BTN_LEFT, BTN_MINUS, BTN_PLUS, BTN_R, BTN_RIGHT, BTN_UP, BTN_X,
-    BTN_Y, BTN_ZL, BTN_ZR, CliRunner, ControllerInputState, load_settings_from, save_settings_to,
-    settings_file_path,
+    CliRunner, ControllerInputState, load_settings_from, save_settings_to, settings_file_path,
 };
 use crate::settings_ui::{
-    SettingsTab, show_settings_window, sync_linked_layers, ui_palette_choices,
+    ControlsPreviewState, SettingsTab, show_settings_window, sync_linked_layers, ui_palette_choices,
 };
 use crate::standard_view::{StandardCommand, show_standard_view};
 
@@ -34,6 +35,10 @@ pub(crate) struct VibeRdenApp {
     selected_idx: Option<usize>,
     search: String,
     runner: CliRunner,
+    gamepad: GamepadPoller,
+    connected_gamepad_slot: Option<u8>,
+    live_input: ControllerInputState,
+    remapping_action: Option<KeyAction>,
     live_texture: Option<(egui::TextureHandle, [usize; 2])>,
     show_console_log: bool,
     emuamp_panels: EmuAmpPanelState,
@@ -95,6 +100,10 @@ impl VibeRdenApp {
             selected_idx: None,
             search: String::new(),
             runner: CliRunner::default(),
+            gamepad: GamepadPoller::new(),
+            connected_gamepad_slot: None,
+            live_input: ControllerInputState::default(),
+            remapping_action: None,
             live_texture: None,
             show_console_log: false,
             emuamp_panels: EmuAmpPanelState::default(),
@@ -356,10 +365,7 @@ impl VibeRdenApp {
             });
         (ui_res, lib_res, ov_res)
     }
-}
-
-impl eframe::App for VibeRdenApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn poll_live_input_and_video(&mut self, ctx: &egui::Context) -> String {
         self.runner.poll();
         if let Some(frame) = self.runner.take_latest_frame() {
             let size = [frame.width, frame.height];
@@ -373,15 +379,32 @@ impl eframe::App for VibeRdenApp {
                 self.live_texture = Some((handle, size));
             }
         }
+        let gp_poll = self.gamepad.poll(&self.settings);
+        self.connected_gamepad_slot = gp_poll.connected_slot;
+        let allow_kb = self.remapping_action.is_none()
+            && !ctx.wants_keyboard_input()
+            && (!self.runner.is_running() || !self.show_console_log);
+        let kb_state = if allow_kb {
+            sample_keyboard_input(ctx, &self.settings)
+        } else {
+            ControllerInputState::default()
+        };
+        let merged_input = merge_controller_inputs(gp_poll.state, kb_state);
+        self.live_input = merged_input;
+
         if self.runner.is_running() {
-            let input = if !self.show_console_log && !ctx.wants_keyboard_input() {
-                sample_keyboard_hid_input(ctx)
-            } else {
-                ControllerInputState::default()
-            };
-            self.runner.send_input_if_changed(input);
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            self.runner.send_input_if_changed(merged_input);
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.settings_open && self.settings_tab == SettingsTab::Controls {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
+        format_input_source_label(self.connected_gamepad_slot, &self.live_input)
+    }
+}
+
+impl eframe::App for VibeRdenApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let input_label = self.poll_live_input_and_video(ctx);
         let telemetry = self.runner.telemetry();
 
         let screen = ctx.screen_rect();
@@ -408,6 +431,7 @@ impl eframe::App for VibeRdenApp {
                 &mut self.search,
                 &self.runner,
                 &telemetry,
+                &input_label,
                 self.live_texture.as_ref(),
                 &mut self.show_console_log,
                 self.status_banner.as_deref(),
@@ -449,6 +473,7 @@ impl eframe::App for VibeRdenApp {
                 &mut self.search,
                 &self.runner,
                 &telemetry,
+                &input_label,
                 self.live_texture.as_ref(),
                 &mut self.show_console_log,
                 self.status_banner.as_deref(),
@@ -492,6 +517,11 @@ impl eframe::App for VibeRdenApp {
             &mut self.settings,
             &self.catalog,
             &self.diagnostics,
+            ControlsPreviewState {
+                connected_slot: self.connected_gamepad_slot,
+                live_input: self.live_input,
+            },
+            &mut self.remapping_action,
         );
         if cfg_act.save_settings {
             self.persist_settings();
@@ -558,41 +588,6 @@ fn apply_egui_visuals(ctx: &egui::Context, ui_res: &ResolvedUi) {
 const fn next_wrapping_index(current: usize, len: usize) -> usize {
     let next = current.saturating_add(1);
     if next < len { next } else { 0 }
-}
-
-fn sample_keyboard_hid_input(ctx: &egui::Context) -> ControllerInputState {
-    const BINDINGS: &[(egui::Key, u64)] = &[
-        (egui::Key::ArrowUp, BTN_UP),
-        (egui::Key::W, BTN_UP),
-        (egui::Key::ArrowDown, BTN_DOWN),
-        (egui::Key::ArrowLeft, BTN_LEFT),
-        (egui::Key::ArrowRight, BTN_RIGHT),
-        (egui::Key::D, BTN_RIGHT),
-        (egui::Key::Z, BTN_A),
-        (egui::Key::Enter, BTN_A),
-        (egui::Key::X, BTN_B),
-        (egui::Key::Backspace, BTN_B),
-        (egui::Key::A, BTN_X),
-        (egui::Key::S, BTN_Y),
-        (egui::Key::Q, BTN_L),
-        (egui::Key::E, BTN_R),
-        (egui::Key::Num1, BTN_ZL),
-        (egui::Key::Num3, BTN_ZR),
-        (egui::Key::Space, BTN_PLUS),
-        (egui::Key::Tab, BTN_MINUS),
-    ];
-    ctx.input(|inp| {
-        let mut buttons = 0u64;
-        for &(key, mask) in BINDINGS {
-            if inp.key_down(key) {
-                buttons |= mask;
-            }
-        }
-        ControllerInputState {
-            buttons,
-            ..ControllerInputState::default()
-        }
-    })
 }
 
 fn f32_to_u16_clamped(val: f32) -> u16 {

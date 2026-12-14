@@ -14,7 +14,7 @@ use crate::nine_slice::{
     paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
 };
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry, format_active_buttons};
+use crate::runner::{CliRunner, LiveTelemetry};
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,7 @@ pub(crate) fn show_emuamp_view(
     search: &mut String,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    input_label: &str,
     live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
     show_console_log: &mut bool,
     status_banner: Option<&str>,
@@ -170,6 +171,7 @@ pub(crate) fn show_emuamp_view(
                     panel_state,
                     runner,
                     telemetry,
+                    input_label,
                     log_badge.as_deref(),
                     &mut actions,
                 );
@@ -197,6 +199,7 @@ pub(crate) fn show_emuamp_view(
                 search,
                 runner,
                 telemetry,
+                input_label,
                 live_texture,
                 show_console_log,
                 status_banner,
@@ -220,6 +223,7 @@ fn render_top_strip(
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    input_label: &str,
     log_badge: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
@@ -255,6 +259,7 @@ fn render_top_strip(
             panel_state,
             runner,
             telemetry,
+            input_label,
             log_badge,
         );
     } else if panel_state.controls != PanelVisibility::Closed {
@@ -270,6 +275,7 @@ fn render_top_strip(
             panel_state,
             runner,
             telemetry,
+            input_label,
             log_badge,
         );
     }
@@ -393,6 +399,7 @@ fn render_monitor_panel(
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    input_label: &str,
     log_badge: Option<&str>,
 ) {
     let Some(node) = ui_res.find_node("monitor") else {
@@ -477,12 +484,7 @@ fn render_monitor_panel(
             .unwrap_or("SHADERS: READY");
         let shd_w = 148.0;
         let in_w = (ui.available_width() - shd_w - 4.0).max(80.0);
-        let active_btns = runner.active_input_buttons();
-        let input_text = if active_btns != 0 {
-            format!("INPUT: Teclado [{}]", format_active_buttons(active_btns))
-        } else {
-            String::from("INPUT: Teclado")
-        };
+        let input_text = format!("INPUT: {input_label}");
         paint_lcd_box(
             ui,
             Vec2::new(in_w, row_h),
@@ -523,6 +525,7 @@ fn render_screen_panel(
     search: &mut String,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    input_label: &str,
     live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
     show_console_log: &mut bool,
     status_banner: Option<&str>,
@@ -548,6 +551,7 @@ fn render_screen_panel(
             &mut child_ui,
             runner,
             telemetry,
+            input_label,
             live_texture,
             show_console_log,
             palette.text,
@@ -969,6 +973,7 @@ fn render_emuamp_running_screen(
     ui: &mut egui::Ui,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    input_label: &str,
     live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
     show_console_log: &mut bool,
     text_col: Color32,
@@ -1006,17 +1011,9 @@ fn render_emuamp_running_screen(
             }
         });
     });
-    let active_btns = runner.active_input_buttons();
-    let hint = if active_btns != 0 {
-        format!(
-            "INPUT: Teclado [{}]  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Espaço: +",
-            format_active_buttons(active_btns)
-        )
-    } else {
-        String::from(
-            "INPUT: Teclado  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Q/E: L/R • Espaço: +",
-        )
-    };
+    let hint = format!(
+        "INPUT: {input_label}  •  WASD: LS • Setas: D-Pad • Z/Enter: A • X: B • C/V: X/Y • Espaço: +"
+    );
     ui.label(
         RichText::new(hint)
             .size(11.0)

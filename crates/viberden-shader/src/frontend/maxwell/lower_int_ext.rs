@@ -962,35 +962,40 @@ mod tests {
             .iter()
             .find_map(|(id, i)| matches!(i, Inst::IMul(_, _)).then_some(*id))
             .expect("IMul for 64-bit borrow");
-        let cmp_id = cr
+        let (cmp_id, zero_id) = cr
             .iter()
-            .find_map(|(id, i)| {
-                matches!(
-                    i,
-                    Inst::CmpU32 {
-                        op: CmpOp::Ne,
-                        signed: false,
-                        lhs,
-                        ..
-                    } if *lhs == lo_id
-                )
-                .then_some(*id)
+            .find_map(|(id, i)| match *i {
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: false,
+                    lhs,
+                    rhs,
+                } if lhs == lo_id => Some((*id, rhs)),
+                _ => None,
             })
             .expect("CmpU32 Ne on lo32");
-        let borrow_id = cr
+        assert!(
+            cr.iter()
+                .any(|(id, i)| *id == zero_id && *i == Inst::ConstU32(0)),
+            "CmpU32 Ne must compare lo32 against ConstU32(0)"
+        );
+        let (borrow_id, one_id) = cr
             .iter()
-            .find_map(|(id, i)| {
-                matches!(
-                    i,
-                    Inst::Select {
-                        cond,
-                        ty: IrType::U32,
-                        ..
-                    } if *cond == cmp_id
-                )
-                .then_some(*id)
+            .find_map(|(id, i)| match *i {
+                Inst::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                    ty: IrType::U32,
+                } if cond == cmp_id && if_false == zero_id => Some((*id, if_true)),
+                _ => None,
             })
-            .expect("Select borrow");
+            .expect("Select borrow with if_false == zero");
+        assert!(
+            cr.iter()
+                .any(|(id, i)| *id == one_id && *i == Inst::ConstU32(1)),
+            "Select borrow must use ConstU32(1) for if_true"
+        );
         let isubs: Vec<(ValueId, ValueId, ValueId)> = cr
             .iter()
             .filter_map(|(id, i)| match *i {
@@ -999,10 +1004,10 @@ mod tests {
             })
             .collect();
         assert_eq!(isubs.len(), 2);
+        assert_eq!(isubs[0].1, zero_id);
         assert_eq!(isubs[0].2, hi_id);
         assert_eq!(isubs[1].1, isubs[0].0);
         assert_eq!(isubs[1].2, borrow_id);
-        assert!(cr.iter().any(|(_, i)| *i == Inst::ConstU32(1)));
 
         // IMAD_rc hi U32.U32 + neg_c -> LoadCbuf (src_c) + UMulHi + 1 ISub + IAdd (no IMul borrow).
         let imad_rc = (0x5200u64 << 48)

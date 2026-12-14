@@ -3365,15 +3365,7 @@ mod tests {
         let red_stencil_0 = 0xebf9_0000_0007_0002u64;
         let red_stencil_4 = 0xebf9_0000_4007_0002u64;
 
-        for word in [
-            ldg,
-            stg_ok,
-            stg_bad_sz,
-            atom,
-            atom_cas,
-            red_stencil_0,
-            red_stencil_4,
-        ] {
+        for word in [ldg, stg_ok, atom, atom_cas, red_stencil_0, red_stencil_4] {
             assert!(
                 matches!(
                     lower_maxwell(&fs_hdr, &pack_bundles(&[word, exit_pt()]), &cfg),
@@ -3382,6 +3374,13 @@ mod tests {
                 "word 0x{word:016x} must fail closed with UnsupportedFeature"
             );
         }
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[stg_bad_sz, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "invalid STG store size encoding",
+                ..
+            })
+        ));
 
         // Extended TEXS modes (2D.LZ, 2D.DC, 3D, CUBE, F16) fail closed with UnsupportedFeature.
         for bad_texs in [

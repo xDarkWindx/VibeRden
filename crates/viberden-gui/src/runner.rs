@@ -511,11 +511,12 @@ fn spawn_frame_receiver(
             *slot = Some(write_half);
         }
         let mut hdr_buf = [0u8; VRFR_HEADER_SIZE];
+        let mut last_frame_at: Option<Instant> = None;
         loop {
             if stream.read_exact(&mut hdr_buf).is_err() {
                 break;
             }
-            let Some((width, height, frame_num, fps_x10, ft_us, draws_3d, clears_3d)) =
+            let Some((width, height, frame_num, _steps, draws_3d, clears_3d)) =
                 decode_vrfr_header(&hdr_buf)
             else {
                 break;
@@ -528,11 +529,11 @@ fn spawn_frame_receiver(
             if stream.read_exact(&mut rgba).is_err() {
                 break;
             }
-            let fps =
-                f32::from(u16::try_from(fps_x10.min(u32::from(u16::MAX))).unwrap_or(0)) / 10.0;
-            let frametime_ms =
-                f32::from(u16::try_from((ft_us / 100).min(u32::from(u16::MAX))).unwrap_or(0))
-                    / 10.0;
+            let now = Instant::now();
+            let (fps, frametime_ms) = last_frame_at.map_or((0.0, 0.0), |prev| {
+                compute_frame_timing(now.saturating_duration_since(prev).as_secs_f32())
+            });
+            last_frame_at = Some(now);
             if let Ok(mut slot) = latest_frame.lock() {
                 *slot = Some(LiveVideoFrame {
                     width,
@@ -563,9 +564,19 @@ fn spawn_frame_receiver(
     });
 }
 
+fn compute_frame_timing(elapsed_secs: f32) -> (f32, f32) {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let clamped_secs = elapsed_secs.clamp(0.000_1, 10.0);
+    let fps = (1.0 / clamped_secs).min(999.9);
+    let frametime_ms = clamped_secs * 1000.0;
+    (fps, frametime_ms)
+}
+
 fn decode_vrfr_header(
     bytes: &[u8; VRFR_HEADER_SIZE],
-) -> Option<(usize, usize, u64, u32, u32, u32, u32)> {
+) -> Option<(usize, usize, u64, u64, u32, u32)> {
     if bytes.get(0..4) != Some(VRFR_MAGIC.as_slice()) {
         return None;
     }
@@ -575,13 +586,10 @@ fn decode_vrfr_header(
         return None;
     }
     let frame_num = read_le_u64(bytes, 12)?;
-    let fps_x10 = read_le_u32(bytes, 20)?;
-    let ft_us = read_le_u32(bytes, 24)?;
+    let steps = read_le_u64(bytes, 20)?;
     let draws_3d = read_le_u32(bytes, 28)?;
     let clears_3d = read_le_u32(bytes, 32)?;
-    Some((
-        width, height, frame_num, fps_x10, ft_us, draws_3d, clears_3d,
-    ))
+    Some((width, height, frame_num, steps, draws_3d, clears_3d))
 }
 
 fn copy_bytes(dst: &mut [u8], off: usize, src: &[u8]) {
@@ -769,6 +777,9 @@ pub(crate) fn build_cli_run_args(
     if let Some(addr) = extras.frame_tcp {
         args.push(OsString::from("--frame-tcp"));
         args.push(OsString::from(addr.to_string()));
+        // GUI owns native XInput + remappable keyboard and streams authoritative VRIN over TCP.
+        args.push(OsString::from("--gamepad"));
+        args.push(OsString::from("off"));
     }
     if let Some(ref log_file) = extras.log_file {
         args.push(OsString::from("--log-file"));
@@ -903,6 +914,8 @@ mod tests {
                 OsString::from("500000"),
                 OsString::from("--frame-tcp"),
                 OsString::from("127.0.0.1:45678"),
+                OsString::from("--gamepad"),
+                OsString::from("off"),
             ]
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1078,5 +1091,43 @@ mod tests {
             vars,
             vec![(ENV_POLICY_VAR, String::from("memory_layout=6gb"))]
         );
+    }
+
+    #[test]
+    fn vrfr_header_decodes_wave19c_wire_format_and_rejects_invalid() {
+        let mut hdr = [0u8; VRFR_HEADER_SIZE];
+        copy_bytes(&mut hdr, 0, VRFR_MAGIC);
+        copy_bytes(&mut hdr, 4, &1280u32.to_le_bytes());
+        copy_bytes(&mut hdr, 8, &720u32.to_le_bytes());
+        copy_bytes(&mut hdr, 12, &42u64.to_le_bytes());
+        copy_bytes(&mut hdr, 20, &1_500_000u64.to_le_bytes());
+        copy_bytes(&mut hdr, 28, &19u32.to_le_bytes());
+        copy_bytes(&mut hdr, 32, &3u32.to_le_bytes());
+        assert_eq!(
+            decode_vrfr_header(&hdr),
+            Some((1280, 720, 42, 1_500_000, 19, 3))
+        );
+
+        let mut bad_magic = hdr;
+        bad_magic[0] = b'X';
+        assert_eq!(decode_vrfr_header(&bad_magic), None);
+
+        let mut zero_dim = hdr;
+        copy_bytes(&mut zero_dim, 4, &0u32.to_le_bytes());
+        assert_eq!(decode_vrfr_header(&zero_dim), None);
+
+        let mut huge_dim = hdr;
+        copy_bytes(&mut huge_dim, 8, &9999u32.to_le_bytes());
+        assert_eq!(decode_vrfr_header(&huge_dim), None);
+    }
+
+    #[test]
+    fn compute_frame_timing_handles_normal_and_edge_deltas() {
+        let (fps, ms) = compute_frame_timing(1.0 / 60.0);
+        assert!((fps - 60.0).abs() < 0.1);
+        assert!((ms - 16.666_7).abs() < 0.1);
+        assert_eq!(compute_frame_timing(0.0), (0.0, 0.0));
+        assert_eq!(compute_frame_timing(-1.0), (0.0, 0.0));
+        assert_eq!(compute_frame_timing(f32::NAN), (0.0, 0.0));
     }
 }

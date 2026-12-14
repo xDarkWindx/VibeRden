@@ -40,23 +40,28 @@ Atualizado: 2026-12-14 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves
 
 ---
 
-## 2. Critério de saída do andaime Switch 1 (porta para Switch 2)
+## 2. Escopo e marcos da Fase 1 (Switch 1 completo → porta para Switch 2)
 
-O Switch 1 existe **exclusivamente como andaime de bring-up** (oráculo de hardware aberto). Fora
-de escopo nesta fase: A32, desempenho em Switch 1 e compatibilidade ampla de Switch 1.
+O **Switch 1 (64-bit e A32)** é **plataforma de primeira classe** do VibeRden (não apenas andaime):
+a Fase 1 entrega os blocos coerentes completos de Maxwell/GPU, serviços HOS, A32 e `.vrtrace` para
+rodar um catálogo amplo de jogos Switch 1 antes de iniciar a Fase 2 (Switch 2 / NX2) sobre essa
+mesma base compartilhada.
 
 - [x] `GGLinnk/nxdiag` (`nxdiag export`) gerando `report.json` limpo (33.951 B, 7/7 categorias em
       `dynarmic`: `Storage` 14/14 good, `GPU` 9/10 good, `System Info` 19 good; `verify-base`
-      17.233 instruções sem divergência até `InterpA64::UnsupportedInstruction(0x6ebea7de)`).
+      17.233 instruções sem divergência até `InterpA64::UnsupportedInstruction(0x6ebea7de)`, agora
+      decodificada/implementada na Wave 21B).
 - [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
       `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
       (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B / `dynarmic-base`): `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume), `bb3f4cc8` (TCS/PRET/tess/ClipDistance), `e7749e51` (NEON `SQRSHL/UQRSHL/SQDMLAL/SQDMLSL/SQDMULL/SQRSHRN`), `4853bb58` (`SDIV32/0`, SM4 ptr, `SQSHLU`, `FRINT`/`FRSQRTE` IXC, `MRS CNTVCT/DAIF`), `02886061` (`VK_FORMAT_R64_UINT`/`R64_SINT`).*
-- [ ] 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` (Windows + Vulkan).
+- [ ] Blocos coerentes completos de Maxwell/GPU/HOS + suporte **A32** rodando catálogo amplo de
+      jogos Switch 1 com imagem certa em modo `exact` (Windows + Vulkan).
 - [ ] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
       (`replay --record --record-from N` com hashes idênticos).
 
-Fechando os itens acima → **Switch 2 (NX2) vira alvo de primeira classe**: famílias não-gráficas de
-`amberlith-ounce` (NPDM `0x300` + 12 GB + serviços NX2) → Pokopia → Ocarina → FE → Bananza.
+Fechando os itens acima → **Fase 2 (Switch 2 / NX2)** sobre a base madura compartilhada: famílias
+não-gráficas de `amberlith-ounce` (NPDM `0x300` + 12 GB + serviços NX2) → Pokopia → Ocarina → FE →
+Bananza.
 
 ---
 

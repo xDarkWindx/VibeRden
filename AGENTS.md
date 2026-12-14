@@ -37,10 +37,12 @@ atraso desnecessários.
   AMD como porta de dois fabricantes), com crates puros (`#![forbid(unsafe_code)]`), cross-check
   `x86_64-pc-windows-msvc` e replay headless em lavapipe rodando também no Linux/nuvem (corretude,
   nunca medição de velocidade ou validação de driver).
-  - **Fase 1 (andaime Switch 1, 64-bit):** homebrew sintético + 1 jogo 64-bit simples + `.vrtrace`
-    com round-trip. Proibido gastar tempo em A32, desempenho ou catálogo amplo de Switch 1.
-  - **Fase 2 (alvo principal Switch 2 / NX2):** **Pokopia** (`0400A3A01EE4C000`), **Ocarina**
-    (`0400486024DEC000`), **FE** (`04007EF01F8AE000`), **Bananza** (`040074A01BF12000`).
+  - **Fase 1 (Switch 1 — plataforma de primeira classe, 64-bit e A32):** homebrews sintéticos
+    (`nxdiag`, `amberlith`) + blocos coerentes completos de Maxwell/GPU/HOS/A32 para rodar catálogo
+    amplo de jogos Switch 1 + `.vrtrace` com round-trip validado.
+  - **Fase 2 (Switch 2 / NX2 sobre a base madura da Fase 1):** **Pokopia** (`0400A3A01EE4C000`),
+    **Ocarina** (`0400486024DEC000`), **FE** (`04007EF01F8AE000`), **Bananza**
+    (`040074A01BF12000`).
 - **Fontes de referência (somente leitura):**
   - **Primária:** `Vibeden` (`xDarkWindx/Vibeden`). **Proibido ler, buscar ou citar
     `Vibeden/docs/_archive/`** salvo pedido explícito do usuário.

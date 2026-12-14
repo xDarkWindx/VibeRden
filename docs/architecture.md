@@ -13,20 +13,20 @@ mudança estrutural alterar contratos, threads, fronteiras ou donos de estado; h
 | Decisão | Escolha | Evidência / porquê | O que a derrubaria |
 | --- | --- | --- | --- |
 | **Linguagem do núcleo** | **Rust** (workspace multi-crate) | Mesmo compilador na nuvem e no alvo para os crates em Rust puro (`cargo check --target x86_64-pc-windows-msvc` passa a partir do Linux só sem dependência de build C/C++ — ver §2); dono por thread e posse verificados em compilação; crates puros `#![forbid(unsafe_code)]`; elimina divergências de compilação C++/MSVC. | Custo de tradução dos protocolos dos forks C++ travar o bring-up por meses ou inviabilidade prática da ponte FFI para `dynarmic` no Windows. |
-| **Console inicial (andaime)** | **Switch 1 (64-bit) como andaime de bring-up** com critério de saída fechado; **Switch 2 (NX2)** como alvo principal logo após fechar o critério | Switch 1 possui oráculo externo (homebrew aberto `libnx`/`deko3d`, documentação pública, hardware real e emuladores maduros). Switch 2 compartilha linhagem de kernel, serviços, GPFIFO, motores e macros, mas hoje só tem outros forks como referência. | Existir forma prática de rodar código de teste controlado em hardware Switch 2 real como oráculo. |
+| **Plataformas suportadas** | **Switch 1 (64-bit e A32) como plataforma de primeira classe** na Fase 1, seguido de **Switch 2 (NX2)** na Fase 2 sobre a base madura | Switch 1 entrega oráculo externo aberto (`libnx`/`deko3d`, `amberlith`, catálogo amplo real) e consolida IR, SPIR-V, motor Vulkan 1.3+, HOS e `.vrtrace`, que são reaproveitados diretamente no Switch 2 (NX2). | Decisão explícita do autor alterando a ordem ou o escopo das plataformas. |
 | **CPU / JIT** | **Interpretador AArch64 puro em Rust (oráculo)** + **`dynarmic` A64 via FFI em duas bibliotecas dinâmicas sob a mesma ABI C** (`dynarmic-base` pré-`5531e8c5` como fallback estável + `dynarmic-fast` otimizado do `Vibeden`); **JIT próprio só se medido** | Interpretador puro sozinho é lento demais para sessões longas e traces; `dynarmic-base` garante chão firme no bring-up e bissecção rápida de bugs estranhos em jogos longos sem colisão de símbolos C++, enquanto `dynarmic-fast` entrega o ganho já medido (FE 47,82 → 53,47 FPS, sem LTO, `f334540`) assim que fechar no oráculo diferencial nas duas ABIs. | `dynarmic` se mostrar teto medido de desempenho/compatibilidade sem correção viável, ou FFI/fastmem se mostrar instável no Windows. |
 | **Plataforma e backend (Fase 1)** | **Windows x64 + Vulkan direto (`ash`, sem RHI)** + CLI/janela mínima; crates puros e replay headless também no Linux | Validação real de driver e desempenho ocorre no Windows + GPU real; crates puros e replay em lavapipe permitem verificação contínua na nuvem. Sem RHI até existir um segundo backend real. | Necessidade imediata de segundo backend gráfico antes de fechar os jogos de referência. |
 | **Frontend e Temas** | **Sem `egui` descartável na Fase 1**; núcleo nasce como biblioteca/serviço dirigido por `viberden-control` sem conhecer toolkit, preparado para acoplar o launcher Qt com temas (`Vibeden/src/yuzu/theme/`) depois | `src/yuzu/theme/` (~13,5k linhas) é quase totalmente desacoplado do núcleo e entrega skins/manifestos/overlay que `egui` não atende. Separar controle e superfície agora evita retrabalho. | Decisão explícita de abandonar temas Qt e adotar outro frontend definitivo. |
-| **IR de Shaders** | **IR única no superconjunto Ampere**, com frontend Maxwell pequeno (andaime) e frontend Ampere/NX2 (principal) → backend SPIR-V puro | Evita repetir o lowering Ampere → Maxwell herdado dos forks e permite validar o backend SPIR-V já durante o andaime Switch 1. | Divergência semântica irreconciliável entre Maxwell e Ampere que exija IRs distintas (não observada no `Vibeden`). |
+| **IR de Shaders** | **IR única no superconjunto Ampere**, com **frontend Maxwell completo** (Fase 1, Switch 1) e **frontend Ampere/NX2** (Fase 2, Switch 2) → backend SPIR-V puro compartilhado | Evita repetir o lowering Ampere → Maxwell herdado dos forks e permite reutilizar integralmente IR, otimizações e backend SPIR-V nas duas plataformas. | Divergência semântica irreconciliável entre Maxwell e Ampere que exija IRs distintas (não observada no `Vibeden`). |
 | **Licença** | **GPL-3.0-or-later** | Compatível com referência/derivação de fatos de hardware do `Vibeden`/`yuzu`, uso de `dynarmic` e reaproveitamento futuro de `src/yuzu/theme/`. | Mudança explícita de requisito de licenciamento pelo autor. |
 | **Fluxo de branches** | `dev` (integração diária) + `main` (marcos validados) | Separa desenvolvimento incremental de marcos estáveis sem acumular histórico paralelo. | Preferência do autor por trunk único na `main`. |
 
-### 1.2 Escada de bring-up e critério de saída do andaime Switch 1
+### 1.2 Escada de bring-up — Fase 1 (Switch 1 completo) → Fase 2 (Switch 2 / NX2)
 
 1. **Fase 0 — Fundação fixa (antes de emular jogos):** workspace Rust, tipos de domínio e fatos
    separados, `Handle<Domain>`, ciclo de sessão sem globais, tabela de políticas + log efetivo,
    esqueleto de `viberden-control`, formato `.vrtrace` com trace sintético e replay headless.
-2. **Fase 1 — Andaime Switch 1 (64-bit apenas):**
+2. **Fase 1 — Switch 1 completo (plataforma de primeira classe, 64-bit e A32):**
    - **Degrau 1A (`GGLinnk/nxdiag`, MIT — smoke de sistema sem exigir 3D):** `nxdiag.nro`
      (`nxdiag export` → `report.json`), que renderiza UI em framebuffer software e testa varredura
      completa de `svcGetInfo`/`svcQueryMemory`, 19 serviços HOS, FS (round-trip 4 MiB), multi-core
@@ -36,13 +36,18 @@ mudança estrutural alterar contratos, threads, fronteiras ou donos de estado; h
      validada em **Switch 1 real** (`cpu`, `kernel`, `display`, `service`, `graphics`, `blit2d`,
      `nvn` API 55, readbacks, formatos, `report.jsonl` + corte de log por falha), passando no
      `InterpA64` e no `dynarmic-base` (`verify-base`).
-   - **Degrau 1C:** 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` +
-     captura e replay determinístico (`.vrtrace`) com **round-trip validado**
-     (`replay --record --record-from N` reproduzindo hashes idênticos).
-   - **Fora de escopo nesta fase (proibido gastar tempo):** A32, otimizações de desempenho em
-     Switch 1, compatibilidade ampla de catálogo Switch 1.
-   - **Critério de saída:** degraus 1A–1C verdes → Switch 1 congela como suíte de regressão e
-     **Switch 2 (NX2) vira o alvo de primeira classe**.
+   - **Degrau 1C (catálogo Switch 1 + `.vrtrace` + A32):** fechar os blocos coerentes completos de
+     Maxwell/GPU (memória global/atômicas, texturas/samplers/formatos, ALU/FP16, subgroups,
+     storage images, geometria/tesselação, compute `QMD`, `Fermi2D`), serviços HOS e suporte **A32**
+     (32-bit, precedido de RFC curto próprio fechando modelo de threads, ABI FFI e `verify-base`
+     A32 antes de codar) para rodar um catálogo amplo de jogos Switch 1 com imagem certa em `exact`,
+     somado a captura e replay determinístico (`.vrtrace`) com **round-trip validado**
+     (`replay --record --record-from N` reproduzindo hashes idênticos). Em coerência com
+     `PRINCIPLES.md`, homebrews e jogos de referência continuam sendo a porta de validação de cada
+     bloco coerente, e o catálogo amplo é o alvo à medida que esses blocos fecham.
+   - **Critério de entrada na Fase 2:** degraus 1A–1C maduros com base Maxwell/GPU/HOS/A32 e
+     `.vrtrace` verdes → **Switch 2 (NX2)** entra em cima dessa base compartilhada sem reescrever
+     IR, backend SPIR-V ou motor Vulkan.
 3. **Fase 2 — Switch 2 (jogos de referência em ordem):**
    - **Entrada NX2 (sem GPU):** famílias não-gráficas de `amberlith-ounce`
      (`MODE="quick cpu kernel display service"`) para validar loader ExeFS, NPDM Switch 2 (ACID
@@ -1090,17 +1095,139 @@ estourar o L2 em `e7713307` → `346935d1`):
   - **Watchdog barato por passe de tradução:** qualquer passe que exceder ~200 ms loga
     imediatamente `(shader_hash, pass_name, elapsed_ms, ir_nodes)` — mata horas de investigação de
     "hang fantasma".
-- **Chave de cache por conteúdo + revisão explícita:**
-  `ShaderCacheKey = Hash(bytecode_bytes, guest_stage_and_header, translate_policy_bits, translator_revision)`.
-  Trocar qualquer política que afeta tradução ou incrementar `translator_revision` nunca reutiliza
-  entrada antiga silenciosamente. Revisão manual esquece: um corpus dourado de shaders sintéticos
-  commitado cobra — o teste falha se o SPIR-V de alguma entrada muda sem a revisão subir. Entram na
-  chave também os campos de `DeviceCaps` que mudam o SPIR-V emitido.
+- **Chave de cache por conteúdo + revisão explícita (`[B1]`):**
+  `ShaderCacheKey = Hash(bytecode_bytes, guest_stage_and_header, translate_policy_bits, unknown_opcode_policy, translator_revision, device_caps, stage_and_abi_flags)`.
+  `TRANSLATOR_REVISION` sobe em **toda** mudança no SPIR-V emitido para qualquer shader já aceito
+  (nunca "uma vez por wave"): o corpus dourado de shaders sintéticos commitado falha se o SPIR-V de
+  alguma entrada mudar sem a revisão subir. **Toda** escolha que afeta o módulo SPIR-V emitido entra
+  explicitamente na chave: `mandated_early_z`, controles de FP/denorm/arredondamento, estratégia de
+  endereçamento de memória global, versão da ABI de bindings/push constants, parâmetros de estágio
+  (`color_output_types`, `alpha_test`, `lower_left_frag_coord_height_bits`,
+  `quantize_frag_depth_unorm24`, `fixed_state_point_size`, `viewport_swizzle`,
+  `convert_depth_mode_minus_one_to_one`) e os bits de capacidade do dispositivo derivados de
+  `Maxwell3dDeviceLimits` que alteram o lowering (`DeviceCaps`, como atômicos `f32`/`i64` e
+  emulação `D24 → D32`). Trocar qualquer política ou capacidade nunca reutiliza entrada antiga
+  silenciosamente.
 - **Falha fechada e visível:** instrução desconhecida ou bit não modelado gera erro explícito e
   contador (no `exact` recusa; mitigação com aviso só se declarada em política).
 - **Compilação fora do caminho do quadro:** quando habilitada por política, o `Shader Compile Pool`
   recebe `(ShaderCacheKey, SnapshotImutável)` e devolve o SPIR-V / pipeline compilado sem tocar
   estado mutável da GPU.
+
+#### 8.3.1 Plano determinístico de bindings (`DescriptorSet 0`), Push Constant ABI e contrato de memória global (`[B2]`)
+
+Este contrato fecha as fronteiras entre `viberden-shader` (Camada 1), `viberden-gpu-core` (Camada 1)
+e `viberden-gpu-vk` (Camada 2) antes da implementação de `LDG`/`STG`/`ATOM`/`RED`, recursos de
+storage e extensões de amostragem (Wave 22B/22C).
+
+##### 1. Plano determinístico de binding de recursos (`DescriptorSet 0`)
+- **Motivação:** o esquema legado em `crates/viberden-shader/src/contract.rs` (`STAGE_BINDING_STRIDE = 128`,
+  `TEXTURE_2D_BINDING_BASE = 32`) reserva apenas 96 slots de textura por estágio antes de colidir
+  silenciosamente com o estágio seguinte (`rank >= 96` invade `stage + 1`), não reserva faixas para
+  `SSBO` nem `StorageImage` e não valida colisões de forma fail-closed.
+- **Fonte única de verdade:** `viberden-shader::contract` define uma tabela explícita e
+  determinística de bindings em `DescriptorSet 0` compartilhada pelo emissor SPIR-V, pela criação de
+  `VkDescriptorSetLayout` (`viberden-gpu-vk`) e pelo preenchimento de `vkUpdateDescriptorSets`.
+- **Estrutura de cada entrada do plano:**
+  - `class`: `Ubo` (`VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`), `Ssbo`
+    (`VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`), `CombinedImageSampler`
+    (`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`) ou `StorageImage`
+    (`VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`);
+  - `stage`: `ShaderStage` (`Vertex..=Mesh`, 8 estágios);
+  - `logical_index`: índice lógico dentro da classe/estágio (`cbuf_index` em `0..18`, índice de SSBO
+    resolvido, rank de textura ou imagem de storage);
+  - `range`: faixa em bytes (`max_byte_offset` para UBO ou intervalo resolvido para SSBO);
+  - `vk_descriptor_type`: tipo de descritor Vulkan correspondente;
+  - `access`: `ReadOnly` ou `ReadWrite` (governa a decoração `NonWritable` no SPIR-V e as máscaras
+    de acesso / `guest_memory_writes` no backend).
+- **Particionamento sem colisão e limites duros por estágio (`STAGE_BINDING_STRIDE = 256`):**
+
+  | Classe | Faixa relativa no estágio | Limite duro / estágio | `VkDescriptorType` |
+  | --- | --- | --- | --- |
+  | `Ubo` | `0..32` | `18` (slots `cbuf` Maxwell) | `UNIFORM_BUFFER` |
+  | `Ssbo` | `32..96` | `64` | `STORAGE_BUFFER` |
+  | `CombinedImageSampler` | `96..224` | `128` | `COMBINED_IMAGE_SAMPLER` |
+  | `StorageImage` | `224..256` | `32` | `STORAGE_IMAGE` |
+
+  `binding = stage.as_u8() * 256 + class_base + logical_index`. Qualquer colisão de índice,
+  estouro do limite duro por estágio ou divergência entre `ResourceInfo` e o plano **falha fechado**
+  com erro explícito e contador (zero truncamento silencioso).
+- **Identidade de layout vs. conteúdo:** a identidade do `VkDescriptorSetLayout` (conjunto ordenado
+  de `(binding, vk_descriptor_type, stage_flags)`) faz parte da chave de pipeline (`PipelineKey`),
+  enquanto o conteúdo e a geração dos recursos (`Handle<Buffer>`, `Handle<Image>`, endereços do
+  guest, `MappingEpoch`) ficam **fora** da chave de pipeline e alimentam apenas
+  `vkUpdateDescriptorSets`.
+
+##### 2. Push Constant ABI (teto estrito de 128 B)
+- **Teto garantido pelo Vulkan 1.3:** o bloco de push constants é limitado estritamente a
+  **`MAX_PUSH_CONSTANT_BYTES = 128`** (mínimo obrigatório da especificação Vulkan; nunca assumir
+  256 B).
+- **Tabela versionada em `viberden-shader::contract`:** offsets e tamanhos são declarados numa
+  tabela versionada (`PUSH_CONSTANT_ABI_VERSION`, que integra `ShaderCacheKey`), com alinhamento
+  escalar natural (`u32`/`f32` em 4 B, `vec2` em 8 B, `vec4` em 16 B), tamanho total múltiplo de 4 B
+  e `stage_flags` restritos aos estágios consumidores.
+- **Reserva sob demanda:** apenas campos com consumidor ativo implementado ocupam bytes no bloco
+  (ex.: altura de viewport para `WINDOW_ORIGIN::LowerLeft`, `alpha_ref` para `ALPHA_TEST` quando
+  dinamizado); campos especulativos não reservam espaço. Exceder 128 B falha fechado na validação da
+  ABI.
+
+##### 3. Modelo de memória global (`LDG`/`STG`/`ATOM`/`RED`) — Modelo `(a)` (SSBO por faixa resolvida)
+- **Resolução estática de faixa (Modelo `(a)`):** acessos globais (`LDG`, `STG`, `ATOM`, `RED`) são
+  traduzidos para `SSBO` sobre faixas conhecidas resolvidas via rastreamento de `cbuf`/endereço base
+  + offset na IR (respeitando memoização e orçamento de nós de §8.3). Qualquer endereço global não
+  resolvível falha fechado com erro explícito — é **proibido** fazer cast de VA bruto do guest
+  diretamente para `VK_KHR_buffer_device_address` físico do host, preservando o cache descartável de
+  host e o isolamento de memória.
+- **Ponteiros dinâmicos (caminho futuro):** caso um workload real exija ponteiros dinâmicos não
+  resolvíveis por `cbuf`, ativa-se exclusivamente o modelo de tabela de páginas na GPU descrito em
+  §8.3 (falta explícita em cruzamento de página de 4 KiB e atualização ordenada da tabela na
+  submissão), nunca leitura silenciosa de zero nem BDA bruto.
+- **Responsabilidades de resolução, tempo de vida, ordenação e publicação:**
+  1. **Resolução `(guest_va, range, epoch)`:** `viberden-gpu-core` produz os descritores lógicos do
+     draw/dispatch; o backend (`viberden-gpu-vk`, fora do `Recorder`) resolve
+     `(guest_va, range, MappingEpoch)` em `Handle<Buffer>` + offset no cache de buffers sob
+     coerência do `PageLedger`, validando cobertura e alinhamento antes da gravação.
+  2. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
+     posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
+     timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.
+  3. **Ordenação GPU (`VkMemoryBarrier2`):** antes de draws/dispatches que acessam `SSBO`, o
+     `Recorder` emite `VkMemoryBarrier2` com `stageMask` e `accessMask` explícitos
+     (`SHADER_STORAGE_READ_BIT`, `SHADER_STORAGE_WRITE_BIT` e `TRANSFER_*` em fronteiras de
+     upload/readback), sob verificação contínua de `SYNCHRONIZATION_VALIDATION` (§8.4).
+  4. **Registro e publicação de escritas:** todo draw/dispatch contendo `STG`, `ATOM` ou `RED`
+     registra seus intervalos escritos em `GpuOp::guest_memory_writes` (§8.2.1), publicando-os
+     para: (i) o próximo leitor GPU (barreiras RAW/WAW/WAR e invalidação de visões dependentes),
+     (ii) coerência/readback de CPU (`PageLedger` marca as páginas como sujas na GPU para readback
+     antes da leitura pela CPU) e (iii) replay `.vrtrace` (que grava apenas entradas do guest e
+     reexecuta deterministicamente resolução, barreiras e publicação de escritas).
+- **Invariante de `RED`:** `RED` (redução atômica sem valor de retorno) é **efeito colateral
+  observável obrigatório** mesmo sem resultado SSA — nunca é removido por DCE na IR, exige binding
+  `ReadWrite`, registra escrita em `guest_memory_writes` e participa das regras de ordenação e
+  `early_z`/`discard`.
+- **Reversibilidade / critérios de saída do Modelo `(a)`:** o Modelo `(a)` será considerado
+  insuficiente — acionando a implementação da tabela de páginas dinâmica de §8.3 — se um título-alvo
+  real demonstrar: (i) *pointer chasing* / endereços globais carregados dinamicamente da própria
+  memória global (não rastreáveis a `cbuf`), ou (ii) explosão de variantes de `VkDescriptorSetLayout`
+  medida em trace real causada por variação de slots de SSBO por draw/dispatch.
+
+##### 4. Critérios de aceitação AMD LLPC vs. NVIDIA (Wave 22B/22C)
+- **`RED.ADD.F32` / `ATOM.F32`:** exigem gate explícito em `shaderBufferFloat32AtomicAdd`
+  (`VK_EXT_shader_atomic_float`); se ausente no dispositivo, **falha fechada** — proibido emular
+  silenciosamente com laço CAS (lição do travamento AMD em `7b3e333a`, §8.2.1).
+- **Atômicos de 64 bits (`ATOM.*.64` / `RED.*.64`):** exigem gate explícito em
+  `shaderBufferInt64Atomics`; falha fechada se ausente.
+- **`BAR` vs. `MEMBAR`:** semântica estritamente distinta — `BAR` traduz para barreira de execução e
+  memória de workgroup (`OpControlBarrier`), enquanto `MEMBAR` traduz apenas para barreira de
+  memória no escopo adequado (`OpMemoryBarrier`), sem confundir ou fundir os dois.
+- **`mandated_early_z`:** validado de forma isolada e em matriz cruzada com `RED`/`STG`/`ATOM`,
+  `discard`, `sample_mask` e escrita de `FragDepth` — incluindo a interação explícita com
+  `emulated_d24_via_d32` (`quantize_frag_depth_unorm24` emite `DepthReplacing`), verificando o
+  comportamento idêntico entre NVIDIA e AMD LLPC.
+- **`TEXS` com coordenadas não normalizadas:** emulado no shader via divisão por `textureSize`
+  (`coord / vecN(textureSize(...))`), sem habilitar `VkSamplerCreateInfo::unnormalizedCoordinates`.
+- **`TLD4` (gather com offset):** valida offsets constantes contra `minTexelGatherOffset` e
+  `maxTexelGatherOffset` de `Maxwell3dDeviceLimits`, falhando fechado quando fora dos limites do
+  dispositivo.
 
 ### 8.4 Apresentação e Vídeo (Backpressure garantido)
 - Serviços `vi` (Switch 1) e `vi2` (Switch 2) gerenciam a fila de buffers de exibição como
@@ -1650,7 +1777,11 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
   `Vibeden` (`src/yuzu/theme/game_surface.h`).
 - **Entrada:** envio de estado de controles/teclado por valor para o serviço `hid`, com suporte
   nativo a **`hold`**, analógicos **`left_stick` / `right_stick`** e duração com unidade explícita
-  (`ms` vs `frames`).
+  (`ms` vs `frames`). Política declarada de erros de publicação na SHM HID: no caminho de entrada
+  ao vivo (`--gamepad` / `--frame-tcp`, `LiveInputHub`), falhas transitórias de escrita em SHM
+  incrementam `shm_write_errors` (reportado no diagnóstico) e tentam novamente no poll seguinte
+  sem interromper a sessão; já na publicação standalone sem `live_input` (ou em mutex envenenado do
+  `LiveInputHub`), a falha interrompe imediatamente o observer (`0` passos extras) e retorna `Err`.
 - **Observabilidade e inspeção "zero-recompile":** `status()` (incluindo FPS/frametime, áudio e
   underruns, draws, shaders rejeitados únicos, último erro e saúde do guest),
   `telemetry_snapshot()`, `effective_policies()`, `gaps()`, `log_tail()`, `screenshot()`,

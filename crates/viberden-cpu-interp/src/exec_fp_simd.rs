@@ -164,9 +164,13 @@ pub(crate) fn decode_fp_simd(op: u32) -> DecodeOutcome {
     if (op & 0x7F20_0000) == 0x1E20_0000 {
         return decode_fp_1e(op);
     }
-    // Advanced SIMD (NEON): bits[28:25] == 0b0111.
+    // Advanced SIMD (NEON) vector: bits[28:25] == 0b0111.
     if (op & 0x1E00_0000) == 0x0E00_0000 {
         return crate::exec_neon::decode_neon(op);
+    }
+    // Advanced SIMD (NEON) scalar: 01U1_1110_...
+    if (op & 0xDF00_0000) == 0x5E00_0000 {
+        return crate::exec_neon::decode_scalar_neon(op);
     }
     DecodeOutcome::Unsupported
 }

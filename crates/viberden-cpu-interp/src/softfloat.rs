@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use viberden_types::cpu::{FpRoundingMode, u128_to_le_u64_pair};
+use viberden_types::cpu::{FpRoundingMode, Fpsr, u128_to_le_u64_pair};
 
 /// Canonical AArch64 default quiet NaN for binary32.
 pub(crate) const DEFAULT_NAN_F32: u32 = 0x7FC0_0000;
@@ -872,7 +872,7 @@ pub(crate) fn fsqrt_f64(op: u64, rmode: FpRoundingMode, dn: bool) -> u64 {
     }
 }
 
-fn fma_finite_f32(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u32 {
+fn fma_finite_f32(a: Finite, n: Finite, m: Finite, exp_delta: i32, rmode: FpRoundingMode) -> u32 {
     let prod_sign = n.sign ^ m.sign;
     let raw_prod = u128::from(n.sig).wrapping_mul(u128::from(m.sig));
     let (prod_exp, prod_norm) = if raw_prod >= (1u128 << 47) {
@@ -912,7 +912,8 @@ fn fma_finite_f32(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u32
     let lz = res.leading_zeros();
     let res_exp = hi_exp
         .wrapping_add(1)
-        .wrapping_sub(i32::try_from(lz).unwrap_or(0));
+        .wrapping_sub(i32::try_from(lz).unwrap_or(0))
+        .wrapping_add(exp_delta);
     let sig128 = shift_right_jam_u128(res, 101u32.wrapping_sub(lz));
     round_pack_f32(hi_sign, res_exp, u64::try_from(sig128).unwrap_or(0), rmode)
 }
@@ -965,12 +966,12 @@ pub(crate) fn fma_f32(addend: u32, op_n: u32, op_m: u32, rmode: FpRoundingMode, 
         (_, Unpacked::Zero(_), _) | (_, _, Unpacked::Zero(_)) => addend,
         (Unpacked::Zero(_), _, _) => fmul_f32(op_n, op_m, rmode, dn),
         (Unpacked::Finite(a), Unpacked::Finite(n), Unpacked::Finite(m)) => {
-            fma_finite_f32(a, n, m, rmode)
+            fma_finite_f32(a, n, m, 0, rmode)
         }
     }
 }
 
-fn fma_finite_f64(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u64 {
+fn fma_finite_f64(a: Finite, n: Finite, m: Finite, exp_delta: i32, rmode: FpRoundingMode) -> u64 {
     let prod_sign = n.sign ^ m.sign;
     let raw_prod = u128::from(n.sig).wrapping_mul(u128::from(m.sig));
     let (prod_exp, prod_u192) = if raw_prod >= (1u128 << 105) {
@@ -1016,7 +1017,8 @@ fn fma_finite_f64(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u64
     let lz = res.leading_zeros();
     let res_exp = hi_exp
         .wrapping_add(1)
-        .wrapping_sub(i32::try_from(lz).unwrap_or(0));
+        .wrapping_sub(i32::try_from(lz).unwrap_or(0))
+        .wrapping_add(exp_delta);
     round_pack_f64(hi_sign, res_exp, res.extract_top56_jam(lz), rmode)
 }
 
@@ -1068,7 +1070,7 @@ pub(crate) fn fma_f64(addend: u64, op_n: u64, op_m: u64, rmode: FpRoundingMode, 
         (_, Unpacked::Zero(_), _) | (_, _, Unpacked::Zero(_)) => addend,
         (Unpacked::Zero(_), _, _) => fmul_f64(op_n, op_m, rmode, dn),
         (Unpacked::Finite(a), Unpacked::Finite(n), Unpacked::Finite(m)) => {
-            fma_finite_f64(a, n, m, rmode)
+            fma_finite_f64(a, n, m, 0, rmode)
         }
     }
 }
@@ -1326,6 +1328,238 @@ pub(crate) fn frint_f64(bits: u64, mode: FrintMode, dn: bool, exact: bool) -> Fr
         bits: rounded,
         ixc: exact && rounded != bits,
         ioc: false,
+    }
+}
+
+/// ARMv8-A `RecipEstimate` (8-bit fraction table formula for `a` in `256..=511`).
+fn recip_estimate_u8(scaled: u64) -> u64 {
+    let denom = scaled.wrapping_mul(2).wrapping_add(1);
+    let q = (1u64 << 19).checked_div(denom).unwrap_or(0);
+    (q.wrapping_add(1) >> 1) & 0xFF
+}
+
+/// ARMv8-A `RecipSqrtEstimate` (8-bit fraction table formula for `a` in `128..=511`).
+fn recip_sqrt_estimate_u8(scaled: u64) -> u64 {
+    let denom = if scaled < 256 {
+        scaled.wrapping_mul(2).wrapping_add(1)
+    } else {
+        (scaled | 1).wrapping_mul(2)
+    };
+    let limit = ((1u64 << 28).wrapping_sub(1))
+        .checked_div(denom)
+        .unwrap_or(0);
+    let root = limit.isqrt().saturating_sub(1).max(512);
+    (root.wrapping_add(1) >> 1) & 0xFF
+}
+
+/// ARMv8-A `FPRecipEstimate` (`FRECPE`) for binary32, returning `(bits, fpsr_flags)`.
+pub(crate) fn frecpe_f32(bits: u32, rmode: FpRoundingMode, dn: bool) -> (u32, u32) {
+    if let Some(nan) = process_nan_1_f32(bits, dn) {
+        let flags = if is_snan_f32(bits) { Fpsr::IOC_BIT } else { 0 };
+        return (nan, flags);
+    }
+    match unpack_f32(bits) {
+        Unpacked::Inf(sign) => (zero_f32(sign), 0),
+        Unpacked::Zero(sign) => (inf_f32(sign), Fpsr::DZC_BIT),
+        Unpacked::Finite(f) => {
+            let sign_bit = zero_f32(f.sign);
+            if f.exp < -128 {
+                let res = if overflow_to_inf(f.sign, rmode) {
+                    inf_f32(f.sign)
+                } else {
+                    sign_bit | MAX_FINITE_F32
+                };
+                return (res, Fpsr::OFC_BIT | Fpsr::IXC_BIT);
+            }
+            let est = recip_estimate_u8(f.sig >> 15) << 15;
+            let res_exp = f.exp.wrapping_add(1).wrapping_neg();
+            let (exp_bits, frac) = if res_exp == -127 {
+                (0u32, ((est | 0x0080_0000) >> 1) & u64::from(FRAC_MASK_F32))
+            } else if res_exp == -128 {
+                (0u32, ((est | 0x0080_0000) >> 2) & u64::from(FRAC_MASK_F32))
+            } else {
+                (
+                    u32::try_from(res_exp.wrapping_add(127)).unwrap_or(0),
+                    est & u64::from(FRAC_MASK_F32),
+                )
+            };
+            let frac32 = u32::try_from(frac).unwrap_or(0);
+            (sign_bit | (exp_bits << 23) | frac32, 0)
+        }
+    }
+}
+
+/// ARMv8-A `FPRecipEstimate` (`FRECPE`) for binary64, returning `(bits, fpsr_flags)`.
+pub(crate) fn frecpe_f64(bits: u64, rmode: FpRoundingMode, dn: bool) -> (u64, u32) {
+    if let Some(nan) = process_nan_1_f64(bits, dn) {
+        let flags = if is_snan_f64(bits) { Fpsr::IOC_BIT } else { 0 };
+        return (nan, flags);
+    }
+    match unpack_f64(bits) {
+        Unpacked::Inf(sign) => (zero_f64(sign), 0),
+        Unpacked::Zero(sign) => (inf_f64(sign), Fpsr::DZC_BIT),
+        Unpacked::Finite(f) => {
+            let sign_bit = zero_f64(f.sign);
+            if f.exp < -1024 {
+                let res = if overflow_to_inf(f.sign, rmode) {
+                    inf_f64(f.sign)
+                } else {
+                    sign_bit | MAX_FINITE_F64
+                };
+                return (res, Fpsr::OFC_BIT | Fpsr::IXC_BIT);
+            }
+            let est = recip_estimate_u8(f.sig >> 44) << 44;
+            let res_exp = f.exp.wrapping_add(1).wrapping_neg();
+            let (exp_bits, frac) = if res_exp == -1023 {
+                (0u64, ((est | 0x0010_0000_0000_0000) >> 1) & FRAC_MASK_F64)
+            } else if res_exp == -1024 {
+                (0u64, ((est | 0x0010_0000_0000_0000) >> 2) & FRAC_MASK_F64)
+            } else {
+                (
+                    u64::try_from(res_exp.wrapping_add(1023)).unwrap_or(0),
+                    est & FRAC_MASK_F64,
+                )
+            };
+            (sign_bit | (exp_bits << 52) | frac, 0)
+        }
+    }
+}
+
+/// ARMv8-A `FPRSqrtEstimate` (`FRSQRTE`) for binary32, returning `(bits, fpsr_flags)`.
+pub(crate) fn frsqrte_f32(bits: u32, dn: bool) -> (u32, u32) {
+    if let Some(nan) = process_nan_1_f32(bits, dn) {
+        let flags = if is_snan_f32(bits) { Fpsr::IOC_BIT } else { 0 };
+        return (nan, flags);
+    }
+    match unpack_f32(bits) {
+        Unpacked::Zero(sign) => (inf_f32(sign), Fpsr::DZC_BIT),
+        Unpacked::Inf(sign) => {
+            if sign {
+                (DEFAULT_NAN_F32, Fpsr::IOC_BIT)
+            } else {
+                (0, 0)
+            }
+        }
+        Unpacked::Finite(f) => {
+            if f.sign {
+                return (DEFAULT_NAN_F32, Fpsr::IOC_BIT);
+            }
+            let res_exp = f.exp.wrapping_add(1).wrapping_neg() >> 1;
+            let scaled = if (f.exp & 1) == 0 {
+                f.sig >> 16
+            } else {
+                f.sig >> 15
+            };
+            let est = u32::try_from(recip_sqrt_estimate_u8(scaled)).unwrap_or(0) << 15;
+            let exp_bits = u32::try_from(res_exp.wrapping_add(127)).unwrap_or(0);
+            ((exp_bits << 23) | (est & FRAC_MASK_F32), 0)
+        }
+    }
+}
+
+/// ARMv8-A `FPRSqrtEstimate` (`FRSQRTE`) for binary64, returning `(bits, fpsr_flags)`.
+pub(crate) fn frsqrte_f64(bits: u64, dn: bool) -> (u64, u32) {
+    if let Some(nan) = process_nan_1_f64(bits, dn) {
+        let flags = if is_snan_f64(bits) { Fpsr::IOC_BIT } else { 0 };
+        return (nan, flags);
+    }
+    match unpack_f64(bits) {
+        Unpacked::Zero(sign) => (inf_f64(sign), Fpsr::DZC_BIT),
+        Unpacked::Inf(sign) => {
+            if sign {
+                (DEFAULT_NAN_F64, Fpsr::IOC_BIT)
+            } else {
+                (0, 0)
+            }
+        }
+        Unpacked::Finite(f) => {
+            if f.sign {
+                return (DEFAULT_NAN_F64, Fpsr::IOC_BIT);
+            }
+            let res_exp = f.exp.wrapping_add(1).wrapping_neg() >> 1;
+            let scaled = if (f.exp & 1) == 0 {
+                f.sig >> 45
+            } else {
+                f.sig >> 44
+            };
+            let est = recip_sqrt_estimate_u8(scaled) << 44;
+            let exp_bits = u64::try_from(res_exp.wrapping_add(1023)).unwrap_or(0);
+            ((exp_bits << 52) | (est & FRAC_MASK_F64), 0)
+        }
+    }
+}
+
+/// ARMv8-A `FPRecipStepFused` (`FRECPS`: `2.0 - op1 * op2`) for binary32.
+pub(crate) fn frecps_f32(op1: u32, op2: u32, rmode: FpRoundingMode, dn: bool) -> u32 {
+    let neg1 = op1 ^ SIGN_F32;
+    if let Some(nan) = process_nans_2_f32(neg1, op2, dn) {
+        return nan;
+    }
+    if (is_inf_f32(neg1) && is_zero_f32(op2)) || (is_zero_f32(neg1) && is_inf_f32(op2)) {
+        return 2.0f32.to_bits();
+    }
+    fma_f32(2.0f32.to_bits(), neg1, op2, rmode, dn)
+}
+
+/// ARMv8-A `FPRecipStepFused` (`FRECPS`: `2.0 - op1 * op2`) for binary64.
+pub(crate) fn frecps_f64(op1: u64, op2: u64, rmode: FpRoundingMode, dn: bool) -> u64 {
+    let neg1 = op1 ^ SIGN_F64;
+    if let Some(nan) = process_nans_2_f64(neg1, op2, dn) {
+        return nan;
+    }
+    if (is_inf_f64(neg1) && is_zero_f64(op2)) || (is_zero_f64(neg1) && is_inf_f64(op2)) {
+        return 2.0f64.to_bits();
+    }
+    fma_f64(2.0f64.to_bits(), neg1, op2, rmode, dn)
+}
+
+/// ARMv8-A `FPRSqrtStepFused` (`FRSQRTS`: `(3.0 - op1 * op2) / 2.0`) for binary32.
+pub(crate) fn frsqrts_f32(op1: u32, op2: u32, rmode: FpRoundingMode, dn: bool) -> u32 {
+    let neg1 = op1 ^ SIGN_F32;
+    if let Some(nan) = process_nans_2_f32(neg1, op2, dn) {
+        return nan;
+    }
+    match (unpack_f32(neg1), unpack_f32(op2)) {
+        (Unpacked::Inf(_), Unpacked::Zero(_)) | (Unpacked::Zero(_), Unpacked::Inf(_)) => {
+            1.5f32.to_bits()
+        }
+        (Unpacked::Inf(s1), Unpacked::Inf(s2)) => inf_f32(s1 ^ s2),
+        (Unpacked::Inf(s1), Unpacked::Finite(f2)) => inf_f32(s1 ^ f2.sign),
+        (Unpacked::Finite(f1), Unpacked::Inf(s2)) => inf_f32(f1.sign ^ s2),
+        (Unpacked::Zero(_), _) | (_, Unpacked::Zero(_)) => 1.5f32.to_bits(),
+        (Unpacked::Finite(f1), Unpacked::Finite(f2)) => {
+            let three = Finite {
+                sign: false,
+                exp: 1,
+                sig: 0x00C0_0000,
+            };
+            fma_finite_f32(three, f1, f2, -1, rmode)
+        }
+    }
+}
+
+/// ARMv8-A `FPRSqrtStepFused` (`FRSQRTS`: `(3.0 - op1 * op2) / 2.0`) for binary64.
+pub(crate) fn frsqrts_f64(op1: u64, op2: u64, rmode: FpRoundingMode, dn: bool) -> u64 {
+    let neg1 = op1 ^ SIGN_F64;
+    if let Some(nan) = process_nans_2_f64(neg1, op2, dn) {
+        return nan;
+    }
+    match (unpack_f64(neg1), unpack_f64(op2)) {
+        (Unpacked::Inf(_), Unpacked::Zero(_)) | (Unpacked::Zero(_), Unpacked::Inf(_)) => {
+            1.5f64.to_bits()
+        }
+        (Unpacked::Inf(s1), Unpacked::Inf(s2)) => inf_f64(s1 ^ s2),
+        (Unpacked::Inf(s1), Unpacked::Finite(f2)) => inf_f64(s1 ^ f2.sign),
+        (Unpacked::Finite(f1), Unpacked::Inf(s2)) => inf_f64(f1.sign ^ s2),
+        (Unpacked::Zero(_), _) | (_, Unpacked::Zero(_)) => 1.5f64.to_bits(),
+        (Unpacked::Finite(f1), Unpacked::Finite(f2)) => {
+            let three = Finite {
+                sign: false,
+                exp: 1,
+                sig: 0x0018_0000_0000_0000,
+            };
+            fma_finite_f64(three, f1, f2, -1, rmode)
+        }
     }
 }
 
@@ -2167,5 +2401,243 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn frecpe_and_frsqrte_cover_normal_subnormal_overflow_and_specials() {
+        // FRECPE f32: 1.0 -> 0x3F7F_8000, 2.0 -> 0x3EFF_8000, ±Inf -> ±0.0, ±0.0 -> ±Inf (DZC).
+        assert_eq!(frecpe_f32(1.0f32.to_bits(), RN, false), (0x3F7F_8000, 0));
+        assert_eq!(frecpe_f32(2.0f32.to_bits(), RN, false), (0x3EFF_8000, 0));
+        assert_eq!(frecpe_f32(f32::INFINITY.to_bits(), RN, false), (0, 0));
+        assert_eq!(
+            frecpe_f32(f32::NEG_INFINITY.to_bits(), RN, false),
+            (SIGN_F32, 0)
+        );
+        assert_eq!(frecpe_f32(0, RN, false), (INF_F32, Fpsr::DZC_BIT));
+        assert_eq!(
+            frecpe_f32(SIGN_F32, RN, false),
+            (SIGN_F32 | INF_F32, Fpsr::DZC_BIT)
+        );
+        assert_eq!(frecpe_f32(0x7FC1_2345, RN, true), (DEFAULT_NAN_F32, 0));
+        assert_eq!(
+            frecpe_f32(0x7F80_0123, RN, true),
+            (DEFAULT_NAN_F32, Fpsr::IOC_BIT)
+        );
+        // Subnormal outputs: exp=126 (res_exp=-127) and exp=127 (res_exp=-128).
+        assert_eq!(frecpe_f32(0x7E80_0000, RN, false), (0x007F_C000, 0));
+        assert_eq!(frecpe_f32(0x7F00_0000, RN, false), (0x003F_E000, 0));
+        // Subnormal input with exp=-128 does NOT overflow (res_exp=127 -> normal); exp=-129 overflows (OFC|IXC).
+        assert_eq!(frecpe_f32(0x0020_0000, RN, false), (0x7F7F_8000, 0));
+        assert_eq!(
+            frecpe_f32(0x0010_0000, RN, false),
+            (INF_F32, Fpsr::OFC_BIT | Fpsr::IXC_BIT)
+        );
+        assert_eq!(
+            frecpe_f32(0x0010_0000, RZ, false),
+            (MAX_FINITE_F32, Fpsr::OFC_BIT | Fpsr::IXC_BIT)
+        );
+        assert_eq!(
+            frecpe_f32(SIGN_F32 | 0x0010_0000, RZ, false),
+            (SIGN_F32 | MAX_FINITE_F32, Fpsr::OFC_BIT | Fpsr::IXC_BIT)
+        );
+
+        // FRECPE f64: normal, subnormal outputs (exp=1022, 1023), exp=-1024 vs -1025, specials.
+        assert_eq!(
+            frecpe_f64(1.0f64.to_bits(), RN, false),
+            (0x3FEF_F000_0000_0000, 0)
+        );
+        assert_eq!(frecpe_f64(f64::INFINITY.to_bits(), RN, false), (0, 0));
+        assert_eq!(frecpe_f64(0, RN, false), (INF_F64, Fpsr::DZC_BIT));
+        assert_eq!(
+            frecpe_f64(0x7FF9_1234_5678_9ABC, RN, true),
+            (DEFAULT_NAN_F64, 0)
+        );
+        assert_eq!(
+            frecpe_f64(0x7FF0_0000_0000_0123, RN, true),
+            (DEFAULT_NAN_F64, Fpsr::IOC_BIT)
+        );
+        assert_eq!(
+            frecpe_f64(0x7FD0_0000_0000_0000, RN, false),
+            (0x000F_F800_0000_0000, 0)
+        );
+        assert_eq!(
+            frecpe_f64(0x7FE0_0000_0000_0000, RN, false),
+            (0x0007_FC00_0000_0000, 0)
+        );
+        assert_eq!(
+            frecpe_f64(0x0004_0000_0000_0000, RN, false),
+            (0x7FEF_F000_0000_0000, 0)
+        );
+        assert_eq!(
+            frecpe_f64(0x0002_0000_0000_0000, RN, false),
+            (INF_F64, Fpsr::OFC_BIT | Fpsr::IXC_BIT)
+        );
+        assert_eq!(
+            frecpe_f64(0x0002_0000_0000_0000, RZ, false),
+            (MAX_FINITE_F64, Fpsr::OFC_BIT | Fpsr::IXC_BIT)
+        );
+
+        // FRSQRTE f32/f64: even exp (1.0), odd exp (2.0), ±0.0 (DZC), ±Inf, negative finite (IOC), NaN.
+        assert_eq!(frsqrte_f32(1.0f32.to_bits(), false), (0x3F7F_8000, 0));
+        assert_eq!(frsqrte_f32(2.0f32.to_bits(), false), (0x3F34_8000, 0));
+        assert_eq!(frsqrte_f32(0, false), (INF_F32, Fpsr::DZC_BIT));
+        assert_eq!(
+            frsqrte_f32(SIGN_F32, false),
+            (SIGN_F32 | INF_F32, Fpsr::DZC_BIT)
+        );
+        assert_eq!(frsqrte_f32(f32::INFINITY.to_bits(), false), (0, 0));
+        assert_eq!(
+            frsqrte_f32(f32::NEG_INFINITY.to_bits(), false),
+            (DEFAULT_NAN_F32, Fpsr::IOC_BIT)
+        );
+        assert_eq!(
+            frsqrte_f32((-1.0f32).to_bits(), false),
+            (DEFAULT_NAN_F32, Fpsr::IOC_BIT)
+        );
+        assert_eq!(frsqrte_f32(0x7FC1_2345, true), (DEFAULT_NAN_F32, 0));
+        assert_eq!(
+            frsqrte_f32(0x7F80_0123, true),
+            (DEFAULT_NAN_F32, Fpsr::IOC_BIT)
+        );
+
+        assert_eq!(
+            frsqrte_f64(1.0f64.to_bits(), false),
+            (0x3FEF_F000_0000_0000, 0)
+        );
+        assert_eq!(
+            frsqrte_f64(2.0f64.to_bits(), false),
+            (0x3FE6_9000_0000_0000, 0)
+        );
+        assert_eq!(frsqrte_f64(0, false), (INF_F64, Fpsr::DZC_BIT));
+        assert_eq!(frsqrte_f64(f64::INFINITY.to_bits(), false), (0, 0));
+        assert_eq!(
+            frsqrte_f64(f64::NEG_INFINITY.to_bits(), false),
+            (DEFAULT_NAN_F64, Fpsr::IOC_BIT)
+        );
+        assert_eq!(
+            frsqrte_f64((-2.0f64).to_bits(), false),
+            (DEFAULT_NAN_F64, Fpsr::IOC_BIT)
+        );
+        assert_eq!(
+            frsqrte_f64(0x7FF9_1234_5678_9ABC, true),
+            (DEFAULT_NAN_F64, 0)
+        );
+        assert_eq!(
+            frsqrte_f64(0x7FF0_0000_0000_0123, true),
+            (DEFAULT_NAN_F64, Fpsr::IOC_BIT)
+        );
+    }
+
+    #[test]
+    fn frecps_and_frsqrts_cover_fused_step_and_specials() {
+        // FRECPS: 2.0 - a * b; Inf * 0 -> +2.0; NaN propagation.
+        assert_eq!(
+            frecps_f32(1.5f32.to_bits(), 2.0f32.to_bits(), RN, false),
+            (-1.0f32).to_bits()
+        );
+        assert_eq!(
+            frecps_f32(f32::INFINITY.to_bits(), 0, RN, false),
+            2.0f32.to_bits()
+        );
+        assert_eq!(
+            frecps_f32(0, f32::INFINITY.to_bits(), RN, false),
+            2.0f32.to_bits()
+        );
+        assert_eq!(
+            frecps_f32(0x7FC1_2345, 1.0f32.to_bits(), RN, true),
+            DEFAULT_NAN_F32
+        );
+
+        assert_eq!(
+            frecps_f64(1.5f64.to_bits(), 2.0f64.to_bits(), RN, false),
+            (-1.0f64).to_bits()
+        );
+        assert_eq!(
+            frecps_f64(f64::INFINITY.to_bits(), 0, RN, false),
+            2.0f64.to_bits()
+        );
+        assert_eq!(
+            frecps_f64(0, f64::INFINITY.to_bits(), RN, false),
+            2.0f64.to_bits()
+        );
+        assert_eq!(
+            frecps_f64(0x7FF9_1234_5678_9ABC, 1.0f64.to_bits(), RN, true),
+            DEFAULT_NAN_F64
+        );
+
+        // FRSQRTS: (3.0 - a * b) / 2.0; Inf * 0 -> +1.5; Inf * finite -> ±Inf; Zero * finite -> +1.5.
+        assert_eq!(
+            frsqrts_f32(1.0f32.to_bits(), 1.0f32.to_bits(), RN, false),
+            1.0f32.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(f32::INFINITY.to_bits(), 0, RN, false),
+            1.5f32.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(0, f32::INFINITY.to_bits(), RN, false),
+            1.5f32.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(f32::INFINITY.to_bits(), f32::INFINITY.to_bits(), RN, false),
+            f32::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(f32::INFINITY.to_bits(), (-2.0f32).to_bits(), RN, false),
+            f32::INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(2.0f32.to_bits(), f32::INFINITY.to_bits(), RN, false),
+            f32::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(0, 5.0f32.to_bits(), RN, false),
+            1.5f32.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(5.0f32.to_bits(), 0, RN, false),
+            1.5f32.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f32(0x7FC1_2345, 1.0f32.to_bits(), RN, true),
+            DEFAULT_NAN_F32
+        );
+
+        assert_eq!(
+            frsqrts_f64(1.0f64.to_bits(), 1.0f64.to_bits(), RN, false),
+            1.0f64.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(f64::INFINITY.to_bits(), 0, RN, false),
+            1.5f64.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(0, f64::INFINITY.to_bits(), RN, false),
+            1.5f64.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(f64::INFINITY.to_bits(), f64::INFINITY.to_bits(), RN, false),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(f64::INFINITY.to_bits(), (-2.0f64).to_bits(), RN, false),
+            f64::INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(2.0f64.to_bits(), f64::INFINITY.to_bits(), RN, false),
+            f64::NEG_INFINITY.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(0, 5.0f64.to_bits(), RN, false),
+            1.5f64.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(5.0f64.to_bits(), 0, RN, false),
+            1.5f64.to_bits()
+        );
+        assert_eq!(
+            frsqrts_f64(0x7FF9_1234_5678_9ABC, 1.0f64.to_bits(), RN, true),
+            DEFAULT_NAN_F64
+        );
     }
 }

@@ -2044,3 +2044,80 @@ fn verify_base_wave22_neon_widening_mul_narrow_shift_and_sqshlu() {
     let ref_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h.reference()).expect("ref ctx");
     assert!(ref_ctx.fpsr.qc());
 }
+
+#[test]
+fn verify_base_wave22_tbx_permute_ld1_st1_and_fp_estimates() {
+    let pack_4s = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+        u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+    };
+    #[rustfmt::skip]
+    let insns: [u32; 23] = [
+        0x6E02_1820, // EXT   V0.16B, V1.16B, V2.16B, #3
+        0x4E82_3823, // ZIP1  V3.4S, V1.4S, V2.4S
+        0x4E82_7824, // ZIP2  V4.4S, V1.4S, V2.4S
+        0x4E82_1825, // UZP1  V5.4S, V1.4S, V2.4S
+        0x4E82_5826, // UZP2  V6.4S, V1.4S, V2.4S
+        0x4E82_2827, // TRN1  V7.4S, V1.4S, V2.4S
+        0x4E82_6828, // TRN2  V8.4S, V1.4S, V2.4S
+        0x4E02_2029, // TBL   V9.16B, {V1.16B, V2.16B}, V2.16B
+        0x4E02_302A, // TBX   V10.16B, {V1.16B, V2.16B}, V2.16B
+        0x0E02_102B, // TBX   V11.8B, {V1.16B}, V2.8B
+        0x4C9F_A021, // ST1   {V1.16B, V2.16B}, [X1], #32
+        0x4CDF_A04C, // LD1   {V12.16B, V13.16B}, [X2], #32
+        0x4EA1_D9CE, // FRECPE  V14.4S, V14.4S
+        0x6EA1_D9EF, // FRSQRTE V15.4S, V15.4S
+        0x4E2F_FDE0, // FRECPS  V0.4S, V15.4S, V15.4S
+        0x4EAF_FDE1, // FRSQRTS V1.4S, V15.4S, V15.4S
+        0x4EE1_DA10, // FRECPE  V16.2D, V16.2D
+        0x6EE1_DA31, // FRSQRTE V17.2D, V17.2D
+        0x5EA1_DA42, // FRECPE  S2, S18
+        0x7EA1_DA43, // FRSQRTE S3, S18
+        0x5E73_FE44, // FRECPS  D4, D18, D19
+        0x5EF3_FE45, // FRSQRTS D5, D18, D19
+        0xD400_0421, // SVC     #0x21
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x4000), PagePerms::RW);
+    mem.load_insns(BASE_PC, &insns).expect("load_insns");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x4000;
+    ctx.x[2] = 0x4000;
+    ctx.v[1] = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100;
+    ctx.v[2] = 0xFF20_1F10_0F08_0700_AA31_1E05_0403_0201;
+    ctx.v[10] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788;
+    ctx.v[11] = 0x9988_7766_5544_3322_AABB_CCDD_EEFF_0011;
+    ctx.v[14] = pack_4s(
+        1.0f32.to_bits(),
+        2.0f32.to_bits(),
+        0x7E80_0000, // exp=126 -> subnormal output
+        0x0010_0000, // exp=-129 -> overflow to +Inf
+    );
+    ctx.v[15] = pack_4s(
+        1.0f32.to_bits(),
+        2.0f32.to_bits(),
+        4.0f32.to_bits(),
+        (-1.0f32).to_bits(), // negative -> DefaultNaN
+    );
+    ctx.v[16] = u128::from(1.0f64.to_bits()) | (u128::from(0x7FD0_0000_0000_0000u64) << 64);
+    ctx.v[17] = u128::from(2.0f64.to_bits()) | (u128::from(f64::INFINITY.to_bits()) << 64);
+    ctx.v[18] = u128::from(3.0f64.to_bits());
+    ctx.v[19] = u128::from(0.5f64.to_bits());
+
+    let (_mon, jit) = make_verify_core(0);
+    let mut h = DifferentialHarness::with_interp(jit, mem, &ctx, 500, ComparePolicy::x64_verify())
+        .expect("harness init");
+    let summary = h
+        .run_until_halt(64, |halt| matches!(halt, HaltReason::Svc { .. }))
+        .expect("Wave 22 TBX/permute/LD1/ST1/FP-estimates must match DynarmicA64 bit-for-bit");
+    assert_eq!(
+        summary.compared_steps,
+        u64::try_from(insns.len()).expect("len")
+    );
+    assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
+}

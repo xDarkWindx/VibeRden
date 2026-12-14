@@ -116,6 +116,8 @@ pub(crate) enum VecFpOp {
     Cmeq,
     Cmgt,
     Cmge,
+    Frecps,
+    Frsqrts,
 }
 
 /// Vector modified-immediate operation.
@@ -171,6 +173,8 @@ pub(crate) enum TwoRegOp {
     Neg,
     Fabs,
     Fneg,
+    Frecpe,
+    Frsqrte,
 }
 
 /// Decoded A64 NEON vector instruction.
@@ -309,7 +313,21 @@ pub(crate) enum NeonInst {
     },
     Tbl {
         is_q: bool,
+        is_tbx: bool,
         regs: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    ScalarFpEst {
+        is_f64: bool,
+        is_rsqrt: bool,
+        rd: u8,
+        rn: u8,
+    },
+    ScalarFpStep {
+        is_f64: bool,
+        is_rsqrt: bool,
         rd: u8,
         rn: u8,
         rm: u8,
@@ -322,6 +340,41 @@ pub(crate) enum NeonInst {
         rn: u8,
         rm: u8,
     },
+}
+
+/// Decodes A64 Advanced SIMD (NEON) scalar encodings (`(op & 0xDF00_0000) == 0x5E00_0000`).
+pub(crate) const fn decode_scalar_neon(op: u32) -> DecodeOutcome {
+    let u = ((op >> 29) & 1) != 0;
+    let size = (op >> 22) & 0x3;
+    let rd = low_u8(op & 0x1F);
+    let rn = low_u8((op >> 5) & 0x1F);
+    if (op & 0xDF3E_0C00) == 0x5E20_0800 {
+        let opcode = (op >> 12) & 0x1F;
+        if opcode == 0b11101 && size >= 2 {
+            return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::ScalarFpEst {
+                is_f64: size == 3,
+                is_rsqrt: u,
+                rd,
+                rn,
+            }));
+        }
+        return DecodeOutcome::Unsupported;
+    }
+    if (op & 0xDF20_0400) == 0x5E20_0400 {
+        let opcode = (op >> 11) & 0x1F;
+        let rm = low_u8((op >> 16) & 0x1F);
+        if !u && opcode == 0b11111 {
+            return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::ScalarFpStep {
+                is_f64: (size & 1) != 0,
+                is_rsqrt: (size >> 1) != 0,
+                rd,
+                rn,
+                rm,
+            }));
+        }
+        return DecodeOutcome::Unsupported;
+    }
+    DecodeOutcome::Unsupported
 }
 
 /// Decodes A64 Advanced SIMD (NEON) vector encodings (`(op & 0x1E00_0000) == 0x0E00_0000`).
@@ -624,13 +677,12 @@ const fn decode_ext(op: u32) -> DecodeOutcome {
 }
 
 const fn decode_tbl(op: u32) -> DecodeOutcome {
-    if ((op >> 12) & 1) != 0 {
-        return DecodeOutcome::Unsupported; // TBX
-    }
     let is_q = ((op >> 30) & 1) != 0;
+    let is_tbx = ((op >> 12) & 1) != 0;
     let regs = low_u8(((op >> 13) & 0x3).wrapping_add(1));
     DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::Tbl {
         is_q,
+        is_tbx,
         regs,
         rd: low_u8(op & 0x1F),
         rn: low_u8((op >> 5) & 0x1F),
@@ -677,7 +729,6 @@ const fn decode_two_reg(op: u32) -> DecodeOutcome {
         (false, 0b00001, 0) => (TwoRegOp::Rev16, ElemSize::B),
         (false, 0b00100, 0..=2) => (TwoRegOp::Cls, ElemSize::from_bits(size)),
         (true, 0b00100, 0..=2) => (TwoRegOp::Clz, ElemSize::from_bits(size)),
-        (_, 0b00100, 3) => return DecodeOutcome::Undefined,
         (false, 0b00101, 0) => (TwoRegOp::Cnt, ElemSize::B),
         (true, 0b00101, 0) => (TwoRegOp::Not, ElemSize::B),
         (false, 0b01011, 0..=3) => {
@@ -696,6 +747,11 @@ const fn decode_two_reg(op: u32) -> DecodeOutcome {
         (false, 0b01111, 3) if is_q => (TwoRegOp::Fabs, ElemSize::D),
         (true, 0b01111, 2) => (TwoRegOp::Fneg, ElemSize::S),
         (true, 0b01111, 3) if is_q => (TwoRegOp::Fneg, ElemSize::D),
+        (false, 0b11101, 2) => (TwoRegOp::Frecpe, ElemSize::S),
+        (false, 0b11101, 3) if is_q => (TwoRegOp::Frecpe, ElemSize::D),
+        (true, 0b11101, 2) => (TwoRegOp::Frsqrte, ElemSize::S),
+        (true, 0b11101, 3) if is_q => (TwoRegOp::Frsqrte, ElemSize::D),
+        (_, 0b00100 | 0b11101, 3) => return DecodeOutcome::Undefined,
         _ => return DecodeOutcome::Unsupported,
     };
     DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::TwoReg {
@@ -850,6 +906,8 @@ const fn decode_three_same(op: u32) -> DecodeOutcome {
         (false, 0, 0b11100) => VecFpOp::Cmeq,
         (true, 0, 0b11100) => VecFpOp::Cmge,
         (true, 1, 0b11100) => VecFpOp::Cmgt,
+        (false, 0, 0b11111) => VecFpOp::Frecps,
+        (false, 1, 0b11111) => VecFpOp::Frsqrts,
         _ => return DecodeOutcome::Unsupported,
     };
     if is_f64 && !is_q {
@@ -1015,11 +1073,25 @@ pub(crate) fn execute(core: &mut InterpA64, pc: GuestVAddr, inst: NeonInst) -> E
         } => execute_ext(core, is_q, pos, rd, rn, rm),
         NeonInst::Tbl {
             is_q,
+            is_tbx,
             regs,
             rd,
             rn,
             rm,
-        } => execute_tbl(core, is_q, regs, rd, rn, rm),
+        } => execute_tbl(core, is_q, is_tbx, regs, rd, rn, rm),
+        NeonInst::ScalarFpEst {
+            is_f64,
+            is_rsqrt,
+            rd,
+            rn,
+        } => execute_scalar_fp_est(core, is_f64, is_rsqrt, rd, rn),
+        NeonInst::ScalarFpStep {
+            is_f64,
+            is_rsqrt,
+            rd,
+            rn,
+            rm,
+        } => execute_scalar_fp_step(core, is_f64, is_rsqrt, rd, rn, rm),
         NeonInst::Permute {
             is_q,
             esize,
@@ -1508,6 +1580,8 @@ fn execute_vec_fp(
                 VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => {
                     fp_cmp_mask(f64::from_bits(op_n).partial_cmp(&f64::from_bits(op_m)), op)
                 }
+                VecFpOp::Frecps => softfloat::frecps_f64(op_n, op_m, rmode, dn),
+                VecFpOp::Frsqrts => softfloat::frsqrts_f64(op_n, op_m, rmode, dn),
             };
             if let Some(slot) = res.get_mut(idx) {
                 *slot = lane;
@@ -1539,6 +1613,8 @@ fn execute_vec_fp(
                 VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => {
                     fp_cmp_mask(f32::from_bits(op_n).partial_cmp(&f32::from_bits(op_m)), op)
                 }
+                VecFpOp::Frecps => u64::from(softfloat::frecps_f32(op_n, op_m, rmode, dn)),
+                VecFpOp::Frsqrts => u64::from(softfloat::frsqrts_f32(op_n, op_m, rmode, dn)),
             };
             out = write_lane_u64(out, ElemSize::S, idx, lane);
         }
@@ -1593,13 +1669,54 @@ fn execute_two_reg(
         | TwoRegOp::Abs
         | TwoRegOp::Neg
         | TwoRegOp::Fabs
-        | TwoRegOp::Fneg => {
+        | TwoRegOp::Fneg
+        | TwoRegOp::Frecpe
+        | TwoRegOp::Frsqrte => {
+            let fpcr = core.ctx().fpcr;
+            let rmode = fpcr.rounding_mode();
+            let dn = fpcr.dn();
             let count = esize.lane_count(is_q);
             let mut res = 0u128;
+            let mut fpsr_flags = 0u32;
             for idx in 0..count {
                 let lane = read_lane_u64(vn, esize, idx);
-                let val = eval_two_reg_lane(lane, esize, op);
+                let val = match op {
+                    TwoRegOp::Frecpe => {
+                        if esize == ElemSize::S {
+                            let (bits, flags) = softfloat::frecpe_f32(
+                                u32::try_from(lane & 0xFFFF_FFFF).unwrap_or(0),
+                                rmode,
+                                dn,
+                            );
+                            fpsr_flags |= flags;
+                            u64::from(bits)
+                        } else {
+                            let (bits, flags) = softfloat::frecpe_f64(lane, rmode, dn);
+                            fpsr_flags |= flags;
+                            bits
+                        }
+                    }
+                    TwoRegOp::Frsqrte => {
+                        if esize == ElemSize::S {
+                            let (bits, flags) = softfloat::frsqrte_f32(
+                                u32::try_from(lane & 0xFFFF_FFFF).unwrap_or(0),
+                                dn,
+                            );
+                            fpsr_flags |= flags;
+                            u64::from(bits)
+                        } else {
+                            let (bits, flags) = softfloat::frsqrte_f64(lane, dn);
+                            fpsr_flags |= flags;
+                            bits
+                        }
+                    }
+                    _ => eval_two_reg_lane(lane, esize, op),
+                };
                 res = write_lane_u64(res, esize, idx, val);
+            }
+            if fpsr_flags != 0 {
+                let ctx = core.ctx_mut();
+                ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | fpsr_flags);
             }
             res
         }
@@ -1865,8 +1982,76 @@ fn execute_ext(core: &mut InterpA64, is_q: bool, pos: u8, rd: u8, rn: u8, rm: u8
     core.write_simd(rd, u128::from_le_bytes(dst));
 }
 
-fn execute_tbl(core: &mut InterpA64, is_q: bool, regs: u8, rd: u8, rn: u8, rm: u8) {
+fn execute_scalar_fp_est(core: &mut InterpA64, is_f64: bool, is_rsqrt: bool, rd: u8, rn: u8) {
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
+    let vn = core.read_simd(rn);
+    let (out, fpsr_flags) = if is_f64 {
+        let bits = u128_to_le_u64_pair(vn)[0];
+        let (res, flags) = if is_rsqrt {
+            softfloat::frsqrte_f64(bits, dn)
+        } else {
+            softfloat::frecpe_f64(bits, rmode, dn)
+        };
+        (u128::from(res), flags)
+    } else {
+        let [b0, b1, b2, b3, ..] = vn.to_le_bytes();
+        let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+        let (res, flags) = if is_rsqrt {
+            softfloat::frsqrte_f32(bits, dn)
+        } else {
+            softfloat::frecpe_f32(bits, rmode, dn)
+        };
+        (u128::from(res), flags)
+    };
+    if fpsr_flags != 0 {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | fpsr_flags);
+    }
+    core.write_simd(rd, out);
+}
+
+fn execute_scalar_fp_step(
+    core: &mut InterpA64,
+    is_f64: bool,
+    is_rsqrt: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+) {
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
+    let vn = core.read_simd(rn);
+    let vm = core.read_simd(rm);
+    let out = if is_f64 {
+        let a = u128_to_le_u64_pair(vn)[0];
+        let b = u128_to_le_u64_pair(vm)[0];
+        let res = if is_rsqrt {
+            softfloat::frsqrts_f64(a, b, rmode, dn)
+        } else {
+            softfloat::frecps_f64(a, b, rmode, dn)
+        };
+        u128::from(res)
+    } else {
+        let [a0, a1, a2, a3, ..] = vn.to_le_bytes();
+        let [b0, b1, b2, b3, ..] = vm.to_le_bytes();
+        let a = u32::from_le_bytes([a0, a1, a2, a3]);
+        let b = u32::from_le_bytes([b0, b1, b2, b3]);
+        let res = if is_rsqrt {
+            softfloat::frsqrts_f32(a, b, rmode, dn)
+        } else {
+            softfloat::frecps_f32(a, b, rmode, dn)
+        };
+        u128::from(res)
+    };
+    core.write_simd(rd, out);
+}
+
+fn execute_tbl(core: &mut InterpA64, is_q: bool, is_tbx: bool, regs: u8, rd: u8, rn: u8, rm: u8) {
     let out_len = if is_q { 16usize } else { 8usize };
+    let table_len = usize::from(regs).wrapping_mul(16);
     let mut table = [0u8; 64];
     for r in 0..usize::from(regs) {
         let reg_idx = rn.wrapping_add(u8::try_from(r).unwrap_or(0)) & 31;
@@ -1879,11 +2064,18 @@ fn execute_tbl(core: &mut InterpA64, is_q: bool, regs: u8, rd: u8, rn: u8, rm: u
         }
     }
     let indices = core.read_simd(rm).to_le_bytes();
+    let vd_bytes = core.read_simd(rd).to_le_bytes();
     let mut dst = [0u8; 16];
     for i in 0..out_len {
         let idx = usize::from(indices.get(i).copied().unwrap_or(0));
         if let Some(slot) = dst.get_mut(i) {
-            *slot = table.get(idx).copied().unwrap_or(0);
+            *slot = if idx < table_len {
+                table.get(idx).copied().unwrap_or(0)
+            } else if is_tbx {
+                vd_bytes.get(i).copied().unwrap_or(0)
+            } else {
+                0
+            };
         }
     }
     core.write_simd(rd, u128::from_le_bytes(dst));
@@ -2397,7 +2589,10 @@ mod tests {
             DecodeOutcome::Decoded(_)
         ));
         assert_eq!(decode_a64(0x2E02_4020), DecodeOutcome::Undefined); // EXT 8B #8
-        assert_eq!(decode_a64(0x0E02_1020), DecodeOutcome::Unsupported); // TBX
+        assert!(matches!(
+            decode_a64(0x0E02_1020),
+            DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::Tbl { is_tbx: true, .. }))
+        )); // TBX
         core.ctx_mut().v[1] = 0x11;
         core.ctx_mut().v[2] = 0x22;
         core.ctx_mut().v[3] = 0x0000_0000_0000_0010; // idx 16 (OOB for 1-reg, valid for 2-reg)
@@ -3432,5 +3627,120 @@ mod tests {
             u128_from_le_u64_pair([70, i64::MIN.cast_unsigned()])
         );
         assert!(core.ctx().fpsr.qc());
+    }
+
+    #[test]
+    fn neon_tbx_and_fp_estimates_vector_and_scalar() {
+        let mut core = InterpA64::new();
+        // TBX 8B (1 table reg): in-range idx reads table, out-of-range (>=16) preserves Vd, upper 64 zeroed.
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+            0x1E, 0x1F,
+        ]);
+        core.ctx_mut().v[2] =
+            u128::from_le_bytes([0, 15, 16, 255, 5, 20, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[0] = u128::from_le_bytes([
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+            0x11, 0x00,
+        ]);
+        run_one(&mut core, 0x0E02_1020); // TBX V0.8B, {V1.16B}, V2.8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([
+                0x10, 0x1F, 0xCC, 0xDD, 0x15, 0xFF, 0x11, 0x12, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+        );
+
+        // Vector FRECPE / FRSQRTE / FRECPS / FRSQRTS (2S & 2D) + Undefined for Q=0 size=3.
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 0, 3, 0b11101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 1, 3, 0b11101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 1, 2, 0b11111, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 0b11111, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        core.ctx_mut().v[1] = u128::from(1.0f32.to_bits()) | (u128::from(2.0f32.to_bits()) << 32);
+        run_one(&mut core, enc_two_reg(0, 0, 2, 0b11101, 1, 0)); // FRECPE V0.2S, V1.2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(0x3F7F_8000u32) | (u128::from(0x3EFF_8000u32) << 32)
+        );
+        run_one(&mut core, enc_two_reg(0, 1, 2, 0b11101, 1, 0)); // FRSQRTE V0.2S, V1.2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(0x3F7F_8000u32) | (u128::from(0x3F34_8000u32) << 32)
+        );
+        core.ctx_mut().v[2] = u128::from(1.5f32.to_bits()) | (u128::from(0.5f32.to_bits()) << 32);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b11111, 1, 0)); // FRECPS V0.2S, V1.2S, V2.2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(0.5f32.to_bits()) | (u128::from(1.0f32.to_bits()) << 32)
+        );
+        run_one(&mut core, enc_three_same(0, 0, 2, 2, 0b11111, 1, 0)); // FRSQRTS V0.2S, V1.2S, V2.2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(0.75f32.to_bits()) | (u128::from(1.0f32.to_bits()) << 32)
+        );
+
+        // Vector 2D FRECPE / FRSQRTE / FRECPS / FRSQRTS.
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([1.0f64.to_bits(), 2.0f64.to_bits()]);
+        run_one(&mut core, enc_two_reg(1, 0, 3, 0b11101, 1, 0)); // FRECPE V0.2D, V1.2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0x3FEF_F000_0000_0000, 0x3FDF_F000_0000_0000])
+        );
+        run_one(&mut core, enc_two_reg(1, 1, 3, 0b11101, 1, 0)); // FRSQRTE V0.2D, V1.2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0x3FEF_F000_0000_0000, 0x3FE6_9000_0000_0000])
+        );
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([1.5f64.to_bits(), 0.5f64.to_bits()]);
+        run_one(&mut core, enc_three_same(1, 0, 1, 2, 0b11111, 1, 0)); // FRECPS V0.2D, V1.2D, V2.2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0.5f64.to_bits(), 1.0f64.to_bits()])
+        );
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b11111, 1, 0)); // FRSQRTS V0.2D, V1.2D, V2.2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0.75f64.to_bits(), 1.0f64.to_bits()])
+        );
+
+        // Scalar FRECPE/FRSQRTE/FRECPS/FRSQRTS (S & D) + unsupported scalar encodings.
+        assert_eq!(decode_a64(0x5E21_D820), DecodeOutcome::Unsupported); // scalar SCVTF
+        assert_eq!(decode_a64(0x5E22_0420), DecodeOutcome::Unsupported); // other scalar 3-same
+        assert_eq!(decode_a64(0x5E00_0000), DecodeOutcome::Unsupported); // other scalar neon
+
+        core.ctx_mut().v[1] = u128::from(2.0f32.to_bits());
+        core.ctx_mut().v[2] = u128::from(0.5f32.to_bits());
+        run_one(&mut core, 0x5EA1_D820); // FRECPE S0, S1
+        assert_eq!(core.ctx().v[0], u128::from(0x3EFF_8000u32));
+        run_one(&mut core, 0x7EA1_D820); // FRSQRTE S0, S1
+        assert_eq!(core.ctx().v[0], u128::from(0x3F34_8000u32));
+        run_one(&mut core, 0x5E22_FC20); // FRECPS S0, S1, S2
+        assert_eq!(core.ctx().v[0], u128::from(1.0f32.to_bits()));
+        run_one(&mut core, 0x5EA2_FC20); // FRSQRTS S0, S1, S2
+        assert_eq!(core.ctx().v[0], u128::from(1.0f32.to_bits()));
+
+        core.ctx_mut().v[1] = u128::from(2.0f64.to_bits());
+        core.ctx_mut().v[2] = u128::from(0.5f64.to_bits());
+        run_one(&mut core, 0x5EE1_D820); // FRECPE D0, D1
+        assert_eq!(core.ctx().v[0], u128::from(0x3FDF_F000_0000_0000u64));
+        run_one(&mut core, 0x7EE1_D820); // FRSQRTE D0, D1
+        assert_eq!(core.ctx().v[0], u128::from(0x3FE6_9000_0000_0000u64));
+        run_one(&mut core, 0x5E62_FC20); // FRECPS D0, D1, D2
+        assert_eq!(core.ctx().v[0], u128::from(1.0f64.to_bits()));
+        run_one(&mut core, 0x5EE2_FC20); // FRSQRTS D0, D1, D2
+        assert_eq!(core.ctx().v[0], u128::from(1.0f64.to_bits()));
     }
 }

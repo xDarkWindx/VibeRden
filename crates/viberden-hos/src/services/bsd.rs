@@ -284,6 +284,8 @@ pub struct BsdState {
     pub client_registered: bool,
     /// Whether `StartMonitoring` has been called at least once.
     pub monitoring_started: bool,
+    offline_rejections: u64,
+    infinite_timeout_immediate_returns: u64,
     slots: Vec<Option<OfflineSocket>>,
 }
 
@@ -300,8 +302,23 @@ impl BsdState {
         Self {
             client_registered: false,
             monitoring_started: false,
+            offline_rejections: 0,
+            infinite_timeout_immediate_returns: 0,
             slots: vec![None; MAX_BSD_FDS],
         }
+    }
+
+    /// Returns the number of deterministic offline/unconnected socket rejections returned so far.
+    #[must_use]
+    pub const fn offline_rejections(&self) -> u64 {
+        self.offline_rejections
+    }
+
+    /// Returns the number of offline `Select`/`Poll` calls with an infinite timeout that returned
+    /// immediately with zero ready descriptors.
+    #[must_use]
+    pub const fn infinite_timeout_immediate_returns(&self) -> u64 {
+        self.infinite_timeout_immediate_returns
     }
 
     /// Returns the number of currently open offline socket descriptors.
@@ -405,7 +422,7 @@ impl BsdService {
         }
     }
 
-    fn handle_select(req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_select(&self, req: &IpcRequest<'_>) -> IpcResponse {
         let (Some(nfds), Some(sec), Some(usec), Some(&timeout_is_null)) = (
             read_i32_le(req.raw_in, 0),
             read_i64_le(req.raw_in, 8),
@@ -417,8 +434,16 @@ impl BsdService {
         if nfds < 0 {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
-        if timeout_is_null == 0 && (sec < 0 || !(0..1_000_000).contains(&usec)) {
+        let is_infinite_timeout = timeout_is_null != 0;
+        if !is_infinite_timeout && (sec < 0 || !(0..1_000_000).contains(&usec)) {
             return bsd_ret_errno(-1, BsdErrno::Inval);
+        }
+        if is_infinite_timeout {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            guard.infinite_timeout_immediate_returns =
+                guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
         let mut resp = bsd_ret_errno(0, BsdErrno::Success);
         for (idx, &len) in req.buffer_b_lens.iter().take(3).enumerate() {
@@ -428,7 +453,7 @@ impl BsdService {
     }
 
     fn handle_poll(&self, req: &IpcRequest<'_>) -> IpcResponse {
-        let (Some(nfds), Some(_timeout)) = (read_i32_le(req.raw_in, 0), read_i32_le(req.raw_in, 4))
+        let (Some(nfds), Some(timeout)) = (read_i32_le(req.raw_in, 0), read_i32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -438,7 +463,15 @@ impl BsdService {
         if nfds_usize > MAX_BSD_FDS {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
+        let is_infinite_timeout = timeout < 0;
         if nfds_usize == 0 {
+            if is_infinite_timeout {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.infinite_timeout_immediate_returns =
+                    guard.infinite_timeout_immediate_returns.saturating_add(1);
+            }
             return bsd_ret_errno(0, BsdErrno::Success);
         }
         let needed_bytes = nfds_usize.saturating_mul(BSD_POLLFD_SIZE);
@@ -454,7 +487,7 @@ impl BsdService {
         if in_buf.len() < needed_bytes || out_cap < needed_bytes {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
         let mut out = vec![0_u8; needed_bytes];
@@ -477,6 +510,10 @@ impl BsdService {
             if let Some(rev_dst) = out.get_mut(events_end..off.saturating_add(BSD_POLLFD_SIZE)) {
                 rev_dst.copy_from_slice(&revents.to_le_bytes());
             }
+        }
+        if ready_count == 0 && is_infinite_timeout {
+            guard.infinite_timeout_immediate_returns =
+                guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
         let mut resp = bsd_ret_errno(ready_count, BsdErrno::Success);
         resp.out_buffers_b.push((0, out));
@@ -679,18 +716,20 @@ impl BsdService {
         let Some(fd) = read_i32_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
         let errno = match guard.get(fd) {
             Some(sock) => {
-                if sock.non_blocking
+                let err = if sock.non_blocking
                     && let Some(nb) = nonblock_errno
                 {
                     nb
                 } else {
                     offline_errno
-                }
+                };
+                guard.offline_rejections = guard.offline_rejections.saturating_add(1);
+                err
             }
             None => BsdErrno::Badf,
         };
@@ -731,7 +770,7 @@ impl ServiceHandler for BsdService {
             }
             2 => self.handle_socket(req, false),
             3 => self.handle_socket(req, true),
-            5 => Self::handle_select(req),
+            5 => self.handle_select(req),
             6 => self.handle_poll(req),
             8 => {
                 self.handle_fd_offline_err(req, 8, BsdErrno::NotConn, Some(BsdErrno::Again), false)
@@ -1768,6 +1807,158 @@ mod tests {
         assert_eq!(
             parse_ret_errno(&call(&mut bsd_u, 17, &unknown, &[], &[4]).raw_out),
             (-1, BsdErrno::NoProtoOpt as u32)
+        );
+    }
+
+    #[test]
+    fn bsd_tracks_offline_rejections_and_infinite_timeout_immediate_returns() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let mut bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            0
+        );
+
+        let mut sock_in = Vec::new();
+        sock_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        sock_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        sock_in.extend_from_slice(&0_u32.to_le_bytes());
+        let (fd, err) = parse_ret_errno(&call(&mut bsd_u, 2, &sock_in, &[], &[]).raw_out);
+        assert_eq!(err, BsdErrno::Success as u32);
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        // Invalid fd returns EBADF and does NOT increment offline_rejections.
+        let mut bad_fd_in = Vec::new();
+        bad_fd_in.extend_from_slice(&99_i32.to_le_bytes());
+        bad_fd_in.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 14, &bad_fd_in, &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        assert_eq!(state.lock().unwrap().offline_rejections(), 0);
+
+        // Offline operations on open fd increment offline_rejections deterministically.
+        let mut fd_flags = Vec::new();
+        fd_flags.extend_from_slice(&fd.to_le_bytes());
+        fd_flags.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 14, &fd.to_le_bytes(), &[], &[]).raw_out),
+            (-1, BsdErrno::NetDown as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 8, &fd_flags, &[], &[]).raw_out),
+            (-1, BsdErrno::NotConn as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 24, &fd.to_le_bytes(), &[], &[]).raw_out),
+            (-1, BsdErrno::NotConn as u32)
+        );
+        assert_eq!(state.lock().unwrap().offline_rejections(), 3);
+
+        // Select: finite timeout (timeout_is_null = 0) does NOT increment counter;
+        // infinite timeout (timeout_is_null = 1) DOES increment counter.
+        let mut sel_finite = vec![0_u8; 25];
+        sel_finite[0..4].copy_from_slice(&1_i32.to_le_bytes());
+        sel_finite[8..16].copy_from_slice(&0_i64.to_le_bytes());
+        sel_finite[16..24].copy_from_slice(&500_i64.to_le_bytes());
+        sel_finite[24] = 0;
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 5, &sel_finite, &[], &[8]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            0
+        );
+
+        let mut sel_inf = vec![0_u8; 25];
+        sel_inf[0..4].copy_from_slice(&1_i32.to_le_bytes());
+        sel_inf[8..16].copy_from_slice(&(-1_i64).to_le_bytes());
+        sel_inf[16..24].copy_from_slice(&(-1_i64).to_le_bytes());
+        sel_inf[24] = 1;
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 5, &sel_inf, &[], &[8]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            1
+        );
+
+        // Poll with nfds == 0: finite timeout (0, +10) -> 0; infinite timeout (-1) -> increments.
+        let mut poll_zero_finite = Vec::new();
+        poll_zero_finite.extend_from_slice(&0_i32.to_le_bytes());
+        poll_zero_finite.extend_from_slice(&0_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_zero_finite, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            1
+        );
+
+        let mut poll_zero_inf = Vec::new();
+        poll_zero_inf.extend_from_slice(&0_i32.to_le_bytes());
+        poll_zero_inf.extend_from_slice(&(-1_i32).to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_zero_inf, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            2
+        );
+
+        // Poll with valid open fd: finite timeout (10 ms) -> 0 ready, counter unchanged;
+        // infinite timeout (-1) -> 0 ready, counter increments.
+        let mut pfd_valid = Vec::new();
+        pfd_valid.extend_from_slice(&fd.to_le_bytes());
+        pfd_valid.extend_from_slice(&1_u16.to_le_bytes());
+        pfd_valid.extend_from_slice(&0_u16.to_le_bytes());
+        let mut poll_one_finite = Vec::new();
+        poll_one_finite.extend_from_slice(&1_i32.to_le_bytes());
+        poll_one_finite.extend_from_slice(&10_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_one_finite, &[&pfd_valid], &[8]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            2
+        );
+
+        let mut poll_one_inf = Vec::new();
+        poll_one_inf.extend_from_slice(&1_i32.to_le_bytes());
+        poll_one_inf.extend_from_slice(&(-1_i32).to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_one_inf, &[&pfd_valid], &[8]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            3
+        );
+
+        // Poll with invalid fd + infinite timeout (-1): POLLNVAL checked first -> ready_count == 1
+        // and infinite_timeout_immediate_returns MUST NOT increment.
+        let mut pfd_invalid = Vec::new();
+        pfd_invalid.extend_from_slice(&77_i32.to_le_bytes());
+        pfd_invalid.extend_from_slice(&1_u16.to_le_bytes());
+        pfd_invalid.extend_from_slice(&0_u16.to_le_bytes());
+        let inv_resp = call(&mut bsd_u, 6, &poll_one_inf, &[&pfd_invalid], &[8]);
+        assert_eq!(
+            parse_ret_errno(&inv_resp.raw_out),
+            (1, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            u16::from_le_bytes([inv_resp.out_buffers_b[0][6], inv_resp.out_buffers_b[0][7]]),
+            super::BSD_POLLNVAL
+        );
+        assert_eq!(
+            state.lock().unwrap().infinite_timeout_immediate_returns(),
+            3
         );
     }
 }

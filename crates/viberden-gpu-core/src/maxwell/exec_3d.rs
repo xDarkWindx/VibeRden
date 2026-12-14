@@ -13,6 +13,7 @@ use super::{
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dRenderTarget, Maxwell3dScissor,
     Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
     Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
+    NUM_RENDER_TARGETS,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -175,6 +176,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub depth_state: Maxwell3dDepthState,
     /// RT[0] blend and color write-mask state.
     pub blend_state: Maxwell3dBlendState,
+    /// Per-attachment blend and color write-mask states (`RT[0..8]`).
+    pub blend_states: [Maxwell3dBlendState; NUM_RENDER_TARGETS],
     /// `VertexB` (`SP[1]`) shader program binding.
     pub vertex_program: Maxwell3dShaderProgramSnapshot,
     /// Fragment/Pixel (`SP[5]`) shader program binding.
@@ -368,6 +371,7 @@ fn build_draw_snapshot_common(
         scissor: state.scissor,
         depth_state: state.depth_state,
         blend_state: state.blend_state,
+        blend_states: state.blend_states,
         vertex_program,
         fragment_program,
         const_buffers: state.const_buffers,

@@ -46,6 +46,9 @@ use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
 type Res<T> = Result<T, E>;
 
+/// Maximum simultaneous color attachments supported in Maxwell 3D MRT (`RT0..RT7`).
+pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+
 const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     base_mip_level: 0,
@@ -259,6 +262,7 @@ pub struct Maxwell3dDeviceLimits {
     pub max_per_stage_descriptor_sampled_images: u32,
     pub max_viewport_dimensions: [u32; 2],
     pub viewport_bounds_range: [f32; 2],
+    pub max_color_attachments: u32,
 }
 
 impl Maxwell3dDeviceLimits {
@@ -276,6 +280,7 @@ impl Maxwell3dDeviceLimits {
             max_per_stage_descriptor_sampled_images: limits.max_per_stage_descriptor_sampled_images,
             max_viewport_dimensions: limits.max_viewport_dimensions,
             viewport_bounds_range: limits.viewport_bounds_range,
+            max_color_attachments: limits.max_color_attachments,
         }
     }
 
@@ -632,13 +637,13 @@ pub const fn pixel_format_to_maxwell_rt(format: PixelFormat) -> Res<MaxwellRtFor
 pub struct Maxwell3dPipelineKey {
     pub vs_cache_key: ShaderCacheKey,
     pub fs_cache_key: ShaderCacheKey,
-    pub target_format: MaxwellRtFormat,
+    pub target_formats: Vec<MaxwellRtFormat>,
     pub depth_format: MaxwellDepthFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
     pub stencil_state: StencilState,
-    pub blend_state: BlendState,
+    pub blend_states: Vec<BlendState>,
     pub rasterizer_state: RasterizerState,
 }
 
@@ -1021,12 +1026,16 @@ fn clear_color_to_vk(
     }
 }
 
-pub(crate) fn translate_config_for_rt(
+pub(crate) fn translate_config_for_rts(
     base: &TranslateConfig,
-    target_format: MaxwellRtFormat,
+    target_formats: &[MaxwellRtFormat],
 ) -> TranslateConfig {
     let mut cfg = *base;
-    cfg.color_output_types[0] = color_output_type_for_rt(target_format);
+    for (idx, &fmt) in target_formats.iter().enumerate() {
+        if let Some(slot) = cfg.color_output_types.get_mut(idx) {
+            *slot = color_output_type_for_rt(fmt);
+        }
+    }
     cfg
 }
 
@@ -1053,6 +1062,27 @@ pub(crate) fn compute_shader_cache_key(
     ))
 }
 
+fn validate_mrt_blend_attachments(
+    target_formats: &[MaxwellRtFormat],
+    blend_states: &[BlendState],
+) -> Res<()> {
+    if target_formats.is_empty()
+        || target_formats.len() > MAX_COLOR_ATTACHMENTS
+        || target_formats.len() != blend_states.len()
+    {
+        return Err(E::RecorderStateViolation("invalid_color_attachment_count"));
+    }
+    for (&fmt, &blend) in target_formats.iter().zip(blend_states) {
+        if blend.enable && fmt.numeric().is_integer() {
+            return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+        }
+        if blend.enable && fmt.has_ignored_alpha() && blend_reads_dst_alpha(blend) {
+            return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
+        }
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline key builder groups all content-addressed state fields"
@@ -1060,39 +1090,36 @@ pub(crate) fn compute_shader_cache_key(
 pub(crate) fn compute_pipeline_key(
     vs_bytecode: &[u8],
     fs_bytecode: &[u8],
-    target_format: MaxwellRtFormat,
+    target_formats: &[MaxwellRtFormat],
     depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
     stencil_state: StencilState,
-    blend_state: BlendState,
+    blend_states: &[BlendState],
     rasterizer_state: RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
-    if blend_state.enable && target_format.numeric().is_integer() {
-        return Err(E::UnsupportedPacket("blend_on_integer_rt"));
-    }
-    if blend_state.enable && target_format.has_ignored_alpha() && blend_reads_dst_alpha(blend_state)
-    {
-        return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
-    }
+    validate_mrt_blend_attachments(target_formats, blend_states)?;
     vertex_layout.validate_against(device_limits)?;
     let vs_cache_key =
         compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, translate_config)?;
-    let fs_cfg = translate_config_for_rt(translate_config, target_format);
+    let fs_cfg = translate_config_for_rts(translate_config, target_formats);
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         vs_cache_key,
         fs_cache_key,
-        target_format,
+        target_formats: target_formats.to_vec(),
         depth_format,
         topology,
         vertex_layout: vertex_layout.clone(),
         depth_state,
         stencil_state: stencil_state.normalized_for_key(),
-        blend_state: blend_state.normalized_for_key(),
+        blend_states: blend_states
+            .iter()
+            .map(|b| b.normalized_for_key())
+            .collect(),
         rasterizer_state,
     })
 }
@@ -1107,13 +1134,13 @@ fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModul
 pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vs_bytecode: &'a [u8],
     pub(crate) fs_bytecode: &'a [u8],
-    pub(crate) target_format: MaxwellRtFormat,
+    pub(crate) target_formats: &'a [MaxwellRtFormat],
     pub(crate) depth_format: MaxwellDepthFormat,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
     pub(crate) stencil_state: StencilState,
-    pub(crate) blend_state: BlendState,
+    pub(crate) blend_states: &'a [BlendState],
     pub(crate) rasterizer_state: RasterizerState,
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
     pub(crate) translate_config: &'a TranslateConfig,
@@ -1160,16 +1187,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     vk_pipeline_cache: vk::PipelineCache,
     inputs: &CompilePipelineInputs<'_>,
 ) -> Res<Maxwell3dVkPipeline> {
-    if inputs.blend_state.enable && inputs.target_format.numeric().is_integer() {
-        return Err(E::UnsupportedPacket("blend_on_integer_rt"));
-    }
-    if inputs.blend_state.enable
-        && inputs.target_format.has_ignored_alpha()
-        && blend_reads_dst_alpha(inputs.blend_state)
-    {
-        return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
-    }
-    let vk_format = map_rt_format_to_vk(inputs.target_format);
+    validate_mrt_blend_attachments(inputs.target_formats, inputs.blend_states)?;
+    let vk_formats: Vec<vk::Format> = inputs
+        .target_formats
+        .iter()
+        .map(|&f| map_rt_format_to_vk(f))
+        .collect();
     inputs
         .vertex_layout
         .validate_against(inputs.device_limits)?;
@@ -1181,7 +1204,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     }
     validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
 
-    let fs_cfg = translate_config_for_rt(inputs.translate_config, inputs.target_format);
+    let fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -1239,13 +1262,13 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pipeline_layout,
         vert_mod,
         frag_mod,
-        vk_format,
+        &vk_formats,
         inputs.depth_format,
         inputs.topology,
         inputs.vertex_layout,
         inputs.depth_state,
         inputs.stencil_state,
-        inputs.blend_state,
+        inputs.blend_states,
         inputs.rasterizer_state,
     );
     // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
@@ -1295,13 +1318,13 @@ fn build_graphics_pipeline(
     layout: vk::PipelineLayout,
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
-    vk_format: vk::Format,
+    color_vk_formats: &[vk::Format],
     depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
     stencil_state: StencilState,
-    blend_state: BlendState,
+    blend_states: &[BlendState],
     rasterizer_state: RasterizerState,
 ) -> Res<vk::Pipeline> {
     let stages = [
@@ -1361,14 +1384,14 @@ fn build_graphics_pipeline(
         .stencil_test_enable(stencil_state.enable)
         .front(stencil_state.front.to_vk())
         .back(stencil_state.back.to_vk());
-    let blend_att = [blend_state.to_vk_attachment()];
-    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let blend_atts: Vec<vk::PipelineColorBlendAttachmentState> =
+        blend_states.iter().map(|b| b.to_vk_attachment()).collect();
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-    let color_fmts = [vk_format];
     let depth_vk_format = depth_format.to_vk();
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_fmts)
+        .color_attachment_formats(color_vk_formats)
         .depth_attachment_format(depth_vk_format)
         .stencil_attachment_format(depth_vk_format);
     let gp = vk::GraphicsPipelineCreateInfo::default()
@@ -1839,7 +1862,7 @@ const fn finished_err() -> E {
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
-    target: Option<MaxwellColorTarget>,
+    targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
@@ -1911,7 +1934,7 @@ impl Maxwell3dVkSession {
         };
         Ok(Self {
             context: Some(context),
-            target: Some(target),
+            targets: vec![target],
             depth_target: Some(depth_target),
             vk_pipeline_cache,
             device_limits,
@@ -2002,8 +2025,7 @@ impl Maxwell3dVkSession {
         height: u32,
         format: MaxwellRtFormat,
     ) -> Res<()> {
-        let cur_depth_fmt = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
-        self.reconfigure_target_with_depth(width, height, format, cur_depth_fmt)
+        self.reconfigure_targets(width, height, &[format], None)
     }
 
     /// Reconfigures the offscreen color and depth-stencil targets in-place while preserving the
@@ -2015,31 +2037,75 @@ impl Maxwell3dVkSession {
         format: MaxwellRtFormat,
         depth_format: MaxwellDepthFormat,
     ) -> Res<()> {
-        let (cur_w, cur_h, cur_fmt) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
-            (t.width, t.height, t.rt_format)
+        self.reconfigure_targets(width, height, &[format], Some(depth_format))
+    }
+
+    /// Reconfigures 1..=8 offscreen color attachments (and optionally depth-stencil format) in-place
+    /// while preserving the live [`VkHeadlessContext`], `VkPipelineCache`, textures, and compiled
+    /// pipeline pool. When `depth_format` is `None`, preserves the current depth-stencil format.
+    pub fn reconfigure_targets(
+        &mut self,
+        width: u32,
+        height: u32,
+        formats: &[MaxwellRtFormat],
+        depth_format: Option<MaxwellDepthFormat>,
+    ) -> Res<()> {
+        if formats.is_empty() || formats.len() > MAX_COLOR_ATTACHMENTS {
+            return Err(E::RecorderStateViolation("invalid_mrt_count"));
+        }
+        let max_att = usize::try_from(self.device_limits.max_color_attachments)
+            .unwrap_or(MAX_COLOR_ATTACHMENTS)
+            .min(MAX_COLOR_ATTACHMENTS);
+        if formats.len() > max_att {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_max_color_attachments_exceeded",
+            ));
+        }
+        let (cur_w, cur_h) = {
+            let t0 = self.targets.first().ok_or_else(finished_err)?;
+            (t0.width, t0.height)
         };
         let cur_depth_fmt = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
-        if cur_w == width && cur_h == height && cur_fmt == format && cur_depth_fmt == depth_format {
+        let desired_depth_fmt = depth_format.unwrap_or(cur_depth_fmt);
+        let formats_match = self.targets.len() == formats.len()
+            && self
+                .targets
+                .iter()
+                .zip(formats.iter())
+                .all(|(t, &f)| t.rt_format == f);
+        let color_changed = cur_w != width || cur_h != height || !formats_match;
+        let depth_changed = cur_w != width || cur_h != height || cur_depth_fmt != desired_depth_fmt;
+        if !color_changed && !depth_changed {
             return Ok(());
         }
         self.device_limits
             .validate_target_dimensions(width, height)?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let color_changed = cur_w != width || cur_h != height || cur_fmt != format;
-        let depth_changed = cur_w != width || cur_h != height || cur_depth_fmt != depth_format;
-        let new_target = if color_changed {
-            Some(MaxwellColorTarget::create(ctx, width, height, format)?)
-        } else {
-            None
-        };
+        let mut new_targets: Option<Vec<MaxwellColorTarget>> = None;
+        if color_changed {
+            let mut created = Vec::with_capacity(formats.len());
+            for &fmt in formats {
+                match MaxwellColorTarget::create(ctx, width, height, fmt) {
+                    Ok(t) => created.push(t),
+                    Err(e) => {
+                        for t in created {
+                            t.destroy(dev);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            new_targets = Some(created);
+        }
         let new_depth = if depth_changed {
-            match MaxwellDepthTarget::create(ctx, width, height, depth_format) {
+            match MaxwellDepthTarget::create(ctx, width, height, desired_depth_fmt) {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    if let Some(t) = new_target {
-                        t.destroy(dev);
+                    if let Some(targets) = new_targets {
+                        for t in targets {
+                            t.destroy(dev);
+                        }
                     }
                     return Err(e);
                 }
@@ -2047,10 +2113,11 @@ impl Maxwell3dVkSession {
         } else {
             None
         };
-        if let Some(t) = new_target
-            && let Some(old_target) = self.target.replace(t)
-        {
-            old_target.destroy(dev);
+        if let Some(created) = new_targets {
+            let old_targets = std::mem::replace(&mut self.targets, created);
+            for old in old_targets {
+                old.destroy(dev);
+            }
         }
         if let Some(d) = new_depth
             && let Some(old_depth) = self.depth_target.replace(d)
@@ -2073,24 +2140,32 @@ impl Maxwell3dVkSession {
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
         stencil_state: StencilState,
-        blend_state: BlendState,
+        blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
-        let target = self.target.as_ref().ok_or_else(finished_err)?;
-        validate_rt_blend_support(blend_state.enable, target.rt_format, target.supports_blend)?;
-        let target_format = target.rt_format;
+        if self.targets.is_empty() {
+            return Err(finished_err());
+        }
+        if blend_states.len() != self.targets.len() {
+            return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
+        }
+        let mut target_formats = Vec::with_capacity(self.targets.len());
+        for (target, &blend) in self.targets.iter().zip(blend_states.iter()) {
+            validate_rt_blend_support(blend.enable, target.rt_format, target.supports_blend)?;
+            target_formats.push(target.rt_format);
+        }
         let depth_format = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
         self.pool.get_or_compile(
             vs_bytecode,
             fs_bytecode,
-            target_format,
+            &target_formats,
             depth_format,
             topology,
             vertex_layout,
             depth_state,
             stencil_state,
-            blend_state,
+            blend_states,
             rasterizer_state,
         )
     }
@@ -2244,11 +2319,24 @@ impl Maxwell3dVkSession {
     }
 
     /// Uploads raw tightly-packed target-format pixels (`width * height * bpp` bytes in native
-    /// target byte order) into the offscreen color target so guest CPU/I2M/DMA writes remain the
-    /// source of truth before draws.
+    /// target byte order) into offscreen color target `0`.
     pub fn upload_color_target_raw(&mut self, pixels: &[u8]) -> Res<()> {
+        self.upload_color_target_raw_at(0, pixels)
+    }
+
+    /// Uploads raw tightly-packed target-format pixels (`width * height * bpp` bytes in native
+    /// target byte order) into offscreen color target `attachment_index` so guest CPU/I2M/DMA
+    /// writes remain the source of truth before draws.
+    pub fn upload_color_target_raw_at(
+        &mut self,
+        attachment_index: usize,
+        pixels: &[u8],
+    ) -> Res<()> {
         let (old_layout, image, width, height, bpp) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            let t = self
+                .targets
+                .get(attachment_index)
+                .ok_or_else(finished_err)?;
             (
                 t.layout,
                 t.image,
@@ -2283,7 +2371,7 @@ impl Maxwell3dVkSession {
             staging.destroy(ctx);
         }
         copy_res?;
-        if let Some(t) = self.target.as_mut() {
+        if let Some(t) = self.targets.get_mut(attachment_index) {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
             t.initialized = true;
         }
@@ -2683,7 +2771,7 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         let (old_color_layout, color_image, color_view, width, height, rt_format) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            let t = self.targets.first().ok_or_else(finished_err)?;
             (t.layout, t.image, t.view, t.width, t.height, t.rt_format)
         };
         let vk_clear_color = match clear_color {
@@ -2745,7 +2833,7 @@ impl Maxwell3dVkSession {
         }
         self.submit_and_wait(cb)?;
         if clear_color.is_some()
-            && let Some(t) = self.target.as_mut()
+            && let Some(t) = self.targets.first_mut()
         {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
             t.initialized = true;
@@ -2781,7 +2869,7 @@ impl Maxwell3dVkSession {
         rect: Maxwell3dScissor,
     ) -> Res<()> {
         let (old_layout, initialized, color_image, color_view, width, height, rt_format) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            let t = self.targets.first().ok_or_else(finished_err)?;
             (
                 t.layout,
                 t.initialized,
@@ -2850,7 +2938,7 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_end_rendering(cb) };
         }
         self.submit_and_wait(cb)?;
-        if let Some(t) = self.target.as_mut() {
+        if let Some(t) = self.targets.first_mut() {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
         }
         Ok(())
@@ -2881,8 +2969,31 @@ impl Maxwell3dVkSession {
         first_vertex: u32,
         first_instance: u32,
     ) -> Res<()> {
+        self.draw_arrays_instanced_mrt(
+            desc,
+            &[],
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced non-indexed Maxwell 3D draw (`vkCmdDraw`) into 1..=8 active offscreen
+    /// color attachments, where `desc.blend_state` applies to RT0 and `extra_blend_states` applies
+    /// to RT1..RTn.
+    pub fn draw_arrays_instanced_mrt(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Res<()> {
         self.draw_common(
             desc,
+            extra_blend_states,
             DrawKind::Arrays {
                 vertex_count,
                 instance_count,
@@ -2930,8 +3041,41 @@ impl Maxwell3dVkSession {
         vertex_offset: i32,
         first_instance: u32,
     ) -> Res<()> {
+        self.draw_indexed_instanced_mrt(
+            desc,
+            &[],
+            indices,
+            index_type,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced indexed Maxwell 3D draw (`vkCmdDrawIndexed`) into 1..=8 active
+    /// offscreen color attachments, where `desc.blend_state` applies to RT0 and `extra_blend_states`
+    /// applies to RT1..RTn.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDrawIndexed parameters plus per-RT blend states"
+    )]
+    pub fn draw_indexed_instanced_mrt(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Res<()> {
         self.draw_common(
             desc,
+            extra_blend_states,
             DrawKind::Indexed {
                 indices,
                 index_type,
@@ -2944,7 +3088,12 @@ impl Maxwell3dVkSession {
         )
     }
 
-    fn draw_common(&mut self, desc: &Maxwell3dDrawDesc<'_>, kind: DrawKind<'_>) -> Res<()> {
+    fn draw_common(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        kind: DrawKind<'_>,
+    ) -> Res<()> {
         let vk_vp = desc.viewport.to_vk_against(&self.device_limits)?;
         let vk_sc = desc.scissor.to_vk()?;
         desc.vertex_layout.validate_against(&self.device_limits)?;
@@ -2994,6 +3143,9 @@ impl Maxwell3dVkSession {
             }
         }
 
+        let mut blend_states = Vec::with_capacity(extra_blend_states.len().saturating_add(1));
+        blend_states.push(desc.blend_state);
+        blend_states.extend_from_slice(extra_blend_states);
         let pipe = self.get_or_compile_pipeline(
             desc.vs_bytecode,
             desc.fs_bytecode,
@@ -3001,7 +3153,7 @@ impl Maxwell3dVkSession {
             desc.vertex_layout,
             desc.depth_state,
             desc.stencil_state,
-            desc.blend_state,
+            &blend_states,
             desc.rasterizer_state,
         )?;
         let mut transient = DrawTransient::empty();
@@ -3022,13 +3174,17 @@ impl Maxwell3dVkSession {
         vk_sc: vk::Rect2D,
         transient: &mut DrawTransient,
     ) -> Res<()> {
-        let (old_layout, initialized, image, view, width, height) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
-            (t.layout, t.initialized, t.image, t.view, t.width, t.height)
+        let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
+            let t0 = self.targets.first().ok_or_else(finished_err)?;
+            let mut list = Vec::with_capacity(self.targets.len());
+            for t in &self.targets {
+                if !t.initialized {
+                    return Err(E::RecorderStateViolation("draw_uninitialized_target"));
+                }
+                list.push((t.layout, t.image, t.view));
+            }
+            (t0.width, t0.height, list)
         };
-        if !initialized {
-            return Err(E::RecorderStateViolation("draw_uninitialized_target"));
-        }
         let (depth_old_layout, depth_initialized, stencil_initialized, depth_image, depth_view) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (
@@ -3082,13 +3238,18 @@ impl Maxwell3dVkSession {
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+            let mut color_atts = Vec::with_capacity(color_targets.len());
+            for &(old_layout, image, view) in &color_targets {
+                cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+                color_atts.push(
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(view)
+                        .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE),
+                );
+            }
             cmd_depth_barrier_to_attachment(dev, cb, depth_image, depth_old_layout);
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)];
             let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
             let depth_att = vk::RenderingAttachmentInfo::default()
                 .image_view(depth_view)
@@ -3105,10 +3266,10 @@ impl Maxwell3dVkSession {
             let info = vk::RenderingInfo::default()
                 .render_area(area)
                 .layer_count(1)
-                .color_attachments(&att)
+                .color_attachments(&color_atts)
                 .depth_attachment(&depth_att)
                 .stencil_attachment(&stencil_att);
-            // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+            // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in `COLOR_ATTACHMENT_OPTIMAL`.
             unsafe { dev.cmd_begin_rendering(cb, &info) };
             // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
             unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline) };
@@ -3138,7 +3299,7 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_end_rendering(cb) };
         }
         self.submit_and_wait(cb)?;
-        if let Some(t) = self.target.as_mut() {
+        for t in &mut self.targets {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
         }
         if let Some(d) = self.depth_target.as_mut() {
@@ -3147,11 +3308,20 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Reads back the offscreen color target in its native Vulkan format byte order
+    /// Reads back offscreen color target `0` in its native Vulkan format byte order
     /// (`width * height * bpp` bytes, no channel swizzling).
     pub fn readback_color_raw(&mut self) -> Res<Vec<u8>> {
+        self.readback_color_raw_at(0)
+    }
+
+    /// Reads back offscreen color target `attachment_index` in its native Vulkan format byte order
+    /// (`width * height * bpp` bytes, no channel swizzling).
+    pub fn readback_color_raw_at(&mut self, attachment_index: usize) -> Res<Vec<u8>> {
         let (old_layout, initialized, image, width, height, bpp) = {
-            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            let t = self
+                .targets
+                .get(attachment_index)
+                .ok_or_else(finished_err)?;
             (
                 t.layout,
                 t.initialized,
@@ -3180,7 +3350,7 @@ impl Maxwell3dVkSession {
             self.record_and_submit_readback(image, old_layout, width, height, &staging, rb_u64);
         let read_res = match copy_res {
             Ok(()) => {
-                if let Some(t) = self.target.as_mut() {
+                if let Some(t) = self.targets.get_mut(attachment_index) {
                     t.layout = Lay::TRANSFER_SRC_OPTIMAL;
                 }
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -3196,7 +3366,7 @@ impl Maxwell3dVkSession {
 
     /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`width * height * 4`).
     pub fn readback_rgba(&mut self) -> Res<Vec<u8>> {
-        let vk_format = self.target.as_ref().ok_or_else(finished_err)?.vk_format;
+        let vk_format = self.targets.first().ok_or_else(finished_err)?.vk_format;
         let mut bytes = self.readback_color_raw()?;
         normalize_present_readback_rgba8(&mut bytes, vk_format)?;
         Ok(bytes)
@@ -3287,7 +3457,7 @@ impl Maxwell3dVkSession {
         if let Some(depth) = self.depth_target.take() {
             depth.destroy(dev);
         }
-        if let Some(target) = self.target.take() {
+        for target in std::mem::take(&mut self.targets) {
             target.destroy(dev);
         }
         outcome
@@ -4312,6 +4482,7 @@ mod tests {
             max_image_dimension_2d: 4096,
             max_per_stage_descriptor_samplers: 16,
             max_per_stage_descriptor_sampled_images: 16,
+            max_color_attachments: 8,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -5384,7 +5555,7 @@ mod tests {
                 &layout,
                 DepthState::default(),
                 StencilState::default(),
-                BlendState::default(),
+                &[BlendState::default()],
                 RasterizerState::default(),
             )
             .unwrap();
@@ -5671,16 +5842,16 @@ mod tests {
         let key_rgba = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState {
+            &[BlendState {
                 color_write_mask: 0x0F,
                 ..BlendState::default()
-            },
+            }],
             RasterizerState::default(),
             &limits,
             &cfg,
@@ -5689,16 +5860,16 @@ mod tests {
         let key_all_bits = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState {
+            &[BlendState {
                 color_write_mask: 0xFF,
                 ..BlendState::default()
-            },
+            }],
             RasterizerState::default(),
             &limits,
             &cfg,
@@ -5707,23 +5878,23 @@ mod tests {
         let key_rgb_only = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState {
+            &[BlendState {
                 color_write_mask: 0x07,
                 ..BlendState::default()
-            },
+            }],
             RasterizerState::default(),
             &limits,
             &cfg,
         )
         .unwrap();
         assert_eq!(key_rgba, key_all_bits);
-        assert_eq!(key_all_bits.blend_state.color_write_mask, 0x0F);
+        assert_eq!(key_all_bits.blend_states[0].color_write_mask, 0x0F);
         assert_ne!(key_rgba, key_rgb_only);
 
         let mut lim_a = test_device_limits();
@@ -6066,13 +6237,13 @@ mod tests {
         let k_f = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState::default(),
+            &[BlendState::default()],
             RasterizerState::default(),
             &limits,
             &cfg,
@@ -6081,13 +6252,13 @@ mod tests {
         let k_u = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::R32Uint,
+            &[MaxwellRtFormat::R32Uint],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState::default(),
+            &[BlendState::default()],
             RasterizerState::default(),
             &limits,
             &cfg,
@@ -6096,13 +6267,13 @@ mod tests {
         let k_s = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::R32Sint,
+            &[MaxwellRtFormat::R32Sint],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState::default(),
+            &[BlendState::default()],
             RasterizerState::default(),
             &limits,
             &cfg,
@@ -6114,13 +6285,13 @@ mod tests {
             compute_pipeline_key(
                 &vs,
                 &fs,
-                MaxwellRtFormat::R32Uint,
+                &[MaxwellRtFormat::R32Uint],
                 MaxwellDepthFormat::D32SfloatS8Uint,
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
                 StencilState::default(),
-                BlendState::alpha_blend(),
+                &[BlendState::alpha_blend()],
                 RasterizerState::default(),
                 &limits,
                 &cfg,
@@ -6157,13 +6328,13 @@ mod tests {
                 compute_pipeline_key(
                     &vs,
                     &fs,
-                    MaxwellRtFormat::X8B8G8R8Unorm,
+                    &[MaxwellRtFormat::X8B8G8R8Unorm],
                     MaxwellDepthFormat::D32SfloatS8Uint,
                     Maxwell3dTopology::TriangleList,
                     &layout,
                     DepthState::default(),
                     StencilState::default(),
-                    bad_blend,
+                    &[bad_blend],
                     RasterizerState::default(),
                     &limits,
                     &cfg,
@@ -6178,18 +6349,18 @@ mod tests {
             compute_pipeline_key(
                 &vs,
                 &fs,
-                MaxwellRtFormat::X8B8G8R8Unorm,
+                &[MaxwellRtFormat::X8B8G8R8Unorm],
                 MaxwellDepthFormat::D32SfloatS8Uint,
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
                 StencilState::default(),
-                BlendState {
+                &[BlendState {
                     enable: true,
                     src_color: BlendFactor::DstColor,
                     dst_color: BlendFactor::OneMinusDstColor,
                     ..BlendState::default()
-                },
+                }],
                 RasterizerState::default(),
                 &limits,
                 &cfg,
@@ -6535,7 +6706,7 @@ mod tests {
         }
 
         // Simulated non-blendable target rejects enabled blend and allows disabled blend.
-        session.target.as_mut().unwrap().supports_blend = false;
+        session.targets[0].supports_blend = false;
         let blend_on_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
             fs_bytecode: &fs,
@@ -7063,13 +7234,13 @@ mod tests {
         let k32 = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState::default(),
+            &[BlendState::default()],
             RasterizerState::default(),
             &limits,
             &tcfg,
@@ -7078,13 +7249,13 @@ mod tests {
         let k24 = compute_pipeline_key(
             &vs,
             &fs,
-            MaxwellRtFormat::A8B8G8R8Unorm,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D24UnormS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
             StencilState::default(),
-            BlendState::default(),
+            &[BlendState::default()],
             RasterizerState::default(),
             &limits,
             &tcfg,
@@ -7146,6 +7317,120 @@ mod tests {
             vec![0x0000_0000, 0x0000_0001, 0x0080_0000, 0x00FF_FFFF]
         );
 
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w15_mrt_reconfigure_and_pipeline_key_bounds() {
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let limits = test_device_limits();
+        let cfg = viberden_shader::TranslateConfig::default();
+
+        assert_eq!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &[],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[],
+                RasterizerState::default(),
+                &limits,
+                &cfg,
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_color_attachment_count"
+            ))
+        );
+        assert_eq!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm; 9],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default(); 9],
+                RasterizerState::default(),
+                &limits,
+                &cfg,
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_color_attachment_count"
+            ))
+        );
+        assert_eq!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm; 2],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default(); 1],
+                RasterizerState::default(),
+                &limits,
+                &cfg,
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_color_attachment_count"
+            ))
+        );
+        assert!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm; 8],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default(); 8],
+                RasterizerState::default(),
+                &limits,
+                &cfg,
+            )
+            .is_ok()
+        );
+
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.reconfigure_targets(2, 2, &[], None),
+            Err(VkBackendError::RecorderStateViolation("invalid_mrt_count"))
+        );
+        assert_eq!(
+            session.reconfigure_targets(2, 2, &[MaxwellRtFormat::A8B8G8R8Unorm; 9], None),
+            Err(VkBackendError::RecorderStateViolation("invalid_mrt_count"))
+        );
+        assert!(
+            session
+                .reconfigure_targets(2, 2, &[MaxwellRtFormat::A8B8G8R8Unorm; 8], None)
+                .is_ok()
+        );
+        session.device_limits.max_color_attachments = 2;
+        assert!(
+            session
+                .reconfigure_targets(2, 2, &[MaxwellRtFormat::A8B8G8R8Unorm; 2], None)
+                .is_ok()
+        );
+        assert_eq!(
+            session.reconfigure_targets(2, 2, &[MaxwellRtFormat::A8B8G8R8Unorm; 3], None),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_max_color_attachments_exceeded"
+            ))
+        );
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

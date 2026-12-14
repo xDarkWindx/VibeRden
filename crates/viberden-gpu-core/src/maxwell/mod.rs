@@ -40,7 +40,8 @@ pub use engine_3d::{
     Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRenderTarget, Maxwell3dScissor,
     Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
-    Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, maxwell3d_reg,
+    Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
+    maxwell3d_reg,
 };
 pub use engine_compute::{
     MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,

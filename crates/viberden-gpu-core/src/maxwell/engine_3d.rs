@@ -198,7 +198,7 @@ pub mod maxwell3d_reg {
 
 const MAX_MACRO_PARAMS: usize = 4096;
 const DEFAULT_MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
-const NUM_RENDER_TARGETS: usize = 8;
+pub const NUM_RENDER_TARGETS: usize = 8;
 const NUM_VERTEX_STREAMS: usize = 32;
 const NUM_VERTEX_ATTRIBS: usize = 32;
 const NUM_SHADER_STAGES: usize = 6;
@@ -482,6 +482,8 @@ pub struct Maxwell3dDrawState {
     pub depth_state: Maxwell3dDepthState,
     /// RT[0] blend and color write-mask state.
     pub blend_state: Maxwell3dBlendState,
+    /// Per-attachment blend and color write-mask states (`RT[0..8]`).
+    pub blend_states: [Maxwell3dBlendState; NUM_RENDER_TARGETS],
     /// Enabled vertex buffer ranges (`VERTEX_STREAMS[0..32]`).
     pub vertex_buffers: Vec<GpuVAddrRange>,
     /// Detailed enabled vertex stream descriptors (`VERTEX_STREAMS[0..32]`).
@@ -1422,13 +1424,24 @@ impl Maxwell3dEngine {
 
     fn capture_draw_state(&self, topology: u32) -> Result<Maxwell3dDrawState, MaxwellFrontError> {
         let rt_ctrl = self.regs.read(maxwell3d_reg::RT_CONTROL);
-        let rt_count = usize::try_from(rt_ctrl & 0xF)
-            .unwrap_or(0)
-            .min(NUM_RENDER_TARGETS);
-        let mut render_target_slots = Vec::with_capacity(rt_count);
-        for i in 0..rt_count {
+        let raw_rt_count = usize::try_from(rt_ctrl & 0xF).unwrap_or(0);
+        if raw_rt_count > NUM_RENDER_TARGETS {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "rt_control count > 8",
+            ));
+        }
+        let mut render_target_slots = Vec::with_capacity(raw_rt_count);
+        let mut seen_slots = 0u8;
+        for i in 0..raw_rt_count {
             let shift = 4_u32.wrapping_add(u32::try_from(i).unwrap_or(0).wrapping_mul(3));
             let [slot, _, _, _] = (rt_ctrl.wrapping_shr(shift) & 0x7).to_le_bytes();
+            let bit = 1u8.wrapping_shl(u32::from(slot));
+            if (seen_slots & bit) != 0 {
+                return Err(MaxwellFrontError::InvalidEngineConfig(
+                    "rt_control duplicate slot",
+                ));
+            }
+            seen_slots |= bit;
             render_target_slots.push(self.decode_rt(slot)?);
         }
         let render_targets: Vec<Maxwell3dRenderTarget> =
@@ -1460,7 +1473,9 @@ impl Maxwell3dEngine {
         ];
         let scissor = self.decode_scissor0();
         let depth_state = self.decode_depth_state();
-        let blend_state = self.decode_blend_state();
+        let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+        let blend_states = self.decode_blend_states(color_mask_common);
+        let blend_state = blend_states[0];
         let vertex_streams = self.decode_vertex_streams()?;
         let vertex_buffers = vertex_streams.iter().map(|s| s.range).collect();
         let vertex_attribs = self.decode_vertex_attribs();
@@ -1519,7 +1534,6 @@ impl Maxwell3dEngine {
         let cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
         let stencil_state = self.decode_stencil_state();
         let stencil_enable = stencil_state.enable;
-        let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
         let bindless_texture_cb_slot = self
             .regs
             .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
@@ -1536,6 +1550,7 @@ impl Maxwell3dEngine {
             scissor,
             depth_state,
             blend_state,
+            blend_states,
             vertex_buffers,
             vertex_streams,
             vertex_attribs,
@@ -1636,8 +1651,16 @@ impl Maxwell3dEngine {
         }
     }
 
-    fn decode_blend_state(&self) -> Maxwell3dBlendState {
-        let enable = self.regs.read(maxwell3d_reg::BLEND_ENABLE_BASE) != 0;
+    fn decode_blend_state_for_rt(
+        &self,
+        rt_idx: usize,
+        color_mask_common: bool,
+    ) -> Maxwell3dBlendState {
+        let rt_u16 = u16::try_from(rt_idx).unwrap_or(0);
+        let enable = self
+            .regs
+            .read(maxwell3d_reg::BLEND_ENABLE_BASE.wrapping_add(rt_u16))
+            != 0;
         let per_target = self.regs.read(maxwell3d_reg::BLEND_PER_TARGET_ENABLED) != 0;
         let (
             color_op,
@@ -1647,7 +1670,7 @@ impl Maxwell3dEngine {
             src_alpha_factor,
             dst_alpha_factor,
         ) = if per_target {
-            let b = maxwell3d_reg::BLEND_PER_TARGET_BASE;
+            let b = maxwell3d_reg::BLEND_PER_TARGET_BASE.wrapping_add(rt_u16.wrapping_mul(8));
             let separate_alpha = self.regs.read(b) != 0;
             let c_op = self.regs.read(b.wrapping_add(1));
             let c_src = self.regs.read(b.wrapping_add(2));
@@ -1683,7 +1706,10 @@ impl Maxwell3dEngine {
                 (c_op, c_src, c_dst, c_op, c_src, c_dst)
             }
         };
-        let cm = self.regs.read(maxwell3d_reg::COLOR_MASK_BASE);
+        let cm_slot = if color_mask_common { 0 } else { rt_u16 };
+        let cm = self
+            .regs
+            .read(maxwell3d_reg::COLOR_MASK_BASE.wrapping_add(cm_slot));
         let mut color_write_mask = 0_u8;
         if (cm & 1) != 0 {
             color_write_mask = color_write_mask.wrapping_add(1);
@@ -1707,6 +1733,13 @@ impl Maxwell3dEngine {
             dst_alpha_factor,
             color_write_mask,
         }
+    }
+
+    fn decode_blend_states(
+        &self,
+        color_mask_common: bool,
+    ) -> [Maxwell3dBlendState; NUM_RENDER_TARGETS] {
+        std::array::from_fn(|i| self.decode_blend_state_for_rt(i, color_mask_common))
     }
 
     fn decode_vertex_streams(&self) -> Result<Vec<Maxwell3dVertexStream>, MaxwellFrontError> {
@@ -3927,6 +3960,137 @@ mod tests {
         assert_eq!(state.vertex_streams[1].divisor, 0);
         assert!(state.vertex_streams[2].instanced);
         assert_eq!(state.vertex_streams[2].divisor, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn mrt_rt_control_per_target_blend_and_color_mask_decoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // Configure RT[0] and RT[2] (16x4 linear RGBA8).
+        for (slot, addr) in [(0u16, 0x1000u32), (2, 0x2000)] {
+            let base = maxwell3d_reg::RT_BASE + slot * 0x10;
+            write_reg(&mut eng, base, 0, &mut ops)?;
+            write_reg(&mut eng, base + 1, addr, &mut ops)?;
+            write_reg(&mut eng, base + 2, 16, &mut ops)?;
+            write_reg(&mut eng, base + 3, 4, &mut ops)?;
+            write_reg(&mut eng, base + 4, 0xD5, &mut ops)?;
+            write_reg(&mut eng, base + 5, 1 << 12, &mut ops)?;
+        }
+        // RT_CONTROL: count=2, map0=2, map1=0 -> 2 | (2 << 4) | (0 << 7) = 0x22.
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 2 | (2 << 4), &mut ops)?;
+        // Per-target color masks & blend states.
+        write_reg(&mut eng, maxwell3d_reg::COLOR_MASK_COMMON, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::COLOR_MASK_BASE, 0x1001, &mut ops)?; // R+A = 0x9
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::COLOR_MASK_BASE + 1,
+            0x1010,
+            &mut ops,
+        )?; // G+A = 0xA
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_ENABLED,
+            1,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::BLEND_ENABLE_BASE, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::BLEND_ENABLE_BASE + 1, 1, &mut ops)?;
+        let b1 = maxwell3d_reg::BLEND_PER_TARGET_BASE + 8;
+        write_reg(&mut eng, b1, 1, &mut ops)?; // separate_alpha
+        write_reg(&mut eng, b1 + 1, 1, &mut ops)?; // Add
+        write_reg(&mut eng, b1 + 2, 5, &mut ops)?; // SrcAlpha
+        write_reg(&mut eng, b1 + 3, 6, &mut ops)?; // OneMinusSrcAlpha
+        write_reg(&mut eng, b1 + 4, 2, &mut ops)?; // Subtract
+        write_reg(&mut eng, b1 + 5, 2, &mut ops)?; // One
+        write_reg(&mut eng, b1 + 6, 1, &mut ops)?; // Zero
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert_eq!(state.render_target_slots.len(), 2);
+        assert_eq!(state.render_target_slots[0].unwrap().slot, 2);
+        assert_eq!(state.render_target_slots[1].unwrap().slot, 0);
+        assert_eq!(state.blend_states[0].color_write_mask, 0x9);
+        assert!(!state.blend_states[0].enable);
+        assert_eq!(state.blend_states[1].color_write_mask, 0xA);
+        assert!(state.blend_states[1].enable);
+        assert_eq!(state.blend_states[1].color_op, 1);
+        assert_eq!(state.blend_states[1].alpha_op, 2);
+        assert_eq!(state.blend_states[1].src_alpha_factor, 2);
+        assert_eq!(state.blend_states[1].dst_alpha_factor, 1);
+
+        // COLOR_MASK_COMMON = 1 shares COLOR_MASK[0] across all attachments.
+        write_reg(&mut eng, maxwell3d_reg::COLOR_MASK_COMMON, 1, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert_eq!(state.blend_states[1].color_write_mask, 0x9);
+
+        // Boundary: RT_CONTROL count == 8 with distinct map0..map7 = 0..7 succeeds.
+        for slot in 0u16..8 {
+            let base = maxwell3d_reg::RT_BASE + slot * maxwell3d_reg::RT_STRIDE;
+            write_reg(
+                &mut eng,
+                base + 1,
+                0x10_0000 + u32::from(slot) * 0x1000,
+                &mut ops,
+            )?;
+            write_reg(&mut eng, base + 2, 16, &mut ops)?;
+            write_reg(&mut eng, base + 3, 4, &mut ops)?;
+            write_reg(&mut eng, base + 4, 0xD5, &mut ops)?;
+            write_reg(&mut eng, base + 5, 1 << 12, &mut ops)?;
+        }
+        let rt_ctrl_8 =
+            8u32 | (1 << 7) | (2 << 10) | (3 << 13) | (4 << 16) | (5 << 19) | (6 << 22) | (7 << 25);
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, rt_ctrl_8, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for 8 RTs".into());
+        };
+        assert_eq!(state.render_target_slots.len(), 8);
+        assert_eq!(state.render_targets.len(), 8);
+
+        // Fail closed on RT_CONTROL count > 8 and duplicate slot mapping.
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 9, &mut ops)?;
+        assert!(matches!(
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "rt_control count > 8"
+            ))
+        ));
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 2, &mut ops)?; // map0=0, map1=0
+        assert!(matches!(
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "rt_control duplicate slot"
+            ))
+        ));
         Ok(())
     }
 

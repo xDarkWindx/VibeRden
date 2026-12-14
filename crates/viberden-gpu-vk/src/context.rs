@@ -382,6 +382,12 @@ fn init_logical_device(
     let q_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(qfi)
         .queue_priorities(&prio);
+    // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
+    let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
+    let mut en10 = vk::PhysicalDeviceFeatures::default();
+    if supported_10.independent_blend == vk::TRUE {
+        en10 = en10.independent_blend(true);
+    }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
     let mut en_maint1 =
@@ -389,6 +395,7 @@ fn init_logical_device(
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
+        .enabled_features(&en10)
         .push_next(&mut en12)
         .push_next(&mut en13);
     if enable_maint1 {

@@ -38,10 +38,10 @@ use viberden_shader::{
 use viberden_types::{ByteLen, GpuVAddr};
 
 use crate::maxwell_3d::{
-    Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
-    Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
-    Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
-    Maxwell3dViewport, Maxwell3dVkSession, translate_config_for_rt,
+    MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType,
+    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
+    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, translate_config_for_rts,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -1393,11 +1393,11 @@ fn pack_zeta_depth_stencil(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveSessionKey {
     width: u32,
     height: u32,
-    format: MaxwellRtFormat,
+    formats: Vec<MaxwellRtFormat>,
     /// `None` preserves the active session's current depth format (defaulting to `D32SfloatS8Uint`
     /// when creating the initial session) so color-only clears never recreate a live D24 target.
     depth_format: Option<MaxwellDepthFormat>,
@@ -1419,7 +1419,7 @@ enum WorkerDrawKind {
 
 struct WorkerDrawReq {
     target: ActiveSessionKey,
-    initial_rt_pixels: Vec<u8>,
+    initial_rt_pixels: Vec<Vec<u8>>,
     initial_depth_d32: Option<Vec<u8>>,
     initial_stencil_u8: Option<Vec<u8>>,
     readback_depth: bool,
@@ -1435,14 +1435,14 @@ struct WorkerDrawReq {
     scissor: Maxwell3dScissor,
     depth_state: DepthState,
     stencil_state: StencilState,
-    blend_state: BlendState,
+    blend_states: Vec<BlendState>,
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
     kind: WorkerDrawKind,
 }
 
-type WorkerDrawReply = Result<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>), VkBackendError>;
+type WorkerDrawReply = Result<(Vec<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), VkBackendError>;
 
 enum WorkerMsg {
     Clear {
@@ -1470,8 +1470,12 @@ struct WorkerState {
 impl WorkerState {
     fn ensure_session(
         &mut self,
-        target: ActiveSessionKey,
+        target: &ActiveSessionKey,
     ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        let first_fmt = *target
+            .formats
+            .first()
+            .ok_or(VkBackendError::RecorderStateViolation("invalid_mrt_count"))?;
         if self.session.is_none() {
             let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
                 require_validation: self.config.validation,
@@ -1481,7 +1485,7 @@ impl WorkerState {
             let mut session_cfg = Maxwell3dSessionConfig::from_policy_set_rt(
                 target.width,
                 target.height,
-                target.format,
+                first_fmt,
                 &self.config.policies,
             );
             session_cfg.depth_format = target
@@ -1496,15 +1500,12 @@ impl WorkerState {
             .ok_or(VkBackendError::RecorderStateViolation(
                 "missing_active_vk_session",
             ))?;
-        match target.depth_format {
-            Some(depth_format) => session.reconfigure_target_with_depth(
-                target.width,
-                target.height,
-                target.format,
-                depth_format,
-            )?,
-            None => session.reconfigure_target(target.width, target.height, target.format)?,
-        }
+        session.reconfigure_targets(
+            target.width,
+            target.height,
+            &target.formats,
+            target.depth_format,
+        )?;
         self.depth_reconfigures
             .store(session.depth_reconfigure_count(), Ordering::Relaxed);
         Ok(session)
@@ -1512,7 +1513,7 @@ impl WorkerState {
 
     fn handle_clear(
         &mut self,
-        target: ActiveSessionKey,
+        target: &ActiveSessionKey,
         clear_color: Maxwell3dClearColor,
         initial_rt_pixels: Option<&[u8]>,
         clear_rect: Option<Maxwell3dScissor>,
@@ -1528,8 +1529,10 @@ impl WorkerState {
     }
 
     fn handle_draw(&mut self, req: &WorkerDrawReq) -> WorkerDrawReply {
-        let session = self.ensure_session(req.target)?;
-        session.upload_color_target_raw(&req.initial_rt_pixels)?;
+        let session = self.ensure_session(&req.target)?;
+        for (idx, pixels) in req.initial_rt_pixels.iter().enumerate() {
+            session.upload_color_target_raw_at(idx, pixels)?;
+        }
         session.invalidate_depth_target();
         let draw_depth_format = req
             .target
@@ -1568,6 +1571,8 @@ impl WorkerState {
             .iter()
             .map(|(binding, bytes)| (*binding, bytes.as_slice()))
             .collect();
+        let blend0 = req.blend_states.first().copied().unwrap_or_default();
+        let extra_blends = req.blend_states.get(1..).unwrap_or(&[]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &req.vs_bytecode,
             fs_bytecode: &req.fs_bytecode,
@@ -1579,15 +1584,16 @@ impl WorkerState {
             scissor: req.scissor,
             depth_state: req.depth_state,
             stencil_state: req.stencil_state,
-            blend_state: req.blend_state,
+            blend_state: blend0,
             rasterizer_state: req.rasterizer_state,
         };
         match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
-            } => session.draw_arrays_instanced(
+            } => session.draw_arrays_instanced_mrt(
                 &desc,
+                extra_blends,
                 *vertex_count,
                 req.instance_count,
                 *first_vertex,
@@ -1599,8 +1605,9 @@ impl WorkerState {
                 index_count,
                 first_index,
                 vertex_offset,
-            } => session.draw_indexed_instanced(
+            } => session.draw_indexed_instanced_mrt(
                 &desc,
+                extra_blends,
                 indices,
                 *index_type,
                 *index_count,
@@ -1610,7 +1617,10 @@ impl WorkerState {
                 req.first_instance,
             )?,
         }
-        let color_raw = session.readback_color_raw()?;
+        let mut color_raw = Vec::with_capacity(req.target.formats.len());
+        for idx in 0..req.target.formats.len() {
+            color_raw.push(session.readback_color_raw_at(idx)?);
+        }
         let depth = if req.readback_depth {
             Some(match draw_depth_format {
                 MaxwellDepthFormat::D32SfloatS8Uint => session.readback_depth_f32()?,
@@ -1638,7 +1648,7 @@ impl WorkerState {
                     reply,
                 } => {
                     let res = self.handle_clear(
-                        target,
+                        &target,
                         clear_color,
                         initial_rt_pixels.as_deref(),
                         clear_rect,
@@ -2430,20 +2440,21 @@ fn resolve_worker_draw_kind(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ValidatedDrawContext {
+    rts: Vec<Maxwell3dRenderTarget>,
+    formats: Vec<MaxwellRtFormat>,
+    pixel_width: u32,
+    height: u32,
+    via_header_index: bool,
+    rasterizer_state: RasterizerState,
+    stencil_state: StencilState,
+}
+
 fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
-) -> Result<
-    (
-        Maxwell3dRenderTarget,
-        u32,
-        MaxwellRtFormat,
-        bool,
-        RasterizerState,
-        StencilState,
-    ),
-    GpuExecError,
-> {
+) -> Result<ValidatedDrawContext, GpuExecError> {
     if cmd.window_origin.flip_y {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_window_origin_flip_y",
@@ -2464,38 +2475,98 @@ fn validate_draw_preconditions(
     if cmd.instance_count == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
     }
-    if cmd.render_targets.len() != 1 || !cmd.vertex_program.enabled || !cmd.fragment_program.enabled
+    if cmd.render_targets.is_empty()
+        || cmd.render_targets.len() > MAX_COLOR_ATTACHMENTS
+        || !cmd.vertex_program.enabled
+        || !cmd.fragment_program.enabled
     {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_draw_unsupported_mode",
         });
     }
-    let rt = cmd
-        .rt0
-        .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
-    let (pixel_width, raw_format) = rt_pixel_width_and_format(&rt)?;
-    let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
+    let mut rts: Vec<Maxwell3dRenderTarget> = Vec::with_capacity(cmd.render_targets.len());
+    let mut formats = Vec::with_capacity(cmd.render_targets.len());
+    let mut target_dims: Option<(u32, u32)> = None;
+    for opt_rt in &cmd.render_targets {
+        let rt = opt_rt.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
+        let (w, raw_format) = rt_pixel_width_and_format(&rt)?;
+        let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
+        match target_dims {
+            None => target_dims = Some((w, rt.height)),
+            Some((w0, h0)) if w != w0 || rt.height != h0 => {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_dims_mismatch"));
+            }
+            Some(_) => {}
+        }
+        for prev in &rts {
+            if gpu_ranges_alias(prev.range, rt.range, bus)? {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
+            }
+        }
+        rts.push(rt);
+        formats.push(format);
+    }
+    let (pixel_width, height) =
+        target_dims.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
     let need_depth = cmd.depth_state.test_enable || cmd.depth_state.write_enable;
     let need_stencil = stencil_state.enable;
     if need_depth || need_stencil {
+        let rt0 = rts
+            .first()
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
         validate_zeta_matches(
             cmd.zeta,
             pixel_width,
-            rt.height,
-            rt.range,
+            height,
+            rt0.range,
             need_depth,
             need_stencil,
             bus,
         )?;
+        if let Some(z) = cmd.zeta {
+            for rt in rts.iter().skip(1) {
+                if gpu_ranges_alias(rt.range, z.range, bus)? {
+                    return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+                }
+            }
+        }
     }
-    Ok((
-        rt,
+    Ok(ValidatedDrawContext {
+        rts,
+        formats,
         pixel_width,
-        format,
+        height,
         via_header_index,
         rasterizer_state,
         stencil_state,
-    ))
+    })
+}
+
+fn map_draw_blend_states(
+    cmd: &Maxwell3dDrawSnapshot,
+    count: usize,
+) -> Result<Vec<BlendState>, GpuExecError> {
+    let mut blend_states = Vec::with_capacity(count);
+    for idx in 0..count {
+        let b = cmd
+            .blend_states
+            .get(idx)
+            .copied()
+            .unwrap_or(cmd.blend_state);
+        blend_states.push(map_draw_blend_state(b)?);
+    }
+    Ok(blend_states)
+}
+
+fn read_all_rt_pixels(
+    rts: &[Maxwell3dRenderTarget],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<Vec<u8>>, GpuExecError> {
+    let mut initial_rt_pixels = Vec::with_capacity(rts.len());
+    for rt in rts {
+        initial_rt_pixels.push(read_rt_pixels_from_bus(rt, bus)?);
+    }
+    Ok(initial_rt_pixels)
 }
 
 const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
@@ -2521,7 +2592,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        if cmd.rt_index != 0 || cmd.layer != 0 {
+        if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS || cmd.layer != 0 {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_clear_unsupported_mode",
             });
@@ -2611,7 +2682,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             let target = ActiveSessionKey {
                 width: pixel_width,
                 height: rt.height,
-                format,
+                formats: vec![format],
                 depth_format: None,
             };
             let all_channels = effective_mask == physical_mask;
@@ -2650,8 +2721,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let (rt, pixel_width, format, via_header_index, rasterizer_state, stencil_state) =
-            validate_draw_preconditions(cmd, bus)?;
+        let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
@@ -2660,8 +2730,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             cmd.scissor,
             cmd.window_origin,
             cmd.surface_clip,
-            pixel_width,
-            rt.height,
+            ctx.pixel_width,
+            ctx.height,
         )?;
         let depth_state = DepthState {
             test_enable: cmd.depth_state.test_enable,
@@ -2672,7 +2742,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 CompareOp::Less
             },
         };
-        let blend_state = map_draw_blend_state(cmd.blend_state)?;
+        let blend_states = map_draw_blend_states(cmd, ctx.rts.len())?;
 
         let vs_bytecode =
             fetch_maxwell_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
@@ -2680,7 +2750,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
 
         let vs_cfg = self.translate_config;
-        let fs_cfg = translate_config_for_rt(&self.translate_config, format);
+        let fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
         let vs_tr =
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
@@ -2708,7 +2778,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &vs_tr.resources.textures_2d,
             &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
             cmd.bindless_texture_cb_slot,
-            via_header_index,
+            ctx.via_header_index,
             cmd.tic_pool,
             cmd.tsc_pool,
             bus,
@@ -2718,7 +2788,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &fs_tr.resources.textures_2d,
             &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
             cmd.bindless_texture_cb_slot,
-            via_header_index,
+            ctx.via_header_index,
             cmd.tic_pool,
             cmd.tsc_pool,
             bus,
@@ -2729,9 +2799,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let kind = resolve_worker_draw_kind(cmd, bus)?;
 
-        let initial_rt_pixels = read_rt_pixels_from_bus(&rt, bus)?;
+        let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
         let need_depth = depth_state.test_enable || depth_state.write_enable;
-        let need_stencil = stencil_state.enable;
+        let need_stencil = ctx.stencil_state.enable;
         let (zeta_state, initial_depth_d32, initial_stencil_u8) = if need_depth || need_stencil {
             let zeta = cmd
                 .zeta
@@ -2749,9 +2819,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 zeta_fmt.host_depth_format()
             });
         let target = ActiveSessionKey {
-            width: pixel_width,
-            height: rt.height,
-            format,
+            width: ctx.pixel_width,
+            height: ctx.height,
+            formats: ctx.formats,
             depth_format: Some(depth_format),
         };
         let req = Box::new(WorkerDrawReq {
@@ -2760,7 +2830,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             initial_depth_d32,
             initial_stencil_u8,
             readback_depth: depth_state.write_enable,
-            readback_stencil: stencil_state.enable,
+            readback_stencil: ctx.stencil_state.enable,
             vs_bytecode,
             fs_bytecode,
             topology,
@@ -2771,9 +2841,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             viewport,
             scissor,
             depth_state,
-            stencil_state,
-            blend_state,
-            rasterizer_state,
+            stencil_state: ctx.stencil_state,
+            blend_states,
+            rasterizer_state: ctx.rasterizer_state,
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
             kind,
@@ -2788,8 +2858,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let (rgba, depth_out, stencil_out) = self.finish_worker_reply(reply_rx.recv())?;
-        write_rt_readback_to_bus(&rt, &rgba, bus)?;
+        let (rt_pixels_out, depth_out, stencil_out) = self.finish_worker_reply(reply_rx.recv())?;
+        for (rt, raw) in ctx.rts.iter().zip(rt_pixels_out.iter()) {
+            write_rt_readback_to_bus(rt, raw, bus)?;
+        }
         if let Some((zeta, zeta_fmt, mut raw_zeta)) = zeta_state
             && (depth_out.is_some() || stencil_out.is_some())
         {
@@ -3824,6 +3896,16 @@ mod tests {
                 dst_alpha_factor: 1,
                 color_write_mask: 0x0F,
             },
+            blend_states: [Maxwell3dBlendState {
+                enable: false,
+                color_op: 1,
+                src_color_factor: 2,
+                dst_color_factor: 1,
+                alpha_op: 1,
+                src_alpha_factor: 2,
+                dst_alpha_factor: 1,
+                color_write_mask: 0x0F,
+            }; 8],
             vertex_program: Maxwell3dShaderProgramSnapshot {
                 enabled: true,
                 gpu_va: GpuVAddr::new(0x9000),
@@ -3907,7 +3989,7 @@ mod tests {
         bad.clear_s = true;
         assert!(sink.clear(&bad, &mut bus).is_err());
         bad = base_clear.clone();
-        bad.rt_index = 1;
+        bad.rt_index = 8;
         assert!(sink.clear(&bad, &mut bus).is_err());
         bad = base_clear.clone();
         bad.scissor = Some(CoreScissor {
@@ -5065,6 +5147,12 @@ mod tests {
         d = base_draw.clone();
         d.rt0 = None;
         d.render_targets = vec![None, Some(valid_rt)]; // RT_CONTROL = 0x82
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))
+        );
+        d = base_draw.clone();
+        d.render_targets = vec![Some(valid_rt); 9];
         assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
         d = base_draw.clone();
         d.rt0 = None;
@@ -10199,6 +10287,247 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sink.depth_reconfigure_count(), 1);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn mrt_precondition_rejects_dim_mismatch_and_aliasing() {
+        let mut bus = SparseBus::default();
+        let rt0 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16, // 4 pixels * 4 B/px
+            height: 4,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            depth: 1,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
+        };
+        let rt1_diff_dims = Maxwell3dRenderTarget {
+            slot: 1,
+            address: GpuVAddr::new(0x2000),
+            width: 32, // 8 pixels * 4 B/px != 4
+            height: 4,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(128)).unwrap(),
+            ..rt0
+        };
+        let mut cmd = sample_draw_snapshot(rt0);
+        cmd.render_targets = vec![Some(rt0), Some(rt1_diff_dims)];
+        assert_eq!(
+            super::validate_draw_preconditions(&cmd, &bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_mrt_dims_mismatch"))
+        );
+
+        let rt1_overlap = Maxwell3dRenderTarget {
+            slot: 1,
+            address: GpuVAddr::new(0x1020),
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1020), ByteLen::new(64)).unwrap(),
+            ..rt0
+        };
+        cmd.render_targets = vec![Some(rt0), Some(rt1_overlap)];
+        assert_eq!(
+            super::validate_draw_preconditions(&cmd, &bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"))
+        );
+
+        let rt1_ok = Maxwell3dRenderTarget {
+            slot: 1,
+            address: GpuVAddr::new(0x2000),
+            range: GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap(),
+            ..rt0
+        };
+        cmd.render_targets = vec![Some(rt0), Some(rt1_ok)];
+        cmd.depth_state.test_enable = true;
+        cmd.zeta = Some(Maxwell3dZetaTarget {
+            address: GpuVAddr::new(0x2000), // overlaps RT1
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: 0x0A,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap(),
+        });
+        assert_eq!(
+            super::validate_draw_preconditions(&cmd, &bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
+        );
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert_eq!(
+            sink.draw(&cmd, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
+        );
+        assert!(!sink.has_spawned_worker());
+
+        // Boundary: 8 distinct non-overlapping RTs pass precondition validation.
+        cmd.depth_state.test_enable = false;
+        cmd.zeta = None;
+        cmd.render_targets = (0u8..8)
+            .map(|slot| {
+                let addr = 0x1_0000 + u64::from(slot) * 0x100;
+                Some(Maxwell3dRenderTarget {
+                    slot,
+                    address: GpuVAddr::new(addr),
+                    range: GpuVAddrRange::new(GpuVAddr::new(addr), ByteLen::new(64)).unwrap(),
+                    ..rt0
+                })
+            })
+            .collect();
+        assert!(super::validate_draw_preconditions(&cmd, &bus).is_ok());
+    }
+
+    #[test]
+    fn rtx_w15_mrt_dual_rt_draw_and_clear() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 13).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        let rt0_va = 0x0010_0000u64;
+        let rt1_va = 0x0011_0000u64;
+        let prog_va = 0x0030_0000u64;
+        let vb_va = 0x0040_0000u64;
+        bus.map_zero(rt0_va, 4 * 4 * 4);
+        // Pre-seed RT1 with distinct R/B sentinels so RT1's G+A color mask is proven live on RTX.
+        let mut rt1_init = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rt1_init.extend_from_slice(&[0x11, 0x22, 0x77, 0x44]);
+        }
+        bus.write_bytes(rt1_va, &rt1_init);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        // Dual color outputs: location 0 (R0..R3) = red, location 1 (R4..R7) = green.
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xFF, false),
+            &[
+                enc_mov32i(0, 1.0f32.to_bits()),
+                enc_mov32i(1, 0.0f32.to_bits()),
+                enc_mov32i(2, 0.0f32.to_bits()),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_mov32i(4, 0.0f32.to_bits()),
+                enc_mov32i(5, 1.0f32.to_bits()),
+                enc_mov32i(6, 0.0f32.to_bits()),
+                enc_mov32i(7, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs);
+
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, //
+            3.0, -1.0, 0.5, 1.0, //
+            -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(vb_va, &verts);
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        // Bind RT0 (slot 0) and RT1 (slot 1).
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, u32::try_from(rt0_va).unwrap(), 4 * 4, 4, 0xD5, 1 << 12],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE + maxwell3d_reg::RT_STRIDE,
+            &[0, u32::try_from(rt1_va).unwrap(), 4 * 4, 4, 0xD5, 1 << 12],
+        );
+        // RT_CONTROL: count = 2, map0 = 0, map1 = 1.
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 2 | (1 << 7));
+        // Per-RT color masks: RT0 = RGBA (0x1111), RT1 = G + A only (0x1010).
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_COMMON, 0);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE + 1, 0x1010);
+        push_bind_viewport(&mut pb, 4, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let rt0_after_draw = bus.read_bytes(rt0_va, 4 * 4 * 4);
+        let rt1_after_draw = bus.read_bytes(rt1_va, 4 * 4 * 4);
+        for px in rt0_after_draw.as_chunks::<4>().0 {
+            assert_eq!(px, &[255, 0, 0, 255]);
+        }
+        for px in rt1_after_draw.as_chunks::<4>().0 {
+            assert_eq!(px, &[0x11, 255, 0x77, 255]);
+        }
+
+        // Scissored CLEAR_SURFACE targeting RT1 (rt_index = 1 -> bits [9:6] = 1 << 6) on left half [0..2, 0..4).
+        let mut pb_clear = Vec::new();
+        push_one(&mut pb_clear, maxwell3d_reg::SCISSOR_BASE, 1);
+        push_one(&mut pb_clear, maxwell3d_reg::SCISSOR_BASE + 1, 2 << 16);
+        push_one(&mut pb_clear, maxwell3d_reg::SCISSOR_BASE + 2, 4 << 16);
+        push_one(&mut pb_clear, maxwell3d_reg::CLEAR_CONTROL, 1 << 8); // respect scissor
+        push_inc(
+            &mut pb_clear,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        );
+        push_one(&mut pb_clear, maxwell3d_reg::CLEAR_SURFACE, (1 << 6) | 0x3C);
+
+        bus.write_words(0x0051_0000, &pb_clear);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(0x0051_0000, pb_clear.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        // RT0 must remain untouched; RT1 left half = cyan, right half = [0x11, 255, 0x77, 255].
+        let rt0_after_clear = bus.read_bytes(rt0_va, 4 * 4 * 4);
+        assert_eq!(rt0_after_clear, rt0_after_draw);
+        let rt1_after_clear = bus.read_bytes(rt1_va, 4 * 4 * 4);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = (y * 4 + x) * 4;
+                let expected = if x < 2 {
+                    [0, 255, 255, 255]
+                } else {
+                    [0x11, 255, 0x77, 255]
+                };
+                assert_eq!(&rt1_after_clear[off..off + 4], &expected, "at ({x}, {y})");
+            }
+        }
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

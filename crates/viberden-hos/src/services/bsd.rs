@@ -32,8 +32,8 @@ pub const BSD_O_NONBLOCK: i32 = 0x0800;
 pub const BSD_SOCKADDR_IN_SIZE: usize = 16;
 /// Size of one Horizon `PollFD` entry (`fd: i32`, `events: u16`, `revents: u16` = `8` bytes).
 pub const BSD_POLLFD_SIZE: usize = 8;
-/// `POLLNVAL` bit (`1 << 5 = 0x0020`, invalid/closed descriptor).
-pub const BSD_POLLNVAL: u16 = 1 << 5;
+/// `POLLNVAL` bit (`0x0020`, invalid/closed descriptor).
+pub const BSD_POLLNVAL: u16 = 0x0020;
 /// `SOL_SOCKET` socket option level (`0xFFFF`).
 pub const BSD_SOL_SOCKET: u32 = 0xFFFF;
 /// `IPPROTO_TCP` socket option level (`6`).
@@ -441,9 +441,7 @@ impl BsdService {
         if nfds_usize == 0 {
             return bsd_ret_errno(0, BsdErrno::Success);
         }
-        let Some(needed_bytes) = nfds_usize.checked_mul(BSD_POLLFD_SIZE) else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
-        };
+        let needed_bytes = nfds_usize.saturating_mul(BSD_POLLFD_SIZE);
         let Some(in_buf) = req
             .buffers_a
             .first()
@@ -463,9 +461,7 @@ impl BsdService {
         let mut ready_count: i32 = 0;
         for idx in 0..nfds_usize {
             let off = idx.saturating_mul(BSD_POLLFD_SIZE);
-            let Some(fd) = read_i32_le(in_buf, off) else {
-                return bsd_ret_errno(-1, BsdErrno::Inval);
-            };
+            let fd = read_i32_le(in_buf, off).unwrap_or(0);
             let events_end = off.saturating_add(6);
             if let (Some(src), Some(dst)) =
                 (in_buf.get(off..events_end), out.get_mut(off..events_end))
@@ -1568,13 +1564,40 @@ mod tests {
             fd_closed
         );
         assert_eq!(u16::from_le_bytes(out[12..14].try_into().unwrap()), 0x0004);
-        assert_eq!(
-            u16::from_le_bytes(out[14..16].try_into().unwrap()),
-            super::BSD_POLLNVAL
-        );
+        assert_eq!(u16::from_le_bytes(out[14..16].try_into().unwrap()), 0x0020);
         assert_eq!(i32::from_le_bytes(out[16..20].try_into().unwrap()), -1);
         assert_eq!(u16::from_le_bytes(out[20..22].try_into().unwrap()), 0x0001);
         assert_eq!(u16::from_le_bytes(out[22..24].try_into().unwrap()), 0);
+
+        // Oversized input/output buffers succeed, closed fd 0 reports POLLNVAL (not negative),
+        // and nfds == MAX_BSD_FDS succeeds while MAX_BSD_FDS + 2 fails with EINVAL.
+        let mut over_in = in_fds.clone();
+        over_in.extend_from_slice(&[0_u8; 8]);
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_raw, &[&over_in], &[32]).raw_out),
+            (1, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 26, &fd_open.to_le_bytes(), &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        let closed0_resp = call(&mut bsd_u, 6, &poll_raw, &[&in_fds], &[24]);
+        assert_eq!(
+            parse_ret_errno(&closed0_resp.raw_out),
+            (2, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            u16::from_le_bytes(closed0_resp.out_buffers_b[0][6..8].try_into().unwrap()),
+            0x0020
+        );
+        let max_buf = vec![0xFF_u8; MAX_BSD_FDS * 8];
+        let mut max_raw = Vec::new();
+        max_raw.extend_from_slice(&i32::try_from(MAX_BSD_FDS).unwrap().to_le_bytes());
+        max_raw.extend_from_slice(&0_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &max_raw, &[&max_buf], &[max_buf.len()]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
 
         // Short input buffer, short output buffer B, and nfds > MAX_BSD_FDS fail with EINVAL.
         assert_eq!(
@@ -1585,13 +1608,16 @@ mod tests {
             parse_ret_errno(&call(&mut bsd_u, 6, &poll_raw, &[&in_fds], &[16]).raw_out),
             (-1, BsdErrno::Inval as u32)
         );
-        let mut too_many = Vec::new();
-        too_many.extend_from_slice(&(i32::try_from(MAX_BSD_FDS).unwrap() + 1).to_le_bytes());
-        too_many.extend_from_slice(&0_i32.to_le_bytes());
-        assert_eq!(
-            parse_ret_errno(&call(&mut bsd_u, 6, &too_many, &[&in_fds], &[24]).raw_out),
-            (-1, BsdErrno::Inval as u32)
-        );
+        for extra in [1_i32, 2_i32] {
+            let mut too_many = Vec::new();
+            too_many
+                .extend_from_slice(&(i32::try_from(MAX_BSD_FDS).unwrap() + extra).to_le_bytes());
+            too_many.extend_from_slice(&0_i32.to_le_bytes());
+            assert_eq!(
+                parse_ret_errno(&call(&mut bsd_u, 6, &too_many, &[&in_fds], &[24]).raw_out),
+                (-1, BsdErrno::Inval as u32)
+            );
+        }
     }
 
     #[test]

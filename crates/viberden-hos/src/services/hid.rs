@@ -1306,13 +1306,26 @@ mod tests {
             &super::VibrationValue::DEFAULT.to_le_bytes()
         );
 
-        // Fill remaining 98 slots (100 total) and confirm 101st fails closed on 201 and 206.
-        for h in 100..198_u32 {
+        // Fill to 99 slots (handles 10, 12 + 100..197), then send a batch via cmd 206 with
+        // duplicate new handle 500 + existing handle 10 to hit exact capacity 100 without overflow.
+        for h in 100..197_u32 {
             let mut raw = Vec::new();
             raw.extend_from_slice(&h.to_le_bytes());
             raw.extend_from_slice(&v1.to_le_bytes());
             assert_eq!(env.cmd(201, &raw).result, ResultCode::SUCCESS);
         }
+        let mut exact_cap_h = Vec::new();
+        for h in [500_u32, 500_u32, 10_u32] {
+            exact_cap_h.extend_from_slice(&h.to_le_bytes());
+        }
+        let mut exact_cap_v = Vec::new();
+        for _ in 0..3 {
+            exact_cap_v.extend_from_slice(&v1.to_le_bytes());
+        }
+        assert_eq!(
+            env.cmd_206_x(&exact_cap_h, &exact_cap_v),
+            ResultCode::SUCCESS
+        );
         let mut over = Vec::new();
         over.extend_from_slice(&999_u32.to_le_bytes());
         over.extend_from_slice(&v1.to_le_bytes());

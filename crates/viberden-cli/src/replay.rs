@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_build_info::{BuildIdentity, include_binary_build_identity};
+use viberden_gpu_core::replay::{MaxwellTraceReplaySession, is_maxwell_gpfifo_trace};
 use viberden_gpu_core::{
     RecordFromConfig, ReplayLimits, ReplayOutcome, TraceReplaySession, VrTraceCodec,
     VrTraceDocument, VrTraceLimits, Xxh3Hash128, build_synthetic_clear_quad_trace, decode_trace,
@@ -18,7 +19,7 @@ use viberden_gpu_core::{
 };
 use viberden_gpu_vk::{
     DriverVersion, HeadlessSurfaceKind, ValidationReport, VkBackendError, VkHeadlessConfig,
-    VkHeadlessContext, VkHeadlessRenderer,
+    VkHeadlessContext, VkHeadlessRenderer, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
 };
 use viberden_policy::{PolicyId, PolicyProblem, PolicySet};
 use viberden_types::{FrameId, GpuFenceSeq};
@@ -647,6 +648,53 @@ fn render_outcome_digests(
     Ok(run)
 }
 
+fn replay_maxwell_doc(
+    doc: &VrTraceDocument,
+    policies: &PolicySet,
+    require_validation: bool,
+    from: Option<NonZeroU64>,
+    frame_limit: Option<NonZeroU64>,
+) -> Result<(RenderRunDigest, Option<VrTraceDocument>), String> {
+    let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        policies: policies.clone(),
+        validation: require_validation,
+    });
+    let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
+        .map_err(|e| err_ctx("maxwell replay session", e))?;
+    let cfg = from.map(|from_frame| RecordFromConfig {
+        from_frame,
+        producer_build: BINARY_BUILD_INFO.version_tag(),
+    });
+    let outcome = sess
+        .replay_document(doc, &mut sink, cfg.as_ref(), frame_limit)
+        .map_err(|e| err_ctx("maxwell trace replay", e))?;
+    if outcome.frames.is_empty() {
+        return Err(String::from("trace produced zero presented frames"));
+    }
+    let frames = outcome
+        .frames
+        .into_iter()
+        .map(|f| FrameDigest {
+            frame_id: f.frame_id,
+            width: f.width,
+            height: f.height,
+            fence_seq: GpuFenceSeq::new(f.frame_id.get()),
+            pixel_hash: f.pixel_hash,
+        })
+        .collect();
+    let run = RenderRunDigest {
+        device_name: String::from("maxwell-replay"),
+        driver_version: DriverVersion::new(0, 0, 0, 0),
+        surface_kind: HeadlessSurfaceKind::ExtHeadlessSurface,
+        is_software_renderer: false,
+        validation_enabled: sink.validation_enabled(),
+        quirk_logs: Vec::new(),
+        frames,
+        validation_report: ValidationReport::default(),
+    };
+    Ok((run, outcome.recorded_trace))
+}
+
 pub(crate) fn run_replay(
     args: &ReplayArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
@@ -672,20 +720,32 @@ pub(crate) fn run_replay(
         } => build_synthetic_clear_quad_trace(frames.get(), width.get(), height.get())
             .map_err(|e| err_ctx("synthetic trace", e))?,
     };
-    let mut outcome_a = replay_doc(
-        &doc_a,
-        present_filter,
-        args.record.as_ref().map(|r| r.from_frame),
-        args.frame_limit.map(NonZeroU64::from),
-    )?;
-    drop(doc_a);
-    if outcome_a.frames.is_empty() {
-        return Err(String::from("trace produced zero presented frames"));
-    }
-
-    let mut run_a = render_outcome_digests(&outcome_a, args.validation)?;
-    let recorded_trace = outcome_a.recorded_trace.take();
-    drop(outcome_a);
+    let (mut run_a, recorded_trace) = if is_maxwell_gpfifo_trace(&doc_a) {
+        let res = replay_maxwell_doc(
+            &doc_a,
+            &policies,
+            args.validation,
+            args.record.as_ref().map(|r| r.from_frame),
+            args.frame_limit.map(NonZeroU64::from),
+        )?;
+        drop(doc_a);
+        res
+    } else {
+        let mut outcome_a = replay_doc(
+            &doc_a,
+            present_filter,
+            args.record.as_ref().map(|r| r.from_frame),
+            args.frame_limit.map(NonZeroU64::from),
+        )?;
+        drop(doc_a);
+        if outcome_a.frames.is_empty() {
+            return Err(String::from("trace produced zero presented frames"));
+        }
+        let run = render_outcome_digests(&outcome_a, args.validation)?;
+        let rec = outcome_a.recorded_trace.take();
+        drop(outcome_a);
+        (run, rec)
+    };
     let mut round_trip = None;
     if let Some(rec) = &args.record {
         let rec_doc = recorded_trace.ok_or_else(|| String::from("missing recorded trace"))?;
@@ -695,9 +755,14 @@ pub(crate) fn run_replay(
         let (merged_report, cmp) =
             verify_and_publish_record_with(rec, &encoded, &run_a, |tmp_path| {
                 let doc_b = load_trace(tmp_path, &limits)?;
-                let outcome_b = replay_doc(&doc_b, present_filter, None, None)?;
-                drop(doc_b);
-                render_outcome_digests(&outcome_b, args.validation)
+                if is_maxwell_gpfifo_trace(&doc_b) {
+                    replay_maxwell_doc(&doc_b, &policies, args.validation, None, None)
+                        .map(|(run_b, _)| run_b)
+                } else {
+                    let outcome_b = replay_doc(&doc_b, present_filter, None, None)?;
+                    drop(doc_b);
+                    render_outcome_digests(&outcome_b, args.validation)
+                }
             })?;
         run_a.validation_report = merged_report;
         round_trip = Some((rec.from_frame, cmp));

@@ -18,11 +18,16 @@ pub use backend::spirv::{
     validate_spirv_structure,
 };
 pub use contract::{
-    AlphaTestConfig, AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
-    STAGE_BINDING_STRIDE, ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy,
-    TRANSLATOR_REVISION, TranslateConfig, TranslateResult, TranslateStats, ViewportSwizzle,
-    cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types, stage_binding_base,
-    texture_2d_descriptor_binding,
+    AlphaTestConfig, AlphaTestFunc, BindingClass, BindingPlan, BindingPlanEntry,
+    COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
+    MAX_PUSH_CONSTANT_BYTES, MAX_SSBOS_PER_STAGE, MAX_STORAGE_IMAGES_PER_STAGE,
+    MAX_TEXTURES_PER_STAGE, MAX_UBOS_PER_STAGE, PUSH_CONSTANT_ABI_VERSION, PushConstantField,
+    ResourceAccess, SSBO_BINDING_BASE, STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE,
+    ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION,
+    TranslateConfig, TranslateResult, TranslateStats, UBO_BINDING_BASE, ViewportSwizzle,
+    build_binding_plan, cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types,
+    resolve_descriptor_binding, ssbo_descriptor_binding, stage_binding_base,
+    storage_image_descriptor_binding, texture_2d_descriptor_binding, validate_push_constant_layout,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{

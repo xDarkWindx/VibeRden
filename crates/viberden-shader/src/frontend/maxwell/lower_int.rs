@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` core integer/logic lowering (`IADD`, `IADD3`, `LOP`, `LOP3`, `ISETP`, and int dispatch).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::ShaderError;

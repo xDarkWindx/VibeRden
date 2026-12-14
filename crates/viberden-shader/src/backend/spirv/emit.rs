@@ -177,6 +177,64 @@ impl<'a> SpirvBuilder<'a> {
             OP_TYPE_POINTER,
             &[b.ty_ptr_uniform_u32, STORAGE_UNIFORM, b.ty_u32],
         );
+        // Pre-register hot scalar/vec4/pointer types in the interner so later intern_type calls
+        // reuse these exact IDs instead of emitting duplicate OpType* declarations (Wave 22-Prep D1).
+        b.types.insert(
+            SpvTypeKey::Int {
+                width: 32,
+                signed: false,
+            },
+            b.ty_u32,
+        );
+        b.types.insert(
+            SpvTypeKey::Vector {
+                elem: b.ty_f32,
+                count: 4,
+            },
+            b.ty_vec4_f32,
+        );
+        b.types.insert(
+            SpvTypeKey::Vector {
+                elem: b.ty_u32,
+                count: 4,
+            },
+            b.ty_vec4_u32,
+        );
+        b.types.insert(
+            SpvTypeKey::Pointer {
+                storage: STORAGE_INPUT,
+                pointee: b.ty_vec4_f32,
+            },
+            b.ty_ptr_in_vec4,
+        );
+        b.types.insert(
+            SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: b.ty_vec4_f32,
+            },
+            b.ty_ptr_out_vec4,
+        );
+        b.types.insert(
+            SpvTypeKey::Pointer {
+                storage: STORAGE_INPUT,
+                pointee: b.ty_f32,
+            },
+            b.ty_ptr_in_f32,
+        );
+        b.types.insert(
+            SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: b.ty_f32,
+            },
+            b.ty_ptr_out_f32,
+        );
+        b.types.insert(
+            SpvTypeKey::Pointer {
+                storage: STORAGE_UNIFORM,
+                pointee: b.ty_u32,
+            },
+            b.ty_ptr_uniform_u32,
+        );
         b
     }
 
@@ -1976,10 +2034,10 @@ mod tests {
         let mut bf = IrPassBudget::new(16);
         collect_resources(&mut fs, &mut bf).unwrap();
         let fs_words = emit_spirv(&fs, &DeviceCaps::default()).unwrap();
-        assert!(has_binding(&fs_words, 512));
-        assert!(has_binding(&fs_words, 544));
+        assert!(has_binding(&fs_words, 1024));
+        assert!(has_binding(&fs_words, 1120));
         assert!(!has_binding(&fs_words, 0));
-        assert!(!has_binding(&fs_words, 32));
+        assert!(!has_binding(&fs_words, 96));
     }
 
     #[test]
@@ -2976,5 +3034,70 @@ mod tests {
             let run = emit_spirv_with_config(&prog, &DeviceCaps::default(), &cfg).unwrap();
             assert_eq!(run, baseline);
         }
+    }
+
+    #[test]
+    fn preregistered_hot_types_are_reused_by_intern_type() {
+        let imap = BTreeMap::new();
+        let cfg = TranslateConfig::default();
+        let mut b = SpirvBuilder::new(ShaderStage::Fragment, &imap, &cfg);
+        let words_before = b.types_consts_vars.len();
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Int {
+                width: 32,
+                signed: false
+            }),
+            b.ty_u32
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Vector {
+                elem: b.ty_f32,
+                count: 4
+            }),
+            b.ty_vec4_f32
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Vector {
+                elem: b.ty_u32,
+                count: 4
+            }),
+            b.ty_vec4_u32
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_INPUT,
+                pointee: b.ty_vec4_f32
+            }),
+            b.ty_ptr_in_vec4
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: b.ty_vec4_f32
+            }),
+            b.ty_ptr_out_vec4
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_INPUT,
+                pointee: b.ty_f32
+            }),
+            b.ty_ptr_in_f32
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: b.ty_f32
+            }),
+            b.ty_ptr_out_f32
+        );
+        assert_eq!(
+            b.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_UNIFORM,
+                pointee: b.ty_u32
+            }),
+            b.ty_ptr_uniform_u32
+        );
+        assert_eq!(b.types_consts_vars.len(), words_before);
     }
 }

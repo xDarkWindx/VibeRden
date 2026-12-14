@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` core FP32 lowering (`FADD`, `FMUL`, `FFMA`, `FSETP`, and FP dispatch).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::ShaderError;

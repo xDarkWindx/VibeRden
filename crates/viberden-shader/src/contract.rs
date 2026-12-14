@@ -9,11 +9,142 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 11;
+pub const TRANSLATOR_REVISION: u32 = 12;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
-/// etc. never collide on `Binding` indices within a shared graphics/compute pipeline.
-pub const STAGE_BINDING_STRIDE: u32 = 128;
+/// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
+pub const STAGE_BINDING_STRIDE: u32 = 256;
+
+/// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` (`0..32`).
+pub const UBO_BINDING_BASE: u32 = 0;
+/// Hard per-stage cap for Maxwell constant buffers (`0..18`).
+pub const MAX_UBOS_PER_STAGE: u32 = 18;
+/// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER` (`32..96`).
+pub const SSBO_BINDING_BASE: u32 = 32;
+/// Hard per-stage cap for resolved SSBO slots (`0..64`).
+pub const MAX_SSBOS_PER_STAGE: u32 = 64;
+/// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (`96..224`).
+pub const COMBINED_IMAGE_SAMPLER_BINDING_BASE: u32 = 96;
+/// Hard per-stage cap for combined image samplers (`0..128`).
+pub const MAX_TEXTURES_PER_STAGE: u32 = 128;
+/// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` (`224..256`).
+pub const STORAGE_IMAGE_BINDING_BASE: u32 = 224;
+/// Hard per-stage cap for storage images (`0..32`).
+pub const MAX_STORAGE_IMAGES_PER_STAGE: u32 = 32;
+
+/// Guaranteed Vulkan 1.3 minimum push constant block size ceiling in bytes (§8.3.1).
+pub const MAX_PUSH_CONSTANT_BYTES: u32 = 128;
+
+/// Versioned Push Constant ABI revision included in [`ShaderCacheKey`] (§8.3.1).
+pub const PUSH_CONSTANT_ABI_VERSION: u32 = 1;
+
+/// Resource descriptor class in `DescriptorSet 0` (§8.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BindingClass {
+    Ubo,
+    Ssbo,
+    CombinedImageSampler,
+    StorageImage,
+}
+
+impl BindingClass {
+    /// Relative binding base within a stage (`STAGE_BINDING_STRIDE = 256`).
+    #[must_use]
+    pub const fn base_offset(self) -> u32 {
+        match self {
+            Self::Ubo => UBO_BINDING_BASE,
+            Self::Ssbo => SSBO_BINDING_BASE,
+            Self::CombinedImageSampler => COMBINED_IMAGE_SAMPLER_BINDING_BASE,
+            Self::StorageImage => STORAGE_IMAGE_BINDING_BASE,
+        }
+    }
+
+    /// Hard per-stage slot cap for this descriptor class.
+    #[must_use]
+    pub const fn max_per_stage(self) -> u32 {
+        match self {
+            Self::Ubo => MAX_UBOS_PER_STAGE,
+            Self::Ssbo => MAX_SSBOS_PER_STAGE,
+            Self::CombinedImageSampler => MAX_TEXTURES_PER_STAGE,
+            Self::StorageImage => MAX_STORAGE_IMAGES_PER_STAGE,
+        }
+    }
+
+    /// Raw Vulkan `VkDescriptorType` enum discriminant.
+    #[must_use]
+    pub const fn vk_descriptor_type_raw(self) -> i32 {
+        match self {
+            Self::Ubo => 6,                  // VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            Self::Ssbo => 7,                 // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            Self::CombinedImageSampler => 1, // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+            Self::StorageImage => 3,         // VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        }
+    }
+}
+
+/// Memory access mode for a bound resource entry (§8.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ResourceAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Single deterministic resource binding entry in `DescriptorSet 0` (§8.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BindingPlanEntry {
+    pub binding: u32,
+    pub class: BindingClass,
+    pub stage: ShaderStage,
+    pub logical_index: u32,
+    pub range_bytes: u32,
+    pub access: ResourceAccess,
+}
+
+/// Validated, deterministically ordered `DescriptorSet 0` binding plan (§8.3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BindingPlan {
+    pub entries: Vec<BindingPlanEntry>,
+}
+
+/// Resolves a deterministic `DescriptorSet 0` binding for `(stage, class, logical_index)`,
+/// failing closed on per-stage cap overflow.
+pub fn resolve_descriptor_binding(
+    stage: ShaderStage,
+    class: BindingClass,
+    logical_index: u32,
+) -> Result<u32, ShaderError> {
+    if logical_index >= class.max_per_stage() {
+        return Err(ShaderError::ResourceBindingError {
+            reason: "logical descriptor index exceeds per-stage class cap",
+        });
+    }
+    Ok(stage_binding_base(stage)
+        .saturating_add(class.base_offset())
+        .saturating_add(logical_index))
+}
+
+/// Validates and deterministically sorts `entries` into a collision-free [`BindingPlan`].
+pub fn build_binding_plan(mut entries: Vec<BindingPlanEntry>) -> Result<BindingPlan, ShaderError> {
+    for entry in &entries {
+        let expected = resolve_descriptor_binding(entry.stage, entry.class, entry.logical_index)?;
+        if entry.binding != expected {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "binding plan entry disagrees with deterministic binding formula",
+            });
+        }
+    }
+    entries.sort_by_key(|e| e.binding);
+    for pair in entries.windows(2) {
+        if let [a, b] = pair
+            && a.binding == b.binding
+        {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "duplicate descriptor binding collision in binding plan",
+            });
+        }
+    }
+    Ok(BindingPlan { entries })
+}
 
 /// Base Vulkan `Binding` index in `DescriptorSet 0` for `stage`.
 #[must_use]
@@ -24,15 +155,93 @@ pub const fn stage_binding_base(stage: ShaderStage) -> u32 {
 /// Vulkan `Binding` index in `DescriptorSet 0` for guest constant buffer `cbuf_index` in `stage`.
 #[must_use]
 pub const fn cbuf_descriptor_binding(stage: ShaderStage, cbuf_index: u32) -> u32 {
-    stage_binding_base(stage).saturating_add(cbuf_index)
+    stage_binding_base(stage)
+        .saturating_add(UBO_BINDING_BASE)
+        .saturating_add(cbuf_index)
+}
+
+/// Vulkan `Binding` index in `DescriptorSet 0` for resolved SSBO `slot` in `stage`.
+#[must_use]
+pub const fn ssbo_descriptor_binding(stage: ShaderStage, slot: u32) -> u32 {
+    stage_binding_base(stage)
+        .saturating_add(SSBO_BINDING_BASE)
+        .saturating_add(slot)
 }
 
 /// Vulkan `Binding` index in `DescriptorSet 0` for 2D combined image sampler `rank` in `stage`.
 #[must_use]
 pub const fn texture_2d_descriptor_binding(stage: ShaderStage, rank: u32) -> u32 {
     stage_binding_base(stage)
-        .saturating_add(crate::ir::TEXTURE_2D_BINDING_BASE)
+        .saturating_add(COMBINED_IMAGE_SAMPLER_BINDING_BASE)
         .saturating_add(rank)
+}
+
+/// Vulkan `Binding` index in `DescriptorSet 0` for storage image `slot` in `stage`.
+#[must_use]
+pub const fn storage_image_descriptor_binding(stage: ShaderStage, slot: u32) -> u32 {
+    stage_binding_base(stage)
+        .saturating_add(STORAGE_IMAGE_BINDING_BASE)
+        .saturating_add(slot)
+}
+
+/// Descriptor for one field in the versioned Push Constant ABI block (§8.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PushConstantField {
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    /// Bitmask of consuming [`ShaderStage`] discriminants (`1 << stage.as_u8()`).
+    pub stage_mask: u8,
+}
+
+/// Validates a Push Constant block layout against the Vulkan 1.3 128 B ceiling, natural alignment,
+/// 4-byte granularity, and non-overlap rules (§8.3.1). Returns total byte size.
+pub fn validate_push_constant_layout(fields: &[PushConstantField]) -> Result<u32, ShaderError> {
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(fields.len());
+    let mut max_end = 0u32;
+    for f in fields {
+        if f.size == 0 || !f.size.is_multiple_of(4) {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "push constant field size must be a non-zero multiple of 4 bytes",
+            });
+        }
+        if f.align == 0 || !f.align.is_power_of_two() || !f.offset.is_multiple_of(f.align) {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "push constant field violates natural alignment",
+            });
+        }
+        if f.stage_mask == 0 {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "push constant field must declare at least one consuming stage",
+            });
+        }
+        let end = f
+            .offset
+            .checked_add(f.size)
+            .ok_or(ShaderError::ResourceBindingError {
+                reason: "push constant field range overflow",
+            })?;
+        if end > MAX_PUSH_CONSTANT_BYTES {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "push constant layout exceeds 128-byte Vulkan 1.3 ceiling",
+            });
+        }
+        ranges.push((f.offset, end));
+        if end > max_end {
+            max_end = end;
+        }
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    for pair in ranges.windows(2) {
+        if let [a, b] = pair
+            && a.1 > b.0
+        {
+            return Err(ShaderError::ResourceBindingError {
+                reason: "overlapping push constant fields",
+            });
+        }
+    }
+    Ok(max_end)
 }
 
 /// Logical shader pipeline stage (Ampere/Switch 2 superset including `Task` and `Mesh`).
@@ -425,6 +634,7 @@ impl ShaderCacheKey {
         };
         hasher.write_u64(op_pol);
         hasher.write_u64(u64::from(translator_revision));
+        hasher.write_u64(u64::from(PUSH_CONSTANT_ABI_VERSION));
         hasher.write_u64(device_caps.caps_bits());
         hasher
     }
@@ -559,6 +769,9 @@ pub enum ShaderError {
         word_offset: usize,
         reason: &'static str,
     },
+    ResourceBindingError {
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ShaderError {
@@ -597,6 +810,9 @@ impl fmt::Display for ShaderError {
                 word_offset,
                 reason,
             } => write!(f, "invalid SPIR-V at word {word_offset}: {reason}"),
+            Self::ResourceBindingError { reason } => {
+                write!(f, "resource binding plan error: {reason}")
+            }
         }
     }
 }
@@ -888,26 +1104,195 @@ mod tests {
 
     #[test]
     fn stage_descriptor_bindings_are_disjoint_across_all_stages() {
-        assert_eq!(STAGE_BINDING_STRIDE, 128);
+        assert_eq!(STAGE_BINDING_STRIDE, 256);
         assert_eq!(stage_binding_base(ShaderStage::Vertex), 0);
-        assert_eq!(stage_binding_base(ShaderStage::TessControl), 128);
-        assert_eq!(stage_binding_base(ShaderStage::TessEval), 256);
-        assert_eq!(stage_binding_base(ShaderStage::Geometry), 384);
-        assert_eq!(stage_binding_base(ShaderStage::Fragment), 512);
-        assert_eq!(stage_binding_base(ShaderStage::Compute), 640);
-        assert_eq!(stage_binding_base(ShaderStage::Task), 768);
-        assert_eq!(stage_binding_base(ShaderStage::Mesh), 896);
+        assert_eq!(stage_binding_base(ShaderStage::TessControl), 256);
+        assert_eq!(stage_binding_base(ShaderStage::TessEval), 512);
+        assert_eq!(stage_binding_base(ShaderStage::Geometry), 768);
+        assert_eq!(stage_binding_base(ShaderStage::Fragment), 1024);
+        assert_eq!(stage_binding_base(ShaderStage::Compute), 1280);
+        assert_eq!(stage_binding_base(ShaderStage::Task), 1536);
+        assert_eq!(stage_binding_base(ShaderStage::Mesh), 1792);
 
         assert_eq!(cbuf_descriptor_binding(ShaderStage::Vertex, 0), 0);
         assert_eq!(cbuf_descriptor_binding(ShaderStage::Vertex, 17), 17);
-        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 0), 512);
-        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 3), 515);
-        assert_eq!(cbuf_descriptor_binding(ShaderStage::Compute, 1), 641);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 0), 1024);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 3), 1027);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Compute, 1), 1281);
 
-        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Vertex, 0), 32);
-        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 0), 544);
-        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 2), 546);
-        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Compute, 1), 673);
+        assert_eq!(ssbo_descriptor_binding(ShaderStage::Vertex, 0), 32);
+        assert_eq!(ssbo_descriptor_binding(ShaderStage::Fragment, 0), 1056);
+        assert_eq!(ssbo_descriptor_binding(ShaderStage::Compute, 63), 1375);
+
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Vertex, 0), 96);
+        assert_eq!(
+            texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
+            1120
+        );
+        assert_eq!(
+            texture_2d_descriptor_binding(ShaderStage::Fragment, 2),
+            1122
+        );
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Compute, 1), 1377);
+
+        assert_eq!(
+            storage_image_descriptor_binding(ShaderStage::Vertex, 0),
+            224
+        );
+        assert_eq!(
+            storage_image_descriptor_binding(ShaderStage::Fragment, 31),
+            1279
+        );
+
+        assert_eq!(BindingClass::Ubo.vk_descriptor_type_raw(), 6);
+        assert_eq!(BindingClass::Ssbo.vk_descriptor_type_raw(), 7);
+        assert_eq!(
+            BindingClass::CombinedImageSampler.vk_descriptor_type_raw(),
+            1
+        );
+        assert_eq!(BindingClass::StorageImage.vk_descriptor_type_raw(), 3);
+
+        // Fail-closed per-stage cap enforcement.
+        assert_eq!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 17),
+            Ok(1041)
+        );
+        assert!(matches!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 18),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+        assert!(matches!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ssbo, 64),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+        assert!(matches!(
+            resolve_descriptor_binding(
+                ShaderStage::Fragment,
+                BindingClass::CombinedImageSampler,
+                128
+            ),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+        assert!(matches!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::StorageImage, 32),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+
+        // Deterministic binding plan sorting + mismatch/collision fail-closed.
+        let e_tex = BindingPlanEntry {
+            binding: 1120,
+            class: BindingClass::CombinedImageSampler,
+            stage: ShaderStage::Fragment,
+            logical_index: 0,
+            range_bytes: 0,
+            access: ResourceAccess::ReadOnly,
+        };
+        let e_ubo = BindingPlanEntry {
+            binding: 1024,
+            class: BindingClass::Ubo,
+            stage: ShaderStage::Fragment,
+            logical_index: 0,
+            range_bytes: 64,
+            access: ResourceAccess::ReadOnly,
+        };
+        let plan = build_binding_plan(vec![e_tex, e_ubo]).unwrap();
+        assert_eq!(plan.entries, vec![e_ubo, e_tex]);
+        assert!(matches!(
+            build_binding_plan(vec![e_ubo, e_ubo]),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+        let mut bad_binding = e_ubo;
+        bad_binding.binding = 1025;
+        assert!(matches!(
+            build_binding_plan(vec![bad_binding]),
+            Err(ShaderError::ResourceBindingError { .. })
+        ));
+    }
+
+    #[test]
+    fn push_constant_layout_validation_enforces_128_byte_abi() {
+        // Push constant 128 B ABI validation.
+        assert_eq!(
+            validate_push_constant_layout(&[
+                PushConstantField {
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    stage_mask: 1 << ShaderStage::Fragment.as_u8(),
+                },
+                PushConstantField {
+                    offset: 16,
+                    size: 16,
+                    align: 16,
+                    stage_mask: 1 << ShaderStage::Vertex.as_u8(),
+                },
+                PushConstantField {
+                    offset: 112,
+                    size: 16,
+                    align: 16,
+                    stage_mask: 1 << ShaderStage::Fragment.as_u8(),
+                },
+            ]),
+            Ok(128)
+        );
+        // Reject > 128 B, unaligned, non-power-of-two align, size=0, non-multiple-of-4, overlap, empty stage_mask.
+        for bad in [
+            vec![PushConstantField {
+                offset: 124,
+                size: 8,
+                align: 4,
+                stage_mask: 1,
+            }],
+            vec![PushConstantField {
+                offset: 4,
+                size: 8,
+                align: 8,
+                stage_mask: 1,
+            }],
+            vec![PushConstantField {
+                offset: 0,
+                size: 4,
+                align: 3,
+                stage_mask: 1,
+            }],
+            vec![PushConstantField {
+                offset: 0,
+                size: 0,
+                align: 4,
+                stage_mask: 1,
+            }],
+            vec![PushConstantField {
+                offset: 0,
+                size: 6,
+                align: 4,
+                stage_mask: 1,
+            }],
+            vec![PushConstantField {
+                offset: 0,
+                size: 4,
+                align: 4,
+                stage_mask: 0,
+            }],
+            vec![
+                PushConstantField {
+                    offset: 0,
+                    size: 8,
+                    align: 4,
+                    stage_mask: 1,
+                },
+                PushConstantField {
+                    offset: 4,
+                    size: 4,
+                    align: 4,
+                    stage_mask: 1,
+                },
+            ],
+        ] {
+            assert!(matches!(
+                validate_push_constant_layout(&bad),
+                Err(ShaderError::ResourceBindingError { .. })
+            ));
+        }
     }
 
     #[test]

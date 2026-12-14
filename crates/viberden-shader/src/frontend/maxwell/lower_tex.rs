@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` special register (`S2R`) and texture lowering (`TEXS`, `TLDS`, `TXD`, `TXQ`, `TEX`, `TLD`).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::{ShaderError, ShaderStage};

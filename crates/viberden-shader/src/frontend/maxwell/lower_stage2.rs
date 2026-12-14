@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` Stage 2 ALU/predicate lowering (`MUFU`, `FMNMX`, `IMNMX`, `ISET`, `ICMP`, `ISCADD`, `IADD32I`, `LOP32I`, `PSET`, `PSETP`, `LEA`).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::ShaderError;

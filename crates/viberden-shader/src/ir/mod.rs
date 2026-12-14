@@ -311,10 +311,10 @@ pub struct Block {
     pub insts: Vec<InstNode>,
 }
 
-/// Base Vulkan `Binding` index for 2D combined image samplers in `DescriptorSet 0`.
+/// Base Vulkan `Binding` index for 2D combined image samplers in `DescriptorSet 0` (§8.3.1).
 ///
-/// Kept disjoint from Maxwell constant buffer bindings (`0..18`).
-pub const TEXTURE_2D_BINDING_BASE: u32 = 32;
+/// Kept disjoint from UBO (`0..32`) and SSBO (`32..96`) ranges.
+pub const TEXTURE_2D_BINDING_BASE: u32 = crate::contract::COMBINED_IMAGE_SAMPLER_BINDING_BASE;
 
 /// Constant buffer binding usage summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

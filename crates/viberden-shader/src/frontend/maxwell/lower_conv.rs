@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` conversion lowering (`I2F`, `F2I`, `F2F`, `I2I`).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::ShaderError;

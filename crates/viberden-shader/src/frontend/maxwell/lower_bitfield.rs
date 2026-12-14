@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` shift, bitfield, and `XMAD` lowering (`SHL`, `SHR`, `SHF`, `BFE`, `BFI`, `XMAD`).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::ShaderError;

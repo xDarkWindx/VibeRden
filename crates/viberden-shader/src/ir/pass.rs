@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::contract::{
-    ShaderCacheKey, ShaderError, cbuf_descriptor_binding, texture_2d_descriptor_binding,
+    BindingClass, ShaderCacheKey, ShaderError, cbuf_descriptor_binding, resolve_descriptor_binding,
 };
 use crate::ir::{
     AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SysVal, Texture2dBinding,
@@ -190,27 +190,30 @@ pub fn collect_resources(
         }
     }
 
-    program.resources.cbufs = cbuf_max
-        .into_iter()
-        .map(|(binding, max_byte_offset)| CbufBinding {
+    let mut cbufs = Vec::with_capacity(cbuf_max.len());
+    for (binding, max_byte_offset) in cbuf_max {
+        let descriptor_binding =
+            resolve_descriptor_binding(program.stage, BindingClass::Ubo, binding)?;
+        cbufs.push(CbufBinding {
             binding,
-            descriptor_binding: cbuf_descriptor_binding(program.stage, binding),
+            descriptor_binding,
             max_byte_offset,
-        })
-        .collect();
+        });
+    }
+    program.resources.cbufs = cbufs;
     program.resources.dynamic_cbuf_mask = dynamic_cbuf_mask;
-    program.resources.textures_2d = tex_keys
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (cbuf_binding, cbuf_byte_offset))| {
-            let slot = u32::try_from(idx).unwrap_or(u32::MAX);
-            Texture2dBinding {
-                binding: texture_2d_descriptor_binding(program.stage, slot),
-                cbuf_binding,
-                cbuf_byte_offset,
-            }
-        })
-        .collect();
+    let mut textures_2d = Vec::with_capacity(tex_keys.len());
+    for (idx, (cbuf_binding, cbuf_byte_offset)) in tex_keys.into_iter().enumerate() {
+        let slot = u32::try_from(idx).unwrap_or(u32::MAX);
+        let binding =
+            resolve_descriptor_binding(program.stage, BindingClass::CombinedImageSampler, slot)?;
+        textures_2d.push(Texture2dBinding {
+            binding,
+            cbuf_binding,
+            cbuf_byte_offset,
+        });
+    }
+    program.resources.textures_2d = textures_2d;
     program.resources.input_attrs = inputs.into_iter().collect();
     program.resources.output_attrs = outputs.into_iter().collect();
     program.resources.sys_vals = sys_vals.into_iter().collect();
@@ -449,7 +452,7 @@ pub fn trace_unique_cbuf_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::ShaderStage;
+    use crate::contract::{ShaderStage, texture_2d_descriptor_binding};
     use crate::ir::IrType;
 
     #[test]

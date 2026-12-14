@@ -21,9 +21,10 @@ use viberden_hw_spec::maxwell::{
 };
 use viberden_policy::{PolicyId, PolicySet};
 use viberden_shader::{
-    AttrId, CbufBinding, ColorOutputType, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES,
-    MaxwellHeader, ShaderCacheKey, ShaderError, ShaderStage, TranslateConfig,
-    translate_maxwell_to_spirv, validate_spirv_structure,
+    AttrId, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
+    DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess,
+    ShaderCacheKey, ShaderError, ShaderStage, TranslateConfig, build_binding_plan,
+    resolve_descriptor_binding, translate_maxwell_to_spirv, validate_spirv_structure,
 };
 use viberden_types::GpuFenceSeq;
 
@@ -1135,6 +1136,8 @@ pub(crate) fn merge_cbuf_bindings(
         ),
     ] {
         for c in cbufs {
+            let expected_binding = resolve_descriptor_binding(stage, BindingClass::Ubo, c.binding)
+                .map_err(E::Shader)?;
             let spec = CbufBindingSpec {
                 stage,
                 slot: c.binding,
@@ -1145,6 +1148,11 @@ pub(crate) fn merge_cbuf_bindings(
             if merged.insert(c.descriptor_binding, spec).is_some() {
                 return Err(E::RecorderStateViolation(
                     "cbuf_descriptor_binding_collision",
+                ));
+            }
+            if c.descriptor_binding != expected_binding {
+                return Err(E::RecorderStateViolation(
+                    "cbuf_descriptor_binding_mismatch",
                 ));
             }
         }
@@ -1514,6 +1522,19 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) translate_config: &'a TranslateConfig,
 }
 
+fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
+    match stage {
+        ShaderStage::Vertex => vk::ShaderStageFlags::VERTEX,
+        ShaderStage::TessControl => vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        ShaderStage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        ShaderStage::Geometry => vk::ShaderStageFlags::GEOMETRY,
+        ShaderStage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        ShaderStage::Compute => vk::ShaderStageFlags::COMPUTE,
+        ShaderStage::Task => vk::ShaderStageFlags::TASK_EXT,
+        ShaderStage::Mesh => vk::ShaderStageFlags::MESH_EXT,
+    }
+}
+
 fn create_set0_descriptor_layout(
     dev: &ash::Device,
     cbuf_bindings: &[CbufBindingSpec],
@@ -1522,26 +1543,42 @@ fn create_set0_descriptor_layout(
     if cbuf_bindings.is_empty() && tex2d_bindings.is_empty() {
         return Ok(vk::DescriptorSetLayout::null());
     }
-    let mut vk_bindings =
+    let mut plan_entries =
         Vec::with_capacity(cbuf_bindings.len().saturating_add(tex2d_bindings.len()));
     for spec in cbuf_bindings {
-        vk_bindings.push(
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(spec.descriptor_binding)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(spec.stage_flags),
-        );
+        plan_entries.push(BindingPlanEntry {
+            binding: spec.descriptor_binding,
+            class: BindingClass::Ubo,
+            stage: spec.stage,
+            logical_index: spec.slot,
+            range_bytes: u32::try_from(spec.min_bytes).unwrap_or(u32::MAX),
+            access: ResourceAccess::ReadOnly,
+        });
     }
     for spec in tex2d_bindings {
-        vk_bindings.push(
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(spec.descriptor_binding)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(spec.stage_flags),
-        );
+        plan_entries.push(BindingPlanEntry {
+            binding: spec.descriptor_binding,
+            class: BindingClass::CombinedImageSampler,
+            stage: spec.stage,
+            logical_index: spec.slot,
+            range_bytes: 0,
+            access: ResourceAccess::ReadOnly,
+        });
     }
+    let plan = build_binding_plan(plan_entries).map_err(E::Shader)?;
+    let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = plan
+        .entries
+        .iter()
+        .map(|entry| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(entry.binding)
+                .descriptor_type(vk::DescriptorType::from_raw(
+                    entry.class.vk_descriptor_type_raw(),
+                ))
+                .descriptor_count(1)
+                .stage_flags(stage_to_vk_flags(entry.stage))
+        })
+        .collect();
     let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
     // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
     unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
@@ -5374,7 +5411,7 @@ mod tests {
         }];
         let fs_cbufs = [CbufBinding {
             binding: 0,
-            descriptor_binding: 512,
+            descriptor_binding: 1024,
             max_byte_offset: 28,
         }];
         let merged = merge_cbuf_bindings(&vs_cbufs, &fs_cbufs).unwrap();
@@ -5386,7 +5423,7 @@ mod tests {
         assert_eq!(merged[0].min_bytes, 16);
         assert_eq!(merged[1].stage, ShaderStage::Fragment);
         assert_eq!(merged[1].slot, 0);
-        assert_eq!(merged[1].descriptor_binding, 512);
+        assert_eq!(merged[1].descriptor_binding, 1024);
         assert_eq!(merged[1].stage_flags, ash::vk::ShaderStageFlags::FRAGMENT);
         assert_eq!(merged[1].min_bytes, 32);
 

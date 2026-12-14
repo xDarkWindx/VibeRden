@@ -1,5 +1,5 @@
 //! Maxwell `SM_53` I/O, attribute, constant-load, and exit/kill lowering (`MOV`, `LDC`, `ALD`, `AST`, `IPA`, `EXIT`, `KIL`).
-//
+//!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::{ShaderError, ShaderStage};

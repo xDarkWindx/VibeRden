@@ -9,7 +9,7 @@ use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::{MaxwellHeader, PixelImap};
-use crate::ir::pass::{IrPassBudget, MemoCache, trace_cbuf_origin};
+use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
@@ -94,18 +94,18 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn resolve_bindless_cbuf_offset(
+    pub(super) fn resolve_bindless_cbuf(
         &self,
         handle: ValueId,
         offset: u32,
-    ) -> Result<u32, ShaderError> {
+    ) -> Result<(u32, u32), ShaderError> {
         let mut budget = IrPassBudget::new(self.ir_visit_budget);
         let mut memo = MemoCache::default();
-        trace_cbuf_origin(&self.program, handle, &mut budget, &mut memo)?
-            .map(|cb| cb.max_byte_offset)
+        trace_unique_cbuf_origin(&self.program, handle, &mut budget, &mut memo)?
+            .map(|cb| (cb.binding, cb.max_byte_offset))
             .ok_or(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "bindless texture handle cannot be traced to static cbuf offset",
+                detail: "bindless texture handle cannot be traced to unique static cbuf offset",
             })
     }
 

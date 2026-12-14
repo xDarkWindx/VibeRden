@@ -1130,15 +1130,18 @@ mod tests {
         let fs_base = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
         let vs = [Texture2dBinding {
             binding: vs_base,
+            cbuf_binding: None,
             cbuf_byte_offset: 0,
         }];
         let fs = [
             Texture2dBinding {
                 binding: fs_base,
+                cbuf_binding: None,
                 cbuf_byte_offset: 0,
             },
             Texture2dBinding {
                 binding: fs_base + 1,
+                cbuf_binding: None,
                 cbuf_byte_offset: 4,
             },
         ];
@@ -1176,6 +1179,7 @@ mod tests {
             merge_tex2d_bindings(
                 &[Texture2dBinding {
                     binding: vs_base - 1,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 0,
                 }],
                 &[],
@@ -1190,6 +1194,7 @@ mod tests {
                 &[],
                 &[Texture2dBinding {
                     binding: fs_base + MAX_TEXTURE_2D_SLOTS,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 0,
                 }],
                 MAX_TEXTURE_2D_SLOTS
@@ -1203,10 +1208,12 @@ mod tests {
                 &[
                     Texture2dBinding {
                         binding: vs_base,
+                        cbuf_binding: None,
                         cbuf_byte_offset: 0,
                     },
                     Texture2dBinding {
                         binding: vs_base,
+                        cbuf_binding: None,
                         cbuf_byte_offset: 4,
                     },
                 ],

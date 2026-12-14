@@ -1469,22 +1469,14 @@ fn spirv_val_validates_stage2_sysvals_ipa_and_textures_2d() {
             .contains(&SysVal::SubgroupLocalInvocationId)
     );
     assert!(fs_res.resources.input_attrs.contains(&AttrId::Position(3)));
+    let t2d = |binding, cbuf_byte_offset| Texture2dBinding {
+        binding,
+        cbuf_binding: None,
+        cbuf_byte_offset,
+    };
     assert_eq!(
         fs_res.resources.textures_2d,
-        vec![
-            Texture2dBinding {
-                binding: 544,
-                cbuf_byte_offset: 32,
-            },
-            Texture2dBinding {
-                binding: 545,
-                cbuf_byte_offset: 48,
-            },
-            Texture2dBinding {
-                binding: 546,
-                cbuf_byte_offset: 64,
-            },
-        ]
+        vec![t2d(544, 32), t2d(545, 48), t2d(546, 64)]
     );
     assert_spirv_val_ok("stage2_fragment_s2r_ipa_tex", &fs_res.spirv);
 

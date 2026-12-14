@@ -119,7 +119,7 @@ pub fn collect_resources(
     budget: &mut IrPassBudget,
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut tex_offsets: BTreeSet<u32> = BTreeSet::new();
+    let mut tex_keys: BTreeSet<(Option<u32>, u32)> = BTreeSet::new();
     let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut sys_vals: BTreeSet<SysVal> = BTreeSet::new();
@@ -137,19 +137,30 @@ pub fn collect_resources(
                     *entry = (*entry).max(byte_offset);
                 }
                 Inst::SampleTex2d {
-                    cbuf_byte_offset, ..
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    ..
                 }
                 | Inst::FetchTex2d {
-                    cbuf_byte_offset, ..
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    ..
                 }
                 | Inst::SampleTex2dGrad {
-                    cbuf_byte_offset, ..
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    ..
                 }
                 | Inst::QueryTex2dSize {
-                    cbuf_byte_offset, ..
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    ..
                 }
-                | Inst::QueryTex2dLevels { cbuf_byte_offset } => {
-                    tex_offsets.insert(cbuf_byte_offset);
+                | Inst::QueryTex2dLevels {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                } => {
+                    tex_keys.insert((cbuf_binding, cbuf_byte_offset));
                 }
                 Inst::LoadAttr { attr } => {
                     inputs.insert(attr);
@@ -176,13 +187,14 @@ pub fn collect_resources(
             max_byte_offset,
         })
         .collect();
-    program.resources.textures_2d = tex_offsets
+    program.resources.textures_2d = tex_keys
         .into_iter()
         .enumerate()
-        .map(|(idx, cbuf_byte_offset)| {
+        .map(|(idx, (cbuf_binding, cbuf_byte_offset))| {
             let slot = u32::try_from(idx).unwrap_or(u32::MAX);
             Texture2dBinding {
                 binding: texture_2d_descriptor_binding(program.stage, slot),
+                cbuf_binding,
                 cbuf_byte_offset,
             }
         })
@@ -307,6 +319,119 @@ pub fn trace_cbuf_origin(
         }
     }
     Ok(last_result)
+}
+
+struct UniqueTraceFrame {
+    id: ValueId,
+    children: Vec<ValueId>,
+    next_child: usize,
+    accum: Option<CbufBinding>,
+    failed: bool,
+}
+
+fn merge_unique_origin(frame: &mut UniqueTraceFrame, child_res: Option<CbufBinding>) {
+    let Some(cb) = child_res else {
+        frame.failed = true;
+        return;
+    };
+    if let Some(prev) = frame.accum {
+        if prev.binding != cb.binding || prev.max_byte_offset != cb.max_byte_offset {
+            frame.failed = true;
+        }
+    } else {
+        frame.accum = Some(cb);
+    }
+}
+
+/// Strict iterative, memoized SSA origin walk requiring ALL reachable data arms of `Select`,
+/// `Phi`, and `Bitcast*` to resolve to the exact same `(binding, max_byte_offset)` cbuf load.
+///
+/// Returns `Ok(None)` if any arm is non-cbuf (constant/dynamic), cyclic, empty, or disagrees on
+/// constant buffer bank or byte offset. Used for fail-closed bindless texture handle resolution.
+pub fn trace_unique_cbuf_origin(
+    program: &IrProgram,
+    root: ValueId,
+    budget: &mut IrPassBudget,
+    memo: &mut MemoCache<CbufBinding>,
+) -> Result<Option<CbufBinding>, ShaderError> {
+    if let Some(cached) = memo.get(root) {
+        return Ok(cached);
+    }
+    budget.visit("trace_unique_cbuf_origin")?;
+    let mut in_stack: HashSet<ValueId> = HashSet::new();
+    let mut stack: Vec<UniqueTraceFrame> = match inspect_trace_node(program, root) {
+        TraceStep::Resolved(res) => {
+            memo.insert(root, res);
+            return Ok(res);
+        }
+        TraceStep::Descend(children) => {
+            if children.is_empty() {
+                memo.insert(root, None);
+                return Ok(None);
+            }
+            in_stack.insert(root);
+            vec![UniqueTraceFrame {
+                id: root,
+                children,
+                next_child: 0,
+                accum: None,
+                failed: false,
+            }]
+        }
+    };
+
+    while let Some(top) = stack.last_mut() {
+        if top.failed || top.next_child >= top.children.len() {
+            let finished_id = top.id;
+            let res = if top.failed { None } else { top.accum };
+            stack.pop();
+            in_stack.remove(&finished_id);
+            memo.insert(finished_id, res);
+            if let Some(parent) = stack.last_mut() {
+                merge_unique_origin(parent, res);
+            } else {
+                return Ok(res);
+            }
+            continue;
+        }
+        let Some(&child) = top.children.get(top.next_child) else {
+            top.failed = true;
+            continue;
+        };
+        top.next_child = top.next_child.saturating_add(1);
+
+        if let Some(cached) = memo.get(child) {
+            merge_unique_origin(top, cached);
+            continue;
+        }
+        if in_stack.contains(&child) {
+            top.failed = true;
+            continue;
+        }
+        budget.visit("trace_unique_cbuf_origin")?;
+        match inspect_trace_node(program, child) {
+            TraceStep::Resolved(res) => {
+                memo.insert(child, res);
+                merge_unique_origin(top, res);
+            }
+            TraceStep::Descend(children) => {
+                if children.is_empty() {
+                    memo.insert(child, None);
+                    top.failed = true;
+                } else {
+                    in_stack.insert(child);
+                    stack.push(UniqueTraceFrame {
+                        id: child,
+                        children,
+                        next_child: 0,
+                        accum: None,
+                        failed: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -501,6 +626,7 @@ mod tests {
                 blk,
                 Some(IrType::Vec4F32),
                 Inst::SampleTex2d {
+                    cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
                     coord_u: u,
                     coord_v: v,
@@ -512,6 +638,7 @@ mod tests {
                 blk,
                 Some(IrType::Vec4F32),
                 Inst::FetchTex2d {
+                    cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
                     coord_x: ix,
                     coord_y: ix,
@@ -533,6 +660,7 @@ mod tests {
             prog.resources.textures_2d[0],
             Texture2dBinding {
                 binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
+                cbuf_binding: None,
                 cbuf_byte_offset: 0,
             }
         );
@@ -540,6 +668,7 @@ mod tests {
             prog.resources.textures_2d[19],
             Texture2dBinding {
                 binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 19),
+                cbuf_binding: None,
                 cbuf_byte_offset: 76,
             }
         );
@@ -629,6 +758,153 @@ mod tests {
         let mut m_cyc2 = MemoCache::default();
         assert_eq!(
             trace_cbuf_origin(&cyc2, p0, &mut b_cyc2, &mut m_cyc2).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn trace_unique_cbuf_origin_enforces_strict_all_arm_agreement() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let cond = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(true));
+        let zero = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let cb0_10 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0x10,
+            },
+        );
+        let cb0_10_dup = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0x10,
+            },
+        );
+        let cb0_20 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0x20,
+            },
+        );
+        let cb2_10 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 2,
+                byte_offset: 0x10,
+            },
+        );
+        let mk_sel = |p: &mut IrProgram, b, t, f| {
+            p.emit(
+                b,
+                Some(IrType::U32),
+                Inst::Select {
+                    cond,
+                    if_true: t,
+                    if_false: f,
+                    ty: IrType::U32,
+                },
+            )
+        };
+        let sel_same = mk_sel(&mut prog, blk, cb0_10, cb0_10_dup);
+        let sel_diff_off = mk_sel(&mut prog, blk, cb0_10, cb0_20);
+        let sel_diff_bank = mk_sel(&mut prog, blk, cb0_10, cb2_10);
+        let sel_mixed = mk_sel(&mut prog, blk, cb0_10, zero);
+        // Nested Select diamond where both arms resolve to same cbuf -> succeeds via memo cache.
+        let bc_f = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(sel_same));
+        let bc_u = prog.emit(blk, Some(IrType::U32), Inst::BitcastF32ToU32(bc_f));
+        let sel_diamond = mk_sel(&mut prog, blk, bc_u, bc_u);
+        // Phi with divergent branches -> None; empty Phi -> None.
+        let blk2 = prog.new_block();
+        let phi_div = prog.emit(
+            blk2,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(blk, cb0_10), (blk2, cb2_10)],
+            },
+        );
+        let phi_empty = prog.emit(
+            blk2,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: Vec::new(),
+            },
+        );
+        let sel_nested_empty = mk_sel(&mut prog, blk2, cb0_10, phi_empty);
+
+        let expected = Some(CbufBinding {
+            binding: 0,
+            descriptor_binding: cbuf_descriptor_binding(ShaderStage::Fragment, 0),
+            max_byte_offset: 0x10,
+        });
+        let mut budget = IrPassBudget::new(128);
+        let mut memo = MemoCache::default();
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_same, &mut budget, &mut memo).unwrap(),
+            expected
+        );
+        let visits_before = budget.visited();
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_same, &mut budget, &mut memo).unwrap(),
+            expected
+        );
+        assert_eq!(budget.visited(), visits_before);
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_diamond, &mut budget, &mut memo).unwrap(),
+            expected
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_diff_off, &mut budget, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_diff_bank, &mut budget, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_mixed, &mut budget, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, phi_div, &mut budget, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, phi_empty, &mut budget, &mut memo).unwrap(),
+            None
+        );
+        assert_eq!(
+            trace_unique_cbuf_origin(&prog, sel_nested_empty, &mut budget, &mut memo).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn trace_unique_cbuf_origin_rejects_cyclic_phi() {
+        // Cyclic Phi fails closed -> None.
+        let mut cyc = IrProgram::new(ShaderStage::Fragment);
+        let c0 = cyc.new_block();
+        let p0 = ValueId(0);
+        let _ = cyc.emit(
+            c0,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(c0, p0)],
+            },
+        );
+        let mut b_cyc = IrPassBudget::new(16);
+        let mut m_cyc = MemoCache::default();
+        assert_eq!(
+            trace_unique_cbuf_origin(&cyc, p0, &mut b_cyc, &mut m_cyc).unwrap(),
             None
         );
     }

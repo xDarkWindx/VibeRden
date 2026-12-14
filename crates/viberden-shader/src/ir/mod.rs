@@ -4,6 +4,7 @@ pub mod pass;
 
 pub use pass::{
     IrPassBudget, IrPassWatchdog, MemoCache, WatchdogReport, collect_resources, trace_cbuf_origin,
+    trace_unique_cbuf_origin,
 };
 
 use std::collections::BTreeMap;
@@ -96,21 +97,24 @@ pub enum Inst {
         byte_offset: u32,
     },
     LoadSysVal(SysVal),
-    /// Samples a bound 2D combined image sampler with implicit LOD (`TEX` / `TEXS`), returning `Vec4F32`.
+    /// Samples a 2D combined image sampler with implicit LOD (`TEX`/`TEX_b`/`TEXS`), returning `Vec4F32`.
     SampleTex2d {
+        cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
         coord_u: ValueId,
         coord_v: ValueId,
     },
-    /// Fetches a texel from a bound 2D image by integer coordinates and LOD (`TLD`), returning `Vec4F32`.
+    /// Fetches a texel from a 2D image by integer coordinates and LOD (`TLD`/`TLD_b`/`TLDS`), returning `Vec4F32`.
     FetchTex2d {
+        cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
         coord_x: ValueId,
         coord_y: ValueId,
         lod: ValueId,
     },
-    /// Explicit-gradient 2D texture sample (`TXD` -> `OpImageSampleExplicitLod` with `Grad`).
+    /// Explicit-gradient 2D texture sample (`TXD`/`TXD_b` -> `OpImageSampleExplicitLod` with `Grad`).
     SampleTex2dGrad {
+        cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
         coord_u: ValueId,
         coord_v: ValueId,
@@ -119,14 +123,16 @@ pub enum Inst {
         ddy_x: ValueId,
         ddy_y: ValueId,
     },
-    /// Queries 2D texture width (`component = 0`) or height (`component = 1`) at `lod` (`TXQ` -> `OpImageQuerySizeLod`).
+    /// Queries 2D texture width (`component = 0`) or height (`component = 1`) at `lod` (`TXQ`/`TXQ_b` -> `OpImageQuerySizeLod`).
     QueryTex2dSize {
+        cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
         lod: ValueId,
         component: u8,
     },
-    /// Queries 2D texture mipmap level count (`TXQ` -> `OpImageQueryLevels`).
+    /// Queries 2D texture mipmap level count (`TXQ`/`TXQ_b` -> `OpImageQueryLevels`).
     QueryTex2dLevels {
+        cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
     },
     /// Extracts a scalar `F32` component (`0..4`) from a `Vec4F32` value (`OpCompositeExtract`).
@@ -300,12 +306,15 @@ pub struct CbufBinding {
     pub max_byte_offset: u32,
 }
 
-/// Bound 2D combined image sampler descriptor usage summary (unbounded slot count).
+/// Bound/bindless 2D combined image sampler descriptor usage summary (unbounded slot count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Texture2dBinding {
     /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`>= TEXTURE_2D_BINDING_BASE`).
     pub binding: u32,
-    /// Guest Maxwell texture handle byte offset in the bound texture constant buffer (`cbuf_offset * 4`).
+    /// Explicit guest Maxwell constant buffer bank for bindless `*_b` handles (`None` uses the
+    /// stage's bound texture cbuf slot from Maxwell register `0x0982`).
+    pub cbuf_binding: Option<u32>,
+    /// Guest Maxwell texture handle byte offset in the texture constant buffer (`cbuf_offset * 4`).
     pub cbuf_byte_offset: u32,
 }
 

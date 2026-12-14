@@ -726,7 +726,35 @@ impl LowerCtx<'_> {
             self.emit(Some(IrType::F32), Inst::ConvertUToF(src))
         };
         if neg {
-            val = self.emit(Some(IrType::F32), Inst::FNeg(val));
+            let negated = self.emit(Some(IrType::F32), Inst::FNeg(val));
+            val = if !abs && is_signed {
+                let least_bits = match int_fmt {
+                    0 => 0xFFFF_FF80,
+                    1 => 0xFFFF_8000,
+                    _ => 0x8000_0000,
+                };
+                let least = self.const_u32(least_bits);
+                let is_least = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: src,
+                        rhs: least,
+                    },
+                );
+                self.emit(
+                    Some(IrType::F32),
+                    Inst::Select {
+                        cond: is_least,
+                        if_true: val,
+                        if_false: negated,
+                        ty: IrType::F32,
+                    },
+                )
+            } else {
+                negated
+            };
         }
         self.write_f32(dest, val, guard);
         Ok(())
@@ -1230,6 +1258,7 @@ impl LowerCtx<'_> {
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::SampleTex2d {
+                cbuf_binding: None,
                 cbuf_byte_offset,
                 coord_u,
                 coord_v,
@@ -1298,6 +1327,7 @@ impl LowerCtx<'_> {
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::FetchTex2d {
+                cbuf_binding: None,
                 cbuf_byte_offset,
                 coord_x,
                 coord_y,
@@ -1325,14 +1355,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut base_reg = reg_field(raw, 8);
-        let cbuf_byte_offset = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(base_reg);
             base_reg = base_reg.saturating_add(1);
-            self.resolve_bindless_cbuf_offset(handle, offset)?
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
         } else {
-            u32::try_from((raw >> 36) & 0x1FFF)
-                .unwrap_or(0)
-                .saturating_mul(4)
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
         };
         let deriv_reg = reg_field(raw, 20);
         let coord_u = self.read_f32(base_reg);
@@ -1340,6 +1374,7 @@ impl LowerCtx<'_> {
         // Maxwell SM_53 TXD packs 2D derivatives interleaved per coordinate axis:
         // r+0 = ds/dx, r+1 = ds/dy, r+2 = dt/dx, r+3 = dt/dy -> dPdx=(r+0, r+2), dPdy=(r+1, r+3).
         let grad = Inst::SampleTex2dGrad {
+            cbuf_binding,
             cbuf_byte_offset,
             coord_u,
             coord_v,
@@ -1383,14 +1418,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut src_reg = reg_field(raw, 8);
-        let cbuf_byte_offset = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(src_reg);
             src_reg = src_reg.saturating_add(1);
-            self.resolve_bindless_cbuf_offset(handle, offset)?
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
         } else {
-            u32::try_from((raw >> 36) & 0x1FFF)
-                .unwrap_or(0)
-                .saturating_mul(4)
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
         };
         let lod = self.read_u32(src_reg);
         let mask = (raw >> 31) & 0x0F;
@@ -1403,6 +1442,7 @@ impl LowerCtx<'_> {
                 0 | 1 => self.emit(
                     Some(IrType::U32),
                     Inst::QueryTex2dSize {
+                        cbuf_binding,
                         cbuf_byte_offset,
                         lod,
                         component: comp,
@@ -1411,7 +1451,10 @@ impl LowerCtx<'_> {
                 2 => self.const_u32(0),
                 _ => self.emit(
                     Some(IrType::U32),
-                    Inst::QueryTex2dLevels { cbuf_byte_offset },
+                    Inst::QueryTex2dLevels {
+                        cbuf_binding,
+                        cbuf_byte_offset,
+                    },
                 ),
             };
             self.write_u32(dest, val, guard);
@@ -1456,13 +1499,17 @@ impl LowerCtx<'_> {
                 detail: "TEX only supports 2D non-shadow implicit-LOD without ndv/offset/clamp/sparse",
             });
         }
-        let cbuf_byte_offset = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(reg_field(raw, 20));
-            self.resolve_bindless_cbuf_offset(handle, offset)?
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
         } else {
-            u32::try_from((raw >> 36) & 0x1FFF)
-                .unwrap_or(0)
-                .saturating_mul(4)
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
         };
         let coord_reg = reg_field(raw, 8);
         let coord_u = self.read_f32(coord_reg);
@@ -1470,6 +1517,7 @@ impl LowerCtx<'_> {
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::SampleTex2d {
+                cbuf_binding,
                 cbuf_byte_offset,
                 coord_u,
                 coord_v,
@@ -1514,14 +1562,18 @@ impl LowerCtx<'_> {
             });
         }
         let mut meta_reg = reg_field(raw, 20);
-        let cbuf_byte_offset = if is_bindless {
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            self.resolve_bindless_cbuf_offset(handle, offset)?
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
         } else {
-            u32::try_from((raw >> 36) & 0x1FFF)
-                .unwrap_or(0)
-                .saturating_mul(4)
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
         };
         let coord_reg = reg_field(raw, 8);
         let coord_x = self.read_u32(coord_reg);
@@ -1534,6 +1586,7 @@ impl LowerCtx<'_> {
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::FetchTex2d {
+                cbuf_binding,
                 cbuf_byte_offset,
                 coord_x,
                 coord_y,
@@ -3779,7 +3832,8 @@ mod tests {
                 .filter(|i| matches!(
                     i,
                     Inst::QueryTex2dLevels {
-                        cbuf_byte_offset: 28
+                        cbuf_binding: None,
+                        cbuf_byte_offset: 28,
                     }
                 ))
                 .count(),
@@ -4157,6 +4211,7 @@ mod tests {
             .iter()
             .find_map(|n| match n.inst {
                 Inst::QueryTex2dSize {
+                    cbuf_binding: Some(0),
                     cbuf_byte_offset,
                     lod,
                     component: 0,
@@ -4169,7 +4224,8 @@ mod tests {
         assert!(qb_prog.blocks[0].insts.iter().any(|n| matches!(
             n.inst,
             Inst::QueryTex2dLevels {
-                cbuf_byte_offset: 0x38
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0x38,
             }
         )));
         // TXQ_b untraceable handle fails closed.
@@ -4177,5 +4233,166 @@ mod tests {
             lower_fs(&[mov32i(2, 0x77), query_b, EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn stage2_i2f_neg_preserves_signed_int_min() {
+        use crate::ir::IrType;
+        // S8 neg=1, abs=0 -> checks 0xFFFF_FF80 and selects val vs FNeg(val).
+        let i2f_s8_neg = (0x5CB8u64 << 48) | (1u64 << 45) | PT | (1u64 << 13) | (2u64 << 8);
+        let r_s8 = lower_fs(&[i2f_s8_neg, EXIT]).unwrap();
+        assert!(r_s8.contains(&Inst::ConstU32(0xFFFF_FF80)));
+        assert!(r_s8.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(r_s8.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+
+        // S16 neg=1, abs=0 -> checks 0xFFFF_8000 and selects val vs FNeg(val).
+        let i2f_s16_neg =
+            (0x5CB8u64 << 48) | (1u64 << 45) | PT | (1u64 << 13) | (1u64 << 10) | (2u64 << 8);
+        let r_s16 = lower_fs(&[i2f_s16_neg, EXIT]).unwrap();
+        assert!(r_s16.contains(&Inst::ConstU32(0xFFFF_8000)));
+        assert!(r_s16.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+
+        // S32 neg=1, abs=0 -> checks 0x8000_0000 and selects val vs FNeg(val).
+        let i2f_s32_neg =
+            (0x5CB8u64 << 48) | (1u64 << 45) | PT | (1u64 << 13) | (2u64 << 10) | (2u64 << 8);
+        let r_s32 = lower_fs(&[i2f_s32_neg, EXIT]).unwrap();
+        assert!(r_s32.contains(&Inst::ConstU32(0x8000_0000)));
+        assert!(r_s32.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+
+        // S32 neg=1, abs=1 -> NO INT_MIN Select (just SAbs + ConvertSToF + FNeg).
+        let r_s32_abs_neg = lower_fs(&[i2f_s32_neg | (1u64 << 49), EXIT]).unwrap();
+        assert!(r_s32_abs_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(!r_s32_abs_neg.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+
+        // U32 neg=1, abs=0 (unsigned) -> NO INT_MIN Select (just ConvertUToF + FNeg).
+        let unsigned_32_neg = (0x5CB8u64 << 48) | (1u64 << 45) | PT | (2u64 << 10) | (2u64 << 8);
+        let r_u32_neg = lower_fs(&[unsigned_32_neg, EXIT]).unwrap();
+        assert!(r_u32_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(!r_u32_neg.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn stage2_bindless_strict_origin_and_cbuf_bank_disambiguation() {
+        use crate::ir::pass::{IrPassBudget, collect_resources};
+        // LDC.32 Rd, c[bank][byte_off] (base = RZ = 255, size = 4 = 32-bit, bank = bits [40:36]).
+        let ldc_bank = |rd: u64, bank: u64, byte_off: u64| -> u64 {
+            (0xEF90u64 << 48)
+                | (4u64 << 48)
+                | ((bank & 0x1F) << 36)
+                | ((byte_off & 0xFFFF) << 20)
+                | PT
+                | (255u64 << 8)
+                | rd
+        };
+        // SEL Rd, Ra, Rb, P0 (opcode 0x5CA0, pred P0 in [41:39]).
+        let sel_reg = |rd: u64, ra: u64, rb: u64| -> u64 {
+            (0x5CA0u64 << 48) | (rb << 20) | PT | (ra << 8) | rd
+        };
+        let tex_b_r4 = (0xDE80u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (4u64 << 20)
+            | PT
+            | (2u64 << 8);
+
+        // Divergent Select offsets (c[0][0x10] vs c[0][0x20]) -> fail closed.
+        assert!(matches!(
+            lower_fs(&[
+                ldc_bank(5, 0, 0x10),
+                ldc_bank(6, 0, 0x20),
+                sel_reg(4, 5, 6),
+                tex_b_r4,
+                EXIT,
+            ]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        // Divergent Select banks (c[0][0x10] vs c[2][0x10]) -> fail closed.
+        assert!(matches!(
+            lower_fs(&[
+                ldc_bank(5, 0, 0x10),
+                ldc_bank(6, 2, 0x10),
+                sel_reg(4, 5, 6),
+                tex_b_r4,
+                EXIT,
+            ]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        // Identical Select (c[2][0x10] vs c[2][0x10]) -> succeeds with cbuf_binding: Some(2)!
+        let ok_ir = lower_fs(&[
+            ldc_bank(5, 2, 0x10),
+            ldc_bank(6, 2, 0x10),
+            sel_reg(4, 5, 6),
+            tex_b_r4,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(ok_ir.iter().any(|i| matches!(
+            i,
+            Inst::SampleTex2d {
+                cbuf_binding: Some(2),
+                cbuf_byte_offset: 0x10,
+                ..
+            }
+        )));
+
+        // Bound TEX at 0x10 (cbuf_offset word = 4) alongside bindless TEX_b from c[2][0x10] ->
+        // collect_resources emits TWO distinct Texture2dBindings: None and Some(2)!
+        let bound_tex = (0xC000u64 << 48)
+            | (7u64 << 51)
+            | (4u64 << 36)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | PT
+            | (2u64 << 8);
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x000F, false)).unwrap();
+        let mut prog = lower_maxwell(
+            &hdr,
+            &pack_bundles(&[ldc_bank(4, 2, 0x10), bound_tex, tex_b_r4, EXIT]),
+            &TranslateConfig::default(),
+        )
+        .unwrap()
+        .program;
+        collect_resources(&mut prog, &mut IrPassBudget::new(256)).unwrap();
+        assert_eq!(prog.resources.textures_2d.len(), 2);
+        assert_eq!(prog.resources.textures_2d[0].cbuf_binding, None);
+        assert_eq!(prog.resources.textures_2d[0].cbuf_byte_offset, 0x10);
+        assert_eq!(prog.resources.textures_2d[1].cbuf_binding, Some(2));
+        assert_eq!(prog.resources.textures_2d[1].cbuf_byte_offset, 0x10);
+        assert_ne!(
+            prog.resources.textures_2d[0].binding,
+            prog.resources.textures_2d[1].binding
+        );
     }
 }

@@ -724,20 +724,21 @@ pub fn fetch_maxwell_textures_2d(
     if bindings.is_empty() {
         return Ok(Vec::new());
     }
-    let cb_idx = usize::try_from(tex_cb_index)
-        .ok()
-        .filter(|&i| i < stage_cbufs.len())
-        .ok_or(GpuExecError::InvalidSurface(
-            "maxwell3d_tex_cb_out_of_range",
-        ))?;
-    let tex_cb = stage_cbufs
-        .get(cb_idx)
-        .and_then(|c| *c)
-        .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
     let base_binding = texture_2d_descriptor_binding(stage, 0);
     let mut out = Vec::with_capacity(bindings.len());
 
     for tex in bindings {
+        let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
+        let cb_idx = usize::try_from(cb_slot)
+            .ok()
+            .filter(|&i| i < stage_cbufs.len())
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_cb_out_of_range",
+            ))?;
+        let tex_cb = stage_cbufs
+            .get(cb_idx)
+            .and_then(|c| *c)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
         let slot = tex
             .binding
             .checked_sub(base_binding)
@@ -3745,19 +3746,15 @@ mod tests {
         };
         let b0 = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
         let b1 = texture_2d_descriptor_binding(ShaderStage::Fragment, 1);
+        let t2d = |binding, cbuf_byte_offset| Texture2dBinding {
+            binding,
+            cbuf_binding: None,
+            cbuf_byte_offset,
+        };
 
         let decoded = fetch_maxwell_textures_2d(
             ShaderStage::Fragment,
-            &[
-                Texture2dBinding {
-                    binding: b0,
-                    cbuf_byte_offset: 0,
-                },
-                Texture2dBinding {
-                    binding: b1,
-                    cbuf_byte_offset: 4,
-                },
-            ],
+            &[t2d(b0, 0), t2d(b1, 4)],
             &cbufs,
             0,
             false,
@@ -3793,6 +3790,7 @@ mod tests {
         let single_b0 = |off: u32| {
             [Texture2dBinding {
                 binding: b0,
+                cbuf_binding: None,
                 cbuf_byte_offset: off,
             }]
         };
@@ -4785,6 +4783,7 @@ mod tests {
                 ShaderStage::Fragment,
                 &[Texture2dBinding {
                     binding: b0,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 0
                 }],
                 &cbufs,
@@ -4802,6 +4801,7 @@ mod tests {
                 ShaderStage::Fragment,
                 &[Texture2dBinding {
                     binding: b0,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 4
                 }],
                 &cbufs,
@@ -4820,6 +4820,7 @@ mod tests {
                 ShaderStage::Fragment,
                 &[Texture2dBinding {
                     binding: b0,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 0
                 }],
                 &cbufs,
@@ -4849,6 +4850,7 @@ mod tests {
                     ShaderStage::Fragment,
                     &[Texture2dBinding {
                         binding: b0,
+                        cbuf_binding: None,
                         cbuf_byte_offset: 0
                     }],
                     &cbufs,
@@ -4880,6 +4882,7 @@ mod tests {
                     ShaderStage::Fragment,
                     &[Texture2dBinding {
                         binding: b0,
+                        cbuf_binding: None,
                         cbuf_byte_offset: 0
                     }],
                     &cbufs,
@@ -6359,6 +6362,7 @@ mod tests {
                 ShaderStage::Fragment,
                 &[Texture2dBinding {
                     binding: b0,
+                    cbuf_binding: None,
                     cbuf_byte_offset: 0
                 }],
                 &cbufs,
@@ -6422,6 +6426,7 @@ mod tests {
                     ShaderStage::Fragment,
                     &[Texture2dBinding {
                         binding: b0,
+                        cbuf_binding: None,
                         cbuf_byte_offset: 0
                     }],
                     &cbufs,
@@ -10532,5 +10537,94 @@ mod tests {
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn fetch_maxwell_textures_2d_resolves_explicit_bindless_cbuf_bank() {
+        let mut bus = SparseBus::default();
+        let (tex_va, hdr_va, smp_va, cb2_va) = (0x8000u64, 0x9000u64, 0xA000u64, 0xB000u64);
+        bus.map_zero(tex_va, 64);
+        bus.map_zero(hdr_va, 64);
+        bus.map_zero(smp_va, 64);
+        bus.map_zero(cb2_va, 16);
+        bus.write_words(hdr_va, &make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1));
+        bus.write_words(smp_va, &make_tsc(2, 1, 1, 2));
+        // Handle at c[2][4] selects TIC 0, TSC 0.
+        bus.write_words(cb2_va + 4, &[0u32]);
+
+        let mut cbufs = [None; 18];
+        // Leave c[0] unbound (None) while tex_cb_index == 0 to prove cbuf_binding = Some(2) is used.
+        cbufs[2] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb2_va),
+            size: 16,
+        });
+        let header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(hdr_va),
+            limit: 1,
+        };
+        let sampler_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(smp_va),
+            limit: 1,
+        };
+        let b0 = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
+        let decoded = fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &[Texture2dBinding {
+                binding: b0,
+                cbuf_binding: Some(2),
+                cbuf_byte_offset: 4,
+            }],
+            &cbufs,
+            0,
+            false,
+            header_pool,
+            sampler_pool,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].slot, 0);
+        assert_eq!(
+            decoded[0].sampler.address_u,
+            Maxwell3dAddressMode::ClampToEdge
+        );
+
+        // Explicit bindless cbuf_binding pointing to unbound bank 1 or OOB bank 18 fails closed.
+        assert_eq!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_binding: Some(1),
+                    cbuf_byte_offset: 0,
+                }],
+                &cbufs,
+                0,
+                false,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))
+        );
+        assert_eq!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_binding: Some(18),
+                    cbuf_byte_offset: 0,
+                }],
+                &cbufs,
+                0,
+                false,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            ),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_cb_out_of_range"
+            ))
+        );
     }
 }

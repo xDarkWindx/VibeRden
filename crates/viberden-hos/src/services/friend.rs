@@ -1,0 +1,532 @@
+//! Horizon OS `friend:u` deterministic offline friend service (`#![forbid(unsafe_code)]`).
+//!
+//! Implements `friend::IServiceCreator`, `friend::IFriendService`, and
+//! `friend::INotificationService` with an empty offline friend list and zero host network access.
+
+use viberden_types::KernelObjectHandle;
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+
+/// Horizon OS `friend` result code: notification queue empty (`module = 121, desc = 15`).
+pub const FRIEND_NOTIFICATION_QUEUE_EMPTY: ResultCode = ResultCode::from_raw((0x0F << 9) | 0x0079);
+
+/// Static command table for `friend::IServiceCreator` (`friend:u`).
+pub const FRIEND_CREATOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "CreateFriendService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "CreateNotificationService",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `friend::IFriendService`.
+pub const FRIEND_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetCompletionEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Cancel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10100,
+        name: "GetFriendListIds",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10101,
+        name: "GetFriendList",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10120,
+        name: "CheckFriendListAvailability",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10400,
+        name: "GetBlockedUserListIds",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10420,
+        name: "CheckBlockedUserListAvailability",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10601,
+        name: "DeclareCloseOnlinePlaySession",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10610,
+        name: "UpdateUserPresence",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20100,
+        name: "GetFriendCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20101,
+        name: "GetNewlyFriendCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20200,
+        name: "GetReceivedFriendRequestCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22010,
+        name: "GetReceivedFriendInvitationCountCache",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `friend::INotificationService`.
+pub const FRIEND_NOTIFICATION_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Clear",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Pop",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Horizon OS `friend:u` root service (`friend::IServiceCreator`).
+#[derive(Debug, Default)]
+pub struct FriendServiceCreator;
+
+impl FriendServiceCreator {
+    /// Creates a new `friend:u` service creator.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceHandler for FriendServiceCreator {
+    fn service_name(&self) -> &'static str {
+        "friend:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "friend::IServiceCreator"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FRIEND_CREATOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(FriendService::new()))],
+                always_move_handles: false,
+            },
+            1 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(
+                        FriendNotificationService::new(),
+                    ))],
+                    always_move_handles: false,
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `friend::IFriendService` deterministic offline implementation (empty list).
+#[derive(Debug, Default)]
+pub struct FriendService {
+    completion_event: Option<KernelObjectHandle>,
+}
+
+impl FriendService {
+    /// Creates a new offline `friend::IFriendService`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            completion_event: None,
+        }
+    }
+
+    fn handle_get_completion_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let obj_h = if let Some(h) = self.completion_event {
+            h
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    self.completion_event = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for FriendService {
+    fn service_name(&self) -> &'static str {
+        "friend:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "friend::IFriendService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FRIEND_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_get_completion_event(ctx),
+            1 | 10601 | 10610 => IpcResponse::ok(),
+            10100 | 10101 | 10400 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
+            10120 | 10420 => IpcResponse::ok_raw(vec![1_u8]),
+            20100 | 20101 | 20200 | 22010 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(h) = self.completion_event.take() {
+            let _ = ctx.release_service_ref(h);
+        }
+    }
+}
+
+/// Horizon OS `friend::INotificationService` deterministic offline implementation.
+#[derive(Debug, Default)]
+pub struct FriendNotificationService {
+    event: Option<KernelObjectHandle>,
+}
+
+impl FriendNotificationService {
+    /// Creates a new offline `friend::INotificationService`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { event: None }
+    }
+
+    fn handle_get_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let obj_h = if let Some(h) = self.event {
+            h
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    self.event = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for FriendNotificationService {
+    fn service_name(&self) -> &'static str {
+        "friend:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "friend::INotificationService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FRIEND_NOTIFICATION_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_get_event(ctx),
+            1 => IpcResponse::ok(),
+            2 => IpcResponse::err(FRIEND_NOTIFICATION_QUEUE_EMPTY),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(h) = self.event.take() {
+            let _ = ctx.release_service_ref(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::PlatformFacts;
+
+    use super::*;
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::services::test_harness::{
+        MockGuestMem, build_cmif_req, make_kernel, open_direct_session, resolve_move_session,
+        send_cmif,
+    };
+
+    #[test]
+    fn friend_service_and_notification_offline_roundtrip() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("friend:u", || Box::new(FriendServiceCreator::new()))
+            .unwrap();
+        let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "friend:u");
+        let mut mem = MockGuestMem::new();
+
+        // Unknown root cmd fails closed.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                root_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // CreateFriendService (0).
+        let fs_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(fs_resp.result, ResultCode::SUCCESS);
+        let fs_sess = resolve_move_session(&kernel, fs_resp.move_handles[0]);
+
+        // GetCompletionEvent (0) returns persistent event.
+        let ev1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let ev2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(
+            kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap(),
+            kernel.handle_table().resolve(ev2.copy_handles[0]).unwrap()
+        );
+
+        // Cancel / presence / empty lists / availability / zero counts.
+        for cmd in [1_u32, 10601, 10610] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    fs_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        for cmd in [10100_u32, 10101, 10400, 20100, 20101, 20200, 22010] {
+            let r = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(u32::from_le_bytes(r.raw_out[..4].try_into().unwrap()), 0);
+        }
+        for cmd in [10120_u32, 10420] {
+            let r = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            );
+            assert_eq!(r.raw_out[0], 1);
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99999, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        router.reclaim_session(&mut kernel, fs_sess);
+    }
+
+    #[test]
+    fn friend_notification_service_offline_roundtrip() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("friend:u", || Box::new(FriendServiceCreator::new()))
+            .unwrap();
+        let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "friend:u");
+        let mut mem = MockGuestMem::new();
+
+        // CreateNotificationService (1) requires 16-byte UserId.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                root_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        let notif_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1_u8; 16]),
+        );
+        assert_eq!(notif_resp.result, ResultCode::SUCCESS);
+        let notif_sess = resolve_move_session(&kernel, notif_resp.move_handles[0]);
+        let ne1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            notif_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let ne2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            notif_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(
+            kernel.handle_table().resolve(ne1.copy_handles[0]).unwrap(),
+            kernel.handle_table().resolve(ne2.copy_handles[0]).unwrap()
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            FRIEND_NOTIFICATION_QUEUE_EMPTY
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        router.reclaim_session(&mut kernel, notif_sess);
+    }
+}

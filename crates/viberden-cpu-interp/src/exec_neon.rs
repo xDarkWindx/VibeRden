@@ -3721,26 +3721,54 @@ mod tests {
         assert_eq!(decode_a64(0x5E22_0420), DecodeOutcome::Unsupported); // other scalar 3-same
         assert_eq!(decode_a64(0x5E00_0000), DecodeOutcome::Unsupported); // other scalar neon
 
-        core.ctx_mut().v[1] = u128::from(2.0f32.to_bits());
-        core.ctx_mut().v[2] = u128::from(0.5f32.to_bits());
+        core.ctx_mut().v[1] = u128::from(1.5f32.to_bits());
+        core.ctx_mut().v[2] = u128::from(2.0f32.to_bits());
         run_one(&mut core, 0x5EA1_D820); // FRECPE S0, S1
-        assert_eq!(core.ctx().v[0], u128::from(0x3EFF_8000u32));
+        assert_eq!(core.ctx().v[0], u128::from(0x3F2A_8000u32));
         run_one(&mut core, 0x7EA1_D820); // FRSQRTE S0, S1
-        assert_eq!(core.ctx().v[0], u128::from(0x3F34_8000u32));
-        run_one(&mut core, 0x5E22_FC20); // FRECPS S0, S1, S2
-        assert_eq!(core.ctx().v[0], u128::from(1.0f32.to_bits()));
-        run_one(&mut core, 0x5EA2_FC20); // FRSQRTS S0, S1, S2
-        assert_eq!(core.ctx().v[0], u128::from(1.0f32.to_bits()));
+        assert_eq!(core.ctx().v[0], u128::from(0x3F50_8000u32));
+        run_one(&mut core, 0x5E22_FC20); // FRECPS S0, S1, S2 -> 2.0 - 3.0 = -1.0
+        assert_eq!(core.ctx().v[0], u128::from((-1.0f32).to_bits()));
+        run_one(&mut core, 0x5EA2_FC20); // FRSQRTS S0, S1, S2 -> (3.0 - 3.0)/2 = 0.0
+        assert_eq!(core.ctx().v[0], 0);
 
-        core.ctx_mut().v[1] = u128::from(2.0f64.to_bits());
-        core.ctx_mut().v[2] = u128::from(0.5f64.to_bits());
+        core.ctx_mut().v[1] = u128::from(1.5f64.to_bits());
+        core.ctx_mut().v[2] = u128::from(2.0f64.to_bits());
         run_one(&mut core, 0x5EE1_D820); // FRECPE D0, D1
-        assert_eq!(core.ctx().v[0], u128::from(0x3FDF_F000_0000_0000u64));
+        assert_eq!(core.ctx().v[0], u128::from(0x3FE5_5000_0000_0000u64));
         run_one(&mut core, 0x7EE1_D820); // FRSQRTE D0, D1
-        assert_eq!(core.ctx().v[0], u128::from(0x3FE6_9000_0000_0000u64));
-        run_one(&mut core, 0x5E62_FC20); // FRECPS D0, D1, D2
-        assert_eq!(core.ctx().v[0], u128::from(1.0f64.to_bits()));
-        run_one(&mut core, 0x5EE2_FC20); // FRSQRTS D0, D1, D2
-        assert_eq!(core.ctx().v[0], u128::from(1.0f64.to_bits()));
+        assert_eq!(core.ctx().v[0], u128::from(0x3FEA_1000_0000_0000u64));
+        run_one(&mut core, 0x5E62_FC20); // FRECPS D0, D1, D2 -> -1.0
+        assert_eq!(core.ctx().v[0], u128::from((-1.0f64).to_bits()));
+        run_one(&mut core, 0x5EE2_FC20); // FRSQRTS D0, D1, D2 -> 0.0
+        assert_eq!(core.ctx().v[0], 0);
+
+        // FPSR exception flag accumulation (both from 0 and sticky when already set) on vector & scalar FRECPE/FRSQRTE.
+        for init_fpsr in [0u32, Fpsr::DZC_BIT | Fpsr::IOC_BIT] {
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            core.ctx_mut().v[1] = 0;
+            run_one(&mut core, enc_two_reg(0, 0, 2, 0b11101, 1, 0)); // FRECPE 2S on 0 -> DZC
+            assert_ne!(core.ctx().fpsr.raw() & Fpsr::DZC_BIT, 0);
+
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            core.ctx_mut().v[1] = u128_from_le_u64_pair([0, 0]);
+            run_one(&mut core, enc_two_reg(1, 0, 3, 0b11101, 1, 0)); // FRECPE 2D on 0 -> DZC
+            assert_ne!(core.ctx().fpsr.raw() & Fpsr::DZC_BIT, 0);
+
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            core.ctx_mut().v[1] = u128::from((-1.0f32).to_bits());
+            run_one(&mut core, enc_two_reg(0, 1, 2, 0b11101, 1, 0)); // FRSQRTE 2S on -1 -> IOC
+            assert_ne!(core.ctx().fpsr.raw() & Fpsr::IOC_BIT, 0);
+
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            core.ctx_mut().v[1] = u128_from_le_u64_pair([(-1.0f64).to_bits(), 1.0f64.to_bits()]);
+            run_one(&mut core, enc_two_reg(1, 1, 3, 0b11101, 1, 0)); // FRSQRTE 2D on -1 -> IOC
+            assert_ne!(core.ctx().fpsr.raw() & Fpsr::IOC_BIT, 0);
+
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            core.ctx_mut().v[1] = 0;
+            run_one(&mut core, 0x5EA1_D820); // scalar FRECPE S0, S1 on 0 -> DZC
+            assert_ne!(core.ctx().fpsr.raw() & Fpsr::DZC_BIT, 0);
+        }
     }
 }

@@ -179,6 +179,8 @@ fn map_draw_rasterizer_state(
         rasterizer_discard_enable: false,
         invert_point_coord_y: false,
         alpha_test: None,
+        viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
+        convert_depth_mode_minus_one_to_one: false,
     })
 }
 
@@ -2982,7 +2984,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
-        let viewport = map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)?;
+        let viewport = if cmd.viewport_scale_offset_enable {
+            map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)?
+        } else {
+            Maxwell3dViewport::full_target(ctx.pixel_width, ctx.height)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?
+        };
         let scissor = map_draw_scissor(
             cmd.scissor,
             cmd.window_origin,
@@ -3000,7 +3007,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
-        let vs_cfg = self.translate_config;
+        let viewport_swizzle =
+            viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
+        let convert_depth = cmd.depth_mode_minus_one_to_one;
+        let mut vs_cfg = self.translate_config;
+        vs_cfg.viewport_swizzle = viewport_swizzle;
+        vs_cfg.convert_depth_mode_minus_one_to_one = convert_depth;
         let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
         fs_cfg.invert_point_coord_y = invert_point_coord_y;
         fs_cfg.alpha_test = alpha_test;
@@ -3093,6 +3105,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 rasterizer_discard_enable: !cmd.rasterize_enable,
                 invert_point_coord_y,
                 alpha_test,
+                viewport_swizzle,
+                convert_depth_mode_minus_one_to_one: convert_depth,
                 ..ctx.rasterizer_state
             },
             instance_count: cmd.instance_count,
@@ -4121,6 +4135,9 @@ mod tests {
                     depth_far_bits: 1.0f32.to_bits(),
                 },
             },
+            viewport_swizzle_raw: 0x6420,
+            viewport_scale_offset_enable: true,
+            depth_mode_minus_one_to_one: false,
             scissor: CoreScissor {
                 enabled: false,
                 min_x: 0,
@@ -8871,6 +8888,8 @@ mod tests {
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
                 alpha_test: None,
+                viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
+                convert_depth_mode_minus_one_to_one: false,
             })
         );
         assert_eq!(
@@ -8882,6 +8901,8 @@ mod tests {
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
                 alpha_test: None,
+                viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
+                convert_depth_mode_minus_one_to_one: false,
             })
         );
     }
@@ -12100,6 +12121,156 @@ mod tests {
                 assert_eq!(px, [0, 0, 255, 255], "func={func:#x} ref={ref_val}");
             }
         }
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w19_viewport_swizzle_and_depth_mode() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0020_0000u32,
+            0x0030_0000u32,
+            0x0050_0000u64,
+        );
+        let (w, h) = (8u32, 8u32);
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va) + 0x1000, &fs);
+        // Triangle in top-right quadrant: x in [0, 1], y in [-1, 0] (top half in Vulkan Y-down).
+        let verts: Vec<u8> = [
+            0.0f32, -1.0, -0.5, 1.0, //
+            1.0, -1.0, -0.5, 1.0, //
+            1.0, 0.0, -0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 18).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, rt_va, w * 4, h, 0xD5, 1 << 12, 1, 0, 0],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                0x6430, // NegativeY swizzle: moves top-right (y<0) -> bottom-right (y>0)
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 16, 0, vb_va],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[0, vb_va + 47],
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        // DEPTH_MODE = MinusOneToOne (0) converts z = -0.5 -> +0.25 (inside [0, 1] clip volume).
+        push_one(&mut pb, maxwell3d_reg::DEPTH_MODE, 0);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let fb = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let tr = ((w + 6) * 4) as usize;
+        let br = ((6 * w + 6) * 4) as usize;
+        // NegativeY moved top-right to bottom-right!
+        assert_eq!(&fb[tr..tr + 4], &[0, 0, 255, 255]);
+        assert_eq!(&fb[br..br + 4], &[255, 0, 0, 255]);
+
+        // Pass 2: Swap XY swizzle (0x6402: x=PosY, y=PosX) + VIEWPORT_SCALE_OFFSET_ENABLED=0
+        // moves (x in [0,1], y in [-1,0]) -> (x' in [-1,0], y' in [0,1]) = bottom-left!
+        let mut pb2 = Vec::new();
+        push_one(&mut pb2, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb2, maxwell3d_reg::VIEWPORT_TRANSFORM_BASE + 6, 0x6402);
+        push_one(&mut pb2, maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED, 0);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va + 0x1000, &pb2);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(cmd_va + 0x1000, pb2.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let fb2 = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let bl = ((6 * w + 1) * 4) as usize;
+        assert_eq!(&fb2[bl..bl + 4], &[255, 0, 0, 255]);
+        assert_eq!(&fb2[br..br + 4], &[0, 0, 255, 255]);
+
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

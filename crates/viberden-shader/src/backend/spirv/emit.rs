@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
-    AlphaTestConfig, AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
-    ShaderError, ShaderStage, TranslateConfig, cbuf_descriptor_binding,
+    AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
+    TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
@@ -207,10 +207,7 @@ enum VarKey {
 struct SpirvBuilder<'a> {
     stage: ShaderStage,
     input_generic_imap: &'a BTreeMap<u8, PixelImap>,
-    color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
-    fixed_state_point_size: Option<u32>,
-    invert_point_coord_y: bool,
-    alpha_test: Option<AlphaTestConfig>,
+    config: &'a TranslateConfig,
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -263,18 +260,12 @@ impl<'a> SpirvBuilder<'a> {
     fn new(
         stage: ShaderStage,
         input_generic_imap: &'a BTreeMap<u8, PixelImap>,
-        color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
-        fixed_state_point_size: Option<u32>,
-        invert_point_coord_y: bool,
-        alpha_test: Option<AlphaTestConfig>,
+        config: &'a TranslateConfig,
     ) -> Self {
         let mut b = Self {
             stage,
             input_generic_imap,
-            color_output_types,
-            fixed_state_point_size,
-            invert_point_coord_y,
-            alpha_test,
+            config,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -709,7 +700,8 @@ impl<'a> SpirvBuilder<'a> {
     }
 
     fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
-        self.color_output_types
+        self.config
+            .color_output_types
             .get(usize::from(rt))
             .copied()
             .ok_or(ShaderError::InvalidSpirv {
@@ -1265,14 +1257,97 @@ fn emit_alu_inst(
     Ok(Some(res))
 }
 
+fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) {
+    let Some(&pos_var) = b.io_vars.get(&VarKey::OutputPosition) else {
+        return;
+    };
+    if !b.config.viewport_swizzle.is_identity() {
+        let lanes = b.config.viewport_swizzle.lanes;
+        let loaded_pos = b.alloc_id();
+        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded_pos, pos_var]);
+        let mut comps = [0u32; 4];
+        for (dst, &lane) in comps.iter_mut().zip(lanes.iter()) {
+            let src_idx = u32::from((lane >> 1) & 3);
+            let extracted = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_COMPOSITE_EXTRACT,
+                &[b.ty_f32, extracted, loaded_pos, src_idx],
+            );
+            *dst = if (lane & 1) != 0 {
+                let neg = b.alloc_id();
+                push_op(&mut b.body, OP_FNEGATE, &[b.ty_f32, neg, extracted]);
+                neg
+            } else {
+                extracted
+            };
+        }
+        let swizzled = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[
+                b.ty_vec4_f32,
+                swizzled,
+                comps[0],
+                comps[1],
+                comps[2],
+                comps[3],
+            ],
+        );
+        push_op(&mut b.body, OP_STORE, &[pos_var, swizzled]);
+    }
+    if b.config.convert_depth_mode_minus_one_to_one {
+        let depth_pos = b.alloc_id();
+        let z_val = b.alloc_id();
+        let w_val = b.alloc_id();
+        let sum_val = b.alloc_id();
+        let half_val = b.const_f32(0.5_f32.to_bits());
+        let scaled_z = b.alloc_id();
+        let idx_z = b.const_u32(2);
+        let ptr_z = b.alloc_id();
+        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, depth_pos, pos_var]);
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_f32, z_val, depth_pos, 2],
+        );
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_f32, w_val, depth_pos, 3],
+        );
+        push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum_val, z_val, w_val]);
+        push_op(
+            &mut b.body,
+            OP_FMUL,
+            &[b.ty_f32, scaled_z, sum_val, half_val],
+        );
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[b.ty_ptr_out_f32, ptr_z, pos_var, idx_z],
+        );
+        push_op(&mut b.body, OP_STORE, &[ptr_z, scaled_z]);
+    }
+}
+
 fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> bool {
+    if b.stage == ShaderStage::Vertex {
+        emit_vertex_return_epilogue(b);
+        return false;
+    }
     if b.stage != ShaderStage::Fragment {
         return false;
     }
-    let Some(at) = b.alpha_test.filter(|a| a.func != AlphaTestFunc::Always) else {
+    let Some(at) = b
+        .config
+        .alpha_test
+        .filter(|a| a.func != AlphaTestFunc::Always)
+    else {
         return false;
     };
-    if b.color_output_types[0] != ColorOutputType::Float {
+    if b.config.color_output_types[0] != ColorOutputType::Float {
         return false;
     }
     let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
@@ -1883,7 +1958,7 @@ fn emit_store_attr_inst(
         reason: "invalid output attribute for stage",
     })?;
     if key == VarKey::OutputPointSize {
-        if b.fixed_state_point_size.is_some() {
+        if b.stage == ShaderStage::Vertex && b.config.fixed_state_point_size.is_some() {
             return Ok(());
         }
         let var_id = b.declare_io_var(key)?;
@@ -1992,7 +2067,10 @@ fn emit_block_inst(
                 &[b.ty_ptr_in_f32, ptr_id, var_id, idx_id],
             );
             push_op(&mut b.body, OP_LOAD, &[b.ty_f32, res_id, ptr_id]);
-            if b.invert_point_coord_y && attr == AttrId::PointCoord(1) {
+            if b.stage == ShaderStage::Fragment
+                && b.config.invert_point_coord_y
+                && attr == AttrId::PointCoord(1)
+            {
                 let one_id = b.const_f32(1.0_f32.to_bits());
                 let inv_id = b.alloc_id();
                 push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
@@ -2094,27 +2172,12 @@ pub fn emit_spirv_with_config(
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
-    let fixed_ps = if program.stage == ShaderStage::Vertex {
-        config.fixed_state_point_size
+    let mut b = SpirvBuilder::new(program.stage, &program.resources.input_generic_imap, config);
+    let fixed_ps = if b.stage == ShaderStage::Vertex {
+        b.config.fixed_state_point_size
     } else {
         None
     };
-    let invert_point_coord_y =
-        program.stage == ShaderStage::Fragment && config.invert_point_coord_y;
-    let alpha_test = if program.stage == ShaderStage::Fragment {
-        config.alpha_test
-    } else {
-        None
-    };
-
-    let mut b = SpirvBuilder::new(
-        program.stage,
-        &program.resources.input_generic_imap,
-        &config.color_output_types,
-        fixed_ps,
-        invert_point_coord_y,
-        alpha_test,
-    );
     let main_fn_id = b.alloc_id();
 
     for &attr in &program.resources.input_attrs {

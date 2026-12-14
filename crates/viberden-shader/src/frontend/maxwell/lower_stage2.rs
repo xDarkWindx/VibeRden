@@ -774,6 +774,22 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn is_nan_f32(&mut self, val: ValueId) -> ValueId {
+        let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
+        let abs_mask = self.const_u32(0x7FFF_FFFF);
+        let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
+        let exp_mask = self.const_u32(0x7F80_0000);
+        self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Gt,
+                signed: false,
+                lhs: abs_bits,
+                rhs: exp_mask,
+            },
+        )
+    }
+
     pub(super) fn lower_f2i(
         &mut self,
         raw: u64,
@@ -796,39 +812,34 @@ impl LowerCtx<'_> {
         // (verified against uam/nv50_ir_emit_gm107 and live amberlith 0x5cb0218000001a00).
         let neg = ((raw >> 45) & 1) != 0;
         let abs = ((raw >> 49) & 1) != 0;
-        let op_a = self.apply_fp_mods(src, abs, neg);
+        // Detect NaN via integer bit inspection BEFORE FP modifiers, rounding, clamping, or
+        // upper-bound compares so drivers compiling SPIR-V under nnan fast-math (e.g. AMD LLPC
+        // without SignedZeroInfNanPreserve) cannot fold the check away or poison downstream ops.
+        let zero_f = self.const_f32(0.0f32);
+        let is_nan = self.is_nan_f32(src);
+        let non_nan = self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: is_nan,
+                if_true: zero_f,
+                if_false: src,
+                ty: IrType::F32,
+            },
+        );
+        let op_a = self.apply_fp_mods(non_nan, abs, neg);
         let op_a = if ftz {
             self.flush_subnormal_f32(op_a)
         } else {
             op_a
         };
-        let rounded = match (raw >> 39) & 3 {
+        let safe = match (raw >> 39) & 3 {
             0 => self.emit(Some(IrType::F32), Inst::FRoundEven(op_a)),
             1 => self.emit(Some(IrType::F32), Inst::FFloor(op_a)),
             2 => self.emit(Some(IrType::F32), Inst::FCeil(op_a)),
             _ => self.emit(Some(IrType::F32), Inst::FTrunc(op_a)),
         };
-        // Clamp NaN and out-of-range floats BEFORE OpConvertFToS/U (SPIR-V UB otherwise),
+        // Clamp out-of-range floats BEFORE OpConvertFToS/U (SPIR-V UB otherwise),
         // then saturate values >= 2^31 (signed) or >= 2^32 (unsigned) to MAX_INT/MAX_UINT.
-        let zero_f = self.const_f32(0.0f32);
-        let is_nan = self.emit(
-            Some(IrType::U1),
-            Inst::CmpF32 {
-                op: CmpOp::Ne,
-                ordered: false,
-                lhs: op_a,
-                rhs: op_a,
-            },
-        );
-        let safe = self.emit(
-            Some(IrType::F32),
-            Inst::Select {
-                cond: is_nan,
-                if_true: zero_f,
-                if_false: rounded,
-                ty: IrType::F32,
-            },
-        );
         let res = if is_signed {
             // -2^31 and 0x1.fffffep30f (2^31 - 128, largest f32 strictly < 2^31).
             let min_val = self.const_f32(f32::from_bits(0xCF00_0000));
@@ -842,7 +853,7 @@ impl LowerCtx<'_> {
                 Inst::CmpF32 {
                     op: CmpOp::Ge,
                     ordered: true,
-                    lhs: rounded,
+                    lhs: safe,
                     rhs: hi_bound,
                 },
             );
@@ -868,7 +879,7 @@ impl LowerCtx<'_> {
                 Inst::CmpF32 {
                     op: CmpOp::Ge,
                     ordered: true,
-                    lhs: rounded,
+                    lhs: safe,
                     rhs: hi_bound,
                 },
             );
@@ -2985,61 +2996,221 @@ mod tests {
         }
     }
 
+    fn assert_f2i_nan_safe_ir(
+        insn: u64,
+        is_signed: bool,
+        min_bits: u32,
+        max_safe_bits: u32,
+        hi_bits: u32,
+        sat_max_bits: u32,
+    ) {
+        use crate::ir::{CmpOp, IrType};
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false))
+            .unwrap();
+        let prog = lower_maxwell(
+            &hdr,
+            &pack_bundles(&[insn, EXIT]),
+            &TranslateConfig::default(),
+        )
+        .unwrap()
+        .program;
+        let nodes: Vec<_> = prog.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+        // Never use FP unordered-not-equal NaN detection (unsafe under nnan fast-math).
+        assert!(!nodes.iter().any(|n| matches!(
+            n.inst,
+            Inst::CmpF32 {
+                op: CmpOp::Ne,
+                ordered: false,
+                ..
+            }
+        )));
+        // Bit-level NaN check: (BitcastF32ToU32(src) & 0x7FFF_FFFF) > 0x7F80_0000.
+        let (nan_cmp_id, abs_id, exp_id) = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::CmpU32 {
+                    op: CmpOp::Gt,
+                    signed: false,
+                    lhs,
+                    rhs,
+                } => Some((n.id, lhs, rhs)),
+                _ => None,
+            })
+            .expect("expected unsigned CmpU32::Gt for bit-level NaN check");
+        assert_eq!(
+            prog.get_inst(exp_id).unwrap().inst,
+            Inst::ConstU32(0x7F80_0000)
+        );
+        let Inst::BitAnd(raw_id, mask_id) = prog.get_inst(abs_id).unwrap().inst else {
+            panic!("expected BitAnd feeding NaN compare");
+        };
+        assert_eq!(
+            prog.get_inst(mask_id).unwrap().inst,
+            Inst::ConstU32(0x7FFF_FFFF)
+        );
+        let Inst::BitcastF32ToU32(src_id) = prog.get_inst(raw_id).unwrap().inst else {
+            panic!("expected BitcastF32ToU32 feeding NaN mask");
+        };
+        // NaN guard replaces NaN with 0.0 BEFORE FP modifiers/rounding.
+        let (nan_sel_id, nan_zero, nan_pass) = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                    ty: IrType::F32,
+                } if cond == nan_cmp_id => Some((n.id, if_true, if_false)),
+                _ => None,
+            })
+            .expect("expected F32 Select conditioned on bit-level NaN check");
+        assert_eq!(prog.get_inst(nan_zero).unwrap().inst, Inst::ConstF32(0));
+        assert_eq!(nan_pass, src_id);
+        let safe_id = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::FRoundEven(arg) if arg == nan_sel_id => Some(n.id),
+                _ => None,
+            })
+            .expect("expected FRoundEven consuming NaN-sanitized input");
+        let (fmax_id, lo_id) = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::FMax(a, b) if a == safe_id => Some((n.id, b)),
+                _ => None,
+            })
+            .expect("expected FMax(safe, min_val)");
+        assert_eq!(prog.get_inst(lo_id).unwrap().inst, Inst::ConstF32(min_bits));
+        let (fmin_id, max_safe_id) = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::FMin(a, b) if a == fmax_id => Some((n.id, b)),
+                _ => None,
+            })
+            .expect("expected FMin(clamped_lo, max_safe)");
+        assert_eq!(
+            prog.get_inst(max_safe_id).unwrap().inst,
+            Inst::ConstF32(max_safe_bits)
+        );
+        let conv_id = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::ConvertFToS(arg) if is_signed && arg == fmin_id => Some(n.id),
+                Inst::ConvertFToU(arg) if !is_signed && arg == fmin_id => Some(n.id),
+                _ => None,
+            })
+            .expect("expected ConvertFToS/U consuming clamped safe value");
+        // ge_hi MUST compare `safe` (never an unguarded pre-NaN-check value) against hi_bound.
+        let (ge_hi_id, hi_id) = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::CmpF32 {
+                    op: CmpOp::Ge,
+                    ordered: true,
+                    lhs,
+                    rhs,
+                } if lhs == safe_id => Some((n.id, rhs)),
+                _ => None,
+            })
+            .expect("expected CmpF32::Ge comparing `safe` against hi_bound");
+        assert_eq!(prog.get_inst(hi_id).unwrap().inst, Inst::ConstF32(hi_bits));
+        let sat_id = nodes
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                    ty: IrType::U32,
+                } if cond == ge_hi_id && if_false == conv_id => Some(if_true),
+                _ => None,
+            })
+            .expect("expected saturation Select choosing sat_max vs conv");
+        assert_eq!(
+            prog.get_inst(sat_id).unwrap().inst,
+            Inst::ConstU32(sat_max_bits)
+        );
+    }
+
     #[test]
     fn stage2_f2i_nan_inf_out_of_range_saturation_ir() {
-        use crate::ir::CmpOp;
-        // Signed F2I.S32.F32: NaN->0.0, clamp [-2^31, 0x4EFF_FFFF], ConvertFToS, >= 2^31 -> 0x7FFF_FFFF.
+        use crate::ir::{CmpOp, IrType};
+        // Signed F2I.S32.F32: bit-level NaN->0.0, clamp [-2^31, 0x4EFF_FFFF], ConvertFToS, safe >= 2^31 -> 0x7FFF_FFFF.
         let signed_f2i = (0x5CB0u64 << 48) | (1u64 << 12) | (2u64 << 10) | (2u64 << 8) | PT;
-        let si = lower_fs(&[signed_f2i, EXIT]).unwrap();
-        assert!(si.iter().any(|i| matches!(
-            i,
-            Inst::CmpF32 {
-                op: CmpOp::Ne,
-                ordered: false,
-                ..
-            }
-        )));
-        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0xCF00_0000))));
-        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0x4EFF_FFFF))));
-        assert!(si.iter().any(|i| matches!(i, Inst::FMax(_, _))));
-        assert!(si.iter().any(|i| matches!(i, Inst::FMin(_, _))));
-        assert!(si.iter().any(|i| matches!(i, Inst::ConvertFToS(_))));
-        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0x4F00_0000))));
-        assert!(si.iter().any(|i| matches!(
-            i,
-            Inst::CmpF32 {
-                op: CmpOp::Ge,
-                ordered: true,
-                ..
-            }
-        )));
-        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(0x7FFF_FFFF))));
+        assert_f2i_nan_safe_ir(
+            signed_f2i,
+            true,
+            0xCF00_0000,
+            0x4EFF_FFFF,
+            0x4F00_0000,
+            0x7FFF_FFFF,
+        );
 
-        // Unsigned F2I.U32.F32: NaN->0.0, clamp [0.0, 0x4F7F_FFFF], ConvertFToU, >= 2^32 -> 0xFFFF_FFFF.
+        // Unsigned F2I.U32.F32: bit-level NaN->0.0, clamp [0.0, 0x4F7F_FFFF], ConvertFToU, safe >= 2^32 -> 0xFFFF_FFFF.
         let unsigned_f2i = (0x5CB0u64 << 48) | (2u64 << 10) | (2u64 << 8) | PT;
-        let ui = lower_fs(&[unsigned_f2i, EXIT]).unwrap();
-        assert!(ui.iter().any(|i| matches!(
-            i,
-            Inst::CmpF32 {
-                op: CmpOp::Ne,
-                ordered: false,
-                ..
-            }
-        )));
-        assert!(ui.iter().any(|i| matches!(i, Inst::ConstF32(0x4F7F_FFFF))));
-        assert!(ui.iter().any(|i| matches!(i, Inst::FMax(_, _))));
-        assert!(ui.iter().any(|i| matches!(i, Inst::FMin(_, _))));
-        assert!(ui.iter().any(|i| matches!(i, Inst::ConvertFToU(_))));
-        assert!(ui.iter().any(|i| matches!(i, Inst::ConstF32(0x4F80_0000))));
-        assert!(ui.iter().any(|i| matches!(
-            i,
+        assert_f2i_nan_safe_ir(
+            unsigned_f2i,
+            false,
+            0x0000_0000,
+            0x4F7F_FFFF,
+            0x4F80_0000,
+            0xFFFF_FFFF,
+        );
+
+        // F2I with NEG modifier sanitizes NaN BEFORE FNeg/FTrunc so no FP op observes NaN.
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false))
+            .unwrap();
+        let prog = lower_maxwell(
+            &hdr,
+            &pack_bundles(&[0x5cb0_2180_0007_1a00u64, EXIT]),
+            &TranslateConfig::default(),
+        )
+        .unwrap()
+        .program;
+        let nodes: Vec<_> = prog.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+        let nan_cmp = nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.inst,
+                    Inst::CmpU32 {
+                        op: CmpOp::Gt,
+                        signed: false,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let nan_sel = nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.inst,
+                    Inst::Select {
+                        cond,
+                        ty: IrType::F32,
+                        ..
+                    } if cond == nan_cmp.id
+                )
+            })
+            .unwrap();
+        let fneg = nodes
+            .iter()
+            .find(|n| matches!(n.inst, Inst::FNeg(arg) if arg == nan_sel.id))
+            .expect("expected FNeg consuming NaN-sanitized float");
+        let safe = nodes
+            .iter()
+            .find(|n| matches!(n.inst, Inst::FTrunc(arg) if arg == fneg.id))
+            .expect("expected FTrunc consuming FNeg(non_nan)");
+        assert!(nodes.iter().any(|n| matches!(
+            n.inst,
             Inst::CmpF32 {
                 op: CmpOp::Ge,
                 ordered: true,
+                lhs,
                 ..
-            }
+            } if lhs == safe.id
         )));
-        assert!(ui.iter().any(|i| matches!(i, Inst::ConstU32(0xFFFF_FFFF))));
     }
 
     #[test]
@@ -3052,7 +3223,14 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
         );
-        assert!(!no_ftz.iter().any(|i| matches!(i, Inst::BitAnd(_, _))));
+        // Without FTZ only the NaN bit-mask emits BitAnd; no subnormal CmpU32::Lt is emitted.
+        assert_eq!(
+            no_ftz
+                .iter()
+                .filter(|i| matches!(i, Inst::BitAnd(_, _)))
+                .count(),
+            1
+        );
         assert!(!no_ftz.iter().any(|i| matches!(
             i,
             Inst::CmpU32 {
@@ -3089,6 +3267,13 @@ mod tests {
             .iter()
             .position(|i| matches!(i, Inst::FRoundEven(_)))
             .expect("expected FRoundEven");
+        assert_eq!(
+            with_ftz
+                .iter()
+                .filter(|i| matches!(i, Inst::BitAnd(_, _)))
+                .count(),
+            2
+        );
         assert!(
             with_ftz
                 .iter()

@@ -162,15 +162,35 @@ pub const HID_APPLET_RESOURCE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
     status: ServiceCmdStatus::Implemented,
 }];
 
+/// Static command table for `hid::IActiveVibrationDeviceList`.
+pub const HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "ActivateVibrationDevice",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Maximum active vibration device handles tracked per `IActiveVibrationDeviceList` (`100`).
+pub const MAX_ACTIVE_VIBRATION_DEVICES: usize = 100;
+
 /// Horizon OS `hid::IHidServer` service handler.
-#[derive(Debug, Default)]
-pub struct HidServer;
+#[derive(Debug)]
+pub struct HidServer {
+    vibration_permitted: bool,
+}
+
+impl Default for HidServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HidServer {
     /// Creates a new `hid::IHidServer` session handler.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            vibration_permitted: true,
+        }
     }
 }
 
@@ -209,6 +229,48 @@ impl ServiceHandler for HidServer {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
+            // GetVibrationDeviceInfo (200): returns 8-byte VibrationDeviceInfo (LinearResonantActuator, None).
+            200 => {
+                if req.raw_in.len() < 4 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&1_u32.to_le_bytes()); // LinearResonantActuator
+                out.extend_from_slice(&0_u32.to_le_bytes()); // VibrationDevicePosition::None
+                IpcResponse::ok_raw(out)
+            }
+            // SendVibrationValue (201) & SendVibrationValues (206): accept valid vibration payloads cleanly.
+            201 | 206 => IpcResponse::ok(),
+            // GetActualVibrationValue (202): returns 16-byte neutral VibrationValue (0.0, 160.0, 0.0, 320.0).
+            202 => {
+                let mut out = Vec::with_capacity(16);
+                out.extend_from_slice(&0.0_f32.to_le_bytes());
+                out.extend_from_slice(&160.0_f32.to_le_bytes());
+                out.extend_from_slice(&0.0_f32.to_le_bytes());
+                out.extend_from_slice(&320.0_f32.to_le_bytes());
+                IpcResponse::ok_raw(out)
+            }
+            // CreateActiveVibrationDeviceList (203): spawns `hid::IActiveVibrationDeviceList`.
+            203 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(
+                    ActiveVibrationDeviceList::new(),
+                ))],
+                always_move_handles: false,
+            },
+            // PermitVibration (204): sets session vibration permission flag.
+            204 => {
+                let Some(&flag) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                self.vibration_permitted = flag != 0;
+                IpcResponse::ok()
+            }
+            // IsVibrationPermitted (205): returns current vibration permission boolean.
+            205 => IpcResponse::ok_raw(vec![u8::from(self.vibration_permitted)]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -299,6 +361,72 @@ impl ServiceHandler for AppletResource {
             let _ = ctx.release_service_ref(obj_h);
         }
     }
+}
+
+/// Horizon OS `hid::IActiveVibrationDeviceList` sub-interface tracking activated vibration handles.
+#[derive(Debug, Default)]
+pub struct ActiveVibrationDeviceList {
+    handles: Vec<u32>,
+}
+
+impl ActiveVibrationDeviceList {
+    /// Creates a new empty [`ActiveVibrationDeviceList`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    /// Returns the number of unique activated vibration device handles.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Returns `true` if no vibration devices have been activated yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+}
+
+impl ServiceHandler for ActiveVibrationDeviceList {
+    fn service_name(&self) -> &'static str {
+        "hid"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "hid::IActiveVibrationDeviceList"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id != 0 {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+        }
+        let Some(handle) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.handles.contains(&handle) {
+            if self.handles.len() >= MAX_ACTIVE_VIBRATION_DEVICES {
+                return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+            }
+            self.handles.push(handle);
+        }
+        IpcResponse::ok()
+    }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
@@ -506,5 +634,243 @@ mod tests {
                 assert_eq!(inner1 - inner0, 1);
             }
         }
+    }
+
+    /// Builds a valid CMIF Request message with zero `raw_in` bytes (`pad_before = 8`,
+    /// `SFCI` = 16 bytes, `pad_after = 0`), exercising `CMIF_INVALID_IN_RAW_SIZE` guards
+    /// for small (`1..=4` byte) command payloads.
+    fn build_unpadded_empty_cmif(cmd_id: u32) -> [u8; 256] {
+        let mut buf = [0_u8; 256];
+        // Header word 0: type = 4 (Request), 0 buffers.
+        buf[0..4].copy_from_slice(&4_u32.to_le_bytes());
+        // Header word 1: raw_data_words = 6 (2 words pad_before + 4 words SFCI header).
+        buf[4..8].copy_from_slice(&6_u32.to_le_bytes());
+        // 16-byte SFCI header at offset 16: magic, version=0, cmd_id, token=0.
+        buf[16..20].copy_from_slice(b"SFCI");
+        buf[24..28].copy_from_slice(&cmd_id.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn hid_vibration_commands_and_active_vibration_device_list() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hid", || Box::new(HidServer::default()))
+            .unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        // GetVibrationDeviceInfo (200)
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_unpadded_empty_cmif(200),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        let info = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 200, &1_u32.to_le_bytes()),
+        );
+        assert_eq!(info.result, ResultCode::SUCCESS);
+        assert_eq!(&info.raw_out[0..4], &1_u32.to_le_bytes());
+        assert_eq!(&info.raw_out[4..8], &0_u32.to_le_bytes());
+
+        // SendVibrationValue (201) & SendVibrationValues (206) & GetActualVibrationValue (202)
+        for cmd in [201_u32, 206] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    hid_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        let actual = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 202, &[]),
+        );
+        assert_eq!(actual.result, ResultCode::SUCCESS);
+        assert_eq!(
+            f32::from_le_bytes(actual.raw_out[4..8].try_into().unwrap()).to_bits(),
+            160.0_f32.to_bits()
+        );
+        assert_eq!(
+            f32::from_le_bytes(actual.raw_out[12..16].try_into().unwrap()).to_bits(),
+            320.0_f32.to_bits()
+        );
+
+        // PermitVibration (204) & IsVibrationPermitted (205)
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_unpadded_empty_cmif(204),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 205, &[]),
+            )
+            .raw_out[0],
+            1
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 204, &[0_u8, 0, 0, 0]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 205, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+    }
+
+    #[test]
+    fn hid_active_vibration_device_list_dedup_and_cap() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hid", || Box::new(HidServer::default()))
+            .unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        // CreateActiveVibrationDeviceList (203) -> IActiveVibrationDeviceList::ActivateVibrationDevice (0)
+        let list_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 203, &[]),
+        );
+        assert_eq!(list_resp.result, ResultCode::SUCCESS);
+        let list_sess = resolve_move_session(&kernel, list_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                list_sess,
+                &mut mem,
+                &build_unpadded_empty_cmif(0),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                list_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        // Deduplication + exact MAX_ACTIVE_VIBRATION_DEVICES cap.
+        for h in 0..super::MAX_ACTIVE_VIBRATION_DEVICES {
+            let h_u32 = u32::try_from(h).unwrap();
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    list_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &h_u32.to_le_bytes()),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        // Duplicate existing handle succeeds even when full.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                list_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &0_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        // Distinct handle past cap fails closed.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                list_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &999_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+
+        let empty_list = super::ActiveVibrationDeviceList::default();
+        assert!(empty_list.is_empty());
+        assert_eq!(empty_list.len(), 0);
+        assert_eq!(empty_list.service_name(), "hid");
+        assert_eq!(
+            empty_list.interface_name(),
+            "hid::IActiveVibrationDeviceList"
+        );
+        assert_eq!(
+            empty_list.command_table().len(),
+            super::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS.len()
+        );
     }
 }

@@ -2259,6 +2259,115 @@ struct ActiveHidSources {
     remote_kb: bool,
 }
 
+/// Single authoritative HID shared-memory publisher synchronizing per-session
+/// [`viberden_hos::HidSharedState`] Npad configuration and optional live host input into guest
+/// physical memory with atomic staging/commit (`#194/#197 [B2]`, `#217 [B1]`).
+struct HidShmPublisher {
+    hid_mirror: Vec<u8>,
+    hid_staging: Vec<u8>,
+    applied_cfg: viberden_hos::HidNpadPublicationConfig,
+    current_live_npad: Option<viberden_hos::HidInputSample>,
+    last_published_npad: Option<viberden_hos::HidInputSample>,
+    last_keyboard: Option<viberden_hos::HidKeyboardSample>,
+    shm_write_errors: u64,
+}
+
+impl HidShmPublisher {
+    fn new() -> Self {
+        let applied_cfg = viberden_hos::HidNpadPublicationConfig::default();
+        Self {
+            hid_mirror: viberden_hos::encode_hid_shared_memory_for_config(applied_cfg),
+            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
+            applied_cfg,
+            current_live_npad: None,
+            last_published_npad: None,
+            last_keyboard: None,
+            shm_write_errors: 0,
+        }
+    }
+
+    const fn applied_generation(&self) -> u64 {
+        self.applied_cfg.generation
+    }
+
+    const fn shm_write_errors(&self) -> u64 {
+        self.shm_write_errors
+    }
+
+    fn publish_with_writer<E>(
+        &mut self,
+        hid_state: Option<&viberden_hos::HidSharedState>,
+        target_npad: Option<viberden_hos::HidInputSample>,
+        target_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> bool {
+        let config_dirty = hid_state.is_some_and(|s| s.generation() != self.applied_generation());
+        let effective_npad = target_npad.or(self.current_live_npad);
+        let npad_changed =
+            target_npad.is_some_and(|sample| self.last_published_npad != Some(sample));
+        let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
+        if !config_dirty && !npad_changed && pending_kb.is_none() {
+            return true;
+        }
+        let next_cfg = if config_dirty {
+            hid_state.map_or(
+                self.applied_cfg,
+                viberden_hos::HidSharedState::publication_config,
+            )
+        } else {
+            self.applied_cfg
+        };
+        // Stage into a scratch copy so failed SHM writes never poison hid_mirror or applied_cfg.
+        self.hid_staging.clone_from(&self.hid_mirror);
+        let npad_mutated = viberden_hos::apply_hid_npad_publication(
+            &mut self.hid_staging,
+            self.applied_cfg,
+            next_cfg,
+            effective_npad,
+            npad_changed,
+        );
+        let kb_pushed = pending_kb
+            .filter(|&kb| viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb));
+        if npad_mutated || kb_pushed.is_some() {
+            if write_shm(&self.hid_staging).is_err() {
+                self.shm_write_errors = self.shm_write_errors.saturating_add(1);
+                return false;
+            }
+            std::mem::swap(&mut self.hid_mirror, &mut self.hid_staging);
+        }
+        self.applied_cfg = next_cfg;
+        if let Some(sample) = target_npad {
+            self.current_live_npad = Some(sample);
+            if npad_mutated || (!next_cfg.player1_fullkey_enabled && !next_cfg.handheld_enabled) {
+                self.last_published_npad = Some(sample);
+            }
+        }
+        if let Some(kb) = kb_pushed {
+            self.last_keyboard = Some(kb);
+        }
+        true
+    }
+
+    fn sync_config_with_writer<E>(
+        &mut self,
+        hid_state: &viberden_hos::HidSharedState,
+        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> bool {
+        self.publish_with_writer(Some(hid_state), None, None, write_shm)
+    }
+
+    fn sync_config(
+        &mut self,
+        host: &CliHostMemory,
+        hid_paddr: GuestPAddr,
+        hid_state: &viberden_hos::HidSharedState,
+    ) -> bool {
+        self.sync_config_with_writer(hid_state, |buf| {
+            host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+        })
+    }
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 struct LiveInputHub {
@@ -2267,13 +2376,9 @@ struct LiveInputHub {
     xinput: Option<crate::gamepad::XInputPoller>,
     frame_client: Option<crate::frame_stream::FrameStreamClient>,
     decode_scratch: crate::frame_stream::FrameDecodeScratch,
-    hid_mirror: Vec<u8>,
-    hid_staging: Vec<u8>,
-    last_npad: Option<viberden_hos::HidInputSample>,
-    last_keyboard: Option<viberden_hos::HidKeyboardSample>,
+    publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
     frame_decode_errors: u64,
-    shm_write_errors: u64,
     disconnect_logged: bool,
 }
 
@@ -2298,13 +2403,9 @@ impl LiveInputHub {
             xinput,
             frame_client,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
-            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
-            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
-            last_npad: None,
-            last_keyboard: None,
+            publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
             frame_decode_errors: 0,
-            shm_write_errors: 0,
             disconnect_logged: false,
         }))
     }
@@ -2362,12 +2463,13 @@ impl LiveInputHub {
             frame_decode_errors: self.frame_decode_errors,
             send_errors,
             disconnect_events,
-            shm_write_errors: self.shm_write_errors,
+            shm_write_errors: self.publisher.shm_write_errors(),
         }
     }
 
-    fn apply_polled_samples_with_writer<E>(
+    fn apply_polled_samples_with_state_and_writer<E>(
         &mut self,
+        hid_state: Option<&viberden_hos::HidSharedState>,
         xinput_sample: Option<viberden_hos::HidInputSample>,
         remote_npad: Option<viberden_hos::HidInputSample>,
         remote_kb: Option<viberden_hos::HidKeyboardSample>,
@@ -2387,37 +2489,40 @@ impl LiveInputHub {
                 .remote_kb
                 .then(viberden_hos::HidKeyboardSample::default),
         };
-        let pending_npad = target_npad.filter(|&sample| self.last_npad != Some(sample));
-        let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
-        if pending_npad.is_some() || pending_kb.is_some() {
-            // Stage into a scratch copy so failed SHM writes never poison hid_mirror
-            // (push_hid_npad_sample mutates both Player 1 and Handheld LIFO rings).
-            self.hid_staging.clone_from(&self.hid_mirror);
-            let npad_pushed = pending_npad.filter(|&sample| {
-                viberden_hos::push_hid_npad_sample(&mut self.hid_staging, 0, sample, true)
-            });
-            let kb_pushed = pending_kb
-                .filter(|&kb| viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb));
-            if npad_pushed.is_some() || kb_pushed.is_some() {
-                if write_shm(&self.hid_staging).is_err() {
-                    self.shm_write_errors = self.shm_write_errors.saturating_add(1);
-                    return;
-                }
-                std::mem::swap(&mut self.hid_mirror, &mut self.hid_staging);
-                if let Some(sample) = npad_pushed {
-                    self.last_npad = Some(sample);
-                }
-                if let Some(kb) = kb_pushed {
-                    self.last_keyboard = Some(kb);
-                }
-            }
+        if !self
+            .publisher
+            .publish_with_writer(hid_state, target_npad, target_kb, write_shm)
+        {
+            return;
         }
         self.active_sources.xinput = xinput_sample.is_some();
         self.active_sources.remote_npad = remote_npad.is_some();
         self.active_sources.remote_kb = remote_kb.is_some();
     }
 
-    fn poll_and_apply(&mut self, host: &CliHostMemory, hid_paddr: GuestPAddr) {
+    #[cfg(test)]
+    fn apply_polled_samples_with_writer<E>(
+        &mut self,
+        xinput_sample: Option<viberden_hos::HidInputSample>,
+        remote_npad: Option<viberden_hos::HidInputSample>,
+        remote_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) {
+        self.apply_polled_samples_with_state_and_writer(
+            None,
+            xinput_sample,
+            remote_npad,
+            remote_kb,
+            write_shm,
+        );
+    }
+
+    fn poll_and_apply(
+        &mut self,
+        host: &CliHostMemory,
+        hid_paddr: GuestPAddr,
+        hid_state: Option<&viberden_hos::HidSharedState>,
+    ) {
         if let Some(client) = self.frame_client.as_mut() {
             let _ = client.poll_inputs();
         }
@@ -2433,9 +2538,13 @@ impl LiveInputHub {
             .frame_client
             .as_ref()
             .and_then(crate::frame_stream::FrameStreamClient::latest_keyboard);
-        self.apply_polled_samples_with_writer(xinput_sample, remote_npad, remote_kb, |buf| {
-            host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
-        });
+        self.apply_polled_samples_with_state_and_writer(
+            hid_state,
+            xinput_sample,
+            remote_npad,
+            remote_kb,
+            |buf| host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0)),
+        );
     }
 
     #[expect(
@@ -2608,44 +2717,45 @@ where
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
         let hid_shmem_paddr = booted.hid_shmem_paddr;
-        if opts.control.is_some() || periodic.is_some() || opts.live_input.is_some() {
-            machine
-                .run_until_stop_with_observer(max_steps, |progress| {
-                    if let Some(input_arc) = opts.live_input.as_ref()
-                        && let Ok(mut hub) = input_arc.lock()
+        let hid_state = booted.service_set.hid_state();
+        let mut standalone_hid = HidShmPublisher::new();
+        machine
+            .run_until_stop_with_observer(max_steps, |progress| {
+                if let Some(input_arc) = opts.live_input.as_ref()
+                    && let Ok(mut hub) = input_arc.lock()
+                {
+                    hub.poll_and_apply(host.as_ref(), hid_shmem_paddr, Some(hid_state.as_ref()));
+                    if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                        && let Some(log_arc) = opts.session_log.as_ref()
+                        && let Ok(mut writer) = log_arc.lock()
+                        && let Err(err) = writer.emit_stats_line(
+                            viberden_policy::LogGroup::Gpu,
+                            viberden_policy::StatsLevel::Basic,
+                            false,
+                            &format!("frame_stream_warning: disconnected ({reason})"),
+                        )
                     {
-                        hub.poll_and_apply(host.as_ref(), hid_shmem_paddr);
-                        if let Some(reason) = hub.take_unlogged_disconnect_reason()
-                            && let Some(log_arc) = opts.session_log.as_ref()
-                            && let Ok(mut writer) = log_arc.lock()
-                            && let Err(err) = writer.emit_stats_line(
-                                viberden_policy::LogGroup::Gpu,
-                                viberden_policy::StatsLevel::Basic,
-                                false,
-                                &format!("frame_stream_warning: disconnected ({reason})"),
-                            )
-                        {
-                            writer.record_deferred_error(err);
-                        }
+                        writer.record_deferred_error(err);
                     }
-                    if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
-                    {
-                        let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
-                    }
-                    if let Some((live, quit)) = opts.control {
-                        live.steps.store(progress.total_steps, Ordering::Relaxed);
-                        live.set_svc_breaks(progress.svc_breaks);
-                        quit.load(Ordering::Acquire)
-                    } else {
-                        false
-                    }
-                })
-                .map_err(|err| format!("guest execution failed: {err}"))?
-        } else {
-            machine
-                .run_until_stop(max_steps)
-                .map_err(|err| format!("guest execution failed: {err}"))?
-        }
+                } else {
+                    let _ = standalone_hid.sync_config(
+                        host.as_ref(),
+                        hid_shmem_paddr,
+                        hid_state.as_ref(),
+                    );
+                }
+                if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
+                    let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                }
+                if let Some((live, quit)) = opts.control {
+                    live.steps.store(progress.total_steps, Ordering::Relaxed);
+                    live.set_svc_breaks(progress.svc_breaks);
+                    quit.load(Ordering::Acquire)
+                } else {
+                    false
+                }
+            })
+            .map_err(|err| format!("guest execution failed: {err}"))?
     };
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -3505,6 +3615,7 @@ where
         )))
     }
 
+    #[cfg(test)]
     fn run_until_stop(&mut self, max_steps: u64) -> Result<VerifyOutcome, String> {
         self.run_until_stop_with_observer(max_steps, |_| false)
     }
@@ -3783,24 +3894,27 @@ where
         .as_ref()
         .filter(|_| opts.selection.is_enabled())
         .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
-    let outcome = if opts.control.is_some() || periodic.is_some() {
-        session.run_until_stop_with_observer(max_steps, |progress| {
-            if progress.total_steps.is_multiple_of(256)
-                && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
-            {
-                let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
-            }
-            if let Some((live, quit)) = opts.control {
-                live.steps.store(progress.total_steps, Ordering::Relaxed);
-                live.set_svc_breaks(progress.svc_breaks);
-                quit.load(Ordering::Acquire)
-            } else {
-                false
-            }
-        })?
-    } else {
-        session.run_until_stop(max_steps)?
-    };
+    let hid_shmem_paddr = booted.hid_shmem_paddr;
+    let hid_state = booted.service_set.hid_state();
+    let mut standalone_hid = HidShmPublisher::new();
+    let outcome = session.run_until_stop_with_observer(max_steps, |progress| {
+        let _ = standalone_hid.sync_config_with_writer(hid_state.as_ref(), |buf| {
+            host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))?;
+            host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))
+        });
+        if progress.total_steps.is_multiple_of(256)
+            && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
+        {
+            let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+        }
+        if let Some((live, quit)) = opts.control {
+            live.steps.store(progress.total_steps, Ordering::Relaxed);
+            live.set_svc_breaks(progress.svc_breaks);
+            quit.load(Ordering::Acquire)
+        } else {
+            false
+        }
+    })?;
     if let Some((live, _)) = opts.control {
         match &outcome {
             VerifyOutcome::Matched(report) => {
@@ -13684,14 +13798,15 @@ mod tests {
         .unwrap();
 
         for _ in 0..50 {
-            hub.poll_and_apply(host.as_ref(), hid_paddr);
-            if hub.last_npad.is_some() && hub.last_keyboard.is_some() {
+            hub.poll_and_apply(host.as_ref(), hid_paddr, None);
+            if hub.publisher.last_published_npad.is_some() && hub.publisher.last_keyboard.is_some()
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(hub.last_npad.is_some());
-        assert!(hub.last_keyboard.is_some());
+        assert!(hub.publisher.last_published_npad.is_some());
+        assert!(hub.publisher.last_keyboard.is_some());
         let _ = done_tx.send(());
         let vrfr = srv.join().unwrap();
         assert_eq!(&vrfr[0..4], b"VRFR");
@@ -13791,7 +13906,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            hub.lock().unwrap().last_npad,
+            hub.lock().unwrap().publisher.last_published_npad,
             Some(viberden_hos::HidInputSample {
                 buttons: viberden_hos::npad_button::B,
                 ..viberden_hos::HidInputSample::default()
@@ -14393,13 +14508,9 @@ mod tests {
             xinput: None,
             frame_client: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
-            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
-            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
-            last_npad: None,
-            last_keyboard: None,
+            publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
-            shm_write_errors: 0,
             disconnect_logged: false,
         };
         let local_a = viberden_hos::HidInputSample {
@@ -14425,14 +14536,17 @@ mod tests {
             Ok(())
         });
         assert_eq!(writes, 1);
-        assert_eq!(hub.last_npad, Some(local_a));
+        assert_eq!(hub.publisher.last_published_npad, Some(local_a));
         assert!(hub.active_sources.xinput);
         hub.apply_polled_samples_with_writer(None, None, None, |_| -> Result<(), ()> {
             writes += 1;
             Ok(())
         });
         assert_eq!(writes, 2);
-        assert_eq!(hub.last_npad, Some(viberden_hos::HidInputSample::default()));
+        assert_eq!(
+            hub.publisher.last_published_npad,
+            Some(viberden_hos::HidInputSample::default())
+        );
         assert!(!hub.active_sources.xinput);
         hub.apply_polled_samples_with_writer(None, None, None, |_| -> Result<(), ()> {
             writes += 1;
@@ -14448,13 +14562,13 @@ mod tests {
             |_| -> Result<(), ()> { Ok(()) },
         );
         assert_eq!(
-            hub.last_npad,
+            hub.publisher.last_published_npad,
             Some(crate::gamepad::merge_hid_samples(local_a, remote_b))
         );
         hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| -> Result<(), ()> {
             Ok(())
         });
-        assert_eq!(hub.last_npad, Some(local_a));
+        assert_eq!(hub.publisher.last_published_npad, Some(local_a));
         assert!(hub.active_sources.xinput && !hub.active_sources.remote_npad);
 
         hub.apply_polled_samples_with_writer(
@@ -14466,7 +14580,7 @@ mod tests {
         hub.apply_polled_samples_with_writer(None, Some(remote_b), None, |_| -> Result<(), ()> {
             Ok(())
         });
-        assert_eq!(hub.last_npad, Some(remote_b));
+        assert_eq!(hub.publisher.last_published_npad, Some(remote_b));
         assert!(!hub.active_sources.xinput && hub.active_sources.remote_npad);
 
         // 3. SHM write failure increments shm_write_errors, leaves last_*/was_active unconfirmed, and succeeds on retry.
@@ -14477,9 +14591,9 @@ mod tests {
             Some(kb_sample),
             |_| -> Result<(), ()> { Err(()) },
         );
-        assert_eq!(retry_hub.shm_write_errors, 1);
-        assert_eq!(retry_hub.last_npad, None);
-        assert_eq!(retry_hub.last_keyboard, None);
+        assert_eq!(retry_hub.publisher.shm_write_errors(), 1);
+        assert_eq!(retry_hub.publisher.last_published_npad, None);
+        assert_eq!(retry_hub.publisher.last_keyboard, None);
         assert!(!retry_hub.active_sources.xinput);
         assert!(!retry_hub.active_sources.remote_kb);
 
@@ -14489,9 +14603,9 @@ mod tests {
             Some(kb_sample),
             |_| -> Result<(), ()> { Ok(()) },
         );
-        assert_eq!(retry_hub.shm_write_errors, 1);
-        assert_eq!(retry_hub.last_npad, Some(local_a));
-        assert_eq!(retry_hub.last_keyboard, Some(kb_sample));
+        assert_eq!(retry_hub.publisher.shm_write_errors(), 1);
+        assert_eq!(retry_hub.publisher.last_published_npad, Some(local_a));
+        assert_eq!(retry_hub.publisher.last_keyboard, Some(kb_sample));
         assert!(retry_hub.active_sources.xinput);
         assert!(retry_hub.active_sources.remote_kb);
     }
@@ -14533,21 +14647,23 @@ mod tests {
         )
         .unwrap();
         for _ in 0..50 {
-            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
-            if tcp_hub.last_npad.is_some() && tcp_hub.last_keyboard.is_some() {
+            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr, None);
+            if tcp_hub.publisher.last_published_npad.is_some()
+                && tcp_hub.publisher.last_keyboard.is_some()
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            tcp_hub.last_npad.unwrap().buttons,
+            tcp_hub.publisher.last_published_npad.unwrap().buttons,
             viberden_hos::npad_button::X
         );
-        assert_eq!(tcp_hub.last_keyboard.unwrap().keys[0], 1_u64 << 8);
+        assert_eq!(tcp_hub.publisher.last_keyboard.unwrap().keys[0], 1_u64 << 8);
         // WouldBlock poll preserves active remote input.
-        tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
+        tcp_hub.poll_and_apply(host.as_ref(), hid_paddr, None);
         assert_eq!(
-            tcp_hub.last_npad.unwrap().buttons,
+            tcp_hub.publisher.last_published_npad.unwrap().buttons,
             viberden_hos::npad_button::X
         );
         assert_eq!(tcp_hub.take_unlogged_disconnect_reason(), None);
@@ -14556,20 +14672,22 @@ mod tests {
         let _ = close_tx.send(());
         srv.join().unwrap();
         for _ in 0..50 {
-            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
-            if tcp_hub.last_npad == Some(viberden_hos::HidInputSample::default())
-                && tcp_hub.last_keyboard == Some(viberden_hos::HidKeyboardSample::default())
+            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr, None);
+            if tcp_hub.publisher.last_published_npad
+                == Some(viberden_hos::HidInputSample::default())
+                && tcp_hub.publisher.last_keyboard
+                    == Some(viberden_hos::HidKeyboardSample::default())
             {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            tcp_hub.last_npad,
+            tcp_hub.publisher.last_published_npad,
             Some(viberden_hos::HidInputSample::default())
         );
         assert_eq!(
-            tcp_hub.last_keyboard,
+            tcp_hub.publisher.last_keyboard,
             Some(viberden_hos::HidKeyboardSample::default())
         );
         assert!(tcp_hub.take_unlogged_disconnect_reason().is_some());
@@ -14671,13 +14789,9 @@ mod tests {
             xinput: None,
             frame_client: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
-            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
-            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
-            last_npad: None,
-            last_keyboard: None,
+            publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
-            shm_write_errors: 0,
             disconnect_logged: false,
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
@@ -14709,10 +14823,10 @@ mod tests {
         let neutral_snapshot = published.clone();
 
         hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| Err::<(), ()>(()));
-        assert_eq!(hub.shm_write_errors, 1);
-        assert_eq!(hub.last_npad, Some(neutral_npad));
+        assert_eq!(hub.publisher.shm_write_errors(), 1);
+        assert_eq!(hub.publisher.last_published_npad, Some(neutral_npad));
         assert!(hub.active_sources.xinput);
-        assert_eq!(hub.hid_mirror, neutral_snapshot);
+        assert_eq!(hub.publisher.hid_mirror, neutral_snapshot);
 
         hub.apply_polled_samples_with_writer(Some(neutral_npad), None, Some(kb_sample), |buf| {
             published = buf.to_vec();
@@ -14744,10 +14858,10 @@ mod tests {
         });
         let kb_neutral_snapshot = published.clone();
         kb_hub.apply_polled_samples_with_writer(None, None, Some(kb_sample), |_| Err::<(), ()>(()));
-        assert_eq!(kb_hub.shm_write_errors, 1);
-        assert_eq!(kb_hub.last_keyboard, Some(neutral_kb));
+        assert_eq!(kb_hub.publisher.shm_write_errors(), 1);
+        assert_eq!(kb_hub.publisher.last_keyboard, Some(neutral_kb));
         assert!(kb_hub.active_sources.remote_kb);
-        assert_eq!(kb_hub.hid_mirror, kb_neutral_snapshot);
+        assert_eq!(kb_hub.publisher.hid_mirror, kb_neutral_snapshot);
 
         kb_hub.apply_polled_samples_with_writer(Some(local_a), None, None, |buf| {
             published = buf.to_vec();
@@ -14771,8 +14885,8 @@ mod tests {
         let mut fresh_kb_hub = make_hub();
         fresh_kb_hub
             .apply_polled_samples_with_writer(None, None, Some(kb_sample), |_| Err::<(), ()>(()));
-        assert_eq!(fresh_kb_hub.shm_write_errors, 1);
-        assert_eq!(fresh_kb_hub.last_keyboard, None);
+        assert_eq!(fresh_kb_hub.publisher.shm_write_errors(), 1);
+        assert_eq!(fresh_kb_hub.publisher.last_keyboard, None);
         assert!(!fresh_kb_hub.active_sources.remote_kb);
         fresh_kb_hub.apply_polled_samples_with_writer(Some(local_a), None, None, |buf| {
             published = buf.to_vec();
@@ -14800,14 +14914,14 @@ mod tests {
         let pressed_snapshot = published.clone();
         disc_hub.apply_polled_samples_with_writer(None, None, None, |_| Err::<(), ()>(()));
         assert!(disc_hub.active_sources.xinput);
-        assert_eq!(disc_hub.last_npad, Some(local_a));
-        assert_eq!(disc_hub.hid_mirror, pressed_snapshot);
+        assert_eq!(disc_hub.publisher.last_published_npad, Some(local_a));
+        assert_eq!(disc_hub.publisher.hid_mirror, pressed_snapshot);
         disc_hub.apply_polled_samples_with_writer(None, None, None, |buf| {
             published = buf.to_vec();
             Ok::<(), ()>(())
         });
         assert!(!disc_hub.active_sources.xinput);
-        assert_eq!(disc_hub.last_npad, Some(neutral_npad));
+        assert_eq!(disc_hub.publisher.last_published_npad, Some(neutral_npad));
         for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
             let (tail, count, buttons, sticks, _) =
                 read_npad_lifo_snapshot(&published, entry, lifo);
@@ -15186,5 +15300,398 @@ mod tests {
             "json={}",
             json_out.text
         );
+    }
+
+    fn read_hid_entry_style_and_latest_state(
+        buf: &[u8],
+        entry_idx: usize,
+        lifo_idx: usize,
+    ) -> (u32, u64, u32) {
+        use viberden_hos::services::{
+            HID_LIFO_TOTAL_BUFFER_COUNT, HID_NPAD_ATOMIC_STORAGE_SIZE, HID_NPAD_ENTRY_STRIDE,
+            HID_NPAD_FIRST_LIFO_OFFSET, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_SHM_OFFSET,
+        };
+        let base = HID_NPAD_SHM_OFFSET + entry_idx * HID_NPAD_ENTRY_STRIDE;
+        let style = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
+        let lifo_base = base + HID_NPAD_FIRST_LIFO_OFFSET + lifo_idx * HID_NPAD_GENERIC_LIFO_SIZE;
+        let tail = i64::from_le_bytes(buf[lifo_base + 0x10..lifo_base + 0x18].try_into().unwrap());
+        let slot = usize::try_from(tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap();
+        let sbase = lifo_base + 0x20 + slot * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        let buttons = u64::from_le_bytes(buf[sbase + 0x10..sbase + 0x18].try_into().unwrap());
+        let attr = u32::from_le_bytes(buf[sbase + 0x28..sbase + 0x2C].try_into().unwrap());
+        (style, buttons, attr)
+    }
+
+    fn send_hid_ipc_cmd(
+        host: &super::CliHostMemory,
+        booted: &mut super::BootedGuest,
+        hid_obj: viberden_types::KernelObjectHandle,
+        cmd_id: u32,
+        raw_in: &[u8],
+        x_buf: Option<&[u8]>,
+    ) -> viberden_hos::ResultCode {
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::ipc::wire::{
+            BufferCFlags, BufferDescriptorX, CMIF_ALIGNMENT_WORDS, CMIF_IN_MAGIC, CommandHeader,
+            CommandType, IPC_BUFFER_SIZE,
+        };
+
+        let mut hle_mem = host.open_producer_view(WriterId::HleService(0)).unwrap();
+        let mut words = vec![0_u32, 0_u32, 1, 0, 0];
+        let x_count = if let Some(bytes) = x_buf {
+            let x_va = booted.plan.stack_base_va.get();
+            hle_mem
+                .write_bytes(GuestVAddr::new(x_va), WriterId::HleService(0), bytes)
+                .unwrap();
+            let desc = BufferDescriptorX {
+                counter: 0,
+                size: u16::try_from(bytes.len()).unwrap(),
+                address: x_va,
+            };
+            words.extend_from_slice(&desc.encode());
+            1_u8
+        } else {
+            0_u8
+        };
+        let raw_start = words.len();
+        let pad =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        for chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        let post_pad = CMIF_ALIGNMENT_WORDS.saturating_sub(pad);
+        words.extend(std::iter::repeat_n(0, post_pad));
+        let data_words = u16::try_from(words.len() - raw_start).unwrap();
+        let [w0, w1] = (CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: x_count,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: true,
+        })
+        .encode();
+        words[0] = w0;
+        words[1] = w1;
+        let mut frame = [0_u8; IPC_BUFFER_SIZE];
+        for (i, &w) in words.iter().enumerate() {
+            frame[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let tls_va = booted.plan.tls_va;
+        hle_mem
+            .write_bytes(tls_va, WriterId::HleService(0), &frame)
+            .unwrap();
+        let rc = booted.ipc.execute_sync_request(
+            &mut booted.kernel,
+            booted.main_thread,
+            tls_va,
+            hid_obj,
+            &mut hle_mem,
+        );
+        assert_eq!(rc, viberden_hos::ResultCode::SUCCESS);
+        let mut resp = [0_u8; IPC_BUFFER_SIZE];
+        hle_mem.read_bytes(tls_va, &mut resp).unwrap();
+        viberden_hos::ResultCode::from_raw(u32::from_le_bytes(resp[24..28].try_into().unwrap()))
+    }
+
+    fn make_offline_live_hub() -> super::LiveInputHub {
+        super::LiveInputHub {
+            gamepad: crate::gamepad::GamepadSelection::Off,
+            layout: crate::gamepad::GamepadLayout::Nintendo,
+            xinput: None,
+            frame_client: None,
+            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            publisher: super::HidShmPublisher::new(),
+            active_sources: super::ActiveHidSources::default(),
+            frame_decode_errors: 0,
+            disconnect_logged: false,
+        }
+    }
+
+    #[test]
+    fn hid_shm_publisher_ipc_fullkey_handheld_switch_and_deactivate() {
+        use viberden_hos::ipc::IpcBridge as _;
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x9E; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let mut publisher = HostMappingPublisher::new(host.as_ref());
+        let mut booted = boot_nro_guest(
+            &nro_bytes,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+        let hid_obj = booted.kernel.create_ipc_session("hid").unwrap();
+        booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
+        let hid_state = booted.service_set.hid_state();
+        let mut hub = make_offline_live_hub();
+        let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+        let conn = viberden_hos::services::hid::HID_NPAD_ATTR_CONNECTED_WIRED;
+        let a_btn = viberden_hos::npad_button::A;
+        let a_sample = viberden_hos::HidInputSample {
+            buttons: a_btn,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let mut shm = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+
+        // 1. Fullkey-only (`100` mask=1, `102` [0], `103`) + remote VRIN A pressed.
+        for (cmd, raw, x) in [
+            (100_u32, &1_u32.to_le_bytes()[..], None),
+            (102, &[0_u8; 8][..], Some(&0_u32.to_le_bytes()[..])),
+            (103, &[0_u8; 8][..], None),
+        ] {
+            assert_eq!(
+                send_hid_ipc_cmd(&host, &mut booted, hid_obj, cmd, raw, x),
+                viberden_hos::ResultCode::SUCCESS
+            );
+        }
+        hub.apply_polled_samples_with_state_and_writer(
+            Some(hid_state.as_ref()),
+            None,
+            Some(a_sample),
+            None,
+            |buf| {
+                shm = buf.to_vec();
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&shm, 0, 0),
+            (1, a_btn, conn)
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&shm, hh, 1),
+            (0, 0, 0)
+        );
+
+        // 2. Switch to Handheld-only while A is held (no new VRIN sample -> same Some(a_sample)).
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &2_u32.to_le_bytes(), None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_hid_ipc_cmd(
+                &host,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&0x20_u32.to_le_bytes())
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        hub.apply_polled_samples_with_state_and_writer(
+            Some(hid_state.as_ref()),
+            None,
+            Some(a_sample),
+            None,
+            |buf| {
+                shm = buf.to_vec();
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(read_hid_entry_style_and_latest_state(&shm, 0, 0), (0, 0, 0));
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&shm, hh, 1),
+            (2, a_btn, conn)
+        );
+
+        // 3. Deactivate (`104`) while A held -> release A while deactivated -> reactivate (`109`).
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 104, &[0_u8; 8], None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        hub.apply_polled_samples_with_state_and_writer(
+            Some(hid_state.as_ref()),
+            None,
+            Some(a_sample),
+            None,
+            |buf| {
+                shm = buf.to_vec();
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&shm, hh, 1),
+            (0, 0, 0)
+        );
+        let mut writes_while_off = 0_u32;
+        hub.apply_polled_samples_with_state_and_writer(
+            Some(hid_state.as_ref()),
+            None,
+            Some(viberden_hos::HidInputSample::default()),
+            None,
+            |_| {
+                writes_while_off += 1;
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(writes_while_off, 0);
+        let mut rev3 = [0_u8; 16];
+        rev3[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 109, &rev3, None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        hub.apply_polled_samples_with_state_and_writer(
+            Some(hid_state.as_ref()),
+            None,
+            Some(viberden_hos::HidInputSample::default()),
+            None,
+            |buf| {
+                shm = buf.to_vec();
+                Ok::<(), ()>(())
+            },
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&shm, hh, 1),
+            (2, 0, conn)
+        );
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn hid_shm_publisher_no_live_input_invalid_102_and_write_error_retry() {
+        use viberden_hos::ipc::IpcBridge as _;
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x9F; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let mut publisher = HostMappingPublisher::new(host.as_ref());
+        let mut booted = boot_nro_guest(
+            &nro_bytes,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+        let hid_obj = booted.kernel.create_ipc_session("hid").unwrap();
+        booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
+        let hid_state = booted.service_set.hid_state();
+        let mut standalone = super::HidShmPublisher::new();
+        let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+        let conn = viberden_hos::services::hid::HID_NPAD_ATTR_CONNECTED_WIRED;
+
+        // 1. No-TCP / --gamepad off: standalone sync_config reflects Fullkey-only in physical SHM.
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_hid_ipc_cmd(
+                &host,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&0_u32.to_le_bytes())
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert!(standalone.sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref()));
+        let mut readback = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+        host.read_physical_bytes(booted.hid_shmem_paddr, &mut readback)
+            .unwrap();
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&readback, 0, 0),
+            (1, 0, conn)
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&readback, hh, 1),
+            (0, 0, 0)
+        );
+        assert_eq!(standalone.applied_generation(), hid_state.generation());
+
+        // 2. Invalid 102 preserves config, generation, and SHM without writing.
+        let gen_before = hid_state.generation();
+        assert_eq!(
+            send_hid_ipc_cmd(
+                &host,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&99_u32.to_le_bytes())
+            ),
+            viberden_hos::services::HID_INVALID_NPAD_ID
+        );
+        assert_eq!(hid_state.generation(), gen_before);
+        let mut invalid_writes = 0_u32;
+        assert!(
+            standalone.sync_config_with_writer(hid_state.as_ref(), |_| -> Result<(), ()> {
+                invalid_writes += 1;
+                Ok(())
+            })
+        );
+        assert_eq!(invalid_writes, 0);
+
+        // 3. Failed write_shm preserves hid_mirror + applied_cfg, increments shm_write_errors, and retries cleanly.
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &2_u32.to_le_bytes(), None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_hid_ipc_cmd(
+                &host,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&0x20_u32.to_le_bytes())
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        let mirror_before = standalone.hid_mirror.clone();
+        let cfg_before = standalone.applied_cfg;
+        assert!(!standalone.sync_config_with_writer(hid_state.as_ref(), |_| Err::<(), ()>(())));
+        assert_eq!(standalone.shm_write_errors(), 1);
+        assert_eq!(standalone.applied_cfg, cfg_before);
+        assert_eq!(standalone.hid_mirror, mirror_before);
+
+        assert!(standalone.sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref()));
+        assert_eq!(standalone.applied_generation(), hid_state.generation());
+        host.read_physical_bytes(booted.hid_shmem_paddr, &mut readback)
+            .unwrap();
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&readback, 0, 0),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            read_hid_entry_style_and_latest_state(&readback, hh, 1),
+            (2, 0, conn)
+        );
+        teardown_host_memory(&host).unwrap();
     }
 }

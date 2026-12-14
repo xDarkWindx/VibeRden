@@ -1,0 +1,729 @@
+//! Safe Rust wrapper [`DynarmicA32`] over the additive A32 C ABI v1 symbols.
+//!
+//! Mirrors [`crate::DynarmicA64`] lifecycle, drop-order (`core -> monitor -> fastmem_arena ->
+//! image`), UAF-free wake coordination, and `C0 -> C4` interrupt protocol while remaining
+//! completely additive to A64.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::fmt;
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use viberden_types::addr::{ByteLen, GuestVAddr};
+use viberden_types::cpu::{
+    CpuControlError, CpuEnv, CpuInterruptController, CpuInterruptHandle, CpuStateError, HaltReason,
+    InternalFaultKind, InterruptControlError, InterruptMask, InterruptWake,
+};
+
+use crate::abi::{
+    AbiValidationError, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS, CoreExecutionMode,
+    VIBERDEN_STATUS_OK, ViberdenCpuConfig, ViberdenCpuContextA32, ViberdenDynarmicA32Handle,
+    ViberdenDynarmicA32Vtable, ViberdenHaltInfo, validate_callbacks, validate_cpu_config,
+};
+use crate::convert::RawHaltEvent;
+use crate::library::{ExclusiveMonitor, ExclusiveMonitorInner, LoadedDynarmicImage};
+use crate::trampoline::build_callbacks;
+use crate::wake::DynarmicA32WakeState;
+use crate::{DynarmicCoreError, FastmemArenaOwner, status_to_i32};
+
+/// Dynarmic A32 CPU backend over the additive C ABI v1 A32 symbols (`dynarmic-base`).
+///
+/// Intentionally `Send + !Sync` so non-thread-safe handle queries (`get_context`, `set_context`)
+/// can never race across threads.
+pub struct DynarmicA32<E: CpuEnv> {
+    vtable: ViberdenDynarmicA32Vtable,
+    wake_state: Arc<DynarmicA32WakeState>,
+    interrupt_controller: CpuInterruptController,
+    _monitor: Arc<ExclusiveMonitorInner>,
+    _fastmem_arena: Option<Arc<dyn FastmemArenaOwner>>,
+    // Declared after `_monitor` and `_fastmem_arena` so drop order is strictly
+    // `core -> monitor -> fastmem_arena -> image (OsLibraryHandle)`.
+    _image: LoadedDynarmicImage,
+    configured_cntfrq_el0: u32,
+    fatal_fault: Option<InternalFaultKind>,
+    state_op_failures: AtomicU64,
+    control_op_failures: AtomicU64,
+    _env: PhantomData<fn(&mut E)>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl<E: CpuEnv> DynarmicA32<E> {
+    /// Creates a new [`DynarmicA32`] core without fastmem.
+    pub fn new(
+        image: LoadedDynarmicImage,
+        monitor: &ExclusiveMonitor,
+        config: &ViberdenCpuConfig,
+        mode: CoreExecutionMode,
+    ) -> Result<Self, DynarmicCoreError> {
+        if !config.fastmem_arena_ptr.is_null() {
+            return Err(DynarmicCoreError::FastmemRequiresOwner);
+        }
+        Self::create_inner(image, monitor, config, mode, None)
+    }
+
+    /// Creates a new [`DynarmicA32`] core with an optional 4 GiB (32-bit) fastmem arena.
+    pub fn new_with_fastmem(
+        image: LoadedDynarmicImage,
+        monitor: &ExclusiveMonitor,
+        config: &ViberdenCpuConfig,
+        mode: CoreExecutionMode,
+        arena: Arc<dyn FastmemArenaOwner>,
+    ) -> Result<Self, DynarmicCoreError> {
+        let arena_ptr = arena.arena_ptr();
+        if arena_ptr.is_null() {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "FastmemArenaOwner returned null arena_ptr",
+                },
+            ));
+        }
+        if arena.address_space_bits() != 32 {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "A32 fastmem requires a 32-bit (4 GiB) address space",
+                },
+            ));
+        }
+        let mut effective = *config;
+        effective.fastmem_arena_ptr = arena_ptr;
+        effective.fastmem_address_space_bits = 32;
+        effective.fastmem_arena_size = arena.arena_size();
+        Self::create_inner(image, monitor, &effective, mode, Some(arena))
+    }
+
+    fn create_inner(
+        image: LoadedDynarmicImage,
+        monitor: &ExclusiveMonitor,
+        config: &ViberdenCpuConfig,
+        mode: CoreExecutionMode,
+        fastmem_arena: Option<Arc<dyn FastmemArenaOwner>>,
+    ) -> Result<Self, DynarmicCoreError> {
+        let Some(&vtable) = image.a32_vtable() else {
+            return Err(DynarmicCoreError::A32NotSupported {
+                image: image.kind(),
+            });
+        };
+        if image.image_id() != monitor.image_id() {
+            return Err(DynarmicCoreError::ImageMonitorMismatch {
+                core_image: image.kind(),
+                monitor_image: monitor.image_kind(),
+            });
+        }
+        if config.exclusive_monitor != monitor.raw_ptr() {
+            return Err(DynarmicCoreError::MonitorHandleMismatch);
+        }
+        if (config.config_flags & CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS) != 0 {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "A32 does not allow fastmem_exclusive_access",
+                },
+            ));
+        }
+        validate_cpu_config(config, image.abi_info(), monitor.processor_count(), mode)
+            .map_err(DynarmicCoreError::Validation)?;
+
+        let callbacks = build_callbacks::<E>();
+        validate_callbacks(&callbacks).map_err(DynarmicCoreError::Validation)?;
+
+        let mut raw_handle: *mut ViberdenDynarmicA32Handle = ptr::null_mut();
+        // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
+        // duration of `viberden_dynarmic_a32_create`.
+        let status = unsafe {
+            (vtable.create)(
+                config,
+                &raw const callbacks,
+                size_of::<ViberdenCpuContextA32>(),
+                &raw mut raw_handle,
+            )
+        };
+        if status != VIBERDEN_STATUS_OK {
+            return Err(DynarmicCoreError::CreateFailed { status });
+        }
+        if raw_handle.is_null() {
+            return Err(DynarmicCoreError::NullHandle);
+        }
+
+        let wake_state =
+            DynarmicA32WakeState::new(raw_handle, vtable.halt_execution, vtable.destroy);
+        let interrupt_controller =
+            CpuInterruptController::new(Some(Arc::clone(&wake_state) as Arc<dyn InterruptWake>));
+
+        Ok(Self {
+            vtable,
+            wake_state,
+            interrupt_controller,
+            _monitor: monitor.inner(),
+            _fastmem_arena: fastmem_arena,
+            _image: image,
+            configured_cntfrq_el0: config.cntfrq_el0,
+            fatal_fault: None,
+            state_op_failures: AtomicU64::new(0),
+            control_op_failures: AtomicU64::new(0),
+            _env: PhantomData,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Returns the number of failed context/tpidruro state calls.
+    #[must_use]
+    pub fn state_op_failures(&self) -> u64 {
+        self.state_op_failures.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of failed cache/exclusive control calls.
+    #[must_use]
+    pub fn control_op_failures(&self) -> u64 {
+        self.control_op_failures.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of failed cross-thread wake calls.
+    #[must_use]
+    pub fn wake_failures(&self) -> u64 {
+        self.wake_state.wake_failures()
+    }
+
+    fn record_state_failure(&self) {
+        self.state_op_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_control_failure(&mut self, fault_kind: InternalFaultKind) {
+        self.control_op_failures.fetch_add(1, Ordering::Relaxed);
+        if self.fatal_fault.is_none() {
+            self.fatal_fault = Some(fault_kind);
+        }
+    }
+
+    /// Runs guest A32 instructions until ticks expire, interrupt arrives, or a trap occurs.
+    pub fn run_core(&mut self, env: &mut E) -> HaltReason {
+        self.execute_loop(env, false)
+    }
+
+    /// Steps exactly one architectural A32 instruction.
+    pub fn step_core(&mut self, env: &mut E) -> HaltReason {
+        self.execute_loop(env, true)
+    }
+
+    fn execute_loop(&mut self, env: &mut E, is_step: bool) -> HaltReason {
+        if let Some(fault) = self.fatal_fault {
+            return HaltReason::InternalFault(fault);
+        }
+        if env.cntfrq_el0() != self.configured_cntfrq_el0 {
+            return HaltReason::InternalFault(InternalFaultKind::InvalidState);
+        }
+
+        loop {
+            if let Some(active) = self.interrupt_controller.active() {
+                return HaltReason::Interrupt(active);
+            }
+            if !is_step && env.ticks_remaining() == 0 {
+                return HaltReason::TicksExhausted;
+            }
+
+            let handle = self.wake_state.raw_handle();
+            if handle.is_null() {
+                return HaltReason::InternalFault(InternalFaultKind::InvalidState);
+            }
+
+            // SAFETY: `handle` is non-null and exclusively owned by `&mut self`.
+            let clear_status = unsafe { (self.vtable.clear_halt)(handle) };
+            if clear_status != VIBERDEN_STATUS_OK {
+                return HaltReason::InternalFault(InternalFaultKind::BackendError);
+            }
+
+            if let Some(active) = self.interrupt_controller.active() {
+                return HaltReason::Interrupt(active);
+            }
+
+            let mut halt_info = ViberdenHaltInfo::default();
+            let env_ptr = ptr::from_mut(env).cast::<c_void>();
+            let status = if is_step {
+                // SAFETY: `handle` is exclusively owned by `&mut self`, `env_ptr` points to live
+                // `E` matching `build_callbacks::<E>()`, and `halt_info` is a valid out-pointer.
+                unsafe { (self.vtable.step)(handle, env_ptr, &raw mut halt_info) }
+            } else {
+                // SAFETY: Same invariants as `step` above.
+                unsafe { (self.vtable.run)(handle, env_ptr, &raw mut halt_info) }
+            };
+            if status != VIBERDEN_STATUS_OK {
+                return HaltReason::InternalFault(InternalFaultKind::BackendError);
+            }
+
+            match RawHaltEvent::try_from(&halt_info) {
+                Ok(RawHaltEvent::Resolved(reason)) => {
+                    if (is_step && matches!(reason, HaltReason::TicksExhausted))
+                        || (!is_step && matches!(reason, HaltReason::StepComplete))
+                    {
+                        return HaltReason::InternalFault(InternalFaultKind::InvalidState);
+                    }
+                    return reason;
+                }
+                Ok(RawHaltEvent::ExternalInterrupt) => {
+                    if let Some(active) = self.interrupt_controller.active() {
+                        return HaltReason::Interrupt(active);
+                    }
+                }
+                Err(_) => return HaltReason::InternalFault(InternalFaultKind::InvalidState),
+            }
+        }
+    }
+
+    /// Reads the raw C ABI A32 context snapshot.
+    pub fn context_raw(&self) -> Result<ViberdenCpuContextA32, CpuStateError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() {
+            self.record_state_failure();
+            return Err(CpuStateError::InvalidState);
+        }
+        let mut raw_ctx = ViberdenCpuContextA32::default();
+        // SAFETY: `handle` is live under `&self` on the owning CPU thread and `raw_ctx` is a
+        // valid writable out-pointer.
+        let status = unsafe {
+            (self.vtable.get_context)(handle, size_of::<ViberdenCpuContextA32>(), &raw mut raw_ctx)
+        };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_state_failure();
+            return Err(CpuStateError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        if raw_ctx.reserved != 0 {
+            self.record_state_failure();
+            let low = u32::try_from(raw_ctx.reserved & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+            return Err(CpuStateError::InvalidAbiPayload {
+                reserved_bits: if low != 0 { low } else { u32::MAX },
+            });
+        }
+        Ok(raw_ctx)
+    }
+
+    /// Replaces the raw C ABI A32 context state.
+    pub fn set_context_raw(&mut self, ctx: &ViberdenCpuContextA32) -> Result<(), CpuStateError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() {
+            self.record_state_failure();
+            return Err(CpuStateError::InvalidState);
+        }
+        // SAFETY: `handle` is exclusively owned by `&mut self` and `ctx` is valid for the call.
+        let status =
+            unsafe { (self.vtable.set_context)(handle, size_of::<ViberdenCpuContextA32>(), ctx) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_state_failure();
+            return Err(CpuStateError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fast path to update `TPIDRURO` (CP15 `c13, c0, 3`).
+    pub fn set_tpidruro_raw(&mut self, val: u32) -> Result<(), CpuStateError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() {
+            self.record_state_failure();
+            return Err(CpuStateError::InvalidState);
+        }
+        // SAFETY: `handle` is exclusively owned by `&mut self`.
+        let status = unsafe { (self.vtable.set_tpidruro)(handle, val) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_state_failure();
+            return Err(CpuStateError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns a cloneable producer handle for cross-thread interrupts.
+    #[must_use]
+    pub fn interrupt_handle_core(&self) -> CpuInterruptHandle {
+        self.interrupt_controller.handle()
+    }
+
+    /// Atomically consumes edge-triggered interrupt doorbells.
+    pub fn take_interrupt_core(
+        &mut self,
+        mask: InterruptMask,
+    ) -> Result<InterruptMask, InterruptControlError> {
+        self.interrupt_controller.take(mask)
+    }
+
+    /// Invalidates cached A32 translations covering `[addr, addr + len)`.
+    pub fn invalidate_cache_range_core(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(), CpuControlError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() || self.fatal_fault.is_some() {
+            self.record_control_failure(InternalFaultKind::InvalidState);
+            return Err(CpuControlError::InvalidState);
+        }
+        if len.get() == 0 {
+            return Ok(());
+        }
+        let Ok(addr32) = u32::try_from(addr.get()) else {
+            return Ok(());
+        };
+        let max_len = u64::from(u32::MAX.saturating_sub(addr32)).saturating_add(1);
+        let clamped_len = u32::try_from(len.get().min(max_len)).unwrap_or(u32::MAX);
+        // SAFETY: `handle` is exclusively owned by `&mut self`.
+        let status = unsafe { (self.vtable.invalidate_cache_range)(handle, addr32, clamped_len) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure(InternalFaultKind::BackendError);
+            return Err(CpuControlError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        Ok(())
+    }
+
+    /// Invalidates all cached A32 translations.
+    pub fn clear_cache_core(&mut self) -> Result<(), CpuControlError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() || self.fatal_fault.is_some() {
+            self.record_control_failure(InternalFaultKind::InvalidState);
+            return Err(CpuControlError::InvalidState);
+        }
+        // SAFETY: `handle` is exclusively owned by `&mut self`.
+        let status = unsafe { (self.vtable.clear_cache)(handle) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure(InternalFaultKind::BackendError);
+            return Err(CpuControlError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        Ok(())
+    }
+
+    /// Disarms both the environment exclusive monitor and the local A32 exclusive state.
+    pub fn clear_exclusive_state_core(&mut self, env: &mut E) -> Result<(), CpuControlError> {
+        let handle = self.wake_state.raw_handle();
+        if handle.is_null() || self.fatal_fault.is_some() {
+            self.record_control_failure(InternalFaultKind::InvalidState);
+            return Err(CpuControlError::InvalidState);
+        }
+        env.clear_exclusive();
+        // SAFETY: `handle` is exclusively owned by `&mut self`.
+        let status = unsafe { (self.vtable.clear_exclusive_state)(handle) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure(InternalFaultKind::BackendError);
+            return Err(CpuControlError::BackendFailure {
+                code: status_to_i32(status),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<E: CpuEnv> Drop for DynarmicA32<E> {
+    fn drop(&mut self) {
+        self.wake_state.close_and_destroy();
+    }
+}
+
+impl<E: CpuEnv> fmt::Debug for DynarmicA32<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynarmicA32")
+            .field("wake_state", &self.wake_state)
+            .field("interrupt_controller", &self.interrupt_controller)
+            .field("fatal_fault", &self.fatal_fault)
+            .field("state_op_failures", &self.state_op_failures())
+            .field("control_op_failures", &self.control_op_failures())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{
+        CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_HOOK_ISB, DEFAULT_CODE_CACHE_SIZE,
+        DynarmicImageKind, VIBERDEN_DYNARMIC_ABI_VERSION, VIBERDEN_STATUS_INVALID_ARGUMENT,
+        VIBERDEN_STATUS_SIZE_MISMATCH,
+    };
+    use crate::library::ImageRegistry;
+    use crate::{base_library_path, smoke_library_path};
+    use viberden_types::cpu::{
+        CpuMemoryFault, DataCacheOp, InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
+    };
+
+    struct DummyA32Env;
+
+    impl CpuEnv for DummyA32Env {
+        fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u8(&mut self, addr: GuestVAddr, _v: u8) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u16(&mut self, addr: GuestVAddr, _v: u16) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u32(&mut self, addr: GuestVAddr, _v: u32) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u64(&mut self, addr: GuestVAddr, _v: u64) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u128(&mut self, addr: GuestVAddr, _v: u128) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            self.read_u8(addr)
+        }
+        fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            self.read_u16(addr)
+        }
+        fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.read_u32(addr)
+        }
+        fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            self.read_u64(addr)
+        }
+        fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            self.read_u128(addr)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            addr: GuestVAddr,
+            _v: u8,
+            _e: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u8(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            addr: GuestVAddr,
+            _v: u16,
+            _e: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u16(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            addr: GuestVAddr,
+            _v: u32,
+            _e: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u32(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            addr: GuestVAddr,
+            _v: u64,
+            _e: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u64(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            addr: GuestVAddr,
+            _v: u128,
+            _e: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u128(addr, 0).map(|()| false)
+        }
+        fn clear_exclusive(&mut self) {}
+        fn is_read_only_memory(&self, _addr: GuestVAddr) -> bool {
+            false
+        }
+        fn data_cache_op(
+            &mut self,
+            _op: DataCacheOp,
+            _va: GuestVAddr,
+        ) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _va: GuestVAddr) {}
+        fn add_ticks(&mut self, _ticks: u64) {}
+        fn ticks_remaining(&self) -> u64 {
+            100
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+    }
+
+    fn base_a32_config(monitor: &ExclusiveMonitor) -> ViberdenCpuConfig {
+        ViberdenCpuConfig {
+            abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
+            struct_size: 80,
+            cntfrq_el0: 19_200_000,
+            address_space_bits: 32,
+            fastmem_address_space_bits: 0,
+            code_cache_size: DEFAULT_CODE_CACHE_SIZE,
+            processor_id: 0,
+            processor_count: 1,
+            exclusive_monitor: monitor.raw_ptr(),
+            fastmem_arena_ptr: ptr::null_mut(),
+            fastmem_arena_size: 0,
+            cpu_jit_off_mask: 0,
+            host_feature_mask: 0,
+            enable_cycle_counting: 1,
+            check_halt_on_memory_access: 1,
+            detect_misaligned_vaddr: 0,
+            fastmem_fault_site_mode: 0,
+            config_flags: CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD | CONFIG_FLAG_HOOK_ISB,
+        }
+    }
+
+    #[test]
+    fn a32_create_validates_normative_initial_context_and_rejects_bad_size_or_cpsr() {
+        let reg = ImageRegistry::new();
+        let image = reg
+            .load_from_path(DynarmicImageKind::Base, base_library_path())
+            .expect("load base library");
+        assert!(image.supports_a32());
+        let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+        let cfg = base_a32_config(&monitor);
+
+        // Size mismatch on raw a32_create must fail closed with VIBERDEN_STATUS_SIZE_MISMATCH.
+        let vtable = *image.a32_vtable().expect("a32 vtable");
+        let cbs = build_callbacks::<DummyA32Env>();
+        let mut raw = ptr::null_mut();
+        // SAFETY: Valid pointers, deliberately passing wrong context_a32_size.
+        let st = unsafe { (vtable.create)(&raw const cfg, &raw const cbs, 340, &raw mut raw) };
+        assert_eq!(st, VIBERDEN_STATUS_SIZE_MISMATCH);
+        assert!(raw.is_null());
+
+        let mut core =
+            DynarmicA32::<DummyA32Env>::new(image, &monitor, &cfg, CoreExecutionMode::Exact)
+                .expect("create DynarmicA32");
+
+        // #245 [B2]: normative initial state immediately after create.
+        let initial = core.context_raw().expect("initial get_context");
+        assert_eq!(initial, ViberdenCpuContextA32::default());
+        assert_eq!(initial.r, [0; 16]);
+        assert_eq!(initial.ext_regs, [0; 64]);
+        assert_eq!(initial.cpsr, 0x0000_0010);
+        assert_eq!(initial.fpscr, 0);
+        assert_eq!(initial.tpidr_urw, 0);
+        assert_eq!(initial.tpidr_uro, 0);
+        assert_eq!(initial.reserved, 0);
+
+        // Non-zero _reserved and non-User CPSR rejected fail-closed.
+        let mut bad_res = initial;
+        bad_res.reserved = 1;
+        assert_eq!(
+            core.set_context_raw(&bad_res),
+            Err(CpuStateError::BackendFailure {
+                code: status_to_i32(VIBERDEN_STATUS_INVALID_ARGUMENT),
+            })
+        );
+        let mut bad_mode = initial;
+        bad_mode.cpsr = 0x0000_0013; // Supervisor mode forbidden
+        assert_eq!(
+            core.set_context_raw(&bad_mode),
+            Err(CpuStateError::BackendFailure {
+                code: status_to_i32(VIBERDEN_STATUS_INVALID_ARGUMENT),
+            })
+        );
+        let mut bad_jazelle = initial;
+        bad_jazelle.cpsr = 0x0100_0010; // Jazelle bit forbidden
+        assert_eq!(
+            core.set_context_raw(&bad_jazelle),
+            Err(CpuStateError::BackendFailure {
+                code: status_to_i32(VIBERDEN_STATUS_INVALID_ARGUMENT),
+            })
+        );
+
+        // Smoke library does not advertise A32 -> fail closed with A32NotSupported.
+        let smoke_reg = ImageRegistry::new();
+        let smoke_img = smoke_reg
+            .load_from_path(DynarmicImageKind::Base, smoke_library_path())
+            .expect("load smoke");
+        assert!(!smoke_img.supports_a32());
+        let smoke_mon = ExclusiveMonitor::new(smoke_img.clone(), 1).expect("smoke monitor");
+        let smoke_cfg = base_a32_config(&smoke_mon);
+        let err = DynarmicA32::<DummyA32Env>::new(
+            smoke_img,
+            &smoke_mon,
+            &smoke_cfg,
+            CoreExecutionMode::Exact,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DynarmicCoreError::A32NotSupported {
+                image: DynarmicImageKind::Base,
+            }
+        );
+    }
+}

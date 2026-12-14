@@ -3,6 +3,7 @@
 //! Isolates all raw FFI interactions with `dynarmic-base` / `dynarmic-fast` behind typed,
 //! fail-closed Rust contracts from `viberden_types::cpu`.
 
+pub mod a32;
 pub mod abi;
 pub mod convert;
 pub mod library;
@@ -29,12 +30,15 @@ use viberden_types::cpu::{
     InterruptWake,
 };
 
+pub use a32::DynarmicA32;
 pub use abi::{
-    AbiValidationError, CoreExecutionMode, DynarmicBackendArch, DynarmicImageKind,
-    FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, ViberdenCpuContext,
-    ViberdenDynarmicAbiInfo, ViberdenDynarmicCallbacks, ViberdenDynarmicHandle,
-    ViberdenDynarmicVtable, ViberdenExclusiveMonitorHandle, ViberdenHaltInfo,
-    ViberdenMemoryFaultOut, validate_abi_info, validate_callbacks, validate_cpu_config,
+    ABI_FLAG_SUPPORTS_A32, AbiValidationError, CoreExecutionMode, DynarmicBackendArch,
+    DynarmicImageKind, FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
+    ViberdenCpuContext, ViberdenCpuContextA32, ViberdenDynarmicA32Handle,
+    ViberdenDynarmicA32Vtable, ViberdenDynarmicAbiInfo, ViberdenDynarmicCallbacks,
+    ViberdenDynarmicHandle, ViberdenDynarmicVtable, ViberdenExclusiveMonitorHandle,
+    ViberdenHaltInfo, ViberdenMemoryFaultOut, validate_abi_info, validate_callbacks,
+    validate_cpu_config,
 };
 pub use convert::{
     AbiConversionError, RawHaltEvent, data_cache_op_from_raw, data_cache_op_to_raw, halt_priority,
@@ -181,6 +185,11 @@ pub enum DynarmicCoreError {
     },
     /// `viberden_dynarmic_create` returned `OK` with a null core handle.
     NullHandle,
+    /// Loaded Dynarmic image does not advertise `VIBERDEN_ABI_FLAG_SUPPORTS_A32`.
+    A32NotSupported {
+        /// Variant of the loaded image that lacks A32 support.
+        image: DynarmicImageKind,
+    },
 }
 
 impl fmt::Display for DynarmicCoreError {
@@ -204,6 +213,9 @@ impl fmt::Display for DynarmicCoreError {
                 write!(f, "viberden_dynarmic_create failed (status={status})")
             }
             Self::NullHandle => f.write_str("viberden_dynarmic_create returned null handle"),
+            Self::A32NotSupported { image } => {
+                write!(f, "Dynarmic image ({image}) does not support A32")
+            }
         }
     }
 }

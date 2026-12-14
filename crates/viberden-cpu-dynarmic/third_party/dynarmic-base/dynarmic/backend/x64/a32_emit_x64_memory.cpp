@@ -169,8 +169,10 @@ void A32EmitX64::EmitA32WriteMemory64(A32EmitContext& ctx, IR::Inst* inst) {
     EmitMemoryWrite<64, &A32::UserCallbacks::MemoryWrite>(ctx, inst);
 }
 
-void A32EmitX64::EmitA32ClearExclusive(A32EmitContext&, IR::Inst*) {
+void A32EmitX64::EmitA32ClearExclusive(A32EmitContext& ctx, IR::Inst*) {
     code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A32JitState, exclusive_state)], u8(0));
+    ctx.reg_alloc.HostCall(code, nullptr);
+    Devirtualize<&A32::UserCallbacks::MemoryClearExclusive>(conf.callbacks).EmitCall(code);
 }
 
 void A32EmitX64::EmitA32ExclusiveReadMemory8(A32EmitContext& ctx, IR::Inst* inst) {

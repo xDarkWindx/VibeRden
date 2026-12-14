@@ -8,10 +8,14 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    AbiInfoFn, CoreClearCacheFn, CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn,
+    AbiInfoFn, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn, CoreA32ClearHaltFn,
+    CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn, CoreA32HaltExecutionFn,
+    CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn, CoreA32SetTpidruroFn,
+    CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn,
     CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn,
     CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn, MonitorClearFn, MonitorClearProcessorFn,
-    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicVtable,
+    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
+    ViberdenDynarmicVtable,
 };
 use crate::library::DynarmicLoadError;
 
@@ -55,6 +59,19 @@ const SYM_SET_TPIDRRO_EL0: &CStr = c"viberden_dynarmic_set_tpidrro_el0";
 const SYM_INVALIDATE_CACHE_RANGE: &CStr = c"viberden_dynarmic_invalidate_cache_range";
 const SYM_CLEAR_CACHE: &CStr = c"viberden_dynarmic_clear_cache";
 const SYM_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_clear_exclusive_state";
+
+const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
+const SYM_A32_DESTROY: &CStr = c"viberden_dynarmic_a32_destroy";
+const SYM_A32_RUN: &CStr = c"viberden_dynarmic_a32_run";
+const SYM_A32_STEP: &CStr = c"viberden_dynarmic_a32_step";
+const SYM_A32_HALT_EXECUTION: &CStr = c"viberden_dynarmic_a32_halt_execution";
+const SYM_A32_CLEAR_HALT: &CStr = c"viberden_dynarmic_a32_clear_halt";
+const SYM_A32_GET_CONTEXT: &CStr = c"viberden_dynarmic_a32_get_context";
+const SYM_A32_SET_CONTEXT: &CStr = c"viberden_dynarmic_a32_set_context";
+const SYM_A32_SET_TPIDRURO: &CStr = c"viberden_dynarmic_a32_set_tpidruro";
+const SYM_A32_INVALIDATE_CACHE_RANGE: &CStr = c"viberden_dynarmic_a32_invalidate_cache_range";
+const SYM_A32_CLEAR_CACHE: &CStr = c"viberden_dynarmic_a32_clear_cache";
+const SYM_A32_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_a32_clear_exclusive_state";
 
 /// Normative list of the 18 mandatory C ABI v1 symbols exported by `dynarmic-base` /
 /// `dynarmic-fast` (matching `include/viberden_dynarmic_v1.h:274-305`).
@@ -211,6 +228,60 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
     })
 }
 
+/// Resolves all 12 additive A32 C ABI v1 symbols in deterministic order, failing closed on the
+/// first missing or null symbol.
+///
+/// # Safety
+/// Every symbol returned by `resolver` must match the corresponding `extern "C"` signature in
+/// `include/viberden_dynarmic_v1.h`.
+pub(crate) unsafe fn resolve_a32_vtable<R: SymbolResolver>(
+    resolver: &R,
+) -> Result<ViberdenDynarmicA32Vtable, DynarmicLoadError> {
+    // SAFETY: Each symbol name matches the exact `extern "C"` function pointer typedef in `abi.rs`.
+    let create: CoreA32CreateFn = unsafe { resolve_typed(resolver, SYM_A32_CREATE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_destroy`.
+    let destroy: CoreA32DestroyFn = unsafe { resolve_typed(resolver, SYM_A32_DESTROY) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_run`.
+    let run: CoreA32RunFn = unsafe { resolve_typed(resolver, SYM_A32_RUN) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_step`.
+    let step: CoreA32StepFn = unsafe { resolve_typed(resolver, SYM_A32_STEP) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_halt_execution`.
+    let halt_execution: CoreA32HaltExecutionFn =
+        unsafe { resolve_typed(resolver, SYM_A32_HALT_EXECUTION) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_clear_halt`.
+    let clear_halt: CoreA32ClearHaltFn = unsafe { resolve_typed(resolver, SYM_A32_CLEAR_HALT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_get_context`.
+    let get_context: CoreA32GetContextFn = unsafe { resolve_typed(resolver, SYM_A32_GET_CONTEXT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_set_context`.
+    let set_context: CoreA32SetContextFn = unsafe { resolve_typed(resolver, SYM_A32_SET_CONTEXT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_set_tpidruro`.
+    let set_tpidruro: CoreA32SetTpidruroFn =
+        unsafe { resolve_typed(resolver, SYM_A32_SET_TPIDRURO) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_invalidate_cache_range`.
+    let invalidate_cache_range: CoreA32InvalidateCacheRangeFn =
+        unsafe { resolve_typed(resolver, SYM_A32_INVALIDATE_CACHE_RANGE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_clear_cache`.
+    let clear_cache: CoreA32ClearCacheFn = unsafe { resolve_typed(resolver, SYM_A32_CLEAR_CACHE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_a32_clear_exclusive_state`.
+    let clear_exclusive_state: CoreA32ClearExclusiveStateFn =
+        unsafe { resolve_typed(resolver, SYM_A32_CLEAR_EXCLUSIVE_STATE) }?;
+
+    Ok(ViberdenDynarmicA32Vtable {
+        create,
+        destroy,
+        run,
+        step,
+        halt_execution,
+        clear_halt,
+        get_context,
+        set_context,
+        set_tpidruro,
+        invalidate_cache_range,
+        clear_cache,
+        clear_exclusive_state,
+    })
+}
+
 /// Validates `path`, opens the shared library via the OS loader, and resolves all 18 C ABI v1
 /// symbols. If symbol resolution fails, the handle drops immediately and unloads the library.
 pub(crate) fn open_and_resolve(
@@ -352,5 +423,69 @@ mod tests {
         let before = library_close_failures();
         record_library_close_failure();
         assert_eq!(library_close_failures(), before.saturating_add(1));
+    }
+
+    const REQUIRED_A32_ABI_SYMBOLS: [&CStr; 12] = [
+        SYM_A32_CREATE,
+        SYM_A32_DESTROY,
+        SYM_A32_RUN,
+        SYM_A32_STEP,
+        SYM_A32_HALT_EXECUTION,
+        SYM_A32_CLEAR_HALT,
+        SYM_A32_GET_CONTEXT,
+        SYM_A32_SET_CONTEXT,
+        SYM_A32_SET_TPIDRURO,
+        SYM_A32_INVALIDATE_CACHE_RANGE,
+        SYM_A32_CLEAR_CACHE,
+        SYM_A32_CLEAR_EXCLUSIVE_STATE,
+    ];
+
+    #[test]
+    fn resolve_a32_vtable_succeeds_and_fails_closed_when_any_symbol_missing() {
+        let mut symbols = HashMap::new();
+        for (idx, sym) in REQUIRED_A32_ABI_SYMBOLS.iter().enumerate() {
+            let addr = 0x2000_usize.saturating_add(idx.saturating_mul(0x10));
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(addr)).unwrap();
+            symbols.insert(sym.to_str().unwrap(), ptr);
+        }
+        let resolver = FakeResolver {
+            symbols: symbols.clone(),
+        };
+        // SAFETY: Test only inspects resolved function pointer addresses without calling them.
+        let vt = unsafe { resolve_a32_vtable(&resolver) }.unwrap();
+        let addrs: [usize; 12] = [
+            vt.create as usize,
+            vt.destroy as usize,
+            vt.run as usize,
+            vt.step as usize,
+            vt.halt_execution as usize,
+            vt.clear_halt as usize,
+            vt.get_context as usize,
+            vt.set_context as usize,
+            vt.set_tpidruro as usize,
+            vt.invalidate_cache_range as usize,
+            vt.clear_cache as usize,
+            vt.clear_exclusive_state as usize,
+        ];
+        for (idx, addr) in addrs.iter().enumerate() {
+            assert_eq!(*addr, 0x2000_usize.saturating_add(idx.saturating_mul(0x10)));
+        }
+
+        for sym in REQUIRED_A32_ABI_SYMBOLS {
+            let name = sym.to_str().unwrap();
+            let mut incomplete = FakeResolver {
+                symbols: symbols.clone(),
+            };
+            incomplete.symbols.remove(name);
+            // SAFETY: Test never calls resolved pointers.
+            let err = unsafe { resolve_a32_vtable(&incomplete) }.unwrap_err();
+            assert_eq!(
+                err,
+                DynarmicLoadError::MissingSymbol {
+                    symbol: name,
+                    detail: String::from("missing in fake resolver"),
+                }
+            );
+        }
     }
 }

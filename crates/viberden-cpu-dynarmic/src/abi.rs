@@ -149,6 +149,11 @@ pub const CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS: u32 = 0x0000_0100;
 /// Bitmask of all known `ViberdenCpuConfig::config_flags` bits (`0..=8`).
 pub const CONFIG_FLAGS_ALL_KNOWN: u32 = 0x0000_01FF;
 
+/// `ViberdenDynarmicAbiInfo::flags` bit 0: image exports the 12 additive A32 symbols.
+pub const ABI_FLAG_SUPPORTS_A32: u32 = 0x0000_0001;
+/// Bitmask of all known `ViberdenDynarmicAbiInfo::flags` bits.
+pub const ABI_FLAGS_ALL_KNOWN: u32 = ABI_FLAG_SUPPORTS_A32;
+
 /// Dynamic library variant enforced under `PolicyBoundary::Process`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,6 +269,13 @@ pub struct ViberdenDynarmicHandle {
     _private: [u8; 0],
 }
 
+/// Opaque C handle representing a single `Dynarmic::A32::Jit` instance.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ViberdenDynarmicA32Handle {
+    _private: [u8; 0],
+}
+
 /// Opaque C handle representing a shared `Dynarmic::ExclusiveMonitor` instance.
 #[repr(C)]
 #[derive(Debug)]
@@ -353,6 +365,40 @@ pub struct ViberdenCpuContext {
     pub fpsr: u32,
     /// Explicit zero padding (`!= 0` rejected fail-closed).
     pub reserved: u32,
+}
+
+/// 2b. `ViberdenCpuContextA32` (344 bytes, align 8).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViberdenCpuContextA32 {
+    /// General-purpose registers `R0..R15` (`R13=SP`, `R14=LR`, `R15=PC`).
+    pub r: [u32; 16],
+    /// VFP/NEON extension registers (`S0..S31` / `D0..D31` / `Q0..Q15`).
+    pub ext_regs: [u32; 64],
+    /// Raw 32-bit `CPSR`.
+    pub cpsr: u32,
+    /// Raw 32-bit `FPSCR`.
+    pub fpscr: u32,
+    /// CP15 `TPIDRURW` (`c13, c0, 2`).
+    pub tpidr_urw: u32,
+    /// CP15 `TPIDRURO` (`c13, c0, 3`).
+    pub tpidr_uro: u32,
+    /// Explicit zero padding (`!= 0` rejected fail-closed).
+    pub reserved: u64,
+}
+
+impl Default for ViberdenCpuContextA32 {
+    fn default() -> Self {
+        Self {
+            r: [0; 16],
+            ext_regs: [0; 64],
+            cpsr: 0x0000_0010,
+            fpscr: 0,
+            tpidr_urw: 0,
+            tpidr_uro: 0,
+            reserved: 0,
+        }
+    }
 }
 
 /// 3. `ViberdenMemoryFaultOut` (32 bytes, align 8).
@@ -615,6 +661,16 @@ const _: () = {
     assert!(offset_of!(ViberdenCpuContext, fpsr) == 800);
     assert!(offset_of!(ViberdenCpuContext, reserved) == 804);
 
+    assert!(size_of::<ViberdenCpuContextA32>() == 344);
+    assert!(align_of::<ViberdenCpuContextA32>() == 8);
+    assert!(offset_of!(ViberdenCpuContextA32, r) == 0);
+    assert!(offset_of!(ViberdenCpuContextA32, ext_regs) == 64);
+    assert!(offset_of!(ViberdenCpuContextA32, cpsr) == 320);
+    assert!(offset_of!(ViberdenCpuContextA32, fpscr) == 324);
+    assert!(offset_of!(ViberdenCpuContextA32, tpidr_urw) == 328);
+    assert!(offset_of!(ViberdenCpuContextA32, tpidr_uro) == 332);
+    assert!(offset_of!(ViberdenCpuContextA32, reserved) == 336);
+
     assert!(size_of::<ViberdenMemoryFaultOut>() == 32);
     assert!(align_of::<ViberdenMemoryFaultOut>() == 8);
     assert!(offset_of!(ViberdenMemoryFaultOut, addr) == 0);
@@ -740,6 +796,77 @@ pub type CoreInvalidateCacheRangeFn =
 pub type CoreClearCacheFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle) -> u32;
 /// `viberden_dynarmic_clear_exclusive_state` symbol signature.
 pub type CoreClearExclusiveStateFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle) -> u32;
+
+// Additive A32 C ABI v1 function pointer typedefs (12 symbols).
+/// `viberden_dynarmic_a32_create` symbol signature.
+pub type CoreA32CreateFn = unsafe extern "C" fn(
+    *const ViberdenCpuConfig,
+    *const ViberdenDynarmicCallbacks,
+    usize,
+    *mut *mut ViberdenDynarmicA32Handle,
+) -> u32;
+/// `viberden_dynarmic_a32_destroy` symbol signature.
+pub type CoreA32DestroyFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle);
+/// `viberden_dynarmic_a32_run` symbol signature.
+pub type CoreA32RunFn =
+    unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle, *mut c_void, *mut ViberdenHaltInfo) -> u32;
+/// `viberden_dynarmic_a32_step` symbol signature.
+pub type CoreA32StepFn =
+    unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle, *mut c_void, *mut ViberdenHaltInfo) -> u32;
+/// `viberden_dynarmic_a32_halt_execution` symbol signature.
+pub type CoreA32HaltExecutionFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle) -> u32;
+/// `viberden_dynarmic_a32_clear_halt` symbol signature.
+pub type CoreA32ClearHaltFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle) -> u32;
+/// `viberden_dynarmic_a32_get_context` symbol signature.
+pub type CoreA32GetContextFn = unsafe extern "C" fn(
+    *const ViberdenDynarmicA32Handle,
+    usize,
+    *mut ViberdenCpuContextA32,
+) -> u32;
+/// `viberden_dynarmic_a32_set_context` symbol signature.
+pub type CoreA32SetContextFn = unsafe extern "C" fn(
+    *mut ViberdenDynarmicA32Handle,
+    usize,
+    *const ViberdenCpuContextA32,
+) -> u32;
+/// `viberden_dynarmic_a32_set_tpidruro` symbol signature.
+pub type CoreA32SetTpidruroFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle, u32) -> u32;
+/// `viberden_dynarmic_a32_invalidate_cache_range` symbol signature.
+pub type CoreA32InvalidateCacheRangeFn =
+    unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle, u32, u32) -> u32;
+/// `viberden_dynarmic_a32_clear_cache` symbol signature.
+pub type CoreA32ClearCacheFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle) -> u32;
+/// `viberden_dynarmic_a32_clear_exclusive_state` symbol signature.
+pub type CoreA32ClearExclusiveStateFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32Handle) -> u32;
+
+/// Additive 12-symbol A32 vtable resolved when `ABI_FLAG_SUPPORTS_A32` is advertised.
+#[derive(Debug, Clone, Copy)]
+pub struct ViberdenDynarmicA32Vtable {
+    /// `viberden_dynarmic_a32_create`.
+    pub create: CoreA32CreateFn,
+    /// `viberden_dynarmic_a32_destroy`.
+    pub destroy: CoreA32DestroyFn,
+    /// `viberden_dynarmic_a32_run`.
+    pub run: CoreA32RunFn,
+    /// `viberden_dynarmic_a32_step`.
+    pub step: CoreA32StepFn,
+    /// `viberden_dynarmic_a32_halt_execution`.
+    pub halt_execution: CoreA32HaltExecutionFn,
+    /// `viberden_dynarmic_a32_clear_halt`.
+    pub clear_halt: CoreA32ClearHaltFn,
+    /// `viberden_dynarmic_a32_get_context`.
+    pub get_context: CoreA32GetContextFn,
+    /// `viberden_dynarmic_a32_set_context`.
+    pub set_context: CoreA32SetContextFn,
+    /// `viberden_dynarmic_a32_set_tpidruro`.
+    pub set_tpidruro: CoreA32SetTpidruroFn,
+    /// `viberden_dynarmic_a32_invalidate_cache_range`.
+    pub invalidate_cache_range: CoreA32InvalidateCacheRangeFn,
+    /// `viberden_dynarmic_a32_clear_cache`.
+    pub clear_cache: CoreA32ClearCacheFn,
+    /// `viberden_dynarmic_a32_clear_exclusive_state`.
+    pub clear_exclusive_state: CoreA32ClearExclusiveStateFn,
+}
 
 /// Complete 18-symbol vtable resolved from a `dynarmic-base` or `dynarmic-fast` library.
 #[derive(Debug, Clone, Copy)]
@@ -922,7 +1049,7 @@ pub fn validate_abi_info(
         },
     )?;
 
-    if info.flags != 0 {
+    if (info.flags & !ABI_FLAGS_ALL_KNOWN) != 0 {
         return Err(AbiValidationError::NonZeroReserved { field: "flags" });
     }
     if (info.supported_config_flags & !CONFIG_FLAGS_ALL_KNOWN) != 0 {
@@ -1590,8 +1717,15 @@ mod tests {
             Err(AbiValidationError::UnknownBackendArch { actual: 99 })
         );
 
+        let mut with_a32 = base;
+        with_a32.flags = ABI_FLAG_SUPPORTS_A32;
+        assert_eq!(
+            validate_abi_info(&with_a32, DynarmicImageKind::Base),
+            Ok(DynarmicBackendArch::X86_64)
+        );
+
         let mut bad = base;
-        bad.flags = 1;
+        bad.flags = 2;
         assert_eq!(
             validate_abi_info(&bad, DynarmicImageKind::Base),
             Err(AbiValidationError::NonZeroReserved { field: "flags" })

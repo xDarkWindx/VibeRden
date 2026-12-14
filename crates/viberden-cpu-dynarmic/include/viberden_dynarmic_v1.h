@@ -128,8 +128,13 @@ typedef uint8_t ViberdenFastmemFaultSiteMode;
 #define VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS (1u << 8)
 #define VIBERDEN_CFG_ALL_KNOWN 0x000001FFu
 
+/* ViberdenDynarmicAbiInfo::flags bitmask (offset 36) */
+#define VIBERDEN_ABI_FLAG_SUPPORTS_A32 (1u << 0)
+#define VIBERDEN_ABI_FLAGS_ALL_KNOWN   VIBERDEN_ABI_FLAG_SUPPORTS_A32
+
 /* Opaque handles */
 typedef struct ViberdenDynarmicHandle ViberdenDynarmicHandle;
+typedef struct ViberdenDynarmicA32Handle ViberdenDynarmicA32Handle;
 typedef struct ViberdenExclusiveMonitorHandle ViberdenExclusiveMonitorHandle;
 
 /* 1. ViberdenDynarmicAbiInfo (128 bytes, align 8) */
@@ -173,6 +178,26 @@ typedef struct ViberdenCpuContext {
 VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuContext) == 808, "ViberdenCpuContext size must be 808");
 VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuContext) == 8, "ViberdenCpuContext align must be 8");
 VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContext, _reserved) == 804, "ViberdenCpuContext._reserved offset");
+
+/* 2b. ViberdenCpuContextA32 (344 bytes, align 8) */
+typedef struct ViberdenCpuContextA32 {
+    uint32_t r[16];        /*   0: R0..R15 (R13=SP, R14=LR, R15=PC) */
+    uint32_t ext_regs[64]; /*  64: VFP/NEON S0..S31 / D0..D31 / Q0..Q15 */
+    uint32_t cpsr;         /* 320: raw 32-bit CPSR */
+    uint32_t fpscr;        /* 324: raw 32-bit FPSCR */
+    uint32_t tpidr_urw;    /* 328: CP15 TPIDRURW (c13,c0,2) */
+    uint32_t tpidr_uro;    /* 332: CP15 TPIDRURO (c13,c0,3) */
+    uint64_t _reserved;    /* 336: must be 0 */
+} ViberdenCpuContextA32;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuContextA32) == 344, "ViberdenCpuContextA32 size must be 344");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuContextA32) == 8, "ViberdenCpuContextA32 align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, ext_regs) == 64, "ViberdenCpuContextA32.ext_regs offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, cpsr) == 320, "ViberdenCpuContextA32.cpsr offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, fpscr) == 324, "ViberdenCpuContextA32.fpscr offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, tpidr_urw) == 328, "ViberdenCpuContextA32.tpidr_urw offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, tpidr_uro) == 332, "ViberdenCpuContextA32.tpidr_uro offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContextA32, _reserved) == 336, "ViberdenCpuContextA32._reserved offset");
 
 /* 3. ViberdenMemoryFaultOut (32 bytes, align 8) */
 typedef struct ViberdenMemoryFaultOut {
@@ -303,6 +328,33 @@ uint32_t viberden_dynarmic_invalidate_cache_range(ViberdenDynarmicHandle* handle
                                                   uint64_t size);
 uint32_t viberden_dynarmic_clear_cache(ViberdenDynarmicHandle* handle);
 uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHandle* handle);
+
+/* Additive A32 C ABI v1 functions (12 symbols; present iff VIBERDEN_ABI_FLAG_SUPPORTS_A32) */
+uint32_t viberden_dynarmic_a32_create(const ViberdenCpuConfig* config,
+                                      const ViberdenDynarmicCallbacks* callbacks,
+                                      size_t context_a32_size,
+                                      ViberdenDynarmicA32Handle** out_handle);
+void     viberden_dynarmic_a32_destroy(ViberdenDynarmicA32Handle* handle);
+uint32_t viberden_dynarmic_a32_run(ViberdenDynarmicA32Handle* handle,
+                                   void* call_user_data,
+                                   ViberdenHaltInfo* out_halt);
+uint32_t viberden_dynarmic_a32_step(ViberdenDynarmicA32Handle* handle,
+                                    void* call_user_data,
+                                    ViberdenHaltInfo* out_halt);
+uint32_t viberden_dynarmic_a32_halt_execution(ViberdenDynarmicA32Handle* handle);
+uint32_t viberden_dynarmic_a32_clear_halt(ViberdenDynarmicA32Handle* handle);
+uint32_t viberden_dynarmic_a32_get_context(const ViberdenDynarmicA32Handle* handle,
+                                           size_t context_a32_size,
+                                           ViberdenCpuContextA32* out_ctx);
+uint32_t viberden_dynarmic_a32_set_context(ViberdenDynarmicA32Handle* handle,
+                                           size_t context_a32_size,
+                                           const ViberdenCpuContextA32* ctx);
+uint32_t viberden_dynarmic_a32_set_tpidruro(ViberdenDynarmicA32Handle* handle, uint32_t value);
+uint32_t viberden_dynarmic_a32_invalidate_cache_range(ViberdenDynarmicA32Handle* handle,
+                                                      uint32_t addr,
+                                                      uint32_t size);
+uint32_t viberden_dynarmic_a32_clear_cache(ViberdenDynarmicA32Handle* handle);
+uint32_t viberden_dynarmic_a32_clear_exclusive_state(ViberdenDynarmicA32Handle* handle);
 
 #ifdef __cplusplus
 }

@@ -16,7 +16,10 @@ use std::sync::{Arc, Condvar as StdCondvar, Mutex as StdMutex, PoisonError};
 
 use viberden_types::cpu::{InterruptMask, InterruptWake};
 
-use crate::abi::{CoreDestroyFn, CoreHaltExecutionFn, VIBERDEN_STATUS_OK, ViberdenDynarmicHandle};
+use crate::abi::{
+    CoreA32DestroyFn, CoreA32HaltExecutionFn, CoreDestroyFn, CoreHaltExecutionFn,
+    VIBERDEN_STATUS_OK, ViberdenDynarmicA32Handle, ViberdenDynarmicHandle,
+};
 
 const CLOSING_BIT: u64 = 0x8000_0000_0000_0000;
 const IN_FLIGHT_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
@@ -25,8 +28,9 @@ const LAST_CLOSING_IN_FLIGHT: u64 = 0x8000_0000_0000_0001;
 /// Synchronization primitives abstraction so both production (`StdWakeSync`) and `loom` model
 /// checking (`LoomWakeSync` under `#[cfg(test)]`) execute the exact same state machine (`R6`).
 pub(crate) trait WakeSync {
+    type Handle;
     type AtomicU64: WakeAtomicU64 + Send + Sync;
-    type AtomicHandlePtr: WakeAtomicPtr<ViberdenDynarmicHandle> + Send + Sync;
+    type AtomicHandlePtr: WakeAtomicPtr<Self::Handle> + Send + Sync;
     type WaitGate: WakeWaitGate + Send + Sync;
 }
 
@@ -144,27 +148,42 @@ impl WakeWaitGate for StdWaitGate {
     }
 }
 
+/// Production `std::sync` backend for A32 [`WakeStateCore`].
+pub(crate) struct StdWakeSyncA32;
+
 impl WakeSync for StdWakeSync {
+    type Handle = ViberdenDynarmicHandle;
     type AtomicU64 = StdAtomicU64;
     type AtomicHandlePtr = StdAtomicPtr<ViberdenDynarmicHandle>;
     type WaitGate = StdWaitGate;
 }
 
-/// Lifetime-guarded wake hook shared between `DynarmicA64` and all `CpuInterruptHandle` clones.
+impl WakeSync for StdWakeSyncA32 {
+    type Handle = ViberdenDynarmicA32Handle;
+    type AtomicU64 = StdAtomicU64;
+    type AtomicHandlePtr = StdAtomicPtr<ViberdenDynarmicA32Handle>;
+    type WaitGate = StdWaitGate;
+}
+
+/// Lifetime-guarded wake hook shared between `DynarmicA64`/`DynarmicA32` and all
+/// `CpuInterruptHandle` clones.
 ///
 /// Kept `pub(crate)` so external safe code cannot construct or tear down raw C handles out-of-band
 /// (`[B3]`).
 pub(crate) struct WakeStateCore<S: WakeSync> {
     handle: S::AtomicHandlePtr,
     state: S::AtomicU64,
-    halt_fn: CoreHaltExecutionFn,
-    destroy_fn: CoreDestroyFn,
+    halt_fn: unsafe extern "C" fn(*mut S::Handle) -> u32,
+    destroy_fn: unsafe extern "C" fn(*mut S::Handle),
     drop_wait: S::WaitGate,
     wake_failures: S::AtomicU64,
 }
 
-/// Production wake-state type alias backed by `std::sync`.
+/// Production A64 wake-state type alias backed by `std::sync`.
 pub(crate) type DynarmicWakeState = WakeStateCore<StdWakeSync>;
+
+/// Production A32 wake-state type alias backed by `std::sync`.
+pub(crate) type DynarmicA32WakeState = WakeStateCore<StdWakeSyncA32>;
 
 // SAFETY: `handle` and `state` are atomic, `halt_fn` is thread-safe per C ABI v1 Section 4,
 // and `destroy_fn` is called at most once after all in-flight `halt_fn` calls have drained.
@@ -178,9 +197,9 @@ impl<S: WakeSync> WakeStateCore<S> {
     /// [`Self::close_and_destroy`].
     #[must_use]
     pub(crate) fn new_raw(
-        handle: *mut ViberdenDynarmicHandle,
-        halt_fn: CoreHaltExecutionFn,
-        destroy_fn: CoreDestroyFn,
+        handle: *mut S::Handle,
+        halt_fn: unsafe extern "C" fn(*mut S::Handle) -> u32,
+        destroy_fn: unsafe extern "C" fn(*mut S::Handle),
     ) -> Self {
         Self {
             handle: S::AtomicHandlePtr::new(handle),
@@ -194,9 +213,9 @@ impl<S: WakeSync> WakeStateCore<S> {
 
     /// Loads the raw handle pointer with [`Ordering::Acquire`].
     ///
-    /// Used by the exclusive guest CPU thread owning `DynarmicA64`.
+    /// Used by the exclusive guest CPU thread owning `DynarmicA64`/`DynarmicA32`.
     #[must_use]
-    pub(crate) fn raw_handle(&self) -> *mut ViberdenDynarmicHandle {
+    pub(crate) fn raw_handle(&self) -> *mut S::Handle {
         self.handle.load(Ordering::Acquire)
     }
 
@@ -241,6 +260,19 @@ impl DynarmicWakeState {
         handle: *mut ViberdenDynarmicHandle,
         halt_fn: CoreHaltExecutionFn,
         destroy_fn: CoreDestroyFn,
+    ) -> Arc<Self> {
+        Arc::new(Self::new_raw(handle, halt_fn, destroy_fn))
+    }
+}
+
+impl DynarmicA32WakeState {
+    /// Creates a new `Arc<DynarmicA32WakeState>` guarding `handle` until
+    /// [`Self::close_and_destroy`].
+    #[must_use]
+    pub(crate) fn new(
+        handle: *mut ViberdenDynarmicA32Handle,
+        halt_fn: CoreA32HaltExecutionFn,
+        destroy_fn: CoreA32DestroyFn,
     ) -> Arc<Self> {
         Arc::new(Self::new_raw(handle, halt_fn, destroy_fn))
     }
@@ -594,6 +626,7 @@ mod tests {
     }
 
     impl WakeSync for LoomWakeSync {
+        type Handle = ViberdenDynarmicHandle;
         type AtomicU64 = loom::sync::atomic::AtomicU64;
         type AtomicHandlePtr = loom::sync::atomic::AtomicPtr<ViberdenDynarmicHandle>;
         type WaitGate = LoomWaitGate;

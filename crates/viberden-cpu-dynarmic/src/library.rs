@@ -14,11 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::abi::{
-    AbiValidationError, DynarmicBackendArch, DynarmicImageKind, MAX_PROCESSOR_COUNT,
-    MonitorDestroyFn, VIBERDEN_STATUS_OK, ViberdenDynarmicAbiInfo, ViberdenDynarmicVtable,
-    ViberdenExclusiveMonitorHandle, validate_abi_info,
+    ABI_FLAG_SUPPORTS_A32, AbiValidationError, DynarmicBackendArch, DynarmicImageKind,
+    MAX_PROCESSOR_COUNT, MonitorDestroyFn, VIBERDEN_STATUS_OK, ViberdenDynarmicA32Vtable,
+    ViberdenDynarmicAbiInfo, ViberdenDynarmicVtable, ViberdenExclusiveMonitorHandle,
+    validate_abi_info,
 };
-use crate::os_loader::{OsLibraryHandle, open_and_resolve, validate_library_path};
+use crate::os_loader::{
+    OsLibraryHandle, open_and_resolve, resolve_a32_vtable, validate_library_path,
+};
 
 /// Fail-closed error returned when registering a Dynarmic image or creating an exclusive monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -158,6 +161,7 @@ pub struct LoadedDynarmicImage {
     arch: DynarmicBackendArch,
     abi_info: ViberdenDynarmicAbiInfo,
     vtable: ViberdenDynarmicVtable,
+    a32_vtable: Option<ViberdenDynarmicA32Vtable>,
     #[cfg_attr(
         not(test),
         expect(
@@ -197,6 +201,18 @@ impl LoadedDynarmicImage {
     #[must_use]
     pub(crate) const fn vtable(&self) -> &ViberdenDynarmicVtable {
         &self.vtable
+    }
+
+    /// Returns `true` if this loaded library image exports the 12 additive A32 C ABI symbols.
+    #[must_use]
+    pub const fn supports_a32(&self) -> bool {
+        self.a32_vtable.is_some()
+    }
+
+    /// Returns the resolved 12-symbol additive A32 vtable if supported (crate-internal only).
+    #[must_use]
+    pub(crate) const fn a32_vtable(&self) -> Option<&ViberdenDynarmicA32Vtable> {
+        self.a32_vtable.as_ref()
     }
 
     /// Resolves a `cpu_jit_off` optimization name to its bit index (`0..=63`) via
@@ -331,12 +347,26 @@ impl ImageRegistry {
         }
         let arch =
             validate_abi_info(&abi_info, requested).map_err(DynarmicLoadError::Validation)?;
+        let a32_vtable = if (abi_info.flags & ABI_FLAG_SUPPORTS_A32) != 0 {
+            match backing.as_deref() {
+                Some(handle) => {
+                    // SAFETY: The shared library advertised `VIBERDEN_ABI_FLAG_SUPPORTS_A32` in
+                    // `viberden_dynarmic_abi_info`, guaranteeing the 12 additive A32 symbols match
+                    // `include/viberden_dynarmic_v1.h`.
+                    Some(unsafe { resolve_a32_vtable(handle) }?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let entry = LoadedDynarmicImage {
             image_id: allocate_image_id(),
             kind: requested,
             arch,
             abi_info,
             vtable,
+            a32_vtable,
             backing,
         };
         *guard = Some(RegisteredImage {

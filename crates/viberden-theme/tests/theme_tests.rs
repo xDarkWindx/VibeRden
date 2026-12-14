@@ -531,6 +531,7 @@ fn gui_settings_roundtrip_and_platform_memory_validation() {
         overlay_palette: String::from("magenta"),
         show_overlay: false,
         custom_themes_dir: Some(String::from("D:/Themes")),
+        metadata_dir: Some(String::from("D:/Vibeden/user/config")),
         game_dirs: vec![String::from("D:/Games"), String::from("D:/Homebrew")],
         last_file: Some(String::from("D:/Games/demo.nro")),
         cpu_backend: GuiCpuBackend::VerifyBase,
@@ -937,4 +938,48 @@ fn parser_enforces_variant_option_and_breakpoint_counts() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn library_metadata_parses_ignores_unknown_and_merges_over_fallback() {
+    let scraped = viberden_theme::parse_library_metadata(
+        r#"{
+          "title": "Scraped Title",
+          "description": "An epic adventure.",
+          "developer": "Studio A",
+          "publisher": "Pub A",
+          "genre": "RPG",
+          "releaseDate": "2026-05-12",
+          "players": "1-2",
+          "rating": 0.9,
+          "source": {"title": "igdb", "description": "igdb"},
+          "unknownExtra": 123
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(scraped.title.as_deref(), Some("Scraped Title"));
+    assert_eq!(scraped.description.as_deref(), Some("An epic adventure."));
+    assert_eq!(scraped.developer.as_deref(), Some("Studio A"));
+    assert_eq!(scraped.publisher.as_deref(), Some("Pub A"));
+    assert_eq!(scraped.genre.as_deref(), Some("RPG"));
+    assert_eq!(scraped.release_date.as_deref(), Some("2026-05-12"));
+    assert_eq!(scraped.players.as_deref(), Some("1-2"));
+    assert_eq!(scraped.rating, Some(0.9));
+
+    let manual = viberden_theme::parse_library_metadata(
+        r#"{"title": "Manual Title", "genre": "Action RPG"}"#,
+    )
+    .unwrap();
+    let merged = manual.merge_over(&scraped);
+    assert_eq!(merged.title.as_deref(), Some("Manual Title"));
+    assert_eq!(merged.genre.as_deref(), Some("Action RPG"));
+    assert_eq!(merged.developer.as_deref(), Some("Studio A"));
+    assert_eq!(merged.description.as_deref(), Some("An epic adventure."));
+    assert_eq!(merged.rating, Some(0.9));
+
+    // Reject malformed JSON, non-object root, and oversized input
+    assert!(viberden_theme::parse_library_metadata("{bad").is_err());
+    assert!(viberden_theme::parse_library_metadata("[1,2]").is_err());
+    let huge = " ".repeat(viberden_theme::MAX_METADATA_BYTES + 1);
+    assert!(viberden_theme::parse_library_metadata(&huge).is_err());
 }

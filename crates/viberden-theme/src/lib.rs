@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod color;
 pub mod json;
+pub mod metadata;
 pub mod model;
 pub mod parse;
 mod parse_overlay;
@@ -19,6 +20,7 @@ pub use catalog::{
 };
 pub use color::{ColorError, Rgba};
 pub use json::{JsonError, JsonValue, MAX_JSON_BYTES, MAX_JSON_DEPTH, parse_json};
+pub use metadata::{LibraryMetadata, MAX_METADATA_BYTES, MetadataError, parse_library_metadata};
 pub use model::{
     ActionEmphasis, ActionItem, BackgroundImage, Breakpoint, CollectionView, Density,
     GraphPosition, ImageFit, LayoutNode, LayoutNodeKind, LibraryLayer, MAX_LAYOUT_DEPTH,

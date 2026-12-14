@@ -38,10 +38,10 @@ impl GameKind {
         }
     }
 
-    /// Returns true if Phase 1 `viberden-cli` can execute this format directly.
+    /// Returns true if `viberden-cli run` can execute this format directly (`.nro`, `ExeFS`, `.nsp`).
     #[must_use]
     pub(crate) const fn is_runnable_phase1(self) -> bool {
-        matches!(self, Self::Nro | Self::ExeFs)
+        matches!(self, Self::Nro | Self::ExeFs | Self::Nsp)
     }
 }
 
@@ -339,7 +339,8 @@ mod tests {
         assert_eq!(games[2].title, "Zelda");
         assert_eq!(games[2].kind, GameKind::Nsp);
         assert_eq!(games[2].title_id.as_deref(), Some("0100ABCDEF000000"));
-        assert!(!games[2].kind.is_runnable_phase1());
+        assert!(games[2].kind.is_runnable_phase1());
+        assert!(!GameKind::Xci.is_runnable_phase1());
         assert_eq!(diags.len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }

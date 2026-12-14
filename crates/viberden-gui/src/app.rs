@@ -11,7 +11,7 @@ use viberden_theme::{
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
 use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, PlaylistSort, show_emuamp_view};
-use crate::library::{GameEntry, scan_game_dirs};
+use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
 use crate::runner::{
@@ -142,23 +142,53 @@ impl VibeRdenApp {
             return;
         };
         if !game.kind.is_runnable_phase1() {
-            self.status_banner = Some(String::from(
-                "Arquivos .nsp/.xci requerem extração para ExeFS na Fase 1",
-            ));
+            let msg = String::from(
+                "Arquivos .xci ainda requerem extração para ExeFS ou conversão para .nsp.",
+            );
+            self.runner.push_error_line(&msg);
+            self.status_banner = Some(msg);
+            return;
+        }
+        if game.kind == GameKind::Nsp && !self.validate_prod_keys_for_nsp() {
             return;
         }
         self.status_banner = None;
         self.live_texture = None;
         self.show_console_log = false;
         self.runner
-            .launch(game.title, &game.path, &self.settings, ctx);
+            .launch(&game.title, &game.path, &self.settings, ctx);
+    }
+
+    fn validate_prod_keys_for_nsp(&mut self) -> bool {
+        let valid = self
+            .settings
+            .prod_keys_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+        if !valid {
+            let msg = String::from(
+                "Arquivo prod.keys não configurado ou não encontrado. Configure prod.keys em Ajustes → Emulação para abrir títulos .nsp.",
+            );
+            self.runner.push_error_line(&msg);
+            self.status_banner = Some(msg);
+        }
+        valid
     }
 
     fn open_file_and_run(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Switch Homebrew (.nro)", &["nro"])
+            .add_filter("Switch (.nro / .nsp)", &["nro", "nsp"])
             .pick_file()
         {
+            let is_nsp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+            if is_nsp && !self.validate_prod_keys_for_nsp() {
+                return;
+            }
             let title = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -168,7 +198,7 @@ impl VibeRdenApp {
             self.persist_settings();
             self.live_texture = None;
             self.show_console_log = false;
-            self.runner.launch(title, &path, &self.settings, ctx);
+            self.runner.launch(&title, &path, &self.settings, ctx);
         }
     }
 

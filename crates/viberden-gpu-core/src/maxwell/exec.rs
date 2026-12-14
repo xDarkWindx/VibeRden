@@ -494,6 +494,14 @@ pub fn execute_pitched_copy_signed(
     if copy.line_length_bytes == 0 || copy.line_count == 0 {
         return Ok(());
     }
+    if copy.line_count > 1
+        && (copy.pitch_in.unsigned_abs() < copy.line_length_bytes
+            || copy.pitch_out.unsigned_abs() < copy.line_length_bytes)
+    {
+        return Err(GpuExecError::InvalidSurface(
+            "signed pitched copy pitch magnitude smaller than line_length_bytes",
+        ));
+    }
     let line_len = usize::try_from(copy.line_length_bytes)
         .map_err(|_| GpuExecError::InvalidSurface("line_length exceeds usize"))?;
     if line_len > max_surface_bytes {
@@ -502,6 +510,18 @@ pub fn execute_pitched_copy_signed(
             actual: line_len,
             limit: max_surface_bytes,
         });
+    }
+    let last_line = copy.line_count.wrapping_sub(1);
+    let last_src = offset_signed_va(copy.src_va, copy.pitch_in, last_line)?;
+    let last_dst = offset_signed_va(copy.dst_va, copy.pitch_out, last_line)?;
+    let line_len_u64 = u64::from(copy.line_length_bytes);
+    for va in [copy.src_va, last_src, copy.dst_va, last_dst] {
+        if va.get().checked_add(line_len_u64).is_none() {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va: va,
+                len: ByteLen::new(line_len_u64),
+            });
+        }
     }
     let mut row_buf = vec![0u8; line_len];
     for line in 0..copy.line_count {
@@ -1157,12 +1177,7 @@ impl MaxwellChannelExecutor {
                 let row_len = usize::try_from(row_bytes)
                     .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
                 for line in 0..line_count {
-                    let row_va = offset_signed_va(
-                        va,
-                        i32::try_from(pitch)
-                            .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds i32"))?,
-                        line,
-                    )?;
+                    let row_va = offset_signed_va(va, pitch, line)?;
                     let dst_off = usize::try_from(line)
                         .ok()
                         .and_then(|l| l.checked_mul(row_len))
@@ -1246,12 +1261,7 @@ impl MaxwellChannelExecutor {
                 let row_len = usize::try_from(row_bytes)
                     .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
                 for line in 0..line_count {
-                    let row_va = offset_signed_va(
-                        va,
-                        i32::try_from(pitch)
-                            .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds i32"))?,
-                        line,
-                    )?;
+                    let row_va = offset_signed_va(va, pitch, line)?;
                     let src_off = usize::try_from(line)
                         .ok()
                         .and_then(|l| l.checked_mul(row_len))
@@ -5397,6 +5407,692 @@ mod tests {
         assert!(matches!(
             bus.resolve_backing_ranges(GpuVAddr::new(u64::MAX), 1, &mut out),
             Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+    }
+
+    #[test]
+    fn execute_pitched_copy_signed_validates_pitch_magnitude_and_underflow() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x10_0000u64;
+        let dst_va = 0x20_0000u64;
+        bus.map_region(src_va, 0x100);
+        bus.map_region(dst_va, 0x100);
+        bus.write_gpu(GpuVAddr::new(src_va), &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+
+        // line_count == 1 permits pitch == 0 (< line_length_bytes).
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: 0,
+                pitch_out: 0,
+                line_length_bytes: 4,
+                line_count: 1,
+            },
+            64,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4), vec![1, 2, 3, 4]);
+
+        // Exact boundary |pitch_in| == line_length_bytes (-4) and |pitch_out| == line_length_bytes (-4).
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va + 4),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: -4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            64,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 8), vec![5, 6, 7, 8, 1, 2, 3, 4]);
+
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va),
+                dst_va: GpuVAddr::new(dst_va + 4),
+                pitch_in: 4,
+                pitch_out: -4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            64,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 8), vec![5, 6, 7, 8, 1, 2, 3, 4]);
+
+        // Undersized |pitch_in| or |pitch_out| (< line_length_bytes) when line_count > 1 fails closed.
+        assert!(matches!(
+            execute_pitched_copy_signed(
+                &mut bus,
+                SignedPitchedCopy {
+                    src_va: GpuVAddr::new(src_va + 4),
+                    dst_va: GpuVAddr::new(dst_va),
+                    pitch_in: -3,
+                    pitch_out: 4,
+                    line_length_bytes: 4,
+                    line_count: 2,
+                },
+                64,
+            ),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+        assert!(matches!(
+            execute_pitched_copy_signed(
+                &mut bus,
+                SignedPitchedCopy {
+                    src_va: GpuVAddr::new(src_va),
+                    dst_va: GpuVAddr::new(dst_va + 4),
+                    pitch_in: 4,
+                    pitch_out: -3,
+                    line_length_bytes: 4,
+                    line_count: 2,
+                },
+                64,
+            ),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+
+        // Map low page 0..0x100 so line=0 would succeed if pre-validation were absent.
+        bus.map_region(0, 0x100);
+        bus.write_gpu(GpuVAddr::new(0), &[0x77; 16]).unwrap();
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0xEE; 16]).unwrap();
+
+        // Exact boundary va == (line_count - 1) * |pitch| succeeds (kills last_line+1 mutants).
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(4),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: -4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            64,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 8), vec![0x77; 8]);
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0xEE; 16]).unwrap();
+
+        // Negative pitch src_va underflow fails atomically before any write to dst.
+        assert!(matches!(
+            execute_pitched_copy_signed(
+                &mut bus,
+                SignedPitchedCopy {
+                    src_va: GpuVAddr::new(2),
+                    dst_va: GpuVAddr::new(dst_va),
+                    pitch_in: -4,
+                    pitch_out: 4,
+                    line_length_bytes: 4,
+                    line_count: 2,
+                },
+                64,
+            ),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert_eq!(bus.read_vec(dst_va, 16), vec![0xEE; 16]);
+
+        // Negative pitch dst_va underflow fails atomically before any write to low page.
+        assert!(matches!(
+            execute_pitched_copy_signed(
+                &mut bus,
+                SignedPitchedCopy {
+                    src_va: GpuVAddr::new(src_va),
+                    dst_va: GpuVAddr::new(2),
+                    pitch_in: 4,
+                    pitch_out: -4,
+                    line_length_bytes: 4,
+                    line_count: 2,
+                },
+                64,
+            ),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert_eq!(bus.read_vec(0, 16), vec![0x77; 16]);
+    }
+
+    #[test]
+    fn execute_pitched_copy_signed_prevalidates_row_end_overflow_before_io() {
+        struct CountingBus {
+            io_calls: usize,
+        }
+        impl GpuMemoryBus for CountingBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.io_calls += 1;
+                Ok(())
+            }
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                self.io_calls += 1;
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+        }
+        // Row-end u64 overflow on src_va, last_src, dst_va, or last_dst fails before any bus I/O.
+        for bad in [
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(u64::MAX - 2),
+                dst_va: GpuVAddr::new(0x1000),
+                pitch_in: -4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(u64::MAX - 6),
+                dst_va: GpuVAddr::new(0x1000),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(0x1000),
+                dst_va: GpuVAddr::new(u64::MAX - 2),
+                pitch_in: 4,
+                pitch_out: -4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(0x1000),
+                dst_va: GpuVAddr::new(u64::MAX - 6),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+        ] {
+            let mut cbus = CountingBus { io_calls: 0 };
+            assert!(matches!(
+                execute_pitched_copy_signed(&mut cbus, bad, 64),
+                Err(GpuExecError::UnmappedGpuVa { .. })
+            ));
+            assert_eq!(cbus.io_calls, 0);
+        }
+    }
+
+    #[test]
+    fn dma_gpfifo_clear_with_negative_pitch_out_preserves_padding() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        let dst_va = 0x20_0000u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(dst_va, 0x100);
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0xAA; 20]).unwrap();
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        // CONST_A (4) x 1 component of 4 bytes => 4 B/row, 3 rows, pitch_out = -8 from dst_va + 16.
+        let remap_const_a = 4 | (6 << 4) | (6 << 8) | (6 << 12) | (3 << 16);
+        let launch_clear_2d = 2 | (1 << 8) | (1 << 9) | (1 << 10);
+        let mut w = Vec::new();
+        push_one(
+            &mut w,
+            4,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellDma as u32,
+        );
+        for &(m, v) in &[
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, (dst_va + 16) as u32),
+            (
+                dma_reg::PITCH_OUT,
+                u32::from_le_bytes((-8_i32).to_le_bytes()),
+            ),
+            (dma_reg::LINE_LENGTH_IN, 1),
+            (dma_reg::LINE_COUNT, 3),
+            (dma_reg::REMAP_CONST_A, 0x1122_3344),
+            (dma_reg::REMAP_COMPONENTS, remap_const_a),
+            (dma_reg::LAUNCH_DMA, launch_clear_2d),
+        ] {
+            push_one(&mut w, 4, m, v);
+        }
+        bus.write_words(pb_va, &w);
+        exec.submit_gpfifo(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+        )
+        .unwrap();
+
+        let fill = 0x1122_3344u32.to_le_bytes();
+        let expected: Vec<u8> = [fill, [0xAA; 4], fill, [0xAA; 4], fill].concat();
+        assert_eq!(bus.read_vec(dst_va, 20), expected);
+    }
+
+    #[test]
+    fn dma_gpfifo_reversed_pitch_roundtrip_p2p_p2bl_bl2p() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        let linear_va = 0x20_0000u64;
+        let flipped_va = 0x21_0000u64;
+        let tiled_va = 0x22_0000u64;
+        for va in [pb_va, linear_va, flipped_va, tiled_va] {
+            bus.map_region(va, 0x1000);
+        }
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let pad = 0xAAu8;
+        let linear = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let flipped = [9u8, 10, 11, 12, pad, pad, 5, 6, 7, 8, pad, pad, 1, 2, 3, 4];
+        let mut seq = 1u64;
+
+        let submit_dma = |exec: &mut MaxwellChannelExecutor,
+                          bus: &mut MockGpuBus,
+                          seq: &mut u64,
+                          regs: &[(u16, u32)]|
+         -> Result<SubmitStats, GpuExecError> {
+            let mut w = Vec::new();
+            push_one(
+                &mut w,
+                4,
+                puller_method::SET_OBJECT,
+                MaxwellEngineClass::MaxwellDma as u32,
+            );
+            for &(m, v) in regs {
+                push_one(&mut w, 4, m, v);
+            }
+            bus.write_words(pb_va, &w);
+            let s = WorkSeq::new(*seq);
+            *seq += 1;
+            exec.submit_gpfifo(s, &[make_gpfifo_entry(pb_va, w.len())], bus)
+        };
+
+        // 1. PitchToPitch: positive src -> negative dst (pitch_out = -6), preserving padding bytes.
+        bus.write_gpu(GpuVAddr::new(linear_va), &linear).unwrap();
+        bus.write_gpu(GpuVAddr::new(flipped_va), &[pad; 16])
+            .unwrap();
+        let launch_p2p = 2 | (1 << 7) | (1 << 8) | (1 << 9);
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_HIGH, 0),
+                (dma_reg::OFFSET_IN_LOW, linear_va as u32),
+                (dma_reg::OFFSET_OUT_HIGH, 0),
+                (dma_reg::OFFSET_OUT_LOW, (flipped_va + 12) as u32),
+                (dma_reg::PITCH_IN, 4),
+                (
+                    dma_reg::PITCH_OUT,
+                    u32::from_le_bytes((-6_i32).to_le_bytes()),
+                ),
+                (dma_reg::LINE_LENGTH_IN, 4),
+                (dma_reg::LINE_COUNT, 3),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(flipped_va, 16), flipped);
+
+        // 2. PitchToPitch: negative src (pitch_in = -6) -> positive dst (unflips back to linear).
+        bus.write_gpu(GpuVAddr::new(linear_va), &[0; 12]).unwrap();
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_LOW, (flipped_va + 12) as u32),
+                (dma_reg::OFFSET_OUT_LOW, linear_va as u32),
+                (
+                    dma_reg::PITCH_IN,
+                    u32::from_le_bytes((-6_i32).to_le_bytes()),
+                ),
+                (dma_reg::PITCH_OUT, 4),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(linear_va, 12), linear);
+
+        // 3. PitchToBlockLinear: negative pitch_in = -6 from flipped -> tiled surface.
+        let launch_p2bl = 2 | (1 << 7) | (1 << 9);
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_LOW, (flipped_va + 12) as u32),
+                (dma_reg::OFFSET_OUT_LOW, tiled_va as u32),
+                (
+                    dma_reg::PITCH_IN,
+                    u32::from_le_bytes((-6_i32).to_le_bytes()),
+                ),
+                (dma_reg::DST_BLOCK_SIZE, 0),
+                (dma_reg::DST_WIDTH, 4),
+                (dma_reg::DST_HEIGHT, 3),
+                (dma_reg::DST_DEPTH, 1),
+                (dma_reg::DST_LAYER, 0),
+                (dma_reg::DST_ORIGIN, 0),
+                (dma_reg::LAUNCH_DMA, launch_p2bl),
+            ],
+        )
+        .unwrap();
+
+        // Read back BlockLinearToPitch with positive pitch_out = 4 -> exact unflipped linear.
+        bus.write_gpu(GpuVAddr::new(linear_va), &[0; 12]).unwrap();
+        let launch_bl2p = 2 | (1 << 8) | (1 << 9);
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_LOW, tiled_va as u32),
+                (dma_reg::OFFSET_OUT_LOW, linear_va as u32),
+                (dma_reg::PITCH_OUT, 4),
+                (dma_reg::SRC_BLOCK_SIZE, 0),
+                (dma_reg::SRC_WIDTH, 4),
+                (dma_reg::SRC_HEIGHT, 3),
+                (dma_reg::SRC_DEPTH, 1),
+                (dma_reg::SRC_LAYER, 0),
+                (dma_reg::SRC_ORIGIN, 0),
+                (dma_reg::LAUNCH_DMA, launch_bl2p),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(linear_va, 12), linear);
+
+        // 4. BlockLinearToPitch: negative pitch_out = -6 -> exact flipped buffer with padding intact.
+        bus.write_gpu(GpuVAddr::new(flipped_va), &[pad; 16])
+            .unwrap();
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_LOW, tiled_va as u32),
+                (dma_reg::OFFSET_OUT_LOW, (flipped_va + 12) as u32),
+                (
+                    dma_reg::PITCH_OUT,
+                    u32::from_le_bytes((-6_i32).to_le_bytes()),
+                ),
+                (dma_reg::LAUNCH_DMA, launch_bl2p),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(flipped_va, 16), flipped);
+    }
+
+    #[test]
+    fn dma_gpfifo_negative_pitch_fail_closed_underflow_and_undersized() {
+        use super::MaxwellFrontError;
+
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        bus.map_region(pb_va, 0x1000);
+        let launch_p2p = 2 | (1 << 7) | (1 << 8) | (1 << 9);
+
+        let mut run_case = |regs: &[(u16, u32)]| -> Result<SubmitStats, GpuExecError> {
+            let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+            let mut w = Vec::new();
+            push_one(
+                &mut w,
+                4,
+                puller_method::SET_OBJECT,
+                MaxwellEngineClass::MaxwellDma as u32,
+            );
+            for &(m, v) in regs {
+                push_one(&mut w, 4, m, v);
+            }
+            bus.write_words(pb_va, &w);
+            exec.submit_gpfifo(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+            )
+        };
+
+        // src_va underflow: 11 < (3 - 1) * 6 = 12.
+        assert!(matches!(
+            run_case(&[
+                (dma_reg::OFFSET_IN_LOW, 11),
+                (dma_reg::OFFSET_OUT_LOW, 0x1000),
+                (
+                    dma_reg::PITCH_IN,
+                    u32::from_le_bytes((-6_i32).to_le_bytes())
+                ),
+                (dma_reg::PITCH_OUT, 6),
+                (dma_reg::LINE_LENGTH_IN, 4),
+                (dma_reg::LINE_COUNT, 3),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ]),
+            Err(GpuExecError::Front(
+                MaxwellFrontError::InvalidAddressRange {
+                    context: "dma_copy_src",
+                    ..
+                }
+            ))
+        ));
+
+        // dst_va underflow: 11 < (3 - 1) * 6 = 12.
+        assert!(matches!(
+            run_case(&[
+                (dma_reg::OFFSET_IN_LOW, 0x1000),
+                (dma_reg::OFFSET_OUT_LOW, 11),
+                (dma_reg::PITCH_IN, 6),
+                (
+                    dma_reg::PITCH_OUT,
+                    u32::from_le_bytes((-6_i32).to_le_bytes())
+                ),
+                (dma_reg::LINE_LENGTH_IN, 4),
+                (dma_reg::LINE_COUNT, 3),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ]),
+            Err(GpuExecError::Front(
+                MaxwellFrontError::InvalidAddressRange {
+                    context: "dma_copy_dst",
+                    ..
+                }
+            ))
+        ));
+
+        // Undersized |pitch_in| < row_bytes when line_count > 1.
+        assert!(matches!(
+            run_case(&[
+                (dma_reg::OFFSET_IN_LOW, 0x1000),
+                (dma_reg::OFFSET_OUT_LOW, 0x2000),
+                (
+                    dma_reg::PITCH_IN,
+                    u32::from_le_bytes((-3_i32).to_le_bytes())
+                ),
+                (dma_reg::PITCH_OUT, 4),
+                (dma_reg::LINE_LENGTH_IN, 4),
+                (dma_reg::LINE_COUNT, 2),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ]),
+            Err(GpuExecError::Front(MaxwellFrontError::InvalidDmaConfig(_)))
+        ));
+
+        // Undersized |pitch_out| < row_bytes when line_count > 1.
+        assert!(matches!(
+            run_case(&[
+                (dma_reg::OFFSET_IN_LOW, 0x1000),
+                (dma_reg::OFFSET_OUT_LOW, 0x2000),
+                (dma_reg::PITCH_IN, 4),
+                (
+                    dma_reg::PITCH_OUT,
+                    u32::from_le_bytes((-3_i32).to_le_bytes())
+                ),
+                (dma_reg::LINE_LENGTH_IN, 4),
+                (dma_reg::LINE_COUNT, 2),
+                (dma_reg::LAUNCH_DMA, launch_p2p),
+            ]),
+            Err(GpuExecError::Front(MaxwellFrontError::InvalidDmaConfig(_)))
+        ));
+    }
+
+    #[test]
+    fn dma_gpfifo_volume_slice_origins_roundtrip_and_oob_fail_closed() {
+        use super::MaxwellFrontError;
+
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        let slice_src_va = 0x20_0000u64;
+        let slice_dst_va = 0x21_0000u64;
+        let vol_va = 0x22_0000u64;
+        for va in [pb_va, slice_src_va, slice_dst_va, vol_va] {
+            bus.map_region(va, 0x2000);
+        }
+
+        // Volume: 8 B x 8 rows x 4 slices, block_depth_log2 = 1 (Vibeden@e6822ae5 geometry).
+        let mut slice3 = [0u8; 64];
+        for (idx, b) in slice3.iter_mut().enumerate() {
+            *b = 0x80u8.wrapping_add(idx as u8);
+        }
+        let slice1 = [0x5Cu8; 64];
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut seq = 1u64;
+
+        let submit_dma = |exec: &mut MaxwellChannelExecutor,
+                          bus: &mut MockGpuBus,
+                          seq: &mut u64,
+                          regs: &[(u16, u32)]|
+         -> Result<SubmitStats, GpuExecError> {
+            let mut w = Vec::new();
+            push_one(
+                &mut w,
+                4,
+                puller_method::SET_OBJECT,
+                MaxwellEngineClass::MaxwellDma as u32,
+            );
+            for &(m, v) in regs {
+                push_one(&mut w, 4, m, v);
+            }
+            bus.write_words(pb_va, &w);
+            let s = WorkSeq::new(*seq);
+            *seq += 1;
+            exec.submit_gpfifo(s, &[make_gpfifo_entry(pb_va, w.len())], bus)
+        };
+
+        let launch_p2bl = 2 | (1 << 7) | (1 << 9);
+        let launch_bl2p = 2 | (1 << 8) | (1 << 9);
+
+        // Upload slice 3 and slice 1 via PitchToBlockLinear.
+        bus.write_gpu(GpuVAddr::new(slice_src_va), &slice3).unwrap();
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_IN_LOW, slice_src_va as u32),
+                (dma_reg::OFFSET_OUT_LOW, vol_va as u32),
+                (dma_reg::PITCH_IN, 8),
+                (dma_reg::LINE_LENGTH_IN, 8),
+                (dma_reg::LINE_COUNT, 8),
+                (dma_reg::DST_BLOCK_SIZE, 1 << 8),
+                (dma_reg::DST_WIDTH, 8),
+                (dma_reg::DST_HEIGHT, 8),
+                (dma_reg::DST_DEPTH, 4),
+                (dma_reg::DST_LAYER, 3),
+                (dma_reg::DST_ORIGIN, 0),
+                (dma_reg::LAUNCH_DMA, launch_p2bl),
+            ],
+        )
+        .unwrap();
+
+        bus.write_gpu(GpuVAddr::new(slice_src_va), &slice1).unwrap();
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[(dma_reg::DST_LAYER, 1), (dma_reg::LAUNCH_DMA, launch_p2bl)],
+        )
+        .unwrap();
+
+        // Read back all 4 slices via BlockLinearToPitch and verify exact contents.
+        let expected_slices: [&[u8; 64]; 4] = [&[0u8; 64], &slice1, &[0u8; 64], &slice3];
+        for (layer, expected) in expected_slices.iter().enumerate() {
+            bus.write_gpu(GpuVAddr::new(slice_dst_va), &[0xFF; 64])
+                .unwrap();
+            submit_dma(
+                &mut exec,
+                &mut bus,
+                &mut seq,
+                &[
+                    (dma_reg::OFFSET_IN_LOW, vol_va as u32),
+                    (dma_reg::OFFSET_OUT_LOW, slice_dst_va as u32),
+                    (dma_reg::PITCH_OUT, 8),
+                    (dma_reg::SRC_BLOCK_SIZE, 1 << 8),
+                    (dma_reg::SRC_WIDTH, 8),
+                    (dma_reg::SRC_HEIGHT, 8),
+                    (dma_reg::SRC_DEPTH, 4),
+                    (dma_reg::SRC_LAYER, layer as u32),
+                    (dma_reg::SRC_ORIGIN, 0),
+                    (dma_reg::LAUNCH_DMA, launch_bl2p),
+                ],
+            )
+            .unwrap();
+            assert_eq!(bus.read_vec(slice_dst_va, 64), expected.as_slice());
+        }
+
+        // Combined volume slice (layer = 3) + reversed pitch_out (-8) round-trip.
+        bus.write_gpu(GpuVAddr::new(slice_dst_va), &[0; 64])
+            .unwrap();
+        submit_dma(
+            &mut exec,
+            &mut bus,
+            &mut seq,
+            &[
+                (dma_reg::OFFSET_OUT_LOW, (slice_dst_va + 56) as u32),
+                (
+                    dma_reg::PITCH_OUT,
+                    u32::from_le_bytes((-8_i32).to_le_bytes()),
+                ),
+                (dma_reg::SRC_LAYER, 3),
+                (dma_reg::LAUNCH_DMA, launch_bl2p),
+            ],
+        )
+        .unwrap();
+        let reversed = bus.read_vec(slice_dst_va, 64);
+        for row in 0..8 {
+            assert_eq!(
+                &reversed[row * 8..(row + 1) * 8],
+                &slice3[(7 - row) * 8..(8 - row) * 8]
+            );
+        }
+
+        // Out-of-bounds origin_z >= depth fails closed for both src and dst.
+        assert!(matches!(
+            submit_dma(
+                &mut exec,
+                &mut bus,
+                &mut seq,
+                &[(dma_reg::SRC_LAYER, 4), (dma_reg::LAUNCH_DMA, launch_bl2p)],
+            ),
+            Err(GpuExecError::Front(MaxwellFrontError::InvalidDmaConfig(_)))
+        ));
+        exec.reset().unwrap();
+        assert!(matches!(
+            submit_dma(
+                &mut exec,
+                &mut bus,
+                &mut seq,
+                &[
+                    (dma_reg::OFFSET_IN_LOW, slice_src_va as u32),
+                    (dma_reg::OFFSET_OUT_LOW, vol_va as u32),
+                    (dma_reg::PITCH_IN, 8),
+                    (dma_reg::LINE_LENGTH_IN, 8),
+                    (dma_reg::LINE_COUNT, 8),
+                    (dma_reg::DST_BLOCK_SIZE, 1 << 8),
+                    (dma_reg::DST_WIDTH, 8),
+                    (dma_reg::DST_HEIGHT, 8),
+                    (dma_reg::DST_DEPTH, 4),
+                    (dma_reg::DST_LAYER, 4),
+                    (dma_reg::LAUNCH_DMA, launch_p2bl),
+                ],
+            ),
+            Err(GpuExecError::Front(MaxwellFrontError::InvalidDmaConfig(_)))
         ));
     }
 }

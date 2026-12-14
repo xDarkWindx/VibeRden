@@ -392,8 +392,8 @@ pub enum DmaOperandLayout {
     Linear1D,
     /// Multi-line 2D pitch-linear surface (`multi_line && Pitch`).
     Pitch2D {
-        /// Row stride in bytes (`PITCH_IN` / `PITCH_OUT`).
-        pitch: u32,
+        /// Signed row stride in bytes (`PITCH_IN` / `PITCH_OUT`; negative walks backward).
+        pitch: i32,
     },
     /// Multi-line Tegra block-linear tiled surface (`multi_line && BlockLinear`).
     BlockLinear {
@@ -430,9 +430,9 @@ pub struct DmaRemapPayload {
 pub struct DmaCopyOp {
     /// Transfer layout classification.
     pub kind: DmaCopyKind,
-    /// Source 40-bit GPU virtual address.
+    /// Source 40-bit GPU virtual address of row 0 (upper row when `pitch < 0`).
     pub src_va: GpuVAddr,
-    /// Destination 40-bit GPU virtual address.
+    /// Destination 40-bit GPU virtual address of row 0 (upper row when `pitch < 0`).
     pub dst_va: GpuVAddr,
     /// Exact source byte footprint covered in `reads`.
     pub src_byte_len: ByteLen,
@@ -459,7 +459,7 @@ pub struct DmaCopyOp {
 /// Decoded Maxwell DMA (`0xB0B5`) constant-fill clear operation (`remap_enable` without `SRC_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmaClearOp {
-    /// Destination 40-bit GPU virtual address.
+    /// Destination 40-bit GPU virtual address of row 0 (upper row when `pitch < 0`).
     pub dst_va: GpuVAddr,
     /// Complete destination operand layout geometry (`Linear1D` when `!multi_line`).
     pub dst_layout: DmaOperandLayout,
@@ -669,8 +669,8 @@ impl MaxwellDmaState {
         dst_bpp: u64,
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_clear_dst")?;
-        let (dst_layout, byte_len) = self.decode_dst_operand(launch, dst_bpp)?;
-        let write_range = make_gpu_range("dma_clear_dst", dst_va, byte_len)?;
+        let (dst_layout, byte_len, write_range) =
+            self.decode_dst_operand(launch, dst_bpp, dst_va, "dma_clear_dst")?;
         let line_count = if launch.multi_line_enable {
             self.line_count
         } else {
@@ -702,10 +702,10 @@ impl MaxwellDmaState {
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let src_va = combine_gpu_va_40(self.offset_in_high, self.offset_in_low, "dma_copy_src")?;
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_copy_dst")?;
-        let (src_layout, src_byte_len) = self.decode_src_operand(launch, src_bpp)?;
-        let (dst_layout, dst_byte_len) = self.decode_dst_operand(launch, dst_bpp)?;
-        let read_range = make_gpu_range("dma_copy_src", src_va, src_byte_len)?;
-        let write_range = make_gpu_range("dma_copy_dst", dst_va, dst_byte_len)?;
+        let (src_layout, src_byte_len, read_range) =
+            self.decode_src_operand(launch, src_bpp, src_va, "dma_copy_src")?;
+        let (dst_layout, dst_byte_len, write_range) =
+            self.decode_dst_operand(launch, dst_bpp, dst_va, "dma_copy_dst")?;
         let kind = if launch.multi_line_enable {
             match (launch.src_layout, launch.dst_layout) {
                 (DmaMemoryLayout::Pitch, DmaMemoryLayout::Pitch) => DmaCopyKind::LinearToLinear,
@@ -755,10 +755,14 @@ impl MaxwellDmaState {
         &self,
         launch: LaunchDma,
         bpp: u64,
-    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
+        va: GpuVAddr,
+        context: &'static str,
+    ) -> Result<(DmaOperandLayout, ByteLen, GpuVAddrRange), MaxwellFrontError> {
         self.decode_operand(
             launch.multi_line_enable,
             bpp,
+            va,
+            context,
             DmaOperandRegs {
                 layout: launch.src_layout,
                 pitch: self.pitch_in,
@@ -776,10 +780,14 @@ impl MaxwellDmaState {
         &self,
         launch: LaunchDma,
         bpp: u64,
-    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
+        va: GpuVAddr,
+        context: &'static str,
+    ) -> Result<(DmaOperandLayout, ByteLen, GpuVAddrRange), MaxwellFrontError> {
         self.decode_operand(
             launch.multi_line_enable,
             bpp,
+            va,
+            context,
             DmaOperandRegs {
                 layout: launch.dst_layout,
                 pitch: self.pitch_out,
@@ -797,13 +805,17 @@ impl MaxwellDmaState {
         &self,
         multi_line: bool,
         bpp: u64,
+        va: GpuVAddr,
+        context: &'static str,
         regs: DmaOperandRegs,
-    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
+    ) -> Result<(DmaOperandLayout, ByteLen, GpuVAddrRange), MaxwellFrontError> {
         if !multi_line {
             let bytes = u64::from(self.line_length_in)
                 .checked_mul(bpp)
                 .ok_or(MaxwellFrontError::InvalidDmaConfig("DMA size overflow"))?;
-            return Ok((DmaOperandLayout::Linear1D, ByteLen::new(bytes)));
+            let byte_len = ByteLen::new(bytes);
+            let range = make_gpu_range(context, va, byte_len)?;
+            return Ok((DmaOperandLayout::Linear1D, byte_len, range));
         }
         if self.line_count == 0 {
             return Err(MaxwellFrontError::InvalidDmaConfig(
@@ -815,11 +827,14 @@ impl MaxwellDmaState {
                 let line_bytes = u64::from(self.line_length_in)
                     .checked_mul(bpp)
                     .ok_or(MaxwellFrontError::InvalidDmaConfig("DMA line overflow"))?;
-                let pitch = u32::try_from(regs.pitch).map_err(|_| {
-                    MaxwellFrontError::InvalidDmaConfig("negative or under-sized DMA pitch")
-                })?;
-                let span = linear_multiline_span(line_bytes, self.line_count, pitch)?;
-                Ok((DmaOperandLayout::Pitch2D { pitch }, span))
+                let (span, range) = linear_multiline_span_and_range(
+                    context,
+                    va,
+                    line_bytes,
+                    self.line_count,
+                    regs.pitch,
+                )?;
+                Ok((DmaOperandLayout::Pitch2D { pitch: regs.pitch }, span, range))
             }
             DmaMemoryLayout::BlockLinear => {
                 let [lo0, lo1, hi0, hi1] = regs.origin_raw.to_le_bytes();
@@ -844,6 +859,7 @@ impl MaxwellDmaState {
                     block_size.height_log2,
                     block_size.depth_log2,
                 )?;
+                let range = make_gpu_range(context, va, footprint)?;
                 Ok((
                     DmaOperandLayout::BlockLinear {
                         block_size,
@@ -855,6 +871,7 @@ impl MaxwellDmaState {
                         origin_y,
                     },
                     footprint,
+                    range,
                 ))
             }
         }
@@ -956,27 +973,46 @@ fn is_constant_clear(remap: DmaRemapControl) -> bool {
         })
 }
 
-fn linear_multiline_span(
+fn linear_multiline_span_and_range(
+    context: &'static str,
+    va: GpuVAddr,
     line_bytes: u64,
     line_count: u32,
-    pitch: u32,
-) -> Result<ByteLen, MaxwellFrontError> {
+    pitch: i32,
+) -> Result<(ByteLen, GpuVAddrRange), MaxwellFrontError> {
     if line_count == 1 {
-        return Ok(ByteLen::new(line_bytes));
+        let len = ByteLen::new(line_bytes);
+        let range = make_gpu_range(context, va, len)?;
+        return Ok((len, range));
     }
-    let pitch_u64 = u64::from(pitch);
-    if pitch_u64 < line_bytes {
-        return Err(MaxwellFrontError::InvalidDmaConfig(
-            "negative or under-sized DMA pitch",
-        ));
+    let abs_pitch = u64::from(pitch.unsigned_abs());
+    if abs_pitch < line_bytes {
+        return Err(MaxwellFrontError::InvalidDmaConfig("under-sized DMA pitch"));
     }
-    let span = u64::from(line_count.wrapping_sub(1))
-        .checked_mul(pitch_u64)
-        .and_then(|v| v.checked_add(line_bytes))
+    let row_distance = u64::from(line_count.wrapping_sub(1))
+        .checked_mul(abs_pitch)
         .ok_or(MaxwellFrontError::InvalidDmaConfig(
             "DMA linear span overflow",
         ))?;
-    Ok(ByteLen::new(span))
+    let span = row_distance
+        .checked_add(line_bytes)
+        .ok_or(MaxwellFrontError::InvalidDmaConfig(
+            "DMA linear span overflow",
+        ))?;
+    let len = ByteLen::new(span);
+    let range_start = if pitch.is_negative() {
+        va.get()
+            .checked_sub(row_distance)
+            .ok_or(MaxwellFrontError::InvalidAddressRange {
+                context,
+                gpu_va: va,
+                len,
+            })?
+    } else {
+        va.get()
+    };
+    let range = make_gpu_range(context, GpuVAddr::new(range_start), len)?;
+    Ok((len, range))
 }
 
 fn scaled_block_width_bytes(width_elements: u32, bpp: u64) -> Result<u32, MaxwellFrontError> {
@@ -1316,8 +1352,17 @@ mod tests {
             )
         ));
 
-        // Undersized pitch_out (< 64) and negative pitch_out fail closed.
+        // Undersized pitch_out (|pitch| < 64) fails closed; valid negative pitch_out (-128)
+        // shifts the write range start backward by (line_count - 1) * |pitch_out| = 256 B.
         let _ = dma.call_method(dma_reg::PITCH_OUT, 60);
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_2d),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+        let _ = dma.call_method(
+            dma_reg::PITCH_OUT,
+            u32::from_le_bytes((-60_i32).to_le_bytes()),
+        );
         assert!(matches!(
             dma.call_method(dma_reg::LAUNCH_DMA, launch_2d),
             Err(MaxwellFrontError::InvalidDmaConfig(_))
@@ -1326,9 +1371,18 @@ mod tests {
             dma_reg::PITCH_OUT,
             u32::from_le_bytes((-128_i32).to_le_bytes()),
         );
+        let out_neg = dma.call_method(dma_reg::LAUNCH_DMA, launch_2d);
         assert!(matches!(
-            dma.call_method(dma_reg::LAUNCH_DMA, launch_2d),
-            Err(MaxwellFrontError::InvalidDmaConfig(_))
+            out_neg,
+            Ok(outcome) if matches!(
+                outcome.transfer,
+                Some(DmaTransferOutcome::Clear(clear, range))
+                    if clear.dst_va == GpuVAddr::new(0x4000)
+                        && clear.byte_len == ByteLen::new(320)
+                        && clear.dst_layout == DmaOperandLayout::Pitch2D { pitch: -128 }
+                        && range.gpu_va() == GpuVAddr::new(0x3F00)
+                        && range.len() == ByteLen::new(320)
+            )
         ));
     }
 
@@ -1453,14 +1507,33 @@ mod tests {
             )
         ));
 
-        // Negative pitch_in fails closed.
+        // Undersized negative pitch_in (|-59| < 60) fails closed; valid negative pitch_in (-64)
+        // succeeds and shifts the read range start backward by 64 B.
+        let _ = dma.call_method(
+            dma_reg::PITCH_IN,
+            u32::from_le_bytes((-59_i32).to_le_bytes()),
+        );
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_lin),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
         let _ = dma.call_method(
             dma_reg::PITCH_IN,
             u32::from_le_bytes((-64_i32).to_le_bytes()),
         );
         assert!(matches!(
             dma.call_method(dma_reg::LAUNCH_DMA, launch_lin),
-            Err(MaxwellFrontError::InvalidDmaConfig(_))
+            Ok(outcome) if matches!(
+                outcome.transfer,
+                Some(DmaTransferOutcome::Copy(copy, rd, wr))
+                    if copy.src_va == GpuVAddr::new(0x1_0000)
+                        && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: -64 }
+                        && copy.src_byte_len == ByteLen::new(124)
+                        && rd.gpu_va() == GpuVAddr::new(0xFFC0)
+                        && rd.len() == ByteLen::new(124)
+                        && wr.gpu_va() == GpuVAddr::new(0x2_0000)
+                        && wr.len() == ByteLen::new(208)
+            )
         ));
         let _ = dma.call_method(dma_reg::PITCH_IN, 64);
 
@@ -1919,5 +1992,249 @@ mod tests {
                         )
             ));
         }
+    }
+
+    #[test]
+    fn dma_negative_pitch_ranges_across_copy_kinds() {
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::OFFSET_IN_HIGH, 0),
+            (dma_reg::OFFSET_IN_LOW, 0x0001_0000),
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x0002_0000),
+            (dma_reg::LINE_LENGTH_IN, 16),
+            (dma_reg::LINE_COUNT, 3),
+            (
+                dma_reg::PITCH_IN,
+                u32::from_le_bytes((-16_i32).to_le_bytes()),
+            ),
+            (
+                dma_reg::PITCH_OUT,
+                u32::from_le_bytes((-24_i32).to_le_bytes()),
+            ),
+            (dma_reg::SRC_BLOCK_SIZE, 1 << 8), // block_depth_log2 = 1
+            (dma_reg::SRC_WIDTH, 64),
+            (dma_reg::SRC_HEIGHT, 8),
+            (dma_reg::SRC_DEPTH, 4),
+            (dma_reg::SRC_LAYER, 3),
+            (dma_reg::SRC_ORIGIN, 0),
+            (dma_reg::DST_BLOCK_SIZE, 1 << 8), // block_depth_log2 = 1
+            (dma_reg::DST_WIDTH, 64),
+            (dma_reg::DST_HEIGHT, 8),
+            (dma_reg::DST_DEPTH, 4),
+            (dma_reg::DST_LAYER, 2),
+            (dma_reg::DST_ORIGIN, 0),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+
+        // PitchToPitch with exact boundary |pitch_in| == line_length (16) and pitch_out = -24:
+        // src range = [0x10000 - 32, 0x10000 + 16) len 48; dst range = [0x20000 - 48, 0x20000 + 16) len 64.
+        let launch_p2p = 1 | (1 << 7) | (1 << 8) | (1 << 9);
+        let p2p = dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p);
+        assert!(matches!(
+            p2p,
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(copy, rd, wr))
+                    if copy.kind == DmaCopyKind::LinearToLinear
+                        && copy.src_va == GpuVAddr::new(0x0001_0000)
+                        && copy.dst_va == GpuVAddr::new(0x0002_0000)
+                        && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: -16 }
+                        && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: -24 }
+                        && rd.gpu_va() == GpuVAddr::new(0x0001_0000 - 32)
+                        && rd.len() == ByteLen::new(48)
+                        && wr.gpu_va() == GpuVAddr::new(0x0002_0000 - 48)
+                        && wr.len() == ByteLen::new(64)
+            )
+        ));
+
+        // PitchToBlockLinear (pitch_in = -16, dst volume block_depth=1, depth=4, layer=2).
+        let launch_p2bl = 1 | (1 << 7) | (1 << 9);
+        let p2bl = dma.call_method(dma_reg::LAUNCH_DMA, launch_p2bl);
+        assert!(matches!(
+            p2bl,
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(copy, rd, wr))
+                    if copy.kind == DmaCopyKind::PitchToBlockLinear
+                        && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: -16 }
+                        && rd.gpu_va() == GpuVAddr::new(0x0001_0000 - 32)
+                        && rd.len() == ByteLen::new(48)
+                        && wr.gpu_va() == GpuVAddr::new(0x0002_0000)
+                        && wr.len() == ByteLen::new(2048)
+                        && matches!(
+                            copy.dst_layout,
+                            DmaOperandLayout::BlockLinear {
+                                block_size,
+                                depth: 4,
+                                layer: 2,
+                                ..
+                            } if block_size.depth_log2 == 1
+                        )
+            )
+        ));
+
+        // BlockLinearToPitch (src volume block_depth=1, depth=4, layer=3, pitch_out = -24).
+        let launch_bl2p = 1 | (1 << 8) | (1 << 9);
+        let bl2p = dma.call_method(dma_reg::LAUNCH_DMA, launch_bl2p);
+        assert!(matches!(
+            bl2p,
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(copy, rd, wr))
+                    if copy.kind == DmaCopyKind::BlockLinearToPitch
+                        && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: -24 }
+                        && rd.gpu_va() == GpuVAddr::new(0x0001_0000)
+                        && rd.len() == ByteLen::new(2048)
+                        && wr.gpu_va() == GpuVAddr::new(0x0002_0000 - 48)
+                        && wr.len() == ByteLen::new(64)
+                        && matches!(
+                            copy.src_layout,
+                            DmaOperandLayout::BlockLinear {
+                                block_size,
+                                depth: 4,
+                                layer: 3,
+                                ..
+                            } if block_size.depth_log2 == 1
+                        )
+            )
+        ));
+    }
+
+    #[test]
+    fn dma_negative_pitch_underflow_and_single_line_edges() {
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::OFFSET_IN_HIGH, 0),
+            (dma_reg::OFFSET_IN_LOW, 0x0001_0000),
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x0002_0000),
+            (dma_reg::LINE_LENGTH_IN, 16),
+            (dma_reg::LINE_COUNT, 3),
+            (
+                dma_reg::PITCH_IN,
+                u32::from_le_bytes((-16_i32).to_le_bytes()),
+            ),
+            (
+                dma_reg::PITCH_OUT,
+                u32::from_le_bytes((-24_i32).to_le_bytes()),
+            ),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        let launch_p2p = 1 | (1 << 7) | (1 << 8) | (1 << 9);
+
+        // Exact underflow boundary: src_va == row_distance (32) succeeds with range.gpu_va == 0;
+        // src_va == 31 fails closed with InvalidAddressRange.
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 32).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(_, rd, _))
+                    if rd.gpu_va() == GpuVAddr::new(0) && rd.len() == ByteLen::new(48)
+            )
+        ));
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 31).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Err(MaxwellFrontError::InvalidAddressRange {
+                context: "dma_copy_src",
+                ..
+            })
+        ));
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0x0001_0000).is_ok());
+
+        // Destination underflow: dst_va == 47 < row_distance (48) fails closed.
+        assert!(dma.call_method(dma_reg::OFFSET_OUT_LOW, 47).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Err(MaxwellFrontError::InvalidAddressRange {
+                context: "dma_copy_dst",
+                ..
+            })
+        ));
+        assert!(
+            dma.call_method(dma_reg::OFFSET_OUT_LOW, 0x0002_0000)
+                .is_ok()
+        );
+
+        // i32::MIN pitch (-2^31) with line_count=2: underflows below 0x8000_0000, succeeds at 0x8000_0000.
+        assert!(dma.call_method(dma_reg::LINE_COUNT, 2).is_ok());
+        assert!(
+            dma.call_method(
+                dma_reg::PITCH_IN,
+                u32::from_le_bytes(i32::MIN.to_le_bytes())
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Err(MaxwellFrontError::InvalidAddressRange {
+                context: "dma_copy_src",
+                ..
+            })
+        ));
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0x8000_0000).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(_, rd, _))
+                    if rd.gpu_va() == GpuVAddr::new(0)
+                        && rd.len() == ByteLen::new(0x8000_0010)
+            )
+        ));
+
+        // 40-bit VA ceiling boundary with negative pitch: va = (1<<40)-16 succeeds (end == 1<<40);
+        // va = (1<<40)-8 overflows 40-bit VA space on row 0 and fails closed.
+        assert!(dma.call_method(dma_reg::LINE_COUNT, 3).is_ok());
+        assert!(
+            dma.call_method(
+                dma_reg::PITCH_IN,
+                u32::from_le_bytes((-16_i32).to_le_bytes())
+            )
+            .is_ok()
+        );
+        assert!(dma.call_method(dma_reg::OFFSET_IN_HIGH, 0xFF).is_ok());
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0xFFFF_FFF0).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(_, rd, _))
+                    if rd.gpu_va() == GpuVAddr::new((1_u64 << 40) - 48)
+                        && rd.len() == ByteLen::new(48)
+            )
+        ));
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0xFFFF_FFF8).is_ok());
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Err(MaxwellFrontError::InvalidAddressRange {
+                context: "dma_copy_src",
+                ..
+            })
+        ));
+        assert!(dma.call_method(dma_reg::OFFSET_IN_HIGH, 0).is_ok());
+
+        // line_count == 1 ignores negative pitch magnitude (< line_length_in) and uses [va, va + 16).
+        assert!(dma.call_method(dma_reg::LINE_COUNT, 1).is_ok());
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0x10).is_ok());
+        assert!(
+            dma.call_method(
+                dma_reg::PITCH_IN,
+                u32::from_le_bytes((-4_i32).to_le_bytes())
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            dma.call_method(dma_reg::LAUNCH_DMA, launch_p2p),
+            Ok(out) if matches!(
+                out.transfer,
+                Some(DmaTransferOutcome::Copy(_, rd, _))
+                    if rd.gpu_va() == GpuVAddr::new(0x10) && rd.len() == ByteLen::new(16)
+            )
+        ));
     }
 }

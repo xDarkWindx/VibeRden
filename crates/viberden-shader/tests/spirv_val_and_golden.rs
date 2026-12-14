@@ -2663,4 +2663,28 @@ fn spirv_val_validates_w18_point_size_and_point_coord() {
     let res_fs_with_ps = translate_maxwell_to_spirv(&fs_stream, &cfg_fixed).unwrap();
     assert_eq!(res_fs.spirv, res_fs_with_ps.spirv);
     assert_spirv_val_ok("w18_fs_ignores_fixed_point_size", &res_fs_with_ps.spirv);
+
+    // Fragment invert_point_coord_y (POINT_SPRITE.origin == Bottom) emits OpFSub (131) on PointCoord.y.
+    const OP_FSUB: u16 = 131;
+    let has_op = |words: &[u32], opcode: u16| -> bool {
+        let mut idx = 5usize;
+        while let Some(&w) = words.get(idx) {
+            let count = usize::try_from(w >> 16).unwrap_or(1).max(1);
+            let op = u16::try_from(w & 0xFFFF).unwrap_or(0);
+            if op == opcode {
+                return true;
+            }
+            idx = idx.saturating_add(count);
+        }
+        false
+    };
+    assert!(!has_op(&res_fs.spirv, OP_FSUB));
+    let cfg_inv = TranslateConfig {
+        invert_point_coord_y: true,
+        ..TranslateConfig::default()
+    };
+    let res_fs_inv = translate_maxwell_to_spirv(&fs_stream, &cfg_inv).unwrap();
+    assert_ne!(res_fs.cache_key, res_fs_inv.cache_key);
+    assert!(has_op(&res_fs_inv.spirv, OP_FSUB));
+    assert_spirv_val_ok("w18_fs_point_coord_bottom_invert", &res_fs_inv.spirv);
 }

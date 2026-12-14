@@ -1200,7 +1200,8 @@ pub(crate) fn compute_pipeline_key(
         ..*translate_config
     };
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
-    let fs_cfg = translate_config_for_rts(translate_config, target_formats);
+    let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
+    fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         vs_cache_key,
@@ -1311,7 +1312,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     }
     validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
 
-    let fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -6963,6 +6965,7 @@ mod tests {
                     front_face: FrontFace::Clockwise,
                     fixed_point_size_bits: None,
                     rasterizer_discard_enable: false,
+                    invert_point_coord_y: false,
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(

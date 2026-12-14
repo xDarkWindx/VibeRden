@@ -193,6 +193,9 @@ pub struct TranslateConfig {
     /// When `Some(bits)` on a Vertex shader, `gl_PointSize` is emitted with this constant value
     /// and any shader `AST 0x06C` store is ignored (matching Maxwell `POINT_SIZE_ATTRIBUTE == 0`).
     pub fixed_state_point_size: Option<u32>,
+    /// When `true` on a Fragment shader, `AttrId::PointCoord(1)` emits `1.0 - gl_PointCoord.y`
+    /// (matching Maxwell `POINT_SPRITE.origin == Bottom`). Default `false` uses Vulkan `Top` origin.
+    pub invert_point_coord_y: bool,
 }
 
 impl Default for TranslateConfig {
@@ -205,6 +208,7 @@ impl Default for TranslateConfig {
             watchdog_threshold_ms: 200,
             color_output_types: [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
             fixed_state_point_size: None,
+            invert_point_coord_y: false,
         }
     }
 }
@@ -353,7 +357,9 @@ impl ShaderCacheKey {
         );
         match stage {
             ShaderStage::Fragment => {
-                hasher.write_u64(pack_color_output_types(&config.color_output_types));
+                let packed = pack_color_output_types(&config.color_output_types)
+                    | (u64::from(config.invert_point_coord_y) << 16);
+                hasher.write_u64(packed);
             }
             ShaderStage::Vertex => match config.fixed_state_point_size {
                 Some(bits) => {
@@ -845,5 +851,15 @@ mod tests {
         let frag_ps8 =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ps8);
         assert_eq!(frag_float, frag_ps8);
+
+        // Fragment stage keys MUST differ when invert_point_coord_y toggles; Vertex invariant.
+        let mut cfg_inv = cfg_float;
+        cfg_inv.invert_point_coord_y = true;
+        let frag_inv =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_inv);
+        assert_ne!(frag_float, frag_inv);
+        let vert_inv =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_inv);
+        assert_eq!(vert_float, vert_inv);
     }
 }

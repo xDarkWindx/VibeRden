@@ -104,6 +104,8 @@ pub struct RasterizerState {
     pub fixed_point_size_bits: Option<u32>,
     /// When `true`, primitives are discarded before rasterization (`RASTERIZE_ENABLE == 0`).
     pub rasterizer_discard_enable: bool,
+    /// When `true`, Fragment `AttrId::PointCoord(1)` emits `1.0 - gl_PointCoord.y` (`POINT_SPRITE.origin == Bottom`).
+    pub invert_point_coord_y: bool,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1406,6 +1408,7 @@ mod tests {
                 front_face: FrontFace::CounterClockwise,
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
+                invert_point_coord_y: false,
             }
         );
         let d_off_a = super::DepthState {

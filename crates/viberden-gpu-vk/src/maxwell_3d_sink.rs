@@ -177,6 +177,7 @@ fn map_draw_rasterizer_state(
         front_face,
         fixed_point_size_bits: None,
         rasterizer_discard_enable: false,
+        invert_point_coord_y: false,
     })
 }
 
@@ -2943,8 +2944,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fs_bytecode =
             fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
 
+        let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let vs_cfg = self.translate_config;
-        let fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
+        let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
+        fs_cfg.invert_point_coord_y = invert_point_coord_y;
         let vs_tr =
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
@@ -3046,6 +3049,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             rasterizer_state: RasterizerState {
                 fixed_point_size_bits,
                 rasterizer_discard_enable: !cmd.rasterize_enable,
+                invert_point_coord_y,
                 ..ctx.rasterizer_state
             },
             instance_count: cmd.instance_count,
@@ -8821,6 +8825,7 @@ mod tests {
                 front_face: FrontFace::Clockwise,
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
+                invert_point_coord_y: false,
             })
         );
         assert_eq!(
@@ -8830,6 +8835,7 @@ mod tests {
                 front_face: FrontFace::CounterClockwise,
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
+                invert_point_coord_y: false,
             })
         );
     }
@@ -11559,6 +11565,7 @@ mod tests {
                 (7 << 27) | (0x01 << 21),
             );
             push_one(&mut pb, maxwell3d_reg::POINT_SIZE_ATTRIBUTE, 0x1B1);
+            push_one(&mut pb, maxwell3d_reg::POINT_SPRITE, 1 << 2);
             push_one(&mut pb, maxwell3d_reg::POINT_SIZE, pt_size.to_bits());
             push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 0);
             push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
@@ -11593,6 +11600,48 @@ mod tests {
             }
         }
 
+        // Verify POINT_SPRITE.origin == Bottom (0) inverts PointCoord.y (tl.g ≈ 239, br.g ≈ 16).
+        bus.write_bytes(u64::from(rt_va), &vec![0u8; (pitch * h) as usize]);
+        let mut bottom_pb = Vec::new();
+        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SPRITE, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SIZE, 8.0_f32.to_bits());
+        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_BEGIN, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
+        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_END, 0);
+        let bottom_va = cmd_va + 0x3000;
+        bus.write_words(bottom_va, &bottom_pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(4),
+            &[make_gpfifo_entry(bottom_va, bottom_pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let fb_bottom = bus.read_bytes(u64::from(rt_va), (pitch * h) as usize);
+        let tl_off = ((4 * w + 4) * 4) as usize;
+        let br_off = ((11 * w + 11) * 4) as usize;
+        assert!(
+            fb_bottom[tl_off].abs_diff(16) <= 1,
+            "bottom tl.r={}",
+            fb_bottom[tl_off]
+        );
+        assert!(
+            fb_bottom[tl_off + 1].abs_diff(239) <= 1,
+            "bottom tl.g={}",
+            fb_bottom[tl_off + 1]
+        );
+        assert!(
+            fb_bottom[br_off].abs_diff(239) <= 1,
+            "bottom br.r={}",
+            fb_bottom[br_off]
+        );
+        assert!(
+            fb_bottom[br_off + 1].abs_diff(16) <= 1,
+            "bottom br.g={}",
+            fb_bottom[br_off + 1]
+        );
+
         let mut bad_pb = Vec::new();
         push_one(&mut bad_pb, maxwell3d_reg::POINT_SIZE, 0.0_f32.to_bits());
         push_one(&mut bad_pb, maxwell3d_reg::DRAW_BEGIN, 0);
@@ -11603,7 +11652,7 @@ mod tests {
         bus.write_words(bad_va, &bad_pb);
         assert_eq!(
             exec.submit_gpfifo_with_3d_sink(
-                WorkSeq::new(4),
+                WorkSeq::new(5),
                 &[make_gpfifo_entry(bad_va, bad_pb.len())],
                 &mut bus,
                 &mut sink,

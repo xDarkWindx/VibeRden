@@ -56,6 +56,7 @@ const OP_FNEGATE: u16 = 127;
 const OP_IADD: u16 = 128;
 const OP_FADD: u16 = 129;
 const OP_ISUB: u16 = 130;
+const OP_FSUB: u16 = 131;
 const OP_IMUL: u16 = 132;
 const OP_FMUL: u16 = 133;
 const OP_FDIV: u16 = 136;
@@ -208,6 +209,7 @@ struct SpirvBuilder<'a> {
     input_generic_imap: &'a BTreeMap<u8, PixelImap>,
     color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
     fixed_state_point_size: Option<u32>,
+    invert_point_coord_y: bool,
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -262,12 +264,14 @@ impl<'a> SpirvBuilder<'a> {
         input_generic_imap: &'a BTreeMap<u8, PixelImap>,
         color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
         fixed_state_point_size: Option<u32>,
+        invert_point_coord_y: bool,
     ) -> Self {
         let mut b = Self {
             stage,
             input_generic_imap,
             color_output_types,
             fixed_state_point_size,
+            invert_point_coord_y,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -1922,6 +1926,12 @@ fn emit_block_inst(
                 &[b.ty_ptr_in_f32, ptr_id, var_id, idx_id],
             );
             push_op(&mut b.body, OP_LOAD, &[b.ty_f32, res_id, ptr_id]);
+            if b.invert_point_coord_y && attr == AttrId::PointCoord(1) {
+                let one_id = b.const_f32(1.0_f32.to_bits());
+                let inv_id = b.alloc_id();
+                push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
+                return Ok(Some(inv_id));
+            }
             Ok(Some(res_id))
         }
         &Inst::StoreAttr { attr, value } => {
@@ -2023,12 +2033,15 @@ pub fn emit_spirv_with_config(
     } else {
         None
     };
+    let invert_point_coord_y =
+        program.stage == ShaderStage::Fragment && config.invert_point_coord_y;
 
     let mut b = SpirvBuilder::new(
         program.stage,
         &program.resources.input_generic_imap,
         &config.color_output_types,
         fixed_ps,
+        invert_point_coord_y,
     );
     let main_fn_id = b.alloc_id();
 

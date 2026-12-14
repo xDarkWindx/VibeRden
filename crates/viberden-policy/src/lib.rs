@@ -4,6 +4,7 @@
 
 pub mod experiments;
 pub mod log_budget;
+pub mod log_selection;
 pub mod registry;
 pub mod spec;
 
@@ -12,6 +13,11 @@ pub use experiments::{
     validate_experiments,
 };
 pub use log_budget::{LogBudget, LogDecision};
+pub use log_selection::{
+    DEFAULT_STATS_WINDOW_S, DiagnosticFlag, ENV_STATS_VAR, LogGroup, LogSelection,
+    LogSelectionError, MAX_STATS_WINDOW_S, MIN_STATS_WINDOW_S, StatsLevel, parse_stats_spec,
+    read_env_stats,
+};
 pub use registry::{
     DetachedSurfaceMode, ENV_POLICY_VAR, MemoryLayoutMode, PolicyId, PolicyResolution,
     PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode, RequirementResolutionAction,

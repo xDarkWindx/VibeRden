@@ -5,6 +5,7 @@
 //! invariant (`Create*`/`UploadBuffer` strictly outside `BeginRenderPass..EndRenderPass`), and
 //! fails closed on unsupported Phase 0 records or present layers.
 
+mod maxwell_replay;
 mod ram;
 mod record_from;
 
@@ -19,6 +20,10 @@ use viberden_types::{
     PipelineDomain, SlotMap, WorkSeq,
 };
 
+pub use maxwell_replay::{
+    LiveTraceRecorder, MaxwellReplayFrame, MaxwellReplayOutcome, MaxwellTraceReplaySession,
+    is_maxwell_gpfifo_trace, live_primary_address_space,
+};
 pub use ram::ReplayLimits;
 pub use record_from::RecordFromConfig;
 

@@ -567,45 +567,60 @@ impl FrameStreamClient {
         Self::append_rx_bytes_to(&mut self.rx_buf, chunk);
     }
 
+    fn parse_rx_packets(
+        rx_buf: &mut Vec<u8>,
+        latest_npad: &mut Option<HidInputSample>,
+        latest_keyboard: &mut Option<HidKeyboardSample>,
+        out: &mut Vec<InboundInputPacket>,
+    ) {
+        while rx_buf.len() >= 4 {
+            let magic = rx_buf.get(0..4);
+            if magic == Some(b"VRIN".as_slice()) {
+                if rx_buf.len() < VRIN_PACKET_SIZE {
+                    break;
+                }
+                if let Some(sample) = decode_vrin_packet(rx_buf) {
+                    *latest_npad = Some(sample);
+                    out.push(InboundInputPacket::Npad(sample));
+                }
+                rx_buf.drain(..VRIN_PACKET_SIZE);
+            } else if magic == Some(b"VRKB".as_slice()) {
+                if rx_buf.len() < VRKB_PACKET_SIZE {
+                    break;
+                }
+                if let Some(kb) = decode_vrkb_packet(rx_buf) {
+                    *latest_keyboard = Some(kb);
+                    out.push(InboundInputPacket::Keyboard(kb));
+                }
+                rx_buf.drain(..VRKB_PACKET_SIZE);
+            } else {
+                // Re-sync one byte forward on unknown framing bytes.
+                rx_buf.drain(..1);
+            }
+        }
+    }
+
     /// Drains any available `VRIN` / `VRKB` packets without blocking (bounded per poll by
     /// [`MAX_INBOUND_BYTES_PER_POLL`]) and returns decoded updates.
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
         if self.disconnected {
             return Vec::new();
         }
+        let mut out = Vec::new();
+        let rx_buf = &mut self.rx_buf;
+        let latest_npad = &mut self.latest_npad;
+        let latest_keyboard = &mut self.latest_keyboard;
         if let Some(reason) =
             drain_rx_nonblocking(&mut self.stream, MAX_INBOUND_BYTES_PER_POLL, |chunk| {
-                Self::append_rx_bytes_to(&mut self.rx_buf, chunk);
+                // Parse complete packets on every chunk so partial packets carried across
+                // polls (at most VRKB_PACKET_SIZE - 1 = 43 B) can never be evicted by the
+                // 4096 B ring cap when the next poll fills the per-poll byte budget.
+                Self::append_rx_bytes_to(rx_buf, chunk);
+                Self::parse_rx_packets(rx_buf, latest_npad, latest_keyboard, &mut out);
             })
         {
             self.mark_disconnected(reason);
             return Vec::new();
-        }
-        let mut out = Vec::new();
-        while self.rx_buf.len() >= 4 {
-            let magic = self.rx_buf.get(0..4);
-            if magic == Some(b"VRIN".as_slice()) {
-                if self.rx_buf.len() < VRIN_PACKET_SIZE {
-                    break;
-                }
-                if let Some(sample) = decode_vrin_packet(&self.rx_buf) {
-                    self.latest_npad = Some(sample);
-                    out.push(InboundInputPacket::Npad(sample));
-                }
-                self.rx_buf.drain(..VRIN_PACKET_SIZE);
-            } else if magic == Some(b"VRKB".as_slice()) {
-                if self.rx_buf.len() < VRKB_PACKET_SIZE {
-                    break;
-                }
-                if let Some(kb) = decode_vrkb_packet(&self.rx_buf) {
-                    self.latest_keyboard = Some(kb);
-                    out.push(InboundInputPacket::Keyboard(kb));
-                }
-                self.rx_buf.drain(..VRKB_PACKET_SIZE);
-            } else {
-                // Re-sync one byte forward on unknown framing bytes.
-                self.rx_buf.drain(..1);
-            }
         }
         out
     }
@@ -1438,5 +1453,109 @@ mod tests {
         assert_eq!(seen_bytes, 600);
         assert_eq!(ring.len(), 600);
         assert_eq!(r_flood.steps.len(), 1);
+    }
+
+    #[test]
+    fn poll_inputs_preserves_split_vrkb_across_full_budget_polls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pressed_kb = HidKeyboardSample {
+            modifier: 0x02,
+            keys: [1 << 4, 0, 0, 0],
+        };
+        let neutral_kb = HidKeyboardSample::default();
+        let encode_kb = |kb: HidKeyboardSample| {
+            let mut pkt = [0_u8; VRKB_PACKET_SIZE];
+            pkt[0..4].copy_from_slice(b"VRKB");
+            pkt[4..12].copy_from_slice(&kb.modifier.to_le_bytes());
+            for (idx, word) in kb.keys.iter().enumerate() {
+                let off = 12 + idx * 8;
+                pkt[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            pkt
+        };
+        let mut zero_vrin = [0_u8; VRIN_PACKET_SIZE];
+        zero_vrin[0..4].copy_from_slice(b"VRIN");
+
+        let (sent_pressed_tx, sent_pressed_rx) = std::sync::mpsc::channel::<()>();
+        let (send_burst_tx, send_burst_rx) = std::sync::mpsc::channel::<()>();
+        let (burst_ready_tx, burst_ready_rx) = std::sync::mpsc::channel::<()>();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let pressed_pkt = encode_kb(pressed_kb);
+        let neutral_pkt = encode_kb(neutral_kb);
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_nodelay(true);
+            sock.write_all(&pressed_pkt).unwrap();
+            sent_pressed_tx.send(()).unwrap();
+            send_burst_rx.recv().unwrap();
+            // Exact #203 [B1] layout: 146 VRIN (4088 B) + 1 neutral VRKB (44 B, split 8 + 36)
+            // + 145 VRIN (4060 B) = 8192 B (2 * MAX_INBOUND_BYTES_PER_POLL).
+            let mut burst = Vec::with_capacity(MAX_INBOUND_BYTES_PER_POLL * 2);
+            for _ in 0..146 {
+                burst.extend_from_slice(&zero_vrin);
+            }
+            burst.extend_from_slice(&neutral_pkt);
+            for _ in 0..145 {
+                burst.extend_from_slice(&zero_vrin);
+            }
+            assert_eq!(burst.len(), MAX_INBOUND_BYTES_PER_POLL * 2);
+            sock.write_all(&burst).unwrap();
+            burst_ready_tx.send(()).unwrap();
+            let _ = close_rx.recv_timeout(Duration::from_secs(2));
+            drop(sock);
+        });
+
+        let mut client = FrameStreamClient::connect(addr).unwrap();
+        sent_pressed_rx.recv().unwrap();
+        for _ in 0..50 {
+            let _ = client.poll_inputs();
+            if client.latest_keyboard() == Some(pressed_kb) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.latest_keyboard(), Some(pressed_kb));
+        assert_eq!(client.rx_buf.len(), 0);
+
+        send_burst_tx.send(()).unwrap();
+        burst_ready_rx.recv().unwrap();
+
+        // Poll 1: hits the exact 4096 B per-poll cap (146 VRIN decoded, 8 B of neutral VRKB left).
+        let mut poll1 = Vec::new();
+        for _ in 0..50 {
+            poll1 = client.poll_inputs();
+            if !poll1.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(poll1.len(), 146);
+        assert!(
+            poll1
+                .iter()
+                .all(|pkt| matches!(pkt, InboundInputPacket::Npad(_)))
+        );
+        assert_eq!(client.rx_buf.len(), 8);
+        assert_eq!(client.latest_keyboard(), Some(pressed_kb));
+        assert!(!client.is_disconnected());
+
+        // Poll 2: drains remaining 4096 B (36 B completing neutral VRKB + 145 VRIN) without
+        // evicting the 8 B partial header carried over from Poll 1.
+        let poll2 = client.poll_inputs();
+        assert_eq!(poll2.len(), 146);
+        assert_eq!(poll2[0], InboundInputPacket::Keyboard(neutral_kb));
+        assert!(
+            poll2[1..]
+                .iter()
+                .all(|pkt| matches!(pkt, InboundInputPacket::Npad(_)))
+        );
+        assert_eq!(client.latest_keyboard(), Some(neutral_kb));
+        assert_eq!(client.rx_buf.len(), 0);
+        assert!(!client.is_disconnected());
+
+        let _ = close_tx.send(());
+        srv.join().unwrap();
     }
 }

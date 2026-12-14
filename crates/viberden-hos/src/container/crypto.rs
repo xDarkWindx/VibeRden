@@ -779,6 +779,27 @@ mod tests {
     }
 
     #[test]
+    fn nintendo_xts_matches_ieee_p1619_2007_annex_b_vector_1() {
+        // IEEE P1619-2007 Annex B, XTS-AES-128 Test Vector 1:
+        // Key1 = 0x00*16, Key2 = 0x00*16, Data Unit Sequence Number = 0
+        // (16-byte IV = 0x00*16 is identical in IEEE P1619 LE and Nintendo XTS BE),
+        // Plaintext = 0x00*32 (prefix of a 512-byte all-zero sector).
+        let xts = NintendoAes128Xts::new(&[0u8; 32]);
+        let mut sector = [0u8; XTS_SECTOR_SIZE];
+        xts.encrypt_sector(0, &mut sector);
+
+        let expected_first_32: [u8; 32] = [
+            0x91, 0x7c, 0xf6, 0x9e, 0xbd, 0x68, 0xb2, 0xec, 0x9b, 0x9f, 0xe9, 0xa3, 0xea, 0xdd,
+            0xa6, 0x92, 0xcd, 0x43, 0xd2, 0xf5, 0x95, 0x98, 0xed, 0x85, 0x8c, 0x02, 0xc2, 0x65,
+            0x2f, 0xbf, 0x92, 0x2e,
+        ];
+        assert_eq!(&sector[..32], &expected_first_32);
+
+        xts.decrypt_sector(0, &mut sector);
+        assert_eq!(sector, [0u8; XTS_SECTOR_SIZE]);
+    }
+
+    #[test]
     fn sha256_matches_nist_fips180_4_vectors() {
         let vectors: &[(&[u8], [u8; 32])] = &[
             (

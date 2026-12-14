@@ -2,7 +2,7 @@
 
 //! Offline Maxwell shader compilation and directory sweep subcommands (`viberden-cli shader`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read as _, Write};
@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use viberden_shader::{
     MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderStage, TRANSLATOR_REVISION, TranslateConfig,
-    hash_spirv_words, translate_maxwell_to_spirv, validate_spirv_structure,
+    WatchdogReport, hash_spirv_words, translate_maxwell_to_spirv, validate_spirv_structure,
 };
 
 use crate::args::{ShaderCompileArgs, ShaderSweepArgs};
@@ -20,22 +20,52 @@ use crate::session_log::escape_json;
 const MAX_SHADER_FILE_BYTES: u64 = 4_194_304;
 const MAX_SWEEP_FILES: usize = 16_384;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpirvValStatus {
+    Passed,
+    Failed,
+    SkippedNoTool,
+}
+
+impl SpirvValStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::SkippedNoTool => "skipped_no_tool",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SweepEntry {
     file: String,
     ok: bool,
+    translated_ok: bool,
+    structure_valid: bool,
+    spirv_val_status: SpirvValStatus,
     stage: Option<&'static str>,
     spirv_words: usize,
+    watchdog_alerts: Vec<String>,
     error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SweepComparison {
     regressions: Vec<String>,
+    missing_entries: Vec<String>,
     fixes: Vec<String>,
     unchanged_pass: usize,
     unchanged_fail: usize,
     added: usize,
+}
+
+impl SweepComparison {
+    fn total_regressions(&self) -> usize {
+        self.regressions
+            .len()
+            .saturating_add(self.missing_entries.len())
+    }
 }
 
 fn stage_label(stage: ShaderStage) -> &'static str {
@@ -252,11 +282,37 @@ fn collect_sweep_files(
     Ok(())
 }
 
-fn format_results_json(entries: &[SweepEntry], passed: usize, failed: usize) -> String {
-    let mut out = String::with_capacity(256);
+fn format_watchdog_alert(report: &WatchdogReport) -> String {
+    format!(
+        "{} ({}ms, {} ir_nodes)",
+        report.pass_name, report.elapsed_ms, report.ir_nodes
+    )
+}
+
+fn format_json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{}\"", escape_json(item));
+    }
+    out.push(']');
+    out
+}
+
+fn format_results_json(
+    entries: &[SweepEntry],
+    passed: usize,
+    failed: usize,
+    watchdog_reports_count: usize,
+    missing_entries: &[String],
+) -> String {
+    let mut out = String::with_capacity(512);
+    let missing_json = format_json_string_array(missing_entries);
     let _ = writeln!(
         out,
-        "{{\"total\":{},\"passed\":{passed},\"failed\":{failed},\"results\":[",
+        "{{\"total\":{},\"passed\":{passed},\"failed\":{failed},\"watchdog_reports_count\":{watchdog_reports_count},\"missing_entries\":{missing_json},\"results\":[",
         entries.len()
     );
     for (idx, entry) in entries.iter().enumerate() {
@@ -273,12 +329,17 @@ fn format_results_json(entries: &[SweepEntry], passed: usize, failed: usize) -> 
             Some(e) => format!("\"{}\"", escape_json(e)),
             None => String::from("null"),
         };
+        let alerts_json = format_json_string_array(&entry.watchdog_alerts);
         let _ = writeln!(
             out,
-            "  {{\"file\":\"{}\",\"ok\":{},\"stage\":{stage_json},\"spirv_words\":{},\"error\":{err_json}}}{comma}",
+            "  {{\"file\":\"{}\",\"ok\":{},\"translated_ok\":{},\"structure_valid\":{},\"spirv_val_status\":\"{}\",\"stage\":{stage_json},\"spirv_words\":{},\"watchdog_reports_count\":{},\"watchdog_alerts\":{alerts_json},\"error\":{err_json}}}{comma}",
             escape_json(&entry.file),
             entry.ok,
-            entry.spirv_words
+            entry.translated_ok,
+            entry.structure_valid,
+            entry.spirv_val_status.as_str(),
+            entry.spirv_words,
+            entry.watchdog_alerts.len()
         );
     }
     out.push_str("]}\n");
@@ -331,12 +392,15 @@ fn compare_with_baseline(
     baseline: &BTreeMap<String, bool>,
 ) -> SweepComparison {
     let mut regressions = Vec::new();
+    let mut missing_entries = Vec::new();
     let mut fixes = Vec::new();
     let mut unchanged_pass = 0_usize;
     let mut unchanged_fail = 0_usize;
     let mut added = 0_usize;
 
+    let mut present = BTreeSet::new();
     for entry in entries {
+        let _ = present.insert(entry.file.as_str());
         match baseline.get(&entry.file) {
             Some(true) if entry.ok => unchanged_pass = unchanged_pass.saturating_add(1),
             Some(true) => regressions.push(entry.file.clone()),
@@ -346,8 +410,15 @@ fn compare_with_baseline(
         }
     }
 
+    for base_file in baseline.keys() {
+        if !present.contains(base_file.as_str()) {
+            missing_entries.push(base_file.clone());
+        }
+    }
+
     SweepComparison {
         regressions,
+        missing_entries,
         fixes,
         unchanged_pass,
         unchanged_fail,
@@ -359,6 +430,7 @@ fn format_summary_md(
     entries: &[SweepEntry],
     passed: usize,
     failed: usize,
+    watchdog_reports_count: usize,
     comparison: Option<&SweepComparison>,
 ) -> String {
     let mut out = String::with_capacity(512);
@@ -366,10 +438,12 @@ fn format_summary_md(
     let _ = writeln!(out, "- Total: {}", entries.len());
     let _ = writeln!(out, "- Passed: {passed}");
     let _ = writeln!(out, "- Failed: {failed}");
+    let _ = writeln!(out, "- Watchdog alerts: {watchdog_reports_count}");
 
     if let Some(cmp) = comparison {
         out.push_str("\n## Comparison vs Baseline\n\n");
-        let _ = writeln!(out, "- Regressions: {}", cmp.regressions.len());
+        let _ = writeln!(out, "- Regressions: {}", cmp.total_regressions());
+        let _ = writeln!(out, "- Missing entries: {}", cmp.missing_entries.len());
         let _ = writeln!(out, "- Fixes: {}", cmp.fixes.len());
         let _ = writeln!(out, "- Unchanged pass: {}", cmp.unchanged_pass);
         let _ = writeln!(out, "- Unchanged fail: {}", cmp.unchanged_fail);
@@ -377,8 +451,20 @@ fn format_summary_md(
         for reg in &cmp.regressions {
             let _ = writeln!(out, "  - REGRESSION: `{reg}`");
         }
+        for missing in &cmp.missing_entries {
+            let _ = writeln!(out, "  - MISSING: `{missing}`");
+        }
         for fix in &cmp.fixes {
             let _ = writeln!(out, "  - FIXED: `{fix}`");
+        }
+    }
+
+    if watchdog_reports_count > 0 {
+        out.push_str("\n## Watchdog Alerts\n\n");
+        for entry in entries {
+            for alert in &entry.watchdog_alerts {
+                let _ = writeln!(out, "- `{}`: {alert}", entry.file);
+            }
         }
     }
 
@@ -400,8 +486,82 @@ fn format_summary_md(
     out
 }
 
+fn evaluate_translated_spirv<F>(
+    file: String,
+    stage: &'static str,
+    spirv: &[u32],
+    watchdog_alerts: Vec<String>,
+    external_validator: &mut F,
+) -> SweepEntry
+where
+    F: FnMut(&[u32]) -> ExternalValOutcome,
+{
+    if let Err(err) = validate_spirv_structure(spirv) {
+        return SweepEntry {
+            file,
+            ok: false,
+            translated_ok: true,
+            structure_valid: false,
+            spirv_val_status: SpirvValStatus::SkippedNoTool,
+            stage: Some(stage),
+            spirv_words: spirv.len(),
+            watchdog_alerts,
+            error: Some(format!("SPIR-V structural validation failed: {err}")),
+        };
+    }
+
+    match external_validator(spirv) {
+        ExternalValOutcome::Passed => SweepEntry {
+            file,
+            ok: true,
+            translated_ok: true,
+            structure_valid: true,
+            spirv_val_status: SpirvValStatus::Passed,
+            stage: Some(stage),
+            spirv_words: spirv.len(),
+            watchdog_alerts,
+            error: None,
+        },
+        ExternalValOutcome::Unavailable => SweepEntry {
+            file,
+            ok: true,
+            translated_ok: true,
+            structure_valid: true,
+            spirv_val_status: SpirvValStatus::SkippedNoTool,
+            stage: Some(stage),
+            spirv_words: spirv.len(),
+            watchdog_alerts,
+            error: None,
+        },
+        ExternalValOutcome::Failed(msg) => SweepEntry {
+            file,
+            ok: false,
+            translated_ok: true,
+            structure_valid: true,
+            spirv_val_status: SpirvValStatus::Failed,
+            stage: Some(stage),
+            spirv_words: spirv.len(),
+            watchdog_alerts,
+            error: Some(format!("spirv-val failed: {msg}")),
+        },
+    }
+}
+
 /// Runs `viberden-cli shader sweep <dir> --out <dir> [--compare <prev.json>]`.
 pub(crate) fn run_shader_sweep(args: &ShaderSweepArgs, out: &mut dyn Write) -> Result<(), String> {
+    let config = TranslateConfig::default();
+    run_shader_sweep_with_hooks(args, out, &config, try_external_spirv_val)
+}
+
+fn run_shader_sweep_with_hooks<F>(
+    args: &ShaderSweepArgs,
+    out: &mut dyn Write,
+    config: &TranslateConfig,
+    mut external_validator: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u32]) -> ExternalValOutcome,
+{
     let root_meta = fs::symlink_metadata(&args.input_dir)
         .map_err(|err| format!("failed to stat `{}`: {err}", args.input_dir.display()))?;
     // `symlink_metadata().file_type().is_dir()` is false for both symlinks and non-directories.
@@ -426,71 +586,100 @@ pub(crate) fn run_shader_sweep(args: &ShaderSweepArgs, out: &mut dyn Write) -> R
     collect_sweep_files(&args.input_dir, &args.input_dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let config = TranslateConfig::default();
     let mut entries = Vec::with_capacity(files.len());
     let mut passed = 0_usize;
     let mut failed = 0_usize;
+    let mut watchdog_reports_count = 0_usize;
 
     for (rel, path) in files {
         let entry = match read_bounded_shader(&path) {
-            Ok(bytes) => match translate_maxwell_to_spirv(&bytes, &config) {
+            Ok(bytes) => match translate_maxwell_to_spirv(&bytes, config) {
                 Ok(res) => {
-                    passed = passed.saturating_add(1);
-                    SweepEntry {
-                        file: rel,
-                        ok: true,
-                        stage: Some(stage_label(res.stage)),
-                        spirv_words: res.spirv.len(),
-                        error: None,
-                    }
+                    let alerts: Vec<String> = res
+                        .stats
+                        .watchdog_alerts
+                        .iter()
+                        .map(format_watchdog_alert)
+                        .collect();
+                    evaluate_translated_spirv(
+                        rel,
+                        stage_label(res.stage),
+                        &res.spirv,
+                        alerts,
+                        &mut external_validator,
+                    )
                 }
-                Err(err) => {
-                    failed = failed.saturating_add(1);
-                    SweepEntry {
-                        file: rel,
-                        ok: false,
-                        stage: None,
-                        spirv_words: 0,
-                        error: Some(err.to_string()),
-                    }
-                }
-            },
-            Err(err) => {
-                failed = failed.saturating_add(1);
-                SweepEntry {
+                Err(err) => SweepEntry {
                     file: rel,
                     ok: false,
+                    translated_ok: false,
+                    structure_valid: false,
+                    spirv_val_status: SpirvValStatus::SkippedNoTool,
                     stage: None,
                     spirv_words: 0,
-                    error: Some(err),
-                }
-            }
+                    watchdog_alerts: Vec::new(),
+                    error: Some(err.to_string()),
+                },
+            },
+            Err(err) => SweepEntry {
+                file: rel,
+                ok: false,
+                translated_ok: false,
+                structure_valid: false,
+                spirv_val_status: SpirvValStatus::SkippedNoTool,
+                stage: None,
+                spirv_words: 0,
+                watchdog_alerts: Vec::new(),
+                error: Some(err),
+            },
         };
+        if entry.ok {
+            passed = passed.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
+        }
+        watchdog_reports_count = watchdog_reports_count.saturating_add(entry.watchdog_alerts.len());
         entries.push(entry);
     }
 
     let comparison = baseline
         .as_ref()
         .map(|base| compare_with_baseline(&entries, base));
+    let missing_entries: &[String] = comparison
+        .as_ref()
+        .map_or(&[], |cmp| cmp.missing_entries.as_slice());
 
     fs::create_dir_all(&args.out_dir)
         .map_err(|err| format!("failed to create `{}`: {err}", args.out_dir.display()))?;
-    let results_json = format_results_json(&entries, passed, failed);
-    let summary_md = format_summary_md(&entries, passed, failed, comparison.as_ref());
+    let results_json = format_results_json(
+        &entries,
+        passed,
+        failed,
+        watchdog_reports_count,
+        missing_entries,
+    );
+    let summary_md = format_summary_md(
+        &entries,
+        passed,
+        failed,
+        watchdog_reports_count,
+        comparison.as_ref(),
+    );
     fs::write(args.out_dir.join("results.json"), results_json.as_bytes())
         .map_err(|err| format!("failed to write results.json: {err}"))?;
     fs::write(args.out_dir.join("summary.md"), summary_md.as_bytes())
         .map_err(|err| format!("failed to write summary.md: {err}"))?;
 
     let mut line = format!(
-        "shader_sweep: total={} passed={passed} failed={failed}",
+        "shader_sweep: total={} passed={passed} failed={failed} watchdog_alerts={watchdog_reports_count}",
         entries.len()
     );
     if let Some(cmp) = &comparison {
         let _ = write!(
             line,
-            " regressions={} fixes={}",
-            cmp.regressions.len(),
+            " regressions={} missing={} fixes={}",
+            cmp.total_regressions(),
+            cmp.missing_entries.len(),
             cmp.fixes.len()
         );
     }
@@ -498,12 +687,19 @@ pub(crate) fn run_shader_sweep(args: &ShaderSweepArgs, out: &mut dyn Write) -> R
     out.write_all(line.as_bytes())
         .map_err(|err| format!("failed to write sweep summary: {err}"))?;
 
+    if entries.is_empty() {
+        return Err(format!(
+            "shader sweep found 0 shader files in `{}` (0 cases executed is not green)",
+            args.input_dir.display()
+        ));
+    }
     if let Some(cmp) = comparison
-        && !cmp.regressions.is_empty()
+        && cmp.total_regressions() > 0
     {
         return Err(format!(
-            "shader sweep detected {} regression(s) vs baseline",
-            cmp.regressions.len()
+            "shader sweep detected {} regression(s) vs baseline ({} missing)",
+            cmp.total_regressions(),
+            cmp.missing_entries.len()
         ));
     }
     Ok(())
@@ -515,15 +711,16 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use viberden_shader::MaxwellHeader;
     use viberden_shader::frontend::maxwell::pack_bundles;
+    use viberden_shader::{MaxwellHeader, TranslateConfig};
 
     use crate::args::{ShaderCompileArgs, ShaderStageArg, ShaderSweepArgs};
 
     use super::{
-        ExternalValOutcome, SweepEntry, compare_with_baseline, hex_bytes,
+        ExternalValOutcome, SpirvValStatus, SweepEntry, compare_with_baseline,
+        evaluate_translated_spirv, format_json_string_array, hex_bytes,
         parse_baseline_results_json, read_bounded_shader_with_limit, run_shader_compile,
-        run_shader_sweep, try_external_spirv_val,
+        run_shader_sweep, run_shader_sweep_with_hooks, try_external_spirv_val,
     };
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -651,18 +848,31 @@ mod tests {
         )
         .unwrap();
         let line1 = String::from_utf8(stdout1).unwrap();
-        assert_eq!(line1, "shader_sweep: total=3 passed=2 failed=1\n");
+        assert_eq!(
+            line1,
+            "shader_sweep: total=3 passed=2 failed=1 watchdog_alerts=0\n"
+        );
 
         let results1 = fs::read_to_string(out1.join("results.json")).unwrap();
-        assert!(results1.contains("\"total\":3,\"passed\":2,\"failed\":1"));
-        assert!(results1.contains("\"file\":\"a_frag.vrshader\",\"ok\":true"));
-        assert!(results1.contains("\"file\":\"sub/b_vert.vrshader\",\"ok\":true"));
-        assert!(results1.contains("\"file\":\"c_bad.vrshader\",\"ok\":false"));
+        assert!(results1.contains(
+            "\"total\":3,\"passed\":2,\"failed\":1,\"watchdog_reports_count\":0,\"missing_entries\":[]"
+        ));
+        assert!(results1.contains(
+            "\"file\":\"a_frag.vrshader\",\"ok\":true,\"translated_ok\":true,\"structure_valid\":true"
+        ));
+        assert!(results1.contains(
+            "\"file\":\"sub/b_vert.vrshader\",\"ok\":true,\"translated_ok\":true,\"structure_valid\":true"
+        ));
+        assert!(results1.contains(
+            "\"file\":\"c_bad.vrshader\",\"ok\":false,\"translated_ok\":false,\"structure_valid\":false,\"spirv_val_status\":\"skipped_no_tool\""
+        ));
         // Verify exact comma placement (comma between items, no trailing comma on last item).
         assert!(results1.contains("\"error\":null},\n  {\"file\":\"c_bad.vrshader\""));
         assert!(results1.ends_with("\"error\":null}\n]}\n"));
         let summary1 = fs::read_to_string(out1.join("summary.md")).unwrap();
         assert!(summary1.contains("- Passed: 2\n"));
+        assert!(summary1.contains("- Watchdog alerts: 0\n"));
+        assert!(!summary1.contains("## Watchdog Alerts"));
         assert!(summary1.contains("## Failure Ranking\n"));
 
         // Fix `c_bad.vrshader` -> compare against out1/results.json -> 1 fix, 0 regressions -> Ok.
@@ -681,9 +891,10 @@ mod tests {
         let line2 = String::from_utf8(stdout2).unwrap();
         assert_eq!(
             line2,
-            "shader_sweep: total=3 passed=3 failed=0 regressions=0 fixes=1\n"
+            "shader_sweep: total=3 passed=3 failed=0 watchdog_alerts=0 regressions=0 missing=0 fixes=1\n"
         );
         let summary2 = fs::read_to_string(out2.join("summary.md")).unwrap();
+        assert!(summary2.contains("- Missing entries: 0\n"));
         assert!(summary2.contains("- Fixes: 1\n"));
         assert!(summary2.contains("FIXED: `c_bad.vrshader`"));
 
@@ -717,7 +928,7 @@ mod tests {
             .is_err()
         );
 
-        // Direct baseline parser + comparison edge cases (including unchanged_fail).
+        // Direct baseline parser + comparison edge cases (including unchanged_fail & missing_entries).
         let parsed = parse_baseline_results_json(&results1).unwrap();
         assert_eq!(parsed.get("a_frag.vrshader"), Some(&true));
         assert_eq!(parsed.get("c_bad.vrshader"), Some(&false));
@@ -726,15 +937,221 @@ mod tests {
             &[SweepEntry {
                 file: String::from("c_bad.vrshader"),
                 ok: false,
+                translated_ok: false,
+                structure_valid: false,
+                spirv_val_status: SpirvValStatus::SkippedNoTool,
                 stage: None,
                 spirv_words: 0,
+                watchdog_alerts: Vec::new(),
                 error: Some(String::from("still bad")),
             }],
             &parsed,
         );
         assert_eq!(cmp.regressions.len(), 0);
+        assert_eq!(
+            cmp.missing_entries,
+            vec![
+                String::from("a_frag.vrshader"),
+                String::from("sub/b_vert.vrshader"),
+            ]
+        );
+        assert_eq!(cmp.total_regressions(), 2);
         assert_eq!(cmp.fixes.len(), 0);
         assert_eq!(cmp.unchanged_fail, 1);
         assert_eq!(cmp.added, 0);
+    }
+
+    #[test]
+    fn shader_sweep_fails_closed_on_empty_dir_and_missing_baseline_entries() {
+        let root = temp_dir("sweep-empty-missing");
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        // 1. Empty directory without baseline MUST fail closed (0 cases executed is not green).
+        let out_empty = root.join("out_empty");
+        let mut stdout = Vec::new();
+        let err = run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: empty_dir.clone(),
+                out_dir: out_empty.clone(),
+                compare: None,
+            },
+            &mut stdout,
+        )
+        .unwrap_err();
+        assert!(err.contains("0 shader files"));
+        let res_empty = fs::read_to_string(out_empty.join("results.json")).unwrap();
+        assert!(res_empty.contains("\"total\":0,\"passed\":0,\"failed\":0"));
+
+        // 2. Build a 2-shader baseline, then remove 1 shader -> partial removal fails closed.
+        let in_dir = root.join("shaders");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::write(in_dir.join("a.vrshader"), valid_fragment_shader()).unwrap();
+        fs::write(in_dir.join("b.vrshader"), valid_vertex_shader()).unwrap();
+
+        let out_base = root.join("out_base");
+        stdout.clear();
+        run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: in_dir.clone(),
+                out_dir: out_base.clone(),
+                compare: None,
+            },
+            &mut stdout,
+        )
+        .unwrap();
+
+        fs::remove_file(in_dir.join("b.vrshader")).unwrap();
+        let out_partial = root.join("out_partial");
+        stdout.clear();
+        let partial_err = run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: in_dir,
+                out_dir: out_partial.clone(),
+                compare: Some(out_base.join("results.json")),
+            },
+            &mut stdout,
+        )
+        .unwrap_err();
+        assert!(partial_err.contains("1 regression(s)"));
+        assert!(partial_err.contains("1 missing"));
+        let partial_json = fs::read_to_string(out_partial.join("results.json")).unwrap();
+        assert!(partial_json.contains("\"missing_entries\":[\"b.vrshader\"]"));
+        let partial_md = fs::read_to_string(out_partial.join("summary.md")).unwrap();
+        assert!(partial_md.contains("- Regressions: 1\n"));
+        assert!(partial_md.contains("- Missing entries: 1\n"));
+        assert!(partial_md.contains("  - MISSING: `b.vrshader`\n"));
+
+        // 3. Total removal (empty dir vs non-empty baseline) fails closed and records both missing.
+        let out_total_removed = root.join("out_total_removed");
+        stdout.clear();
+        let total_err = run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: empty_dir,
+                out_dir: out_total_removed.clone(),
+                compare: Some(out_base.join("results.json")),
+            },
+            &mut stdout,
+        )
+        .unwrap_err();
+        assert!(total_err.contains("0 shader files"));
+        let total_json = fs::read_to_string(out_total_removed.join("results.json")).unwrap();
+        assert!(total_json.contains("\"missing_entries\":[\"a.vrshader\",\"b.vrshader\"]"));
+    }
+
+    #[test]
+    fn shader_sweep_distinguishes_translation_validation_and_surfaces_watchdogs() {
+        let root = temp_dir("sweep-val-watchdog");
+        let in_dir = root.join("shaders");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::write(in_dir.join("frag.vrshader"), valid_fragment_shader()).unwrap();
+
+        // 1. Structural validation failure: translated_ok=true, structure_valid=false, ok=false.
+        let mut called = false;
+        let bad_struct = evaluate_translated_spirv(
+            String::from("bad_struct.vrshader"),
+            "fragment",
+            &[0xDEAD_BEEF],
+            vec![String::from("pass_a (5ms, 2 ir_nodes)")],
+            &mut |_| {
+                called = true;
+                ExternalValOutcome::Passed
+            },
+        );
+        assert!(!called);
+        assert!(!bad_struct.ok);
+        assert!(bad_struct.translated_ok);
+        assert!(!bad_struct.structure_valid);
+        assert_eq!(bad_struct.spirv_val_status, SpirvValStatus::SkippedNoTool);
+        assert!(
+            bad_struct
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SPIR-V structural validation failed"))
+        );
+
+        // 2. External spirv-val Passed + low watchdog threshold (0ms) -> 3 alerts surfaced.
+        let low_watchdog_cfg = TranslateConfig {
+            watchdog_threshold_ms: 0,
+            ..TranslateConfig::default()
+        };
+        let out_pass = root.join("out_pass");
+        let mut stdout = Vec::new();
+        run_shader_sweep_with_hooks(
+            &ShaderSweepArgs {
+                input_dir: in_dir.clone(),
+                out_dir: out_pass.clone(),
+                compare: None,
+            },
+            &mut stdout,
+            &low_watchdog_cfg,
+            |_| ExternalValOutcome::Passed,
+        )
+        .unwrap();
+        let line_pass = String::from_utf8(stdout.clone()).unwrap();
+        assert_eq!(
+            line_pass,
+            "shader_sweep: total=1 passed=1 failed=0 watchdog_alerts=3\n"
+        );
+        let json_pass = fs::read_to_string(out_pass.join("results.json")).unwrap();
+        assert!(json_pass.contains("\"watchdog_reports_count\":3"));
+        assert!(json_pass.contains(
+            "\"ok\":true,\"translated_ok\":true,\"structure_valid\":true,\"spirv_val_status\":\"passed\""
+        ));
+        assert!(json_pass.contains("maxwell_lower ("));
+        assert!(json_pass.contains("collect_resources ("));
+        assert!(json_pass.contains("spirv_emit ("));
+        let md_pass = fs::read_to_string(out_pass.join("summary.md")).unwrap();
+        assert!(md_pass.contains("- Watchdog alerts: 3\n"));
+        assert!(md_pass.contains("## Watchdog Alerts\n"));
+        assert!(md_pass.contains("- `frag.vrshader`: maxwell_lower ("));
+
+        // 3. External spirv-val Failed -> translated_ok=true, structure_valid=true, spirv_val_status="failed", ok=false!
+        let out_val_fail = root.join("out_val_fail");
+        stdout.clear();
+        run_shader_sweep_with_hooks(
+            &ShaderSweepArgs {
+                input_dir: in_dir.clone(),
+                out_dir: out_val_fail.clone(),
+                compare: None,
+            },
+            &mut stdout,
+            &TranslateConfig::default(),
+            |_| ExternalValOutcome::Failed(String::from("bad opcode")),
+        )
+        .unwrap();
+        let json_fail = fs::read_to_string(out_val_fail.join("results.json")).unwrap();
+        assert!(json_fail.contains("\"total\":1,\"passed\":0,\"failed\":1"));
+        assert!(json_fail.contains(
+            "\"ok\":false,\"translated_ok\":true,\"structure_valid\":true,\"spirv_val_status\":\"failed\""
+        ));
+        assert!(json_fail.contains("spirv-val failed: bad opcode"));
+
+        // 4. External spirv-val Unavailable -> spirv_val_status="skipped_no_tool", ok=true.
+        let out_skip = root.join("out_skip");
+        stdout.clear();
+        run_shader_sweep_with_hooks(
+            &ShaderSweepArgs {
+                input_dir: in_dir,
+                out_dir: out_skip.clone(),
+                compare: None,
+            },
+            &mut stdout,
+            &TranslateConfig::default(),
+            |_| ExternalValOutcome::Unavailable,
+        )
+        .unwrap();
+        let json_skip = fs::read_to_string(out_skip.join("results.json")).unwrap();
+        assert!(json_skip.contains(
+            "\"ok\":true,\"translated_ok\":true,\"structure_valid\":true,\"spirv_val_status\":\"skipped_no_tool\""
+        ));
+
+        // Direct check on JSON string array comma formatting (0, 1, 2 items).
+        assert_eq!(format_json_string_array(&[]), "[]");
+        assert_eq!(format_json_string_array(&[String::from("a")]), "[\"a\"]");
+        assert_eq!(
+            format_json_string_array(&[String::from("a"), String::from("b")]),
+            "[\"a\",\"b\"]"
+        );
     }
 }

@@ -6,6 +6,7 @@
 pub mod acc;
 pub mod aoc;
 pub mod applet;
+pub mod audio;
 pub mod bsd;
 pub mod csrng;
 pub mod fsp_srv;
@@ -40,6 +41,21 @@ pub use applet::{
     LibraryAppletCreator, LockAccessor, MAX_ALLOWED_VOLUME, MAX_APPLET_CHANNEL_ITEMS,
     MAX_APPLET_STORAGE_BYTES, MIN_ALLOWED_VOLUME, OperationMode, PLATFORM_REGION_GLOBAL,
     STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController, StorageAccessor, WindowController,
+};
+pub use audio::{
+    AUDCTL_COMMANDS, AUDIO_CTL_TARGET_COUNT, AUDIO_CTL_VOLUME_MAX, AUDIO_CTL_VOLUME_MIN,
+    AUDIO_DEVICE_COMMANDS, AUDIO_DEVICE_NAME_SIZE, AUDIO_OUT_BUFFER_STRUCT_SIZE,
+    AUDIO_OUT_DEFAULT_CHANNELS, AUDIO_OUT_DEFAULT_SAMPLE_RATE, AUDIO_OUT_MAX_BUFFERS,
+    AUDIO_OUT_MAX_SESSIONS, AUDIO_OUT_STATE_STARTED, AUDIO_OUT_STATE_STOPPED,
+    AUDIO_RENDERER_MAX_SESSIONS, AUDIO_RENDERER_PARAM_SIZE, AUDIO_RESULT_BUFFER_COUNT_REACHED,
+    AUDIO_RESULT_INSUFFICIENT_BUFFER, AUDIO_RESULT_INVALID_ARGUMENT,
+    AUDIO_RESULT_INVALID_CHANNEL_COUNT, AUDIO_RESULT_INVALID_HANDLE, AUDIO_RESULT_INVALID_REVISION,
+    AUDIO_RESULT_INVALID_SAMPLE_RATE, AUDIO_RESULT_INVALID_UPDATE_INFO, AUDIO_RESULT_NOT_FOUND,
+    AUDIO_RESULT_NOT_SUPPORTED, AUDIO_RESULT_OPERATION_FAILED, AUDIO_RESULT_OUT_OF_SESSIONS,
+    AUDIO_SAMPLE_FORMAT_PCM_INT16, AUDIO_UPDATE_DATA_HEADER_SIZE, AUDOUT_COMMANDS,
+    AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS, AUDREN_MANAGER_COMMANDS, AudioControllerService,
+    AudioDevice, AudioOut, AudioOutManager, AudioPcmSink, AudioRenderer, AudioRendererManager,
+    AudioRendererParams, AudioState, calc_work_buffer_size, decode_audio_revision,
 };
 pub use bsd::{
     BSD_AF_INET, BSD_CLIENT_COMMANDS, BSD_F_GETFL, BSD_F_SETFL, BSD_O_NONBLOCK, BSD_SOCK_DGRAM,
@@ -126,6 +142,7 @@ pub struct ServiceSet {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
     apm_state: Arc<Mutex<ApmState>>,
+    audio_state: Arc<Mutex<AudioState>>,
     account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
     bsd_state: Arc<Mutex<BsdState>>,
@@ -162,6 +179,7 @@ impl ServiceSet {
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
             apm_state,
+            audio_state: Arc::new(Mutex::new(AudioState::new())),
             account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
@@ -211,6 +229,12 @@ impl ServiceSet {
     #[must_use]
     pub fn apm_state(&self) -> Arc<Mutex<ApmState>> {
         Arc::clone(&self.apm_state)
+    }
+
+    /// Returns a shared handle to the per-session [`AudioState`].
+    #[must_use]
+    pub fn audio_state(&self) -> Arc<Mutex<AudioState>> {
+        Arc::clone(&self.audio_state)
     }
 
     /// Registers all implemented Phase 1 HOS services into `registry`, sharing this session's
@@ -343,6 +367,21 @@ impl ServiceSet {
                 Box::new(NvDrvService::new(name, Arc::clone(&nvdrv_state)))
             })?;
         }
+
+        let audout_state = Arc::clone(&self.audio_state);
+        registry.register("audout:u", move || {
+            Box::new(AudioOutManager::with_state(Arc::clone(&audout_state)))
+        })?;
+        let audren_state = Arc::clone(&self.audio_state);
+        registry.register("audren:u", move || {
+            Box::new(AudioRendererManager::with_state(Arc::clone(&audren_state)))
+        })?;
+        let audctl_state = Arc::clone(&self.audio_state);
+        registry.register("audctl", move || {
+            Box::new(AudioControllerService::with_state(Arc::clone(
+                &audctl_state,
+            )))
+        })?;
 
         Ok(())
     }
@@ -755,13 +794,18 @@ mod tests {
             &service_set.nvdrv_state(),
             &service_set.nvdrv_state()
         ));
+        assert!(Arc::ptr_eq(
+            &service_set.audio_state(),
+            &service_set.audio_state()
+        ));
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
             "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
             "nvdrv:s", "nvdrv:t",
         ];
         let extra_commercial_services = [
-            "acc:u0", "acc:u1", "bsd:s", "bsd:u", "lm", "pctl", "pctl:a", "pctl:s", "pctl:r",
+            "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "lm", "pctl",
+            "pctl:a", "pctl:s", "pctl:r",
         ];
         assert_eq!(
             reg.len(),

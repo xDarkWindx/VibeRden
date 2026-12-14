@@ -1,0 +1,2819 @@
+//! Horizon OS pure Layer 1 audio services (`#![forbid(unsafe_code)]`).
+//!
+//! Direct Rust translation of the isolated Horizon OS audio service interfaces from
+//! `Vibeden/src/core/hle/service/audio/`:
+//! - `audout:u` ([`AudioOutManager`] + [`AudioOut`]) with bounded 32-buffer queue, deterministic
+//!   buffer release, and optional [`AudioPcmSink`] hook for future Layer 2 WASAPI output.
+//! - `audren:u` ([`AudioRendererManager`] + [`AudioRenderer`] + [`AudioDevice`]) with checked
+//!   `GetWorkBufferSize`, `REV*` revision validation, and valid 64-byte `UpdateDataHeader` replies.
+//! - `audctl` ([`AudioController`]) with target volume, mute, output mode, and active target.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use viberden_types::KernelObjectHandle;
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+
+const AUDIO_ERROR_MODULE: u32 = 153;
+
+const fn audio_result(desc: u32) -> ResultCode {
+    ResultCode::from_raw(AUDIO_ERROR_MODULE.wrapping_add(desc.wrapping_shl(9)))
+}
+
+/// Audio service result: resource not found (`module = 153, desc = 1`).
+pub const AUDIO_RESULT_NOT_FOUND: ResultCode = audio_result(1);
+/// Audio service result: operation failed (`module = 153, desc = 2`).
+pub const AUDIO_RESULT_OPERATION_FAILED: ResultCode = audio_result(2);
+/// Audio service result: invalid sample rate (`module = 153, desc = 3`).
+pub const AUDIO_RESULT_INVALID_SAMPLE_RATE: ResultCode = audio_result(3);
+/// Audio service result: insufficient buffer (`module = 153, desc = 4`).
+pub const AUDIO_RESULT_INSUFFICIENT_BUFFER: ResultCode = audio_result(4);
+/// Audio service result: out of sessions (`module = 153, desc = 5`).
+pub const AUDIO_RESULT_OUT_OF_SESSIONS: ResultCode = audio_result(5);
+/// Audio service result: buffer count limit reached (`module = 153, desc = 8`).
+pub const AUDIO_RESULT_BUFFER_COUNT_REACHED: ResultCode = audio_result(8);
+/// Audio service result: invalid channel count (`module = 153, desc = 10`).
+pub const AUDIO_RESULT_INVALID_CHANNEL_COUNT: ResultCode = audio_result(10);
+/// Audio service result: invalid update info (`module = 153, desc = 41`).
+pub const AUDIO_RESULT_INVALID_UPDATE_INFO: ResultCode = audio_result(41);
+/// Audio service result: operation not supported (`module = 153, desc = 513`).
+pub const AUDIO_RESULT_NOT_SUPPORTED: ResultCode = audio_result(513);
+/// Audio service result: invalid argument (`module = 153, desc = 900`).
+pub const AUDIO_RESULT_INVALID_ARGUMENT: ResultCode = audio_result(900);
+/// Audio service result: invalid handle (`module = 153, desc = 1536`).
+pub const AUDIO_RESULT_INVALID_HANDLE: ResultCode = audio_result(1536);
+/// Audio service result: invalid revision (`module = 153, desc = 1537`).
+pub const AUDIO_RESULT_INVALID_REVISION: ResultCode = audio_result(1537);
+
+/// Fixed byte length of a Horizon OS `AudioDeviceName` entry (`0x100`).
+pub const AUDIO_DEVICE_NAME_SIZE: usize = 0x100;
+/// Maximum simultaneously queued/released buffers per `IAudioOut` session (`32`).
+pub const AUDIO_OUT_MAX_BUFFERS: usize = 32;
+/// Maximum simultaneous `IAudioOut` sessions (`4`).
+pub const AUDIO_OUT_MAX_SESSIONS: usize = 4;
+/// Maximum simultaneous `IAudioRenderer` sessions (`2`).
+pub const AUDIO_RENDERER_MAX_SESSIONS: usize = 2;
+/// Default `audout:u` sample rate (`48000 Hz`).
+pub const AUDIO_OUT_DEFAULT_SAMPLE_RATE: u32 = 48_000;
+/// Default `audout:u` channel count (`2`, stereo).
+pub const AUDIO_OUT_DEFAULT_CHANNELS: u32 = 2;
+/// Horizon OS `SampleFormat::PcmInt16` (`2`).
+pub const AUDIO_SAMPLE_FORMAT_PCM_INT16: u32 = 2;
+/// Horizon OS `AudioOutState::Started` (`0`).
+pub const AUDIO_OUT_STATE_STARTED: u32 = 0;
+/// Horizon OS `AudioOutState::Stopped` (`1`).
+pub const AUDIO_OUT_STATE_STOPPED: u32 = 1;
+/// Size of `AudioOutBuffer` descriptor in bytes (`0x28`).
+pub const AUDIO_OUT_BUFFER_STRUCT_SIZE: usize = 0x28;
+/// Size of `AudioRendererParameterInternal` in bytes (`0x34`).
+pub const AUDIO_RENDERER_PARAM_SIZE: usize = 0x34;
+/// Size of `UpdateDataHeader` in bytes (`0x40`).
+pub const AUDIO_UPDATE_DATA_HEADER_SIZE: usize = 0x40;
+/// Minimum `audctl` target volume (`0`).
+pub const AUDIO_CTL_VOLUME_MIN: i32 = 0;
+/// Maximum `audctl` target volume (`15`).
+pub const AUDIO_CTL_VOLUME_MAX: i32 = 15;
+/// Number of `audctl` output targets (`0..4`).
+pub const AUDIO_CTL_TARGET_COUNT: usize = 4;
+
+const DEFAULT_DEVICE_OUT_NAME: &str = "DeviceOut";
+const AUDIO_DEVICE_NAMES: [&str; 3] = [
+    "AudioStereoJackOutput",
+    "AudioBuiltInSpeakerOutput",
+    "AudioTvOutput",
+];
+const ACTIVE_AUDIO_DEVICE_NAME: &str = "AudioTvOutput";
+const REV_MAGIC: u32 = u32::from_le_bytes(*b"REV\0");
+const NATIVE_REV_MAGIC: u32 = u32::from_le_bytes(*b"REv\0");
+const REV1_MAGIC: u32 = u32::from_le_bytes(*b"REV1");
+const MAX_USER_REVISION: u32 = 15;
+const MAX_NATIVE_REVISION: u32 = 16;
+
+/// Static command table for `audout:u::IAudioOutManager`.
+pub const AUDOUT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "ListAudioOuts",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "OpenAudioOut",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "ListAudioOutsAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "OpenAudioOutAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audout:u::IAudioOut`.
+pub const AUDOUT_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetAudioOutState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Start",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Stop",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "AppendAudioOutBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "RegisterBufferEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "GetReleasedAudioOutBuffers",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "ContainsAudioOutBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "AppendAudioOutBufferAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "GetReleasedAudioOutBuffersAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "GetAudioOutBufferCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "GetAudioOutPlayedSampleCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "FlushAudioOutBuffers",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "SetAudioOutVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 13,
+        name: "GetAudioOutVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audren:u::IAudioRendererManager`.
+pub const AUDREN_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "OpenAudioRenderer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetWorkBufferSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetAudioDeviceService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "OpenAudioRendererForMemoryPool",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "GetAudioDeviceServiceWithRevisionInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audren:u::IAudioRenderer`.
+pub const AUDREN_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetSampleRate",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetSampleCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetMixBufferCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "RequestUpdate",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "Start",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "Stop",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "QuerySystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "SetRenderingTimeLimit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "GetRenderingTimeLimit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "RequestUpdateAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "ExecuteAudioRendererRendering",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "SetVoiceDropParameter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 13,
+        name: "GetVoiceDropParameter",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audren:u::IAudioDevice`.
+pub const AUDIO_DEVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "ListAudioDeviceName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetAudioDeviceOutputVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetAudioDeviceOutputVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetActiveAudioDeviceName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "QueryAudioDeviceSystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "GetActiveChannelCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "ListAudioDeviceNameAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "SetAudioDeviceOutputVolumeAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "GetAudioDeviceOutputVolumeAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "GetActiveAudioDeviceNameAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "QueryAudioDeviceInputEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audctl::IAudioController`.
+pub const AUDCTL_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetTargetVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetTargetVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetTargetVolumeMin",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetTargetVolumeMax",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "IsTargetMute",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 17,
+        name: "GetAudioOutputMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 18,
+        name: "SetAudioOutputMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22,
+        name: "GetAudioOutputTarget",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Optional Layer 2 PCM output sink hook (e.g. future WASAPI backend).
+pub trait AudioPcmSink: Send + Sync + fmt::Debug {
+    /// Called when `IAudioOut` accepts a PCM buffer for playback.
+    fn submit_pcm_metadata(
+        &self,
+        sample_rate: u32,
+        channel_count: u32,
+        volume: f32,
+        sample_count: u64,
+    );
+}
+
+/// Shared per-session state for `audout:u`, `audren:u`, and `audctl`.
+#[derive(Debug)]
+pub struct AudioState {
+    audout_open_sessions: usize,
+    audren_open_sessions: usize,
+    device_volumes: [f32; 3],
+    active_channel_count: u32,
+    ctl_volumes: [i32; AUDIO_CTL_TARGET_COUNT],
+    ctl_muted: [bool; AUDIO_CTL_TARGET_COUNT],
+    ctl_output_modes: [u32; AUDIO_CTL_TARGET_COUNT],
+    ctl_active_target: u32,
+    pcm_sink: Option<Arc<dyn AudioPcmSink>>,
+}
+
+impl Default for AudioState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioState {
+    /// Creates a deterministic default [`AudioState`] for a new session.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            audout_open_sessions: 0,
+            audren_open_sessions: 0,
+            device_volumes: [1.0; 3],
+            active_channel_count: AUDIO_OUT_DEFAULT_CHANNELS,
+            ctl_volumes: [AUDIO_CTL_VOLUME_MAX; AUDIO_CTL_TARGET_COUNT],
+            ctl_muted: [false; AUDIO_CTL_TARGET_COUNT],
+            ctl_output_modes: [1; AUDIO_CTL_TARGET_COUNT],
+            ctl_active_target: 0,
+            pcm_sink: None,
+        }
+    }
+
+    /// Attaches an optional Layer 2 [`AudioPcmSink`] for PCM output observation.
+    pub fn set_pcm_sink(&mut self, sink: Arc<dyn AudioPcmSink>) {
+        self.pcm_sink = Some(sink);
+    }
+
+    /// Returns the number of currently open `IAudioOut` sessions.
+    #[must_use]
+    pub const fn audout_open_sessions(&self) -> usize {
+        self.audout_open_sessions
+    }
+
+    /// Returns the number of currently open `IAudioRenderer` sessions.
+    #[must_use]
+    pub const fn audren_open_sessions(&self) -> usize {
+        self.audren_open_sessions
+    }
+}
+
+/// Decoded `AudioRendererParameterInternal` (52 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioRendererParams {
+    /// Sample rate in Hz (e.g. `48000`).
+    pub sample_rate: u32,
+    /// Samples per frame (e.g. `240`).
+    pub sample_count: u32,
+    /// Mix buffer count.
+    pub mixes: u32,
+    /// Sub-mix count.
+    pub sub_mixes: u32,
+    /// Voice count.
+    pub voices: u32,
+    /// Sink count.
+    pub sinks: u32,
+    /// Effect count.
+    pub effects: u32,
+    /// Performance metric frame count.
+    pub perf_frames: u32,
+    /// Whether voice dropping is enabled.
+    pub voice_drop_enabled: u8,
+    /// Rendering device selector.
+    pub rendering_device: u8,
+    /// Execution mode (`0` = Auto, `1` = Manual).
+    pub execution_mode: u8,
+    /// Splitter info count.
+    pub splitter_infos: u32,
+    /// Splitter destination count.
+    pub splitter_destinations: i32,
+    /// External context size in bytes.
+    pub external_context_size: u32,
+    /// User revision magic (e.g. `REV1`..`REV?` or raw `0..=15`).
+    pub revision: u32,
+}
+
+impl AudioRendererParams {
+    /// Parses a 52-byte `AudioRendererParameterInternal` from `raw`.
+    pub fn parse(raw: &[u8]) -> Result<Self, ResultCode> {
+        if raw.len() < AUDIO_RENDERER_PARAM_SIZE {
+            return Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        Ok(Self {
+            sample_rate: read_u32_le(raw, 0x00)?,
+            sample_count: read_u32_le(raw, 0x04)?,
+            mixes: read_u32_le(raw, 0x08)?,
+            sub_mixes: read_u32_le(raw, 0x0C)?,
+            voices: read_u32_le(raw, 0x10)?,
+            sinks: read_u32_le(raw, 0x14)?,
+            effects: read_u32_le(raw, 0x18)?,
+            perf_frames: read_u32_le(raw, 0x1C)?,
+            voice_drop_enabled: *raw.get(0x20).ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?,
+            rendering_device: *raw.get(0x22).ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?,
+            execution_mode: *raw.get(0x23).ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?,
+            splitter_infos: read_u32_le(raw, 0x24)?,
+            splitter_destinations: read_i32_le(raw, 0x28)?,
+            external_context_size: read_u32_le(raw, 0x2C)?,
+            revision: read_u32_le(raw, 0x30)?,
+        })
+    }
+}
+
+/// Decodes a Horizon OS audio revision (`REV*`, `REv*`, or raw `< 0x100`) into its numeric level.
+#[must_use]
+pub const fn decode_audio_revision(revision: u32) -> Option<u32> {
+    if revision <= MAX_USER_REVISION {
+        return Some(revision);
+    }
+    let magic = revision & 0x00FF_FFFF;
+    let max_rev = if magic == REV_MAGIC {
+        MAX_USER_REVISION
+    } else if magic == NATIVE_REV_MAGIC {
+        MAX_NATIVE_REVISION
+    } else {
+        return None;
+    };
+    let encoded = revision >> 24;
+    if encoded < b'0' as u32 {
+        return None;
+    }
+    let num = encoded.saturating_sub(b'0' as u32);
+    if num <= max_rev { Some(num) } else { None }
+}
+
+fn align_up(val: u64, align: u64) -> Option<u64> {
+    let mask = align.saturating_sub(1);
+    let added = val.checked_add(mask)?;
+    Some(added & !mask)
+}
+
+/// Computes the Horizon OS `IAudioRendererManager::GetWorkBufferSize` work buffer size using
+/// checked arithmetic (mirrors `Vibeden/src/audio_core/renderer/system.cpp`).
+pub fn calc_work_buffer_size(params: &AudioRendererParams) -> Result<u64, ResultCode> {
+    // Reference struct sizes from Horizon OS / Vibeden audio_core::Renderer.
+    const MAX_EFFECTS: u64 = 256;
+    const MAX_CHANNELS: u64 = 6;
+    const MAX_WAVE_BUFFERS: u64 = 4;
+    const TARGET_SAMPLE_COUNT: u64 = 240;
+    const MIX_INFO_SIZE: u64 = 0x940;
+    const VOICE_BUNDLE_SIZE: u64 = 0x380;
+    const MEMORY_POOL_INFO_SIZE: u64 = 0x20;
+    const EFFECT_RESULT_STATE_SIZE: u64 = 0x80;
+    const UPSAMPLER_INFO_SIZE: u64 = 0x280;
+    const EFFECT_INFO_SIZE: u64 = 0x2F0;
+    const VOICE_STATE_SIZE: u64 = 0x100;
+    const SINK_INFO_SIZE: u64 = 0x170;
+
+    let rev = decode_audio_revision(params.revision).ok_or(AUDIO_RESULT_INVALID_REVISION)?;
+    let mixes = u64::from(params.mixes);
+    let sub_mixes = u64::from(params.sub_mixes);
+    let voices = u64::from(params.voices);
+    let sinks = u64::from(params.sinks);
+    let effects = u64::from(params.effects);
+    let perf_frames = u64::from(params.perf_frames);
+    let sample_count = u64::from(params.sample_count);
+    let splitter_infos = u64::from(params.splitter_infos);
+    let splitter_dests = u64::try_from(params.splitter_destinations).unwrap_or(0);
+
+    let ovf = || AUDIO_RESULT_INSUFFICIENT_BUFFER;
+    let sub_mix_total = sub_mixes.checked_add(1).ok_or_else(ovf)?;
+
+    let mut size = align_up(mixes.checked_mul(4).ok_or_else(ovf)?, 0x40).ok_or_else(ovf)?;
+    size = size
+        .checked_add(
+            sub_mixes
+                .checked_mul(MAX_EFFECTS)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(ovf)?,
+        )
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(sub_mix_total.checked_mul(MIX_INFO_SIZE).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(voices.checked_mul(VOICE_BUNDLE_SIZE).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(align_up(sub_mix_total.checked_mul(8).ok_or_else(ovf)?, 0x10).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(align_up(voices.checked_mul(8).ok_or_else(ovf)?, 0x10).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+
+    let sink_plus_sub = sinks.checked_add(sub_mixes).ok_or_else(ovf)?;
+    let sample_bytes = sink_plus_sub
+        .checked_mul(TARGET_SAMPLE_COUNT)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(sample_count.checked_mul(4)?))
+        .and_then(|v| v.checked_mul(mixes.checked_add(MAX_CHANNELS)?))
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(align_up(sample_bytes, 0x40).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+
+    if rev >= 2 {
+        let node_edge = sub_mix_total
+            .checked_mul(sub_mix_total)
+            .and_then(|v| v.checked_add(sub_mix_total.checked_mul(8)?))
+            .ok_or_else(ovf)?;
+        size = size
+            .checked_add(align_up(node_edge, 0x10).ok_or_else(ovf)?)
+            .ok_or_else(ovf)?;
+        let splitter_bytes = splitter_infos
+            .checked_mul(0x30)
+            .and_then(|v| v.checked_add(splitter_dests.checked_mul(0xE0)?))
+            .ok_or_else(ovf)?;
+        size = size.checked_add(splitter_bytes).ok_or_else(ovf)?;
+    }
+
+    let pool_count = voices
+        .checked_mul(MAX_WAVE_BUFFERS)
+        .and_then(|v| v.checked_add(effects))
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(
+            pool_count
+                .checked_mul(MEMORY_POOL_INFO_SIZE)
+                .ok_or_else(ovf)?,
+        )
+        .ok_or_else(ovf)?;
+
+    if rev >= 9 {
+        size = size
+            .checked_add(
+                effects
+                    .checked_mul(EFFECT_RESULT_STATE_SIZE)
+                    .ok_or_else(ovf)?,
+            )
+            .ok_or_else(ovf)?;
+    }
+    size = align_up(size.checked_add(0x50).ok_or_else(ovf)?, 0x40).ok_or_else(ovf)?;
+    size = size
+        .checked_add(
+            sink_plus_sub
+                .checked_mul(UPSAMPLER_INFO_SIZE)
+                .ok_or_else(ovf)?,
+        )
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(effects.checked_mul(EFFECT_INFO_SIZE).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(
+            align_up(voices.checked_mul(VOICE_STATE_SIZE).ok_or_else(ovf)?, 0x40)
+                .ok_or_else(ovf)?,
+        )
+        .ok_or_else(ovf)?;
+    size = size
+        .checked_add(sinks.checked_mul(SINK_INFO_SIZE).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    if rev >= 9 {
+        size = size
+            .checked_add(
+                effects
+                    .checked_mul(EFFECT_RESULT_STATE_SIZE)
+                    .ok_or_else(ovf)?,
+            )
+            .ok_or_else(ovf)?;
+    }
+    if perf_frames > 0 {
+        let per_frame = voices
+            .checked_add(effects)
+            .and_then(|v| v.checked_add(sub_mix_total))
+            .and_then(|v| v.checked_add(sinks))
+            .and_then(|v| v.checked_mul(0x18))
+            .and_then(|v| v.checked_add(0x40))
+            .ok_or_else(ovf)?;
+        let perf_total = per_frame
+            .checked_mul(perf_frames.checked_add(1).ok_or_else(ovf)?)
+            .and_then(|v| v.checked_add(0xC0))
+            .ok_or_else(ovf)?;
+        size = size
+            .checked_add(align_up(perf_total, 0x100).ok_or_else(ovf)?)
+            .ok_or_else(ovf)?;
+    }
+    let cmd_buf = if rev >= 5 {
+        voices
+            .checked_mul(0x380)
+            .and_then(|v| v.checked_add(effects.checked_mul(0x180)?))
+            .and_then(|v| v.checked_add(0x8000))
+            .ok_or_else(ovf)?
+    } else {
+        0x18000
+    };
+    size = size
+        .checked_add(cmd_buf.checked_add(0x7E).ok_or_else(ovf)?)
+        .ok_or_else(ovf)?;
+    align_up(size, 0x1000).ok_or_else(ovf)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, ResultCode> {
+    let end = offset
+        .checked_add(2)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let arr: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, ResultCode> {
+    let end = offset
+        .checked_add(4)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Result<i32, ResultCode> {
+    read_u32_le(bytes, offset).map(u32::cast_signed)
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, ResultCode> {
+    let end = offset
+        .checked_add(8)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f32, ResultCode> {
+    read_u32_le(bytes, offset).map(f32::from_bits)
+}
+
+fn encode_device_name(name: &str) -> [u8; AUDIO_DEVICE_NAME_SIZE] {
+    let mut out = [0u8; AUDIO_DEVICE_NAME_SIZE];
+    let bytes = name.as_bytes();
+    let max_copy = AUDIO_DEVICE_NAME_SIZE.saturating_sub(1);
+    let len = bytes.len().min(max_copy);
+    if let (Some(dst), Some(src)) = (out.get_mut(..len), bytes.get(..len)) {
+        dst.copy_from_slice(src);
+    }
+    out
+}
+
+fn decode_cstr(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(buf.get(..end).unwrap_or(&[])).into_owned()
+}
+
+fn select_in_buffer<'a>(req: &'a IpcRequest<'a>, auto: bool) -> Option<&'a [u8]> {
+    if let Some(buf) = req.buffers_a.first()
+        && !buf.is_empty()
+    {
+        return Some(buf.as_slice());
+    }
+    if auto
+        && let Some(buf) = req.buffers_x.first()
+        && !buf.is_empty()
+    {
+        return Some(buf.as_slice());
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum OutBufferSlot {
+    B(usize, usize),
+    C(usize, usize),
+}
+
+fn select_out_buffer(req: &IpcRequest<'_>, idx: usize, auto: bool) -> Option<OutBufferSlot> {
+    if let Some(&cap) = req.buffer_b_lens.get(idx)
+        && cap > 0
+    {
+        return Some(OutBufferSlot::B(idx, cap));
+    }
+    if auto {
+        return req
+            .buffer_c_lens
+            .get(idx)
+            .copied()
+            .map(|cap| OutBufferSlot::C(idx, cap));
+    }
+    None
+}
+
+fn attach_out_buffer(resp: &mut IpcResponse, slot: OutBufferSlot, payload: Vec<u8>) {
+    match slot {
+        OutBufferSlot::B(idx, _) => resp.out_buffers_b.push((idx, payload)),
+        OutBufferSlot::C(idx, _) => resp.out_buffers_c.push((idx, payload)),
+    }
+}
+
+/// Horizon OS `audout:u` (`audout:u::IAudioOutManager`) service handler.
+#[derive(Debug)]
+pub struct AudioOutManager {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Default for AudioOutManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioOutManager {
+    /// Creates an `audout:u` manager with fresh per-session [`AudioState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(AudioState::new())))
+    }
+
+    /// Creates an `audout:u` manager sharing `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+
+    fn handle_list_audio_outs(req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Some(slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
+        };
+        let cap = match slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        if cap < AUDIO_DEVICE_NAME_SIZE {
+            return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
+        }
+        let mut resp = IpcResponse::ok_raw(1_u32.to_le_bytes().to_vec());
+        attach_out_buffer(
+            &mut resp,
+            slot,
+            encode_device_name(DEFAULT_DEVICE_OUT_NAME).to_vec(),
+        );
+        resp
+    }
+
+    fn handle_open_audio_out(&self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Ok(raw_rate) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(raw_channels) = read_u16_le(req.raw_in, 4) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let sample_rate = if raw_rate == 0 {
+            AUDIO_OUT_DEFAULT_SAMPLE_RATE
+        } else if raw_rate == AUDIO_OUT_DEFAULT_SAMPLE_RATE {
+            raw_rate
+        } else {
+            return IpcResponse::err(AUDIO_RESULT_INVALID_SAMPLE_RATE);
+        };
+
+        let channel_count = match raw_channels {
+            0 => AUDIO_OUT_DEFAULT_CHANNELS,
+            1 | 2 | 6 => u32::from(raw_channels),
+            _ => return IpcResponse::err(AUDIO_RESULT_INVALID_CHANNEL_COUNT),
+        };
+
+        let Some(out_slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        let out_cap = match out_slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        if out_cap < AUDIO_DEVICE_NAME_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            if guard.audout_open_sessions >= AUDIO_OUT_MAX_SESSIONS {
+                return IpcResponse::err(AUDIO_RESULT_OUT_OF_SESSIONS);
+            }
+            guard.audout_open_sessions = guard.audout_open_sessions.saturating_add(1);
+        }
+
+        let mut raw_out = Vec::with_capacity(16);
+        raw_out.extend_from_slice(&sample_rate.to_le_bytes());
+        raw_out.extend_from_slice(&channel_count.to_le_bytes());
+        raw_out.extend_from_slice(&AUDIO_SAMPLE_FORMAT_PCM_INT16.to_le_bytes());
+        raw_out.extend_from_slice(&AUDIO_OUT_STATE_STOPPED.to_le_bytes());
+
+        let audio_out = AudioOut::new(Arc::clone(&self.state), sample_rate, channel_count);
+        let mut resp = IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out,
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(audio_out))],
+            always_move_handles: false,
+        };
+        attach_out_buffer(
+            &mut resp,
+            out_slot,
+            encode_device_name(DEFAULT_DEVICE_OUT_NAME).to_vec(),
+        );
+        resp
+    }
+}
+
+impl ServiceHandler for AudioOutManager {
+    fn service_name(&self) -> &'static str {
+        "audout:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audout:u::IAudioOutManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDOUT_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => Self::handle_list_audio_outs(req, false),
+            1 => self.handle_open_audio_out(req, false),
+            2 => Self::handle_list_audio_outs(req, true),
+            3 => self.handle_open_audio_out(req, true),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedAudioOutBuffer {
+    client_ptr: u64,
+    sample_count: u64,
+}
+
+/// Horizon OS `audout:u::IAudioOut` sub-interface handler.
+#[derive(Debug)]
+pub struct AudioOut {
+    state: Arc<Mutex<AudioState>>,
+    sample_rate: u32,
+    channel_count: u32,
+    started: bool,
+    volume: f32,
+    played_samples: u64,
+    queued: VecDeque<QueuedAudioOutBuffer>,
+    released: VecDeque<u64>,
+    buffer_event: Option<KernelObjectHandle>,
+}
+
+impl AudioOut {
+    fn new(state: Arc<Mutex<AudioState>>, sample_rate: u32, channel_count: u32) -> Self {
+        Self {
+            state,
+            sample_rate,
+            channel_count,
+            started: false,
+            volume: 1.0,
+            played_samples: 0,
+            queued: VecDeque::new(),
+            released: VecDeque::new(),
+            buffer_event: None,
+        }
+    }
+
+    fn total_buffers(&self) -> usize {
+        self.queued.len().saturating_add(self.released.len())
+    }
+
+    fn drain_queued_to_released(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        count_as_played: bool,
+    ) -> bool {
+        if self.queued.is_empty() {
+            return false;
+        }
+        let sink = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.pcm_sink.clone());
+        while let Some(buf) = self.queued.pop_front() {
+            if count_as_played {
+                self.played_samples = self.played_samples.saturating_add(buf.sample_count);
+                if let Some(s) = &sink {
+                    s.submit_pcm_metadata(
+                        self.sample_rate,
+                        self.channel_count,
+                        self.volume,
+                        buf.sample_count,
+                    );
+                }
+            }
+            self.released.push_back(buf.client_ptr);
+        }
+        if let Some(ev) = self.buffer_event {
+            let _ = ctx.signal_event(ev);
+        }
+        true
+    }
+
+    fn handle_append_buffer(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        auto: bool,
+    ) -> IpcResponse {
+        let Ok(client_ptr) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(buf_bytes) = select_in_buffer(req, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        if buf_bytes.len() < AUDIO_OUT_BUFFER_STRUCT_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+        if self.total_buffers() >= AUDIO_OUT_MAX_BUFFERS {
+            return IpcResponse::err(AUDIO_RESULT_BUFFER_COUNT_REACHED);
+        }
+        let Ok(data_size) = read_u64_le(buf_bytes, 0x18) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        let bytes_per_sample = u64::from(self.channel_count).saturating_mul(2);
+        let sample_count = data_size.checked_div(bytes_per_sample).unwrap_or(0);
+        self.queued.push_back(QueuedAudioOutBuffer {
+            client_ptr,
+            sample_count,
+        });
+        if self.started {
+            let _ = self.drain_queued_to_released(ctx, true);
+        }
+        IpcResponse::ok()
+    }
+
+    fn handle_register_buffer_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let ev = if let Some(existing) = self.buffer_event {
+            existing
+        } else {
+            match ctx.create_owned_event(!self.released.is_empty()) {
+                Ok(h) => {
+                    self.buffer_event = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(ev)],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_get_released_buffers(&mut self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Some(slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
+        };
+        let cap = match slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        let max_entries = cap / 8;
+        let mut payload = Vec::with_capacity(max_entries.saturating_mul(8));
+        let mut count = 0_u32;
+        for _ in 0..max_entries {
+            let Some(ptr) = self.released.pop_front() else {
+                break;
+            };
+            payload.extend_from_slice(&ptr.to_le_bytes());
+            count = count.saturating_add(1);
+        }
+        let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
+        if !payload.is_empty() {
+            attach_out_buffer(&mut resp, slot, payload);
+        }
+        resp
+    }
+}
+
+impl ServiceHandler for AudioOut {
+    fn service_name(&self) -> &'static str {
+        "audout:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audout:u::IAudioOut"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDOUT_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let st = if self.started {
+                    AUDIO_OUT_STATE_STARTED
+                } else {
+                    AUDIO_OUT_STATE_STOPPED
+                };
+                IpcResponse::ok_raw(st.to_le_bytes().to_vec())
+            }
+            1 => {
+                if self.started {
+                    return IpcResponse::err(AUDIO_RESULT_OPERATION_FAILED);
+                }
+                self.started = true;
+                let _ = self.drain_queued_to_released(ctx, true);
+                IpcResponse::ok()
+            }
+            2 => {
+                self.started = false;
+                let _ = self.drain_queued_to_released(ctx, false);
+                IpcResponse::ok()
+            }
+            3 => self.handle_append_buffer(ctx, req, false),
+            4 => self.handle_register_buffer_event(ctx),
+            5 => self.handle_get_released_buffers(req, false),
+            6 => {
+                let Ok(ptr) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let found =
+                    self.queued.iter().any(|b| b.client_ptr == ptr) || self.released.contains(&ptr);
+                IpcResponse::ok_raw(vec![u8::from(found)])
+            }
+            7 => self.handle_append_buffer(ctx, req, true),
+            8 => self.handle_get_released_buffers(req, true),
+            9 => {
+                let count = u32::try_from(self.total_buffers()).unwrap_or(u32::MAX);
+                IpcResponse::ok_raw(count.to_le_bytes().to_vec())
+            }
+            10 => IpcResponse::ok_raw(self.played_samples.to_le_bytes().to_vec()),
+            11 => {
+                let flushed = self.drain_queued_to_released(ctx, false);
+                IpcResponse::ok_raw(vec![u8::from(flushed)])
+            }
+            12 => {
+                let Ok(vol) = read_f32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !vol.is_finite() || vol < 0.0 {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                }
+                self.volume = vol;
+                IpcResponse::ok()
+            }
+            13 => IpcResponse::ok_raw(self.volume.to_le_bytes().to_vec()),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.buffer_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.audout_open_sessions = guard.audout_open_sessions.saturating_sub(1);
+        }
+    }
+}
+
+/// Horizon OS `audren:u` (`audren:u::IAudioRendererManager`) service handler.
+#[derive(Debug)]
+pub struct AudioRendererManager {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Default for AudioRendererManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioRendererManager {
+    /// Creates an `audren:u` manager with fresh per-session [`AudioState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(AudioState::new())))
+    }
+
+    /// Creates an `audren:u` manager sharing `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+
+    fn handle_open_renderer(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let params = match AudioRendererParams::parse(req.raw_in) {
+            Ok(p) => p,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let required_size = match calc_work_buffer_size(&params) {
+            Ok(sz) => sz,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        if req.raw_in.len() >= 0x40
+            && let Ok(tmem_size) = read_u64_le(req.raw_in, 0x38)
+            && tmem_size > 0
+            && tmem_size < required_size
+        {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            if guard.audren_open_sessions >= AUDIO_RENDERER_MAX_SESSIONS {
+                return IpcResponse::err(AUDIO_RESULT_OUT_OF_SESSIONS);
+            }
+            guard.audren_open_sessions = guard.audren_open_sessions.saturating_add(1);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(AudioRenderer::new(
+                Arc::clone(&self.state),
+                params,
+            )))],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for AudioRendererManager {
+    fn service_name(&self) -> &'static str {
+        "audren:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audren:u::IAudioRendererManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDREN_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 | 3 => self.handle_open_renderer(req),
+            1 => {
+                let params = match AudioRendererParams::parse(req.raw_in) {
+                    Ok(p) => p,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                match calc_work_buffer_size(&params) {
+                    Ok(sz) => IpcResponse::ok_raw(sz.to_le_bytes().to_vec()),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            2 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(AudioDevice::new(
+                    Arc::clone(&self.state),
+                    REV1_MAGIC,
+                )))],
+                always_move_handles: false,
+            },
+            4 => {
+                let Ok(revision) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if decode_audio_revision(revision).is_none() {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_REVISION);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(AudioDevice::new(
+                        Arc::clone(&self.state),
+                        revision,
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `audren:u::IAudioRenderer` sub-interface handler.
+#[derive(Debug)]
+pub struct AudioRenderer {
+    state: Arc<Mutex<AudioState>>,
+    params: AudioRendererParams,
+    active: bool,
+    rendering_time_limit: u32,
+    voice_drop_param: f32,
+    update_count: u64,
+    render_count: u64,
+    system_event: Option<KernelObjectHandle>,
+}
+
+impl AudioRenderer {
+    fn new(state: Arc<Mutex<AudioState>>, params: AudioRendererParams) -> Self {
+        Self {
+            state,
+            params,
+            active: false,
+            rendering_time_limit: 100,
+            voice_drop_param: 1.0,
+            update_count: 0,
+            render_count: 0,
+            system_event: None,
+        }
+    }
+
+    fn handle_request_update(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        auto: bool,
+    ) -> IpcResponse {
+        let Some(in_buf) = select_in_buffer(req, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        if in_buf.len() < AUDIO_UPDATE_DATA_HEADER_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INVALID_UPDATE_INFO);
+        }
+        let Ok(in_rev) = read_u32_le(in_buf, 0) else {
+            return IpcResponse::err(AUDIO_RESULT_INVALID_UPDATE_INFO);
+        };
+        if decode_audio_revision(in_rev).is_none() {
+            return IpcResponse::err(AUDIO_RESULT_INVALID_REVISION);
+        }
+
+        let Some(out_slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        let out_cap = match out_slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        if out_cap < AUDIO_UPDATE_DATA_HEADER_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+
+        // Write a valid 64-byte UpdateDataHeader so guest audio update loops advance cleanly.
+        let mut out_payload = vec![0u8; out_cap];
+        let header_size_u32 = u32::try_from(AUDIO_UPDATE_DATA_HEADER_SIZE).unwrap_or(0x40);
+        if let Some(rev_dst) = out_payload.get_mut(0x00..0x04) {
+            rev_dst.copy_from_slice(&in_rev.to_le_bytes());
+        }
+        if let Some(sz_dst) = out_payload.get_mut(0x3C..0x40) {
+            sz_dst.copy_from_slice(&header_size_u32.to_le_bytes());
+        }
+
+        self.update_count = self.update_count.saturating_add(1);
+        if let Some(ev) = self.system_event {
+            let _ = ctx.signal_event(ev);
+        }
+
+        let mut resp = IpcResponse::ok();
+        attach_out_buffer(&mut resp, out_slot, out_payload);
+        if let Some(perf_slot) = select_out_buffer(req, 1, auto) {
+            let perf_cap = match perf_slot {
+                OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+            };
+            attach_out_buffer(&mut resp, perf_slot, vec![0u8; perf_cap]);
+        }
+        resp
+    }
+}
+
+impl ServiceHandler for AudioRenderer {
+    fn service_name(&self) -> &'static str {
+        "audren:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audren:u::IAudioRenderer"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDREN_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse::ok_raw(self.params.sample_rate.to_le_bytes().to_vec()),
+            1 => IpcResponse::ok_raw(self.params.sample_count.to_le_bytes().to_vec()),
+            2 => IpcResponse::ok_raw(self.params.mixes.to_le_bytes().to_vec()),
+            3 => {
+                let state = u32::from(!self.active);
+                IpcResponse::ok_raw(state.to_le_bytes().to_vec())
+            }
+            4 => self.handle_request_update(ctx, req, false),
+            5 => {
+                self.active = true;
+                if let Some(ev) = self.system_event {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            6 => {
+                self.active = false;
+                IpcResponse::ok()
+            }
+            7 => {
+                if self.params.execution_mode == 1 {
+                    return IpcResponse::err(AUDIO_RESULT_NOT_SUPPORTED);
+                }
+                let ev = if let Some(existing) = self.system_event {
+                    existing
+                } else {
+                    match ctx.create_owned_event(true) {
+                        Ok(h) => {
+                            self.system_event = Some(h);
+                            h
+                        }
+                        Err(rc) => return IpcResponse::err(rc),
+                    }
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(ev)],
+                    always_move_handles: false,
+                }
+            }
+            8 => {
+                let Ok(limit) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if limit == 0 || limit > 100 {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                }
+                self.rendering_time_limit = limit;
+                IpcResponse::ok()
+            }
+            9 => IpcResponse::ok_raw(self.rendering_time_limit.to_le_bytes().to_vec()),
+            10 => self.handle_request_update(ctx, req, true),
+            11 => {
+                self.render_count = self.render_count.saturating_add(1);
+                if let Some(ev) = self.system_event {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            12 => {
+                let Ok(param) = read_f32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !param.is_finite() {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                }
+                self.voice_drop_param = param;
+                IpcResponse::ok()
+            }
+            13 => IpcResponse::ok_raw(self.voice_drop_param.to_le_bytes().to_vec()),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.system_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.audren_open_sessions = guard.audren_open_sessions.saturating_sub(1);
+        }
+    }
+}
+
+/// Horizon OS `audren:u::IAudioDevice` sub-interface handler.
+#[derive(Debug)]
+pub struct AudioDevice {
+    state: Arc<Mutex<AudioState>>,
+    revision: u32,
+    system_event: Option<KernelObjectHandle>,
+    input_event: Option<KernelObjectHandle>,
+}
+
+impl AudioDevice {
+    fn new(state: Arc<Mutex<AudioState>>, revision: u32) -> Self {
+        Self {
+            state,
+            revision,
+            system_event: None,
+            input_event: None,
+        }
+    }
+
+    fn device_index(name: &str) -> Option<usize> {
+        AUDIO_DEVICE_NAMES.iter().position(|&d| d == name)
+    }
+
+    fn handle_list_devices(req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Some(slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec());
+        };
+        let cap = match slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        let max_names = (cap / AUDIO_DEVICE_NAME_SIZE).min(AUDIO_DEVICE_NAMES.len());
+        let mut payload = Vec::with_capacity(max_names.saturating_mul(AUDIO_DEVICE_NAME_SIZE));
+        for &name in AUDIO_DEVICE_NAMES.iter().take(max_names) {
+            payload.extend_from_slice(&encode_device_name(name));
+        }
+        let count = i32::try_from(max_names).unwrap_or(0);
+        let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
+        if !payload.is_empty() {
+            attach_out_buffer(&mut resp, slot, payload);
+        }
+        resp
+    }
+
+    fn handle_set_volume(&self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Ok(vol) = read_f32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !vol.is_finite() || vol < 0.0 {
+            return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+        }
+        let Some(in_buf) = select_in_buffer(req, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        if in_buf.len() < AUDIO_DEVICE_NAME_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+        let name = decode_cstr(in_buf);
+        if let Some(idx) = Self::device_index(&name)
+            && let Ok(mut guard) = self.state.lock()
+            && let Some(slot) = guard.device_volumes.get_mut(idx)
+        {
+            *slot = vol;
+        }
+        IpcResponse::ok()
+    }
+
+    fn handle_get_volume(&self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Some(in_buf) = select_in_buffer(req, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        if in_buf.len() < AUDIO_DEVICE_NAME_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+        let name = decode_cstr(in_buf);
+        let vol = Self::device_index(&name)
+            .and_then(|idx| {
+                self.state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.device_volumes.get(idx).copied())
+            })
+            .unwrap_or(1.0);
+        IpcResponse::ok_raw(vol.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_active_name(req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+        let Some(slot) = select_out_buffer(req, 0, auto) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
+        let cap = match slot {
+            OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
+        };
+        if cap < AUDIO_DEVICE_NAME_SIZE {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+        let mut resp = IpcResponse::ok();
+        attach_out_buffer(
+            &mut resp,
+            slot,
+            encode_device_name(ACTIVE_AUDIO_DEVICE_NAME).to_vec(),
+        );
+        resp
+    }
+
+    fn ensure_event(
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+        signaled: bool,
+    ) -> IpcResponse {
+        let ev = if let Some(existing) = *slot {
+            existing
+        } else {
+            match ctx.create_owned_event(signaled) {
+                Ok(h) => {
+                    *slot = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(ev)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for AudioDevice {
+    fn service_name(&self) -> &'static str {
+        "audren:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audren:u::IAudioDevice"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDIO_DEVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let _ = self.revision;
+        match req.cmd_id {
+            0 => Self::handle_list_devices(req, false),
+            1 => self.handle_set_volume(req, false),
+            2 => self.handle_get_volume(req, false),
+            3 => Self::handle_get_active_name(req, false),
+            4 => Self::ensure_event(&mut self.system_event, ctx, true),
+            5 => {
+                let channels = self
+                    .state
+                    .lock()
+                    .map_or(AUDIO_OUT_DEFAULT_CHANNELS, |g| g.active_channel_count);
+                IpcResponse::ok_raw(channels.to_le_bytes().to_vec())
+            }
+            6 => Self::handle_list_devices(req, true),
+            7 => self.handle_set_volume(req, true),
+            8 => self.handle_get_volume(req, true),
+            10 => Self::handle_get_active_name(req, true),
+            11 => Self::ensure_event(&mut self.input_event, ctx, false),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.system_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+        if let Some(ev) = self.input_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+    }
+}
+
+/// Horizon OS `audctl` (`audctl::IAudioController`) service handler.
+#[derive(Debug)]
+pub struct AudioControllerService {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Default for AudioControllerService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioControllerService {
+    /// Creates an `audctl` service handler with fresh per-session [`AudioState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(AudioState::new())))
+    }
+
+    /// Creates an `audctl` service handler sharing `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+
+    fn parse_target_idx(raw: &[u8]) -> Result<usize, ResultCode> {
+        let target = read_u32_le(raw, 0)?;
+        let idx = usize::try_from(target).map_err(|_| AUDIO_RESULT_INVALID_ARGUMENT)?;
+        if idx >= AUDIO_CTL_TARGET_COUNT {
+            return Err(AUDIO_RESULT_INVALID_ARGUMENT);
+        }
+        Ok(idx)
+    }
+}
+
+impl ServiceHandler for AudioControllerService {
+    fn service_name(&self) -> &'static str {
+        "audctl"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audctl::IAudioController"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDCTL_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let idx = match Self::parse_target_idx(req.raw_in) {
+                    Ok(i) => i,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let vol = guard
+                    .ctl_volumes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(AUDIO_CTL_VOLUME_MAX);
+                IpcResponse::ok_raw(vol.to_le_bytes().to_vec())
+            }
+            1 => {
+                let idx = match Self::parse_target_idx(req.raw_in) {
+                    Ok(i) => i,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let Ok(raw_vol) = read_i32_le(req.raw_in, 4) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let clamped = raw_vol.clamp(AUDIO_CTL_VOLUME_MIN, AUDIO_CTL_VOLUME_MAX);
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if let Some(slot) = guard.ctl_volumes.get_mut(idx) {
+                    *slot = clamped;
+                }
+                IpcResponse::ok()
+            }
+            2 => IpcResponse::ok_raw(AUDIO_CTL_VOLUME_MIN.to_le_bytes().to_vec()),
+            3 => IpcResponse::ok_raw(AUDIO_CTL_VOLUME_MAX.to_le_bytes().to_vec()),
+            4 => {
+                let idx = match Self::parse_target_idx(req.raw_in) {
+                    Ok(i) => i,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let muted = guard.ctl_muted.get(idx).copied().unwrap_or(false);
+                IpcResponse::ok_raw(vec![u8::from(muted)])
+            }
+            17 => {
+                let idx = match Self::parse_target_idx(req.raw_in) {
+                    Ok(i) => i,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let mode = guard.ctl_output_modes.get(idx).copied().unwrap_or(1);
+                IpcResponse::ok_raw(mode.to_le_bytes().to_vec())
+            }
+            18 => {
+                let idx = match Self::parse_target_idx(req.raw_in) {
+                    Ok(i) => i,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let Ok(mode) = read_u32_le(req.raw_in, 4) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if mode > 3 {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if let Some(slot) = guard.ctl_output_modes.get_mut(idx) {
+                    *slot = mode;
+                }
+                IpcResponse::ok()
+            }
+            22 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.ctl_active_target.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use viberden_hw_spec::PlatformFacts;
+
+    use super::*;
+    use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::kernel_objects::KObject;
+    use crate::services::test_harness::{
+        BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, DecodedCmifResp, MockGuestMem, build_cmif_req,
+        make_kernel, open_direct_session, resolve_move_session, send_cmif,
+    };
+    use crate::svc::SvcRequest;
+
+    #[derive(Debug, Default)]
+    struct RecordingPcmSink {
+        total_samples: AtomicU64,
+        calls: AtomicU64,
+    }
+
+    impl AudioPcmSink for RecordingPcmSink {
+        fn submit_pcm_metadata(
+            &self,
+            sample_rate: u32,
+            channel_count: u32,
+            volume: f32,
+            sample_count: u64,
+        ) {
+            assert_eq!(sample_rate, AUDIO_OUT_DEFAULT_SAMPLE_RATE);
+            assert!(channel_count == 1 || channel_count == 2 || channel_count == 6);
+            assert!(volume >= 0.0);
+            self.total_samples
+                .fetch_add(sample_count, Ordering::Relaxed);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct Env {
+        kernel: crate::svc::KernelState,
+        caller: KernelObjectHandle,
+        router: IpcRouter,
+        mem: MockGuestMem,
+        state: Arc<Mutex<AudioState>>,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let (kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+            let mut router = IpcRouter::new().unwrap();
+            let state = Arc::new(Mutex::new(AudioState::new()));
+            let s1 = Arc::clone(&state);
+            router
+                .registry_mut()
+                .register("audout:u", move || {
+                    Box::new(AudioOutManager::with_state(Arc::clone(&s1)))
+                })
+                .unwrap();
+            let s2 = Arc::clone(&state);
+            router
+                .registry_mut()
+                .register("audren:u", move || {
+                    Box::new(AudioRendererManager::with_state(Arc::clone(&s2)))
+                })
+                .unwrap();
+            let s3 = Arc::clone(&state);
+            router
+                .registry_mut()
+                .register("audctl", move || {
+                    Box::new(AudioControllerService::with_state(Arc::clone(&s3)))
+                })
+                .unwrap();
+            Self {
+                kernel,
+                caller,
+                router,
+                mem: MockGuestMem::new(),
+                state,
+            }
+        }
+
+        fn open(&mut self, svc: &str) -> KernelObjectHandle {
+            open_direct_session(&mut self.kernel, &mut self.router, svc).1
+        }
+
+        fn call(&mut self, sess: KernelObjectHandle, cmd: u32, raw: &[u8]) -> DecodedCmifResp {
+            let frame = build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw);
+            send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                sess,
+                &mut self.mem,
+                &frame,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "test helper mirrors CMIF X/A/B/C buffer descriptors"
+        )]
+        fn call_bufs(
+            &mut self,
+            sess: KernelObjectHandle,
+            cmd: u32,
+            raw: &[u8],
+            x: &[BufferDescriptorX],
+            a: &[BufferDescriptorABW],
+            b: &[BufferDescriptorABW],
+            c: &[BufferDescriptorC],
+        ) -> DecodedCmifResp {
+            let frame = build_cmif_req(false, &[], x, a, b, c, cmd, raw);
+            send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                sess,
+                &mut self.mem,
+                &frame,
+            )
+        }
+
+        fn u32_of(resp: &DecodedCmifResp) -> u32 {
+            u32::from_le_bytes(resp.raw_out[..4].try_into().unwrap())
+        }
+
+        fn i32_of(resp: &DecodedCmifResp) -> i32 {
+            i32::from_le_bytes(resp.raw_out[..4].try_into().unwrap())
+        }
+
+        fn f32_of(resp: &DecodedCmifResp) -> f32 {
+            f32::from_le_bytes(resp.raw_out[..4].try_into().unwrap())
+        }
+
+        fn u64_of(resp: &DecodedCmifResp) -> u64 {
+            u64::from_le_bytes(resp.raw_out[..8].try_into().unwrap())
+        }
+    }
+
+    fn make_params(execution_mode: u8, revision: u32, perf_frames: u32) -> Vec<u8> {
+        let mut raw = vec![0u8; AUDIO_RENDERER_PARAM_SIZE];
+        raw[0x00..0x04].copy_from_slice(&48_000_u32.to_le_bytes());
+        raw[0x04..0x08].copy_from_slice(&240_u32.to_le_bytes());
+        raw[0x08..0x0C].copy_from_slice(&24_u32.to_le_bytes());
+        raw[0x0C..0x10].copy_from_slice(&2_u32.to_le_bytes());
+        raw[0x10..0x14].copy_from_slice(&32_u32.to_le_bytes());
+        raw[0x14..0x18].copy_from_slice(&1_u32.to_le_bytes());
+        raw[0x18..0x1C].copy_from_slice(&4_u32.to_le_bytes());
+        raw[0x1C..0x20].copy_from_slice(&perf_frames.to_le_bytes());
+        raw[0x23] = execution_mode;
+        raw[0x24..0x28].copy_from_slice(&2_u32.to_le_bytes());
+        raw[0x28..0x2C].copy_from_slice(&4_i32.to_le_bytes());
+        raw[0x30..0x34].copy_from_slice(&revision.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn revision_decoder_and_work_buffer_size_formula() {
+        assert_eq!(decode_audio_revision(0), Some(0));
+        assert_eq!(decode_audio_revision(15), Some(15));
+        assert_eq!(decode_audio_revision(16), None);
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"REV0")), Some(0));
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"REV1")), Some(1));
+        assert_eq!(
+            decode_audio_revision(u32::from_le_bytes(*b"REV?")),
+            Some(15)
+        );
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"REV@")), None);
+        assert_eq!(
+            decode_audio_revision(u32::from_le_bytes(*b"REv@")),
+            Some(16)
+        );
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"REvA")), None);
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"BAD1")), None);
+        assert_eq!(decode_audio_revision(u32::from_le_bytes(*b"REV!")), None);
+
+        let p1 =
+            AudioRendererParams::parse(&make_params(0, u32::from_le_bytes(*b"REV1"), 0)).unwrap();
+        let p2 =
+            AudioRendererParams::parse(&make_params(0, u32::from_le_bytes(*b"REV2"), 0)).unwrap();
+        let p5 =
+            AudioRendererParams::parse(&make_params(0, u32::from_le_bytes(*b"REV5"), 0)).unwrap();
+        let p9 =
+            AudioRendererParams::parse(&make_params(0, u32::from_le_bytes(*b"REV9"), 2)).unwrap();
+        let s1 = calc_work_buffer_size(&p1).unwrap();
+        let s2 = calc_work_buffer_size(&p2).unwrap();
+        let s5 = calc_work_buffer_size(&p5).unwrap();
+        let s9 = calc_work_buffer_size(&p9).unwrap();
+        assert_eq!(s1 % 0x1000, 0);
+        assert!(s2 >= s1);
+        assert!(s5 < s2);
+        assert!(s9 > s5);
+
+        let mut huge = p9;
+        huge.sub_mixes = u32::MAX;
+        huge.sinks = u32::MAX;
+        huge.mixes = u32::MAX;
+        huge.sample_count = u32::MAX;
+        assert_eq!(
+            calc_work_buffer_size(&huge),
+            Err(AUDIO_RESULT_INSUFFICIENT_BUFFER)
+        );
+        assert_eq!(
+            AudioRendererParams::parse(&[0u8; 8]),
+            Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
+        );
+    }
+
+    #[test]
+    fn audout_manager_list_open_validation_and_session_limit() {
+        let mut env = Env::new();
+        let mgr = env.open("audout:u");
+
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let c_name = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+        }];
+        let c_small = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 16,
+        }];
+
+        // ListAudioOuts (0), ListAudioOutsAuto (2) with small/no/valid buffer.
+        let r0 = env.call_bufs(mgr, 0, &[], &[], &[], &b_name, &[]);
+        assert_eq!(Env::u32_of(&r0), 1);
+        assert_eq!(
+            decode_cstr(&env.mem.read_raw(BUF_B0_VA, AUDIO_DEVICE_NAME_SIZE)),
+            "DeviceOut"
+        );
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(mgr, 2, &[], &[], &[], &[], &c_small)),
+            0
+        );
+        assert_eq!(Env::u32_of(&env.call(mgr, 0, &[])), 0);
+        let r2 = env.call_bufs(mgr, 2, &[], &[], &[], &[], &c_name);
+        assert_eq!(Env::u32_of(&r2), 1);
+        assert_eq!(
+            decode_cstr(&env.mem.read_raw(BUF_C0_VA, AUDIO_DEVICE_NAME_SIZE)),
+            "DeviceOut"
+        );
+
+        // Validation errors: invalid rate, invalid channels, insufficient out buffer, unknown cmd.
+        let mut bad_rate = [0u8; 8];
+        bad_rate[0..4].copy_from_slice(&44_100_u32.to_le_bytes());
+        assert_eq!(
+            env.call_bufs(mgr, 3, &bad_rate, &[], &[], &[], &c_name)
+                .result,
+            AUDIO_RESULT_INVALID_SAMPLE_RATE
+        );
+        let mut bad_ch = [0u8; 8];
+        bad_ch[4..6].copy_from_slice(&3_u16.to_le_bytes());
+        assert_eq!(
+            env.call_bufs(mgr, 3, &bad_ch, &[], &[], &[], &c_name)
+                .result,
+            AUDIO_RESULT_INVALID_CHANNEL_COUNT
+        );
+        assert_eq!(
+            env.call_bufs(mgr, 3, &[0u8; 8], &[], &[], &[], &c_small)
+                .result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(
+            env.call(mgr, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // Open up to AUDIO_OUT_MAX_SESSIONS; next fails with OUT_OF_SESSIONS.
+        let mut opened = Vec::new();
+        for ch in [0_u16, 1, 2, 6] {
+            let mut p = [0u8; 8];
+            p[4..6].copy_from_slice(&ch.to_le_bytes());
+            let r = env.call_bufs(mgr, 1, &p, &[], &[], &b_name, &[]);
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(
+                u32::from_le_bytes(r.raw_out[0..4].try_into().unwrap()),
+                48_000
+            );
+            assert_eq!(
+                u32::from_le_bytes(r.raw_out[4..8].try_into().unwrap()),
+                if ch == 0 { 2 } else { u32::from(ch) }
+            );
+            assert_eq!(
+                u32::from_le_bytes(r.raw_out[8..12].try_into().unwrap()),
+                AUDIO_SAMPLE_FORMAT_PCM_INT16
+            );
+            assert_eq!(
+                u32::from_le_bytes(r.raw_out[12..16].try_into().unwrap()),
+                AUDIO_OUT_STATE_STOPPED
+            );
+            opened.push(r.move_handles[0]);
+        }
+        assert_eq!(
+            env.state.lock().unwrap().audout_open_sessions(),
+            AUDIO_OUT_MAX_SESSIONS
+        );
+        assert_eq!(
+            env.call_bufs(mgr, 1, &[0u8; 8], &[], &[], &b_name, &[])
+                .result,
+            AUDIO_RESULT_OUT_OF_SESSIONS
+        );
+    }
+
+    #[test]
+    fn audout_queue_release_flush_volume_and_pcm_sink() {
+        let mut env = Env::new();
+        let sink = Arc::new(RecordingPcmSink::default());
+        env.state
+            .lock()
+            .unwrap()
+            .set_pcm_sink(Arc::clone(&sink) as Arc<dyn AudioPcmSink>);
+        let mgr = env.open("audout:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let open_r = env.call_bufs(mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, open_r.move_handles[0]);
+
+        // RegisterBufferEvent (4) idempotently returns an event handle.
+        assert_eq!(env.call(out, 4, &[]).copy_handles.len(), 1);
+        assert_eq!(env.call(out, 4, &[]).copy_handles.len(), 1);
+
+        // AppendAudioOutBuffer (3) while Stopped + Contains (6) + Count (9).
+        let mut desc = [0u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        desc[0x18..0x20].copy_from_slice(&4096_u64.to_le_bytes()); // 1024 stereo i16 samples
+        env.mem.write_raw(BUF_A0_VA, &desc);
+        let a_buf = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let tag1 = 0x1111_2222_3333_4444_u64;
+        assert_eq!(
+            env.call_bufs(out, 3, &tag1.to_le_bytes(), &[], &a_buf, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.call(out, 6, &tag1.to_le_bytes()).raw_out[0], 1);
+        assert_eq!(env.call(out, 6, &0xDEAD_u64.to_le_bytes()).raw_out[0], 0);
+        assert_eq!(Env::u32_of(&env.call(out, 9, &[])), 1);
+
+        // Start (1) drains queued -> released, updates played_samples and PCM sink; 2nd Start fails.
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&env.call(out, 0, &[])), AUDIO_OUT_STATE_STARTED);
+        assert_eq!(env.call(out, 1, &[]).result, AUDIO_RESULT_OPERATION_FAILED);
+        assert_eq!(sink.total_samples.load(Ordering::Relaxed), 1024);
+        assert_eq!(Env::u64_of(&env.call(out, 10, &[])), 1024);
+
+        // GetReleasedAudioOutBuffers (5) pops tag1.
+        let b_rel = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 64,
+            flags: 0,
+        }];
+        let rel = env.call_bufs(out, 5, &[], &[], &[], &b_rel, &[]);
+        assert_eq!(Env::u32_of(&rel), 1);
+        assert_eq!(
+            u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+            tag1
+        );
+
+        // Stop (2), AppendAudioOutBufferAuto (7), Flush (11), GetReleasedAuto (8).
+        assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
+        env.mem.write_raw(BUF_X0_VA, &desc);
+        let x_buf = [BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: u16::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            counter: 0,
+        }];
+        let tag2 = 0x5555_6666_7777_8888_u64;
+        assert_eq!(
+            env.call_bufs(out, 7, &tag2.to_le_bytes(), &x_buf, &[], &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.call(out, 11, &[]).raw_out[0], 1);
+        assert_eq!(env.call(out, 11, &[]).raw_out[0], 0);
+        let c_rel = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 64,
+        }];
+        let rel2 = env.call_bufs(out, 8, &[], &[], &[], &[], &c_rel);
+        assert_eq!(Env::u32_of(&rel2), 1);
+        assert_eq!(
+            u64::from_le_bytes(env.mem.read_raw(BUF_C0_VA, 8).try_into().unwrap()),
+            tag2
+        );
+
+        // 32-buffer cap enforcement + Volume (12/13) + unknown cmd.
+        for i in 0..AUDIO_OUT_MAX_BUFFERS {
+            let t = u64::try_from(i).unwrap();
+            assert_eq!(
+                env.call_bufs(out, 3, &t.to_le_bytes(), &[], &a_buf, &[], &[])
+                    .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            env.call_bufs(out, 3, &99_u64.to_le_bytes(), &[], &a_buf, &[], &[])
+                .result,
+            AUDIO_RESULT_BUFFER_COUNT_REACHED
+        );
+        assert_eq!(
+            env.call(out, 12, &(-0.5_f32).to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call(out, 12, &f32::NAN.to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call(out, 12, &0.75_f32.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert!((Env::f32_of(&env.call(out, 13, &[])) - 0.75).abs() < f32::EPSILON);
+        assert_eq!(
+            env.call(out, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn audren_manager_and_renderer_lifecycle() {
+        let mut env = Env::new();
+        let mgr = env.open("audren:u");
+        let rev = u32::from_le_bytes(*b"REV8");
+        let params = make_params(0, rev, 0);
+
+        // GetWorkBufferSize (1) + invalid revision rejection.
+        let sz = Env::u64_of(&env.call(mgr, 1, &params));
+        assert!(sz >= 0x1000 && sz.is_multiple_of(0x1000));
+        let bad_params = make_params(0, u32::from_le_bytes(*b"BAD0"), 0);
+        assert_eq!(
+            env.call(mgr, 1, &bad_params).result,
+            AUDIO_RESULT_INVALID_REVISION
+        );
+
+        // OpenAudioRenderer (0) rejects undersized tmem, accepts valid size.
+        let mut open_small = params.clone();
+        open_small.resize(0x40, 0);
+        open_small[0x38..0x40].copy_from_slice(&0x100_u64.to_le_bytes());
+        assert_eq!(
+            env.call(mgr, 0, &open_small).result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+
+        let mut open_ok = params;
+        open_ok.resize(0x40, 0);
+        open_ok[0x38..0x40].copy_from_slice(&sz.to_le_bytes());
+        let ren_r = env.call(mgr, 0, &open_ok);
+        assert_eq!(ren_r.result, ResultCode::SUCCESS);
+        let ren = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+
+        // SampleRate (0), SampleCount (1), MixBufferCount (2), State (3), Start (5), Stop (6).
+        assert_eq!(Env::u32_of(&env.call(ren, 0, &[])), 48_000);
+        assert_eq!(Env::u32_of(&env.call(ren, 1, &[])), 240);
+        assert_eq!(Env::u32_of(&env.call(ren, 2, &[])), 24);
+        assert_eq!(Env::u32_of(&env.call(ren, 3, &[])), 1);
+        assert_eq!(env.call(ren, 5, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&env.call(ren, 3, &[])), 0);
+        assert_eq!(env.call(ren, 7, &[]).copy_handles.len(), 1);
+        assert_eq!(env.call(ren, 6, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&env.call(ren, 3, &[])), 1);
+
+        // RequestUpdate (4) + RequestUpdateAuto (10) + invalid input rejection.
+        let mut upd = [0u8; AUDIO_UPDATE_DATA_HEADER_SIZE];
+        upd[0..4].copy_from_slice(&rev.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &upd);
+        env.mem.write_raw(BUF_X0_VA, &upd);
+        let a_u = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 0x40,
+            flags: 0,
+        }];
+        let b_u = [
+            BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 0x40,
+                flags: 0,
+            },
+            BufferDescriptorABW {
+                address: BUF_B0_VA + 0x100,
+                size: 0x40,
+                flags: 0,
+            },
+        ];
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_u, &b_u, &[]).result,
+            ResultCode::SUCCESS
+        );
+        let hdr = env.mem.read_raw(BUF_B0_VA, 0x40);
+        assert_eq!(u32::from_le_bytes(hdr[0..4].try_into().unwrap()), rev);
+        assert_eq!(
+            u32::from_le_bytes(hdr[0x3C..0x40].try_into().unwrap()),
+            0x40
+        );
+
+        let x_u = [BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: 0x40,
+            counter: 0,
+        }];
+        let c_u = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 0x40,
+        }];
+        assert_eq!(
+            env.call_bufs(ren, 10, &[], &x_u, &[], &[], &c_u).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.call(ren, 4, &[]).result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+
+        // RenderingTimeLimit (8/9), Execute (11), VoiceDropParameter (12/13), Manual mode (3).
+        assert_eq!(
+            env.call(ren, 8, &0_u32.to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call(ren, 8, &101_u32.to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call(ren, 8, &75_u32.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(Env::u32_of(&env.call(ren, 9, &[])), 75);
+        assert_eq!(env.call(ren, 11, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.call(ren, 12, &f32::NAN.to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call(ren, 12, &0.5_f32.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert!((Env::f32_of(&env.call(ren, 13, &[])) - 0.5).abs() < f32::EPSILON);
+
+        let manual = make_params(1, rev, 0);
+        let m_r = env.call(mgr, 3, &manual);
+        assert_eq!(m_r.result, ResultCode::SUCCESS);
+        let m_ren = resolve_move_session(&env.kernel, m_r.move_handles[0]);
+        assert_eq!(env.call(m_ren, 7, &[]).result, AUDIO_RESULT_NOT_SUPPORTED);
+        // 3rd session exceeds AUDIO_RENDERER_MAX_SESSIONS.
+        assert_eq!(
+            env.call(mgr, 3, &manual).result,
+            AUDIO_RESULT_OUT_OF_SESSIONS
+        );
+        assert_eq!(
+            env.call(mgr, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            env.call(ren, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn audren_audio_device_and_audctl_roundtrip() {
+        let mut env = Env::new();
+        let mgr = env.open("audren:u");
+        let rev = u32::from_le_bytes(*b"REV8");
+
+        // GetAudioDeviceService (2) + GetAudioDeviceServiceWithRevisionInfo (4).
+        assert_eq!(env.call(mgr, 2, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.call(mgr, 4, &u32::from_le_bytes(*b"BAD0").to_le_bytes())
+                .result,
+            AUDIO_RESULT_INVALID_REVISION
+        );
+        let dev_r = env.call(mgr, 4, &rev.to_le_bytes());
+        assert_eq!(dev_r.result, ResultCode::SUCCESS);
+        let dev = resolve_move_session(&env.kernel, dev_r.move_handles[0]);
+
+        // ListAudioDeviceName (0) & Auto (6).
+        let b_devs = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE * 4).unwrap(),
+            flags: 0,
+        }];
+        assert_eq!(
+            Env::i32_of(&env.call_bufs(dev, 0, &[], &[], &[], &b_devs, &[])),
+            3
+        );
+        assert_eq!(
+            decode_cstr(&env.mem.read_raw(BUF_B0_VA, AUDIO_DEVICE_NAME_SIZE)),
+            "AudioStereoJackOutput"
+        );
+        let c_dev = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+        }];
+        assert_eq!(
+            Env::i32_of(&env.call_bufs(dev, 6, &[], &[], &[], &[], &c_dev)),
+            1
+        );
+
+        // Set/Get volume (1/2 and Auto 7/8) + GetActiveAudioDeviceName (3/10) + events (4/11) + channels (5).
+        env.mem
+            .write_raw(BUF_A0_VA, &encode_device_name("AudioTvOutput"));
+        env.mem
+            .write_raw(BUF_X0_VA, &encode_device_name("AudioTvOutput"));
+        let a_n = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let x_n = [BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: u16::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            counter: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(dev, 1, &0.25_f32.to_le_bytes(), &[], &a_n, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            (Env::f32_of(&env.call_bufs(dev, 2, &[], &[], &a_n, &[], &[])) - 0.25).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(
+            env.call_bufs(dev, 7, &0.5_f32.to_le_bytes(), &x_n, &[], &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            (Env::f32_of(&env.call_bufs(dev, 8, &[], &x_n, &[], &[], &[])) - 0.5).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(
+            env.call_bufs(dev, 1, &(-1.0_f32).to_le_bytes(), &[], &a_n, &[], &[])
+                .result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.call_bufs(dev, 3, &[], &[], &[], &b_devs, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            decode_cstr(&env.mem.read_raw(BUF_B0_VA, AUDIO_DEVICE_NAME_SIZE)),
+            "AudioTvOutput"
+        );
+        assert_eq!(
+            env.call_bufs(dev, 10, &[], &[], &[], &[], &c_dev).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.call(dev, 4, &[]).copy_handles.len(), 1);
+        assert_eq!(Env::u32_of(&env.call(dev, 5, &[])), 2);
+        assert_eq!(env.call(dev, 11, &[]).copy_handles.len(), 1);
+        assert_eq!(
+            env.call(dev, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // audctl (0, 1, 2, 3, 4, 17, 18, 22).
+        let ctl = env.open("audctl");
+        let min_r = env.call(ctl, 2, &[]);
+        assert_eq!(min_r.result, ResultCode::SUCCESS);
+        assert_eq!(Env::i32_of(&min_r), 0);
+        assert_eq!(Env::i32_of(&env.call(ctl, 3, &[])), 15);
+        let tgt_r = env.call(ctl, 22, &[]);
+        assert_eq!(tgt_r.result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&tgt_r), 0);
+        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 15);
+
+        let mut sv = [0u8; 8];
+        sv[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        sv[4..8].copy_from_slice(&99_i32.to_le_bytes());
+        assert_eq!(env.call(ctl, 1, &sv).result, ResultCode::SUCCESS);
+        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 15);
+        sv[4..8].copy_from_slice(&(-5_i32).to_le_bytes());
+        assert_eq!(env.call(ctl, 1, &sv).result, ResultCode::SUCCESS);
+        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 0);
+        assert_eq!(env.call(ctl, 4, &1_u32.to_le_bytes()).raw_out[0], 0);
+        assert_eq!(
+            env.call(ctl, 4, &9_u32.to_le_bytes()).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
+        );
+
+        let mut sm = [0u8; 8];
+        sm[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        sm[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        assert_eq!(env.call(ctl, 18, &sm).result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&env.call(ctl, 17, &2_u32.to_le_bytes())), 3);
+        sm[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        assert_eq!(env.call(ctl, 18, &sm).result, AUDIO_RESULT_INVALID_ARGUMENT);
+        assert_eq!(
+            env.call(ctl, 99, &[]).result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn audio_handler_metadata_and_on_close_cleanup() {
+        let state = Arc::new(Mutex::new(AudioState::new()));
+        let p = AudioRendererParams::parse(&make_params(0, REV1_MAGIC, 0)).unwrap();
+
+        let h_out_mgr = AudioOutManager::with_state(Arc::clone(&state));
+        assert_eq!(h_out_mgr.service_name(), "audout:u");
+        assert_eq!(h_out_mgr.interface_name(), "audout:u::IAudioOutManager");
+        assert_eq!(h_out_mgr.command_table(), AUDOUT_MANAGER_COMMANDS);
+
+        let h_out = AudioOut::new(Arc::clone(&state), 48_000, 2);
+        assert_eq!(h_out.service_name(), "audout:u");
+        assert_eq!(h_out.interface_name(), "audout:u::IAudioOut");
+        assert_eq!(h_out.command_table(), AUDOUT_COMMANDS);
+
+        let h_ren_mgr = AudioRendererManager::with_state(Arc::clone(&state));
+        assert_eq!(h_ren_mgr.service_name(), "audren:u");
+        assert_eq!(
+            h_ren_mgr.interface_name(),
+            "audren:u::IAudioRendererManager"
+        );
+        assert_eq!(h_ren_mgr.command_table(), AUDREN_MANAGER_COMMANDS);
+
+        let h_ren = AudioRenderer::new(Arc::clone(&state), p);
+        assert_eq!(h_ren.service_name(), "audren:u");
+        assert_eq!(h_ren.interface_name(), "audren:u::IAudioRenderer");
+        assert_eq!(h_ren.command_table(), AUDREN_COMMANDS);
+
+        let h_dev = AudioDevice::new(Arc::clone(&state), REV1_MAGIC);
+        assert_eq!(h_dev.service_name(), "audren:u");
+        assert_eq!(h_dev.interface_name(), "audren:u::IAudioDevice");
+        assert_eq!(h_dev.command_table(), AUDIO_DEVICE_COMMANDS);
+
+        let h_ctl = AudioControllerService::with_state(Arc::clone(&state));
+        assert_eq!(h_ctl.service_name(), "audctl");
+        assert_eq!(h_ctl.interface_name(), "audctl::IAudioController");
+        assert_eq!(h_ctl.command_table(), AUDCTL_COMMANDS);
+
+        // Verify exact error module + description packing.
+        assert_eq!(AUDIO_RESULT_NOT_FOUND.raw(), 153 + (1 << 9));
+        assert_eq!(AUDIO_RESULT_INVALID_REVISION.raw(), 153 + (1537 << 9));
+
+        // Verify on_close cleans up session counts and owned kernel events for all 3 sub-interfaces.
+        let mut env = Env::new();
+        let out_mgr = env.open("audout:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let out_r = env.call_bufs(out_mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out_sess = resolve_move_session(&env.kernel, out_r.move_handles[0]);
+        let ev_h = env.call(out_sess, 4, &[]).copy_handles[0];
+        let ev_obj = resolve_move_session(&env.kernel, ev_h);
+        assert!(matches!(
+            env.kernel.objects().get(ev_obj),
+            Ok(KObject::Event(ev)) if !ev.signaled
+        ));
+        assert_eq!(env.state.lock().unwrap().audout_open_sessions(), 1);
+        env.router.reclaim_session(&mut env.kernel, out_sess);
+        assert_eq!(env.state.lock().unwrap().audout_open_sessions(), 0);
+        let _ = env
+            .kernel
+            .dispatch_svc(env.caller, SvcRequest::CloseHandle { handle: ev_h }, None);
+        assert!(env.kernel.objects().get(ev_obj).is_err());
+
+        let ren_mgr = env.open("audren:u");
+        assert_eq!(env.state.lock().unwrap().audren_open_sessions(), 0);
+        let mut open_zero_tmem = make_params(0, REV1_MAGIC, 0);
+        open_zero_tmem.resize(0x40, 0);
+        let ren_r = env.call(ren_mgr, 0, &open_zero_tmem);
+        assert_eq!(ren_r.result, ResultCode::SUCCESS);
+        assert_eq!(env.state.lock().unwrap().audren_open_sessions(), 1);
+        let ren_sess = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+        env.router.reclaim_session(&mut env.kernel, ren_sess);
+        assert_eq!(env.state.lock().unwrap().audren_open_sessions(), 0);
+
+        let dev_r = env.call(ren_mgr, 2, &[]);
+        let dev_sess = resolve_move_session(&env.kernel, dev_r.move_handles[0]);
+        let dev_ev_h = env.call(dev_sess, 4, &[]).copy_handles[0];
+        let dev_ev_obj = resolve_move_session(&env.kernel, dev_ev_h);
+        env.router.reclaim_session(&mut env.kernel, dev_sess);
+        let _ = env.kernel.dispatch_svc(
+            env.caller,
+            SvcRequest::CloseHandle { handle: dev_ev_h },
+            None,
+        );
+        assert!(env.kernel.objects().get(dev_ev_obj).is_err());
+    }
+
+    #[test]
+    fn audio_boundary_and_mutant_killer_checks() {
+        // 1. calc_work_buffer_size rev 8 vs rev 9 (with 64 effects -> +0x4000 bytes) & perf_frames 0 vs 1.
+        let mut p_raw = make_params(0, u32::from_le_bytes(*b"REV8"), 0);
+        p_raw[0x18..0x1C].copy_from_slice(&64_u32.to_le_bytes());
+        let p8 = AudioRendererParams::parse(&p_raw).unwrap();
+        let mut p9 = p8;
+        p9.revision = u32::from_le_bytes(*b"REV9");
+        let mut p9_perf = p9;
+        p9_perf.perf_frames = 1;
+        let s8 = calc_work_buffer_size(&p8).unwrap();
+        let s9 = calc_work_buffer_size(&p9).unwrap();
+        let s9_perf = calc_work_buffer_size(&p9_perf).unwrap();
+        assert_eq!(s9.saturating_sub(s8), 0x4000);
+        assert!(s9_perf > s9);
+
+        // 2. select_out_buffer zero-length B falls through to C; zero-length C returns count 0.
+        let mut env = Env::new();
+        let out_mgr = env.open("audout:u");
+        let b_zero = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0,
+            flags: 0,
+        }];
+        let c_ok = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+        }];
+        let c_zero = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 0,
+        }];
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(out_mgr, 2, &[], &[], &[], &b_zero, &c_ok)),
+            1
+        );
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(out_mgr, 2, &[], &[], &[], &b_zero, &c_zero)),
+            0
+        );
+
+        // 3. AudioOut: GetAudioOutState SUCCESS, undersized/oversized append, 1-slot release cap, vol=0.0.
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let out_r = env.call_bufs(out_mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, out_r.move_handles[0]);
+        let st_r = env.call(out, 0, &[]);
+        assert_eq!(st_r.result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&st_r), AUDIO_OUT_STATE_STOPPED);
+        assert_eq!(
+            env.call(out, 12, &0.0_f32.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+
+        let a_small = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        let a_big = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 64,
+            flags: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(out, 3, &1_u64.to_le_bytes(), &[], &a_small, &[], &[])
+                .result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.call_bufs(out, 3, &1_u64.to_le_bytes(), &[], &a_big, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.call_bufs(out, 3, &2_u64.to_le_bytes(), &[], &a_big, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        let b_one = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 8,
+            flags: 0,
+        }];
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(out, 5, &[], &[], &[], &b_one, &[])),
+            1
+        );
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(out, 5, &[], &[], &[], &b_one, &[])),
+            1
+        );
+
+        // 4. AudioRenderer: RequestUpdate small/large buffers & limit=100; AudioDevice per-device volumes.
+    }
+
+    #[test]
+    fn audio_boundary_checks_renderer_and_device() {
+        let mut env = Env::new();
+        let a_small = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        let ren_mgr = env.open("audren:u");
+        let ren_r = env.call(ren_mgr, 0, &make_params(0, u32::from_le_bytes(*b"REV8"), 0));
+        let ren = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+        assert_eq!(
+            env.call(ren, 8, &100_u32.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        let mut upd_big = [0u8; 128];
+        upd_big[0..4].copy_from_slice(&u32::from_le_bytes(*b"REV8").to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &upd_big);
+        let a_upd_big = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 128,
+            flags: 0,
+        }];
+        let b_upd_big = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 128,
+            flags: 0,
+        }];
+        let b_upd_small = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_small, &b_upd_big, &[])
+                .result,
+            AUDIO_RESULT_INVALID_UPDATE_INFO
+        );
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_upd_big, &b_upd_small, &[])
+                .result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_upd_big, &b_upd_big, &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+
+        let dev_r = env.call(ren_mgr, 2, &[]);
+        let dev = resolve_move_session(&env.kernel, dev_r.move_handles[0]);
+        env.mem
+            .write_raw(BUF_A0_VA, &encode_device_name("AudioBuiltInSpeakerOutput"));
+        let a_dev_big = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 512,
+            flags: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(dev, 1, &0.0_f32.to_le_bytes(), &[], &a_small, &[], &[])
+                .result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(
+            env.call_bufs(dev, 2, &[], &[], &a_small, &[], &[]).result,
+            AUDIO_RESULT_INSUFFICIENT_BUFFER
+        );
+        assert_eq!(
+            env.call_bufs(dev, 1, &0.0_f32.to_le_bytes(), &[], &a_dev_big, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            (Env::f32_of(&env.call_bufs(dev, 2, &[], &[], &a_dev_big, &[], &[])) - 0.0).abs()
+                < f32::EPSILON
+        );
+        env.mem
+            .write_raw(BUF_A0_VA, &encode_device_name("AudioStereoJackOutput"));
+        assert!(
+            (Env::f32_of(&env.call_bufs(dev, 2, &[], &[], &a_dev_big, &[], &[])) - 1.0).abs()
+                < f32::EPSILON
+        );
+        assert_eq!(AudioDevice::device_index("AudioStereoJackOutput"), Some(0));
+        assert_eq!(
+            AudioDevice::device_index("AudioBuiltInSpeakerOutput"),
+            Some(1)
+        );
+        assert_eq!(AudioDevice::device_index("AudioTvOutput"), Some(2));
+        assert_eq!(AudioDevice::device_index("UnknownDevice"), None);
+    }
+}

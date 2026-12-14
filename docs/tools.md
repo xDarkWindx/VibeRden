@@ -257,12 +257,13 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
      e passe `--max-steps 10000000000` (ou `2000000000`).
   3. Grave `<sd_dir>` e `--log-file` sempre **fora do repositório git** (ex.: `E:\Temp\vr-runs\`).
   4. Para selecionar fabricante Vulkan no Windows, defina `$env:VK_LOADER_DRIVERS_SELECT = '*amd*'`
-     ou `'*nvidia*'`.
+     ou `'*nv-vk*'` (no Windows o manifesto ICD da NVIDIA chama-se `nv-vk64.json`; `*nvidia*`
+     retorna `Found no drivers!`).
 - **Exemplo pronto (Windows PowerShell 5.1):**
   ```powershell
   New-Item -ItemType Directory -Force -Path E:\Temp\vr-runs\amberlith-sd\amberlith | Out-Null
   "quick nowindow noprogress graphics" | Set-Content -Encoding ascii E:\Temp\vr-runs\amberlith-sd\amberlith\mode
-  $env:VK_LOADER_DRIVERS_SELECT = '*amd*'   # ou '*nvidia*'
+  $env:VK_LOADER_DRIVERS_SELECT = '*amd*'   # ou '*nv-vk*' (NVIDIA nv-vk64.json)
   E:\Temp\vr-runs\bin-release\viberden-cli.exe run <caminho\amberlith.nro> `
     --cpu dynarmic --sd-dir E:\Temp\vr-runs\amberlith-sd `
     --max-steps 10000000000 --stats guest_debug,flush_line `

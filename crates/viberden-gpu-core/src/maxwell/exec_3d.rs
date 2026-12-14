@@ -11,6 +11,7 @@ use super::{
     GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE,
     Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
     Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
+    Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState,
     Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip,
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
     Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
@@ -250,6 +251,16 @@ pub struct Maxwell3dDrawSnapshot {
     pub point_sprite_origin_top: bool,
     /// Whether rasterization is enabled (`RASTERIZE_ENABLE`, `0x00DF`, default `true`).
     pub rasterize_enable: bool,
+    /// Front-facing polygon rasterization mode (`POLYGON_MODE_FRONT`, `0x036B`, default `0x1B02` Fill).
+    pub polygon_mode_front: u32,
+    /// Back-facing polygon rasterization mode (`POLYGON_MODE_BACK`, `0x036C`, default `0x1B02` Fill).
+    pub polygon_mode_back: u32,
+    /// Polygon offset / depth bias state.
+    pub polygon_offset: Maxwell3dPolygonOffsetState,
+    /// Primitive restart enable and index sentinel.
+    pub primitive_restart: Maxwell3dPrimitiveRestartState,
+    /// Framebuffer logic-op state.
+    pub logic_op: Maxwell3dLogicOpState,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -428,6 +439,11 @@ fn build_draw_snapshot_common(
         point_sprite_enable: state.point_sprite_enable,
         point_sprite_origin_top: state.point_sprite_origin_top,
         rasterize_enable: state.rasterize_enable,
+        polygon_mode_front: state.polygon_mode_front,
+        polygon_mode_back: state.polygon_mode_back,
+        polygon_offset: state.polygon_offset,
+        primitive_restart: state.primitive_restart,
+        logic_op: state.logic_op,
     })
 }
 

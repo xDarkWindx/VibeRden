@@ -26,6 +26,8 @@ pub mod maxwell3d_reg {
     pub const WAIT_FOR_IDLE: u16 = 0x0044;
     /// `SYNC_INFO` (`0x02C8 / 4`).
     pub const SYNC_INFO: u16 = 0x00B2;
+    /// `RASTERIZE_ENABLE` (`0x037C / 4`, power-on default `1`).
+    pub const RASTERIZE_ENABLE: u16 = 0x00DF;
     /// `RT[0]` base (`0x0800 / 4`), stride `0x10` words (`8` render targets).
     pub const RT_BASE: u16 = 0x0200;
     /// Stride between consecutive `RT[i]` blocks in 32-bit words (`0x40 / 4`).
@@ -58,6 +60,8 @@ pub mod maxwell3d_reg {
     pub const TILED_CACHE_BARRIER: u16 = 0x03DF;
     /// `COLOR_MASK_COMMON` (`0x0F90 / 4`).
     pub const COLOR_MASK_COMMON: u16 = 0x03E4;
+    /// `DEPTH_BOUNDS` base (`0x0F9C / 4`: `min`, `max` IEEE-754 `f32`, default `0.0..=1.0`).
+    pub const DEPTH_BOUNDS_BASE: u16 = 0x03E7;
     /// `ZETA` base (`0x0FE0 / 4`: `addr_hi`, `addr_lo`, `format`, `tile_mode`, `array_pitch`).
     pub const ZETA_BASE: u16 = 0x03F8;
     /// `SURFACE_CLIP_HORIZONTAL` (`0x0FF4 / 4`: `low_u16` = `x`, `high_u16` = `width`).
@@ -162,6 +166,8 @@ pub mod maxwell3d_reg {
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `TOPOLOGY_OVERRIDE` (`0x1970 / 4`).
     pub const TOPOLOGY_OVERRIDE: u16 = 0x065C;
+    /// `DEPTH_BOUNDS_ENABLE` (`0x19BC / 4`).
+    pub const DEPTH_BOUNDS_ENABLE: u16 = 0x066F;
     /// `CLEAR_SURFACE` (`0x19D0 / 4`).
     pub const CLEAR_SURFACE: u16 = 0x0674;
     /// `COLOR_MASK[0]` base (`0x1A00 / 4`), `8` render targets.
@@ -333,6 +339,12 @@ pub struct Maxwell3dDepthState {
     pub write_enable: bool,
     /// Raw Maxwell `ComparisonOp` code (`DEPTH_TEST_FUNC`).
     pub compare_func: u32,
+    /// Whether `DEPTH_BOUNDS_ENABLE` (`0x066F`) is non-zero.
+    pub bounds_test_enable: bool,
+    /// Minimum depth bound IEEE-754 `f32` bits (`DEPTH_BOUNDS[0]`, `0x03E7`).
+    pub bounds_min_bits: u32,
+    /// Maximum depth bound IEEE-754 `f32` bits (`DEPTH_BOUNDS[1]`, `0x03E8`, default `1.0`).
+    pub bounds_max_bits: u32,
 }
 
 /// Decoded Maxwell 3D RT[0] blend and color write-mask state.
@@ -548,6 +560,8 @@ pub struct Maxwell3dDrawState {
     pub point_sprite_enable: bool,
     /// Point sprite coordinate origin (`POINT_SPRITE`, `0x0581`, bit 2: `true = Top`, `false = Bottom`).
     pub point_sprite_origin_top: bool,
+    /// Whether rasterization is enabled (`RASTERIZE_ENABLE`, `0x00DF`, default `true`).
+    pub rasterize_enable: bool,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -744,6 +758,11 @@ impl Maxwell3dEngine {
             ));
         }
         let mut regs = RegisterBank::new();
+        regs.set_reset_default(maxwell3d_reg::RASTERIZE_ENABLE, 1);
+        regs.set_reset_default(
+            maxwell3d_reg::DEPTH_BOUNDS_BASE.wrapping_add(1),
+            1.0_f32.to_bits(),
+        );
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
         regs.set_reset_default(maxwell3d_reg::POINT_SIZE, 1.0_f32.to_bits());
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
@@ -1612,6 +1631,7 @@ impl Maxwell3dEngine {
                 != 0,
             point_sprite_enable: self.regs.read(maxwell3d_reg::POINT_SPRITE_ENABLE) != 0,
             point_sprite_origin_top: ((self.regs.read(maxwell3d_reg::POINT_SPRITE) >> 2) & 1) != 0,
+            rasterize_enable: self.regs.read(maxwell3d_reg::RASTERIZE_ENABLE) != 0,
         })
     }
 
@@ -1701,6 +1721,11 @@ impl Maxwell3dEngine {
             test_enable: self.regs.read(maxwell3d_reg::DEPTH_TEST_ENABLE) != 0,
             write_enable: self.regs.read(maxwell3d_reg::DEPTH_WRITE_ENABLE) != 0,
             compare_func: self.regs.read(maxwell3d_reg::DEPTH_TEST_FUNC),
+            bounds_test_enable: self.regs.read(maxwell3d_reg::DEPTH_BOUNDS_ENABLE) != 0,
+            bounds_min_bits: self.regs.read(maxwell3d_reg::DEPTH_BOUNDS_BASE),
+            bounds_max_bits: self
+                .regs
+                .read(maxwell3d_reg::DEPTH_BOUNDS_BASE.wrapping_add(1)),
         }
     }
 
@@ -4323,6 +4348,40 @@ mod tests {
         assert!(state.point_size_program_enable);
         assert!(state.point_sprite_enable);
         assert!(state.point_sprite_origin_top);
+        assert!(state.rasterize_enable);
+        assert!(!state.depth_state.bounds_test_enable);
+        assert_eq!(state.depth_state.bounds_min_bits, 0);
+        assert_eq!(state.depth_state.bounds_max_bits, 1.0_f32.to_bits());
+
+        write_reg(&mut eng, maxwell3d_reg::RASTERIZE_ENABLE, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DEPTH_BOUNDS_ENABLE, 1, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE,
+            0.25_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE + 1,
+            0.75_f32.to_bits(),
+            &mut ops,
+        )?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for rasterize/depth_bounds".into());
+        };
+        assert!(!state.rasterize_enable);
+        assert!(state.depth_state.bounds_test_enable);
+        assert_eq!(state.depth_state.bounds_min_bits, 0.25_f32.to_bits());
+        assert_eq!(state.depth_state.bounds_max_bits, 0.75_f32.to_bits());
         Ok(())
     }
 

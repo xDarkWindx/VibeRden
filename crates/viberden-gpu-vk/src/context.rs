@@ -365,15 +365,29 @@ fn query_physical_device(
     Ok(Some(((pdev, qfi, maint1_ready), facts, exts)))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LogicalDeviceFeatureFlags {
+    independent_blend: bool,
+    large_points: bool,
+    depth_bounds: bool,
+}
+
+impl LogicalDeviceFeatureFlags {
+    const ALL: Self = Self {
+        independent_blend: true,
+        large_points: true,
+        depth_bounds: true,
+    };
+}
+
 fn init_logical_device(
     h: &mut VkContextHandles,
     pdev: vk::PhysicalDevice,
     qfi: u32,
     dev_exts: &[String],
     enable_maint1: bool,
-    allow_independent_blend: bool,
-    allow_large_points: bool,
-) -> Res<(bool, bool)> {
+    allow_features: LogicalDeviceFeatureFlags,
+) -> Res<LogicalDeviceFeatureFlags> {
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
@@ -386,14 +400,19 @@ fn init_logical_device(
         .queue_priorities(&prio);
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let independent_blend = allow_independent_blend && supported_10.independent_blend == vk::TRUE;
-    let large_points = allow_large_points && supported_10.large_points == vk::TRUE;
+    let independent_blend =
+        allow_features.independent_blend && supported_10.independent_blend == vk::TRUE;
+    let large_points = allow_features.large_points && supported_10.large_points == vk::TRUE;
+    let depth_bounds = allow_features.depth_bounds && supported_10.depth_bounds == vk::TRUE;
     let mut en10 = vk::PhysicalDeviceFeatures::default();
     if independent_blend {
         en10 = en10.independent_blend(true);
     }
     if large_points {
         en10 = en10.large_points(true);
+    }
+    if depth_bounds {
+        en10 = en10.depth_bounds(true);
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
@@ -444,10 +463,18 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok((independent_blend, large_points))
+    Ok(LogicalDeviceFeatureFlags {
+        independent_blend,
+        large_points,
+        depth_bounds,
+    })
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "context caches independent enabled Vulkan device feature flags"
+)]
 pub struct VkHeadlessContext {
     handles: Option<VkContextHandles>,
     validation_sink: Arc<Mutex<ValidationSinkInner>>,
@@ -457,6 +484,7 @@ pub struct VkHeadlessContext {
     swapchain_maintenance1: bool,
     independent_blend: bool,
     large_points: bool,
+    depth_bounds: bool,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -464,7 +492,7 @@ impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
     /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
-        Self::new_internal(config, true, true, true)
+        Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL)
     }
 
     #[cfg(test)]
@@ -472,7 +500,7 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, allow_maintenance1, true, true)
+        Self::new_internal(config, allow_maintenance1, LogicalDeviceFeatureFlags::ALL)
     }
 
     #[cfg(test)]
@@ -480,7 +508,14 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_independent_blend: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, true, allow_independent_blend, true)
+        Self::new_internal(
+            config,
+            true,
+            LogicalDeviceFeatureFlags {
+                independent_blend: allow_independent_blend,
+                ..LogicalDeviceFeatureFlags::ALL
+            },
+        )
     }
 
     #[cfg(test)]
@@ -488,14 +523,35 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_large_points: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, true, true, allow_large_points)
+        Self::new_internal(
+            config,
+            true,
+            LogicalDeviceFeatureFlags {
+                large_points: allow_large_points,
+                ..LogicalDeviceFeatureFlags::ALL
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_depth_bounds(
+        config: &VkHeadlessConfig,
+        allow_depth_bounds: bool,
+    ) -> Res<Self> {
+        Self::new_internal(
+            config,
+            true,
+            LogicalDeviceFeatureFlags {
+                depth_bounds: allow_depth_bounds,
+                ..LogicalDeviceFeatureFlags::ALL
+            },
+        )
     }
 
     fn new_internal(
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
-        allow_independent_blend: bool,
-        allow_large_points: bool,
+        allow_features: LogicalDeviceFeatureFlags,
     ) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
@@ -583,14 +639,13 @@ impl VkHeadlessContext {
             &reqs.device_extensions,
             config.require_validation,
         )?;
-        let (independent_blend, large_points) = init_logical_device(
+        let features = init_logical_device(
             guard.0.as_mut().ok_or_else(destroyed_err)?,
             pdev,
             qfi,
             &reqs.device_extensions,
             swapchain_maintenance1,
-            allow_independent_blend,
-            allow_large_points,
+            allow_features,
         )?;
         Ok(Self {
             handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
@@ -599,8 +654,9 @@ impl VkHeadlessContext {
             policy,
             surface_kind,
             swapchain_maintenance1,
-            independent_blend,
-            large_points,
+            independent_blend: features.independent_blend,
+            large_points: features.large_points,
+            depth_bounds: features.depth_bounds,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -625,6 +681,12 @@ impl VkHeadlessContext {
     #[must_use]
     pub const fn large_points_enabled(&self) -> bool {
         self.large_points
+    }
+
+    /// Returns whether Vulkan 1.0 `depthBounds` was enabled on the logical device.
+    #[must_use]
+    pub const fn depth_bounds_enabled(&self) -> bool {
+        self.depth_bounds
     }
 
     #[must_use]

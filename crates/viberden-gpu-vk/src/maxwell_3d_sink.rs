@@ -176,6 +176,7 @@ fn map_draw_rasterizer_state(
         cull_mode,
         front_face,
         fixed_point_size_bits: None,
+        rasterizer_discard_enable: false,
     })
 }
 
@@ -2531,6 +2532,15 @@ fn prepare_zeta_clear_raw(
 fn map_draw_depth_state(
     depth: viberden_gpu_core::Maxwell3dDepthState,
 ) -> Result<DepthState, GpuExecError> {
+    if depth.bounds_test_enable {
+        let min_d = f32::from_bits(depth.bounds_min_bits);
+        let max_d = f32::from_bits(depth.bounds_max_bits);
+        if !(0.0..=1.0).contains(&min_d) || !(0.0..=1.0).contains(&max_d) {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_depth_bounds",
+            ));
+        }
+    }
     Ok(DepthState {
         test_enable: depth.test_enable,
         write_enable: depth.write_enable,
@@ -2539,6 +2549,9 @@ fn map_draw_depth_state(
         } else {
             CompareOp::Less
         },
+        bounds_test_enable: depth.bounds_test_enable,
+        min_depth_bounds_bits: depth.bounds_min_bits,
+        max_depth_bounds_bits: depth.bounds_max_bits,
     })
 }
 
@@ -2695,7 +2708,9 @@ fn validate_draw_preconditions(
     }
     let (pixel_width, height) =
         target_dims.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
-    let need_depth = cmd.depth_state.test_enable || cmd.depth_state.write_enable;
+    let need_depth = cmd.depth_state.test_enable
+        || cmd.depth_state.write_enable
+        || cmd.depth_state.bounds_test_enable;
     let need_stencil = stencil_state.enable;
     if need_depth || need_stencil {
         let rt0 = rts
@@ -2983,7 +2998,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let kind = resolve_worker_draw_kind(cmd, bus)?;
 
         let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
-        let need_depth = depth_state.test_enable || depth_state.write_enable;
+        let need_depth =
+            depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
         let need_stencil = ctx.stencil_state.enable;
         let (zeta_state, initial_depth_d32, initial_stencil_u8) = if need_depth || need_stencil {
             let zeta = cmd
@@ -3029,6 +3045,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             blend_constants: cmd.blend_color_bits.map(f32::from_bits),
             rasterizer_state: RasterizerState {
                 fixed_point_size_bits,
+                rasterizer_discard_enable: !cmd.rasterize_enable,
                 ..ctx.rasterizer_state
             },
             instance_count: cmd.instance_count,
@@ -4068,6 +4085,9 @@ mod tests {
                 test_enable: false,
                 write_enable: false,
                 compare_func: 2,
+                bounds_test_enable: false,
+                bounds_min_bits: 0,
+                bounds_max_bits: 1.0_f32.to_bits(),
             },
             stencil_state: viberden_gpu_core::maxwell::Maxwell3dStencilState::default(),
             blend_state: Maxwell3dBlendState {
@@ -4133,6 +4153,7 @@ mod tests {
             point_size_program_enable: false,
             point_sprite_enable: false,
             point_sprite_origin_top: false,
+            rasterize_enable: true,
         }
     }
 
@@ -8799,6 +8820,7 @@ mod tests {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::Clockwise,
                 fixed_point_size_bits: None,
+                rasterizer_discard_enable: false,
             })
         );
         assert_eq!(
@@ -8807,6 +8829,7 @@ mod tests {
                 cull_mode: CullMode::Front,
                 front_face: FrontFace::CounterClockwise,
                 fixed_point_size_bits: None,
+                rasterizer_discard_enable: false,
             })
         );
     }
@@ -11633,5 +11656,198 @@ mod tests {
             super::resolve_fixed_point_size_bits(Maxwell3dTopology::PointList, &cmd, &[]),
             Ok(Some(4.0_f32.to_bits()))
         );
+    }
+
+    fn build_w18_depth_bounds_setup_pb(
+        prog_va: u32,
+        vb_va: u32,
+        rt_va: u32,
+        z_va: u32,
+        w: u32,
+        h: u32,
+    ) -> Vec<u32> {
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, rt_va, w.saturating_mul(4), h, 0xD5, 1 << 12, 1, 0, 0],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, z_va, 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 0.5_f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 16, 0, vb_va],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[0, vb_va.saturating_add(47)],
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DEPTH_BOUNDS_ENABLE, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE,
+            &[0.625_f32.to_bits(), 0.875_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        pb
+    }
+
+    #[test]
+    fn rtx_w18_rasterize_discard_and_depth_bounds() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, z_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0020_0000u32,
+            0x0030_0000u32,
+            0x0040_0000u32,
+            0x0050_0000u64,
+        );
+        let (w, h) = (4u32, 4u32);
+        let pitch = w * 4;
+        bus.map_zero(u64::from(rt_va), (pitch * h) as usize);
+        bus.map_zero(u64::from(z_va), (pitch * h) as usize);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va) + 0x1000, &fs);
+        // Fullscreen triangle at z = 0.25.
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.25, 1.0, //
+            3.0, -1.0, 0.25, 1.0, //
+            -1.0, 3.0, 0.25, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 16).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        let setup = build_w18_depth_bounds_setup_pb(prog_va, vb_va, rt_va, z_va, w, h);
+        let mut submit = |seq: u64, pb: &[u32], bus: &mut SparseBus| {
+            let va = cmd_va + seq * 0x1000;
+            bus.write_words(va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(va, pb.len())],
+                bus,
+                &mut sink,
+            )
+        };
+        submit(1, &setup, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+
+        // 2) RASTERIZE_ENABLE = 0 with bounds off writes nothing -> blue clear preserved.
+        let mut pb2 = Vec::new();
+        push_one(&mut pb2, maxwell3d_reg::DEPTH_BOUNDS_ENABLE, 0);
+        push_one(&mut pb2, maxwell3d_reg::RASTERIZE_ENABLE, 0);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+        submit(2, &pb2, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+
+        // 3) RASTERIZE_ENABLE = 1 + depth bounds [0.375, 0.625] accepts buffer depth 0.5 -> red.
+        let mut pb3 = Vec::new();
+        push_one(&mut pb3, maxwell3d_reg::RASTERIZE_ENABLE, 1);
+        push_one(&mut pb3, maxwell3d_reg::DEPTH_BOUNDS_ENABLE, 1);
+        push_inc(
+            &mut pb3,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE,
+            &[0.375_f32.to_bits(), 0.625_f32.to_bits()],
+        );
+        push_one(&mut pb3, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb3, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb3, maxwell3d_reg::DRAW_END, 0);
+        submit(3, &pb3, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [255, 0, 0, 255]);
+
+        // 4) Out-of-range depth bounds fail closed.
+        let mut pb4 = Vec::new();
+        push_inc(
+            &mut pb4,
+            maxwell3d_reg::DEPTH_BOUNDS_BASE,
+            &[(-0.5_f32).to_bits(), 0.5_f32.to_bits()],
+        );
+        push_one(&mut pb4, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb4, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb4, maxwell3d_reg::DRAW_END, 0);
+        assert_eq!(
+            submit(4, &pb4, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_depth_bounds"
+            ))
+        );
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

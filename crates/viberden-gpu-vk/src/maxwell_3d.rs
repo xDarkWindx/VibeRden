@@ -265,6 +265,7 @@ pub struct Maxwell3dDeviceLimits {
     pub max_color_attachments: u32,
     pub independent_blend: bool,
     pub large_points: bool,
+    pub depth_bounds: bool,
 }
 
 impl Maxwell3dDeviceLimits {
@@ -272,6 +273,7 @@ impl Maxwell3dDeviceLimits {
         limits: &vk::PhysicalDeviceLimits,
         independent_blend: bool,
         large_points: bool,
+        depth_bounds: bool,
     ) -> Self {
         Self {
             max_vertex_input_attributes: limits.max_vertex_input_attributes,
@@ -289,6 +291,7 @@ impl Maxwell3dDeviceLimits {
             max_color_attachments: limits.max_color_attachments,
             independent_blend,
             large_points,
+            depth_bounds,
         }
     }
 
@@ -300,6 +303,7 @@ impl Maxwell3dDeviceLimits {
             &props.limits,
             context.independent_blend_enabled(),
             context.large_points_enabled(),
+            context.depth_bounds_enabled(),
         ))
     }
 
@@ -1152,6 +1156,23 @@ fn validate_fixed_point_size(
     Ok(())
 }
 
+fn validate_depth_bounds(depth_state: DepthState, limits: &Maxwell3dDeviceLimits) -> Res<()> {
+    if !depth_state.bounds_test_enable {
+        return Ok(());
+    }
+    if !limits.depth_bounds {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bounds_unsupported",
+        ));
+    }
+    let min_d = f32::from_bits(depth_state.min_depth_bounds_bits);
+    let max_d = f32::from_bits(depth_state.max_depth_bounds_bits);
+    if !(0.0..=1.0).contains(&min_d) || !(0.0..=1.0).contains(&max_d) {
+        return Err(E::RecorderStateViolation("invalid_depth_bounds"));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline key builder groups all content-addressed state fields"
@@ -1172,6 +1193,7 @@ pub(crate) fn compute_pipeline_key(
 ) -> Res<Maxwell3dPipelineKey> {
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
+    validate_depth_bounds(depth_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
     let vs_cfg = TranslateConfig {
         fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
@@ -1187,7 +1209,7 @@ pub(crate) fn compute_pipeline_key(
         depth_format,
         topology,
         vertex_layout: vertex_layout.clone(),
-        depth_state,
+        depth_state: depth_state.normalized_for_key(),
         stencil_state: stencil_state.normalized_for_key(),
         blend_states: blend_states
             .iter()
@@ -1269,6 +1291,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.rasterizer_state.fixed_point_size_bits,
         inputs.device_limits,
     )?;
+    validate_depth_bounds(inputs.depth_state, inputs.device_limits)?;
     let vk_formats: Vec<vk::Format> = inputs
         .target_formats
         .iter()
@@ -1454,6 +1477,7 @@ fn build_graphics_pipeline(
         .viewport_count(1)
         .scissor_count(1);
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .rasterizer_discard_enable(rasterizer_state.rasterizer_discard_enable)
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(rasterizer_state.cull_mode.to_vk())
         .front_face(rasterizer_state.front_face.to_vk())
@@ -1464,7 +1488,9 @@ fn build_graphics_pipeline(
         .depth_test_enable(depth_state.test_enable)
         .depth_write_enable(depth_state.write_enable)
         .depth_compare_op(depth_state.compare_op.to_vk())
-        .depth_bounds_test_enable(false)
+        .depth_bounds_test_enable(depth_state.bounds_test_enable)
+        .min_depth_bounds(f32::from_bits(depth_state.min_depth_bounds_bits))
+        .max_depth_bounds(f32::from_bits(depth_state.max_depth_bounds_bits))
         .stencil_test_enable(stencil_state.enable)
         .front(stencil_state.front.to_vk())
         .back(stencil_state.back.to_vk());
@@ -1484,8 +1510,14 @@ fn build_graphics_pipeline(
         .color_attachment_formats(color_vk_formats)
         .depth_attachment_format(depth_vk_format)
         .stencil_attachment_format(depth_vk_format);
+    // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
+    let active_stages = if rasterizer_state.rasterizer_discard_enable {
+        stages.get(..1).unwrap_or(&stages)
+    } else {
+        &stages
+    };
     let gp = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
+        .stages(active_stages)
         .vertex_input_state(&vi)
         .input_assembly_state(&ia)
         .viewport_state(&vp)
@@ -3287,7 +3319,9 @@ impl Maxwell3dVkSession {
                 d.view,
             )
         };
-        if desc.depth_state.test_enable && !depth_initialized {
+        if (desc.depth_state.test_enable || desc.depth_state.bounds_test_enable)
+            && !depth_initialized
+        {
             return Err(E::RecorderStateViolation("draw_uninitialized_depth"));
         }
         if desc.stencil_state.enable && !stencil_initialized {
@@ -3355,12 +3389,20 @@ impl Maxwell3dVkSession {
                 .load_op(stencil_load_op)
                 .store_op(stencil_store_op);
             let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
-            let info = vk::RenderingInfo::default()
-                .render_area(area)
-                .layer_count(1)
-                .color_attachments(&color_atts)
-                .depth_attachment(&depth_att)
-                .stencil_attachment(&stencil_att);
+            let info = if desc.rasterizer_state.rasterizer_discard_enable {
+                // VUID-vkCmdDraw-colorAttachmentCount-06179: rasterizerDiscardEnable pipelines have
+                // no fragment output interface, so begin dynamic rendering with 0 attachments.
+                vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+            } else {
+                vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&color_atts)
+                    .depth_attachment(&depth_att)
+                    .stencil_attachment(&stencil_att)
+            };
             // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in `COLOR_ATTACHMENT_OPTIMAL`.
             unsafe { dev.cmd_begin_rendering(cb, &info) };
             // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
@@ -4579,6 +4621,7 @@ mod tests {
             max_color_attachments: 8,
             independent_blend: true,
             large_points: true,
+            depth_bounds: true,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -5685,11 +5728,13 @@ mod tests {
             test_enable: true,
             write_enable: true,
             compare_op: CompareOp::Less,
+            ..DepthState::default()
         };
         let depth_less_readonly = DepthState {
             test_enable: true,
             write_enable: false,
             compare_op: CompareOp::Less,
+            ..DepthState::default()
         };
 
         // Draw 1: near red quad at z = 0.25 covering left 75% (x in [-1.0, 0.5]).
@@ -5882,6 +5927,7 @@ mod tests {
                 test_enable: true,
                 write_enable: true,
                 compare_op: CompareOp::Less,
+                ..DepthState::default()
             },
             stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
@@ -6026,6 +6072,7 @@ mod tests {
                 test_enable: false,
                 write_enable: true,
                 compare_op: CompareOp::Less,
+                ..DepthState::default()
             },
             stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
@@ -6038,6 +6085,7 @@ mod tests {
                 test_enable: true,
                 write_enable: false,
                 compare_op: CompareOp::Less,
+                ..DepthState::default()
             },
             ..write_no_test
         };
@@ -6090,6 +6138,7 @@ mod tests {
                 test_enable: true,
                 write_enable: false,
                 compare_op: CompareOp::Less,
+                ..DepthState::default()
             },
             stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
@@ -6913,6 +6962,7 @@ mod tests {
                     cull_mode: CullMode::Back,
                     front_face: FrontFace::Clockwise,
                     fixed_point_size_bits: None,
+                    rasterizer_discard_enable: false,
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(
@@ -7819,5 +7869,55 @@ mod tests {
         let report = ctx_no_lp.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+
+        // validate_depth_bounds + VkHeadlessContext::new_with_depth_bounds
+        let mut db_limits = test_device_limits();
+        assert!(super::validate_depth_bounds(DepthState::default(), &db_limits).is_ok());
+        let valid_db = DepthState {
+            bounds_test_enable: true,
+            min_depth_bounds_bits: 0.25_f32.to_bits(),
+            max_depth_bounds_bits: 0.75_f32.to_bits(),
+            ..DepthState::default()
+        };
+        assert!(super::validate_depth_bounds(valid_db, &db_limits).is_ok());
+        for (lo, hi) in [
+            (-0.1_f32, 0.5),
+            (0.0, 1.1),
+            (f32::NAN, 0.5),
+            (0.5, f32::INFINITY),
+        ] {
+            let bad = DepthState {
+                bounds_test_enable: true,
+                min_depth_bounds_bits: lo.to_bits(),
+                max_depth_bounds_bits: hi.to_bits(),
+                ..DepthState::default()
+            };
+            assert_eq!(
+                super::validate_depth_bounds(bad, &db_limits),
+                Err(VkBackendError::RecorderStateViolation(
+                    "invalid_depth_bounds"
+                ))
+            );
+        }
+        db_limits.depth_bounds = false;
+        assert_eq!(
+            super::validate_depth_bounds(valid_db, &db_limits),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_bounds_unsupported"
+            ))
+        );
+        let ctx_no_db = VkHeadlessContext::new_with_depth_bounds(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!ctx_no_db.depth_bounds_enabled());
+        let db_report = ctx_no_db.finish().unwrap();
+        assert_eq!(db_report.error_count, 0);
+        assert_eq!(db_report.warning_count, 0);
     }
 }

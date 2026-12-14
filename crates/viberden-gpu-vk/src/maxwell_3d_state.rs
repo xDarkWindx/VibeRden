@@ -102,6 +102,8 @@ pub struct RasterizerState {
     pub front_face: FrontFace,
     /// Optional fixed-function Vertex `BuiltIn PointSize` override (IEEE-754 `f32` bits).
     pub fixed_point_size_bits: Option<u32>,
+    /// When `true`, primitives are discarded before rasterization (`RASTERIZE_ENABLE == 0`).
+    pub rasterizer_discard_enable: bool,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -256,12 +258,15 @@ impl StencilState {
     }
 }
 
-/// Depth test and depth write pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
+/// Depth test, depth write, and depth bounds pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DepthState {
     pub test_enable: bool,
     pub write_enable: bool,
     pub compare_op: CompareOp,
+    pub bounds_test_enable: bool,
+    pub min_depth_bounds_bits: u32,
+    pub max_depth_bounds_bits: u32,
 }
 
 impl Default for DepthState {
@@ -270,6 +275,25 @@ impl Default for DepthState {
             test_enable: false,
             write_enable: false,
             compare_op: CompareOp::Less,
+            bounds_test_enable: false,
+            min_depth_bounds_bits: 0.0_f32.to_bits(),
+            max_depth_bounds_bits: 1.0_f32.to_bits(),
+        }
+    }
+}
+
+impl DepthState {
+    /// Canonicalizes depth state for pipeline cache hashing (normalizes bounds bits when disabled).
+    #[must_use]
+    pub(crate) const fn normalized_for_key(self) -> Self {
+        if self.bounds_test_enable {
+            self
+        } else {
+            Self {
+                min_depth_bounds_bits: 0,
+                max_depth_bounds_bits: 0,
+                ..self
+            }
         }
     }
 }
@@ -1381,8 +1405,25 @@ mod tests {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::CounterClockwise,
                 fixed_point_size_bits: None,
+                rasterizer_discard_enable: false,
             }
         );
+        let d_off_a = super::DepthState {
+            bounds_test_enable: false,
+            min_depth_bounds_bits: 0.25_f32.to_bits(),
+            max_depth_bounds_bits: 0.75_f32.to_bits(),
+            ..super::DepthState::default()
+        };
+        let d_off_b = super::DepthState::default();
+        assert_eq!(d_off_a.normalized_for_key(), d_off_b.normalized_for_key());
+        let d_on = super::DepthState {
+            bounds_test_enable: true,
+            min_depth_bounds_bits: 0.25_f32.to_bits(),
+            max_depth_bounds_bits: 0.75_f32.to_bits(),
+            ..super::DepthState::default()
+        };
+        assert_eq!(d_on.normalized_for_key(), d_on);
+        assert_ne!(d_on.normalized_for_key(), d_off_b.normalized_for_key());
     }
 
     #[test]

@@ -240,6 +240,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub point_sprite_enable: bool,
     /// Point sprite coordinate origin (`POINT_SPRITE`, `0x0581`, bit 2: `true = Top`, `false = Bottom`).
     pub point_sprite_origin_top: bool,
+    /// Whether rasterization is enabled (`RASTERIZE_ENABLE`, `0x00DF`, default `true`).
+    pub rasterize_enable: bool,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -413,6 +415,7 @@ fn build_draw_snapshot_common(
         point_size_program_enable: state.point_size_program_enable,
         point_sprite_enable: state.point_sprite_enable,
         point_sprite_origin_top: state.point_sprite_origin_top,
+        rasterize_enable: state.rasterize_enable,
     })
 }
 

@@ -1554,15 +1554,15 @@ fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
         (0x5C00u64 << 48) | (1u64 << 47) | PRED_PT, // BFE CC
         (0x5BF0u64 << 48) | (1u64 << 47) | PRED_PT, // BFI CC
         (0x5CB8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F CC
-        (0x5CB8u64 << 48) | PRED_PT | (1u64 << 10) | (2u64 << 8), // I2F 16-bit int
-        (0x5CB8u64 << 48) | (1u64 << 41) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F selector
+        (0x5CB8u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // I2F 64-bit int
+        (0x5CB8u64 << 48) | (1u64 << 41) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F U32 selector
         (0x5CB0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I CC
         (0x5CB0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // F2I F64
         (0x38B0u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I imm
         (0x5CA8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F CC
         (0x5CA8u64 << 48) | (1u64 << 39) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F bad round
-        (0x5CE0u64 << 48) | (1u64 << 50) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2I SAT
-        (0x5CE0u64 << 48) | PRED_PT | (1u64 << 10) | (2u64 << 8), // I2I 16-bit
+        (0x5CE0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2I CC
+        (0x5CE0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // I2I 64-bit src
         (0x5B00u64 << 48) | (1u64 << 47) | PRED_PT, // XMAD CC
         (0x5B00u64 << 48) | (1u64 << 38) | PRED_PT, // XMAD X
         (0x5B00u64 << 48) | (3u64 << 50) | PRED_PT, // XMAD CSFU
@@ -2354,4 +2354,88 @@ fn spirv_val_validates_w14_c2_tlds_txd_and_txq() {
     assert_spirv_val_ok("w14_c2_txq_dimension", &r_txq.spirv);
     assert_eq!(r_txq.resources.textures_2d.len(), 1);
     assert_eq!(r_txq.resources.textures_2d[0].cbuf_byte_offset, 28);
+}
+
+#[test]
+fn spirv_val_validates_w15_c1_i2f_i2i_and_f2f_conversions() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 0x8000_0005),
+        enc_mov32i(2, 0x0000_0001), // f32 subnormal
+        // I2F S8 sel=3 + abs, S16 sel=2 + abs, U32 RP, S32 RM, S32 RP, U32 RZ
+        (0x5CB8u64 << 48)
+            | (1u64 << 49)
+            | (3u64 << 41)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (2u64 << 8)
+            | 3,
+        (0x5CB8u64 << 48)
+            | (1u64 << 49)
+            | (2u64 << 41)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (1u64 << 10)
+            | (2u64 << 8)
+            | 4,
+        (0x5CB8u64 << 48) | (2u64 << 39) | (1u64 << 20) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 5,
+        (0x5CB8u64 << 48)
+            | (1u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 6,
+        (0x5CB8u64 << 48)
+            | (2u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 7,
+        (0x5CB8u64 << 48) | (3u64 << 39) | (1u64 << 20) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 8,
+        // I2I U8->U16, S16->U8 SAT, S32->S8 SAT, U32->S16 SAT
+        (0x5CE0u64 << 48) | (2u64 << 41) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 9,
+        (0x5CE0u64 << 48)
+            | (1u64 << 50)
+            | (2u64 << 41)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (1u64 << 10)
+            | 0x0A,
+        (0x5CE0u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (1u64 << 12)
+            | (2u64 << 10)
+            | 0x0B,
+        (0x5CE0u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 12)
+            | (2u64 << 10)
+            | (1u64 << 8)
+            | 0x0C,
+        // F2F.FTZ + ROUND + SAT
+        (0x5CA8u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 44)
+            | (8u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8),
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w15_c1_i2f_i2i_f2f_conversions", &res.spirv);
 }

@@ -279,7 +279,7 @@ impl<'a> LowerCtx<'a> {
         self.emit(Some(IrType::F32), Inst::ConstF32(val.to_bits()))
     }
 
-    fn const_bool(&mut self, val: bool) -> ValueId {
+    pub(super) fn const_bool(&mut self, val: bool) -> ValueId {
         self.emit(Some(IrType::U1), Inst::ConstBool(val))
     }
 

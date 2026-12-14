@@ -519,6 +519,137 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn convert_i32_to_f32_directed(
+        &mut self,
+        src: ValueId,
+        is_signed: bool,
+        fp_rounding: u64,
+    ) -> ValueId {
+        let zero = self.const_u32(0);
+        let c1 = self.const_u32(1);
+        let c23 = self.const_u32(23);
+        let c127 = self.const_u32(127);
+        let mant_mask = self.const_u32(0x007F_FFFF);
+        let (is_neg, mag) = if is_signed {
+            let neg = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: true,
+                    lhs: src,
+                    rhs: zero,
+                },
+            );
+            let neg_src = self.emit(Some(IrType::U32), Inst::ISub(zero, src));
+            let abs_val = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: neg,
+                    if_true: neg_src,
+                    if_false: src,
+                    ty: IrType::U32,
+                },
+            );
+            (Some(neg), abs_val)
+        } else {
+            (None, src)
+        };
+        let nonzero = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag,
+                rhs: zero,
+            },
+        );
+        let raw_msb = self.emit(Some(IrType::U32), Inst::FindUMsb(mag));
+        let msb = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: nonzero,
+                if_true: raw_msb,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        let clamped_msb = self.emit(Some(IrType::U32), Inst::UMax(msb, c23));
+        let shift = self.emit(Some(IrType::U32), Inst::ISub(clamped_msb, c23));
+        let retained = self.emit(Some(IrType::U32), Inst::ShrU(mag, shift));
+        let exp = self.emit(Some(IrType::U32), Inst::IAdd(msb, c127));
+        let exp_shifted = self.emit(Some(IrType::U32), Inst::Shl(exp, c23));
+        let mant = self.emit(Some(IrType::U32), Inst::BitAnd(retained, mant_mask));
+        let mut bits = self.emit(Some(IrType::U32), Inst::BitOr(exp_shifted, mant));
+
+        // Directed rounding increment: RM rounds away when negative; RP rounds away when positive; RZ never increments.
+        let round_away = match (fp_rounding, is_neg) {
+            (1, Some(neg)) => Some(neg),
+            (2, Some(neg)) => Some(self.emit(Some(IrType::U1), Inst::LogicalNot(neg))),
+            (2, None) => Some(self.const_bool(true)),
+            _ => None,
+        };
+        if let Some(away) = round_away {
+            let reconstructed = self.emit(Some(IrType::U32), Inst::Shl(retained, shift));
+            let inexact = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: false,
+                    lhs: mag,
+                    rhs: reconstructed,
+                },
+            );
+            let do_inc = self.emit(Some(IrType::U1), Inst::LogicalAnd(inexact, away));
+            let inc = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: do_inc,
+                    if_true: c1,
+                    if_false: zero,
+                    ty: IrType::U32,
+                },
+            );
+            bits = self.emit(Some(IrType::U32), Inst::IAdd(bits, inc));
+        }
+        if let Some(neg) = is_neg {
+            let sign_bit = self.const_u32(0x8000_0000);
+            let neg_bits = self.emit(Some(IrType::U32), Inst::BitOr(bits, sign_bit));
+            bits = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: neg,
+                    if_true: neg_bits,
+                    if_false: bits,
+                    ty: IrType::U32,
+                },
+            );
+        }
+        let rounded_f = self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(bits));
+        let exact_f = if is_signed {
+            self.emit(Some(IrType::F32), Inst::ConvertSToF(src))
+        } else {
+            self.emit(Some(IrType::F32), Inst::ConvertUToF(src))
+        };
+        let needs_round = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Gt,
+                signed: false,
+                lhs: msb,
+                rhs: c23,
+            },
+        );
+        self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: needs_round,
+                if_true: rounded_f,
+                if_false: exact_f,
+                ty: IrType::F32,
+            },
+        )
+    }
+
     pub(super) fn lower_i2f(
         &mut self,
         raw: u64,
@@ -530,25 +661,66 @@ impl LowerCtx<'_> {
         let int_fmt = (raw >> 10) & 3;
         let fp_rounding = (raw >> 39) & 3;
         let selector = (raw >> 41) & 3;
-        if ((raw >> 47) & 1) != 0
-            || float_fmt != 2
-            || int_fmt != 2
-            || fp_rounding != 0
-            || selector != 0
-        {
+        if ((raw >> 47) & 1) != 0 || float_fmt != 2 || int_fmt == 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "I2F CC, rounding, non-32-bit width, or non-zero selector not supported",
+                detail: "I2F CC, non-F32 dest, or 64-bit int source not supported",
+            });
+        }
+        if (int_fmt == 1 && (selector == 1 || selector == 3)) || (int_fmt == 2 && selector != 0) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "I2F selector incompatible with source integer width",
             });
         }
         let dest = reg_field(raw, 0);
         let is_signed = ((raw >> 13) & 1) != 0;
         let abs = ((raw >> 49) & 1) != 0;
         let neg = ((raw >> 45) & 1) != 0;
-        if abs && is_signed {
+        if int_fmt != 2 {
+            let bit_off = self.const_u32(u32::try_from(selector).unwrap_or(0).saturating_mul(8));
+            let bit_cnt = self.const_u32(if int_fmt == 0 { 8 } else { 16 });
+            src = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: src,
+                    offset: bit_off,
+                    count: bit_cnt,
+                    signed: is_signed,
+                },
+            );
+            if abs && is_signed {
+                let least = self.const_u32(if int_fmt == 0 {
+                    0xFFFF_FF80
+                } else {
+                    0xFFFF_8000
+                });
+                let is_least = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: src,
+                        rhs: least,
+                    },
+                );
+                let abs_v = self.emit(Some(IrType::U32), Inst::SAbs(src));
+                src = self.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond: is_least,
+                        if_true: src,
+                        if_false: abs_v,
+                        ty: IrType::U32,
+                    },
+                );
+            }
+        } else if abs && is_signed {
             src = self.emit(Some(IrType::U32), Inst::SAbs(src));
         }
-        let mut val = if is_signed {
+        let mut val = if int_fmt == 2 && fp_rounding != 0 {
+            self.convert_i32_to_f32_directed(src, is_signed, fp_rounding)
+        } else if is_signed {
             self.emit(Some(IrType::F32), Inst::ConvertSToF(src))
         } else {
             self.emit(Some(IrType::F32), Inst::ConvertUToF(src))
@@ -680,17 +852,21 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst_size = (raw >> 8) & 3;
         let src_size = (raw >> 10) & 3;
-        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 || dst_size != 2 || src_size != 2 {
+        if ((raw >> 47) & 1) != 0 || dst_size != 2 || src_size != 2 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2F FTZ, CC, or non-32-bit width not supported",
+                detail: "F2F CC or non-32-bit width not supported",
             });
         }
         let dest = reg_field(raw, 0);
+        let ftz = ((raw >> 44) & 1) != 0;
         let abs = ((raw >> 49) & 1) != 0;
         let neg = ((raw >> 45) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
-        let input = self.apply_fp_mods(src, abs, neg);
+        let mut input = self.apply_fp_mods(src, abs, neg);
+        if ftz {
+            input = self.flush_subnormal_f32(input);
+        }
         let rounding_op = ((raw >> 39) & 0x0F) & 0x0B;
         let mut res = match rounding_op {
             0 | 3 => input,
@@ -722,24 +898,94 @@ impl LowerCtx<'_> {
         let dst_fmt = (raw >> 8) & 3;
         let src_fmt = (raw >> 10) & 3;
         let selector = (raw >> 41) & 7;
-        if ((raw >> 47) & 1) != 0
-            || ((raw >> 50) & 1) != 0
-            || dst_fmt != 2
-            || src_fmt != 2
-            || selector != 0
-        {
+        if ((raw >> 47) & 1) != 0 || dst_fmt == 3 || src_fmt == 3 || selector > 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "I2I CC, SAT, non-32-bit width, or non-zero selector not supported",
+                detail: "I2I CC, 64-bit width, or out-of-range selector not supported",
+            });
+        }
+        if (src_fmt == 1 && (selector == 1 || selector == 3)) || (src_fmt == 2 && selector != 0) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "I2I selector incompatible with source integer width",
             });
         }
         let dest = reg_field(raw, 0);
+        let dst_signed = ((raw >> 12) & 1) != 0;
+        let src_signed = ((raw >> 13) & 1) != 0;
+        let sat = ((raw >> 50) & 1) != 0;
+        if src_fmt != 2 {
+            let bit_off = self.const_u32(u32::try_from(selector).unwrap_or(0).saturating_mul(8));
+            let bit_cnt = self.const_u32(if src_fmt == 0 { 8 } else { 16 });
+            val = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: val,
+                    offset: bit_off,
+                    count: bit_cnt,
+                    signed: src_signed,
+                },
+            );
+        }
         if ((raw >> 49) & 1) != 0 {
             val = self.emit(Some(IrType::U32), Inst::SAbs(val));
         }
         if ((raw >> 45) & 1) != 0 {
             let zero = self.const_u32(0);
             val = self.emit(Some(IrType::U32), Inst::ISub(zero, val));
+        }
+        if sat {
+            let zero = self.const_u32(0);
+            let (min_bits, max_bits) = match dst_fmt {
+                0 => (
+                    if dst_signed && src_signed {
+                        0xFFFF_FF80u32
+                    } else {
+                        0
+                    },
+                    if dst_signed { 0x7Fu32 } else { 0xFFu32 },
+                ),
+                1 => (
+                    if dst_signed && src_signed {
+                        0xFFFF_8000u32
+                    } else {
+                        0
+                    },
+                    if dst_signed { 0x7FFFu32 } else { 0xFFFFu32 },
+                ),
+                _ => (
+                    if dst_signed && src_signed {
+                        0x8000_0000u32
+                    } else {
+                        0
+                    },
+                    if dst_signed { 0x7FFF_FFFFu32 } else { u32::MAX },
+                ),
+            };
+            let min_v = self.const_u32(min_bits);
+            let max_v = self.const_u32(max_bits);
+            if !dst_signed && src_signed {
+                val = self.emit(Some(IrType::U32), Inst::SMax(zero, val));
+            }
+            val = if dst_signed && src_signed {
+                let lo = self.emit(Some(IrType::U32), Inst::SMax(val, min_v));
+                self.emit(Some(IrType::U32), Inst::SMin(lo, max_v))
+            } else {
+                let lo = self.emit(Some(IrType::U32), Inst::UMax(val, min_v));
+                self.emit(Some(IrType::U32), Inst::UMin(lo, max_v))
+            };
+        } else if dst_fmt != 2 {
+            let zero = self.const_u32(0);
+            let cnt = self.const_u32(if dst_fmt == 0 { 8 } else { 16 });
+            val = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: val,
+                    offset: zero,
+                    count: cnt,
+                    signed: false,
+                },
+            );
         }
         self.write_u32(dest, val, guard);
         Ok(())
@@ -2488,24 +2734,26 @@ mod tests {
             (0x5C00u64 << 48) | (1u64 << 47) | PT,
             (0x5BF0u64 << 48) | (1u64 << 47) | PT,
             (0x5CB8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CB8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CB8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
             (0x5CB8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x5CB8u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | (1u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | (3u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x38B0u64 << 48) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CA8u64 << 48) | (1u64 << 44) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x5CA8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CE0u64 << 48) | (1u64 << 50) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CE0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
-            (0x5CE0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x5CE0u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | PT | (2u64 << 10) | (3u64 << 8),
             (0x5CE0u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | (1u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | (3u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | (4u64 << 41) | PT | (2u64 << 8),
             (0x5B00u64 << 48) | (1u64 << 47) | PT,
             (0x5B00u64 << 48) | (1u64 << 38) | PT,
             (0x5B00u64 << 48) | (3u64 << 50) | PT,
@@ -3518,5 +3766,217 @@ mod tests {
             lower_fs(&[(txq_dim & !(7u64 << 22)) | (2u64 << 22), EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn stage2_i2f_widths_selectors_and_directed_rounding() {
+        // I2F S8 selector=3 + abs -> BitFieldExtract(offset=24, count=8, signed=true) + SmallAbs(0xFFFF_FF80) + ConvertSToF.
+        let i2f_s8 = (0x5CB8u64 << 48)
+            | (1u64 << 49) // abs
+            | (3u64 << 41) // selector 3
+            | (1u64 << 39) // RM (exact for 8-bit -> no FindUMsb)
+            | PT
+            | (1u64 << 13) // signed
+            | (2u64 << 8); // F32 dest, U8 src
+        let s8 = lower_fs(&[i2f_s8, EXIT]).unwrap();
+        assert!(s8.contains(&Inst::ConstU32(24)));
+        assert!(s8.contains(&Inst::ConstU32(8)));
+        assert!(s8.contains(&Inst::ConstU32(0xFFFF_FF80)));
+        assert!(
+            s8.iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+        );
+        assert!(s8.iter().any(|i| matches!(i, Inst::ConvertSToF(_))));
+        assert!(!s8.iter().any(|i| matches!(i, Inst::FindUMsb(_))));
+
+        // I2F S8 selector=3 without abs -> no SAbs emitted (signed=true, abs=false).
+        let s8_no_abs = lower_fs(&[i2f_s8 & !(1u64 << 49), EXIT]).unwrap();
+        assert!(!s8_no_abs.iter().any(|i| matches!(i, Inst::SAbs(_))));
+
+        // I2F S16 selector=2 + abs -> BitFieldExtract(offset=16, count=16, signed=true) + SmallAbs(0xFFFF_8000).
+        let i2f_s16 = (0x5CB8u64 << 48)
+            | (1u64 << 49)
+            | (2u64 << 41)
+            | PT
+            | (1u64 << 13)
+            | (1u64 << 10)
+            | (2u64 << 8);
+        let s16 = lower_fs(&[i2f_s16, EXIT]).unwrap();
+        assert!(s16.contains(&Inst::ConstU32(16)));
+        assert!(s16.contains(&Inst::ConstU32(0xFFFF_8000)));
+        assert!(s16.iter().any(|i| matches!(i, Inst::SAbs(_))));
+
+        // I2F U16 selector=0 (unsigned, no SAbs) -> ConvertUToF.
+        let unsigned_16 = (0x5CB8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8);
+        let u16_ir = lower_fs(&[unsigned_16, EXIT]).unwrap();
+        assert!(
+            u16_ir
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+        );
+        assert!(u16_ir.iter().any(|i| matches!(i, Inst::ConvertUToF(_))));
+        assert!(!u16_ir.iter().any(|i| matches!(i, Inst::SAbs(_))));
+
+        // I2F U32 directed rounding: RM(1) & RZ(3) emit FindUMsb with 1 IAdd (exp+127), RP(2) emits 2 IAdds (exp+127 & bits+inc).
+        let base_u32 = (0x5CB8u64 << 48) | PT | (2u64 << 10) | (2u64 << 8);
+        let u_neg_inf = lower_fs(&[base_u32 | (1u64 << 39), EXIT]).unwrap();
+        assert!(u_neg_inf.iter().any(|i| matches!(i, Inst::FindUMsb(_))));
+        assert_eq!(
+            u_neg_inf
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            1
+        );
+        assert!(!u_neg_inf.contains(&Inst::ConstU32(0x8000_0000)));
+
+        let u_pos_inf = lower_fs(&[base_u32 | (2u64 << 39), EXIT]).unwrap();
+        assert_eq!(
+            u_pos_inf
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            2
+        );
+        assert!(
+            u_pos_inf
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalAnd(_, _)))
+        );
+
+        let u_trunc = lower_fs(&[base_u32 | (3u64 << 39), EXIT]).unwrap();
+        assert_eq!(
+            u_trunc
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            1
+        );
+
+        // I2F S32 directed rounding: RM(1) & RP(2) emit sign bit 0x8000_0000 + 2 IAdds; RP emits LogicalNot(!is_neg).
+        let signed_32 = base_u32 | (1u64 << 13);
+        let s_neg_inf = lower_fs(&[signed_32 | (1u64 << 39), EXIT]).unwrap();
+        assert!(s_neg_inf.contains(&Inst::ConstU32(0x8000_0000)));
+        assert_eq!(
+            s_neg_inf
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            2
+        );
+        assert!(!s_neg_inf.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+
+        let s_pos_inf = lower_fs(&[signed_32 | (2u64 << 39), EXIT]).unwrap();
+        assert!(s_pos_inf.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert_eq!(
+            s_pos_inf
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn stage2_i2i_widths_sat_and_f2f_ftz() {
+        use crate::ir::IrType;
+        // I2I U8->U16 (non-SAT, selector=2): extracts 8 bits at offset 16, truncates to 16 bits.
+        let i2i_u8_u16 = (0x5CE0u64 << 48) | (2u64 << 41) | PT | (1u64 << 8);
+        let r1 = lower_fs(&[i2i_u8_u16, EXIT]).unwrap();
+        assert!(r1.contains(&Inst::ConstU32(8)));
+        assert!(r1.contains(&Inst::ConstU32(16)));
+        assert_eq!(
+            r1.iter()
+                .filter(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+                .count(),
+            2
+        );
+
+        // I2I U8->U16 (non-SAT, selector=3): boundary selector 3 extracts bits 24..32.
+        let i2i_u8_sel3 = (0x5CE0u64 << 48) | (3u64 << 41) | PT | (1u64 << 8);
+        let r_sel3 = lower_fs(&[i2i_u8_sel3, EXIT]).unwrap();
+        assert!(r_sel3.contains(&Inst::ConstU32(24)));
+
+        // I2I S16->U8 with SAT (src_signed=1, dst_signed=0): SMax(0, val) + UMax/UMin(0..0xFF).
+        let i2i_s16_u8_sat = (0x5CE0u64 << 48)
+            | (1u64 << 50) // sat
+            | (2u64 << 41) // selector 2
+            | PT
+            | (1u64 << 13) // src_signed
+            | (1u64 << 10); // src=16, dst=8
+        let r2 = lower_fs(&[i2i_s16_u8_sat, EXIT]).unwrap();
+        assert!(r2.contains(&Inst::ConstU32(0xFF)));
+        assert!(r2.iter().any(|i| matches!(i, Inst::SMax(_, _))));
+        assert!(r2.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+
+        // I2I S32->S8 SAT (0xFFFF_FF80..0x7F), S32->S16 SAT (0xFFFF_8000..0x7FFF), S32->S32 SAT (0x8000_0000..0x7FFF_FFFF).
+        let s32_sat =
+            (0x5CE0u64 << 48) | (1u64 << 50) | PT | (1u64 << 13) | (1u64 << 12) | (2u64 << 10);
+        let sat_s8 = lower_fs(&[s32_sat, EXIT]).unwrap();
+        assert!(sat_s8.contains(&Inst::ConstU32(0xFFFF_FF80)));
+        assert!(sat_s8.contains(&Inst::ConstU32(0x7F)));
+        assert!(sat_s8.iter().any(|i| matches!(i, Inst::SMin(_, _))));
+
+        let sat_s16 = lower_fs(&[s32_sat | (1u64 << 8), EXIT]).unwrap();
+        assert!(sat_s16.contains(&Inst::ConstU32(0xFFFF_8000)));
+        assert!(sat_s16.contains(&Inst::ConstU32(0x7FFF)));
+
+        let sat_s32 = lower_fs(&[s32_sat | (2u64 << 8), EXIT]).unwrap();
+        assert!(sat_s32.contains(&Inst::ConstU32(0x8000_0000)));
+        assert!(sat_s32.contains(&Inst::ConstU32(0x7FFF_FFFF)));
+
+        // I2I U32->U16 SAT (0..0xFFFF) and U32->U32 SAT (0..u32::MAX) and U32->S8 SAT (0..0x7F, UClamp).
+        let u32_sat = (0x5CE0u64 << 48) | (1u64 << 50) | PT | (2u64 << 10);
+        let clamp_u16 = lower_fs(&[u32_sat | (1u64 << 8), EXIT]).unwrap();
+        assert!(clamp_u16.contains(&Inst::ConstU32(0xFFFF)));
+        assert!(
+            !clamp_u16
+                .iter()
+                .any(|i| matches!(i, Inst::SMax(_, _) | Inst::SMin(_, _)))
+        );
+
+        let clamp_u32 = lower_fs(&[u32_sat | (2u64 << 8), EXIT]).unwrap();
+        assert!(clamp_u32.contains(&Inst::ConstU32(u32::MAX)));
+
+        let sat_u2s8 = lower_fs(&[u32_sat | (1u64 << 12), EXIT]).unwrap();
+        assert!(sat_u2s8.contains(&Inst::ConstU32(0x7F)));
+        assert!(!sat_u2s8.contains(&Inst::ConstU32(0xFFFF_FF80)));
+
+        let sat_u2s16 = lower_fs(&[u32_sat | (1u64 << 12) | (1u64 << 8), EXIT]).unwrap();
+        assert!(sat_u2s16.contains(&Inst::ConstU32(0x7FFF)));
+        assert!(!sat_u2s16.contains(&Inst::ConstU32(0xFFFF_8000)));
+
+        let sat_u2s32 = lower_fs(&[u32_sat | (1u64 << 12) | (2u64 << 8), EXIT]).unwrap();
+        assert!(sat_u2s32.contains(&Inst::ConstU32(0x7FFF_FFFF)));
+        assert!(!sat_u2s32.contains(&Inst::ConstU32(0x8000_0000)));
+
+        // I2I non-SAT 32->8 truncates with count=8.
+        let trunc_8 = lower_fs(&[(0x5CE0u64 << 48) | PT | (2u64 << 10), EXIT]).unwrap();
+        assert!(trunc_8.contains(&Inst::ConstU32(8)));
+        assert!(
+            trunc_8
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+        );
+
+        // F2F with FTZ (bit 44 = 1) flushes subnormal before rounding, while FTZ = 0 does not.
+        let f2f_base = (0x5CA8u64 << 48) | (8u64 << 39) | PT | (2u64 << 10) | (2u64 << 8);
+        let f2f_no_ftz = lower_fs(&[f2f_base, EXIT]).unwrap();
+        assert!(!f2f_no_ftz.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
+        let f2f_ftz = lower_fs(&[f2f_base | (1u64 << 44), EXIT]).unwrap();
+        assert!(f2f_ftz.contains(&Inst::ConstU32(0x0080_0000)));
+        assert!(f2f_ftz.iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
     }
 }

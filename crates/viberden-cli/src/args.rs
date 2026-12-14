@@ -1,5 +1,6 @@
 //! Pure fail-closed CLI argument parser for `viberden-cli`.
 
+use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::slice;
@@ -9,6 +10,9 @@ use viberden_gpu_core::MAX_TARGET_DIMENSION;
 use viberden_policy::{LogSelection, parse_stats_spec};
 use viberden_shader::ShaderStage;
 use viberden_types::Platform;
+
+use crate::frame_stream::parse_loopback_frame_addr;
+use crate::gamepad::{GamepadLayout, GamepadSelection};
 
 pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
 pub(crate) const DEFAULT_SYNTHETIC_WIDTH: u32 = 64;
@@ -97,7 +101,7 @@ pub(crate) enum RunTarget {
     },
 }
 
-/// Logging, telemetry, debug control-pipe, and artifact output flags for `viberden-cli run`.
+/// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RunLogArgs {
     pub(crate) stats: Option<String>,
@@ -108,6 +112,22 @@ pub(crate) struct RunLogArgs {
     pub(crate) dump_failed_shaders: Option<PathBuf>,
     pub(crate) control_pipe: Option<PathBuf>,
     pub(crate) allow_read_mem: bool,
+    pub(crate) gamepad: Option<GamepadSelection>,
+    pub(crate) gamepad_layout: GamepadLayout,
+    pub(crate) frame_tcp: Option<SocketAddr>,
+}
+
+impl RunLogArgs {
+    /// Resolves effective `--gamepad` mode: explicit value if provided, else `Auto` when
+    /// `--frame-tcp` is active, else `Off` for deterministic headless runs.
+    #[must_use]
+    pub(crate) const fn effective_gamepad(&self) -> GamepadSelection {
+        match self.gamepad {
+            Some(sel) => sel,
+            None if self.frame_tcp.is_some() => GamepadSelection::Auto,
+            None => GamepadSelection::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +181,8 @@ pub(crate) const fn usage() -> &'static str {
      [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
-     [--control-pipe <path>] [--allow-read-mem]\n  \
+     [--control-pipe <path>] [--allow-read-mem] \\\n    \
+     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--frame-tcp <ip:port>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
      viberden-cli control --schema\n  \
      viberden-cli shader compile <file> [--stage vertex|fragment] [--dump-ir] [--dump-spirv] [--validate]\n  \
@@ -266,6 +287,30 @@ fn parse_stats_window(raw: &str) -> Result<u32, String> {
     Ok(value)
 }
 
+fn parse_gamepad_selection(raw: &str) -> Result<GamepadSelection, String> {
+    match raw {
+        "off" => Ok(GamepadSelection::Off),
+        "auto" => Ok(GamepadSelection::Auto),
+        "0" => Ok(GamepadSelection::Slot(0)),
+        "1" => Ok(GamepadSelection::Slot(1)),
+        "2" => Ok(GamepadSelection::Slot(2)),
+        "3" => Ok(GamepadSelection::Slot(3)),
+        _ => Err(format!(
+            "invalid `--gamepad`: `{raw}` (expected off|auto|0|1|2|3)"
+        )),
+    }
+}
+
+fn parse_gamepad_layout(raw: &str) -> Result<GamepadLayout, String> {
+    match raw {
+        "nintendo" => Ok(GamepadLayout::Nintendo),
+        "xbox" => Ok(GamepadLayout::Xbox),
+        _ => Err(format!(
+            "invalid `--gamepad-layout`: `{raw}` (expected nintendo|xbox)"
+        )),
+    }
+}
+
 fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     if let [only] = rest
         && matches!(only.as_str(), "-h" | "--help")
@@ -276,6 +321,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let (mut pos_path, mut exefs_dir, mut romfs_dir, mut keys_path) = (None, None, None, None);
     let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
         (None, None, None, None, None);
+    let mut gamepad_layout = None;
     let mut log = RunLogArgs::default();
     let mut json = false;
     let mut it = rest.iter();
@@ -348,54 +394,30 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 arg,
             )?,
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
+            "--gamepad" => set_once(
+                &mut log.gamepad,
+                parse_gamepad_selection(next_arg(&mut it, arg)?)?,
+                arg,
+            )?,
+            "--gamepad-layout" => {
+                set_once(
+                    &mut gamepad_layout,
+                    parse_gamepad_layout(next_arg(&mut it, arg)?)?,
+                    arg,
+                )?;
+            }
+            "--frame-tcp" => set_once(
+                &mut log.frame_tcp,
+                parse_loopback_frame_addr(next_arg(&mut it, arg)?)?,
+                arg,
+            )?,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             pos => set_once(&mut pos_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
         }
     }
 
-    let target = match (pos_path, exefs_dir) {
-        (Some(path), None) => {
-            if romfs_dir.is_some() {
-                return Err(String::from("`--romfs-dir` requires `--exefs-dir`"));
-            }
-            let is_nsp = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
-            if is_nsp {
-                RunTarget::Nsp {
-                    nsp_path: path,
-                    keys_path,
-                }
-            } else {
-                if keys_path.is_some() {
-                    return Err(String::from("`--keys` requires an `.nsp` target"));
-                }
-                RunTarget::Nro(path)
-            }
-        }
-        (None, Some(exefs_dir)) => {
-            if keys_path.is_some() {
-                return Err(String::from(
-                    "`--keys` cannot be combined with `--exefs-dir`",
-                ));
-            }
-            RunTarget::Exefs {
-                exefs_dir,
-                romfs_dir,
-            }
-        }
-        (Some(_), Some(_)) => {
-            return Err(String::from(
-                "`--exefs-dir` cannot be combined with `<file.nro>`",
-            ));
-        }
-        (None, None) => {
-            return Err(String::from(
-                "missing required `<file.nro>`, `<file.nsp>`, or `--exefs-dir <dir>`",
-            ));
-        }
-    };
+    let target = resolve_run_target(pos_path, exefs_dir, romfs_dir, keys_path)?;
+    log.gamepad_layout = gamepad_layout.unwrap_or_default();
     Ok(CliCommand::Run(Box::new(RunArgs {
         target,
         cpu,
@@ -406,6 +428,53 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         json,
         log,
     })))
+}
+
+fn resolve_run_target(
+    pos_path: Option<PathBuf>,
+    exefs_dir: Option<PathBuf>,
+    romfs_dir: Option<PathBuf>,
+    keys_path: Option<PathBuf>,
+) -> Result<RunTarget, String> {
+    match (pos_path, exefs_dir) {
+        (Some(path), None) => {
+            if romfs_dir.is_some() {
+                return Err(String::from("`--romfs-dir` requires `--exefs-dir`"));
+            }
+            let is_nsp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+            if is_nsp {
+                Ok(RunTarget::Nsp {
+                    nsp_path: path,
+                    keys_path,
+                })
+            } else {
+                if keys_path.is_some() {
+                    return Err(String::from("`--keys` requires an `.nsp` target"));
+                }
+                Ok(RunTarget::Nro(path))
+            }
+        }
+        (None, Some(exefs_dir)) => {
+            if keys_path.is_some() {
+                return Err(String::from(
+                    "`--keys` cannot be combined with `--exefs-dir`",
+                ));
+            }
+            Ok(RunTarget::Exefs {
+                exefs_dir,
+                romfs_dir,
+            })
+        }
+        (Some(_), Some(_)) => Err(String::from(
+            "`--exefs-dir` cannot be combined with `<file.nro>`",
+        )),
+        (None, None) => Err(String::from(
+            "missing required `<file.nro>`, `<file.nsp>`, or `--exefs-dir <dir>`",
+        )),
+    }
 }
 
 fn parse_inspect_args(rest: &[String]) -> Result<CliCommand, String> {
@@ -1089,6 +1158,7 @@ mod tests {
                     dump_failed_shaders: Some(PathBuf::from("out/bad_shaders")),
                     control_pipe: None,
                     allow_read_mem: false,
+                    ..RunLogArgs::default()
                 },
             }))
         );
@@ -1454,6 +1524,76 @@ mod tests {
             &["shader", "sweep", "--out", "out_dir"],
             &["shader", "sweep", "in_dir", "--out", "o1", "--out", "o2"],
             &["shader", "sweep", "in_dir", "--out", "o1", "--unknown"],
+        ]);
+    }
+
+    #[test]
+    fn run_parses_gamepad_layout_and_frame_tcp_flags_and_defaults() {
+        use crate::gamepad::{GamepadLayout, GamepadSelection};
+
+        let CliCommand::Run(default_run) = parse_args(&args(&["run", "app.nro"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_run.log.effective_gamepad(), GamepadSelection::Off);
+        assert_eq!(default_run.log.gamepad_layout, GamepadLayout::Nintendo);
+        assert_eq!(default_run.log.frame_tcp, None);
+
+        let CliCommand::Run(tcp_auto) =
+            parse_args(&args(&["run", "app.nro", "--frame-tcp", "127.0.0.1:19876"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(tcp_auto.log.effective_gamepad(), GamepadSelection::Auto);
+        assert_eq!(
+            tcp_auto.log.frame_tcp,
+            Some("127.0.0.1:19876".parse().unwrap())
+        );
+
+        let CliCommand::Run(explicit) = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--gamepad",
+            "2",
+            "--gamepad-layout",
+            "xbox",
+            "--frame-tcp",
+            "[::1]:19877",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(explicit.log.effective_gamepad(), GamepadSelection::Slot(2));
+        assert_eq!(explicit.log.gamepad_layout, GamepadLayout::Xbox);
+
+        for (raw, expected) in [
+            ("off", GamepadSelection::Off),
+            ("auto", GamepadSelection::Auto),
+            ("0", GamepadSelection::Slot(0)),
+            ("1", GamepadSelection::Slot(1)),
+            ("3", GamepadSelection::Slot(3)),
+        ] {
+            let CliCommand::Run(r) =
+                parse_args(&args(&["run", "app.nro", "--gamepad", raw])).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(r.log.effective_gamepad(), expected);
+        }
+
+        assert_bad_cases(&[
+            &["run", "app.nro", "--gamepad", "4"],
+            &["run", "app.nro", "--gamepad", "off", "--gamepad", "auto"],
+            &["run", "app.nro", "--gamepad-layout", "dualshock"],
+            &[
+                "run",
+                "app.nro",
+                "--gamepad-layout",
+                "xbox",
+                "--gamepad-layout",
+                "nintendo",
+            ],
+            &["run", "app.nro", "--frame-tcp", "10.0.0.1:19876"],
+            &["run", "app.nro", "--frame-tcp", "bad-addr"],
         ]);
     }
 }

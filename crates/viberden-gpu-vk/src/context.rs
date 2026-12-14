@@ -375,7 +375,8 @@ impl LogicalDeviceFeatureFlags {
     const FILL_MODE_NON_SOLID: u32 = 0x08;
     const DEPTH_BIAS_CLAMP: u32 = 0x10;
     const LOGIC_OP: u32 = 0x20;
-    const ALL: Self = Self(0x3F);
+    const DEPTH_CLAMP: u32 = 0x40;
+    const ALL: Self = Self(0x7F);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -432,6 +433,12 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::LOGIC_OP;
         en10 = en10.logic_op(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::DEPTH_CLAMP)
+        && supported_10.depth_clamp == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::DEPTH_CLAMP;
+        en10 = en10.depth_clamp(true);
     }
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
@@ -786,6 +793,13 @@ impl VkHeadlessContext {
     pub const fn logic_op_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::LOGIC_OP)
+    }
+
+    /// Returns whether Vulkan 1.0 `depthClamp` was enabled on the logical device.
+    #[must_use]
+    pub const fn depth_clamp_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::DEPTH_CLAMP)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1439,14 +1453,15 @@ mod tests {
             .depth_bounds(true)
             .fill_mode_non_solid(true)
             .depth_bias_clamp(true)
-            .logic_op(true);
+            .logic_op(true)
+            .depth_clamp(true);
         let none_sup = vk::PhysicalDeviceFeatures::default();
 
         // None allowed -> none enabled even when all supported; none supported -> none enabled even when all allowed.
         assert_eq!(select_enabled_10_features(F(0), &all_sup).0, F(0));
         assert_eq!(select_enabled_10_features(F::ALL, &none_sup).0, F(0));
 
-        // All allowed + all supported -> all 6 enabled in both bitmask and PhysicalDeviceFeatures.
+        // All allowed + all supported -> all 7 enabled in both bitmask and PhysicalDeviceFeatures.
         let (flags, en10) = select_enabled_10_features(F::ALL, &all_sup);
         assert_eq!(flags, F::ALL);
         assert_eq!(en10.independent_blend, vk::TRUE);
@@ -1455,6 +1470,7 @@ mod tests {
         assert_eq!(en10.fill_mode_non_solid, vk::TRUE);
         assert_eq!(en10.depth_bias_clamp, vk::TRUE);
         assert_eq!(en10.logic_op, vk::TRUE);
+        assert_eq!(en10.depth_clamp, vk::TRUE);
 
         // Each bit independently gated by both `allow` and `supported`.
         for bit in [
@@ -1464,6 +1480,7 @@ mod tests {
             F::FILL_MODE_NON_SOLID,
             F::DEPTH_BIAS_CLAMP,
             F::LOGIC_OP,
+            F::DEPTH_CLAMP,
         ] {
             let (only, _) = select_enabled_10_features(F(bit), &all_sup);
             assert_eq!(only, F(bit));
@@ -1481,6 +1498,7 @@ mod tests {
         assert!(ctx_on.fill_mode_non_solid_enabled());
         assert!(ctx_on.depth_bias_clamp_enabled());
         assert!(ctx_on.logic_op_enabled());
+        assert!(ctx_on.depth_clamp_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
         let ctx_none = VkHeadlessContext::new_internal(&cfg, true, F(0), true).unwrap();
@@ -1490,6 +1508,7 @@ mod tests {
         assert!(!ctx_none.fill_mode_non_solid_enabled());
         assert!(!ctx_none.depth_bias_clamp_enabled());
         assert!(!ctx_none.logic_op_enabled());
+        assert!(!ctx_none.depth_clamp_enabled());
         assert_eq!(ctx_none.finish().unwrap().error_count, 0);
     }
 }

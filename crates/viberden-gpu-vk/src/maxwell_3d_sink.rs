@@ -166,8 +166,22 @@ fn map_draw_rasterizer_state(
     cull_test_enable: bool,
     cull_face: u32,
     front_face: u32,
+    window_origin: Maxwell3dWindowOrigin,
+    clip_control: viberden_gpu_core::Maxwell3dViewportClipControl,
 ) -> Result<RasterizerState, GpuExecError> {
-    let front_face = map_maxwell_front_face(front_face)?;
+    let mut front_face = map_maxwell_front_face(front_face)?;
+    if window_origin.flip_y {
+        front_face = match front_face {
+            FrontFace::Clockwise => FrontFace::CounterClockwise,
+            FrontFace::CounterClockwise => FrontFace::Clockwise,
+        };
+    }
+    let depth_clamp_enable =
+        clip_control
+            .depth_clamp_enable()
+            .ok_or(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_viewport_clip_control",
+            })?;
     let cull_mode = if cull_test_enable {
         map_maxwell_cull_face(cull_face)?
     } else {
@@ -176,6 +190,7 @@ fn map_draw_rasterizer_state(
     Ok(RasterizerState {
         cull_mode,
         front_face,
+        depth_clamp_enable,
         ..RasterizerState::default()
     })
 }
@@ -505,8 +520,14 @@ pub fn map_maxwell_viewport(
     let sy = vp.scale[1];
     let tx = vp.translate[0];
     let ty = vp.translate[1];
-    let min_depth = f32::from_bits(vp.clip.depth_near_bits);
-    let max_depth = f32::from_bits(vp.clip.depth_far_bits);
+    let (min_depth, max_depth) = if vp.clip.clip_control.min_z_zero_max_z_one {
+        (0.0_f32, 1.0_f32)
+    } else {
+        (
+            f32::from_bits(vp.clip.depth_near_bits),
+            f32::from_bits(vp.clip.depth_far_bits),
+        )
+    };
     if sx <= 0.0
         || sy == 0.0
         || !(0.0..=1.0).contains(&min_depth)
@@ -2838,8 +2859,16 @@ fn map_draw_depth_state(
             CompareOp::Less
         },
         bounds_test_enable: depth.bounds_test_enable,
-        min_depth_bounds_bits: depth.bounds_min_bits,
-        max_depth_bounds_bits: depth.bounds_max_bits,
+        min_depth_bounds_bits: if depth.bounds_test_enable {
+            depth.bounds_min_bits
+        } else {
+            0
+        },
+        max_depth_bounds_bits: if depth.bounds_test_enable {
+            depth.bounds_max_bits
+        } else {
+            0
+        },
     })
 }
 
@@ -2869,6 +2898,7 @@ fn resolve_draw_rasterizer_and_bias(
     fixed_point_size_bits: Option<u32>,
     invert_point_coord_y: bool,
     alpha_test: Option<viberden_shader::AlphaTestConfig>,
+    lower_left_frag_coord_height_bits: Option<u32>,
 ) -> Result<(RasterizerState, DepthBiasParams), GpuExecError> {
     let polygon_mode = resolve_draw_polygon_mode(
         topology,
@@ -2895,24 +2925,39 @@ fn resolve_draw_rasterizer_and_bias(
             depth_bias_mode,
             primitive_restart_mode,
             logic_op,
+            lower_left_frag_coord_height_bits,
             ..base
         },
         depth_bias,
     ))
 }
 
-fn validate_fs_window_origin(
-    window_origin: Maxwell3dWindowOrigin,
+fn resolve_lower_left_frag_coord_height_bits(
+    cmd: &Maxwell3dDrawSnapshot,
+    target_height: u32,
     input_attrs: &[AttrId],
-) -> Result<(), GpuExecError> {
-    if window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft
-        && input_attrs.iter().any(|a| matches!(a, AttrId::Position(_)))
+) -> Result<Option<u32>, GpuExecError> {
+    if cmd.window_origin.mode != Maxwell3dWindowOriginMode::LowerLeft
+        || !input_attrs.contains(&AttrId::Position(1))
     {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_lower_left_frag_coord",
-        });
+        return Ok(None);
     }
-    Ok(())
+    let flip_sum = if cmd.viewport_scale_offset_enable {
+        if cmd.surface_clip.height > 0 {
+            f32::from(cmd.surface_clip.height)
+        } else {
+            let h = u16::try_from(target_height)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+            f32::from(h)
+        }
+    } else if cmd.surface_clip.width == 0 || cmd.surface_clip.height == 0 {
+        let h = u16::try_from(target_height)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+        f32::from(h)
+    } else {
+        2.0_f32 * f32::from(cmd.surface_clip.y) + f32::from(cmd.surface_clip.height)
+    };
+    Ok(Some(flip_sum.to_bits()))
 }
 
 fn fetch_all_draw_textures_2d(
@@ -3013,13 +3058,13 @@ fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
-    if cmd.window_origin.flip_y {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_window_origin_flip_y",
-        });
-    }
-    let rasterizer_state =
-        map_draw_rasterizer_state(cmd.cull_test_enable, cmd.cull_face, cmd.front_face)?;
+    let rasterizer_state = map_draw_rasterizer_state(
+        cmd.cull_test_enable,
+        cmd.cull_face,
+        cmd.front_face,
+        cmd.window_origin,
+        cmd.viewport.clip.clip_control,
+    )?;
     let stencil_state = map_draw_stencil_state(cmd.stencil_enable, cmd.stencil_state)?;
     let via_header_index = match cmd.sampler_binding {
         0 => false,
@@ -3314,7 +3359,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
             self.translate_stage_shader(&fs_bytecode, &fs_cfg, "maxwell3d_fs_translate_failed")?;
-        validate_fs_window_origin(cmd.window_origin, &fs_tr.resources.input_attrs)?;
+        let lower_left_frag_coord_height_bits = resolve_lower_left_frag_coord_height_bits(
+            cmd,
+            ctx.height,
+            &fs_tr.resources.input_attrs,
+        )?;
         let fixed_point_size_bits =
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs)?;
 
@@ -3381,6 +3430,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fixed_point_size_bits,
             invert_point_coord_y,
             alpha_test,
+            lower_left_frag_coord_height_bits,
         )?;
         let req = Box::new(WorkerDrawReq {
             target,
@@ -5017,6 +5067,7 @@ mod tests {
                 height: 8,
                 depth_near_bits: 0.0f32.to_bits(),
                 depth_far_bits: 1.0f32.to_bits(),
+                clip_control: viberden_gpu_core::Maxwell3dViewportClipControl::default(),
             },
         };
         let bad_vps = [
@@ -8699,35 +8750,35 @@ mod tests {
             validation: true,
         });
 
-        // 1) flip_y == true rejected before worker spawn.
+        // 1) Reserved geometry_clip == 7 rejected before worker spawn.
+        let mut bad_cc_cmd = base.clone();
+        bad_cc_cmd.viewport.clip.clip_control =
+            viberden_gpu_core::Maxwell3dViewportClipControl::from_raw(7 << 11);
+        assert_eq!(
+            sink.draw(&bad_cc_cmd, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_viewport_clip_control"
+            })
+        );
+        assert!(!sink.has_spawned_worker());
+
+        // 2) flip_y == true succeeds and draws cleanly.
         let mut flip_cmd = base.clone();
         flip_cmd.window_origin = Maxwell3dWindowOrigin {
             mode: Maxwell3dWindowOriginMode::UpperLeft,
             flip_y: true,
         };
-        assert_eq!(
-            sink.draw(&flip_cmd, &mut bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_window_origin_flip_y"
-            })
-        );
-        assert!(!sink.has_spawned_worker());
+        sink.draw(&flip_cmd, &mut bus).unwrap();
 
-        // 2) LowerLeft + FS reading AttrId::Position rejected before worker spawn.
+        // 3) LowerLeft + FS reading AttrId::Position succeeds and draws cleanly.
         let mut ll_fc_cmd = base.clone();
         ll_fc_cmd.window_origin = Maxwell3dWindowOrigin {
             mode: Maxwell3dWindowOriginMode::LowerLeft,
             flip_y: false,
         };
-        assert_eq!(
-            sink.draw(&ll_fc_cmd, &mut bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_lower_left_frag_coord"
-            })
-        );
-        assert!(!sink.has_spawned_worker());
+        sink.draw(&ll_fc_cmd, &mut bus).unwrap();
 
-        // 3) UpperLeft + FS reading AttrId::Position passes guard and draws cleanly.
+        // 4) UpperLeft + FS reading AttrId::Position passes guard and draws cleanly.
         let mut ul_fc_cmd = base.clone();
         ul_fc_cmd.window_origin = Maxwell3dWindowOrigin {
             mode: Maxwell3dWindowOriginMode::UpperLeft,
@@ -9185,8 +9236,10 @@ mod tests {
             Ok(FrontFace::CounterClockwise)
         );
         assert!(map_maxwell_front_face(0).is_err());
+        let default_origin = Maxwell3dWindowOrigin::default();
+        let default_cc = viberden_gpu_core::Maxwell3dViewportClipControl::default();
         assert_eq!(
-            map_draw_rasterizer_state(false, 0xDEAD, 0x0900),
+            map_draw_rasterizer_state(false, 0xDEAD, 0x0900, default_origin, default_cc),
             Ok(RasterizerState {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::Clockwise,
@@ -9194,7 +9247,7 @@ mod tests {
             })
         );
         assert_eq!(
-            map_draw_rasterizer_state(true, 0x0404, 0x0901),
+            map_draw_rasterizer_state(true, 0x0404, 0x0901, default_origin, default_cc),
             Ok(RasterizerState {
                 cull_mode: CullMode::Front,
                 front_face: FrontFace::CounterClockwise,
@@ -13192,6 +13245,7 @@ mod tests {
             Some(3.0_f32.to_bits()),
             true,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(rs_out.fixed_point_size_bits, Some(3.0_f32.to_bits()));
@@ -13755,6 +13809,622 @@ mod tests {
             }
         );
 
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w20a_unit_rasterizer_flip_y_viewport_clip_control_frag_coord_and_depth_bounds_norm() {
+        use viberden_gpu_core::{Maxwell3dDepthState, Maxwell3dViewportClipControl};
+        use viberden_shader::AttrId;
+
+        let upper = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::UpperLeft,
+            flip_y: false,
+        };
+        let upper_flip = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::UpperLeft,
+            flip_y: true,
+        };
+        let clamp_on = Maxwell3dViewportClipControl::from_raw(2 << 11); // FrustumXY
+        let clamp_off = Maxwell3dViewportClipControl::default(); // FrustumXYZ
+        let clamp_bad = Maxwell3dViewportClipControl::from_raw(7 << 11);
+
+        // flip_y inverts FrontFace CW <-> CCW; geometry_clip maps to depth_clamp_enable.
+        let rs_ccw =
+            super::map_draw_rasterizer_state(true, 0x0405, 0x0901, upper, clamp_off).unwrap();
+        assert_eq!(rs_ccw.front_face, FrontFace::CounterClockwise);
+        assert!(!rs_ccw.depth_clamp_enable);
+        let rs_ccw_flip =
+            super::map_draw_rasterizer_state(true, 0x0405, 0x0901, upper_flip, clamp_on).unwrap();
+        assert_eq!(rs_ccw_flip.front_face, FrontFace::Clockwise);
+        assert!(rs_ccw_flip.depth_clamp_enable);
+        let rs_clockwise_flipped =
+            super::map_draw_rasterizer_state(true, 0x0405, 0x0900, upper_flip, clamp_off).unwrap();
+        assert_eq!(rs_clockwise_flipped.front_face, FrontFace::CounterClockwise);
+        assert!(!rs_clockwise_flipped.depth_clamp_enable);
+        assert_eq!(
+            super::map_draw_rasterizer_state(false, 0x0405, 0x0901, upper, clamp_bad),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_viewport_clip_control"
+            })
+        );
+
+        // map_maxwell_viewport uses clip range (NOT transform scale_z/translate_z) and honors min_z_zero_max_z_one.
+        let mut vp = Maxwell3dViewportSnapshot {
+            scale: [4.0, 4.0, 0.5],
+            translate: [4.0, 4.0, 0.5],
+            clip: CoreViewport {
+                x: 0,
+                width: 8,
+                y: 0,
+                height: 8,
+                depth_near_bits: 0.25_f32.to_bits(),
+                depth_far_bits: 0.75_f32.to_bits(),
+                clip_control: clamp_on,
+            },
+        };
+        let clip_8 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 8,
+            y: 0,
+            height: 8,
+        };
+        let mapped = map_maxwell_viewport(&vp, upper, clip_8).unwrap();
+        assert_eq!(mapped.min_depth, 0.25);
+        assert_eq!(mapped.max_depth, 0.75);
+        vp.clip.clip_control.min_z_zero_max_z_one = true;
+        let mapped_01 = map_maxwell_viewport(&vp, upper, clip_8).unwrap();
+        assert_eq!(mapped_01.min_depth, 0.0);
+        assert_eq!(mapped_01.max_depth, 1.0);
+
+        // D-W18-3: map_draw_depth_state zeroes bounds bits when bounds_test_enable is false.
+        let ds_off = super::map_draw_depth_state(Maxwell3dDepthState {
+            test_enable: true,
+            write_enable: true,
+            compare_func: 0x201,
+            bounds_test_enable: false,
+            bounds_min_bits: f32::NAN.to_bits(),
+            bounds_max_bits: 2.0_f32.to_bits(),
+        })
+        .unwrap();
+        assert_eq!(ds_off.min_depth_bounds_bits, 0);
+        assert_eq!(ds_off.max_depth_bounds_bits, 0);
+        let ds_on = super::map_draw_depth_state(Maxwell3dDepthState {
+            test_enable: true,
+            write_enable: true,
+            compare_func: 0x201,
+            bounds_test_enable: true,
+            bounds_min_bits: 0.25_f32.to_bits(),
+            bounds_max_bits: 0.75_f32.to_bits(),
+        })
+        .unwrap();
+        assert_eq!(ds_on.min_depth_bounds_bits, 0.25_f32.to_bits());
+        assert_eq!(ds_on.max_depth_bounds_bits, 0.75_f32.to_bits());
+
+        // resolve_lower_left_frag_coord_height_bits covers UpperLeft, Position(0)-only, scaled, and unscaled.
+        let mut cmd = sample_draw_snapshot(Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
+                GpuVAddr::new(0x1000),
+                ByteLen::new(64),
+            )
+            .unwrap(),
+        });
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(1)]),
+            Ok(None)
+        );
+        cmd.window_origin.mode = Maxwell3dWindowOriginMode::LowerLeft;
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(0)]),
+            Ok(None)
+        );
+        cmd.surface_clip = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 8,
+            y: 0,
+            height: 10,
+        };
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(1)]),
+            Ok(Some(10.0_f32.to_bits()))
+        );
+        cmd.surface_clip.height = 0;
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(1)]),
+            Ok(Some(12.0_f32.to_bits()))
+        );
+        cmd.viewport_scale_offset_enable = false;
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(1)]),
+            Ok(Some(12.0_f32.to_bits()))
+        );
+        cmd.surface_clip = Maxwell3dSurfaceClip {
+            x: 2,
+            width: 4,
+            y: 3,
+            height: 4,
+        };
+        assert_eq!(
+            super::resolve_lower_left_frag_coord_height_bits(&cmd, 12, &[AttrId::Position(1)]),
+            Ok(Some(10.0_f32.to_bits())) // 2 * 3 + 4
+        );
+    }
+
+    #[test]
+    fn rtx_w20a_depth_clamp_clip_range_and_omap_depth() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, zeta_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0012_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        bus.map_zero(u64::from(zeta_va), (w * h * 4) as usize);
+        // Tri 0 (v0..3): z_ndc = -0.5 (past near); Tri 1 (v3..6): z_ndc = +1.5 (past far); Tri 2 (v6..9): z_ndc = 0.5.
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, -0.5, 1.0, 3.0, -1.0, -0.5, 1.0, -1.0, 3.0, -0.5, 1.0, //
+            -1.0, -1.0, 1.5, 1.0, 3.0, -1.0, 1.5, 1.0, -1.0, 3.0, 1.5, 1.0, //
+            -1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_plain = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        // FS writing explicit FragDepth = 0.05 (below clip min_z 0.25) -> must clamp to 0.25.
+        let mut fs_omap_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        fs_omap_hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes()); // omap_depth = 1
+        let fs_omap_lo = build_shader_stream(
+            fs_omap_hdr,
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_mov32i(5, 0.05_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_plain);
+        bus.write_bytes(u64::from(prog_va + 0x2000), &fs_omap_lo);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        // Init RT0 + S8Z24 (0x14, exercises D-Δ14-1 on AMD) + clip range [0.25, 0.75] != transform [0.0, 1.0].
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, u64::from(rt_va), w * 4, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, zeta_va, 0x14, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                1.0_f32.to_bits(), // transform z range = [0.0, 1.0]
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                0.0_f32.to_bits(),
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.25_f32.to_bits(), 0.75_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_programs_and_vb(
+            &mut pb,
+            u64::from(prog_va),
+            0,
+            0x1000,
+            u64::from(vb_va),
+            verts.len(),
+            16,
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x207); // Always
+        // Enable depth clamp (FrustumXY = 2 << 11) and draw past-near quad -> clamped to 0.25.
+        push_one(&mut pb, maxwell3d_reg::VIEWPORT_CLIP_CONTROL, 2 << 11);
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 0.5_f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        let push_draw = |words: &mut Vec<u32>, first: u32| {
+            push_one(words, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(words, maxwell3d_reg::VERTEX_BUFFER_FIRST, first);
+            push_one(words, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(words, maxwell3d_reg::DRAW_END, 0);
+        };
+        push_draw(&mut pb, 0);
+        submit(&pb, &mut bus, &mut sink);
+        let read_z24 = |b: &SparseBus| {
+            u32::from_le_bytes(b.read_bytes(u64::from(zeta_va), 4).try_into().unwrap()) >> 8
+        };
+        assert_eq!(read_z24(&bus), super::f32_to_z24(0.25_f32));
+
+        // Draw past-far quad -> clamped to 0.75 (clip range, NOT transform's 1.0!).
+        let mut pb_far = Vec::new();
+        push_draw(&mut pb_far, 3);
+        submit(&pb_far, &mut bus, &mut sink);
+        assert_eq!(read_z24(&bus), super::f32_to_z24(0.75_f32));
+
+        // Shader-written omap_depth = 0.05 with depth clamp on -> clamped to clip min_z 0.25.
+        let mut pb_omap = Vec::new();
+        push_inc(
+            &mut pb_omap,
+            maxwell3d_reg::PIPELINES_BASE + 0x50,
+            &[1, 0x2000],
+        );
+        push_draw(&mut pb_omap, 6);
+        submit(&pb_omap, &mut bus, &mut sink);
+        assert_eq!(read_z24(&bus), super::f32_to_z24(0.25_f32));
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w20a_window_origin_flip_y_and_lower_left_frag_coord() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        // Tri 0 (v0..3): CCW triangle covering upper clip half (y in [0.0, 1.0]).
+        // Tri 1 (v3..6): full-screen triangle for FragCoord.y readout.
+        let verts: Vec<u8> = [
+            -1.0f32, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0, -1.0, 2.0, 0.0, 1.0, //
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, //
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_green = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        // FS outputs FragCoord.y * 0.25 in R channel (IPA 0x74 -> R0, MOV32I R4=0.25, FMUL R0, R0, R4).
+        let ipa_y = (0xE000u64 << 48) | (0x74u64 << 28) | (7u64 << 16) | (255u64 << 8);
+        let fmul_r0_r4 = (0x5C68u64 << 48) | (4u64 << 20) | (7u64 << 16);
+        let fs_fc_y = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                ipa_y,
+                enc_mov32i(4, 0.25_f32.to_bits()),
+                fmul_r0_r4,
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_green);
+        bus.write_bytes(u64::from(prog_va + 0x2000), &fs_fc_y);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        // Pass 1: deko3d DkOrigin_LowerLeft -> WINDOW_ORIGIN = flip_y(0x10), scale_y = +H/2,
+        // GL_CULL_TEST_ENABLED=1, GL_CULL_FACE=Back, GL_FRONT_FACE=CCW.
+        // Clip y=+1 lands on the LAST row (y=3), and CCW tri is still FRONT (drawn, not culled)!
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, u64::from(rt_va), w * 4, h, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb, w, h);
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_one(&mut pb, maxwell3d_reg::WINDOW_ORIGIN, 1 << 4); // UpperLeft + flip_y
+        push_one(&mut pb, maxwell3d_reg::GL_CULL_TEST_ENABLED, 1);
+        push_one(&mut pb, maxwell3d_reg::GL_CULL_FACE, 0x0405); // Back
+        push_one(&mut pb, maxwell3d_reg::GL_FRONT_FACE, 0x0901); // CCW
+        push_programs_and_vb(
+            &mut pb,
+            u64::from(prog_va),
+            0,
+            0x1000,
+            u64::from(vb_va),
+            verts.len(),
+            16,
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let fb = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        assert_eq!(
+            px(&fb, 2, 3),
+            [0, 255, 0, 255],
+            "clip y=+1 must hit last row"
+        );
+        assert_eq!(px(&fb, 2, 0), [0, 0, 0, 0], "row 0 must stay untouched");
+
+        // Pass 2: WINDOW_ORIGIN = LowerLeft (mode=1, flip_y=0), FS reads FragCoord.y / 4.0.
+        // Top row (y=0) observes 3.5/4.0 = 0.875 (~223); bottom row (y=3) observes 0.5/4.0 = 0.125 (~32).
+        let mut pb2 = Vec::new();
+        push_one(&mut pb2, maxwell3d_reg::GL_CULL_TEST_ENABLED, 0);
+        push_one(&mut pb2, maxwell3d_reg::WINDOW_ORIGIN, 1); // LowerLeft
+        push_one(&mut pb2, maxwell3d_reg::SURFACE_CLIP_HORIZONTAL, w << 16);
+        push_one(&mut pb2, maxwell3d_reg::SURFACE_CLIP_VERTICAL, h << 16);
+        push_inc(&mut pb2, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x2000]);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_FIRST, 3);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va + 0x1000, &pb2);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(cmd_va + 0x1000, pb2.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let fb2 = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let top_r = px(&fb2, 1, 0)[0];
+        let bot_r = px(&fb2, 1, 3)[0];
+        assert!(
+            (220..=226).contains(&top_r),
+            "LowerLeft top row FragCoord.y/4 expected ~223, got {top_r}"
+        );
+        assert!(
+            (30..=34).contains(&bot_r),
+            "LowerLeft bottom row FragCoord.y/4 expected ~32, got {bot_r}"
+        );
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w20a_emulated_d24_depth_clamp_equal_and_less() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, zeta_va, vb_va, prog_va) = (
+            0x0010_0000u32,
+            0x0012_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+        );
+        let cmd_va = 0x0020_0000u64;
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        bus.map_zero(u64::from(zeta_va), (w * h * 4) as usize);
+        // Tri 0 (v0..3): z_ndc = -0.5 (past near); Tri 1 (v3..6): z_ndc = +1.5 (past far); Tri 2 (v6..9): z_ndc = 0.5.
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, -0.5, 1.0, 3.0, -1.0, -0.5, 1.0, -1.0, 3.0, -0.5, 1.0, //
+            -1.0, -1.0, 1.5, 1.0, 3.0, -1.0, 1.5, 1.0, -1.0, 3.0, 1.5, 1.0, //
+            -1.0, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let build_fs = |omap_z: Option<f32>| {
+            let mut hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+            let mut body = vec![
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+            ];
+            if let Some(z) = omap_z {
+                hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes()); // omap_depth = 1
+                body.push(enc_mov32i(5, z.to_bits()));
+            }
+            body.push(enc_exit());
+            build_shader_stream(hdr, &body)
+        };
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &build_fs(None));
+        bus.write_bytes(u64::from(prog_va + 0x2000), &build_fs(Some(0.05_f32)));
+        bus.write_bytes(u64::from(prog_va + 0x3000), &build_fs(Some(0.95_f32)));
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 33).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new_with_d24_unorm_s8(
+            VkMaxwell3dSinkConfig {
+                validation: true,
+                ..VkMaxwell3dSinkConfig::default()
+            },
+            false,
+        );
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        // Clip bounds [0.3125, 0.4375] (0x3EA0_0000, 0x3EE0_0000 -> quantize UP by 1 ULP in UNORM24).
+        let (z_lo, z_hi) = (0.3125_f32, 0.4375_f32);
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, u64::from(rt_va), w * 4, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, zeta_va, 0x14, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, w, h);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, z_lo.to_bits(), z_hi.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_programs_and_vb(
+            &mut pb,
+            u64::from(prog_va),
+            0,
+            0x1000,
+            u64::from(vb_va),
+            verts.len(),
+            16,
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 0);
+        push_one(&mut pb, maxwell3d_reg::VIEWPORT_CLIP_CONTROL, 2 << 11); // FrustumXY -> clamp on
+        submit(&pb, &mut bus, &mut sink);
+
+        // For each (label, fs_off, first_vtx, clear_z): Equal (0x202) MUST pass; Less (0x201) MUST fail.
+        for (label, fs_off, first_vtx, clear_z) in [
+            ("interp_near", 0x1000u32, 0u32, z_lo),
+            ("interp_far", 0x1000, 3, z_hi),
+            ("omap_near", 0x2000, 6, z_lo),
+            ("omap_far", 0x3000, 6, z_hi),
+        ] {
+            for (func, expect_pass) in [(0x202u32, true), (0x201, false)] {
+                let mut step = Vec::new();
+                push_inc(
+                    &mut step,
+                    maxwell3d_reg::CLEAR_COLOR_BASE,
+                    &[0, 0, 0, 1.0_f32.to_bits()],
+                );
+                push_one(&mut step, maxwell3d_reg::CLEAR_DEPTH, clear_z.to_bits());
+                push_one(&mut step, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+                push_inc(
+                    &mut step,
+                    maxwell3d_reg::PIPELINES_BASE + 0x50,
+                    &[1, fs_off],
+                );
+                push_one(&mut step, maxwell3d_reg::DEPTH_TEST_FUNC, func);
+                push_one(&mut step, maxwell3d_reg::DRAW_BEGIN, 4);
+                push_one(&mut step, maxwell3d_reg::VERTEX_BUFFER_FIRST, first_vtx);
+                push_one(&mut step, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+                push_one(&mut step, maxwell3d_reg::DRAW_END, 0);
+                submit(&step, &mut bus, &mut sink);
+                let px = bus.read_bytes(u64::from(rt_va), 4);
+                let expected = if expect_pass {
+                    [0, 255, 0, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(px, expected, "{label} func=0x{func:x}");
+            }
+        }
+        assert!(sink.is_d24_emulated_via_d32());
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

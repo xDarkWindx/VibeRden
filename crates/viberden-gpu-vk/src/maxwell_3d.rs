@@ -274,7 +274,7 @@ pub struct Maxwell3dDeviceLimits {
     pub depth_bounds: bool,
     pub d24_unorm_s8_supported: bool,
     pub d32_sfloat_s8_supported: bool,
-    /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`).
+    /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`).
     pub extra_features: u8,
 }
 
@@ -288,7 +288,8 @@ impl Maxwell3dDeviceLimits {
     pub const FEAT_FILL_MODE_NON_SOLID: u8 = 0x01;
     pub const FEAT_DEPTH_BIAS_CLAMP: u8 = 0x02;
     pub const FEAT_LOGIC_OP: u8 = 0x04;
-    pub const FEAT_ALL_EXTRA: u8 = 0x07;
+    pub const FEAT_DEPTH_CLAMP: u8 = 0x08;
+    pub const FEAT_ALL_EXTRA: u8 = 0x0F;
 
     #[must_use]
     pub const fn fill_mode_non_solid(&self) -> bool {
@@ -303,6 +304,11 @@ impl Maxwell3dDeviceLimits {
     #[must_use]
     pub const fn logic_op(&self) -> bool {
         (self.extra_features & Self::FEAT_LOGIC_OP) != 0
+    }
+
+    #[must_use]
+    pub const fn depth_clamp(&self) -> bool {
+        (self.extra_features & Self::FEAT_DEPTH_CLAMP) != 0
     }
 
     pub(crate) const fn from_vk_limits(
@@ -349,6 +355,9 @@ impl Maxwell3dDeviceLimits {
         }
         if context.logic_op_enabled() {
             extra |= Self::FEAT_LOGIC_OP;
+        }
+        if context.depth_clamp_enabled() {
+            extra |= Self::FEAT_DEPTH_CLAMP;
         }
         Ok(Self::from_vk_limits(
             &props.limits,
@@ -561,6 +570,25 @@ impl Maxwell3dViewport {
             min_depth: self.min_depth,
             max_depth: self.max_depth,
         })
+    }
+}
+
+/// Quantizes `VkViewport` depth clamp bounds to exact 24-bit UNORM spacing when emulating
+/// `D24_UNORM_S8_UINT` via `D32_SFLOAT_S8_UINT` (`D-Δ14-1`) with `depthClampEnable = true`,
+/// keeping post-FS depth clamp (§28.7) bit-exact with quantized depth buffer values.
+pub(crate) fn effective_vk_viewport_for_depth_clamp(
+    vk_vp: vk::Viewport,
+    emulated_d24_via_d32: bool,
+    depth_clamp_enable: bool,
+) -> vk::Viewport {
+    if emulated_d24_via_d32 && depth_clamp_enable {
+        vk::Viewport {
+            min_depth: z24_to_f32(f32_to_z24(vk_vp.min_depth)),
+            max_depth: z24_to_f32(f32_to_z24(vk_vp.max_depth)),
+            ..vk_vp
+        }
+    } else {
+        vk_vp
     }
 }
 
@@ -1304,6 +1332,11 @@ fn validate_rasterizer_extras(
             "maxwell3d_logic_op_unsupported",
         ));
     }
+    if rasterizer_state.depth_clamp_enable && !limits.depth_clamp() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_clamp_unsupported",
+        ));
+    }
     if rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled
         && !matches!(
             topology,
@@ -1380,6 +1413,7 @@ pub(crate) fn compute_pipeline_key(
     fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = rasterizer_state.alpha_test;
+    fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         vs_cache_key,
@@ -1520,6 +1554,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = inputs.rasterizer_state.alpha_test;
+    fs_cfg.lower_left_frag_coord_height_bits =
+        inputs.rasterizer_state.lower_left_frag_coord_height_bits;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -1689,6 +1725,7 @@ fn build_graphics_pipeline(
         .viewport_count(1)
         .scissor_count(1);
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(rasterizer_state.depth_clamp_enable)
         .rasterizer_discard_enable(rasterizer_state.rasterizer_discard_enable)
         .polygon_mode(effective_polygon_mode(topology, rasterizer_state.polygon_mode).to_vk())
         .cull_mode(rasterizer_state.cull_mode.to_vk())
@@ -1697,6 +1734,7 @@ fn build_graphics_pipeline(
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_state = depth_state.normalized_for_key();
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(depth_state.test_enable)
         .depth_write_enable(depth_state.write_enable)
@@ -3658,6 +3696,15 @@ impl Maxwell3dVkSession {
             &blend_states,
             desc.rasterizer_state,
         )?;
+        let emulated_d24 = self
+            .depth_target
+            .as_ref()
+            .is_some_and(|d| d.emulated_d24_via_d32);
+        let vk_vp = effective_vk_viewport_for_depth_clamp(
+            vk_vp,
+            emulated_d24,
+            desc.rasterizer_state.depth_clamp_enable,
+        );
         let mut transient = DrawTransient::empty();
         let draw_res = self.execute_draw_with_transient(
             desc,
@@ -9282,5 +9329,148 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k_pt_fill, k_pt_line);
+    }
+
+    #[test]
+    fn w20a_depth_clamp_feature_gate_lower_left_key_and_depth_bounds_normalization() {
+        let vs = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_exit()],
+        );
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_exit()],
+        );
+        let layout = Maxwell3dVertexLayout::default();
+        let limits = test_device_limits();
+        let mut limits_no_clamp = limits;
+        limits_no_clamp.extra_features &= !Maxwell3dDeviceLimits::FEAT_DEPTH_CLAMP;
+        assert!(limits.depth_clamp());
+        assert!(!limits_no_clamp.depth_clamp());
+        let tcfg = viberden_shader::TranslateConfig::default();
+
+        // 1) depth_clamp_enable fails closed when device lacks features.depthClamp.
+        let rs_clamp = RasterizerState {
+            depth_clamp_enable: true,
+            ..RasterizerState::default()
+        };
+        assert_eq!(
+            super::compute_pipeline_key(
+                &vs,
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default()],
+                rs_clamp,
+                &limits_no_clamp,
+                &tcfg,
+            ),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_clamp_unsupported"
+            ))
+        );
+
+        let k_base = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        let k_clamp = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            rs_clamp,
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_clamp);
+
+        // 2) lower_left_frag_coord_height_bits enters fs_cache_key.
+        let k_ll = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                lower_left_frag_coord_height_bits: Some(480.0_f32.to_bits()),
+                ..RasterizerState::default()
+            },
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_ne!(k_base.fs_cache_key, k_ll.fs_cache_key);
+
+        // 3) D-W18-3: DepthState with !bounds_test_enable normalizes min/max bounds bits in key.
+        let ds_stale = DepthState {
+            bounds_test_enable: false,
+            min_depth_bounds_bits: f32::NAN.to_bits(),
+            max_depth_bounds_bits: 0.75_f32.to_bits(),
+            ..DepthState::default()
+        };
+        let k_stale = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            ds_stale,
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_stale);
+
+        // 4) [B1] D-Δ14-1 emulated D24 + depthClampEnable quantizes vk_vp.min_depth/max_depth.
+        let raw_vp = vk::Viewport {
+            x: 1.0,
+            y: 2.0,
+            width: 4.0,
+            height: 8.0,
+            min_depth: 0.3125_f32, // 0x3EA0_0000 -> quantizes to 0x3EA0_0001
+            max_depth: 0.4375_f32, // 0x3EE0_0000 -> quantizes to 0x3EE0_0001
+        };
+        let q_vp = super::effective_vk_viewport_for_depth_clamp(raw_vp, true, true);
+        assert_eq!(q_vp.x, 1.0);
+        assert_eq!(q_vp.y, 2.0);
+        assert_eq!(q_vp.width, 4.0);
+        assert_eq!(q_vp.height, 8.0);
+        assert_eq!(q_vp.min_depth.to_bits(), 0x3EA0_0001);
+        assert_eq!(q_vp.max_depth.to_bits(), 0x3EE0_0001);
+        for (emu, clamp) in [(false, true), (true, false), (false, false)] {
+            let unq = super::effective_vk_viewport_for_depth_clamp(raw_vp, emu, clamp);
+            assert_eq!(unq.min_depth.to_bits(), 0.3125_f32.to_bits());
+            assert_eq!(unq.max_depth.to_bits(), 0.4375_f32.to_bits());
+        }
     }
 }

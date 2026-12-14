@@ -188,6 +188,10 @@ impl LogicOp {
 
 /// Rasterizer culling and front-face winding pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Maxwell 3D rasterizer pipeline state carries independent hardware enable registers"
+)]
 pub struct RasterizerState {
     pub cull_mode: CullMode,
     pub front_face: FrontFace,
@@ -211,6 +215,10 @@ pub struct RasterizerState {
     pub primitive_restart_mode: PrimitiveRestartMode,
     /// Optional framebuffer logical operation (`LOGIC_OP`).
     pub logic_op: Option<LogicOp>,
+    /// Whether Vulkan `depthClampEnable` is enabled (`VIEWPORT_CLIP_CONTROL.geometry_clip`).
+    pub depth_clamp_enable: bool,
+    /// Optional `WINDOW_ORIGIN::LowerLeft` `FragCoord.y` inversion height (IEEE-754 `f32` bits).
+    pub lower_left_frag_coord_height_bits: Option<u32>,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1586,6 +1594,8 @@ mod tests {
                 depth_bias_mode: super::DepthBiasMode::Disabled,
                 primitive_restart_mode: super::PrimitiveRestartMode::Disabled,
                 logic_op: None,
+                depth_clamp_enable: false,
+                lower_left_frag_coord_height_bits: None,
             }
         );
         let d_off_a = super::DepthState {

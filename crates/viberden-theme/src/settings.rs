@@ -337,31 +337,40 @@ impl GuiSettings {
             || self.has_diag(DIAG_VERIFY)
     }
 
-    /// Formats the `VIBERDEN_STATS` environment variable value when logging or diagnostics are active.
+    /// Returns true if periodic stats logging (`basic`/`medium`/`full` or any log group) is active.
+    #[must_use]
+    pub const fn has_active_stats(&self) -> bool {
+        !matches!(self.log_level, GuiLogLevel::Off) || self.log_groups != 0
+    }
+
+    /// Formats a `--stats` / `VIBERDEN_STATS` spec accepted by `viberden_policy::parse_stats_spec`.
     #[must_use]
     pub fn format_viberden_stats_env(&self) -> Option<String> {
-        let mut parts: Vec<String> = Vec::new();
         let any_diag = self.diag_flags != 0 || self.vulkan_validation;
-        if self.log_level == GuiLogLevel::Off && self.log_groups == 0 && !any_diag {
+        if !self.has_active_stats() && !any_diag {
             return None;
         }
-        parts.push(self.log_level.as_str().to_owned());
-        parts.push(format!("window={}s", self.log_window_secs));
-        self.push_group_tokens(&mut parts);
+        let mut parts: Vec<&'static str> = Vec::new();
+        if !matches!(self.log_level, GuiLogLevel::Off) {
+            parts.push(self.log_level.as_str());
+        } else if self.log_groups == 0 {
+            parts.push("off");
+        }
+        self.push_policy_group_tokens(&mut parts);
         if self.has_diag(DIAG_GUEST_DEBUG) {
-            parts.push(String::from("guest_debug"));
+            parts.push("guest_debug");
         }
         if self.vulkan_validation {
-            parts.push(String::from("vk_validation"));
+            parts.push("vk_validation");
         }
         if self.has_diag(DIAG_GPU_TIMESTAMPS) {
-            parts.push(String::from("gpu_timestamps"));
+            parts.push("gpu_time");
         }
         if self.has_diag(DIAG_FLUSH_PER_LINE) {
-            parts.push(String::from("flush"));
+            parts.push("flush_line");
         }
         if self.has_diag(DIAG_VERIFY) {
-            parts.push(String::from("verify"));
+            parts.push("verify");
         }
         Some(parts.join(","))
     }
@@ -369,37 +378,37 @@ impl GuiSettings {
     /// Short overlay badge string (e.g. `"LOG: medium +shaders"`) when logging is non-`off`.
     #[must_use]
     pub fn active_log_badge(&self) -> Option<String> {
-        let mut groups: Vec<String> = Vec::new();
-        self.push_group_tokens(&mut groups);
-        if self.log_level == GuiLogLevel::Off && groups.is_empty() {
+        if !self.has_active_stats() {
             return None;
         }
+        let mut groups: Vec<&'static str> = Vec::new();
+        self.push_policy_group_tokens(&mut groups);
         let mut out = format!("LOG: {}", self.log_level.as_str());
         for g in groups {
-            out.push(' ');
-            out.push_str(&g);
+            out.push_str(" +");
+            out.push_str(g);
         }
         Some(out)
     }
 
-    fn push_group_tokens(&self, dst: &mut Vec<String>) {
+    fn push_policy_group_tokens(&self, dst: &mut Vec<&'static str>) {
         if self.has_log_group(LOG_GROUP_GPU) {
-            dst.push(String::from("+gpu"));
+            dst.push("gpu");
         }
         if self.has_log_group(LOG_GROUP_SHADERS) {
-            dst.push(String::from("+shaders"));
+            dst.push("shaders");
         }
         if self.has_log_group(LOG_GROUP_MEMORY) {
-            dst.push(String::from("+memory"));
+            dst.push("memory");
         }
         if self.has_log_group(LOG_GROUP_HOS) {
-            dst.push(String::from("+hos"));
+            dst.push("hos");
         }
         if self.has_log_group(LOG_GROUP_FS) {
-            dst.push(String::from("+fs"));
+            dst.push("fs");
         }
         if self.has_log_group(LOG_GROUP_CPU) {
-            dst.push(String::from("+cpu"));
+            dst.push("cpu");
         }
     }
 
@@ -641,15 +650,25 @@ mod tests {
         cfg.debug_server_pipe = String::from(r"\\.\pipe\viberden-test");
         cfg.prod_keys_path = Some(String::from(r"E:\keys\prod.keys"));
 
-        assert_eq!(
-            cfg.format_viberden_stats_env().as_deref(),
-            Some("medium,window=8s,+gpu,+shaders,guest_debug,flush")
-        );
+        let spec = cfg.format_viberden_stats_env().unwrap();
+        assert_eq!(spec, "medium,gpu,shaders,guest_debug,flush_line");
+        assert!(viberden_policy::parse_stats_spec(&spec).is_ok());
         assert_eq!(
             cfg.active_log_badge().as_deref(),
             Some("LOG: medium +gpu +shaders")
         );
         assert!(!cfg.invalidates_benchmark());
+
+        // Diagnostics-only (`off` + `vk_validation`) must also be valid for `parse_stats_spec`.
+        let mut diag_only = GuiSettings {
+            vulkan_validation: true,
+            ..GuiSettings::default()
+        };
+        diag_only.set_diag(DIAG_GPU_TIMESTAMPS, true);
+        let diag_spec = diag_only.format_viberden_stats_env().unwrap();
+        assert_eq!(diag_spec, "off,vk_validation,gpu_time");
+        assert!(viberden_policy::parse_stats_spec(&diag_spec).is_ok());
+        assert!(!diag_only.has_active_stats());
 
         let kv = cfg.to_kv_string();
         let parsed = GuiSettings::from_kv_str(&kv).unwrap();

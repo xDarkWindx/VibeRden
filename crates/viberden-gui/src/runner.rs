@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode};
@@ -191,6 +191,7 @@ pub(crate) struct CliRunner {
     telemetry: Arc<Mutex<LiveTelemetry>>,
     input_stream: Arc<Mutex<Option<TcpStream>>>,
     last_input: ControllerInputState,
+    launch_seq: u64,
 }
 
 impl std::fmt::Debug for CliRunner {
@@ -215,6 +216,7 @@ impl Default for CliRunner {
             telemetry: Arc::new(Mutex::new(LiveTelemetry::default())),
             input_stream: Arc::new(Mutex::new(None)),
             last_input: ControllerInputState::default(),
+            launch_seq: 0,
         }
     }
 }
@@ -327,10 +329,15 @@ impl CliRunner {
         }
     }
 
-    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming enabled.
+    /// Appends a visible error line into the runner log panel (never failing silently).
+    pub(crate) fn push_error_line(&mut self, msg: &str) {
+        self.push_line(format!("[ERRO] {msg}"));
+    }
+
+    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming and Wave 16/17 flags.
     pub(crate) fn launch(
         &mut self,
-        title: String,
+        title: &str,
         target: &Path,
         settings: &GuiSettings,
         egui_ctx: &egui::Context,
@@ -347,10 +354,11 @@ impl CliRunner {
             *s = None;
         }
         self.last_input = ControllerInputState::default();
-        self.last_target = Some((title.clone(), target.to_path_buf()));
+        self.launch_seq = self.launch_seq.saturating_add(1);
+        self.last_target = Some((title.to_owned(), target.to_path_buf()));
         self.started_at = Some(Instant::now());
         self.status = RunStatus::Running {
-            title,
+            title: title.to_owned(),
             path: target.to_path_buf(),
         };
 
@@ -372,14 +380,21 @@ impl CliRunner {
         };
 
         let default_sd = ensure_default_sd_dir(settings);
-        let cli_bin = locate_cli_binary();
-        let args = build_cli_run_args(
-            target,
-            settings,
+        let (log_file, frametimes_csv) = prepare_session_log_paths(title, settings);
+        let control_pipe = settings
+            .debug_server_enabled
+            .then(|| format_gui_control_pipe(std::process::id(), self.launch_seq));
+        let extras = CliLaunchExtras {
             frame_tcp,
-            default_sd.as_deref(),
-            Some(INTERACTIVE_MAX_STEPS),
-        );
+            default_sd_dir: default_sd,
+            max_steps: Some(INTERACTIVE_MAX_STEPS),
+            log_file,
+            frametimes_csv,
+            control_pipe,
+        };
+
+        let cli_bin = locate_cli_binary();
+        let args = build_cli_run_args(target, settings, &extras);
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
         let env_vars = build_cli_env_vars(settings);
@@ -397,9 +412,6 @@ impl CliRunner {
             cli_bin.display(),
             args_display.join(" ")
         ));
-        if let Some(stats_spec) = settings.format_viberden_stats_env() {
-            self.push_line(format!("[VibeRden] VIBERDEN_STATS={stats_spec}"));
-        }
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -470,7 +482,7 @@ impl CliRunner {
     /// Restarts the most recently launched target.
     pub(crate) fn restart(&mut self, settings: &GuiSettings, egui_ctx: &egui::Context) {
         if let Some((title, path)) = self.last_target.clone() {
-            self.launch(title, &path, settings, egui_ctx);
+            self.launch(&title, &path, settings, egui_ctx);
         }
     }
 
@@ -612,6 +624,69 @@ fn ensure_default_sd_dir(settings: &GuiSettings) -> Option<PathBuf> {
     Some(sdmc)
 }
 
+/// Runtime per-launch CLI extras passed to [`build_cli_run_args`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CliLaunchExtras {
+    pub(crate) frame_tcp: Option<SocketAddr>,
+    pub(crate) default_sd_dir: Option<PathBuf>,
+    pub(crate) max_steps: Option<u64>,
+    pub(crate) log_file: Option<PathBuf>,
+    pub(crate) frametimes_csv: Option<PathBuf>,
+    pub(crate) control_pipe: Option<String>,
+}
+
+/// Formats a unique Windows Debug Server named pipe path per GUI launch.
+#[must_use]
+pub(crate) fn format_gui_control_pipe(pid: u32, launch_seq: u64) -> String {
+    if launch_seq <= 1 {
+        format!(r"\\.\pipe\viberden-gui-{pid}")
+    } else {
+        format!(r"\\.\pipe\viberden-gui-{pid}-{launch_seq}")
+    }
+}
+
+fn prepare_session_log_paths(
+    title: &str,
+    settings: &GuiSettings,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let logs_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("logs")))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    if fs::create_dir_all(&logs_dir).is_err() {
+        return (None, None);
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let slug = sanitize_log_slug(title);
+    let log_file = logs_dir.join(format!("{ts}_{slug}.log"));
+    let csv_file = settings
+        .has_active_stats()
+        .then(|| logs_dir.join(format!("{ts}_{slug}.frametimes.csv")));
+    (Some(log_file), csv_file)
+}
+
+fn sanitize_log_slug(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        String::from("session")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Builds environment variables passed to `viberden-cli` from the active [`GuiSettings`].
 #[must_use]
 pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, String)> {
@@ -622,26 +697,15 @@ pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, S
             format!("memory_layout={}", settings.memory_layout.as_str()),
         ));
     }
-    if let Some(stats) = settings.format_viberden_stats_env() {
-        vars.push(("VIBERDEN_STATS", stats));
-    }
-    if settings.debug_server_enabled {
-        vars.push(("VIBERDEN_DEBUG_PIPE", settings.debug_server_pipe.clone()));
-    }
-    if let Some(ref keys_path) = settings.prod_keys_path {
-        vars.push(("VIBERDEN_PROD_KEYS", keys_path.clone()));
-    }
     vars
 }
 
-/// Builds the `viberden-cli run ...` argument list for `.nro`, `ExeFS`, or game-root folders.
+/// Builds the `viberden-cli run ...` argument list for `.nro`, `.nsp`, `ExeFS`, or game-root folders.
 #[must_use]
 pub(crate) fn build_cli_run_args(
     target: &Path,
     settings: &GuiSettings,
-    frame_tcp: Option<SocketAddr>,
-    default_sd_dir: Option<&Path>,
-    max_steps: Option<u64>,
+    extras: &CliLaunchExtras,
 ) -> Vec<OsString> {
     let mut args = vec![OsString::from("run")];
     if target.is_dir() {
@@ -668,6 +732,20 @@ pub(crate) fn build_cli_run_args(
         }
     } else {
         args.push(target.as_os_str().to_os_string());
+        let is_nsp = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+        if is_nsp
+            && let Some(keys) = settings
+                .prod_keys_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            args.push(OsString::from("--keys"));
+            args.push(OsString::from(keys));
+        }
     }
 
     args.push(OsString::from("--cpu"));
@@ -682,17 +760,38 @@ pub(crate) fn build_cli_run_args(
     {
         args.push(OsString::from("--sd-dir"));
         args.push(OsString::from(sd));
-    } else if let Some(sd) = default_sd_dir {
+    } else if let Some(ref sd) = extras.default_sd_dir {
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
-    if let Some(steps) = max_steps {
+    if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
     }
-    if let Some(addr) = frame_tcp {
+    if let Some(addr) = extras.frame_tcp {
         args.push(OsString::from("--frame-tcp"));
         args.push(OsString::from(addr.to_string()));
+    }
+    if let Some(ref log_file) = extras.log_file {
+        args.push(OsString::from("--log-file"));
+        args.push(log_file.as_os_str().to_os_string());
+    }
+    if let Some(stats_spec) = settings.format_viberden_stats_env() {
+        args.push(OsString::from("--stats"));
+        args.push(OsString::from(stats_spec));
+    }
+    // Wave 16 Delta-2 strict pre-boot gate: `--stats-window` ONLY when stats != off AND `--log-file` is active.
+    if settings.has_active_stats() && extras.log_file.is_some() {
+        args.push(OsString::from("--stats-window"));
+        args.push(OsString::from(settings.log_window_secs.to_string()));
+        if let Some(ref csv) = extras.frametimes_csv {
+            args.push(OsString::from("--frametimes-csv"));
+            args.push(csv.as_os_str().to_os_string());
+        }
+    }
+    if let Some(ref pipe) = extras.control_pipe {
+        args.push(OsString::from("--control-pipe"));
+        args.push(OsString::from(pipe));
     }
     args
 }
@@ -785,7 +884,12 @@ mod tests {
         };
 
         let addr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
-        let args = build_cli_run_args(&nro, &settings, Some(addr), None, Some(500_000));
+        let extras = CliLaunchExtras {
+            frame_tcp: Some(addr),
+            max_steps: Some(500_000),
+            ..CliLaunchExtras::default()
+        };
+        let args = build_cli_run_args(&nro, &settings, &extras);
         assert_eq!(
             args,
             vec![
@@ -817,7 +921,7 @@ mod tests {
             ..GuiSettings::default()
         };
 
-        let args = build_cli_run_args(&exefs, &settings, None, None, None);
+        let args = build_cli_run_args(&exefs, &settings, &CliLaunchExtras::default());
         assert_eq!(
             args,
             vec![
@@ -842,7 +946,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&exefs, &settings, None, None, None);
+        let args = build_cli_run_args(&exefs, &settings, &CliLaunchExtras::default());
         assert_eq!(
             args,
             vec![
@@ -869,7 +973,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&dir, &settings, None, None, None);
+        let args = build_cli_run_args(&dir, &settings, &CliLaunchExtras::default());
         assert_eq!(
             args,
             vec![
@@ -883,6 +987,62 @@ mod tests {
                 OsString::from("--platform"),
                 OsString::from("switch1"),
             ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cli_run_args_for_nsp_wires_keys_stats_window_csv_and_control_pipe() {
+        let dir = make_test_dir("nsp-wave16");
+        let nsp = dir.join("title.nsp");
+        fs::write(&nsp, b"PFS0").unwrap();
+        let mut settings = GuiSettings {
+            log_level: viberden_theme::GuiLogLevel::Medium,
+            log_window_secs: 6,
+            prod_keys_path: Some(String::from(r"E:\keys\prod.keys")),
+            ..GuiSettings::default()
+        };
+        settings.set_log_group(viberden_theme::LOG_GROUP_SHADERS, true);
+
+        let extras = CliLaunchExtras {
+            log_file: Some(PathBuf::from(r"D:\Temp\123_title.log")),
+            frametimes_csv: Some(PathBuf::from(r"D:\Temp\123_title.frametimes.csv")),
+            control_pipe: Some(format_gui_control_pipe(4242, 1)),
+            ..CliLaunchExtras::default()
+        };
+        let args = build_cli_run_args(&nsp, &settings, &extras);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("run"),
+                nsp.into_os_string(),
+                OsString::from("--keys"),
+                OsString::from(r"E:\keys\prod.keys"),
+                OsString::from("--cpu"),
+                OsString::from("dynarmic"),
+                OsString::from("--platform"),
+                OsString::from("switch1"),
+                OsString::from("--log-file"),
+                OsString::from(r"D:\Temp\123_title.log"),
+                OsString::from("--stats"),
+                OsString::from("medium,shaders"),
+                OsString::from("--stats-window"),
+                OsString::from("6"),
+                OsString::from("--frametimes-csv"),
+                OsString::from(r"D:\Temp\123_title.frametimes.csv"),
+                OsString::from("--control-pipe"),
+                OsString::from(r"\\.\pipe\viberden-gui-4242"),
+            ]
+        );
+
+        // When stats is `off`, `--stats-window` and `--frametimes-csv` must NOT be passed.
+        let off_settings = GuiSettings::default();
+        let off_args = build_cli_run_args(&dir.join("a.nro"), &off_settings, &extras);
+        assert!(!off_args.contains(&OsString::from("--stats-window")));
+        assert!(!off_args.contains(&OsString::from("--frametimes-csv")));
+        assert_eq!(
+            format_gui_control_pipe(4242, 2),
+            r"\\.\pipe\viberden-gui-4242-2"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -910,20 +1070,15 @@ mod tests {
     }
 
     #[test]
-    fn build_cli_env_vars_emits_stats_debug_pipe_and_prod_keys_path() {
+    fn build_cli_env_vars_emits_policy_only_when_non_auto() {
         let mut settings = GuiSettings::default();
         assert_eq!(build_cli_env_vars(&settings), Vec::<(&str, String)>::new());
 
-        settings.log_level = viberden_theme::GuiLogLevel::Medium;
-        settings.set_log_group(viberden_theme::LOG_GROUP_SHADERS, true);
-        settings.debug_server_enabled = true;
-        settings.prod_keys_path = Some(String::from(r"E:\keys\prod.keys"));
+        settings.memory_layout = MemoryLayoutMode::Gb6;
         let vars = build_cli_env_vars(&settings);
-        assert!(vars.contains(&("VIBERDEN_STATS", String::from("medium,window=4s,+shaders"))));
-        assert!(vars.contains(&(
-            "VIBERDEN_DEBUG_PIPE",
-            String::from(r"\\.\pipe\viberden-debug")
-        )));
-        assert!(vars.contains(&("VIBERDEN_PROD_KEYS", String::from(r"E:\keys\prod.keys"))));
+        assert_eq!(
+            vars,
+            vec![(ENV_POLICY_VAR, String::from("memory_layout=6gb"))]
+        );
     }
 }

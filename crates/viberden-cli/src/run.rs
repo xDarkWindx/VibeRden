@@ -2219,6 +2219,13 @@ fn format_frame_stream_summary_line(diag: &FrameStreamDiagnostics) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ActiveHidSources {
+    xinput: bool,
+    remote_npad: bool,
+    remote_kb: bool,
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 struct LiveInputHub {
@@ -2229,6 +2236,7 @@ struct LiveInputHub {
     hid_mirror: Vec<u8>,
     last_npad: Option<viberden_hos::HidInputSample>,
     last_keyboard: Option<viberden_hos::HidKeyboardSample>,
+    active_sources: ActiveHidSources,
     frame_decode_errors: u64,
     shm_write_errors: u64,
     disconnect_logged: bool,
@@ -2257,6 +2265,7 @@ impl LiveInputHub {
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
             last_npad: None,
             last_keyboard: None,
+            active_sources: ActiveHidSources::default(),
             frame_decode_errors: 0,
             shm_write_errors: 0,
             disconnect_logged: false,
@@ -2305,6 +2314,58 @@ impl LiveInputHub {
         }
     }
 
+    fn apply_polled_samples_with_writer<E>(
+        &mut self,
+        xinput_sample: Option<viberden_hos::HidInputSample>,
+        remote_npad: Option<viberden_hos::HidInputSample>,
+        remote_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) {
+        let target_npad = match (xinput_sample, remote_npad) {
+            (Some(local), Some(remote)) => Some(crate::gamepad::merge_hid_samples(local, remote)),
+            (Some(local), None) => Some(local),
+            (None, Some(remote)) => Some(remote),
+            (None, None) => (self.active_sources.xinput || self.active_sources.remote_npad)
+                .then(viberden_hos::HidInputSample::default),
+        };
+        let target_kb = match remote_kb {
+            Some(kb) => Some(kb),
+            None => self
+                .active_sources
+                .remote_kb
+                .then(viberden_hos::HidKeyboardSample::default),
+        };
+        let mut npad_pushed = None;
+        if let Some(sample) = target_npad
+            && self.last_npad != Some(sample)
+            && viberden_hos::push_hid_npad_sample(&mut self.hid_mirror, 0, sample, true)
+        {
+            npad_pushed = Some(sample);
+        }
+        let mut kb_pushed = None;
+        if let Some(kb) = target_kb
+            && self.last_keyboard != Some(kb)
+            && viberden_hos::push_hid_keyboard_sample(&mut self.hid_mirror, kb)
+        {
+            kb_pushed = Some(kb);
+        }
+        if npad_pushed.is_some() || kb_pushed.is_some() {
+            if write_shm(&self.hid_mirror).is_err() {
+                self.shm_write_errors = self.shm_write_errors.saturating_add(1);
+                return;
+            }
+            if let Some(sample) = npad_pushed {
+                self.last_npad = Some(sample);
+            }
+            if let Some(kb) = kb_pushed {
+                self.last_keyboard = Some(kb);
+            }
+        }
+        self.active_sources.xinput = xinput_sample.is_some();
+        self.active_sources.remote_npad = remote_npad.is_some();
+        self.active_sources.remote_kb = remote_kb.is_some();
+    }
+
     fn poll_and_apply(&mut self, host: &CliHostMemory, hid_paddr: GuestPAddr) {
         if let Some(client) = self.frame_client.as_mut() {
             let _ = client.poll_inputs();
@@ -2317,34 +2378,13 @@ impl LiveInputHub {
             .frame_client
             .as_ref()
             .and_then(crate::frame_stream::FrameStreamClient::latest_npad);
-        let merged_npad = match (xinput_sample, remote_npad) {
-            (Some(a), Some(b)) => Some(crate::gamepad::merge_hid_samples(a, b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let mut dirty = false;
-        if let Some(sample) = merged_npad
-            && self.last_npad != Some(sample)
-            && viberden_hos::push_hid_npad_sample(&mut self.hid_mirror, 0, sample, true)
-        {
-            self.last_npad = Some(sample);
-            dirty = true;
-        }
         let remote_kb = self
             .frame_client
             .as_ref()
             .and_then(crate::frame_stream::FrameStreamClient::latest_keyboard);
-        if let Some(kb) = remote_kb
-            && self.last_keyboard != Some(kb)
-            && viberden_hos::push_hid_keyboard_sample(&mut self.hid_mirror, kb)
-        {
-            self.last_keyboard = Some(kb);
-            dirty = true;
-        }
-        if dirty {
-            let _ = host.write_physical_bytes(hid_paddr, &self.hid_mirror, WriterId::HleService(0));
-        }
+        self.apply_polled_samples_with_writer(xinput_sample, remote_npad, remote_kb, |buf| {
+            host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+        });
     }
 
     #[expect(
@@ -14090,6 +14130,197 @@ mod tests {
             super::format_frame_stream_summary_line(&diag),
             "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
         );
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn live_input_hub_neutralizes_disconnected_sources_and_retries_shm_write_errors() {
+        let make_hub = || super::LiveInputHub {
+            gamepad: crate::gamepad::GamepadSelection::Off,
+            layout: crate::gamepad::GamepadLayout::Nintendo,
+            xinput: None,
+            frame_client: None,
+            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
+            last_npad: None,
+            last_keyboard: None,
+            active_sources: super::ActiveHidSources::default(),
+            frame_decode_errors: 0,
+            shm_write_errors: 0,
+            disconnect_logged: false,
+        };
+        let local_a = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::A,
+            left_x: 10_000,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let remote_b = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::B,
+            right_x: -15_000,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let kb_sample = viberden_hos::HidKeyboardSample {
+            modifier: 0x02,
+            keys: [1 << 4, 0, 0, 0],
+        };
+
+        // 1. Local XInput press -> disconnect -> neutral release; subsequent None does not write.
+        let mut hub = make_hub();
+        let mut writes = 0_u32;
+        hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| -> Result<(), ()> {
+            writes += 1;
+            Ok(())
+        });
+        assert_eq!(writes, 1);
+        assert_eq!(hub.last_npad, Some(local_a));
+        assert!(hub.active_sources.xinput);
+        hub.apply_polled_samples_with_writer(None, None, None, |_| -> Result<(), ()> {
+            writes += 1;
+            Ok(())
+        });
+        assert_eq!(writes, 2);
+        assert_eq!(hub.last_npad, Some(viberden_hos::HidInputSample::default()));
+        assert!(!hub.active_sources.xinput);
+        hub.apply_polled_samples_with_writer(None, None, None, |_| -> Result<(), ()> {
+            writes += 1;
+            Ok(())
+        });
+        assert_eq!(writes, 2);
+
+        // 2. Simultaneous local + remote -> disconnect remote preserves local; disconnect local preserves remote.
+        hub.apply_polled_samples_with_writer(
+            Some(local_a),
+            Some(remote_b),
+            None,
+            |_| -> Result<(), ()> { Ok(()) },
+        );
+        assert_eq!(
+            hub.last_npad,
+            Some(crate::gamepad::merge_hid_samples(local_a, remote_b))
+        );
+        hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| -> Result<(), ()> {
+            Ok(())
+        });
+        assert_eq!(hub.last_npad, Some(local_a));
+        assert!(hub.active_sources.xinput && !hub.active_sources.remote_npad);
+
+        hub.apply_polled_samples_with_writer(
+            Some(local_a),
+            Some(remote_b),
+            None,
+            |_| -> Result<(), ()> { Ok(()) },
+        );
+        hub.apply_polled_samples_with_writer(None, Some(remote_b), None, |_| -> Result<(), ()> {
+            Ok(())
+        });
+        assert_eq!(hub.last_npad, Some(remote_b));
+        assert!(!hub.active_sources.xinput && hub.active_sources.remote_npad);
+
+        // 3. SHM write failure increments shm_write_errors, leaves last_*/was_active unconfirmed, and succeeds on retry.
+        let mut retry_hub = make_hub();
+        retry_hub.apply_polled_samples_with_writer(
+            Some(local_a),
+            None,
+            Some(kb_sample),
+            |_| -> Result<(), ()> { Err(()) },
+        );
+        assert_eq!(retry_hub.shm_write_errors, 1);
+        assert_eq!(retry_hub.last_npad, None);
+        assert_eq!(retry_hub.last_keyboard, None);
+        assert!(!retry_hub.active_sources.xinput);
+        assert!(!retry_hub.active_sources.remote_kb);
+
+        retry_hub.apply_polled_samples_with_writer(
+            Some(local_a),
+            None,
+            Some(kb_sample),
+            |_| -> Result<(), ()> { Ok(()) },
+        );
+        assert_eq!(retry_hub.shm_write_errors, 1);
+        assert_eq!(retry_hub.last_npad, Some(local_a));
+        assert_eq!(retry_hub.last_keyboard, Some(kb_sample));
+        assert!(retry_hub.active_sources.xinput);
+        assert!(retry_hub.active_sources.remote_kb);
+    }
+
+    #[test]
+    fn live_input_hub_tcp_eof_neutralizes_npad_and_keyboard_while_wouldblock_preserves() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
+            vrin[0..4].copy_from_slice(b"VRIN");
+            vrin[4..12].copy_from_slice(&viberden_hos::npad_button::X.to_le_bytes());
+            let mut vrkb = [0_u8; crate::frame_stream::VRKB_PACKET_SIZE];
+            vrkb[0..4].copy_from_slice(b"VRKB");
+            vrkb[4..12].copy_from_slice(&0x04_u64.to_le_bytes());
+            vrkb[12..20].copy_from_slice(&(1_u64 << 8).to_le_bytes());
+            sock.write_all(&vrin).unwrap();
+            sock.write_all(&vrkb).unwrap();
+            let _ = close_rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(sock);
+        });
+        let log_args = crate::args::RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Off),
+            frame_tcp: Some(addr),
+            ..crate::args::RunLogArgs::default()
+        };
+        let mut tcp_hub = super::LiveInputHub::open(&log_args).unwrap().unwrap();
+        let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let hid_paddr = viberden_types::GuestPAddr::new(0x10_0000);
+        host.write_physical_bytes(
+            hid_paddr,
+            &viberden_hos::services::encode_hid_shared_memory(),
+            WriterId::HleService(0),
+        )
+        .unwrap();
+        for _ in 0..50 {
+            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
+            if tcp_hub.last_npad.is_some() && tcp_hub.last_keyboard.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            tcp_hub.last_npad.unwrap().buttons,
+            viberden_hos::npad_button::X
+        );
+        assert_eq!(tcp_hub.last_keyboard.unwrap().keys[0], 1_u64 << 8);
+        // WouldBlock poll preserves active remote input.
+        tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
+        assert_eq!(
+            tcp_hub.last_npad.unwrap().buttons,
+            viberden_hos::npad_button::X
+        );
+        assert_eq!(tcp_hub.take_unlogged_disconnect_reason(), None);
+
+        // Peer EOF neutralizes both npad and keyboard in guest SHM and reports disconnect once.
+        let _ = close_tx.send(());
+        srv.join().unwrap();
+        for _ in 0..50 {
+            tcp_hub.poll_and_apply(host.as_ref(), hid_paddr);
+            if tcp_hub.last_npad == Some(viberden_hos::HidInputSample::default())
+                && tcp_hub.last_keyboard == Some(viberden_hos::HidKeyboardSample::default())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            tcp_hub.last_npad,
+            Some(viberden_hos::HidInputSample::default())
+        );
+        assert_eq!(
+            tcp_hub.last_keyboard,
+            Some(viberden_hos::HidKeyboardSample::default())
+        );
+        assert!(tcp_hub.take_unlogged_disconnect_reason().is_some());
+        assert_eq!(tcp_hub.take_unlogged_disconnect_reason(), None);
+        assert_eq!(tcp_hub.frame_stream_diagnostics().disconnect_events, 1);
         teardown_host_memory(&host).unwrap();
     }
 }

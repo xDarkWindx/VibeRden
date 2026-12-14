@@ -1,7 +1,8 @@
 //! Windows `XInput` Xbox-to-Switch-Pro-Controller input poller and pure cross-platform mapper.
 //!
 //! Dynamically loads `xinput1_4.dll` -> `xinput1_3.dll` -> `xinput9_1_0.dll` via `kernel32`
-//! (`LoadLibraryW`/`GetProcAddress`/`FreeLibrary`) with zero external crate dependencies.
+//! (`LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`/`GetProcAddress`/`FreeLibrary`) with
+//! zero external crate dependencies.
 
 use viberden_hos::{HidInputSample, npad_button};
 
@@ -234,6 +235,7 @@ mod win_xinput {
     pub(super) type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
     const ERROR_SUCCESS: u32 = 0;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     #[repr(C)]
     #[derive(Default)]
@@ -244,7 +246,7 @@ mod win_xinput {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> HModule;
+        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: HModule, dw_flags: u32) -> HModule;
         fn GetProcAddress(h_module: HModule, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: HModule) -> i32;
     }
@@ -303,15 +305,22 @@ mod win_xinput {
             ],
         ];
         for dll in CANDIDATES {
-            // SAFETY: `dll` is a static NUL-terminated UTF-16 string; returns NULL on failure.
-            let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+            // SAFETY: `dll` is a static NUL-terminated UTF-16 string, `h_file` is NULL as required,
+            // and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup to System32; returns NULL on failure.
+            let module = unsafe {
+                LoadLibraryExW(
+                    dll.as_ptr(),
+                    core::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if module.is_null() {
                 continue;
             }
             // SAFETY: `module` is a valid HMODULE and symbol name is static NUL-terminated ASCII.
             let sym = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
             if sym.is_null() {
-                // SAFETY: `module` was returned non-null by `LoadLibraryW` and is not reused.
+                // SAFETY: `module` was returned non-null by `LoadLibraryExW` and is not reused.
                 let _ = unsafe { FreeLibrary(module) };
                 continue;
             }
@@ -333,7 +342,7 @@ mod win_xinput {
         if module.is_null() {
             return false;
         }
-        // SAFETY: `module` was obtained non-null from `LoadLibraryW` and is freed once on drop.
+        // SAFETY: `module` was obtained non-null from `LoadLibraryExW` and is freed once on drop.
         unsafe { FreeLibrary(module) != 0 }
     }
 }
@@ -353,7 +362,7 @@ pub(crate) struct XInputPoller {
     unsafe_code,
     reason = "HModule and XInputGetState function pointer are process-wide thread-safe handles"
 )]
-// SAFETY: `HModule` from `LoadLibraryW` and `XInputGetState` are process-wide thread-safe handles.
+// SAFETY: `HModule` from `LoadLibraryExW` and `XInputGetState` are process-wide thread-safe handles.
 unsafe impl Send for XInputPoller {}
 
 impl XInputPoller {

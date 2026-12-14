@@ -197,25 +197,47 @@ pub(crate) fn merge_hid_samples(a: HidInputSample, b: HidInputSample) -> HidInpu
     }
 }
 
+/// Pure cross-platform slot selection helper dispatching `selection` against `read_slot`.
+#[must_use]
+pub(crate) fn poll_with_reader(
+    selection: GamepadSelection,
+    layout: GamepadLayout,
+    mut read_slot: impl FnMut(u8) -> Option<RawXInputGamepad>,
+) -> Option<HidInputSample> {
+    match selection {
+        GamepadSelection::Slot(slot) if slot < XINPUT_MAX_SLOTS => {
+            read_slot(slot).map(|raw| map_xinput_to_pro_controller(raw, layout))
+        }
+        GamepadSelection::Off | GamepadSelection::Slot(_) => None,
+        GamepadSelection::Auto => {
+            for slot in 0..XINPUT_MAX_SLOTS {
+                if let Some(raw) = read_slot(slot) {
+                    return Some(map_xinput_to_pro_controller(raw, layout));
+                }
+            }
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 #[expect(
     unsafe_code,
     reason = "isolated Layer 2 Win32 dynamic loader for xinput1_4/1_3/9_1_0 via kernel32"
 )]
-mod platform {
+mod win_xinput {
     use core::ffi::c_void;
 
-    use super::{GamepadLayout, GamepadSelection, RawXInputGamepad, XINPUT_MAX_SLOTS};
-    use viberden_hos::HidInputSample;
+    use super::RawXInputGamepad;
 
-    type HModule = *mut c_void;
-    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+    pub(super) type HModule = *mut c_void;
+    pub(super) type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
     const ERROR_SUCCESS: u32 = 0;
 
     #[repr(C)]
     #[derive(Default)]
-    struct XInputState {
+    pub(super) struct XInputState {
         packet_number: u32,
         gamepad: RawXInputGamepad,
     }
@@ -227,155 +249,148 @@ mod platform {
         fn FreeLibrary(h_lib_module: HModule) -> i32;
     }
 
-    pub(crate) struct XInputPoller {
-        module: HModule,
-        get_state: XInputGetStateFn,
+    pub(super) fn load_dll() -> Option<(HModule, XInputGetStateFn)> {
+        const CANDIDATES: [&[u16]; 3] = [
+            &[
+                b'x' as u16,
+                b'i' as u16,
+                b'n' as u16,
+                b'p' as u16,
+                b'u' as u16,
+                b't' as u16,
+                b'1' as u16,
+                b'_' as u16,
+                b'4' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ],
+            &[
+                b'x' as u16,
+                b'i' as u16,
+                b'n' as u16,
+                b'p' as u16,
+                b'u' as u16,
+                b't' as u16,
+                b'1' as u16,
+                b'_' as u16,
+                b'3' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ],
+            &[
+                b'x' as u16,
+                b'i' as u16,
+                b'n' as u16,
+                b'p' as u16,
+                b'u' as u16,
+                b't' as u16,
+                b'9' as u16,
+                b'_' as u16,
+                b'1' as u16,
+                b'_' as u16,
+                b'0' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ],
+        ];
+        for dll in CANDIDATES {
+            // SAFETY: `dll` is a static NUL-terminated UTF-16 string; returns NULL on failure.
+            let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+            if module.is_null() {
+                continue;
+            }
+            // SAFETY: `module` is a valid HMODULE and symbol name is static NUL-terminated ASCII.
+            let sym = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
+            if sym.is_null() {
+                // SAFETY: `module` was returned non-null by `LoadLibraryW` and is not reused.
+                let _ = unsafe { FreeLibrary(module) };
+                continue;
+            }
+            // SAFETY: `XInputGetState` has the documented Win32 ABI `extern "system" fn(u32, *mut XInputState) -> u32`.
+            let get_state: XInputGetStateFn = unsafe { core::mem::transmute(sym) };
+            return Some((module, get_state));
+        }
+        None
     }
 
-    // SAFETY: `HModule` from `LoadLibraryW` and `XInputGetState` are process-wide thread-safe handles.
-    unsafe impl Send for XInputPoller {}
+    pub(super) fn read_slot(get_state: XInputGetStateFn, slot: u8) -> Option<RawXInputGamepad> {
+        let mut state = XInputState::default();
+        // SAFETY: `get_state` is valid for the lifetime of its loaded module; `&mut state` is valid.
+        let rc = unsafe { get_state(u32::from(slot), &raw mut state) };
+        (rc == ERROR_SUCCESS).then_some(state.gamepad)
+    }
 
-    impl XInputPoller {
-        pub(crate) fn open() -> Option<Self> {
-            const CANDIDATES: [&[u16]; 3] = [
-                &[
-                    b'x' as u16,
-                    b'i' as u16,
-                    b'n' as u16,
-                    b'p' as u16,
-                    b'u' as u16,
-                    b't' as u16,
-                    b'1' as u16,
-                    b'_' as u16,
-                    b'4' as u16,
-                    b'.' as u16,
-                    b'd' as u16,
-                    b'l' as u16,
-                    b'l' as u16,
-                    0,
-                ],
-                &[
-                    b'x' as u16,
-                    b'i' as u16,
-                    b'n' as u16,
-                    b'p' as u16,
-                    b'u' as u16,
-                    b't' as u16,
-                    b'1' as u16,
-                    b'_' as u16,
-                    b'3' as u16,
-                    b'.' as u16,
-                    b'd' as u16,
-                    b'l' as u16,
-                    b'l' as u16,
-                    0,
-                ],
-                &[
-                    b'x' as u16,
-                    b'i' as u16,
-                    b'n' as u16,
-                    b'p' as u16,
-                    b'u' as u16,
-                    b't' as u16,
-                    b'9' as u16,
-                    b'_' as u16,
-                    b'1' as u16,
-                    b'_' as u16,
-                    b'0' as u16,
-                    b'.' as u16,
-                    b'd' as u16,
-                    b'l' as u16,
-                    b'l' as u16,
-                    0,
-                ],
-            ];
-            for dll in CANDIDATES {
-                // SAFETY: `dll` is a static NUL-terminated UTF-16 string; returns NULL on failure.
-                let module = unsafe { LoadLibraryW(dll.as_ptr()) };
-                if module.is_null() {
-                    continue;
-                }
-                // SAFETY: `module` is a valid HMODULE and symbol name is static NUL-terminated ASCII.
-                let sym =
-                    unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast::<u8>()) };
-                if sym.is_null() {
-                    // SAFETY: `module` was returned non-null by `LoadLibraryW` and is not reused.
-                    let _ = unsafe { FreeLibrary(module) };
-                    continue;
-                }
-                // SAFETY: `XInputGetState` has the documented Win32 ABI `extern "system" fn(u32, *mut XInputState) -> u32`.
-                let get_state: XInputGetStateFn = unsafe { core::mem::transmute(sym) };
-                return Some(Self { module, get_state });
-            }
+    pub(super) fn free_dll(module: HModule) {
+        // SAFETY: `module` was obtained non-null from `LoadLibraryW` and is freed once on drop.
+        let _ = unsafe { FreeLibrary(module) };
+    }
+}
+
+/// Live `XInput` poller (dynamically loads `xinput*.dll` on Windows; no-op elsewhere).
+pub(crate) struct XInputPoller {
+    #[cfg(windows)]
+    module: win_xinput::HModule,
+    #[cfg(windows)]
+    get_state: win_xinput::XInputGetStateFn,
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "HModule and XInputGetState function pointer are process-wide thread-safe handles"
+)]
+// SAFETY: `HModule` from `LoadLibraryW` and `XInputGetState` are process-wide thread-safe handles.
+unsafe impl Send for XInputPoller {}
+
+impl XInputPoller {
+    /// Opens the first available `XInput` DLL on Windows; returns `None` on non-Windows.
+    pub(crate) fn open() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let (module, get_state) = win_xinput::load_dll()?;
+            Some(Self { module, get_state })
+        }
+        #[cfg(not(windows))]
+        {
             None
         }
+    }
 
-        pub(crate) fn poll(
-            &self,
-            selection: GamepadSelection,
-            layout: GamepadLayout,
-        ) -> Option<HidInputSample> {
-            match selection {
-                GamepadSelection::Slot(slot) if slot < XINPUT_MAX_SLOTS => {
-                    self.poll_slot(slot, layout)
-                }
-                GamepadSelection::Off | GamepadSelection::Slot(_) => None,
-                GamepadSelection::Auto => {
-                    for slot in 0..XINPUT_MAX_SLOTS {
-                        if let Some(sample) = self.poll_slot(slot, layout) {
-                            return Some(sample);
-                        }
-                    }
-                    None
-                }
+    /// Polls the configured controller slot(s) and maps onto a Switch Pro Controller sample.
+    pub(crate) fn poll(
+        &self,
+        selection: GamepadSelection,
+        layout: GamepadLayout,
+    ) -> Option<HidInputSample> {
+        poll_with_reader(selection, layout, |slot| {
+            #[cfg(windows)]
+            {
+                win_xinput::read_slot(self.get_state, slot)
             }
-        }
-
-        fn poll_slot(&self, slot: u8, layout: GamepadLayout) -> Option<HidInputSample> {
-            let mut state = XInputState::default();
-            // SAFETY: `self.get_state` is valid for the lifetime of `self.module`; `&mut state` is a valid `XInputState`.
-            let rc = unsafe { (self.get_state)(u32::from(slot), &raw mut state) };
-            if rc == ERROR_SUCCESS {
-                Some(super::map_xinput_to_pro_controller(state.gamepad, layout))
-            } else {
+            #[cfg(not(windows))]
+            {
+                let _ = slot;
                 None
             }
-        }
-    }
-
-    impl Drop for XInputPoller {
-        fn drop(&mut self) {
-            if !self.module.is_null() {
-                // SAFETY: `self.module` was obtained from `LoadLibraryW` and is freed exactly once on drop.
-                let _ = unsafe { FreeLibrary(self.module) };
-            }
-        }
+        })
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use super::{GamepadLayout, GamepadSelection};
-    use viberden_hos::HidInputSample;
-
-    pub(crate) struct XInputPoller;
-
-    impl XInputPoller {
-        pub(crate) const fn open() -> Option<Self> {
-            None
-        }
-
-        pub(crate) const fn poll(
-            &self,
-            _selection: GamepadSelection,
-            _layout: GamepadLayout,
-        ) -> Option<HidInputSample> {
-            None
-        }
+#[cfg(windows)]
+impl Drop for XInputPoller {
+    fn drop(&mut self) {
+        win_xinput::free_dll(self.module);
     }
 }
-
-pub(crate) use platform::XInputPoller;
 
 #[cfg(test)]
 mod tests {
@@ -482,7 +497,7 @@ mod tests {
             right_y: 5_000,
         };
         let b = HidInputSample {
-            buttons: npad_button::PLUS,
+            buttons: npad_button::A | npad_button::PLUS,
             left_x: -20_000,
             left_y: 12_000,
             right_x: 15_000,
@@ -494,5 +509,62 @@ mod tests {
         assert_eq!(merged.left_y, -25_000);
         assert_eq!(merged.right_x, 15_000);
         assert_eq!(merged.right_y, 5_000);
+
+        let reader = |slot: u8| {
+            (slot == 2).then_some(RawXInputGamepad {
+                buttons: 0x2000, // Xbox B -> Switch A in Nintendo layout
+                ..RawXInputGamepad::default()
+            })
+        };
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Off, GamepadLayout::Nintendo, reader),
+            None
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Slot(4), GamepadLayout::Nintendo, reader),
+            None
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Slot(1), GamepadLayout::Nintendo, reader),
+            None
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Slot(2), GamepadLayout::Nintendo, reader)
+                .unwrap()
+                .buttons,
+            npad_button::A
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Auto, GamepadLayout::Nintendo, reader)
+                .unwrap()
+                .buttons,
+            npad_button::A
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Slot(3), GamepadLayout::Nintendo, |s| {
+                (s == 3).then_some(RawXInputGamepad {
+                    buttons: 0x0010,
+                    ..RawXInputGamepad::default()
+                })
+            })
+            .unwrap()
+            .buttons,
+            npad_button::PLUS
+        );
+
+        #[cfg(windows)]
+        {
+            let poller = XInputPoller::open().expect("Windows ships xinput1_4.dll");
+            assert_eq!(
+                poller.poll(GamepadSelection::Off, GamepadLayout::Nintendo),
+                None
+            );
+            assert_eq!(
+                poller.poll(GamepadSelection::Slot(4), GamepadLayout::Nintendo),
+                None
+            );
+            // Calling live poll(Auto) exercises Win32 XInputGetState cleanly regardless of attached pad.
+            let _ = poller.poll(GamepadSelection::Auto, GamepadLayout::Nintendo);
+        }
     }
 }

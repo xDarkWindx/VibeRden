@@ -75,53 +75,53 @@ pub const HID_NPAD_PRO_BUTTON_COLOR: u32 = 0xFFE6_E6E6;
 /// Horizon OS `nn::hid::NpadButton` bit masks (`hid_types.h`).
 pub mod npad_button {
     /// A button (`1 << 0`).
-    pub const A: u64 = 1 << 0;
+    pub const A: u64 = 0x0000_0001;
     /// B button (`1 << 1`).
-    pub const B: u64 = 1 << 1;
+    pub const B: u64 = 0x0000_0002;
     /// X button (`1 << 2`).
-    pub const X: u64 = 1 << 2;
+    pub const X: u64 = 0x0000_0004;
     /// Y button (`1 << 3`).
-    pub const Y: u64 = 1 << 3;
+    pub const Y: u64 = 0x0000_0008;
     /// Left stick click (`1 << 4`).
-    pub const STICK_L: u64 = 1 << 4;
+    pub const STICK_L: u64 = 0x0000_0010;
     /// Right stick click (`1 << 5`).
-    pub const STICK_R: u64 = 1 << 5;
+    pub const STICK_R: u64 = 0x0000_0020;
     /// L shoulder button (`1 << 6`).
-    pub const L: u64 = 1 << 6;
+    pub const L: u64 = 0x0000_0040;
     /// R shoulder button (`1 << 7`).
-    pub const R: u64 = 1 << 7;
+    pub const R: u64 = 0x0000_0080;
     /// ZL trigger button (`1 << 8`).
-    pub const ZL: u64 = 1 << 8;
+    pub const ZL: u64 = 0x0000_0100;
     /// ZR trigger button (`1 << 9`).
-    pub const ZR: u64 = 1 << 9;
+    pub const ZR: u64 = 0x0000_0200;
     /// Plus (`+`) button (`1 << 10`).
-    pub const PLUS: u64 = 1 << 10;
+    pub const PLUS: u64 = 0x0000_0400;
     /// Minus (`-`) button (`1 << 11`).
-    pub const MINUS: u64 = 1 << 11;
+    pub const MINUS: u64 = 0x0000_0800;
     /// D-Pad Left (`1 << 12`).
-    pub const LEFT: u64 = 1 << 12;
+    pub const LEFT: u64 = 0x0000_1000;
     /// D-Pad Up (`1 << 13`).
-    pub const UP: u64 = 1 << 13;
+    pub const UP: u64 = 0x0000_2000;
     /// D-Pad Right (`1 << 14`).
-    pub const RIGHT: u64 = 1 << 14;
+    pub const RIGHT: u64 = 0x0000_4000;
     /// D-Pad Down (`1 << 15`).
-    pub const DOWN: u64 = 1 << 15;
+    pub const DOWN: u64 = 0x0000_8000;
     /// Left stick virtual Left (`1 << 16`).
-    pub const STICK_L_LEFT: u64 = 1 << 16;
+    pub const STICK_L_LEFT: u64 = 0x0001_0000;
     /// Left stick virtual Up (`1 << 17`).
-    pub const STICK_L_UP: u64 = 1 << 17;
+    pub const STICK_L_UP: u64 = 0x0002_0000;
     /// Left stick virtual Right (`1 << 18`).
-    pub const STICK_L_RIGHT: u64 = 1 << 18;
+    pub const STICK_L_RIGHT: u64 = 0x0004_0000;
     /// Left stick virtual Down (`1 << 19`).
-    pub const STICK_L_DOWN: u64 = 1 << 19;
+    pub const STICK_L_DOWN: u64 = 0x0008_0000;
     /// Right stick virtual Left (`1 << 20`).
-    pub const STICK_R_LEFT: u64 = 1 << 20;
+    pub const STICK_R_LEFT: u64 = 0x0010_0000;
     /// Right stick virtual Up (`1 << 21`).
-    pub const STICK_R_UP: u64 = 1 << 21;
+    pub const STICK_R_UP: u64 = 0x0020_0000;
     /// Right stick virtual Right (`1 << 22`).
-    pub const STICK_R_RIGHT: u64 = 1 << 22;
+    pub const STICK_R_RIGHT: u64 = 0x0040_0000;
     /// Right stick virtual Down (`1 << 23`).
-    pub const STICK_R_DOWN: u64 = 1 << 23;
+    pub const STICK_R_DOWN: u64 = 0x0080_0000;
 }
 
 /// Controller input sample written into Horizon OS `NPadGenericState` LIFO rings.
@@ -142,7 +142,7 @@ pub struct HidInputSample {
 impl HidInputSample {
     /// Clamps all 4 analog stick axes to Horizon's valid `-32767..=32767` range.
     #[must_use]
-    pub const fn clamped_sticks(&self) -> (i32, i32, i32, i32) {
+    pub fn clamped_sticks(&self) -> (i32, i32, i32, i32) {
         (
             clamp_stick(self.left_x),
             clamp_stick(self.left_y),
@@ -154,7 +154,7 @@ impl HidInputSample {
     /// Returns `self.buttons` combined with digital stick pseudo-buttons (`StickL*`/`StickR*`)
     /// derived automatically at `±16384`.
     #[must_use]
-    pub const fn effective_buttons(&self) -> u64 {
+    pub fn effective_buttons(&self) -> u64 {
         let (lx, ly, rx, ry) = self.clamped_sticks();
         let mut bits = self.buttons;
         if lx <= -HID_NPAD_STICK_DIGITAL_THRESHOLD {
@@ -194,14 +194,8 @@ pub struct HidKeyboardSample {
     pub keys: [u64; 4],
 }
 
-const fn clamp_stick(v: i32) -> i32 {
-    if v > HID_NPAD_STICK_AXIS_MAX {
-        HID_NPAD_STICK_AXIS_MAX
-    } else if v < -HID_NPAD_STICK_AXIS_MAX {
-        -HID_NPAD_STICK_AXIS_MAX
-    } else {
-        v
-    }
+fn clamp_stick(v: i32) -> i32 {
+    v.clamp(-HID_NPAD_STICK_AXIS_MAX, HID_NPAD_STICK_AXIS_MAX)
 }
 
 /// Allocates and initializes a deterministic `0x40000`-byte Horizon OS HID shared memory image
@@ -739,24 +733,41 @@ impl HidServer {
         }
     }
 
+    fn handle_activation_cmd(&mut self, cmd_id: u32) -> Option<IpcResponse> {
+        match cmd_id {
+            1 => {
+                self.active_devices_mask |= 0x01;
+                Some(IpcResponse::ok())
+            }
+            21 => {
+                self.active_devices_mask |= 0x02;
+                Some(IpcResponse::ok())
+            }
+            31 => {
+                self.active_devices_mask |= 0x04;
+                Some(IpcResponse::ok())
+            }
+            102 | 103 | 109 | 122 | 123 | 124 => {
+                self.active_devices_mask |= 0x08;
+                Some(IpcResponse::ok())
+            }
+            104 | 107 => {
+                self.active_devices_mask &= !0x08;
+                Some(IpcResponse::ok())
+            }
+            _ => None,
+        }
+    }
+
     fn handle_npad_config(
         &mut self,
         ctx: &mut IpcContext<'_>,
         req: &IpcRequest<'_>,
     ) -> IpcResponse {
+        if let Some(resp) = self.handle_activation_cmd(req.cmd_id) {
+            return resp;
+        }
         match req.cmd_id {
-            1 => {
-                self.active_devices_mask |= 1 << 0;
-                IpcResponse::ok()
-            }
-            21 => {
-                self.active_devices_mask |= 1 << 1;
-                IpcResponse::ok()
-            }
-            31 => {
-                self.active_devices_mask |= 1 << 2;
-                IpcResponse::ok()
-            }
             100 => {
                 let Some(style_set) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -765,14 +776,6 @@ impl HidServer {
                 IpcResponse::ok()
             }
             101 => IpcResponse::ok_raw(self.supported_npad_style_set.to_le_bytes().to_vec()),
-            102 | 103 | 109 | 122 | 123 | 124 => {
-                self.active_devices_mask |= 1 << 3;
-                IpcResponse::ok()
-            }
-            104 | 107 => {
-                self.active_devices_mask &= !(1 << 3);
-                IpcResponse::ok()
-            }
             106 => self.handle_acquire_npad_style_update_event(ctx),
             108 => {
                 let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
@@ -1580,6 +1583,24 @@ mod tests {
             ),
             HID_NPAD_BATTERY_FULL
         );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 4
+                    ..p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            HID_NPAD_BATTERY_FULL
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 8
+                    ..p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 12]
+                    .try_into()
+                    .unwrap()
+            ),
+            HID_NPAD_BATTERY_FULL
+        );
         assert_eq!(shm[p1 + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 12);
     }
 
@@ -1707,6 +1728,12 @@ mod tests {
             &mut [0u8; 16],
             HidKeyboardSample::default()
         ));
+        let mut exact_kb_buf = vec![0u8; HID_KEYBOARD_SHM_OFFSET + HID_KEYBOARD_LIFO_SIZE];
+        init_keyboard_shared_memory(&mut exact_kb_buf);
+        assert!(push_hid_keyboard_sample(
+            &mut exact_kb_buf,
+            HidKeyboardSample::default()
+        ));
         let kb = HidKeyboardSample {
             modifier: 0x02,
             keys: [1 << 4, 0, 0, 1 << 63],
@@ -1826,11 +1853,61 @@ mod tests {
         );
         assert_eq!(ev1.result, ResultCode::SUCCESS);
         assert_eq!(ev2.result, ResultCode::SUCCESS);
-        assert_eq!(
-            kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap(),
-            kernel.handle_table().resolve(ev2.copy_handles[0]).unwrap()
+        let obj1 = match kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap() {
+            ResolvedHandle::Object(o) => o,
+            other => panic!("expected event, got {other:?}"),
+        };
+        let obj2 = match kernel.handle_table().resolve(ev2.copy_handles[0]).unwrap() {
+            ResolvedHandle::Object(o) => o,
+            other => panic!("expected event, got {other:?}"),
+        };
+        assert_eq!(obj1, obj2);
+        let _ = kernel.dispatch_svc(
+            caller,
+            crate::svc::SvcRequest::CloseHandle {
+                handle: ev1.copy_handles[0],
+            },
+            None,
+        );
+        let _ = kernel.dispatch_svc(
+            caller,
+            crate::svc::SvcRequest::CloseHandle {
+                handle: ev2.copy_handles[0],
+            },
+            None,
         );
         router.reclaim_session(&mut kernel, hid_sess);
+        assert!(kernel.objects().get(obj1).is_err());
+
+        // Direct unit check on HidServer active_devices_mask transitions.
+        let mut srv = HidServer::new();
+        assert_eq!(srv.active_devices_mask, 0);
+        assert_eq!(
+            srv.handle_activation_cmd(1).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.active_devices_mask, 0b0001);
+        assert_eq!(
+            srv.handle_activation_cmd(21).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.active_devices_mask, 0b0011);
+        assert_eq!(
+            srv.handle_activation_cmd(31).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.active_devices_mask, 0b0111);
+        assert_eq!(
+            srv.handle_activation_cmd(103).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.active_devices_mask, 0b1111);
+        assert_eq!(
+            srv.handle_activation_cmd(104).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.active_devices_mask, 0b0111);
+        assert!(srv.handle_activation_cmd(999).is_none());
     }
 
     #[test]

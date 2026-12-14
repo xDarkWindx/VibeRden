@@ -16,7 +16,7 @@ use crate::ipc::{
 use crate::result::ResultCode;
 
 /// Horizon OS `nifm` result code: no internet connection (`module = 110, desc = 300`).
-pub const NIFM_NO_INTERNET_CONNECTION: ResultCode = ResultCode::from_raw((0x12C << 9) | 0x006E);
+pub const NIFM_NO_INTERNET_CONNECTION: ResultCode = ResultCode::from_raw(0x0002_586E);
 
 /// Deterministic non-zero `nn::nifm::ClientId` returned by `IGeneralService::GetClientId`.
 pub const NIFM_DEFAULT_CLIENT_ID: u64 = 1;
@@ -488,6 +488,21 @@ mod tests {
         let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "nifm:u");
         let mut mem = MockGuestMem::new();
 
+        assert_eq!(NIFM_NO_INTERNET_CONNECTION.module(), 110);
+        assert_eq!(NIFM_NO_INTERNET_CONNECTION.description(), 300);
+        let static_srv = NifmStaticService::new("nifm:u", Arc::clone(&state));
+        assert_eq!(static_srv.service_name(), "nifm:u");
+        assert_eq!(static_srv.interface_name(), "nifm::IStaticService");
+        assert_eq!(static_srv.command_table().len(), NIFM_STATIC_COMMANDS.len());
+        let gen_srv = NifmGeneralService::new("nifm:u", Arc::clone(&state));
+        assert_eq!(gen_srv.service_name(), "nifm:u");
+        assert_eq!(gen_srv.interface_name(), "nifm::IGeneralService");
+        assert_eq!(gen_srv.command_table().len(), NIFM_GENERAL_COMMANDS.len());
+        let req_srv = NifmRequest::new("nifm:u");
+        assert_eq!(req_srv.service_name(), "nifm:u");
+        assert_eq!(req_srv.interface_name(), "nifm::IRequest");
+        assert_eq!(req_srv.command_table().len(), NIFM_REQUEST_COMMANDS.len());
+
         // Unknown root cmd fails closed.
         assert_eq!(
             send_cmif(
@@ -559,6 +574,7 @@ mod tests {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().unwrap();
         let state = Arc::new(Mutex::new(NifmState::new()));
+        let state_check = Arc::clone(&state);
         router
             .registry_mut()
             .register("nifm:u", move || {
@@ -599,11 +615,20 @@ mod tests {
         assert_eq!(call_gen(20, &[]).raw_out[0], 0);
         assert_eq!(call_gen(19, &[1_u8]).result, ResultCode::SUCCESS);
         assert_eq!(call_gen(20, &[]).raw_out[0], 1);
-        assert_eq!(&call_gen(18, &[]).raw_out[..3], &[0, 0, 0]);
-        assert_eq!(call_gen(21, &[]).raw_out[0], 0);
-        assert_eq!(call_gen(22, &[]).raw_out[0], 0);
+        let st18 = call_gen(18, &[]);
+        assert_eq!(st18.result, ResultCode::SUCCESS);
+        assert_eq!(&st18.raw_out[..3], &[0, 0, 0]);
+        let r21 = call_gen(21, &[]);
+        assert_eq!(r21.result, ResultCode::SUCCESS);
+        assert_eq!(r21.raw_out[0], 0);
+        let r22 = call_gen(22, &[]);
+        assert_eq!(r22.result, ResultCode::SUCCESS);
+        assert_eq!(r22.raw_out[0], 0);
         assert_eq!(call_gen(33, &[]).result, ResultCode::SUCCESS);
         assert_eq!(call_gen(34, &[1_u8]).result, ResultCode::SUCCESS);
+        assert!(state_check.lock().unwrap().background_request_enabled);
+        assert_eq!(call_gen(34, &[0_u8]).result, ResultCode::SUCCESS);
+        assert!(!state_check.lock().unwrap().background_request_enabled);
         assert_eq!(call_gen(99, &[]).result, ResultCode::KERNEL_NOT_IMPLEMENTED);
     }
 
@@ -727,7 +752,31 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
         );
         assert_eq!(u32::from_le_bytes(st2.raw_out[..4].try_into().unwrap()), 1);
+        let crate::handle_table::ResolvedHandle::Object(ev_obj1) =
+            kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap()
+        else {
+            panic!("expected event1");
+        };
+        let crate::handle_table::ResolvedHandle::Object(ev_obj2) =
+            kernel.handle_table().resolve(ev1.copy_handles[1]).unwrap()
+        else {
+            panic!("expected event2");
+        };
+        for h in [
+            ev1.copy_handles[0],
+            ev1.copy_handles[1],
+            ev2.copy_handles[0],
+            ev2.copy_handles[1],
+        ] {
+            let _ = kernel.dispatch_svc(
+                caller,
+                crate::svc::SvcRequest::CloseHandle { handle: h },
+                None,
+            );
+        }
         router.reclaim_session(&mut kernel, req_sess);
+        assert!(kernel.objects().get(ev_obj1).is_err());
+        assert!(kernel.objects().get(ev_obj2).is_err());
     }
 
     #[test]

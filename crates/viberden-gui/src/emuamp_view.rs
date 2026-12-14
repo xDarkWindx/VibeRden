@@ -477,8 +477,9 @@ fn render_screen_panel(
     }
 
     let total_w = child_ui.available_width();
-    let preview_w = (total_w * 0.30).clamp(250.0, 360.0);
-    let list_w = (total_w - preview_w - 8.0).max(200.0);
+    let gap = 8.0_f32;
+    let preview_w = (total_w * 0.30).clamp(240.0, 340.0);
+    let list_w = (total_w - preview_w - gap).max(200.0);
     let title_font = assets.font_id(lib_res.style.font.as_deref(), 15.0);
     let meta_font = assets.font_id(lib_res.style.font.as_deref(), 13.0);
     let hero_font = assets.font_id(lib_res.style.font.as_deref(), 19.0);
@@ -490,6 +491,7 @@ fn render_screen_panel(
         .filter(|(_, g)| needle.is_empty() || g.title.to_lowercase().contains(&needle))
         .collect();
 
+    child_ui.spacing_mut().item_spacing.x = 0.0;
     child_ui.horizontal_top(|ui| {
         render_emuamp_playlist(
             ui,
@@ -502,7 +504,7 @@ fn render_screen_panel(
             &meta_font,
             actions,
         );
-        ui.add_space(8.0);
+        ui.add_space(gap);
         render_emuamp_preview(
             ui,
             preview_w,
@@ -578,85 +580,102 @@ fn render_emuamp_playlist(
     meta_font: &FontId,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
-    ui.allocate_ui(Vec2::new(list_w, ui.available_height()), |ui| {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(search)
-                    .hint_text("Filtrar playlist (.nro / ExeFS)...")
-                    .desired_width((list_w - 150.0).max(120.0)),
-            );
-            if ui.button("+ Pasta").clicked() {
-                actions.push(EmuAmpCommand::AddFolder);
-            }
-            if ui.button("+ NRO").clicked() {
-                actions.push(EmuAmpCommand::OpenFile);
-            }
-        });
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if filtered.is_empty() {
-                ui.add_space(24.0);
-                ui.label(
-                    RichText::new(
-                        "Playlist vazia — clique em LOAD ou + Pasta para adicionar jogos.",
-                    )
-                    .font(title_font.clone())
-                    .color(palette.muted),
+    ui.allocate_ui_with_layout(
+        Vec2::new(list_w, ui.available_height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(list_w);
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(search)
+                        .hint_text("Filtrar playlist (.nro / ExeFS)...")
+                        .desired_width((list_w - 132.0).max(100.0)),
                 );
-            }
-            for (row_num, &(idx, game)) in filtered.iter().enumerate() {
-                let is_sel = *selected_idx == Some(idx);
-                let row_bg = if is_sel {
-                    palette.accent
-                } else if row_num % 2 == 1 {
-                    palette.alt
-                } else {
-                    palette.bg
-                };
-                let resp = egui::Frame::NONE
-                    .fill(row_bg)
-                    .stroke(if is_sel {
-                        Stroke::new(1.0_f32, palette.focus)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .inner_margin(Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let num = row_num.saturating_add(1);
-                            ui.label(
-                                RichText::new(format!("{num:02}. {}", game.title))
-                                    .font(title_font.clone())
-                                    .color(palette.text),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  [{}]",
-                                            format_size(game.size_bytes),
-                                            game.kind.label()
-                                        ))
-                                        .font(meta_font.clone())
-                                        .color(palette.muted),
+                if ui.button("+ Pasta").clicked() {
+                    actions.push(EmuAmpCommand::AddFolder);
+                }
+                if ui.button("+ NRO").clicked() {
+                    actions.push(EmuAmpCommand::OpenFile);
+                }
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("emuamp_playlist_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if filtered.is_empty() {
+                        ui.add_space(24.0);
+                        ui.label(
+                            RichText::new(
+                                "Playlist vazia — clique em LOAD ou + Pasta para adicionar jogos.",
+                            )
+                            .font(title_font.clone())
+                            .color(palette.muted),
+                        );
+                    }
+                    for (row_num, &(idx, game)) in filtered.iter().enumerate() {
+                        let is_sel = *selected_idx == Some(idx);
+                        let row_bg = if is_sel {
+                            palette.accent
+                        } else if row_num % 2 == 1 {
+                            palette.alt
+                        } else {
+                            palette.bg
+                        };
+                        let resp = egui::Frame::NONE
+                            .fill(row_bg)
+                            .stroke(if is_sel {
+                                Stroke::new(1.0_f32, palette.focus)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .inner_margin(Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let num = row_num.saturating_add(1);
+                                    let meta_w = 130.0_f32;
+                                    let title_w = (ui.available_width() - meta_w).max(80.0);
+                                    ui.add_sized(
+                                        Vec2::new(title_w, 18.0),
+                                        egui::Label::new(
+                                            RichText::new(format!("{num:02}. {}", game.title))
+                                                .font(title_font.clone())
+                                                .color(palette.text),
+                                        )
+                                        .truncate(),
                                     );
-                                },
-                            );
-                        });
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.clicked() {
-                    *selected_idx = Some(idx);
-                }
-                if resp.double_clicked() {
-                    *selected_idx = Some(idx);
-                    actions.push(EmuAmpCommand::LaunchIndex(idx));
-                }
-            }
-        });
-    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  [{}]",
+                                                    format_size(game.size_bytes),
+                                                    game.kind.label()
+                                                ))
+                                                .font(meta_font.clone())
+                                                .color(palette.muted),
+                                            );
+                                        },
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.clicked() {
+                            *selected_idx = Some(idx);
+                        }
+                        if resp.double_clicked() {
+                            *selected_idx = Some(idx);
+                            actions.push(EmuAmpCommand::LaunchIndex(idx));
+                        }
+                    }
+                });
+        },
+    );
 }
 
 #[expect(
@@ -675,75 +694,90 @@ fn render_emuamp_preview(
     meta_font: &FontId,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
-    ui.allocate_ui(Vec2::new(preview_w, ui.available_height()), |ui| {
-        egui::Frame::NONE
-            .fill(palette.alt)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_height(ui.available_height());
-                let chosen = selected_idx
-                    .and_then(|sel| filtered.iter().find(|(i, _)| *i == sel).copied())
-                    .or_else(|| filtered.first().copied());
-                let Some((idx, game)) = chosen else {
-                    ui.label(
-                        RichText::new("SELECIONE UM TÍTULO")
-                            .font(title_font.clone())
-                            .color(palette.muted),
-                    );
-                    return;
-                };
-                ui.label(
-                    RichText::new(&game.title)
-                        .font(hero_font.clone())
-                        .color(palette.text),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{}  •  {}  •  {}",
-                        game.kind.label(),
-                        format_size(game.size_bytes),
-                        platform_label(settings.platform)
-                    ))
-                    .font(meta_font.clone())
-                    .color(palette.focus),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(game.path.to_string_lossy().as_ref())
-                        .font(meta_font.clone())
-                        .color(palette.muted),
-                );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("▶ PLAY")
-                                    .font(title_font.clone())
-                                    .color(palette.text),
-                            )
-                            .fill(palette.accent)
-                            .stroke(Stroke::new(1.0_f32, palette.focus)),
-                        )
-                        .clicked()
-                    {
-                        actions.push(EmuAmpCommand::LaunchIndex(idx));
-                    }
-                    if ui
-                        .button(
-                            RichText::new("DETALHES")
-                                .font(meta_font.clone())
+    ui.allocate_ui_with_layout(
+        Vec2::new(preview_w, ui.available_height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(preview_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            egui::Frame::NONE
+                .fill(palette.alt)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(
+                        (preview_w - 18.0).max(120.0),
+                        (ui.available_height() - 18.0).max(80.0),
+                    ));
+                    let chosen = selected_idx
+                        .and_then(|sel| filtered.iter().find(|(i, _)| *i == sel).copied())
+                        .or_else(|| filtered.first().copied());
+                    let Some((idx, game)) = chosen else {
+                        ui.label(
+                            RichText::new("SELECIONE UM TÍTULO")
+                                .font(title_font.clone())
+                                .color(palette.muted),
+                        );
+                        return;
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&game.title)
+                                .font(hero_font.clone())
                                 .color(palette.text),
                         )
-                        .clicked()
-                    {
-                        actions.push(EmuAmpCommand::OpenSettings);
-                    }
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  •  {}  •  {}",
+                            game.kind.label(),
+                            format_size(game.size_bytes),
+                            platform_label(settings.platform)
+                        ))
+                        .font(meta_font.clone())
+                        .color(palette.focus),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(game.path.to_string_lossy().as_ref())
+                                .font(meta_font.clone())
+                                .color(palette.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▶ PLAY")
+                                        .font(title_font.clone())
+                                        .color(palette.text),
+                                )
+                                .fill(palette.accent)
+                                .stroke(Stroke::new(1.0_f32, palette.focus)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(EmuAmpCommand::LaunchIndex(idx));
+                        }
+                        if ui
+                            .button(
+                                RichText::new("DETALHES")
+                                    .font(meta_font.clone())
+                                    .color(palette.text),
+                            )
+                            .clicked()
+                        {
+                            actions.push(EmuAmpCommand::OpenSettings);
+                        }
+                    });
                 });
-            });
-    });
+        },
+    );
 }
 
 fn render_emuamp_console(

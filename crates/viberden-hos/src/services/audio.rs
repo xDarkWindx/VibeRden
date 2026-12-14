@@ -6,7 +6,7 @@
 //!   buffer release, and optional [`AudioPcmSink`] hook for future Layer 2 WASAPI output.
 //! - `audren:u` ([`AudioRendererManager`] + [`AudioRenderer`] + [`AudioDevice`]) with checked
 //!   `GetWorkBufferSize`, `REV*` revision validation, and valid 64-byte `UpdateDataHeader` replies.
-//! - `audctl` ([`AudioController`]) with target volume, mute, output mode, and active target.
+//! - `audctl` ([`AudioControllerService`]) with target volume, mute, output mode, and active target.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -212,7 +212,7 @@ pub const AUDREN_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
     },
     ServiceCmdMeta {
         cmd_id: 3,
-        name: "OpenAudioRendererForMemoryPool",
+        name: "OpenAudioRendererForManualExecution",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -556,24 +556,53 @@ fn align_up(val: u64, align: u64) -> Option<u64> {
     Some(added & !mask)
 }
 
-/// Computes the Horizon OS `IAudioRendererManager::GetWorkBufferSize` work buffer size using
-/// checked arithmetic (mirrors `Vibeden/src/audio_core/renderer/system.cpp`).
-pub fn calc_work_buffer_size(params: &AudioRendererParams) -> Result<u64, ResultCode> {
-    // Reference struct sizes from Horizon OS / Vibeden audio_core::Renderer.
-    const MAX_EFFECTS: u64 = 256;
-    const MAX_CHANNELS: u64 = 6;
-    const MAX_WAVE_BUFFERS: u64 = 4;
-    const TARGET_SAMPLE_COUNT: u64 = 240;
-    const MIX_INFO_SIZE: u64 = 0x940;
-    const VOICE_BUNDLE_SIZE: u64 = 0x380;
-    const MEMORY_POOL_INFO_SIZE: u64 = 0x20;
-    const EFFECT_RESULT_STATE_SIZE: u64 = 0x80;
-    const UPSAMPLER_INFO_SIZE: u64 = 0x280;
-    const EFFECT_INFO_SIZE: u64 = 0x2F0;
-    const VOICE_STATE_SIZE: u64 = 0x100;
-    const SINK_INFO_SIZE: u64 = 0x170;
+// Reference struct sizes from Horizon OS / Vibeden audio_core::Renderer.
+const WORKBUF_MAX_EFFECTS: u64 = 256;
+const WORKBUF_MAX_CHANNELS: u64 = 6;
+const WORKBUF_MAX_WAVE_BUFFERS: u64 = 4;
+const WORKBUF_TARGET_SAMPLE_COUNT: u64 = 240;
+const WORKBUF_MIX_INFO_SIZE: u64 = 0x940;
+const WORKBUF_VOICE_BUNDLE_SIZE: u64 = 0x380;
+const WORKBUF_MEMORY_POOL_INFO_SIZE: u64 = 0x20;
+const WORKBUF_EFFECT_RESULT_STATE_SIZE: u64 = 0x80;
+const WORKBUF_UPSAMPLER_INFO_SIZE: u64 = 0x280;
+const WORKBUF_EFFECT_INFO_SIZE: u64 = 0x2F0;
+const WORKBUF_VOICE_STATE_SIZE: u64 = 0x100;
+const WORKBUF_SINK_INFO_SIZE: u64 = 0x170;
 
-    let rev = decode_audio_revision(params.revision).ok_or(AUDIO_RESULT_INVALID_REVISION)?;
+fn calc_perf_and_cmd_buffer_bytes(
+    rev: u32,
+    voices: u64,
+    effects: u64,
+    sub_mix_total: u64,
+    sinks: u64,
+    perf_frames: u64,
+) -> Option<u64> {
+    let mut extra = 0_u64;
+    if perf_frames > 0 {
+        let per_frame = voices
+            .checked_add(effects)?
+            .checked_add(sub_mix_total)?
+            .checked_add(sinks)?
+            .checked_mul(0x18)?
+            .checked_add(0x40)?;
+        let perf_total = per_frame
+            .checked_mul(perf_frames.checked_add(1)?)?
+            .checked_add(0xC0)?;
+        extra = extra.checked_add(align_up(perf_total, 0x100)?)?;
+    }
+    let cmd_buf = if rev >= 5 {
+        voices
+            .checked_mul(0x380)?
+            .checked_add(effects.checked_mul(0x180)?)?
+            .checked_add(0x8000)?
+    } else {
+        0x18000
+    };
+    extra.checked_add(cmd_buf.checked_add(0x7E)?)
+}
+
+fn calc_work_buffer_bytes(params: &AudioRendererParams, rev: u32) -> Option<u64> {
     let mixes = u64::from(params.mixes);
     let sub_mixes = u64::from(params.sub_mixes);
     let voices = u64::from(params.voices);
@@ -583,137 +612,63 @@ pub fn calc_work_buffer_size(params: &AudioRendererParams) -> Result<u64, Result
     let sample_count = u64::from(params.sample_count);
     let splitter_infos = u64::from(params.splitter_infos);
     let splitter_dests = u64::try_from(params.splitter_destinations).unwrap_or(0);
+    let sub_mix_total = sub_mixes.checked_add(1)?;
 
-    let ovf = || AUDIO_RESULT_INSUFFICIENT_BUFFER;
-    let sub_mix_total = sub_mixes.checked_add(1).ok_or_else(ovf)?;
+    let mut size = align_up(mixes.checked_mul(4)?, 0x40)?;
+    size = size.checked_add(sub_mixes.checked_mul(WORKBUF_MAX_EFFECTS)?.checked_mul(4)?)?;
+    size = size.checked_add(sub_mix_total.checked_mul(WORKBUF_MIX_INFO_SIZE)?)?;
+    size = size.checked_add(voices.checked_mul(WORKBUF_VOICE_BUNDLE_SIZE)?)?;
+    size = size.checked_add(align_up(sub_mix_total.checked_mul(8)?, 0x10)?)?;
+    size = size.checked_add(align_up(voices.checked_mul(8)?, 0x10)?)?;
 
-    let mut size = align_up(mixes.checked_mul(4).ok_or_else(ovf)?, 0x40).ok_or_else(ovf)?;
-    size = size
-        .checked_add(
-            sub_mixes
-                .checked_mul(MAX_EFFECTS)
-                .and_then(|v| v.checked_mul(4))
-                .ok_or_else(ovf)?,
-        )
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(sub_mix_total.checked_mul(MIX_INFO_SIZE).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(voices.checked_mul(VOICE_BUNDLE_SIZE).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(align_up(sub_mix_total.checked_mul(8).ok_or_else(ovf)?, 0x10).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(align_up(voices.checked_mul(8).ok_or_else(ovf)?, 0x10).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-
-    let sink_plus_sub = sinks.checked_add(sub_mixes).ok_or_else(ovf)?;
+    let sink_plus_sub = sinks.checked_add(sub_mixes)?;
     let sample_bytes = sink_plus_sub
-        .checked_mul(TARGET_SAMPLE_COUNT)
-        .and_then(|v| v.checked_mul(4))
-        .and_then(|v| v.checked_add(sample_count.checked_mul(4)?))
-        .and_then(|v| v.checked_mul(mixes.checked_add(MAX_CHANNELS)?))
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(align_up(sample_bytes, 0x40).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
+        .checked_mul(WORKBUF_TARGET_SAMPLE_COUNT)?
+        .checked_mul(4)?
+        .checked_add(sample_count.checked_mul(4)?)?
+        .checked_mul(mixes.checked_add(WORKBUF_MAX_CHANNELS)?)?;
+    size = size.checked_add(align_up(sample_bytes, 0x40)?)?;
 
     if rev >= 2 {
         let node_edge = sub_mix_total
-            .checked_mul(sub_mix_total)
-            .and_then(|v| v.checked_add(sub_mix_total.checked_mul(8)?))
-            .ok_or_else(ovf)?;
-        size = size
-            .checked_add(align_up(node_edge, 0x10).ok_or_else(ovf)?)
-            .ok_or_else(ovf)?;
+            .checked_mul(sub_mix_total)?
+            .checked_add(sub_mix_total.checked_mul(8)?)?;
+        size = size.checked_add(align_up(node_edge, 0x10)?)?;
         let splitter_bytes = splitter_infos
-            .checked_mul(0x30)
-            .and_then(|v| v.checked_add(splitter_dests.checked_mul(0xE0)?))
-            .ok_or_else(ovf)?;
-        size = size.checked_add(splitter_bytes).ok_or_else(ovf)?;
+            .checked_mul(0x30)?
+            .checked_add(splitter_dests.checked_mul(0xE0)?)?;
+        size = size.checked_add(splitter_bytes)?;
     }
 
     let pool_count = voices
-        .checked_mul(MAX_WAVE_BUFFERS)
-        .and_then(|v| v.checked_add(effects))
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(
-            pool_count
-                .checked_mul(MEMORY_POOL_INFO_SIZE)
-                .ok_or_else(ovf)?,
-        )
-        .ok_or_else(ovf)?;
+        .checked_mul(WORKBUF_MAX_WAVE_BUFFERS)?
+        .checked_add(effects)?;
+    size = size.checked_add(pool_count.checked_mul(WORKBUF_MEMORY_POOL_INFO_SIZE)?)?;
 
     if rev >= 9 {
-        size = size
-            .checked_add(
-                effects
-                    .checked_mul(EFFECT_RESULT_STATE_SIZE)
-                    .ok_or_else(ovf)?,
-            )
-            .ok_or_else(ovf)?;
+        size = size.checked_add(effects.checked_mul(WORKBUF_EFFECT_RESULT_STATE_SIZE)?)?;
     }
-    size = align_up(size.checked_add(0x50).ok_or_else(ovf)?, 0x40).ok_or_else(ovf)?;
-    size = size
-        .checked_add(
-            sink_plus_sub
-                .checked_mul(UPSAMPLER_INFO_SIZE)
-                .ok_or_else(ovf)?,
-        )
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(effects.checked_mul(EFFECT_INFO_SIZE).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(
-            align_up(voices.checked_mul(VOICE_STATE_SIZE).ok_or_else(ovf)?, 0x40)
-                .ok_or_else(ovf)?,
-        )
-        .ok_or_else(ovf)?;
-    size = size
-        .checked_add(sinks.checked_mul(SINK_INFO_SIZE).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
+    size = align_up(size.checked_add(0x50)?, 0x40)?;
+    size = size.checked_add(sink_plus_sub.checked_mul(WORKBUF_UPSAMPLER_INFO_SIZE)?)?;
+    size = size.checked_add(effects.checked_mul(WORKBUF_EFFECT_INFO_SIZE)?)?;
+    size = size.checked_add(align_up(
+        voices.checked_mul(WORKBUF_VOICE_STATE_SIZE)?,
+        0x40,
+    )?)?;
+    size = size.checked_add(sinks.checked_mul(WORKBUF_SINK_INFO_SIZE)?)?;
     if rev >= 9 {
-        size = size
-            .checked_add(
-                effects
-                    .checked_mul(EFFECT_RESULT_STATE_SIZE)
-                    .ok_or_else(ovf)?,
-            )
-            .ok_or_else(ovf)?;
+        size = size.checked_add(effects.checked_mul(WORKBUF_EFFECT_RESULT_STATE_SIZE)?)?;
     }
-    if perf_frames > 0 {
-        let per_frame = voices
-            .checked_add(effects)
-            .and_then(|v| v.checked_add(sub_mix_total))
-            .and_then(|v| v.checked_add(sinks))
-            .and_then(|v| v.checked_mul(0x18))
-            .and_then(|v| v.checked_add(0x40))
-            .ok_or_else(ovf)?;
-        let perf_total = per_frame
-            .checked_mul(perf_frames.checked_add(1).ok_or_else(ovf)?)
-            .and_then(|v| v.checked_add(0xC0))
-            .ok_or_else(ovf)?;
-        size = size
-            .checked_add(align_up(perf_total, 0x100).ok_or_else(ovf)?)
-            .ok_or_else(ovf)?;
-    }
-    let cmd_buf = if rev >= 5 {
-        voices
-            .checked_mul(0x380)
-            .and_then(|v| v.checked_add(effects.checked_mul(0x180)?))
-            .and_then(|v| v.checked_add(0x8000))
-            .ok_or_else(ovf)?
-    } else {
-        0x18000
-    };
-    size = size
-        .checked_add(cmd_buf.checked_add(0x7E).ok_or_else(ovf)?)
-        .ok_or_else(ovf)?;
-    align_up(size, 0x1000).ok_or_else(ovf)
+    let tail =
+        calc_perf_and_cmd_buffer_bytes(rev, voices, effects, sub_mix_total, sinks, perf_frames)?;
+    align_up(size.checked_add(tail)?, 0x1000)
+}
+
+/// Computes the Horizon OS `IAudioRendererManager::GetWorkBufferSize` work buffer size using
+/// checked arithmetic (mirrors `Vibeden/src/audio_core/renderer/system.cpp`).
+pub fn calc_work_buffer_size(params: &AudioRendererParams) -> Result<u64, ResultCode> {
+    let rev = decode_audio_revision(params.revision).ok_or(AUDIO_RESULT_INVALID_REVISION)?;
+    calc_work_buffer_bytes(params, rev).ok_or(AUDIO_RESULT_INSUFFICIENT_BUFFER)
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, ResultCode> {
@@ -775,8 +730,14 @@ fn encode_device_name(name: &str) -> [u8; AUDIO_DEVICE_NAME_SIZE] {
 }
 
 fn decode_cstr(buf: &[u8]) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(buf.get(..end).unwrap_or(&[])).into_owned()
+    let bounded = buf
+        .get(..buf.len().min(AUDIO_DEVICE_NAME_SIZE))
+        .unwrap_or(&[]);
+    let end = bounded
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bounded.len());
+    String::from_utf8_lossy(bounded.get(..end).unwrap_or(&[])).into_owned()
 }
 
 fn select_in_buffer<'a>(req: &'a IpcRequest<'a>, auto: bool) -> Option<&'a [u8]> {
@@ -2612,6 +2573,11 @@ mod tests {
             "audren:u::IAudioRendererManager"
         );
         assert_eq!(h_ren_mgr.command_table(), AUDREN_MANAGER_COMMANDS);
+        assert!(
+            AUDREN_MANAGER_COMMANDS
+                .iter()
+                .any(|c| c.cmd_id == 3 && c.name == "OpenAudioRendererForManualExecution")
+        );
 
         let h_ren = AudioRenderer::new(Arc::clone(&state), p);
         assert_eq!(h_ren.service_name(), "audren:u");
@@ -3156,5 +3122,63 @@ mod tests {
             u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
             0xCAFE_BABE
         );
+    }
+
+    #[test]
+    fn decode_cstr_bound_and_work_buffer_tail_boundaries() {
+        assert_eq!(
+            decode_cstr(&[b'X'; AUDIO_DEVICE_NAME_SIZE + 64]).len(),
+            AUDIO_DEVICE_NAME_SIZE
+        );
+        assert_eq!(decode_cstr(b"DeviceOut\0trailing"), "DeviceOut");
+        assert_eq!(decode_cstr(b"NoNull"), "NoNull");
+
+        // Exact calc_perf_and_cmd_buffer_bytes boundaries: rev 4 vs rev 5/6, perf_frames 0 vs 1.
+        assert_eq!(
+            calc_perf_and_cmd_buffer_bytes(4, 32, 4, 3, 1, 0),
+            Some(0x1807E)
+        );
+        assert_eq!(
+            calc_perf_and_cmd_buffer_bytes(5, 32, 4, 3, 1, 0),
+            Some(0xF67E)
+        );
+        assert_eq!(
+            calc_perf_and_cmd_buffer_bytes(6, 32, 4, 3, 1, 0),
+            Some(0xF67E)
+        );
+        assert_eq!(
+            calc_perf_and_cmd_buffer_bytes(5, 32, 4, 3, 1, 1),
+            Some(0xFF7E)
+        );
+        assert_eq!(
+            calc_perf_and_cmd_buffer_bytes(5, u64::MAX, 1, 1, 1, 1),
+            None
+        );
+
+        // Exact calc_work_buffer_size rev threshold checks: rev 1 < 2 == 3, rev 8 < 9 == 10.
+        let mut p_raw = make_params(0, u32::from_le_bytes(*b"REV1"), 0);
+        p_raw[0x18..0x1C].copy_from_slice(&64_u32.to_le_bytes());
+        p_raw[0x24..0x28].copy_from_slice(&64_u32.to_le_bytes());
+        let p1 = AudioRendererParams::parse(&p_raw).unwrap();
+        let mut p2 = p1;
+        p2.revision = u32::from_le_bytes(*b"REV2");
+        let mut p3 = p1;
+        p3.revision = u32::from_le_bytes(*b"REV3");
+        let mut p8 = p1;
+        p8.revision = u32::from_le_bytes(*b"REV8");
+        let mut p9 = p1;
+        p9.revision = u32::from_le_bytes(*b"REV9");
+        let mut p10 = p1;
+        p10.revision = u32::from_le_bytes(*b"REV:");
+        let s1 = calc_work_buffer_size(&p1).unwrap();
+        let s2 = calc_work_buffer_size(&p2).unwrap();
+        let s3 = calc_work_buffer_size(&p3).unwrap();
+        let s8 = calc_work_buffer_size(&p8).unwrap();
+        let s9 = calc_work_buffer_size(&p9).unwrap();
+        let s10 = calc_work_buffer_size(&p10).unwrap();
+        assert!(s2 > s1);
+        assert_eq!(s3, s2);
+        assert_eq!(s9.saturating_sub(s8), 0x4000);
+        assert_eq!(s10, s9);
     }
 }

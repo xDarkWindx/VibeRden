@@ -1282,13 +1282,15 @@ fn var_shift_left_lane(a: u64, s: u32, esize: ElemSize, signed: bool, sat: bool)
         let half = 1i128 << w.wrapping_sub(1);
         let min_s = half.wrapping_neg();
         let max_s = half.wrapping_sub(1);
-        match x.cmp(&0) {
-            Ordering::Equal => return (0, false),
-            Ordering::Greater if s >= w => return (low_u64_u128(max_s.cast_unsigned()), true),
-            Ordering::Less if s >= w => return (low_u64_u128(min_s.cast_unsigned()), true),
-            Ordering::Greater | Ordering::Less => {}
-        }
-        let wide = x << s;
+        let wide = if s >= 64 {
+            match x.cmp(&0) {
+                Ordering::Equal => 0,
+                Ordering::Greater => max_s.wrapping_add(1),
+                Ordering::Less => min_s.wrapping_sub(1),
+            }
+        } else {
+            x << s
+        };
         let clamped = wide.clamp(min_s, max_s);
         (low_u64_u128(clamped.cast_unsigned()), clamped != wide)
     } else {
@@ -2844,6 +2846,26 @@ mod tests {
         assert_eq!(
             core.ctx().v[0],
             u128::from_le_bytes([127, 0x80, 127, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQSHL 2D: s >= 64 overshift on 0 (no sat), +1 (i64::MAX + QC), -1 (i64::MIN + QC), and -2 << 1 = -4 (no sat).
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([0, (-2i64).cast_unsigned()]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([64, 1]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b01001, 1, 0)); // SQSHL 2D non-sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0, (-4i64).cast_unsigned()])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([1, (-1i64).cast_unsigned()]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([64, 64]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b01001, 1, 0)); // SQSHL 2D s>=64 sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([i64::MAX.cast_unsigned(), i64::MIN.cast_unsigned()])
         );
         assert!(core.ctx().fpsr.qc());
 

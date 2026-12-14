@@ -520,7 +520,12 @@ pub fn map_maxwell_viewport(
     let sy = vp.scale[1];
     let tx = vp.translate[0];
     let ty = vp.translate[1];
-    let (min_depth, max_depth) = if vp.clip.clip_control.min_z_zero_max_z_one {
+    // MIN_Z_ZERO_MAX_Z_ONE only overrides the viewport clip range to [0, 1] when depth clamp
+    // is active; with depth clamp disabled, VkViewport.{minDepth,maxDepth} must preserve the
+    // guest depth range [depth_near, depth_far] for the viewport Z transform.
+    let (min_depth, max_depth) = if vp.clip.clip_control.depth_clamp_enable() == Some(true)
+        && vp.clip.clip_control.min_z_zero_max_z_one
+    {
         (0.0_f32, 1.0_f32)
     } else {
         (
@@ -13878,6 +13883,15 @@ mod tests {
         let mapped_01 = map_maxwell_viewport(&vp, upper, clip_8).unwrap();
         assert_eq!(mapped_01.min_depth, 0.0);
         assert_eq!(mapped_01.max_depth, 1.0);
+        // When depth clamp is disabled (FrustumXYZ), min_z_zero_max_z_one must NOT overwrite
+        // the viewport Z transform range [depth_near, depth_far].
+        vp.clip.depth_near_bits = 0.25_f32.to_bits();
+        vp.clip.depth_far_bits = 0.50_f32.to_bits();
+        vp.clip.clip_control = clamp_off;
+        vp.clip.clip_control.min_z_zero_max_z_one = true;
+        let mapped_clamp_off = map_maxwell_viewport(&vp, upper, clip_8).unwrap();
+        assert_eq!(mapped_clamp_off.min_depth, 0.25);
+        assert_eq!(mapped_clamp_off.max_depth, 0.50);
 
         // D-W18-3: map_draw_depth_state zeroes bounds bits when bounds_test_enable is false.
         let ds_off = super::map_draw_depth_state(Maxwell3dDepthState {

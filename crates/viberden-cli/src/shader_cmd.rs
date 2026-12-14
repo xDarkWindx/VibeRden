@@ -243,6 +243,12 @@ pub(crate) fn run_shader_compile(
         .map_err(|err| format!("failed to write shader compile output: {err}"))
 }
 
+fn is_auxiliary_dump_report(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.ends_with(".err.txt"))
+}
+
 fn collect_sweep_files(
     root: &Path,
     dir: &Path,
@@ -267,6 +273,9 @@ fn collect_sweep_files(
         if meta.is_dir() {
             collect_sweep_files(root, &path, files)?;
         } else if meta.is_file() {
+            if is_auxiliary_dump_report(&path) {
+                continue;
+            }
             if files.len() >= MAX_SWEEP_FILES {
                 return Err(format!(
                     "shader sweep file count exceeds cap of {MAX_SWEEP_FILES}"
@@ -1153,5 +1162,54 @@ mod tests {
             format_json_string_array(&[String::from("a"), String::from("b")]),
             "[\"a\",\"b\"]"
         );
+    }
+
+    #[test]
+    fn shader_sweep_skips_auxiliary_err_txt_reports() {
+        // 1. Directory containing ONLY `.err.txt` fails closed (0 shader files).
+        let only_err_root = temp_dir("sweep-only-err-txt");
+        let only_err_in = only_err_root.join("in");
+        let only_err_out = only_err_root.join("out");
+        fs::create_dir_all(&only_err_in).unwrap();
+        fs::write(only_err_in.join("fs_001.err.txt"), "dump error report\n").unwrap();
+
+        let mut stdout = Vec::new();
+        let err = run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: only_err_in,
+                out_dir: only_err_out,
+                compare: None,
+            },
+            &mut stdout,
+        )
+        .unwrap_err();
+        assert!(err.contains("0 shader files"), "unexpected error: {err}");
+
+        // 2. Directory containing both a real shader and `.err.txt` skips `.err.txt` (total=1).
+        let mixed_root = temp_dir("sweep-mixed-err-txt");
+        let mixed_in = mixed_root.join("in");
+        let mixed_out = mixed_root.join("out");
+        fs::create_dir_all(&mixed_in).unwrap();
+        fs::write(mixed_in.join("vs_001.bin"), valid_vertex_shader()).unwrap();
+        fs::write(mixed_in.join("vs_001.err.txt"), "dump error report\n").unwrap();
+
+        stdout.clear();
+        run_shader_sweep(
+            &ShaderSweepArgs {
+                input_dir: mixed_in,
+                out_dir: mixed_out.clone(),
+                compare: None,
+            },
+            &mut stdout,
+        )
+        .unwrap();
+        let line = String::from_utf8(stdout).unwrap();
+        assert!(
+            line.contains("total=1 passed=1 failed=0"),
+            "unexpected sweep summary: {line}"
+        );
+        let results_json = fs::read_to_string(mixed_out.join("results.json")).unwrap();
+        assert!(results_json.contains("\"file\":\"vs_001.bin\""));
+        assert!(!results_json.contains("vs_001.err.txt"));
     }
 }

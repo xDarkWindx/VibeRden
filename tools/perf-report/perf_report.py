@@ -14,7 +14,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set
 
 
 TIMESTAMP_RE = re.compile(r"^\s*\[?\s*(?:t=)?(\d+(?:\.\d+)?)s?\s*\]?")
@@ -44,6 +44,10 @@ class ReportData:
     health: Dict[str, int] = field(
         default_factory=lambda: {k: 0 for k in HEALTH_KEYS}
     )
+    seen_health: bool = False
+    seen_health_keys: Set[str] = field(default_factory=set)
+    seen_exit: bool = False
+    exit_status: Optional[str] = None
     shaders: Dict[str, float] = field(default_factory=dict)
     benchmark_valid: Optional[bool] = None
     benchmark_clean: Optional[bool] = None
@@ -203,11 +207,18 @@ def parse_log_file(
             elif "sha" in kvs and data.commit_sha is None:
                 data.commit_sha = kvs["sha"]
 
+            if "[Health]" in line:
+                data.seen_health = True
             for key in HEALTH_KEYS:
                 if key in kvs:
                     iv = _parse_int(kvs[key])
                     if iv is not None:
+                        data.seen_health_keys.add(key)
                         data.health[key] = max(data.health[key], iv)
+            if "[Exit]" in line:
+                data.seen_exit = True
+                if "status" in kvs:
+                    data.exit_status = kvs["status"].strip().lower()
 
             if not _in_window(ts_val, t_from, t_to):
                 continue
@@ -353,17 +364,31 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
     disqualifiers: List[str] = []
     if data.dirty_tree:
         disqualifiers.append("dirty=true")
-    if data.benchmark_clean is False:
+    if data.benchmark_clean is None:
+        disqualifiers.append("missing_benchmark_clean")
+    elif data.benchmark_clean is False:
         disqualifiers.append("benchmark_clean=false")
-    if data.benchmark_valid is False:
+    if not data.seen_health:
+        disqualifiers.append("missing_health")
+    else:
+        missing_keys = [k for k in HEALTH_KEYS if k not in data.seen_health_keys]
+        if missing_keys:
+            disqualifiers.append(f"incomplete_health({','.join(missing_keys)})")
+    if data.benchmark_valid is None:
+        disqualifiers.append("missing_benchmark_valid")
+    elif data.benchmark_valid is False:
         disqualifiers.append("benchmark_valid=false")
+    if not data.seen_exit:
+        disqualifiers.append("missing_exit")
+    elif data.exit_status not in ("clean", "quit_requested"):
+        disqualifiers.append(f"exit_status={data.exit_status or 'missing'}")
     for key in HEALTH_KEYS:
         val = data.health.get(key, 0)
         if val > 0:
             disqualifiers.append(f"{key}={val}")
 
-    bench_clean = (data.benchmark_clean is not False) and (not data.dirty_tree)
-    bench_ok = (data.benchmark_valid is not False) and bench_clean
+    bench_clean = (data.benchmark_clean is True) and (not data.dirty_tree)
+    bench_ok = (data.benchmark_valid is True) and bench_clean and (not disqualifiers)
 
     return PerfMetrics(
         frame_count=frame_count,
@@ -481,6 +506,7 @@ def run_self_test() -> int:
             "[1.50s] [Stages] cpu=3.0ms gpu_front=1.5ms gpu_back=4.5ms present=0.5ms",
             "[1.50s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0",
             "[1.50s] [Shaders] compiled=42 cache_hits=38 cache_misses=4 slow_builds=1",
+            "[2.00s] [Exit] status=clean",
         ]
         log_file.write_text("\n".join(healthy_lines) + "\n", encoding="utf-8")
 
@@ -511,25 +537,86 @@ def run_self_test() -> int:
         full_txt = format_report(m, summary_only=False)
         assert "[Health]" in full_txt and "[Shaders]" in full_txt
 
+        full_health_zero = (
+            "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 "
+            "oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+        )
+        clean_exit = "[2.00s] [Exit] status=clean\n"
+
         # Verify EACH disqualifier fails by default and passes only with --allow-invalid.
         disqualifier_cases = [
-            ("dirty_tag", "[0.00s] build commit=abc1234-dirty benchmark_valid=true benchmark_clean=true\n", "dirty=true"),
-            ("dirty_kv", "[0.00s] build commit=abc1234 dirty=true benchmark_valid=true benchmark_clean=true\n", "dirty=true"),
-            ("bench_clean", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=false\n", "benchmark_clean=false"),
-            ("bench_valid", "[0.00s] build commit=abc1234 benchmark_valid=false benchmark_clean=true\n", "benchmark_valid=false"),
-            ("svc_breaks", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] svc_breaks=1\n", "svc_breaks=1"),
-            ("unmapped", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] unmapped_faults=1\n", "unmapped_faults=1"),
-            ("oom", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] oom_alloc_failures=1\n", "oom_alloc_failures=1"),
-            ("gpu_err", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] gpu_device_errors=1\n", "gpu_device_errors=1"),
-            ("verify_mm", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] verify_mismatches=1\n", "verify_mismatches=1"),
+            (
+                "dirty_tag",
+                "[0.00s] build commit=abc1234-dirty benchmark_valid=true benchmark_clean=true\n"
+                + full_health_zero
+                + clean_exit,
+                "dirty=true",
+            ),
+            (
+                "dirty_kv",
+                "[0.00s] build commit=abc1234 dirty=true benchmark_valid=true benchmark_clean=true\n"
+                + full_health_zero
+                + clean_exit,
+                "dirty=true",
+            ),
+            (
+                "bench_clean",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=false\n"
+                + full_health_zero
+                + clean_exit,
+                "benchmark_clean=false",
+            ),
+            (
+                "bench_valid",
+                "[0.00s] build commit=abc1234 benchmark_valid=false benchmark_clean=true\n"
+                + full_health_zero
+                + clean_exit,
+                "benchmark_valid=false",
+            ),
+            (
+                "svc_breaks",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+                "[1.00s] [Health] svc_breaks=1 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+                + clean_exit,
+                "svc_breaks=1",
+            ),
+            (
+                "unmapped",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+                "[1.00s] [Health] svc_breaks=0 unmapped_faults=1 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+                + clean_exit,
+                "unmapped_faults=1",
+            ),
+            (
+                "oom",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=1 gpu_device_errors=0 verify_mismatches=0\n"
+                + clean_exit,
+                "oom_alloc_failures=1",
+            ),
+            (
+                "gpu_err",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=1 verify_mismatches=0\n"
+                + clean_exit,
+                "gpu_device_errors=1",
+            ),
+            (
+                "verify_mm",
+                "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+                "[1.00s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=1\n"
+                + clean_exit,
+                "verify_mismatches=1",
+            ),
         ]
         for label, content, expected_token in disqualifier_cases:
             case_log = root / f"{label}.log"
             case_log.write_text(content, encoding="utf-8")
             cm = analyze_run(case_log)
-            assert expected_token in cm.disqualifiers, (
-                f"{label}: expected {expected_token!r} in {cm.disqualifiers}"
+            assert cm.disqualifiers == [expected_token], (
+                f"{label}: expected {[expected_token]!r}, got {cm.disqualifiers!r}"
             )
+            assert cm.benchmark_valid is False, f"{label}: expected benchmark_valid=False"
             assert main([str(case_log), "--summary"]) != 0, (
                 f"{label}: expected non-zero default exit"
             )
@@ -542,7 +629,8 @@ def run_self_test() -> int:
         outside_log.write_text(
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
             "[0.50s] [Perf] fps=60.0 frametime_ms=16.67\n"
-            "[5.00s] [Health] svc_breaks=1 unmapped_faults=2\n",
+            "[5.00s] [Health] svc_breaks=1 unmapped_faults=2 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0\n"
+            + clean_exit,
             encoding="utf-8",
         )
         m_out = analyze_run(outside_log, t_from=0.0, t_to=1.0)
@@ -550,6 +638,96 @@ def run_self_test() -> int:
         assert "unmapped_faults=2" in m_out.disqualifiers
         assert main([str(outside_log), "--from", "0.0", "--to", "1.0", "--summary"]) != 0
         assert main([str(outside_log), "--from", "0.0", "--to", "1.0", "--summary", "--allow-invalid"]) == 0
+
+        # 1. Exact #169 repro: truncated log without [Health] or [Exit] + 1-row CSV.
+        trunc_log = root / "truncated.log"
+        trunc_csv = root / "truncated.frametimes.csv"
+        trunc_log.write_text("VibeRden build=abc123 benchmark_clean=true\n", encoding="utf-8")
+        trunc_csv.write_text("timestamp_s,frametime_ms\n0.016,16.67\n", encoding="utf-8")
+        m_trunc = analyze_run(trunc_log)
+        assert m_trunc.benchmark_valid is False
+        assert "missing_health" in m_trunc.disqualifiers
+        assert "missing_exit" in m_trunc.disqualifiers
+        assert "missing_benchmark_valid" in m_trunc.disqualifiers
+        assert main([str(trunc_log), "--summary"]) != 0
+        assert main([str(trunc_log), "--summary", "--allow-invalid"]) == 0
+
+        # 2. Full [Health] + benchmark_valid/clean=true but NO [Exit] -> fails (missing_exit).
+        no_exit_log = root / "no_exit.log"
+        no_exit_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero,
+            encoding="utf-8",
+        )
+        m_no_exit = analyze_run(no_exit_log)
+        assert m_no_exit.disqualifiers == ["missing_exit"]
+        assert m_no_exit.benchmark_valid is False
+        assert main([str(no_exit_log), "--summary"]) != 0
+
+        # 3. [Exit] status=clean + benchmark_clean=true + benchmark_valid=true but NO [Health] -> fails (missing_health).
+        no_health_log = root / "no_health.log"
+        no_health_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + clean_exit,
+            encoding="utf-8",
+        )
+        m_no_health = analyze_run(no_health_log)
+        assert m_no_health.disqualifiers == ["missing_health"]
+        assert m_no_health.benchmark_valid is False
+        assert main([str(no_health_log), "--summary"]) != 0
+
+        # 4. Incomplete [Health] (only svc_breaks=0) + [Exit] status=clean -> fails (incomplete_health).
+        incomp_log = root / "incomplete_health.log"
+        incomp_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            "[1.00s] [Health] svc_breaks=0\n"
+            + clean_exit,
+            encoding="utf-8",
+        )
+        m_incomp = analyze_run(incomp_log)
+        assert len(m_incomp.disqualifiers) == 1
+        assert m_incomp.disqualifiers[0].startswith("incomplete_health(")
+        assert m_incomp.benchmark_valid is False
+        assert main([str(incomp_log), "--summary"]) != 0
+
+        # 5. [Exit] status=unclean -> fails (exit_status=unclean).
+        unclean_log = root / "unclean_exit.log"
+        unclean_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + "[2.00s] [Exit] status=unclean\n",
+            encoding="utf-8",
+        )
+        m_unclean = analyze_run(unclean_log)
+        assert m_unclean.disqualifiers == ["exit_status=unclean"]
+        assert m_unclean.benchmark_valid is False
+        assert main([str(unclean_log), "--summary"]) != 0
+
+        # 6. Missing benchmark_clean -> fails (missing_benchmark_clean).
+        no_clean_log = root / "no_clean.log"
+        no_clean_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        m_no_clean = analyze_run(no_clean_log)
+        assert m_no_clean.disqualifiers == ["missing_benchmark_clean"]
+        assert m_no_clean.benchmark_valid is False
+        assert main([str(no_clean_log), "--summary"]) != 0
+
+        # 7. Complete healthy log with [Exit] status=quit_requested + benchmark_valid=true -> passes.
+        quit_log = root / "quit_requested.log"
+        quit_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            + full_health_zero
+            + "[2.00s] [Exit] status=quit_requested\n",
+            encoding="utf-8",
+        )
+        m_quit = analyze_run(quit_log)
+        assert m_quit.disqualifiers == []
+        assert m_quit.benchmark_valid is True
+        assert main([str(quit_log), "--summary"]) == 0
 
     print("perf_report.py --self-test: OK (all assertions passed)")
     return 0

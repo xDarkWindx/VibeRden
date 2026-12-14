@@ -18,9 +18,10 @@ use viberden_gpu_core::PixelFormat;
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, GpuExecError,
     GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
-    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dStencilFaceState,
-    Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
-    Maxwell3dVertexStream, Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dIndexBufferSnapshot, Maxwell3dLogicOpState,
+    Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
+    Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin,
     Maxwell3dWindowOriginMode, block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
 };
 use viberden_hw_spec::maxwell::{
@@ -44,10 +45,10 @@ use crate::maxwell_3d::{
     Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, translate_config_for_rts,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
-    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig,
-    Maxwell3dTexture2dUpload, MaxwellDepthFormat, RasterizerState, StencilFaceState, StencilOp,
-    StencilState,
+    BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
+    DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
+    Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, MaxwellDepthFormat, PolygonMode,
+    PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
 };
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -175,13 +176,142 @@ fn map_draw_rasterizer_state(
     Ok(RasterizerState {
         cull_mode,
         front_face,
-        fixed_point_size_bits: None,
-        rasterizer_discard_enable: false,
-        invert_point_coord_y: false,
-        alpha_test: None,
-        viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
-        convert_depth_mode_minus_one_to_one: false,
+        ..RasterizerState::default()
     })
+}
+
+fn map_maxwell_polygon_mode(raw: u32) -> Result<PolygonMode, GpuExecError> {
+    match raw {
+        0x1B00 => Ok(PolygonMode::Point),
+        0x1B01 => Ok(PolygonMode::Line),
+        0x1B02 => Ok(PolygonMode::Fill),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_polygon_mode",
+        }),
+    }
+}
+
+fn resolve_draw_polygon_mode(
+    front_raw: u32,
+    back_raw: u32,
+    cull_mode: CullMode,
+) -> Result<PolygonMode, GpuExecError> {
+    let front = map_maxwell_polygon_mode(front_raw)?;
+    let back = map_maxwell_polygon_mode(back_raw)?;
+    match cull_mode {
+        CullMode::Front => Ok(back),
+        CullMode::Back | CullMode::FrontAndBack => Ok(front),
+        CullMode::None => {
+            if front == back {
+                Ok(front)
+            } else {
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_polygon_mode_mismatch",
+                })
+            }
+        }
+    }
+}
+
+fn map_maxwell_logic_op(state: Maxwell3dLogicOpState) -> Result<Option<LogicOp>, GpuExecError> {
+    if !state.enable {
+        return Ok(None);
+    }
+    let op = match state.op {
+        0x1500 => LogicOp::Clear,
+        0x1501 => LogicOp::And,
+        0x1502 => LogicOp::AndReverse,
+        0x1503 => LogicOp::Copy,
+        0x1504 => LogicOp::AndInverted,
+        0x1505 => LogicOp::NoOp,
+        0x1506 => LogicOp::Xor,
+        0x1507 => LogicOp::Or,
+        0x1508 => LogicOp::Nor,
+        0x1509 => LogicOp::Equiv,
+        0x150A => LogicOp::Invert,
+        0x150B => LogicOp::OrReverse,
+        0x150C => LogicOp::CopyInverted,
+        0x150D => LogicOp::OrInverted,
+        0x150E => LogicOp::Nand,
+        0x150F => LogicOp::Set,
+        _ => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_logic_op",
+            });
+        }
+    };
+    Ok(Some(op))
+}
+
+fn resolve_draw_depth_bias(
+    topology: Maxwell3dTopology,
+    polygon_mode: PolygonMode,
+    offset: Maxwell3dPolygonOffsetState,
+) -> Result<(DepthBiasMode, DepthBiasParams), GpuExecError> {
+    let enabled = match topology {
+        Maxwell3dTopology::PointList => offset.point_enable,
+        Maxwell3dTopology::LineList | Maxwell3dTopology::LineStrip => offset.line_enable,
+        Maxwell3dTopology::TriangleList | Maxwell3dTopology::TriangleStrip => match polygon_mode {
+            PolygonMode::Point => offset.point_enable,
+            PolygonMode::Line => offset.line_enable,
+            PolygonMode::Fill => offset.fill_enable,
+        },
+    };
+    if !enabled {
+        return Ok((DepthBiasMode::Disabled, DepthBiasParams::default()));
+    }
+    // Maxwell DEPTH_BIAS is 2x OpenGL/Vulkan depthBiasConstantFactor (Vibeden vk_rasterizer.cpp:10239).
+    let constant = f32::from_bits(offset.depth_bias_bits) * 0.5;
+    let clamp = f32::from_bits(offset.clamp_bits);
+    let slope = f32::from_bits(offset.slope_factor_bits);
+    if !constant.is_finite() || !clamp.is_finite() || !slope.is_finite() {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"));
+    }
+    Ok((
+        DepthBiasMode::Enabled,
+        DepthBiasParams {
+            constant_factor_bits: constant.to_bits(),
+            clamp_bits: clamp.to_bits(),
+            slope_factor_bits: slope.to_bits(),
+        },
+    ))
+}
+
+fn resolve_draw_primitive_restart(
+    topology: Maxwell3dTopology,
+    indexed: Option<&Maxwell3dIndexBufferSnapshot>,
+    restart: Maxwell3dPrimitiveRestartState,
+) -> Result<PrimitiveRestartMode, GpuExecError> {
+    if !restart.enable {
+        return Ok(PrimitiveRestartMode::Disabled);
+    }
+    let Some(ib) = indexed else {
+        // Non-indexed draws have no index buffer; primitive restart is a no-op.
+        return Ok(PrimitiveRestartMode::Disabled);
+    };
+    if !matches!(
+        topology,
+        Maxwell3dTopology::LineStrip | Maxwell3dTopology::TriangleStrip
+    ) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_primitive_restart_topology",
+        });
+    }
+    let expected = match ib.format_bytes {
+        2 => u32::from(u16::MAX),
+        4 => u32::MAX,
+        _ => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_primitive_restart_index",
+            });
+        }
+    };
+    if restart.index != expected {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_primitive_restart_index",
+        });
+    }
+    Ok(PrimitiveRestartMode::Enabled)
 }
 
 /// Maps a raw Maxwell `RenderTargetFormat` code to [`MaxwellRtFormat`], failing closed on unknown codes.
@@ -1449,6 +1579,7 @@ struct WorkerDrawReq {
     stencil_state: StencilState,
     blend_states: Vec<BlendState>,
     blend_constants: [f32; 4],
+    depth_bias: DepthBiasParams,
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
@@ -1602,6 +1733,7 @@ impl WorkerState {
             rasterizer_state: req.rasterizer_state,
         };
         session.set_blend_constants(req.blend_constants);
+        session.set_depth_bias(req.depth_bias);
         match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
@@ -2600,6 +2732,44 @@ fn resolve_fixed_point_size_bits(
     }
 }
 
+fn resolve_draw_rasterizer_and_bias(
+    cmd: &Maxwell3dDrawSnapshot,
+    topology: Maxwell3dTopology,
+    base: RasterizerState,
+    fixed_point_size_bits: Option<u32>,
+    invert_point_coord_y: bool,
+    alpha_test: Option<viberden_shader::AlphaTestConfig>,
+) -> Result<(RasterizerState, DepthBiasParams), GpuExecError> {
+    let polygon_mode = resolve_draw_polygon_mode(
+        cmd.polygon_mode_front,
+        cmd.polygon_mode_back,
+        base.cull_mode,
+    )?;
+    let logic_op = map_maxwell_logic_op(cmd.logic_op)?;
+    let (depth_bias_mode, depth_bias) =
+        resolve_draw_depth_bias(topology, polygon_mode, cmd.polygon_offset)?;
+    let primitive_restart_mode =
+        resolve_draw_primitive_restart(topology, cmd.index_buffer.as_ref(), cmd.primitive_restart)?;
+    let viewport_swizzle =
+        viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
+    Ok((
+        RasterizerState {
+            fixed_point_size_bits,
+            rasterizer_discard_enable: !cmd.rasterize_enable,
+            invert_point_coord_y,
+            alpha_test,
+            viewport_swizzle,
+            convert_depth_mode_minus_one_to_one: cmd.depth_mode_minus_one_to_one,
+            polygon_mode,
+            depth_bias_mode,
+            primitive_restart_mode,
+            logic_op,
+            ..base
+        },
+        depth_bias,
+    ))
+}
+
 fn validate_fs_window_origin(
     window_origin: Maxwell3dWindowOrigin,
     input_attrs: &[AttrId],
@@ -3007,12 +3177,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
-        let viewport_swizzle =
-            viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
-        let convert_depth = cmd.depth_mode_minus_one_to_one;
         let mut vs_cfg = self.translate_config;
-        vs_cfg.viewport_swizzle = viewport_swizzle;
-        vs_cfg.convert_depth_mode_minus_one_to_one = convert_depth;
+        vs_cfg.viewport_swizzle =
+            viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
+        vs_cfg.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
         let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
         fs_cfg.invert_point_coord_y = invert_point_coord_y;
         fs_cfg.alpha_test = alpha_test;
@@ -3080,6 +3248,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             formats: ctx.formats,
             depth_format: Some(depth_format),
         };
+        let (rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
+            cmd,
+            topology,
+            ctx.rasterizer_state,
+            fixed_point_size_bits,
+            invert_point_coord_y,
+            alpha_test,
+        )?;
         let req = Box::new(WorkerDrawReq {
             target,
             initial_rt_pixels,
@@ -3100,15 +3276,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             stencil_state: ctx.stencil_state,
             blend_states,
             blend_constants: cmd.blend_color_bits.map(f32::from_bits),
-            rasterizer_state: RasterizerState {
-                fixed_point_size_bits,
-                rasterizer_discard_enable: !cmd.rasterize_enable,
-                invert_point_coord_y,
-                alpha_test,
-                viewport_swizzle,
-                convert_depth_mode_minus_one_to_one: convert_depth,
-                ..ctx.rasterizer_state
-            },
+            depth_bias,
+            rasterizer_state,
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
             kind,
@@ -4219,6 +4388,15 @@ mod tests {
             point_sprite_enable: false,
             point_sprite_origin_top: false,
             rasterize_enable: true,
+            polygon_mode_front: 0x1B02,
+            polygon_mode_back: 0x1B02,
+            polygon_offset: viberden_gpu_core::maxwell::Maxwell3dPolygonOffsetState::default(),
+            primitive_restart: viberden_gpu_core::maxwell::Maxwell3dPrimitiveRestartState::default(
+            ),
+            logic_op: viberden_gpu_core::maxwell::Maxwell3dLogicOpState {
+                enable: false,
+                op: 0x1503,
+            },
         }
     }
 
@@ -8884,12 +9062,7 @@ mod tests {
             Ok(RasterizerState {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::Clockwise,
-                fixed_point_size_bits: None,
-                rasterizer_discard_enable: false,
-                invert_point_coord_y: false,
-                alpha_test: None,
-                viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
-                convert_depth_mode_minus_one_to_one: false,
+                ..RasterizerState::default()
             })
         );
         assert_eq!(
@@ -8897,12 +9070,7 @@ mod tests {
             Ok(RasterizerState {
                 cull_mode: CullMode::Front,
                 front_face: FrontFace::CounterClockwise,
-                fixed_point_size_bits: None,
-                rasterizer_discard_enable: false,
-                invert_point_coord_y: false,
-                alpha_test: None,
-                viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
-                convert_depth_mode_minus_one_to_one: false,
+                ..RasterizerState::default()
             })
         );
     }
@@ -12419,16 +12587,9 @@ mod tests {
         ];
         for &(seq, fs_off, depth_on, expected_rgba) in cases {
             let mut pb_n = Vec::new();
-            push_one(
-                &mut pb_n,
-                maxwell3d_reg::DEPTH_TEST_ENABLE,
-                u32::from(depth_on),
-            );
-            push_one(
-                &mut pb_n,
-                maxwell3d_reg::DEPTH_WRITE_ENABLE,
-                u32::from(depth_on),
-            );
+            let d = u32::from(depth_on);
+            push_one(&mut pb_n, maxwell3d_reg::DEPTH_TEST_ENABLE, d);
+            push_one(&mut pb_n, maxwell3d_reg::DEPTH_WRITE_ENABLE, d);
             push_one(&mut pb_n, maxwell3d_reg::PIPELINES_BASE + 0x51, fs_off);
             push_one(&mut pb_n, maxwell3d_reg::DRAW_BEGIN, 4);
             push_one(&mut pb_n, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
@@ -12450,6 +12611,311 @@ mod tests {
                 assert!((z - 0.25).abs() < 1e-4, "expected FragDepth 0.25, got {z}");
             }
         }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w19_polygon_mode_logic_op_depth_bias_and_restart_mappers() {
+        use super::{
+            DepthBiasMode, PolygonMode, PrimitiveRestartMode, map_maxwell_logic_op,
+            resolve_draw_depth_bias, resolve_draw_polygon_mode, resolve_draw_primitive_restart,
+        };
+        use viberden_gpu_core::maxwell::{
+            Maxwell3dIndexBufferSnapshot, Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState,
+            Maxwell3dPrimitiveRestartState,
+        };
+        assert_eq!(
+            resolve_draw_polygon_mode(0x1B02, 0x1B02, CullMode::None),
+            Ok(PolygonMode::Fill)
+        );
+        assert_eq!(
+            resolve_draw_polygon_mode(0x1B01, 0x1B00, CullMode::Back),
+            Ok(PolygonMode::Line)
+        );
+        assert_eq!(
+            resolve_draw_polygon_mode(0x1B01, 0x1B00, CullMode::Front),
+            Ok(PolygonMode::Point)
+        );
+        assert!(matches!(
+            resolve_draw_polygon_mode(0x1B01, 0x1B02, CullMode::None),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_polygon_mode_mismatch"
+            })
+        ));
+        assert!(matches!(
+            resolve_draw_polygon_mode(0x9999, 0x1B02, CullMode::None),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_polygon_mode"
+            })
+        ));
+
+        // All 16 LogicOp codes map cleanly; disabled ignores invalid raw op; enabled invalid fails.
+        assert_eq!(
+            map_maxwell_logic_op(Maxwell3dLogicOpState {
+                enable: false,
+                op: 0xDEAD
+            }),
+            Ok(None)
+        );
+        for raw in 0x1500u32..=0x150Fu32 {
+            assert!(
+                map_maxwell_logic_op(Maxwell3dLogicOpState {
+                    enable: true,
+                    op: raw
+                })
+                .unwrap()
+                .is_some()
+            );
+        }
+        assert!(matches!(
+            map_maxwell_logic_op(Maxwell3dLogicOpState {
+                enable: true,
+                op: 0x1510
+            }),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_logic_op"
+            })
+        ));
+
+        // Polygon offset selects per-mode enable and halves Maxwell DEPTH_BIAS.
+        let off = Maxwell3dPolygonOffsetState {
+            point_enable: false,
+            line_enable: false,
+            fill_enable: true,
+            slope_factor_bits: 1.5_f32.to_bits(),
+            depth_bias_bits: 6.0_f32.to_bits(),
+            clamp_bits: 0.25_f32.to_bits(),
+        };
+        let (mode, params) =
+            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Fill, off)
+                .unwrap();
+        assert_eq!(mode, DepthBiasMode::Enabled);
+        assert_eq!(params.constant_factor_bits, 3.0_f32.to_bits());
+        assert_eq!(params.slope_factor_bits, 1.5_f32.to_bits());
+        assert_eq!(params.clamp_bits, 0.25_f32.to_bits());
+        assert_eq!(
+            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Line, off)
+                .unwrap()
+                .0,
+            DepthBiasMode::Disabled
+        );
+        let nan_off = Maxwell3dPolygonOffsetState {
+            point_enable: true,
+            depth_bias_bits: f32::NAN.to_bits(),
+            ..Maxwell3dPolygonOffsetState::default()
+        };
+        assert_eq!(
+            resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
+            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"))
+        );
+
+        // Primitive restart: non-indexed is no-op, U16/U32 strip accepted, bad index/topology rejected.
+        let ib16 = Maxwell3dIndexBufferSnapshot {
+            range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
+                GpuVAddr::new(0x1000),
+                ByteLen::new(16),
+            )
+            .unwrap(),
+            gpu_va: GpuVAddr::new(0x1000),
+            limit: GpuVAddr::new(0x100F),
+            format_bytes: 2,
+            first: 0,
+            count: 7,
+        };
+        let rs_u16 = Maxwell3dPrimitiveRestartState {
+            enable: true,
+            index: 0xFFFF,
+        };
+        assert_eq!(
+            resolve_draw_primitive_restart(Maxwell3dTopology::TriangleStrip, None, rs_u16),
+            Ok(PrimitiveRestartMode::Disabled)
+        );
+        assert_eq!(
+            resolve_draw_primitive_restart(Maxwell3dTopology::TriangleStrip, Some(&ib16), rs_u16),
+            Ok(PrimitiveRestartMode::Enabled)
+        );
+        assert!(matches!(
+            resolve_draw_primitive_restart(Maxwell3dTopology::TriangleList, Some(&ib16), rs_u16),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_primitive_restart_topology"
+            })
+        ));
+        assert!(matches!(
+            resolve_draw_primitive_restart(
+                Maxwell3dTopology::TriangleStrip,
+                Some(&ib16),
+                Maxwell3dPrimitiveRestartState {
+                    enable: true,
+                    index: 0x1234
+                }
+            ),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_primitive_restart_index"
+            })
+        ));
+    }
+
+    #[test]
+    fn rtx_w19_polygon_offset_primitive_restart_and_logic_op() {
+        let (w, h) = (8u32, 8u32);
+        let (rt_va, zeta_va, vb_va, ib_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0012_0000u32,
+            0x0014_0000u32,
+            0x0015_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        bus.map_zero(u64::from(zeta_va), (w * h * 4) as usize);
+
+        // 6 vertices: left strip tri (x in [-1, -0.5]) + right strip tri (x in [0.5, 1]), gap in middle.
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, // 0
+            -0.5, -1.0, 0.5, 1.0, // 1
+            -1.0, 1.0, 0.5, 1.0, // 2
+            0.5, -1.0, 0.5, 1.0, // 3
+            1.0, -1.0, 0.5, 1.0, // 4
+            1.0, 1.0, 0.5, 1.0, // 5
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+        let indices: Vec<u8> = [0u16, 1, 2, 0xFFFF, 3, 4, 5]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        bus.write_bytes(u64::from(ib_va), &indices);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_red = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_red);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 20).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, rt_va, w * 4, h, 0xD5, 1 << 12, 1, 0, 0],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, zeta_va, 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        // Clear to blue (0, 0, 255, 255) and depth 0.5.
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 0.5_f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                0x6420,
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 16, 0, vb_va],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[0, vb_va + 95],
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        // Enable depth test Less + negative polygon offset depth bias so z=0.5 passes Less against 0.5!
+        // Also enable LOGIC_OP Xor (red XOR blue = magenta with alpha 0) and PRIMITIVE_RESTART 0xFFFF!
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x201);
+        push_one(&mut pb, maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_BIAS, (-200.0_f32).to_bits());
+        push_one(&mut pb, maxwell3d_reg::LOGIC_OP_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::LOGIC_OP_FUNC, 0x1506); // Xor
+        push_one(&mut pb, maxwell3d_reg::PRIMITIVE_RESTART_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::PRIMITIVE_RESTART_INDEX, 0xFFFF);
+        // Indexed TriangleStrip (topology 5) with 7 U16 indices (format 1 = U16).
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::INDEX_BUFFER_BASE,
+            &[0, ib_va, 0, ib_va + 13, 1, 0, 7],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 5);
+        push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 7);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let fb = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let left = (w * 4) as usize;
+        let mid = ((3 * w + 4) * 4) as usize;
+        let right = ((w + 7) * 4) as usize;
+        // Left & right triangles drew red XOR blue = (255, 0, 255, 0); middle stayed clear blue!
+        assert_eq!(&fb[left..left + 4], &[255, 0, 255, 0]);
+        assert_eq!(&fb[mid..mid + 4], &[0, 0, 255, 255]);
+        assert_eq!(&fb[right..right + 4], &[255, 0, 255, 0]);
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

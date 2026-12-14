@@ -95,6 +95,97 @@ impl FrontFace {
     }
 }
 
+/// Polygon rasterization mode (`POLYGON_MODE_FRONT`/`BACK`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolygonMode {
+    #[default]
+    Fill,
+    Line,
+    Point,
+}
+
+impl PolygonMode {
+    pub(crate) const fn to_vk(self) -> vk::PolygonMode {
+        match self {
+            Self::Fill => vk::PolygonMode::FILL,
+            Self::Line => vk::PolygonMode::LINE,
+            Self::Point => vk::PolygonMode::POINT,
+        }
+    }
+}
+
+/// Whether polygon offset depth bias is enabled on the graphics pipeline.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DepthBiasMode {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+/// Dynamic depth bias parameters passed to `vkCmdSetDepthBias`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DepthBiasParams {
+    /// Vulkan `depthBiasConstantFactor` IEEE-754 `f32` bits (Maxwell `DEPTH_BIAS * 0.5`).
+    pub constant_factor_bits: u32,
+    /// Vulkan `depthBiasClamp` IEEE-754 `f32` bits (`DEPTH_BIAS_CLAMP`).
+    pub clamp_bits: u32,
+    /// Vulkan `depthBiasSlopeFactor` IEEE-754 `f32` bits (`SLOPE_SCALE_DEPTH_BIAS`).
+    pub slope_factor_bits: u32,
+}
+
+/// Whether Vulkan primitive restart (`0xFFFF` / `0xFFFF_FFFF`) is enabled on input assembly.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrimitiveRestartMode {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+/// Framebuffer logical operation (`LOGIC_OP.operation`, `0x1500..=0x150F`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogicOp {
+    Clear,
+    And,
+    AndReverse,
+    #[default]
+    Copy,
+    AndInverted,
+    NoOp,
+    Xor,
+    Or,
+    Nor,
+    Equiv,
+    Invert,
+    OrReverse,
+    CopyInverted,
+    OrInverted,
+    Nand,
+    Set,
+}
+
+impl LogicOp {
+    pub(crate) const fn to_vk(self) -> vk::LogicOp {
+        match self {
+            Self::Clear => vk::LogicOp::CLEAR,
+            Self::And => vk::LogicOp::AND,
+            Self::AndReverse => vk::LogicOp::AND_REVERSE,
+            Self::Copy => vk::LogicOp::COPY,
+            Self::AndInverted => vk::LogicOp::AND_INVERTED,
+            Self::NoOp => vk::LogicOp::NO_OP,
+            Self::Xor => vk::LogicOp::XOR,
+            Self::Or => vk::LogicOp::OR,
+            Self::Nor => vk::LogicOp::NOR,
+            Self::Equiv => vk::LogicOp::EQUIVALENT,
+            Self::Invert => vk::LogicOp::INVERT,
+            Self::OrReverse => vk::LogicOp::OR_REVERSE,
+            Self::CopyInverted => vk::LogicOp::COPY_INVERTED,
+            Self::OrInverted => vk::LogicOp::OR_INVERTED,
+            Self::Nand => vk::LogicOp::NAND,
+            Self::Set => vk::LogicOp::SET,
+        }
+    }
+}
+
 /// Rasterizer culling and front-face winding pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RasterizerState {
@@ -112,6 +203,14 @@ pub struct RasterizerState {
     pub viewport_swizzle: viberden_shader::ViewportSwizzle,
     /// When `true`, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` (`DEPTH_MODE == MinusOneToOne`).
     pub convert_depth_mode_minus_one_to_one: bool,
+    /// Polygon rasterization fill mode (`POLYGON_MODE_FRONT`/`BACK`).
+    pub polygon_mode: PolygonMode,
+    /// Whether polygon offset depth bias is active on the pipeline.
+    pub depth_bias_mode: DepthBiasMode,
+    /// Whether Vulkan primitive restart is enabled on input assembly.
+    pub primitive_restart_mode: PrimitiveRestartMode,
+    /// Optional framebuffer logical operation (`LOGIC_OP`).
+    pub logic_op: Option<LogicOp>,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1418,6 +1517,10 @@ mod tests {
                 alpha_test: None,
                 viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
                 convert_depth_mode_minus_one_to_one: false,
+                polygon_mode: super::PolygonMode::Fill,
+                depth_bias_mode: super::DepthBiasMode::Disabled,
+                primitive_restart_mode: super::PrimitiveRestartMode::Disabled,
+                logic_op: None,
             }
         );
         let d_off_a = super::DepthState {

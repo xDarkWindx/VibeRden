@@ -48,6 +48,16 @@ pub mod maxwell3d_reg {
     pub const CLEAR_DEPTH: u16 = 0x0364;
     /// `CLEAR_STENCIL` (`0x0DA0 / 4`).
     pub const CLEAR_STENCIL: u16 = 0x0368;
+    /// `POLYGON_MODE_FRONT` (`0x0DAC / 4`: `0x1B00=Point, 0x1B01=Line, 0x1B02=Fill`, default `0x1B02`).
+    pub const POLYGON_MODE_FRONT: u16 = 0x036B;
+    /// `POLYGON_MODE_BACK` (`0x0DB0 / 4`: `0x1B00=Point, 0x1B01=Line, 0x1B02=Fill`, default `0x1B02`).
+    pub const POLYGON_MODE_BACK: u16 = 0x036C;
+    /// `POLYGON_OFFSET_POINT_ENABLE` (`0x0DC0 / 4`).
+    pub const POLYGON_OFFSET_POINT_ENABLE: u16 = 0x0370;
+    /// `POLYGON_OFFSET_LINE_ENABLE` (`0x0DC4 / 4`).
+    pub const POLYGON_OFFSET_LINE_ENABLE: u16 = 0x0371;
+    /// `POLYGON_OFFSET_FILL_ENABLE` (`0x0DC8 / 4`).
+    pub const POLYGON_OFFSET_FILL_ENABLE: u16 = 0x0372;
     /// `FRAGMENT_BARRIER` (`0x0DE0 / 4`).
     pub const FRAGMENT_BARRIER: u16 = 0x0378;
     /// `SCISSOR_TEST[0]` base (`0x0E00 / 4`), stride `4` words.
@@ -134,6 +144,8 @@ pub mod maxwell3d_reg {
     pub const ZETA_ENABLE: u16 = 0x054E;
     /// `TEX_SAMPLER` (TSC pool) base (`0x155C / 4`: `addr_hi`, `addr_lo`, `limit`).
     pub const TEX_SAMPLER_BASE: u16 = 0x0557;
+    /// `SLOPE_SCALE_DEPTH_BIAS` (`0x156C / 4`, IEEE-754 `f32`).
+    pub const SLOPE_SCALE_DEPTH_BIAS: u16 = 0x055B;
     /// `TEX_HEADER` (TIC pool) base (`0x1574 / 4`: `addr_hi`, `addr_lo`, `limit`).
     pub const TEX_HEADER_BASE: u16 = 0x055D;
     /// `STENCIL_TWO_SIDE_ENABLE` (`0x1594 / 4`, power-on default `1`).
@@ -148,6 +160,8 @@ pub mod maxwell3d_reg {
     pub const STENCIL_BACK_OP_FUNC: u16 = 0x0569;
     /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
+    /// `DEPTH_BIAS` (`0x15BC / 4`, IEEE-754 `f32`, 2x Vulkan constant depth bias factor).
+    pub const DEPTH_BIAS: u16 = 0x056F;
     /// `POINT_SPRITE` (`0x1604 / 4`: bit 2 = `origin`, `0 = Bottom`, `1 = Top`).
     pub const POINT_SPRITE: u16 = 0x0581;
     /// `PROGRAM_REGION` base (`0x1608 / 4`: `addr_hi`, `addr_lo`).
@@ -156,10 +170,16 @@ pub mod maxwell3d_reg {
     pub const DRAW_END: u16 = 0x0585;
     /// `DRAW_BEGIN` (`0x1618 / 4`).
     pub const DRAW_BEGIN: u16 = 0x0586;
+    /// `PRIMITIVE_RESTART.enabled` (`0x1644 / 4`).
+    pub const PRIMITIVE_RESTART_ENABLE: u16 = 0x0591;
+    /// `PRIMITIVE_RESTART.index` (`0x1648 / 4`).
+    pub const PRIMITIVE_RESTART_INDEX: u16 = 0x0592;
     /// `INDEX_BUFFER` base (`0x17C8 / 4`: `start_hi`, `start_lo`, `limit_hi`, `limit_lo`, `format`, `first`, `count`).
     pub const INDEX_BUFFER_BASE: u16 = 0x05F2;
     /// `INDEX_BUFFER_COUNT` (`0x17E0 / 4`).
     pub const INDEX_BUFFER_COUNT: u16 = 0x05F8;
+    /// `DEPTH_BIAS_CLAMP` (`0x187C / 4`, IEEE-754 `f32`).
+    pub const DEPTH_BIAS_CLAMP: u16 = 0x061F;
     /// `VERTEX_STREAM_INSTANCES[0]` base (`0x1880 / 4`), `32` streams.
     pub const VERTEX_STREAM_INSTANCES_BASE: u16 = 0x0620;
     /// `POINT_SIZE_ATTRIBUTE` (`0x1910 / 4`: bit 0 = program point-size enable).
@@ -174,6 +194,10 @@ pub mod maxwell3d_reg {
     pub const VIEWPORT_SCALE_OFFSET_ENABLED: u16 = 0x064B;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
+    /// `LOGIC_OP.enable` (`0x19C4 / 4`).
+    pub const LOGIC_OP_ENABLE: u16 = 0x0671;
+    /// `LOGIC_OP.operation` (`0x19C8 / 4`: `0x1500..=0x150F`, power-on default `0x1503` = Copy).
+    pub const LOGIC_OP_FUNC: u16 = 0x0672;
     /// `TOPOLOGY_OVERRIDE` (`0x1970 / 4`).
     pub const TOPOLOGY_OVERRIDE: u16 = 0x065C;
     /// `DEPTH_BOUNDS_ENABLE` (`0x19BC / 4`).
@@ -469,6 +493,41 @@ pub struct Maxwell3dSurfaceClip {
     pub height: u16,
 }
 
+/// Decoded Maxwell 3D polygon offset / depth bias registers (`0x0370..=0x0372`, `0x055B`, `0x056F`, `0x061F`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dPolygonOffsetState {
+    /// Enable polygon offset for point rasterization (`POLYGON_OFFSET_POINT_ENABLE`, `0x0370`).
+    pub point_enable: bool,
+    /// Enable polygon offset for line rasterization (`POLYGON_OFFSET_LINE_ENABLE`, `0x0371`).
+    pub line_enable: bool,
+    /// Enable polygon offset for filled polygon rasterization (`POLYGON_OFFSET_FILL_ENABLE`, `0x0372`).
+    pub fill_enable: bool,
+    /// Slope-scaled depth bias factor IEEE-754 `f32` bits (`SLOPE_SCALE_DEPTH_BIAS`, `0x055B`).
+    pub slope_factor_bits: u32,
+    /// Constant depth bias IEEE-754 `f32` bits (`DEPTH_BIAS`, `0x056F`, 2x Vulkan constant factor).
+    pub depth_bias_bits: u32,
+    /// Maximum/minimum depth bias clamp IEEE-754 `f32` bits (`DEPTH_BIAS_CLAMP`, `0x061F`).
+    pub clamp_bits: u32,
+}
+
+/// Decoded Maxwell 3D primitive restart state (`PRIMITIVE_RESTART`, `0x0591..=0x0592`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dPrimitiveRestartState {
+    /// Whether primitive restart is enabled (`PRIMITIVE_RESTART.enabled`, `0x0591`).
+    pub enable: bool,
+    /// Restart index sentinel (`PRIMITIVE_RESTART.index`, `0x0592`).
+    pub index: u32,
+}
+
+/// Decoded Maxwell 3D framebuffer logic-op state (`LOGIC_OP`, `0x0671..=0x0672`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dLogicOpState {
+    /// Whether logical framebuffer operations are enabled (`LOGIC_OP.enable`, `0x0671`).
+    pub enable: bool,
+    /// Raw Maxwell/GL logic op code (`LOGIC_OP.operation`, `0x0672`, `0x1500..=0x150F`).
+    pub op: u32,
+}
+
 /// Captured target surfaces and scissor state for a `CLEAR_SURFACE` operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dClearTargets {
@@ -601,6 +660,16 @@ pub struct Maxwell3dDrawState {
     pub point_sprite_origin_top: bool,
     /// Whether rasterization is enabled (`RASTERIZE_ENABLE`, `0x00DF`, default `true`).
     pub rasterize_enable: bool,
+    /// Front-facing polygon rasterization mode (`POLYGON_MODE_FRONT`, `0x036B`, default `0x1B02` Fill).
+    pub polygon_mode_front: u32,
+    /// Back-facing polygon rasterization mode (`POLYGON_MODE_BACK`, `0x036C`, default `0x1B02` Fill).
+    pub polygon_mode_back: u32,
+    /// Polygon offset / depth bias state.
+    pub polygon_offset: Maxwell3dPolygonOffsetState,
+    /// Primitive restart enable and index sentinel.
+    pub primitive_restart: Maxwell3dPrimitiveRestartState,
+    /// Framebuffer logic-op state.
+    pub logic_op: Maxwell3dLogicOpState,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -812,6 +881,9 @@ impl Maxwell3dEngine {
         regs.set_reset_default(maxwell3d_reg::POINT_SIZE, 1.0_f32.to_bits());
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
         regs.set_reset_default(maxwell3d_reg::GL_CULL_FACE, 0x0405);
+        regs.set_reset_default(maxwell3d_reg::POLYGON_MODE_FRONT, 0x1B02); // Fill
+        regs.set_reset_default(maxwell3d_reg::POLYGON_MODE_BACK, 0x1B02); // Fill
+        regs.set_reset_default(maxwell3d_reg::LOGIC_OP_FUNC, 0x1503); // Copy
         // Stencil power-on defaults (`Vibeden maxwell_3d.cpp:243-255`).
         for r in [
             maxwell3d_reg::STENCIL_FRONT_OP_FAIL,
@@ -1691,6 +1763,24 @@ impl Maxwell3dEngine {
             point_sprite_enable: self.regs.read(maxwell3d_reg::POINT_SPRITE_ENABLE) != 0,
             point_sprite_origin_top: ((self.regs.read(maxwell3d_reg::POINT_SPRITE) >> 2) & 1) != 0,
             rasterize_enable: self.regs.read(maxwell3d_reg::RASTERIZE_ENABLE) != 0,
+            polygon_mode_front: self.regs.read(maxwell3d_reg::POLYGON_MODE_FRONT),
+            polygon_mode_back: self.regs.read(maxwell3d_reg::POLYGON_MODE_BACK),
+            polygon_offset: Maxwell3dPolygonOffsetState {
+                point_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE) != 0,
+                line_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE) != 0,
+                fill_enable: self.regs.read(maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE) != 0,
+                slope_factor_bits: self.regs.read(maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS),
+                depth_bias_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS),
+                clamp_bits: self.regs.read(maxwell3d_reg::DEPTH_BIAS_CLAMP),
+            },
+            primitive_restart: Maxwell3dPrimitiveRestartState {
+                enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
+                index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
+            },
+            logic_op: Maxwell3dLogicOpState {
+                enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
+                op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),
+            },
         })
     }
 
@@ -4506,6 +4596,115 @@ mod tests {
         assert_eq!(state.viewport_swizzle_raw, 0x6430);
         assert!(!state.viewport_scale_offset_enable);
         assert!(state.depth_mode_minus_one_to_one);
+        Ok(())
+    }
+
+    #[test]
+    fn polygon_mode_offset_restart_and_logic_op_defaults_and_decode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected default DrawArrays".into());
+        };
+        assert_eq!(state.polygon_mode_front, 0x1B02);
+        assert_eq!(state.polygon_mode_back, 0x1B02);
+        assert!(!state.polygon_offset.point_enable);
+        assert!(!state.polygon_offset.line_enable);
+        assert!(!state.polygon_offset.fill_enable);
+        assert!(!state.primitive_restart.enable);
+        assert!(!state.logic_op.enable);
+        assert_eq!(state.logic_op.op, 0x1503);
+
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POLYGON_MODE_FRONT,
+            0x1B01,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::POLYGON_MODE_BACK, 0x1B00, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POLYGON_OFFSET_POINT_ENABLE,
+            1,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POLYGON_OFFSET_LINE_ENABLE,
+            1,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE,
+            1,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::SLOPE_SCALE_DEPTH_BIAS,
+            1.5_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::DEPTH_BIAS,
+            4.0_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::DEPTH_BIAS_CLAMP,
+            0.25_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::PRIMITIVE_RESTART_ENABLE,
+            1,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::PRIMITIVE_RESTART_INDEX,
+            0xFFFF,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::LOGIC_OP_ENABLE, 1, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::LOGIC_OP_FUNC, 0x1506, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for rasterizer/OM extras".into());
+        };
+        assert_eq!(state.polygon_mode_front, 0x1B01);
+        assert_eq!(state.polygon_mode_back, 0x1B00);
+        assert!(state.polygon_offset.point_enable);
+        assert!(state.polygon_offset.line_enable);
+        assert!(state.polygon_offset.fill_enable);
+        assert_eq!(state.polygon_offset.slope_factor_bits, 1.5_f32.to_bits());
+        assert_eq!(state.polygon_offset.depth_bias_bits, 4.0_f32.to_bits());
+        assert_eq!(state.polygon_offset.clamp_bits, 0.25_f32.to_bits());
+        assert!(state.primitive_restart.enable);
+        assert_eq!(state.primitive_restart.index, 0xFFFF);
+        assert!(state.logic_op.enable);
+        assert_eq!(state.logic_op.op, 0x1506);
         Ok(())
     }
 

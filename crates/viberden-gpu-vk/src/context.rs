@@ -365,19 +365,37 @@ fn query_physical_device(
     Ok(Some(((pdev, qfi, maint1_ready), facts, exts)))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LogicalDeviceFeatureFlags {
-    independent_blend: bool,
-    large_points: bool,
-    depth_bounds: bool,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogicalDeviceFeatureFlags(u32);
 
 impl LogicalDeviceFeatureFlags {
-    const ALL: Self = Self {
-        independent_blend: true,
-        large_points: true,
-        depth_bounds: true,
-    };
+    const INDEPENDENT_BLEND: u32 = 1 << 0;
+    const LARGE_POINTS: u32 = 1 << 1;
+    const DEPTH_BOUNDS: u32 = 1 << 2;
+    const FILL_MODE_NON_SOLID: u32 = 1 << 3;
+    const DEPTH_BIAS_CLAMP: u32 = 1 << 4;
+    const LOGIC_OP: u32 = 1 << 5;
+    const ALL: Self = Self(
+        Self::INDEPENDENT_BLEND
+            | Self::LARGE_POINTS
+            | Self::DEPTH_BOUNDS
+            | Self::FILL_MODE_NON_SOLID
+            | Self::DEPTH_BIAS_CLAMP
+            | Self::LOGIC_OP,
+    );
+
+    const fn contains(self, bit: u32) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[cfg(test)]
+    const fn with(self, bit: u32, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
 }
 
 fn init_logical_device(
@@ -400,19 +418,43 @@ fn init_logical_device(
         .queue_priorities(&prio);
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let independent_blend =
-        allow_features.independent_blend && supported_10.independent_blend == vk::TRUE;
-    let large_points = allow_features.large_points && supported_10.large_points == vk::TRUE;
-    let depth_bounds = allow_features.depth_bounds && supported_10.depth_bounds == vk::TRUE;
+    let mut enabled_bits = 0u32;
     let mut en10 = vk::PhysicalDeviceFeatures::default();
-    if independent_blend {
+    if allow_features.contains(LogicalDeviceFeatureFlags::INDEPENDENT_BLEND)
+        && supported_10.independent_blend == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::INDEPENDENT_BLEND;
         en10 = en10.independent_blend(true);
     }
-    if large_points {
+    if allow_features.contains(LogicalDeviceFeatureFlags::LARGE_POINTS)
+        && supported_10.large_points == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::LARGE_POINTS;
         en10 = en10.large_points(true);
     }
-    if depth_bounds {
+    if allow_features.contains(LogicalDeviceFeatureFlags::DEPTH_BOUNDS)
+        && supported_10.depth_bounds == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::DEPTH_BOUNDS;
         en10 = en10.depth_bounds(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::FILL_MODE_NON_SOLID)
+        && supported_10.fill_mode_non_solid == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::FILL_MODE_NON_SOLID;
+        en10 = en10.fill_mode_non_solid(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::DEPTH_BIAS_CLAMP)
+        && supported_10.depth_bias_clamp == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::DEPTH_BIAS_CLAMP;
+        en10 = en10.depth_bias_clamp(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::LOGIC_OP)
+        && supported_10.logic_op == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::LOGIC_OP;
+        en10 = en10.logic_op(true);
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
@@ -463,18 +505,10 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok(LogicalDeviceFeatureFlags {
-        independent_blend,
-        large_points,
-        depth_bounds,
-    })
+    Ok(LogicalDeviceFeatureFlags(enabled_bits))
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "context caches independent enabled Vulkan device feature flags"
-)]
 pub struct VkHeadlessContext {
     handles: Option<VkContextHandles>,
     validation_sink: Arc<Mutex<ValidationSinkInner>>,
@@ -482,9 +516,7 @@ pub struct VkHeadlessContext {
     policy: DevicePolicy,
     surface_kind: HeadlessSurfaceKind,
     swapchain_maintenance1: bool,
-    independent_blend: bool,
-    large_points: bool,
-    depth_bounds: bool,
+    enabled_features: LogicalDeviceFeatureFlags,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -511,10 +543,10 @@ impl VkHeadlessContext {
         Self::new_internal(
             config,
             true,
-            LogicalDeviceFeatureFlags {
-                independent_blend: allow_independent_blend,
-                ..LogicalDeviceFeatureFlags::ALL
-            },
+            LogicalDeviceFeatureFlags::ALL.with(
+                LogicalDeviceFeatureFlags::INDEPENDENT_BLEND,
+                allow_independent_blend,
+            ),
         )
     }
 
@@ -526,10 +558,8 @@ impl VkHeadlessContext {
         Self::new_internal(
             config,
             true,
-            LogicalDeviceFeatureFlags {
-                large_points: allow_large_points,
-                ..LogicalDeviceFeatureFlags::ALL
-            },
+            LogicalDeviceFeatureFlags::ALL
+                .with(LogicalDeviceFeatureFlags::LARGE_POINTS, allow_large_points),
         )
     }
 
@@ -541,10 +571,8 @@ impl VkHeadlessContext {
         Self::new_internal(
             config,
             true,
-            LogicalDeviceFeatureFlags {
-                depth_bounds: allow_depth_bounds,
-                ..LogicalDeviceFeatureFlags::ALL
-            },
+            LogicalDeviceFeatureFlags::ALL
+                .with(LogicalDeviceFeatureFlags::DEPTH_BOUNDS, allow_depth_bounds),
         )
     }
 
@@ -654,9 +682,7 @@ impl VkHeadlessContext {
             policy,
             surface_kind,
             swapchain_maintenance1,
-            independent_blend: features.independent_blend,
-            large_points: features.large_points,
-            depth_bounds: features.depth_bounds,
+            enabled_features: features,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -674,19 +700,43 @@ impl VkHeadlessContext {
     /// Returns whether Vulkan 1.0 `independentBlend` was enabled on the logical device.
     #[must_use]
     pub const fn independent_blend_enabled(&self) -> bool {
-        self.independent_blend
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::INDEPENDENT_BLEND)
     }
 
     /// Returns whether Vulkan 1.0 `largePoints` was enabled on the logical device.
     #[must_use]
     pub const fn large_points_enabled(&self) -> bool {
-        self.large_points
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::LARGE_POINTS)
     }
 
     /// Returns whether Vulkan 1.0 `depthBounds` was enabled on the logical device.
     #[must_use]
     pub const fn depth_bounds_enabled(&self) -> bool {
-        self.depth_bounds
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::DEPTH_BOUNDS)
+    }
+
+    /// Returns whether Vulkan 1.0 `fillModeNonSolid` was enabled on the logical device.
+    #[must_use]
+    pub const fn fill_mode_non_solid_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::FILL_MODE_NON_SOLID)
+    }
+
+    /// Returns whether Vulkan 1.0 `depthBiasClamp` was enabled on the logical device.
+    #[must_use]
+    pub const fn depth_bias_clamp_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::DEPTH_BIAS_CLAMP)
+    }
+
+    /// Returns whether Vulkan 1.0 `logicOp` was enabled on the logical device.
+    #[must_use]
+    pub const fn logic_op_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::LOGIC_OP)
     }
 
     #[must_use]

@@ -34,9 +34,10 @@ use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
-    MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS,
-    StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthBiasMode, DepthBiasParams, DepthState,
+    Maxwell3dTexture2dUpload, MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d,
+    PolygonMode, PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS, StencilState,
+    Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
     validate_clear_depth, validate_texture_2d_upload,
 };
@@ -266,14 +267,38 @@ pub struct Maxwell3dDeviceLimits {
     pub independent_blend: bool,
     pub large_points: bool,
     pub depth_bounds: bool,
+    /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`).
+    pub extra_features: u8,
 }
 
 impl Maxwell3dDeviceLimits {
+    pub const FEAT_FILL_MODE_NON_SOLID: u8 = 1 << 0;
+    pub const FEAT_DEPTH_BIAS_CLAMP: u8 = 1 << 1;
+    pub const FEAT_LOGIC_OP: u8 = 1 << 2;
+    pub const FEAT_ALL_EXTRA: u8 =
+        Self::FEAT_FILL_MODE_NON_SOLID | Self::FEAT_DEPTH_BIAS_CLAMP | Self::FEAT_LOGIC_OP;
+
+    #[must_use]
+    pub const fn fill_mode_non_solid(&self) -> bool {
+        (self.extra_features & Self::FEAT_FILL_MODE_NON_SOLID) != 0
+    }
+
+    #[must_use]
+    pub const fn depth_bias_clamp(&self) -> bool {
+        (self.extra_features & Self::FEAT_DEPTH_BIAS_CLAMP) != 0
+    }
+
+    #[must_use]
+    pub const fn logic_op(&self) -> bool {
+        (self.extra_features & Self::FEAT_LOGIC_OP) != 0
+    }
+
     pub(crate) const fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         independent_blend: bool,
         large_points: bool,
         depth_bounds: bool,
+        extra_features: u8,
     ) -> Self {
         Self {
             max_vertex_input_attributes: limits.max_vertex_input_attributes,
@@ -292,6 +317,7 @@ impl Maxwell3dDeviceLimits {
             independent_blend,
             large_points,
             depth_bounds,
+            extra_features,
         }
     }
 
@@ -299,11 +325,22 @@ impl Maxwell3dDeviceLimits {
         let (h, _) = dev_handles(context)?;
         // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
         let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        let mut extra = 0u8;
+        if context.fill_mode_non_solid_enabled() {
+            extra |= Self::FEAT_FILL_MODE_NON_SOLID;
+        }
+        if context.depth_bias_clamp_enabled() {
+            extra |= Self::FEAT_DEPTH_BIAS_CLAMP;
+        }
+        if context.logic_op_enabled() {
+            extra |= Self::FEAT_LOGIC_OP;
+        }
         Ok(Self::from_vk_limits(
             &props.limits,
             context.independent_blend_enabled(),
             context.large_points_enabled(),
             context.depth_bounds_enabled(),
+            extra,
         ))
     }
 
@@ -1173,6 +1210,56 @@ fn validate_depth_bounds(depth_state: DepthState, limits: &Maxwell3dDeviceLimits
     Ok(())
 }
 
+fn validate_rasterizer_extras(
+    topology: Maxwell3dTopology,
+    rasterizer_state: RasterizerState,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if rasterizer_state.polygon_mode != PolygonMode::Fill && !limits.fill_mode_non_solid() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_fill_mode_non_solid_unsupported",
+        ));
+    }
+    if rasterizer_state.logic_op.is_some() && !limits.logic_op() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_logic_op_unsupported",
+        ));
+    }
+    if rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled
+        && !matches!(
+            topology,
+            Maxwell3dTopology::LineStrip | Maxwell3dTopology::TriangleStrip
+        )
+    {
+        return Err(E::RecorderStateViolation(
+            "primitive_restart_non_strip_topology",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_depth_bias_params(
+    mode: DepthBiasMode,
+    params: DepthBiasParams,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<(f32, f32, f32)> {
+    if mode == DepthBiasMode::Disabled {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    let constant = f32::from_bits(params.constant_factor_bits);
+    let clamp = f32::from_bits(params.clamp_bits);
+    let slope = f32::from_bits(params.slope_factor_bits);
+    if !constant.is_finite() || !clamp.is_finite() || !slope.is_finite() {
+        return Err(E::RecorderStateViolation("invalid_depth_bias"));
+    }
+    if clamp != 0.0 && !limits.depth_bias_clamp() {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bias_clamp_unsupported",
+        ));
+    }
+    Ok((constant, clamp, slope))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline key builder groups all content-addressed state fields"
@@ -1194,6 +1281,7 @@ pub(crate) fn compute_pipeline_key(
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
     validate_depth_bounds(depth_state, device_limits)?;
+    validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
     let vs_cfg = TranslateConfig {
         fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
@@ -1296,6 +1384,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.device_limits,
     )?;
     validate_depth_bounds(inputs.depth_state, inputs.device_limits)?;
+    validate_rasterizer_extras(
+        inputs.topology,
+        inputs.rasterizer_state,
+        inputs.device_limits,
+    )?;
     let vk_formats: Vec<vk::Format> = inputs
         .target_formats
         .iter()
@@ -1482,15 +1575,20 @@ fn build_graphics_pipeline(
     let vi = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
-    let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology.to_vk());
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(topology.to_vk())
+        .primitive_restart_enable(
+            rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled,
+        );
     let vp = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .rasterizer_discard_enable(rasterizer_state.rasterizer_discard_enable)
-        .polygon_mode(vk::PolygonMode::FILL)
+        .polygon_mode(rasterizer_state.polygon_mode.to_vk())
         .cull_mode(rasterizer_state.cull_mode.to_vk())
         .front_face(rasterizer_state.front_face.to_vk())
+        .depth_bias_enable(rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled)
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -1508,11 +1606,15 @@ fn build_graphics_pipeline(
         .iter()
         .map(|&b| canonical_blend_state(b).to_vk_attachment())
         .collect();
-    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
+    let cb = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(rasterizer_state.logic_op.is_some())
+        .logic_op(rasterizer_state.logic_op.unwrap_or_default().to_vk())
+        .attachments(&blend_atts);
     let dyn_states = [
         vk::DynamicState::VIEWPORT,
         vk::DynamicState::SCISSOR,
         vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::DEPTH_BIAS,
     ];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let depth_vk_format = depth_format.to_vk();
@@ -1638,6 +1740,7 @@ fn validate_index_bounds(
     Ok(())
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "indexed vertex bounds check validates both per-vertex and per-instance stream ranges"
@@ -1652,6 +1755,36 @@ fn validate_indexed_vertex_bounds(
     vertex_offset: i32,
     first_instance: u32,
     instance_count: u32,
+) -> Res<()> {
+    validate_indexed_vertex_bounds_with_restart(
+        vertex_layout,
+        vertex_buffers,
+        indices,
+        index_type,
+        first_index,
+        index_count,
+        vertex_offset,
+        first_instance,
+        instance_count,
+        PrimitiveRestartMode::Disabled,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounds-check helper accepts all draw index, stream, and restart parameters"
+)]
+fn validate_indexed_vertex_bounds_with_restart(
+    vertex_layout: &Maxwell3dVertexLayout,
+    vertex_buffers: &[(u32, &[u8])],
+    indices: &[u8],
+    index_type: Maxwell3dIndexType,
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+    instance_count: u32,
+    primitive_restart: PrimitiveRestartMode,
 ) -> Res<()> {
     if vertex_layout.attributes.is_empty() {
         return Ok(());
@@ -1713,12 +1846,20 @@ fn validate_indexed_vertex_bounds(
     match index_type {
         Maxwell3dIndexType::U16 => {
             for &chunk in slice.as_chunks::<2>().0 {
-                check_idx(u32::from(u16::from_le_bytes(chunk)))?;
+                let raw = u16::from_le_bytes(chunk);
+                if primitive_restart == PrimitiveRestartMode::Enabled && raw == u16::MAX {
+                    continue;
+                }
+                check_idx(u32::from(raw))?;
             }
         }
         Maxwell3dIndexType::U32 => {
             for &chunk in slice.as_chunks::<4>().0 {
-                check_idx(u32::from_le_bytes(chunk))?;
+                let raw = u32::from_le_bytes(chunk);
+                if primitive_restart == PrimitiveRestartMode::Enabled && raw == u32::MAX {
+                    continue;
+                }
+                check_idx(raw)?;
             }
         }
     }
@@ -2003,6 +2144,7 @@ pub struct Maxwell3dVkSession {
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
     blend_constants: [f32; 4],
+    depth_bias: DepthBiasParams,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -2071,6 +2213,7 @@ impl Maxwell3dVkSession {
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
             blend_constants: [0.0; 4],
+            depth_bias: DepthBiasParams::default(),
             _not_send_or_sync: PhantomData,
         })
     }
@@ -2099,6 +2242,11 @@ impl Maxwell3dVkSession {
     /// Sets the dynamic Vulkan blend constant color (`vkCmdSetBlendConstants`) for subsequent draws.
     pub const fn set_blend_constants(&mut self, rgba: [f32; 4]) {
         self.blend_constants = rgba;
+    }
+
+    /// Sets the dynamic Vulkan depth bias parameters (`vkCmdSetDepthBias`) for subsequent draws.
+    pub const fn set_depth_bias(&mut self, bias: DepthBiasParams) {
+        self.depth_bias = bias;
     }
 
     #[must_use]
@@ -3230,6 +3378,11 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         let vk_vp = desc.viewport.to_vk_against(&self.device_limits)?;
         let vk_sc = desc.scissor.to_vk()?;
+        let (bias_const, bias_clamp, bias_slope) = validate_depth_bias_params(
+            desc.rasterizer_state.depth_bias_mode,
+            self.depth_bias,
+            &self.device_limits,
+        )?;
         desc.vertex_layout.validate_against(&self.device_limits)?;
         match kind {
             DrawKind::Arrays {
@@ -3263,7 +3416,7 @@ impl Maxwell3dVkSession {
                     return Err(E::RecorderStateViolation("draw_zero_instances"));
                 }
                 validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
-                validate_indexed_vertex_bounds(
+                validate_indexed_vertex_bounds_with_restart(
                     desc.vertex_layout,
                     desc.vertex_buffers,
                     indices,
@@ -3273,6 +3426,7 @@ impl Maxwell3dVkSession {
                     vertex_offset,
                     first_instance,
                     instance_count,
+                    desc.rasterizer_state.primitive_restart_mode,
                 )?;
             }
         }
@@ -3291,14 +3445,25 @@ impl Maxwell3dVkSession {
             desc.rasterizer_state,
         )?;
         let mut transient = DrawTransient::empty();
-        let draw_res =
-            self.execute_draw_with_transient(desc, kind, &pipe, vk_vp, vk_sc, &mut transient);
+        let draw_res = self.execute_draw_with_transient(
+            desc,
+            kind,
+            &pipe,
+            vk_vp,
+            vk_sc,
+            (bias_const, bias_clamp, bias_slope),
+            &mut transient,
+        );
         if let Some(ctx) = self.context.as_ref() {
             transient.destroy(ctx);
         }
         draw_res
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal draw submission helper takes validated dynamic state alongside transient resources"
+    )]
     fn execute_draw_with_transient(
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
@@ -3306,6 +3471,7 @@ impl Maxwell3dVkSession {
         pipe: &Maxwell3dVkPipeline,
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
+        depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
     ) -> Res<()> {
         let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
@@ -3423,6 +3589,8 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
             // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
             unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
+            // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+            unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
             if let Some(set) = desc_set {
                 // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
                 unsafe {
@@ -4632,6 +4800,7 @@ mod tests {
             independent_blend: true,
             large_points: true,
             depth_bounds: true,
+            extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -6971,12 +7140,7 @@ mod tests {
                 rasterizer_state: RasterizerState {
                     cull_mode: CullMode::Back,
                     front_face: FrontFace::Clockwise,
-                    fixed_point_size_bits: None,
-                    rasterizer_discard_enable: false,
-                    invert_point_coord_y: false,
-                    alpha_test: None,
-                    viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
-                    convert_depth_mode_minus_one_to_one: false,
+                    ..RasterizerState::default()
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(
@@ -7955,5 +8119,89 @@ mod tests {
         let db_report = ctx_no_db.finish().unwrap();
         assert_eq!(db_report.error_count, 0);
         assert_eq!(db_report.warning_count, 0);
+    }
+
+    #[test]
+    fn w19_rasterizer_extras_and_depth_bias_validators_gate_features() {
+        use crate::maxwell_3d_state::{
+            DepthBiasMode, DepthBiasParams, LogicOp, PolygonMode, PrimitiveRestartMode,
+        };
+        let mut limits = test_device_limits();
+        let line_rs = RasterizerState {
+            polygon_mode: PolygonMode::Line,
+            ..RasterizerState::default()
+        };
+        assert!(
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, line_rs, &limits)
+                .is_ok()
+        );
+        let logic_rs = RasterizerState {
+            logic_op: Some(LogicOp::Xor),
+            ..RasterizerState::default()
+        };
+        assert!(
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, logic_rs, &limits)
+                .is_ok()
+        );
+        let restart_rs = RasterizerState {
+            primitive_restart_mode: PrimitiveRestartMode::Enabled,
+            ..RasterizerState::default()
+        };
+        assert!(
+            super::validate_rasterizer_extras(
+                Maxwell3dTopology::TriangleStrip,
+                restart_rs,
+                &limits
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, restart_rs, &limits),
+            Err(VkBackendError::RecorderStateViolation(
+                "primitive_restart_non_strip_topology"
+            ))
+        );
+        limits.extra_features = 0;
+        assert_eq!(
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, line_rs, &limits),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_fill_mode_non_solid_unsupported"
+            ))
+        );
+        assert_eq!(
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, logic_rs, &limits),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_logic_op_unsupported"
+            ))
+        );
+        let bias = DepthBiasParams {
+            constant_factor_bits: 2.0_f32.to_bits(),
+            clamp_bits: 0.1_f32.to_bits(),
+            slope_factor_bits: 1.0_f32.to_bits(),
+        };
+        assert_eq!(
+            super::validate_depth_bias_params(DepthBiasMode::Enabled, bias, &limits),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_bias_clamp_unsupported"
+            ))
+        );
+        let nan_bias = DepthBiasParams {
+            constant_factor_bits: f32::NAN.to_bits(),
+            clamp_bits: 0,
+            slope_factor_bits: 0,
+        };
+        assert_eq!(
+            super::validate_depth_bias_params(DepthBiasMode::Enabled, nan_bias, &limits),
+            Err(VkBackendError::RecorderStateViolation("invalid_depth_bias"))
+        );
+        limits.extra_features = Maxwell3dDeviceLimits::FEAT_ALL_EXTRA;
+        assert_eq!(
+            super::validate_depth_bias_params(DepthBiasMode::Enabled, bias, &limits),
+            Ok((2.0, 0.1, 1.0))
+        );
+        assert_eq!(
+            super::validate_depth_bias_params(DepthBiasMode::Disabled, nan_bias, &limits),
+            Ok((0.0, 0.0, 0.0))
+        );
     }
 }

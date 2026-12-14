@@ -2069,7 +2069,12 @@ fn fetch_stage_cbufs(
             .checked_shl(cbuf.binding)
             .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
         let read_bytes = if is_dynamic {
-            min_bytes.min(u64::from(bound.size))
+            if u64::from(bound.size) > min_bytes {
+                return Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_dynamic_cbuf_exceeds_coverage",
+                ));
+            }
+            u64::from(bound.size)
         } else {
             if min_bytes > u64::from(bound.size) {
                 return Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"));
@@ -10927,9 +10932,16 @@ mod tests {
     fn fetch_stage_cbufs_zero_pads_dynamic_indexed_cbuf() {
         let mut bus = SparseBus::default();
         let cb_va = 0x4000u64;
-        bus.map_zero(cb_va, 16);
+        bus.map_zero(cb_va, 0x5000);
         bus.write_words(cb_va, &[0x1234_5678]);
+        bus.write_words(cb_va + 0x3FFC, &[0xDEAD_BEEF]);
+        let binding = [CbufBinding {
+            binding: 2,
+            descriptor_binding: 514,
+            max_byte_offset: 0x3FF0,
+        }];
         let mut cbufs = [None; 18];
+        // Smaller than min_bytes (0x4000): zero-padded to 0x4000.
         cbufs[2] = Some(Maxwell3dConstBufferBinding {
             address: GpuVAddr::new(cb_va),
             size: 4,
@@ -10937,11 +10949,7 @@ mod tests {
         let mut dyn_cbufs = Vec::new();
         fetch_stage_cbufs(
             ShaderStage::Fragment,
-            &[CbufBinding {
-                binding: 2,
-                descriptor_binding: 514,
-                max_byte_offset: 0x3FF0,
-            }],
+            &binding,
             1u32 << 2,
             &cbufs,
             &mut bus,
@@ -10952,6 +10960,49 @@ mod tests {
         assert_eq!(dyn_cbufs[0].2.len(), 0x4000);
         assert_eq!(&dyn_cbufs[0].2[0..4], &0x1234_5678u32.to_le_bytes());
         assert!(dyn_cbufs[0].2[4..].iter().all(|&b| b == 0));
+
+        // Exact boundary (bound.size == min_bytes == 0x4000): succeeds and reads full range.
+        cbufs[2] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 0x4000,
+        });
+        dyn_cbufs.clear();
+        fetch_stage_cbufs(
+            ShaderStage::Fragment,
+            &binding,
+            1u32 << 2,
+            &cbufs,
+            &mut bus,
+            &mut dyn_cbufs,
+        )
+        .unwrap();
+        assert_eq!(dyn_cbufs[0].2.len(), 0x4000);
+        assert_eq!(
+            &dyn_cbufs[0].2[0x3FFC..0x4000],
+            &0xDEAD_BEEFu32.to_le_bytes()
+        );
+
+        // Oversized dynamic cbufs (min_bytes + 1 and 0x5000): fail closed without silent truncation.
+        for oversized in [0x4001u32, 0x5000u32] {
+            cbufs[2] = Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb_va),
+                size: oversized,
+            });
+            dyn_cbufs.clear();
+            let err = fetch_stage_cbufs(
+                ShaderStage::Fragment,
+                &binding,
+                1u32 << 2,
+                &cbufs,
+                &mut bus,
+                &mut dyn_cbufs,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                GpuExecError::InvalidSurface("maxwell3d_dynamic_cbuf_exceeds_coverage")
+            );
+        }
     }
 
     #[test]
@@ -11114,6 +11165,235 @@ mod tests {
         assert!(px2[3].abs_diff(128) <= 1, "Pass2 A={}", px2[3]);
 
         let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    fn enc_ldc_reg(dest: u8, src_reg: u8, binding: u8, byte_off: u16, size_code: u8) -> u64 {
+        (0xEF90u64 << 48)
+            | (u64::from(size_code) << 48)
+            | (u64::from(binding & 0x1F) << 36)
+            | (u64::from(byte_off) << 20)
+            | (7u64 << 16)
+            | (u64::from(src_reg) << 8)
+            | u64::from(dest)
+    }
+
+    struct LdcBoundsHarness {
+        bus: SparseBus,
+        exec: MaxwellChannelExecutor,
+        sink: VkMaxwell3dSink,
+        rt_va: u64,
+        cb_va: u64,
+        rt_sentinel: u32,
+    }
+
+    impl LdcBoundsHarness {
+        fn run_case(
+            &mut self,
+            seq: u64,
+            fs_insns: &[u64],
+            bound_cb_size: u32,
+        ) -> Result<[u32; 4], GpuExecError> {
+            let prog_va = 0x0030_0000u64;
+            let vb_va = 0x0040_0000u64;
+            let pb_va = 0x0050_0000u64.saturating_add(seq.saturating_mul(0x1000));
+            let fs_off = 0x400u64.saturating_add(seq.saturating_mul(0x400));
+
+            let rt_init: Vec<u8> = [self.rt_sentinel; 4 * 4 * 4]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            self.bus.write_bytes(self.rt_va, &rt_init);
+
+            let fs =
+                build_shader_stream(MaxwellHeader::synthetic_fragment(&[], 0xF, false), fs_insns);
+            self.bus.write_bytes(prog_va.saturating_add(fs_off), &fs);
+
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0x0000, 0xB197);
+            push_bind_rt0(&mut pb, self.rt_va, 4 * 16, 4, 0xC2, 1 << 12);
+            push_bind_viewport(&mut pb, 4, 4);
+            push_programs_and_vb(
+                &mut pb,
+                prog_va,
+                0,
+                u32::try_from(fs_off).unwrap(),
+                vb_va,
+                3 * 16,
+                16,
+            );
+            push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+            push_one(
+                &mut pb,
+                maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+                (7 << 27) | (0x01 << 21),
+            );
+            push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_SIZE, bound_cb_size);
+            push_one(
+                &mut pb,
+                maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH,
+                va_hi(self.cb_va),
+            );
+            push_one(
+                &mut pb,
+                maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+                va_lo(self.cb_va),
+            );
+            let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+            push_one(&mut pb, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+            self.bus.write_words(pb_va, &pb);
+            self.exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(pb_va, pb.len())],
+                &mut self.bus,
+                &mut self.sink,
+            )?;
+            let raw = self.bus.read_bytes(self.rt_va, 16);
+            Ok([
+                u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            ])
+        }
+
+        fn assert_rt_untouched(&self) {
+            let raw = self.bus.read_bytes(self.rt_va, 16);
+            for chunk in raw.as_chunks::<4>().0 {
+                assert_eq!(u32::from_le_bytes(*chunk), self.rt_sentinel);
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_w17_delta_dynamic_ldc_bounds_and_oob_zero() {
+        let mut bus = SparseBus::default();
+        let cb_va = 0x0020_0000u64;
+        let prog_va = 0x0030_0000u64;
+        let vb_va = 0x0040_0000u64;
+        let val_low = 0x1010_2020u32;
+        let val_3ff0 = 0xAAAA_3FF0u32;
+        let val_straddle = 0xBBBB_3FFCu32;
+        let val_page4 = 0xCCCC_4000u32;
+
+        bus.map_zero(cb_va, 0x5000);
+        bus.write_words(cb_va.saturating_add(0x0010), &[val_low]);
+        bus.write_words(cb_va.saturating_add(0x3FF0), &[val_3ff0]);
+        bus.write_words(cb_va.saturating_add(0x3FFC), &[val_straddle]);
+        bus.write_words(cb_va.saturating_add(0x4000), &[val_page4]);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        bus.write_bytes(prog_va, &vs);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, //
+            3.0, -1.0, 0.5, 1.0, //
+            -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(vb_va, &verts);
+
+        let mut h = LdcBoundsHarness {
+            bus,
+            exec: MaxwellChannelExecutor::new(
+                ChannelHandle::from_raw_parts(1, 15).unwrap(),
+                GpuExecLimits::default(),
+            )
+            .unwrap(),
+            sink: VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+                policies: PolicySet::resolve(&[], None).effective,
+                validation: true,
+            }),
+            rt_va: 0x0010_0000,
+            cb_va,
+            rt_sentinel: 0x1122_3344,
+        };
+        let err_exceeds = GpuExecError::InvalidSurface("maxwell3d_dynamic_cbuf_exceeds_coverage");
+
+        // Case 1: bound.size = 0x5000, dynamic LDC.B32 at 0x4000 -> Err, RT untouched.
+        let c1_fs = [
+            enc_mov32i(4, 0x4000),
+            enc_ldc_reg(0, 4, 0, 0, 4),
+            enc_exit(),
+        ];
+        assert_eq!(h.run_case(1, &c1_fs, 0x5000), Err(err_exceeds));
+        h.assert_rt_untouched();
+
+        // Case 2: bound.size = 0x5000, dynamic LDC.B64 at 0x3FFC -> Err, RT untouched.
+        let c2_fs = [
+            enc_mov32i(4, 0x3FFC),
+            enc_ldc_reg(0, 4, 0, 0, 5),
+            enc_exit(),
+        ];
+        assert_eq!(h.run_case(2, &c2_fs, 0x5000), Err(err_exceeds));
+        h.assert_rt_untouched();
+
+        // Case 3: bound.size = 0x5000, static c[0][0x10] + dynamic LDC.B32 -> Err, RT untouched.
+        let c3_fs = [
+            enc_ldc_reg(0, 255, 0, 0x0010, 4),
+            enc_mov32i(4, 0x3FF0),
+            enc_ldc_reg(1, 4, 0, 0, 4),
+            enc_exit(),
+        ];
+        assert_eq!(h.run_case(3, &c3_fs, 0x5000), Err(err_exceeds));
+        h.assert_rt_untouched();
+
+        // Case 4: bound.size = 0x4000, dynamic LDC.B32 at 0x3FF0 (hit) and 0x4000 (OOB -> 0).
+        let c4_fs = [
+            enc_mov32i(4, 0x3FF0),
+            enc_ldc_reg(0, 4, 0, 0, 4),
+            enc_mov32i(5, 0x4000),
+            enc_ldc_reg(1, 5, 0, 0, 4),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1),
+            enc_exit(),
+        ];
+        assert_eq!(h.run_case(4, &c4_fs, 0x4000).unwrap(), [val_3ff0, 0, 0, 1]);
+
+        // Case 5: bound.size = 0x4000, dynamic LDC.B64 straddling 0x3FFC / 0x4000 -> (val_straddle, 0).
+        let c5_fs = [
+            enc_mov32i(4, 0x3FFC),
+            enc_ldc_reg(0, 4, 0, 0, 5),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1),
+            enc_exit(),
+        ];
+        assert_eq!(
+            h.run_case(5, &c5_fs, 0x4000).unwrap(),
+            [val_straddle, 0, 0, 1]
+        );
+
+        // Case 6: bound.size = 0x4010, static c[0][0x4000] + dynamic LDC.B32 at 0x3FF0, 0x4000, OOB 0x4010.
+        let c6_fs = [
+            enc_ldc_reg(3, 255, 0, 0x4000, 4),
+            enc_mov32i(4, 0x3FF0),
+            enc_ldc_reg(0, 4, 0, 0, 4),
+            enc_mov32i(5, 0x4000),
+            enc_ldc_reg(1, 5, 0, 0, 4),
+            enc_mov32i(6, 0x4010),
+            enc_ldc_reg(2, 6, 0, 0, 4),
+            enc_exit(),
+        ];
+        assert_eq!(
+            h.run_case(6, &c6_fs, 0x4010).unwrap(),
+            [val_3ff0, val_page4, 0, val_page4]
+        );
+
+        // Case 7: bound.size = 0x5000, static c[0][0x4000] + dynamic LDC.B32 -> Err, RT untouched.
+        assert_eq!(h.run_case(7, &c6_fs, 0x5000), Err(err_exceeds));
+        h.assert_rt_untouched();
+
+        let report = h.sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
     }

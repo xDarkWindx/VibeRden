@@ -1377,17 +1377,25 @@ fn emit_load_cbuf_dynamic(
     let c2 = b.const_u32(2);
     let c3 = b.const_u32(3);
     let c4 = b.const_u32(4);
+    let count_id = b.const_u32(vec4_count);
     let max_vec_id = b.const_u32(vec4_count.saturating_sub(1));
     let raw_vec_idx = b.alloc_id();
+    let in_bounds = b.alloc_id();
     let vec_idx = b.alloc_id();
     let word_idx = b.alloc_id();
     let comp_idx = b.alloc_id();
     let ptr_id = b.alloc_id();
+    let loaded_id = b.alloc_id();
     let res_id = b.alloc_id();
     push_op(
         &mut b.body,
         OP_SHIFT_RIGHT_LOGICAL,
         &[b.ty_u32, raw_vec_idx, off_id, c4],
+    );
+    push_op(
+        &mut b.body,
+        OP_ULESS_THAN,
+        &[b.ty_bool, in_bounds, raw_vec_idx, count_id],
     );
     push_op(
         &mut b.body,
@@ -1423,7 +1431,12 @@ fn emit_load_cbuf_dynamic(
             comp_idx,
         ],
     );
-    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res_id, ptr_id]);
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, loaded_id, ptr_id]);
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_u32, res_id, in_bounds, loaded_id, zero_id],
+    );
     Ok(res_id)
 }
 
@@ -3344,5 +3357,58 @@ mod tests {
         let _ = bad_q.emit(b0, None, Inst::Return);
         collect_resources(&mut bad_q, &mut IrPassBudget::new(1024)).unwrap();
         assert!(emit_spirv(&bad_q, &DeviceCaps::default()).is_err());
+    }
+
+    #[test]
+    fn emit_spirv_dynamic_ldc_guards_oob_with_uless_than_and_zero_select() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let b0 = prog.new_block();
+        let dyn_off = prog.emit(b0, Some(IrType::U32), Inst::ConstU32(0x4000));
+        let loaded = prog.emit(
+            b0,
+            Some(IrType::U32),
+            Inst::LoadCbufDynamic {
+                binding: 0,
+                byte_offset: dyn_off,
+            },
+        );
+        let as_f = prog.emit(b0, Some(IrType::F32), Inst::BitcastU32ToF32(loaded));
+        let _ = prog.emit(
+            b0,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: as_f,
+            },
+        );
+        let _ = prog.emit(b0, None, Inst::Return);
+        collect_resources(&mut prog, &mut IrPassBudget::new(256)).unwrap();
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        // Extract constants (ID -> u32 value) and verify OP_ULESS_THAN compares against vec4_count (1024)
+        // and OP_SELECT uses that boolean to select loaded value vs 0.
+        let mut consts: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut uless_res: Option<(u32, u32)> = None;
+        let mut select_zero_ok = false;
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = usize::try_from(spv[i] >> 16).unwrap_or(1);
+            let op = u16::try_from(spv[i] & 0xFFFF).unwrap_or(0);
+            if op == OP_CONSTANT && wc == 4 {
+                consts.insert(spv[i + 2], spv[i + 3]);
+            } else if op == OP_ULESS_THAN && wc == 5 {
+                uless_res = Some((spv[i + 2], spv[i + 4]));
+            } else if op == OP_SELECT
+                && wc == 6
+                && let Some((cond_id, _)) = uless_res
+                && spv[i + 3] == cond_id
+                && consts.get(&spv[i + 5]) == Some(&0)
+            {
+                select_zero_ok = true;
+            }
+            i = i.saturating_add(wc.max(1));
+        }
+        let (_, rhs_id) = uless_res.expect("expected OP_ULESS_THAN for dynamic LDC OOB check");
+        assert_eq!(consts.get(&rhs_id), Some(&1024));
+        assert!(select_zero_ok, "expected OP_SELECT returning 0 when OOB");
     }
 }

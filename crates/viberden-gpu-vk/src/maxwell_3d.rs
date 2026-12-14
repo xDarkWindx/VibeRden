@@ -1202,6 +1202,7 @@ pub(crate) fn compute_pipeline_key(
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
     let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
     fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
+    fs_cfg.alpha_test = rasterizer_state.alpha_test;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         vs_cache_key,
@@ -1314,6 +1315,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
+    fs_cfg.alpha_test = inputs.rasterizer_state.alpha_test;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -6966,6 +6968,7 @@ mod tests {
                     fixed_point_size_bits: None,
                     rasterizer_discard_enable: false,
                     invert_point_coord_y: false,
+                    alpha_test: None,
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(
@@ -7857,6 +7860,28 @@ mod tests {
         )
         .unwrap();
         assert_ne!(k_none.vs_cache_key, k_ps3.vs_cache_key);
+        let k_at = compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                alpha_test: Some(viberden_shader::AlphaTestConfig {
+                    func: viberden_shader::AlphaTestFunc::Greater,
+                    ref_bits: 0.5_f32.to_bits(),
+                }),
+                ..RasterizerState::default()
+            },
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        assert_ne!(k_none.fs_cache_key, k_at.fs_cache_key);
 
         // VkHeadlessContext with large_points disabled reports large_points_enabled() == false.
         let ctx_no_lp = VkHeadlessContext::new_with_large_points(

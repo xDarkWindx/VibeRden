@@ -35,7 +35,7 @@ pub use engine_2d::{
     Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
 };
 pub use engine_3d::{
-    MAX_CONST_BUFFER_SLOTS, Maxwell3dBlendState, Maxwell3dClearTargets,
+    MAX_CONST_BUFFER_SLOTS, Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
     Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
     Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRenderTarget, Maxwell3dScissor,
     Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,

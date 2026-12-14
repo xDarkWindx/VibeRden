@@ -9,11 +9,11 @@ use crate::pipeline::GpuVAddrRange;
 
 use super::{
     GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE,
-    Maxwell3dBlendState, Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
-    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dRenderTarget, Maxwell3dScissor,
-    Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
-    Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
-    NUM_RENDER_TARGETS,
+    Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
+    Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
+    Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
+    Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -174,6 +174,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub scissor: Maxwell3dScissor,
     /// Depth test/write state.
     pub depth_state: Maxwell3dDepthState,
+    /// Fixed-function alpha-test state (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
+    pub alpha_test: Maxwell3dAlphaTestState,
     /// RT[0] blend and color write-mask state.
     pub blend_state: Maxwell3dBlendState,
     /// Per-attachment blend and color write-mask states (`RT[0..8]`).
@@ -383,6 +385,7 @@ fn build_draw_snapshot_common(
         viewport,
         scissor: state.scissor,
         depth_state: state.depth_state,
+        alpha_test: state.alpha_test,
         blend_state: state.blend_state,
         blend_states: state.blend_states,
         blend_color_bits: state.blend_color_bits,

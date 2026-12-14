@@ -5,9 +5,203 @@
 
 pub mod crypto;
 pub mod keys;
+pub mod nca;
+pub mod nsp;
+pub mod pfs0;
+
+use std::error::Error;
+use std::fmt;
+use std::io;
 
 pub use crypto::{
     AES_BLOCK_SIZE, Aes128, CryptoError, NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply,
     sha256,
 };
 pub use keys::{KeyParseError, KeySet, MAX_KEY_GENERATIONS, generate_kek};
+pub use nca::{
+    ExefsExtracted, IVFC_MAGIC, MAX_EXEFS_SECTION_BYTES, NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE,
+    NCA3_MAGIC, NcaArchive, NcaContentType, NcaEncryptionType, NcaFsHeaderInfo, NcaFsType,
+    NcaHashType, NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto, NcaSectionEntry,
+    NcaSectionReader,
+};
+pub use nsp::{ExtractedNspProgram, NspProgramExtractor, TicketInfo, parse_common_ticket};
+pub use pfs0::{
+    MAX_PFS0_ENTRIES, MAX_PFS0_STRTAB_BYTES, PFS0_ENTRY_SIZE, PFS0_HEADER_SIZE, PFS0_MAGIC,
+    Pfs0Archive, Pfs0Entry, Pfs0View,
+};
+
+/// Fail-closed error returned by PFS0, NCA3, ticket, and NSP container parsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerError {
+    /// Underlying `Read`/`Seek` stream failed.
+    Io(io::ErrorKind),
+    /// Input buffer or stream is shorter than required.
+    Truncated {
+        /// Minimum required byte length.
+        needed: u64,
+        /// Actual available byte length.
+        actual: u64,
+    },
+    /// Header magic tag does not match the expected 4-byte ASCII signature.
+    InvalidMagic {
+        /// Expected 4-byte ASCII magic.
+        expected: [u8; 4],
+        /// Observed 4-byte magic.
+        found: [u8; 4],
+    },
+    /// Checked integer arithmetic overflowed container bounds.
+    Overflow,
+    /// Declared sub-range extends beyond its enclosing container.
+    OutOfBounds {
+        /// Start byte offset.
+        offset: u64,
+        /// Declared byte size.
+        size: u64,
+        /// Enclosing container limit.
+        limit: u64,
+    },
+    /// Declared metadata table size or count exceeds defensive bounds.
+    LimitExceeded {
+        /// Name of the bounded resource.
+        what: &'static str,
+        /// Maximum allowed value.
+        limit: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// Container filename or string table entry is not valid UTF-8.
+    InvalidUtf8,
+    /// Container header contains an invalid or unsupported field value.
+    InvalidField(&'static str),
+    /// NCA section uses an unsupported encryption type discriminant.
+    UnsupportedEncryption(u8),
+    /// NCA section uses an unsupported hash type discriminant.
+    UnsupportedHashType(u8),
+    /// Required decryption key is absent from the supplied [`KeySet`] or tickets.
+    MissingKey(&'static str),
+    /// Outer `.nsp` archive does not contain a `Program` NCA.
+    MissingProgramNca,
+    /// `Program` NCA does not contain an `ExeFS` partition.
+    MissingExefs,
+    /// `ExeFS` partition does not contain `main.npdm`.
+    MissingNpdm,
+    /// Low-level cryptographic primitive error.
+    Crypto(CryptoError),
+}
+
+impl From<io::Error> for ContainerError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.kind())
+    }
+}
+
+impl From<CryptoError> for ContainerError {
+    fn from(err: CryptoError) -> Self {
+        Self::Crypto(err)
+    }
+}
+
+impl fmt::Display for ContainerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "container I/O error: {kind:?}"),
+            Self::Truncated { needed, actual } => {
+                write!(
+                    f,
+                    "truncated container: needed {needed} bytes, got {actual}"
+                )
+            }
+            Self::InvalidMagic { expected, found } => {
+                write!(f, "invalid magic: expected {expected:?}, found {found:?}")
+            }
+            Self::Overflow => f.write_str("integer overflow in container layout"),
+            Self::OutOfBounds {
+                offset,
+                size,
+                limit,
+            } => write!(
+                f,
+                "container range [0x{offset:x}..+0x{size:x}) exceeds limit 0x{limit:x}"
+            ),
+            Self::LimitExceeded {
+                what,
+                limit,
+                actual,
+            } => write!(f, "{what} {actual} exceeds limit {limit}"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 string in container"),
+            Self::InvalidField(field) => write!(f, "invalid container field: {field}"),
+            Self::UnsupportedEncryption(ty) => {
+                write!(f, "unsupported NCA encryption type {ty}")
+            }
+            Self::UnsupportedHashType(ty) => write!(f, "unsupported NCA hash type {ty}"),
+            Self::MissingKey(name) => write!(f, "missing required key: {name}"),
+            Self::MissingProgramNca => f.write_str("NSP archive contains no Program NCA"),
+            Self::MissingExefs => f.write_str("Program NCA contains no ExeFS section"),
+            Self::MissingNpdm => f.write_str("ExeFS partition contains no main.npdm"),
+            Self::Crypto(err) => write!(f, "container crypto error: {err}"),
+        }
+    }
+}
+
+impl Error for ContainerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Crypto(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn read_u16_le(data: &[u8], offset: usize) -> Result<u16, ContainerError> {
+    let end = offset.checked_add(2).ok_or(ContainerError::Overflow)?;
+    let bytes = data.get(offset..end).ok_or(ContainerError::Truncated {
+        needed: u64::try_from(end).unwrap_or(u64::MAX),
+        actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
+    })?;
+    let arr: [u8; 2] = bytes.try_into().map_err(|_| ContainerError::Overflow)?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+pub(crate) fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, ContainerError> {
+    let end = offset.checked_add(4).ok_or(ContainerError::Overflow)?;
+    let bytes = data.get(offset..end).ok_or(ContainerError::Truncated {
+        needed: u64::try_from(end).unwrap_or(u64::MAX),
+        actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
+    })?;
+    let arr: [u8; 4] = bytes.try_into().map_err(|_| ContainerError::Overflow)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+pub(crate) fn read_u64_le(data: &[u8], offset: usize) -> Result<u64, ContainerError> {
+    let end = offset.checked_add(8).ok_or(ContainerError::Overflow)?;
+    let bytes = data.get(offset..end).ok_or(ContainerError::Truncated {
+        needed: u64::try_from(end).unwrap_or(u64::MAX),
+        actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
+    })?;
+    let arr: [u8; 8] = bytes.try_into().map_err(|_| ContainerError::Overflow)?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+pub(crate) fn read_array<const N: usize>(
+    data: &[u8],
+    offset: usize,
+) -> Result<[u8; N], ContainerError> {
+    let end = offset.checked_add(N).ok_or(ContainerError::Overflow)?;
+    let bytes = data.get(offset..end).ok_or(ContainerError::Truncated {
+        needed: u64::try_from(end).unwrap_or(u64::MAX),
+        actual: u64::try_from(data.len()).unwrap_or(u64::MAX),
+    })?;
+    bytes.try_into().map_err(|_| ContainerError::Overflow)
+}
+
+pub(crate) fn check_range(offset: u64, size: u64, limit: u64) -> Result<u64, ContainerError> {
+    let end = offset.checked_add(size).ok_or(ContainerError::Overflow)?;
+    if end > limit {
+        return Err(ContainerError::OutOfBounds {
+            offset,
+            size,
+            limit,
+        });
+    }
+    Ok(end)
+}

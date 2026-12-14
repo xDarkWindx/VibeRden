@@ -22,8 +22,14 @@ pub mod svc_abi;
 pub mod user_mutex;
 
 pub use container::{
-    AES_BLOCK_SIZE, Aes128, CryptoError, KeyParseError, KeySet, MAX_KEY_GENERATIONS,
-    NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply, generate_kek, sha256,
+    AES_BLOCK_SIZE, Aes128, ContainerError, CryptoError, ExefsExtracted, ExtractedNspProgram,
+    IVFC_MAGIC, KeyParseError, KeySet, MAX_EXEFS_SECTION_BYTES, MAX_KEY_GENERATIONS,
+    MAX_PFS0_ENTRIES, MAX_PFS0_STRTAB_BYTES, NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE, NCA3_MAGIC,
+    NcaArchive, NcaContentType, NcaEncryptionType, NcaFsHeaderInfo, NcaFsType, NcaHashType,
+    NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto, NcaSectionEntry, NcaSectionReader,
+    NintendoAes128Xts, NspProgramExtractor, PFS0_ENTRY_SIZE, PFS0_HEADER_SIZE, PFS0_MAGIC,
+    Pfs0Archive, Pfs0Entry, Pfs0View, TicketInfo, XTS_SECTOR_SIZE, aes_128_ctr_apply, generate_kek,
+    parse_common_ticket, sha256,
 };
 pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,

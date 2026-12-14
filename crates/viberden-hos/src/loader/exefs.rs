@@ -14,7 +14,7 @@ use crate::loader::nro::{
     validate_pre_commit,
 };
 use crate::loader::nso::{NsoImage, NsoSegmentKind};
-use crate::memory_types::{MemoryPermission, MemoryState};
+use crate::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState};
 use crate::page_table::{FreshMapReservation, KPageTable, PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 
@@ -230,6 +230,16 @@ pub fn plan_exefs_load(
     if !npdm.header.is_64_bit {
         return Err(LoaderError::InvalidField(
             "32-bit NPDM executable is unsupported",
+        ));
+    }
+    if npdm.header.address_space_kind != AddressSpaceKind::Bit64 {
+        return Err(LoaderError::InvalidField(
+            "unsupported NPDM address space kind",
+        ));
+    }
+    if crate::validate_thread_priority(npdm.header.main_thread_priority).is_err() {
+        return Err(LoaderError::InvalidField(
+            "invalid NPDM main thread priority",
         ));
     }
 
@@ -1032,5 +1042,48 @@ mod tests {
             plan_exefs_load(code_start, code_size, &npdm_64, &main_bad),
             expected
         );
+    }
+
+    #[test]
+    fn rejects_unsupported_npdm_address_space_and_priority_while_accepting_max_valid() {
+        let code_start = GuestVAddr::new(HOS_ASLR_START_39);
+        let code_size = ByteLen::new(HOS_REGION_ALIGNMENT);
+        let valid_modules = vec![ExefsModuleInput {
+            name: String::from("main"),
+            bytes: build_synthetic_nso(&[0xAA; 16], &[], &[], 0, false),
+        }];
+
+        // 1. A64 36-bit `Bit64Deprecated` (flags = 0x03) must fail closed before reservation.
+        let mut npdm_bit64_deprecated = build_synthetic_npdm(true);
+        npdm_bit64_deprecated[0x0C] = 0x03;
+        assert_eq!(
+            plan_exefs_load(
+                code_start,
+                code_size,
+                &npdm_bit64_deprecated,
+                &valid_modules
+            ),
+            Err(LoaderError::InvalidField(
+                "unsupported NPDM address space kind"
+            ))
+        );
+
+        // 2. Out-of-range main thread priority (64) must fail closed.
+        let mut npdm_bad_prio = build_synthetic_npdm(true);
+        npdm_bad_prio[0x0E] = 64;
+        assert_eq!(
+            plan_exefs_load(code_start, code_size, &npdm_bad_prio, &valid_modules),
+            Err(LoaderError::InvalidField(
+                "invalid NPDM main thread priority"
+            ))
+        );
+
+        // 3. Valid 39-bit `Bit64` (flags = 0x07) with max valid priority 63 succeeds.
+        let mut npdm_max_prio = build_synthetic_npdm(true);
+        npdm_max_prio[0x0C] = 0x07;
+        npdm_max_prio[0x0E] = 63;
+        let plan = plan_exefs_load(code_start, code_size, &npdm_max_prio, &valid_modules).unwrap();
+        assert_eq!(plan.npdm.header.address_space_kind, AddressSpaceKind::Bit64);
+        assert_eq!(plan.npdm.header.main_thread_priority, 63);
     }
 }

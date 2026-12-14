@@ -1841,14 +1841,14 @@ fn boot_exefs_guest<P: MappingPublisher>(
     )?;
     let kernel_cfg = KernelConfig {
         page_table: PageTableConfig {
-            address_space_kind: AddressSpaceKind::Bit64,
+            address_space_kind: plan.npdm.header.address_space_kind,
             platform: platform_facts,
             dram_layout,
             code_range: RegionBounds::new(code_base_va, ByteLen::new(code_region_bytes)),
             max_regions: DEFAULT_MAX_VM_REGIONS,
             application_memory_cap: Some(app_memory_cap),
         },
-        handle_table_size: 256,
+        handle_table_size: plan.npdm.handle_table_size,
         max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
         max_threads: 64,
         program_id: TitleId::new(plan.npdm.aci.title_id),
@@ -1865,7 +1865,6 @@ fn boot_exefs_guest<P: MappingPublisher>(
 
     let dummy_caller = KernelObjectHandle::from_raw_parts(0, 1)
         .ok_or_else(|| String::from("internal dummy handle error"))?;
-    let main_priority = plan.npdm.header.main_thread_priority.min(63);
     let create_resp = kernel.dispatch_svc(
         dummy_caller,
         SvcRequest::CreateThread(ThreadCreateParams {
@@ -1873,8 +1872,8 @@ fn boot_exefs_guest<P: MappingPublisher>(
             arg: 0,
             stack_top: stack_top_va,
             tls_addr: tls_va,
-            priority: main_priority,
-            ideal_core: 0,
+            priority: plan.npdm.header.main_thread_priority,
+            ideal_core: i32::from(plan.npdm.header.main_thread_core_number),
             affinity_mask: 0,
         }),
         None,
@@ -10446,5 +10445,140 @@ mod tests {
             );
         }
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn exefs_boot_rejects_bad_npdm_address_space_priority_and_core_and_honors_ideal_core_e2e() {
+        let tmp = RunTempDir::new("w14_delta_npdm_b2");
+        let simple_main = build_uncompressed_nso(&op_svc(0x07).to_le_bytes(), &[], &[], 0);
+        let simple_modules = vec![viberden_hos::loader::ExefsModuleInput {
+            name: String::from("main"),
+            bytes: simple_main,
+        }];
+
+        // 1. Fail-closed checks in `boot_exefs_guest`:
+        //    - flags = 0x03 (Bit64Deprecated)
+        //    - main_thread_priority = 64
+        //    - main_thread_core_number = 3 (out of range for Switch 1 3-core app scheduler)
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let mut npdm_bad_as = build_synthetic_npdm_64bit(0x0100_0000_0000_00B2, 0x20_0000);
+            npdm_bad_as[0x0C] = 0x03;
+            let mut pub_as = HostMappingPublisher::new(host.as_ref());
+            let err_as = super::boot_exefs_guest(
+                &npdm_bad_as,
+                &simple_modules,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                Box::new(MemorySdFs::new()),
+                None,
+                &mut pub_as,
+            )
+            .err()
+            .expect("Bit64Deprecated NPDM must fail closed");
+            assert!(err_as.contains("address space"), "got: {err_as}");
+
+            let mut npdm_bad_prio = build_synthetic_npdm_64bit(0x0100_0000_0000_00B2, 0x20_0000);
+            npdm_bad_prio[0x0E] = 64;
+            let mut pub_prio = HostMappingPublisher::new(host.as_ref());
+            let err_prio = super::boot_exefs_guest(
+                &npdm_bad_prio,
+                &simple_modules,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                Box::new(MemorySdFs::new()),
+                None,
+                &mut pub_prio,
+            )
+            .err()
+            .expect("priority 64 NPDM must fail closed");
+            assert!(err_prio.contains("priority"), "got: {err_prio}");
+
+            let mut npdm_bad_core = build_synthetic_npdm_64bit(0x0100_0000_0000_00B2, 0x20_0000);
+            npdm_bad_core[0x0F] = viberden_hw_spec::PlatformFacts::SWITCH1.application_cores;
+            let mut pub_core = HostMappingPublisher::new(host.as_ref());
+            let err_core = super::boot_exefs_guest(
+                &npdm_bad_core,
+                &simple_modules,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                Box::new(MemorySdFs::new()),
+                None,
+                &mut pub_core,
+            )
+            .err()
+            .expect("out-of-range core NPDM must fail closed");
+            assert!(
+                err_core.contains("main thread creation failed"),
+                "got: {err_core}"
+            );
+        }
+        teardown_host_memory(&host).unwrap();
+
+        // 2. E2E guest test: NPDM flags = 0x07, main_thread_priority = 44, main_thread_core_number = 1.
+        //    Guest calls `svcGetThreadCoreMask(PSEUDO_HANDLE_CURRENT_THREAD)` (`SVC 0x0E`, `W2 = 0xFFFF_8000`)
+        //    and verifies `W0 == 0` (success), `W1 == 1` (`ideal_core == 1`), `X2 == 2` (`affinity_mask == 1 << 1`).
+        let insns: [u32; 12] = [
+            op_movz(2, 0x8000, 0),
+            op_movk(2, 0xFFFF, 16),
+            op_svc(0x0E), // svcGetThreadCoreMask(W2) -> W0=res, W1=ideal_core, X2=mask
+            0xB400_0040,  // CBZ X0, +2 (skip BRK #0)
+            0xD420_0000,  // BRK #0 (result != 0)
+            op_sub_imm(1, 1, 1),
+            0xB400_0041, // CBZ X1, +2 (skip BRK #1)
+            0xD420_0020, // BRK #1 (ideal_core != 1)
+            op_sub_imm(2, 2, 2),
+            0xB400_0042,  // CBZ X2, +2 (skip BRK #2)
+            0xD420_0040,  // BRK #2 (affinity_mask != 2)
+            op_svc(0x07), // svcExitProcess
+        ];
+
+        let main_text: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let core1_nso = build_uncompressed_nso(&main_text, &[], &[], 0);
+        let mut npdm_core1 = build_synthetic_npdm_64bit(0x0100_0000_0000_00B2, 0x20_0000);
+        npdm_core1[0x0C] = 0x07;
+        npdm_core1[0x0E] = 44;
+        npdm_core1[0x0F] = 1;
+
+        let exefs_dir = tmp.0.join("exefs_core1");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm_core1).unwrap();
+        fs::write(exefs_dir.join("main"), &core1_nso).unwrap();
+
+        for &backend in available_test_backends() {
+            let out = run_nro(
+                &RunArgs {
+                    target: RunTarget::Exefs {
+                        exefs_dir: exefs_dir.clone(),
+                        romfs_dir: None,
+                    },
+                    cpu: Some(backend),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(50_000).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert_eq!(
+                out.exit_code,
+                ExitCode::SUCCESS,
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains("\"stop_reason\":\"process_exited\""),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
     }
 }

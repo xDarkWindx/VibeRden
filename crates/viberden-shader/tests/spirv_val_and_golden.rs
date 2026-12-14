@@ -9,11 +9,11 @@ use std::process::{Command, Stdio};
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::ir::collect_resources;
 use viberden_shader::{
-    AttrId, CbufBinding, ColorOutputType, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType,
+    AttrId, CbufBinding, CmpOp, ColorOutputType, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType,
     MAX_COLOR_OUTPUT_TARGETS, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
     ShaderUnknownOpcodePolicy, SysVal, TRANSLATOR_REVISION, Texture2dBinding, TranslateConfig,
-    cbuf_descriptor_binding, emit_spirv, hash_spirv_words, texture_2d_descriptor_binding,
-    translate_maxwell_to_spirv, validate_spirv_structure,
+    cbuf_descriptor_binding, emit_spirv, emit_spirv_with_config, hash_spirv_words,
+    texture_2d_descriptor_binding, translate_maxwell_to_spirv, validate_spirv_structure,
 };
 
 const PRED_PT: u64 = 7 << 16;
@@ -2694,4 +2694,106 @@ fn spirv_val_validates_w18_point_size_and_point_coord() {
     let res_fs_x_inv = translate_maxwell_to_spirv(&fs_x_only, &cfg_inv).unwrap();
     assert_eq!(count_op(&res_fs_x_inv.spirv, op_fsub), 0);
     assert_spirv_val_ok("w18_fs_point_coord_x_not_inverted", &res_fs_x_inv.spirv);
+}
+
+#[test]
+fn spirv_val_validates_fragment_quantize_frag_depth_unorm24_with_pos_locals_and_discard() {
+    let cfg_q24 = TranslateConfig {
+        quantize_frag_depth_unorm24: true,
+        ..TranslateConfig::default()
+    };
+
+    // 1) Synthetic IR Fragment shader combining AttrId::Position(0) + AttrId::Position(2),
+    //    function-scope local variables, and Inst::Discard (OpKill).
+    let mut prog = IrProgram::new(ShaderStage::Fragment);
+    let loc_f = prog.new_local(IrType::F32);
+    let b0 = prog.new_block();
+    let b_kill = prog.new_block();
+    let b_keep = prog.new_block();
+    let px = prog.emit(
+        b0,
+        Some(IrType::F32),
+        Inst::LoadAttr {
+            attr: AttrId::Position(0),
+        },
+    );
+    let pz = prog.emit(
+        b0,
+        Some(IrType::F32),
+        Inst::LoadAttr {
+            attr: AttrId::Position(2),
+        },
+    );
+    let _ = prog.emit(
+        b0,
+        None,
+        Inst::StoreLocal {
+            local: loc_f,
+            value: px,
+        },
+    );
+    let half = prog.emit(b0, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+    let do_kill = prog.emit(
+        b0,
+        Some(IrType::U1),
+        Inst::CmpF32 {
+            op: CmpOp::Lt,
+            ordered: true,
+            lhs: pz,
+            rhs: half,
+        },
+    );
+    let _ = prog.emit(
+        b0,
+        None,
+        Inst::CondBranch {
+            cond: do_kill,
+            true_block: b_kill,
+            false_block: b_keep,
+            merge_block: b_keep,
+        },
+    );
+    let _ = prog.emit(b_kill, None, Inst::Discard);
+    let loaded = prog.emit(b_keep, Some(IrType::F32), Inst::LoadLocal(loc_f));
+    let _ = prog.emit(
+        b_keep,
+        None,
+        Inst::StoreAttr {
+            attr: AttrId::ColorTarget(0, 0),
+            value: loaded,
+        },
+    );
+    let _ = prog.emit(b_keep, None, Inst::Return);
+    collect_resources(&mut prog, &mut IrPassBudget::new(256)).unwrap();
+
+    let spv_q24 = emit_spirv_with_config(&prog, &DeviceCaps::default(), &cfg_q24).unwrap();
+    assert_spirv_val_ok(
+        "fs_quantize_frag_depth_unorm24_pos_locals_discard",
+        &spv_q24,
+    );
+    let spv_default =
+        emit_spirv_with_config(&prog, &DeviceCaps::default(), &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("fs_default_pos_locals_discard", &spv_default);
+    assert_ne!(spv_q24, spv_default);
+
+    // 2) Full Maxwell SASS -> SPIR-V translation with quantize_frag_depth_unorm24 enabled
+    //    (solid color, interpolated+KIL, and comprehensive_fp which reads FragCoord via IPA 28).
+    for (label, stream) in [
+        ("fs_solid_q24", fixture_fragment_solid_color()),
+        ("fs_kil_q24", fixture_fragment_interpolated_kil()),
+        ("fs_comprehensive_fp_q24", fixture_comprehensive_fp()),
+    ] {
+        let res_off = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+        let res_on = translate_maxwell_to_spirv(&stream, &cfg_q24).unwrap();
+        assert_ne!(res_off.cache_key, res_on.cache_key);
+        assert_ne!(res_off.spirv, res_on.spirv);
+        assert_spirv_val_ok(label, &res_on.spirv);
+    }
+
+    // 3) Vertex shader ignores quantize_frag_depth_unorm24 (identical key and SPIR-V).
+    let vs_stream = fixture_vertex_passthrough();
+    let vs_off = translate_maxwell_to_spirv(&vs_stream, &TranslateConfig::default()).unwrap();
+    let vs_on = translate_maxwell_to_spirv(&vs_stream, &cfg_q24).unwrap();
+    assert_eq!(vs_off.cache_key, vs_on.cache_key);
+    assert_eq!(vs_off.spirv, vs_on.spirv);
 }

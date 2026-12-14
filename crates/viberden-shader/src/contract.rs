@@ -196,6 +196,10 @@ pub struct TranslateConfig {
     /// When `true` on a Fragment shader, `AttrId::PointCoord(1)` emits `1.0 - gl_PointCoord.y`
     /// (matching Maxwell `POINT_SPRITE.origin == Bottom`). Default `false` uses Vulkan `Top` origin.
     pub invert_point_coord_y: bool,
+    /// When `true` on a Fragment shader, emits `OpExecutionMode %main DepthReplacing` and
+    /// quantizes `gl_FragCoord.z` into `BuiltIn FragDepth` with exact 24-bit UNORM spacing
+    /// (for host devices emulating `D24_UNORM_S8_UINT` via `D32_SFLOAT_S8_UINT`). Default `false`.
+    pub quantize_frag_depth_unorm24: bool,
 }
 
 impl Default for TranslateConfig {
@@ -209,6 +213,7 @@ impl Default for TranslateConfig {
             color_output_types: [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
             fixed_state_point_size: None,
             invert_point_coord_y: false,
+            quantize_frag_depth_unorm24: false,
         }
     }
 }
@@ -358,8 +363,15 @@ impl ShaderCacheKey {
         match stage {
             ShaderStage::Fragment => {
                 hasher.write_u64(pack_color_output_types(&config.color_output_types));
+                let mut frag_flags = 0u64;
                 if config.invert_point_coord_y {
-                    hasher.write_u64(1);
+                    frag_flags |= 1;
+                }
+                if config.quantize_frag_depth_unorm24 {
+                    frag_flags |= 1 << 1;
+                }
+                if frag_flags != 0 {
+                    hasher.write_u64(frag_flags);
                 }
             }
             ShaderStage::Vertex => match config.fixed_state_point_size {
@@ -853,14 +865,53 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ps8);
         assert_eq!(frag_float, frag_ps8);
 
-        // Fragment stage keys MUST differ when invert_point_coord_y toggles; Vertex invariant.
+        // Fragment stage keys MUST preserve the baseline hash when both flags are false,
+        // distinguish all 4 (invert_point_coord_y, quantize_frag_depth_unorm24) pairs,
+        // and leave non-Fragment stages (Vertex, Compute) completely invariant.
+        assert!(!cfg_float.invert_point_coord_y);
+        assert!(!cfg_float.quantize_frag_depth_unorm24);
+        let mut expected_default_frag = ShaderCacheKey::hash_base(
+            &code,
+            ShaderStage::Fragment,
+            &hdr,
+            cfg_float.translate_policy_bits,
+            cfg_float.unknown_opcode_policy,
+            TRANSLATOR_REVISION,
+            &cfg_float.device_caps,
+        );
+        expected_default_frag.write_u64(0);
+        assert_eq!(frag_float, ShaderCacheKey(expected_default_frag.finish()));
+
         let mut cfg_inv = cfg_float;
         cfg_inv.invert_point_coord_y = true;
-        let frag_inv =
-            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_inv);
-        assert_ne!(frag_float, frag_inv);
-        let vert_inv =
-            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_inv);
-        assert_eq!(vert_float, vert_inv);
+        let mut cfg_q24 = cfg_float;
+        cfg_q24.quantize_frag_depth_unorm24 = true;
+        let mut cfg_both = cfg_float;
+        cfg_both.invert_point_coord_y = true;
+        cfg_both.quantize_frag_depth_unorm24 = true;
+
+        let frag_keys = [
+            frag_float,
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_inv),
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_q24),
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_both),
+        ];
+        for i in 0..frag_keys.len() {
+            for j in (i + 1)..frag_keys.len() {
+                assert_ne!(frag_keys[i], frag_keys[j], "collision at pair ({i}, {j})");
+            }
+        }
+        let comp_default =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg_float);
+        for cfg in [cfg_inv, cfg_q24, cfg_both] {
+            assert_eq!(
+                vert_float,
+                ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg)
+            );
+            assert_eq!(
+                comp_default,
+                ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg)
+            );
+        }
     }
 }

@@ -121,6 +121,7 @@ const CAP_SHADER: u32 = 1;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -131,10 +132,12 @@ const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NO_CONTRACTION: u32 = 42;
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_POINT_SIZE: u32 = 1;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_POINT_COORD: u32 = 16;
+const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -193,6 +196,7 @@ enum VarKey {
     InputPosition,
     OutputPosition,
     OutputPointSize,
+    OutputFragDepth,
     InputPointCoord,
     InputGeneric(u8),
     OutputGeneric(u8),
@@ -759,6 +763,15 @@ impl<'a> SpirvBuilder<'a> {
                 self.emit_builtin_var(
                     id,
                     BUILTIN_POINT_SIZE,
+                    self.ty_ptr_out_f32,
+                    STORAGE_OUTPUT,
+                    false,
+                );
+            }
+            VarKey::OutputFragDepth => {
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_FRAG_DEPTH,
                     self.ty_ptr_out_f32,
                     STORAGE_OUTPUT,
                     false,
@@ -2014,8 +2027,188 @@ pub fn emit_spirv_with_outputs(
     emit_spirv_with_config(program, caps, &cfg)
 }
 
+const Z24_MAX_F32_BITS: u32 = 16_777_215.0_f32.to_bits();
+const POW2_NEG24_F32_BITS: u32 = 0x3380_0000;
+const F32_ABS_MASK: u32 = 0x7FFF_FFFF;
+const F32_INF_EXP_BITS: u32 = 0x7F80_0000;
+
+/// Emits the entry-block Fragment prologue quantizing `gl_FragCoord.z` into `BuiltIn FragDepth`
+/// with exact 24-bit UNORM spacing for host devices emulating `D24_UNORM_S8_UINT` via
+/// `D32_SFLOAT_S8_UINT`.
+///
+/// Must run strictly after all `StorageClass Function` `OpVariable` declarations in `blk_idx == 0`
+/// per SPIR-V §2.16.1.
+fn emit_frag_depth_unorm24_prologue(
+    b: &mut SpirvBuilder<'_>,
+    frag_coord_var: u32,
+    frag_depth_var: u32,
+) {
+    let idx_z = b.const_u32(2);
+    let ptr_z = b.alloc_id();
+    let raw_z = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[b.ty_ptr_in_f32, ptr_z, frag_coord_var, idx_z],
+    );
+    push_op(&mut b.body, OP_LOAD, &[b.ty_f32, raw_z, ptr_z]);
+
+    // Bitwise non-finite guard ((bits & 0x7FFF_FFFF) >= 0x7F80_0000 -> 0.0) stays immune to
+    // fast-math/nnan assumptions and aligns NaN / +/-Inf handling with CPU UNORM24 conversion.
+    let abs_mask = b.const_u32(F32_ABS_MASK);
+    let inf_exp = b.const_u32(F32_INF_EXP_BITS);
+    let zero_f = b.const_f32(0.0_f32.to_bits());
+    let one_f = b.const_f32(1.0_f32.to_bits());
+    let z24_max_f = b.const_f32(Z24_MAX_F32_BITS);
+    let pow2_neg24 = b.const_f32(POW2_NEG24_F32_BITS);
+
+    let bits = b.alloc_id();
+    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bits, raw_z]);
+    let abs_bits = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_BITWISE_AND,
+        &[b.ty_u32, abs_bits, bits, abs_mask],
+    );
+    let is_non_finite = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_UGREATER_THAN_EQUAL,
+        &[b.ty_bool, is_non_finite, abs_bits, inf_exp],
+    );
+    let finite_z = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_f32, finite_z, is_non_finite, zero_f, raw_z],
+    );
+
+    let clamped_lo = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            b.ty_f32,
+            clamped_lo,
+            b.glsl_ext_id,
+            GLSL_FMAX,
+            finite_z,
+            zero_f,
+        ],
+    );
+    let clamped = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            b.ty_f32,
+            clamped,
+            b.glsl_ext_id,
+            GLSL_FMIN,
+            clamped_lo,
+            one_f,
+        ],
+    );
+
+    // `NoContraction` prevents reassociation (e.g. AMD LLPC) from folding `t + (t * 2^-24)`
+    // into `t * (1.0 + 2^-24) == t`, which would drop the low ULP across 2^24 values.
+    let scaled = b.alloc_id();
+    push_op(
+        &mut b.annotations,
+        OP_DECORATE,
+        &[scaled, DEC_NO_CONTRACTION],
+    );
+    push_op(
+        &mut b.body,
+        OP_FMUL,
+        &[b.ty_f32, scaled, clamped, z24_max_f],
+    );
+
+    let rounded = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[b.ty_f32, rounded, b.glsl_ext_id, GLSL_ROUND_EVEN, scaled],
+    );
+
+    let t = b.alloc_id();
+    push_op(&mut b.annotations, OP_DECORATE, &[t, DEC_NO_CONTRACTION]);
+    push_op(&mut b.body, OP_FMUL, &[b.ty_f32, t, rounded, pow2_neg24]);
+
+    let t2 = b.alloc_id();
+    push_op(&mut b.annotations, OP_DECORATE, &[t2, DEC_NO_CONTRACTION]);
+    push_op(&mut b.body, OP_FMUL, &[b.ty_f32, t2, t, pow2_neg24]);
+
+    let quantized = b.alloc_id();
+    push_op(
+        &mut b.annotations,
+        OP_DECORATE,
+        &[quantized, DEC_NO_CONTRACTION],
+    );
+    push_op(&mut b.body, OP_FADD, &[b.ty_f32, quantized, t, t2]);
+
+    push_op(&mut b.body, OP_STORE, &[frag_depth_var, quantized]);
+}
+
+fn assemble_spirv_module(
+    b: &SpirvBuilder<'_>,
+    stage: ShaderStage,
+    exec_model: u32,
+    main_fn_id: u32,
+    quantize_frag_depth: bool,
+) -> Vec<u32> {
+    let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
+    push_op(&mut words, OP_CAPABILITY, &[CAP_SHADER]);
+    if b.needs_group_non_uniform {
+        push_op(&mut words, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+    }
+    if b.needs_image_query {
+        push_op(&mut words, OP_CAPABILITY, &[CAP_IMAGE_QUERY]);
+    }
+
+    let mut ext_ops = vec![b.glsl_ext_id];
+    ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
+    push_op(&mut words, OP_EXT_INST_IMPORT, &ext_ops);
+
+    push_op(&mut words, OP_MEMORY_MODEL, &[0, 1]);
+
+    // List every declared Input/Output variable in OpEntryPoint (including any lazily declared
+    // during body emission when emit_spirv is called directly without collect_resources).
+    let mut ep_ops = vec![exec_model, main_fn_id];
+    ep_ops.extend_from_slice(&encode_literal_string("main"));
+    ep_ops.extend_from_slice(&b.interface_order);
+    push_op(&mut words, OP_ENTRY_POINT, &ep_ops);
+
+    if stage == ShaderStage::Fragment {
+        push_op(
+            &mut words,
+            OP_EXECUTION_MODE,
+            &[main_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
+        );
+        if quantize_frag_depth {
+            push_op(
+                &mut words,
+                OP_EXECUTION_MODE,
+                &[main_fn_id, EXEC_MODE_DEPTH_REPLACING],
+            );
+        }
+    } else if stage == ShaderStage::Compute {
+        push_op(
+            &mut words,
+            OP_EXECUTION_MODE,
+            &[main_fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+        );
+    }
+
+    words.extend_from_slice(&b.annotations);
+    words.extend_from_slice(&b.types_consts_vars);
+    words.extend_from_slice(&b.body);
+    words
+}
+
 /// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
-/// options in [`TranslateConfig`] (Fragment `color_output_types`, Vertex `fixed_state_point_size`).
+/// options in [`TranslateConfig`] (Fragment `color_output_types`, `invert_point_coord_y`,
+/// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
 pub fn emit_spirv_with_config(
     program: &IrProgram,
     _caps: &DeviceCaps,
@@ -2035,6 +2228,8 @@ pub fn emit_spirv_with_config(
     };
     let invert_point_coord_y =
         program.stage == ShaderStage::Fragment && config.invert_point_coord_y;
+    let quantize_frag_depth =
+        program.stage == ShaderStage::Fragment && config.quantize_frag_depth_unorm24;
 
     let mut b = SpirvBuilder::new(
         program.stage,
@@ -2061,6 +2256,13 @@ pub fn emit_spirv_with_config(
     }
     let fixed_ps_var = if fixed_ps.is_some() {
         Some(b.declare_io_var(VarKey::OutputPointSize)?)
+    } else {
+        None
+    };
+    let frag_depth_vars = if quantize_frag_depth {
+        let frag_coord_var = b.declare_io_var(VarKey::InputPosition)?;
+        let frag_depth_var = b.declare_io_var(VarKey::OutputFragDepth)?;
+        Some((frag_coord_var, frag_depth_var))
     } else {
         None
     };
@@ -2130,6 +2332,9 @@ pub fn emit_spirv_with_config(
                 let c = b.const_f32(bits);
                 push_op(&mut b.body, OP_STORE, &[ps_var, c]);
             }
+            if let Some((frag_coord_var, frag_depth_var)) = frag_depth_vars {
+                emit_frag_depth_unorm24_prologue(&mut b, frag_coord_var, frag_depth_var);
+            }
         }
 
         for node in &blk.insts {
@@ -2141,47 +2346,13 @@ pub fn emit_spirv_with_config(
         }
     }
     push_op(&mut b.body, OP_FUNCTION_END, &[]);
-
-    let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
-    push_op(&mut words, OP_CAPABILITY, &[CAP_SHADER]);
-    if b.needs_group_non_uniform {
-        push_op(&mut words, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
-    }
-    if b.needs_image_query {
-        push_op(&mut words, OP_CAPABILITY, &[CAP_IMAGE_QUERY]);
-    }
-
-    let mut ext_ops = vec![b.glsl_ext_id];
-    ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
-    push_op(&mut words, OP_EXT_INST_IMPORT, &ext_ops);
-
-    push_op(&mut words, OP_MEMORY_MODEL, &[0, 1]);
-
-    // List every declared Input/Output variable in OpEntryPoint (including any lazily declared
-    // during body emission when emit_spirv is called directly without collect_resources).
-    let mut ep_ops = vec![exec_model, main_fn_id];
-    ep_ops.extend_from_slice(&encode_literal_string("main"));
-    ep_ops.extend_from_slice(&b.interface_order);
-    push_op(&mut words, OP_ENTRY_POINT, &ep_ops);
-
-    if program.stage == ShaderStage::Fragment {
-        push_op(
-            &mut words,
-            OP_EXECUTION_MODE,
-            &[main_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
-        );
-    } else if program.stage == ShaderStage::Compute {
-        push_op(
-            &mut words,
-            OP_EXECUTION_MODE,
-            &[main_fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
-        );
-    }
-
-    words.extend_from_slice(&b.annotations);
-    words.extend_from_slice(&b.types_consts_vars);
-    words.extend_from_slice(&b.body);
-    Ok(words)
+    Ok(assemble_spirv_module(
+        &b,
+        program.stage,
+        exec_model,
+        main_fn_id,
+        quantize_frag_depth,
+    ))
 }
 
 #[cfg(test)]
@@ -3516,5 +3687,288 @@ mod tests {
         let (_, rhs_id) = uless_res.expect("expected OP_ULESS_THAN for dynamic LDC OOB check");
         assert_eq!(consts.get(&rhs_id), Some(&1024));
         assert!(select_zero_ok, "expected OP_SELECT returning 0 when OOB");
+    }
+
+    fn build_frag_with_pos_locals_and_discard() -> IrProgram {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let loc_f = prog.new_local(IrType::F32);
+        let b0 = prog.new_block();
+        let b_kill = prog.new_block();
+        let b_keep = prog.new_block();
+
+        let px = prog.emit(
+            b0,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(0),
+            },
+        );
+        let pz = prog.emit(
+            b0,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(2),
+            },
+        );
+        let _ = prog.emit(
+            b0,
+            None,
+            Inst::StoreLocal {
+                local: loc_f,
+                value: px,
+            },
+        );
+        let half = prog.emit(b0, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        let do_kill = prog.emit(
+            b0,
+            Some(IrType::U1),
+            Inst::CmpF32 {
+                op: CmpOp::Lt,
+                ordered: true,
+                lhs: pz,
+                rhs: half,
+            },
+        );
+        let _ = prog.emit(
+            b0,
+            None,
+            Inst::CondBranch {
+                cond: do_kill,
+                true_block: b_kill,
+                false_block: b_keep,
+                merge_block: b_keep,
+            },
+        );
+        let _ = prog.emit(b_kill, None, Inst::Discard);
+        let loaded = prog.emit(b_keep, Some(IrType::F32), Inst::LoadLocal(loc_f));
+        let _ = prog.emit(
+            b_keep,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: loaded,
+            },
+        );
+        let _ = prog.emit(b_keep, None, Inst::Return);
+        collect_resources(&mut prog, &mut IrPassBudget::new(256)).unwrap();
+        prog
+    }
+
+    #[test]
+    fn emit_spirv_quantize_frag_depth_unorm24_emits_exact_guarded_prologue() {
+        let prog = build_frag_with_pos_locals_and_discard();
+        let cfg_on = TranslateConfig {
+            quantize_frag_depth_unorm24: true,
+            ..TranslateConfig::default()
+        };
+        let spv_on = emit_spirv_with_config(&prog, &DeviceCaps::default(), &cfg_on).unwrap();
+        validate_spirv_structure(&spv_on).unwrap();
+        let insts = spv_insts(&spv_on);
+
+        // 1) OpExecutionMode %main DepthReplacing (12) present.
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&12))
+        );
+
+        // 2) Exactly ONE BuiltIn FragCoord variable (reusing InputPosition) and ONE BuiltIn FragDepth.
+        let builtin_vars = |bi: u32| -> Vec<u32> {
+            insts
+                .iter()
+                .filter(|&&(op, ops)| {
+                    op == OP_DECORATE && ops.len() == 3 && ops[1] == DEC_BUILT_IN && ops[2] == bi
+                })
+                .map(|&(_, ops)| ops[0])
+                .collect()
+        };
+        let coord_vars = builtin_vars(BUILTIN_FRAG_COORD);
+        let depth_vars = builtin_vars(BUILTIN_FRAG_DEPTH);
+        assert_eq!(coord_vars.len(), 1);
+        assert_eq!(depth_vars.len(), 1);
+        let coord_var = coord_vars[0];
+        let depth_var = depth_vars[0];
+        assert!(insts.iter().any(|&(op, ops)| {
+            op == OP_VARIABLE && ops.len() == 3 && ops[1] == depth_var && ops[2] == STORAGE_OUTPUT
+        }));
+
+        // Both FragCoord and FragDepth appear once each in OpEntryPoint interface list.
+        let (_, ep_ops) = insts
+            .iter()
+            .copied()
+            .find(|&(op, _)| op == OP_ENTRY_POINT)
+            .unwrap();
+        assert_eq!(ep_ops.iter().filter(|&&id| id == coord_var).count(), 1);
+        assert_eq!(ep_ops.iter().filter(|&&id| id == depth_var).count(), 1);
+
+        // 3) Collect scalar constants (id -> literal bits) and NoContraction targets.
+        let consts: BTreeMap<u32, u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_CONSTANT && ops.len() == 3)
+            .map(|&(_, ops)| (ops[1], ops[2]))
+            .collect();
+        let no_contraction: Vec<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| {
+                op == OP_DECORATE && ops.len() == 2 && ops[1] == DEC_NO_CONTRACTION
+            })
+            .map(|&(_, ops)| ops[0])
+            .collect();
+
+        // 4) Entry block ordering: OpLabel -> all Function OpVariables -> UNORM24 FragDepth prologue.
+        let first_label = insts.iter().position(|&(op, _)| op == OP_LABEL).unwrap();
+        let after_label = &insts[first_label + 1..];
+        assert_eq!(after_label[0].0, OP_VARIABLE);
+        assert_eq!(after_label[0].1[2], STORAGE_FUNCTION);
+        let prologue = &after_label[1..];
+
+        // Exact 14-instruction prologue sequence:
+        // [0] OpAccessChain %ptr_z = %coord_var[2]
+        assert_eq!(prologue[0].0, OP_ACCESS_CHAIN);
+        assert_eq!(prologue[0].1[2], coord_var);
+        assert_eq!(consts.get(&prologue[0].1[3]), Some(&2));
+        let ptr_z = prologue[0].1[1];
+        // [1] OpLoad %raw_z = *%ptr_z
+        assert_eq!(prologue[1].0, OP_LOAD);
+        assert_eq!(prologue[1].1[2], ptr_z);
+        let raw_z = prologue[1].1[1];
+        // [2] OpBitcast %bits = u32(%raw_z)
+        assert_eq!(prologue[2].0, OP_BITCAST);
+        assert_eq!(prologue[2].1[2], raw_z);
+        let bits = prologue[2].1[1];
+        // [3] OpBitwiseAnd %abs_bits = %bits & 0x7FFF_FFFF
+        assert_eq!(prologue[3].0, OP_BITWISE_AND);
+        assert_eq!(prologue[3].1[2], bits);
+        assert_eq!(consts.get(&prologue[3].1[3]), Some(&0x7FFF_FFFF));
+        let abs_bits = prologue[3].1[1];
+        // [4] OpUGreaterThanEqual %is_non_finite = %abs_bits >= 0x7F80_0000
+        assert_eq!(prologue[4].0, OP_UGREATER_THAN_EQUAL);
+        assert_eq!(prologue[4].1[2], abs_bits);
+        assert_eq!(consts.get(&prologue[4].1[3]), Some(&0x7F80_0000));
+        let is_non_finite = prologue[4].1[1];
+        // [5] OpSelect %finite_z = %is_non_finite ? 0.0 : %raw_z
+        assert_eq!(prologue[5].0, OP_SELECT);
+        assert_eq!(prologue[5].1[2], is_non_finite);
+        assert_eq!(consts.get(&prologue[5].1[3]), Some(&0.0_f32.to_bits()));
+        assert_eq!(prologue[5].1[4], raw_z);
+        let finite_z = prologue[5].1[1];
+        // [6] GLSL FMax(%finite_z, 0.0) -> [7] GLSL FMin(%clamped_lo, 1.0)
+        assert_eq!(prologue[6].0, OP_EXT_INST);
+        assert_eq!(prologue[6].1[3], GLSL_FMAX);
+        assert_eq!(prologue[6].1[4], finite_z);
+        assert_eq!(consts.get(&prologue[6].1[5]), Some(&0.0_f32.to_bits()));
+        let clamped_lo = prologue[6].1[1];
+        assert_eq!(prologue[7].0, OP_EXT_INST);
+        assert_eq!(prologue[7].1[3], GLSL_FMIN);
+        assert_eq!(prologue[7].1[4], clamped_lo);
+        assert_eq!(consts.get(&prologue[7].1[5]), Some(&1.0_f32.to_bits()));
+        let clamped = prologue[7].1[1];
+        // [8] OpFMul %scaled = %clamped * 16_777_215.0 (NoContraction)
+        assert_eq!(prologue[8].0, OP_FMUL);
+        assert_eq!(prologue[8].1[2], clamped);
+        assert_eq!(
+            consts.get(&prologue[8].1[3]),
+            Some(&16_777_215.0_f32.to_bits())
+        );
+        let scaled = prologue[8].1[1];
+        // [9] GLSL RoundEven(%scaled)
+        assert_eq!(prologue[9].0, OP_EXT_INST);
+        assert_eq!(prologue[9].1[3], GLSL_ROUND_EVEN);
+        assert_eq!(prologue[9].1[4], scaled);
+        let rounded = prologue[9].1[1];
+        // [10] OpFMul %t = %rounded * 2^-24 (NoContraction)
+        assert_eq!(prologue[10].0, OP_FMUL);
+        assert_eq!(prologue[10].1[2], rounded);
+        assert_eq!(consts.get(&prologue[10].1[3]), Some(&0x3380_0000));
+        let t = prologue[10].1[1];
+        // [11] OpFMul %t2 = %t * 2^-24 (NoContraction)
+        assert_eq!(prologue[11].0, OP_FMUL);
+        assert_eq!(prologue[11].1[2], t);
+        assert_eq!(consts.get(&prologue[11].1[3]), Some(&0x3380_0000));
+        let t2 = prologue[11].1[1];
+        // [12] OpFAdd %q = %t + %t2 (NoContraction)
+        assert_eq!(prologue[12].0, OP_FADD);
+        assert_eq!(prologue[12].1[2], t);
+        assert_eq!(prologue[12].1[3], t2);
+        let q = prologue[12].1[1];
+        // [13] OpStore %depth_var %q
+        assert_eq!(prologue[13].0, OP_STORE);
+        assert_eq!(prologue[13].1[0], depth_var);
+        assert_eq!(prologue[13].1[1], q);
+
+        assert_eq!(no_contraction, vec![scaled, t, t2, q]);
+    }
+
+    #[test]
+    fn emit_spirv_quantize_frag_depth_unorm24_absent_when_disabled_and_non_fragment_invariant() {
+        let prog = build_frag_with_pos_locals_and_discard();
+        let spv_off =
+            emit_spirv_with_config(&prog, &DeviceCaps::default(), &TranslateConfig::default())
+                .unwrap();
+        validate_spirv_structure(&spv_off).unwrap();
+        let insts_off = spv_insts(&spv_off);
+        assert!(
+            !insts_off
+                .iter()
+                .any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&12))
+        );
+        assert!(!insts_off.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops.get(1) == Some(&DEC_BUILT_IN) && ops.get(2) == Some(&22)
+        }));
+        assert!(
+            !insts_off
+                .iter()
+                .any(|&(op, ops)| op == OP_DECORATE && ops.get(1) == Some(&DEC_NO_CONTRACTION))
+        );
+
+        // Fragment shader that never explicitly reads Position still declares FragCoord once.
+        let mut simple_fs = IrProgram::new(ShaderStage::Fragment);
+        let b0 = simple_fs.new_block();
+        let one = simple_fs.emit(b0, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        let _ = simple_fs.emit(
+            b0,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: one,
+            },
+        );
+        let _ = simple_fs.emit(b0, None, Inst::Return);
+        collect_resources(&mut simple_fs, &mut IrPassBudget::new(64)).unwrap();
+        let cfg_on = TranslateConfig {
+            quantize_frag_depth_unorm24: true,
+            ..TranslateConfig::default()
+        };
+        let spv_simple =
+            emit_spirv_with_config(&simple_fs, &DeviceCaps::default(), &cfg_on).unwrap();
+        validate_spirv_structure(&spv_simple).unwrap();
+        let simple_insts = spv_insts(&spv_simple);
+        assert_eq!(
+            simple_insts
+                .iter()
+                .filter(|&&(op, ops)| {
+                    op == OP_DECORATE
+                        && ops.len() == 3
+                        && ops[1] == DEC_BUILT_IN
+                        && ops[2] == BUILTIN_FRAG_COORD
+                })
+                .count(),
+            1
+        );
+
+        // Vertex and Compute stages are completely invariant to quantize_frag_depth_unorm24.
+        for stage in [ShaderStage::Vertex, ShaderStage::Compute] {
+            let mut non_frag = IrProgram::new(stage);
+            let blk = non_frag.new_block();
+            let _ = non_frag.emit(blk, None, Inst::Return);
+            let spv_a = emit_spirv_with_config(
+                &non_frag,
+                &DeviceCaps::default(),
+                &TranslateConfig::default(),
+            )
+            .unwrap();
+            let spv_b = emit_spirv_with_config(&non_frag, &DeviceCaps::default(), &cfg_on).unwrap();
+            assert_eq!(spv_a, spv_b);
+        }
     }
 }

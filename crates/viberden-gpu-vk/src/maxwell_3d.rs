@@ -34,7 +34,7 @@ use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
+    BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
     MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS,
     StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
@@ -263,10 +263,14 @@ pub struct Maxwell3dDeviceLimits {
     pub max_viewport_dimensions: [u32; 2],
     pub viewport_bounds_range: [f32; 2],
     pub max_color_attachments: u32,
+    pub independent_blend: bool,
 }
 
 impl Maxwell3dDeviceLimits {
-    pub(crate) const fn from_vk_limits(limits: &vk::PhysicalDeviceLimits) -> Self {
+    pub(crate) const fn from_vk_limits(
+        limits: &vk::PhysicalDeviceLimits,
+        independent_blend: bool,
+    ) -> Self {
         Self {
             max_vertex_input_attributes: limits.max_vertex_input_attributes,
             max_vertex_input_bindings: limits.max_vertex_input_bindings,
@@ -281,7 +285,18 @@ impl Maxwell3dDeviceLimits {
             max_viewport_dimensions: limits.max_viewport_dimensions,
             viewport_bounds_range: limits.viewport_bounds_range,
             max_color_attachments: limits.max_color_attachments,
+            independent_blend,
         }
+    }
+
+    pub(crate) fn from_context(context: &VkHeadlessContext) -> Res<Self> {
+        let (h, _) = dev_handles(context)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        Ok(Self::from_vk_limits(
+            &props.limits,
+            context.independent_blend_enabled(),
+        ))
     }
 
     /// Effective per-stage limit for `COMBINED_IMAGE_SAMPLER` descriptors.
@@ -1062,15 +1077,47 @@ pub(crate) fn compute_shader_cache_key(
     ))
 }
 
+const fn canonical_blend_state(b: BlendState) -> BlendState {
+    let mask = b.color_write_mask & 0x0F;
+    if b.enable {
+        BlendState {
+            color_write_mask: mask,
+            ..b
+        }
+    } else {
+        BlendState {
+            enable: false,
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::Zero,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            alpha_op: BlendOp::Add,
+            color_write_mask: mask,
+        }
+    }
+}
+
 fn validate_mrt_blend_attachments(
     target_formats: &[MaxwellRtFormat],
     blend_states: &[BlendState],
+    device_limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
     if target_formats.is_empty()
         || target_formats.len() > MAX_COLOR_ATTACHMENTS
         || target_formats.len() != blend_states.len()
     {
         return Err(E::RecorderStateViolation("invalid_color_attachment_count"));
+    }
+    if !device_limits.independent_blend
+        && let Some((&first, rest)) = blend_states.split_first()
+    {
+        let first_norm = canonical_blend_state(first);
+        if rest.iter().any(|&b| canonical_blend_state(b) != first_norm) {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_independent_blend_unsupported",
+            ));
+        }
     }
     for (&fmt, &blend) in target_formats.iter().zip(blend_states) {
         if blend.enable && fmt.numeric().is_integer() {
@@ -1101,7 +1148,7 @@ pub(crate) fn compute_pipeline_key(
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
-    validate_mrt_blend_attachments(target_formats, blend_states)?;
+    validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
     let vs_cache_key =
         compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, translate_config)?;
@@ -1187,7 +1234,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     vk_pipeline_cache: vk::PipelineCache,
     inputs: &CompilePipelineInputs<'_>,
 ) -> Res<Maxwell3dVkPipeline> {
-    validate_mrt_blend_attachments(inputs.target_formats, inputs.blend_states)?;
+    validate_mrt_blend_attachments(
+        inputs.target_formats,
+        inputs.blend_states,
+        inputs.device_limits,
+    )?;
     let vk_formats: Vec<vk::Format> = inputs
         .target_formats
         .iter()
@@ -1384,8 +1435,10 @@ fn build_graphics_pipeline(
         .stencil_test_enable(stencil_state.enable)
         .front(stencil_state.front.to_vk())
         .back(stencil_state.back.to_vk());
-    let blend_atts: Vec<vk::PipelineColorBlendAttachmentState> =
-        blend_states.iter().map(|b| b.to_vk_attachment()).collect();
+    let blend_atts: Vec<vk::PipelineColorBlendAttachmentState> = blend_states
+        .iter()
+        .map(|&b| canonical_blend_state(b).to_vk_attachment())
+        .collect();
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -1879,12 +1932,7 @@ impl Maxwell3dVkSession {
         if config.max_compiled_pipelines == 0 {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
         }
-        let device_limits = {
-            let (h, _) = dev_handles(&context)?;
-            // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
-            let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
-            Maxwell3dDeviceLimits::from_vk_limits(&props.limits)
-        };
+        let device_limits = Maxwell3dDeviceLimits::from_context(&context)?;
         device_limits.validate_target_dimensions(config.width, config.height)?;
         let rt_format = match config.rt_format {
             Some(rt) => rt,
@@ -4483,6 +4531,7 @@ mod tests {
             max_per_stage_descriptor_samplers: 16,
             max_per_stage_descriptor_sampled_images: 16,
             max_color_attachments: 8,
+            independent_blend: true,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -7429,6 +7478,211 @@ mod tests {
             session.reconfigure_targets(2, 2, &[MaxwellRtFormat::A8B8G8R8Unorm; 3], None),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_max_color_attachments_exceeded"
+            ))
+        );
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn independent_blend_gating_enforces_identical_mrt_blends_when_disabled() {
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let cfg = viberden_shader::TranslateConfig::default();
+        let mut limits_no_indep = test_device_limits();
+        limits_no_indep.independent_blend = false;
+        let limits_indep = test_device_limits();
+
+        let fmts = [
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+        ];
+        // 1) independent_blend = false ACCEPTS identical normalized blends, including disabled blends
+        //    whose disabled-only fields differ (canonicalized identically).
+        let disabled_a = BlendState {
+            enable: false,
+            src_color: BlendFactor::SrcAlpha,
+            dst_color: BlendFactor::OneMinusSrcAlpha,
+            color_op: BlendOp::Subtract,
+            src_alpha: BlendFactor::DstAlpha,
+            dst_alpha: BlendFactor::Zero,
+            alpha_op: BlendOp::Max,
+            color_write_mask: 0xFF, // upper bits masked to 0x0F
+        };
+        let disabled_b = BlendState {
+            enable: false,
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::Zero,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            alpha_op: BlendOp::Add,
+            color_write_mask: 0x0F,
+        };
+        assert!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &fmts,
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[disabled_a, disabled_b],
+                RasterizerState::default(),
+                &limits_no_indep,
+                &cfg,
+            )
+            .is_ok()
+        );
+        let alpha_a = BlendState::alpha_blend();
+        let alpha_a_upper_bits = BlendState {
+            color_write_mask: 0xFF,
+            ..alpha_a
+        };
+        assert!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                &fmts,
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[alpha_a, alpha_a_upper_bits],
+                RasterizerState::default(),
+                &limits_no_indep,
+                &cfg,
+            )
+            .is_ok()
+        );
+
+        // 2) independent_blend = false REJECTS distinct color_write_mask or distinct enabled blend ops/factors.
+        let mask_b = BlendState {
+            color_write_mask: 0x07,
+            ..BlendState::default()
+        };
+        let alpha_diff_op = BlendState {
+            color_op: BlendOp::Subtract,
+            ..BlendState::alpha_blend()
+        };
+        for pair in [[BlendState::default(), mask_b], [alpha_a, alpha_diff_op]] {
+            assert_eq!(
+                compute_pipeline_key(
+                    &vs,
+                    &fs,
+                    &fmts,
+                    MaxwellDepthFormat::D32SfloatS8Uint,
+                    Maxwell3dTopology::TriangleList,
+                    &layout,
+                    DepthState::default(),
+                    StencilState::default(),
+                    &pair,
+                    RasterizerState::default(),
+                    &limits_no_indep,
+                    &cfg,
+                ),
+                Err(VkBackendError::UnsupportedDeviceFeature(
+                    "maxwell3d_independent_blend_unsupported"
+                ))
+            );
+            // 3) independent_blend = true ACCEPTS both identical and distinct per-RT blend states.
+            assert!(
+                compute_pipeline_key(
+                    &vs,
+                    &fs,
+                    &fmts,
+                    MaxwellDepthFormat::D32SfloatS8Uint,
+                    Maxwell3dTopology::TriangleList,
+                    &layout,
+                    DepthState::default(),
+                    StencilState::default(),
+                    &pair,
+                    RasterizerState::default(),
+                    &limits_indep,
+                    &cfg,
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn rtx_w15_b2_no_independent_blend_canonicalizes_disabled_and_rejects_distinct() {
+        let ctx = VkHeadlessContext::new_with_independent_blend(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!ctx.independent_blend_enabled());
+        let cfg = Maxwell3dSessionConfig::from_policy_set(
+            4,
+            4,
+            PixelFormat::Rgba8Unorm,
+            &PolicySet::resolve(&[], None).effective,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        assert!(!session.device_limits.independent_blend);
+        session
+            .reconfigure_targets(
+                4,
+                4,
+                &[
+                    MaxwellRtFormat::A8B8G8R8Unorm,
+                    MaxwellRtFormat::A8B8G8R8Unorm,
+                ],
+                None,
+            )
+            .unwrap();
+        session.upload_color_target_raw_at(0, &[0u8; 64]).unwrap();
+        session.upload_color_target_raw_at(1, &[0u8; 64]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let disabled_other = BlendState {
+            enable: false,
+            src_color: BlendFactor::SrcAlpha,
+            dst_color: BlendFactor::OneMinusSrcAlpha,
+            color_op: BlendOp::Subtract,
+            ..BlendState::default()
+        };
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        // Canonicalized disabled blend states pass Vulkan validation (VUID-00605) even without independentBlend.
+        session
+            .draw_arrays_instanced_mrt(&desc, &[disabled_other], 3, 1, 0, 0)
+            .unwrap();
+        // Distinct color_write_mask fails closed before Vulkan pipeline creation.
+        let distinct_mask = BlendState {
+            color_write_mask: 0x07,
+            ..BlendState::default()
+        };
+        assert_eq!(
+            session.draw_arrays_instanced_mrt(&desc, &[distinct_mask], 3, 1, 0, 0),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_independent_blend_unsupported"
             ))
         );
         let report = session.finish().unwrap();

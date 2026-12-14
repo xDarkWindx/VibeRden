@@ -371,7 +371,8 @@ fn init_logical_device(
     qfi: u32,
     dev_exts: &[String],
     enable_maint1: bool,
-) -> Res<()> {
+    allow_independent_blend: bool,
+) -> Res<bool> {
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
@@ -384,8 +385,9 @@ fn init_logical_device(
         .queue_priorities(&prio);
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
+    let independent_blend = allow_independent_blend && supported_10.independent_blend == vk::TRUE;
     let mut en10 = vk::PhysicalDeviceFeatures::default();
-    if supported_10.independent_blend == vk::TRUE {
+    if independent_blend {
         en10 = en10.independent_blend(true);
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
@@ -437,7 +439,7 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok(())
+    Ok(independent_blend)
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
@@ -448,6 +450,7 @@ pub struct VkHeadlessContext {
     policy: DevicePolicy,
     surface_kind: HeadlessSurfaceKind,
     swapchain_maintenance1: bool,
+    independent_blend: bool,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -455,7 +458,7 @@ impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
     /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
-        Self::new_internal(config, true)
+        Self::new_internal(config, true, true)
     }
 
     #[cfg(test)]
@@ -463,10 +466,22 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, allow_maintenance1)
+        Self::new_internal(config, allow_maintenance1, true)
     }
 
-    fn new_internal(config: &VkHeadlessConfig, allow_maintenance1: bool) -> Res<Self> {
+    #[cfg(test)]
+    pub(crate) fn new_with_independent_blend(
+        config: &VkHeadlessConfig,
+        allow_independent_blend: bool,
+    ) -> Res<Self> {
+        Self::new_internal(config, true, allow_independent_blend)
+    }
+
+    fn new_internal(
+        config: &VkHeadlessConfig,
+        allow_maintenance1: bool,
+        allow_independent_blend: bool,
+    ) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
         let ver = unsafe { entry.try_enumerate_instance_version() }
@@ -553,12 +568,13 @@ impl VkHeadlessContext {
             &reqs.device_extensions,
             config.require_validation,
         )?;
-        init_logical_device(
+        let independent_blend = init_logical_device(
             guard.0.as_mut().ok_or_else(destroyed_err)?,
             pdev,
             qfi,
             &reqs.device_extensions,
             swapchain_maintenance1,
+            allow_independent_blend,
         )?;
         Ok(Self {
             handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
@@ -567,6 +583,7 @@ impl VkHeadlessContext {
             policy,
             surface_kind,
             swapchain_maintenance1,
+            independent_blend,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -579,6 +596,12 @@ impl VkHeadlessContext {
     #[must_use]
     pub const fn swapchain_maintenance1_enabled(&self) -> bool {
         self.swapchain_maintenance1
+    }
+
+    /// Returns whether Vulkan 1.0 `independentBlend` was enabled on the logical device.
+    #[must_use]
+    pub const fn independent_blend_enabled(&self) -> bool {
+        self.independent_blend
     }
 
     #[must_use]
@@ -1155,6 +1178,18 @@ mod tests {
 
         let ctx_off = VkHeadlessContext::new_with_maintenance1(&cfg, false).unwrap();
         assert!(!ctx_off.swapchain_maintenance1_enabled());
+        assert_eq!(ctx_off.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn independent_blend_feature_flag_tracks_logical_device_enablement() {
+        let cfg = base_config(true);
+        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_on.independent_blend_enabled());
+        assert_eq!(ctx_on.finish().unwrap().error_count, 0);
+
+        let ctx_off = VkHeadlessContext::new_with_independent_blend(&cfg, false).unwrap();
+        assert!(!ctx_off.independent_blend_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
     }
 }

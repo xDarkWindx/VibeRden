@@ -792,8 +792,10 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let is_signed = ((raw >> 12) & 1) != 0;
         let ftz = ((raw >> 44) & 1) != 0;
-        let abs = ((raw >> 45) & 1) != 0;
-        let neg = ((raw >> 49) & 1) != 0;
+        // Maxwell SM_53 conversion ops (F2I/I2F/F2F/I2I) encode neg at bit 45 and abs at bit 49
+        // (verified against uam/nv50_ir_emit_gm107 and live amberlith 0x5cb0218000001a00).
+        let neg = ((raw >> 45) & 1) != 0;
+        let abs = ((raw >> 49) & 1) != 0;
         let op_a = self.apply_fp_mods(src, abs, neg);
         let op_a = if ftz {
             self.flush_subnormal_f32(op_a)
@@ -2431,8 +2433,9 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Inst::FAbs(_) | Inst::FNeg(_) | Inst::ConvertFToS(_)))
         );
+        // Bit 49 = abs, bit 45 = neg (matching Maxwell SM_53 I2F/F2F/I2I/F2I encoding).
         let f2i_abs = lower_fs(&[
-            (0x5CB0u64 << 48) | (1u64 << 45) | (1u64 << 39) | PT | w32,
+            (0x5CB0u64 << 48) | (1u64 << 49) | (1u64 << 39) | PT | w32,
             EXIT,
         ])
         .unwrap();
@@ -2440,13 +2443,19 @@ mod tests {
         assert!(f2i_abs.iter().any(|i| matches!(i, Inst::FFloor(_))));
         assert!(!f2i_abs.iter().any(|i| matches!(i, Inst::FNeg(_))));
         let f2i_neg = lower_fs(&[
-            (0x5CB0u64 << 48) | (1u64 << 49) | (2u64 << 39) | PT | (1u64 << 12) | w32,
+            (0x5CB0u64 << 48) | (1u64 << 45) | (2u64 << 39) | PT | (1u64 << 12) | w32,
             EXIT,
         ])
         .unwrap();
         assert!(f2i_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(!f2i_neg.iter().any(|i| matches!(i, Inst::FAbs(_))));
         assert!(f2i_neg.iter().any(|i| matches!(i, Inst::FCeil(_))));
         assert!(f2i_neg.iter().any(|i| matches!(i, Inst::ConvertFToS(_))));
+        // Exact uam-compiled F2I.S32.F32.TRUNC -R0 word (0x5cb0218000071a00 with @PT).
+        let f2i_trunc_neg = lower_fs(&[0x5cb0_2180_0007_1a00u64, EXIT]).unwrap();
+        assert!(f2i_trunc_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(!f2i_trunc_neg.iter().any(|i| matches!(i, Inst::FAbs(_))));
+        assert!(f2i_trunc_neg.iter().any(|i| matches!(i, Inst::FTrunc(_))));
         let f2i_cb = lower_fs(&[(0x4CB0u64 << 48) | (3u64 << 39) | PT | w32, EXIT]).unwrap();
         assert!(f2i_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
         assert!(f2i_cb.iter().any(|i| matches!(i, Inst::FTrunc(_))));

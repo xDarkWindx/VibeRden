@@ -965,6 +965,12 @@ impl LowerCtx<'_> {
                 }
             }
         } else {
+            if ((raw >> 42) & 1) != 0 {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "F2F cross-width integer rounding (bit 42) not supported",
+                });
+            }
             if dst_size == 1 && ((raw >> 39) & 3) != 0 {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
@@ -4733,13 +4739,28 @@ mod tests {
             Err(ShaderError::UnsupportedFeature { .. })
         ));
 
-        // F2F.F16.F32 reg -> PackHalf2x16; directed rounding (!= 0) fails closed.
+        // F2F.F16.F32 reg -> PackHalf2x16; directed rounding (!= 0) and bit 42 fail closed.
         let f32_to_f16 = (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8);
         let pk = lower_fs(&[f32_to_f16, EXIT]).unwrap();
         assert!(pk.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
         assert!(matches!(
             lower_fs(&[f32_to_f16 | (1u64 << 39), EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_fs(&[f32_to_f16 | (1u64 << 42), EXIT]),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "F2F cross-width integer rounding (bit 42) not supported",
+                ..
+            })
+        ));
+        // F2F.F32.F16 reg with bit 42 (integer rounding) fails closed (D-W17-1).
+        assert!(matches!(
+            lower_fs(&[f16_to_f32_lo | (1u64 << 42), EXIT]),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "F2F cross-width integer rounding (bit 42) not supported",
+                ..
+            })
         ));
 
         // F2F.F16.F16 reg with ROUND -> UnpackHalf2x16 + FRoundEven + PackHalf2x16.

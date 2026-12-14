@@ -1273,12 +1273,23 @@ pub(crate) fn resolve_pipeline_depth_contract(
     ))
 }
 
+const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) -> PolygonMode {
+    match topology {
+        Maxwell3dTopology::PointList
+        | Maxwell3dTopology::LineList
+        | Maxwell3dTopology::LineStrip => PolygonMode::Fill,
+        Maxwell3dTopology::TriangleList | Maxwell3dTopology::TriangleStrip => mode,
+    }
+}
+
 fn validate_rasterizer_extras(
     topology: Maxwell3dTopology,
     rasterizer_state: RasterizerState,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
-    if rasterizer_state.polygon_mode != PolygonMode::Fill && !limits.fill_mode_non_solid() {
+    if effective_polygon_mode(topology, rasterizer_state.polygon_mode) != PolygonMode::Fill
+        && !limits.fill_mode_non_solid()
+    {
         return Err(E::UnsupportedDeviceFeature(
             "maxwell3d_fill_mode_non_solid_unsupported",
         ));
@@ -1379,7 +1390,10 @@ pub(crate) fn compute_pipeline_key(
             .iter()
             .map(|b| b.normalized_for_key())
             .collect(),
-        rasterizer_state,
+        rasterizer_state: RasterizerState {
+            polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
+            ..rasterizer_state
+        },
     })
 }
 
@@ -1671,7 +1685,7 @@ fn build_graphics_pipeline(
         .scissor_count(1);
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .rasterizer_discard_enable(rasterizer_state.rasterizer_discard_enable)
-        .polygon_mode(rasterizer_state.polygon_mode.to_vk())
+        .polygon_mode(effective_polygon_mode(topology, rasterizer_state.polygon_mode).to_vk())
         .cull_mode(rasterizer_state.cull_mode.to_vk())
         .front_face(rasterizer_state.front_face.to_vk())
         .depth_bias_enable(rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled)
@@ -8955,6 +8969,17 @@ mod tests {
                 "maxwell3d_fill_mode_non_solid_unsupported"
             ))
         );
+        // Non-polygon topologies canonicalize polygon_mode to Fill, so they never require fillModeNonSolid.
+        for non_poly in [
+            Maxwell3dTopology::PointList,
+            Maxwell3dTopology::LineList,
+            Maxwell3dTopology::LineStrip,
+        ] {
+            assert!(
+                super::validate_rasterizer_extras(non_poly, line_rs, &limits).is_ok(),
+                "non-polygon topology {non_poly:?} must ignore PolygonMode::Line"
+            );
+        }
         assert_eq!(
             super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, logic_rs, &limits),
             Err(VkBackendError::UnsupportedDeviceFeature(

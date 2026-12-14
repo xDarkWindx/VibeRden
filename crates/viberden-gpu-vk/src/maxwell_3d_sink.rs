@@ -192,10 +192,17 @@ fn map_maxwell_polygon_mode(raw: u32) -> Result<PolygonMode, GpuExecError> {
 }
 
 fn resolve_draw_polygon_mode(
+    topology: Maxwell3dTopology,
     front_raw: u32,
     back_raw: u32,
     cull_mode: CullMode,
 ) -> Result<PolygonMode, GpuExecError> {
+    if matches!(
+        topology,
+        Maxwell3dTopology::PointList | Maxwell3dTopology::LineList | Maxwell3dTopology::LineStrip
+    ) {
+        return Ok(PolygonMode::Fill);
+    }
     let front = map_maxwell_polygon_mode(front_raw)?;
     let back = map_maxwell_polygon_mode(back_raw)?;
     match cull_mode {
@@ -527,6 +534,47 @@ pub fn map_maxwell_viewport(
         height,
         min_depth,
         max_depth,
+    })
+}
+
+/// Maps a Maxwell 3D draw with `VIEWPORT_SCALE_OFFSET_ENABLED == 0` into a Vulkan viewport using
+/// `SURFACE_CLIP` (falling back to `(0, 0, target_width, target_height)` when clip width/height is
+/// zero) and applying the `WINDOW_ORIGIN::LowerLeft` Y-flip (matching `Vibeden vk_rasterizer.cpp:10133-10158`).
+fn map_maxwell_unscaled_viewport(
+    window_origin: Maxwell3dWindowOrigin,
+    surface_clip: Maxwell3dSurfaceClip,
+    target_width: u32,
+    target_height: u32,
+) -> Result<Maxwell3dViewport, GpuExecError> {
+    let (raw_x, raw_y, width, raw_height) =
+        if surface_clip.width == 0 || surface_clip.height == 0 {
+            let w = u16::try_from(target_width)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+            let h = u16::try_from(target_height)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+            (0.0_f32, 0.0_f32, f32::from(w), f32::from(h))
+        } else {
+            (
+                f32::from(surface_clip.x),
+                f32::from(surface_clip.y),
+                f32::from(surface_clip.width),
+                f32::from(surface_clip.height),
+            )
+        };
+    if width <= 0.0 || raw_height <= 0.0 {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
+    }
+    let (y, height) = match window_origin.mode {
+        Maxwell3dWindowOriginMode::UpperLeft => (raw_y, raw_height),
+        Maxwell3dWindowOriginMode::LowerLeft => (raw_y + raw_height, -raw_height),
+    };
+    Ok(Maxwell3dViewport {
+        x: raw_x,
+        y,
+        width,
+        height,
+        min_depth: 0.0,
+        max_depth: 1.0,
     })
 }
 
@@ -2802,6 +2850,7 @@ fn resolve_draw_rasterizer_and_bias(
     alpha_test: Option<viberden_shader::AlphaTestConfig>,
 ) -> Result<(RasterizerState, DepthBiasParams), GpuExecError> {
     let polygon_mode = resolve_draw_polygon_mode(
+        topology,
         cmd.polygon_mode_front,
         cmd.polygon_mode_back,
         base.cull_mode,
@@ -3218,8 +3267,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let viewport = if cmd.viewport_scale_offset_enable {
             map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)?
         } else {
-            Maxwell3dViewport::full_target(ctx.pixel_width, ctx.height)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?
+            map_maxwell_unscaled_viewport(
+                cmd.window_origin,
+                cmd.surface_clip,
+                ctx.pixel_width,
+                ctx.height,
+            )?
         };
         let scissor = map_draw_scissor(
             cmd.scissor,
@@ -12892,29 +12945,65 @@ mod tests {
         };
         use viberden_gpu_core::maxwell::{Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState};
         assert_eq!(
-            resolve_draw_polygon_mode(0x1B02, 0x1B02, CullMode::None),
+            resolve_draw_polygon_mode(
+                Maxwell3dTopology::TriangleList,
+                0x1B02,
+                0x1B02,
+                CullMode::None
+            ),
             Ok(PolygonMode::Fill)
         );
         assert_eq!(
-            resolve_draw_polygon_mode(0x1B01, 0x1B00, CullMode::Back),
+            resolve_draw_polygon_mode(
+                Maxwell3dTopology::TriangleList,
+                0x1B01,
+                0x1B00,
+                CullMode::Back
+            ),
             Ok(PolygonMode::Line)
         );
         assert_eq!(
-            resolve_draw_polygon_mode(0x1B01, 0x1B00, CullMode::Front),
+            resolve_draw_polygon_mode(
+                Maxwell3dTopology::TriangleList,
+                0x1B01,
+                0x1B00,
+                CullMode::Front
+            ),
             Ok(PolygonMode::Point)
         );
         assert!(matches!(
-            resolve_draw_polygon_mode(0x1B01, 0x1B02, CullMode::None),
+            resolve_draw_polygon_mode(
+                Maxwell3dTopology::TriangleList,
+                0x1B01,
+                0x1B02,
+                CullMode::None
+            ),
             Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_polygon_mode_mismatch"
             })
         ));
         assert!(matches!(
-            resolve_draw_polygon_mode(0x9999, 0x1B02, CullMode::None),
+            resolve_draw_polygon_mode(
+                Maxwell3dTopology::TriangleList,
+                0x9999,
+                0x1B02,
+                CullMode::None
+            ),
             Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_polygon_mode"
             })
         ));
+        // Non-polygon topologies always canonicalize to Fill even when FRONT != BACK or invalid.
+        for non_poly in [
+            Maxwell3dTopology::PointList,
+            Maxwell3dTopology::LineList,
+            Maxwell3dTopology::LineStrip,
+        ] {
+            assert_eq!(
+                resolve_draw_polygon_mode(non_poly, 0x1B01, 0x1B02, CullMode::None),
+                Ok(PolygonMode::Fill)
+            );
+        }
 
         // All 16 LogicOp codes map cleanly; disabled ignores invalid raw op; enabled invalid fails.
         assert_eq!(
@@ -13247,6 +13336,203 @@ mod tests {
         assert_eq!(&fb[left..left + 4], &[255, 0, 255, 0]);
         assert_eq!(&fb[mid..mid + 4], &[0, 0, 255, 255]);
         assert_eq!(&fb[right..right + 4], &[255, 0, 255, 0]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w19_unscaled_viewport_respects_surface_clip_and_lower_left_origin() {
+        use super::map_maxwell_unscaled_viewport;
+        let upper = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::UpperLeft,
+            flip_y: false,
+        };
+        let lower = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        let clip_sub = Maxwell3dSurfaceClip {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 3,
+        };
+        let vp_u = map_maxwell_unscaled_viewport(upper, clip_sub, 8, 8).unwrap();
+        assert_eq!((vp_u.x, vp_u.y, vp_u.width, vp_u.height), (2.0, 1.0, 4.0, 3.0));
+        let vp_l = map_maxwell_unscaled_viewport(lower, clip_sub, 8, 8).unwrap();
+        assert_eq!((vp_l.x, vp_l.y, vp_l.width, vp_l.height), (2.0, 4.0, 4.0, -3.0));
+        // Zero clip falls back to target dimensions and still applies LowerLeft Y-flip.
+        let clip_zero = Maxwell3dSurfaceClip {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let vp_fb = map_maxwell_unscaled_viewport(lower, clip_zero, 8, 6).unwrap();
+        assert_eq!(
+            (vp_fb.x, vp_fb.y, vp_fb.width, vp_fb.height),
+            (0.0, 6.0, 8.0, -6.0)
+        );
+        // Zero target dimension with zero clip fails closed.
+        assert!(map_maxwell_unscaled_viewport(upper, clip_zero, 0, 6).is_err());
+    }
+
+    #[test]
+    fn rtx_w19_unscaled_viewport_lower_left_subrect_and_alpha_test_nan_discard() {
+        let (w, h) = (8u32, 8u32);
+        let (rt_va, vb_va, prog_va, cmd_va) =
+            (0x0010_0000u32, 0x0014_0000u32, 0x0018_0000u32, 0x0020_0000u64);
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+
+        // Upper-half NDC triangle (y in [0, 1]). Under LowerLeft sub-rect clip (x=2,y=2,w=4,h=4),
+        // y in [0, 1] maps to the TOP half of [2, 6] => rows y=2..3 (x=2..5), NOT rows y=4..5!
+        let verts: Vec<u8> = [
+            -1.0f32, 0.0, 0.0, 1.0, //
+            1.0, 0.0, 0.0, 1.0, //
+            -1.0, 2.0, 0.0, 1.0, //
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_red = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 0.5_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        let fs_nan_alpha = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, f32::NAN.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_red);
+        bus.write_bytes(u64::from(prog_va + 0x2000), &fs_nan_alpha);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 21).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        // Pass 1: VIEWPORT_SCALE_OFFSET_ENABLED=0 + LowerLeft + sub-rect SURFACE_CLIP (x=2,y=2,w=4,h=4).
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, rt_va, w * 4, h, 0xD5, 1 << 12, 1, 0, 0],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb, maxwell3d_reg::WINDOW_ORIGIN, 1); // LowerLeft
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::SURFACE_CLIP_HORIZONTAL,
+            &[(4 << 16) | 2, (4 << 16) | 2],
+        );
+        push_one(&mut pb, maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED, 0);
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 16, 0, vb_va],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[0, vb_va + 47],
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let fb = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [fb[off], fb[off + 1], fb[off + 2], fb[off + 3]]
+        };
+        assert_eq!(px(2, 2)[0], 255, "LowerLeft top-left of sub-rect must be red");
+        assert_eq!(px(2, 5), [0, 0, 255, 255], "LowerLeft bottom of sub-rect must stay blue");
+        assert_eq!(px(0, 0), [0, 0, 255, 255], "outside sub-rect must stay blue");
+
+        // Pass 2 & 3 (B2 on physical AMD RX 9070 XT): both alpha=NaN and ref=NaN under NotEqual
+        // must discard all fragments despite LLPC nnan fast-math.
+        for (seq, fs_off, ref_bits) in [
+            (2u64, 0x2000u32, 0.5_f32.to_bits()),
+            (3u64, 0x1000u32, f32::NAN.to_bits()),
+        ] {
+            let mut pb_nan = Vec::new();
+            push_one(&mut pb_nan, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            push_inc(&mut pb_nan, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, fs_off]);
+            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_ENABLED, 1);
+            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_FUNC, 0x205); // NotEqual
+            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_REF, ref_bits);
+            push_one(&mut pb_nan, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb_nan, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb_nan, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb_nan, maxwell3d_reg::DRAW_END, 0);
+            let va = cmd_va + seq * 0x1000;
+            bus.write_words(va, &pb_nan);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(va, pb_nan.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+            let fb_nan = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
+            let off = ((2 * w + 2) * 4) as usize;
+            assert_eq!(
+                &fb_nan[off..off + 4],
+                &[0, 0, 255, 255],
+                "NaN alpha-test must discard on GPU (seq={seq})"
+            );
+        }
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

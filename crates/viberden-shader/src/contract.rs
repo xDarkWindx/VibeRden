@@ -180,6 +180,44 @@ pub const fn pack_color_output_types(types: &[ColorOutputType; MAX_COLOR_OUTPUT_
         .wrapping_add((t7.as_u8() as u64) << 14)
 }
 
+/// Fixed-function Fragment alpha-test comparison operator (`ALPHA_TEST_FUNC`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlphaTestFunc {
+    Never,
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    GreaterOrEqual,
+    #[default]
+    Always,
+}
+
+impl AlphaTestFunc {
+    /// Stable 3-bit discriminant for deterministic cache-key hashing.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Never => 0,
+            Self::Less => 1,
+            Self::Equal => 2,
+            Self::LessOrEqual => 3,
+            Self::Greater => 4,
+            Self::NotEqual => 5,
+            Self::GreaterOrEqual => 6,
+            Self::Always => 7,
+        }
+    }
+}
+
+/// Fixed-function Fragment alpha-test configuration (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlphaTestConfig {
+    pub func: AlphaTestFunc,
+    pub ref_bits: u32,
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranslateConfig {
@@ -200,6 +238,8 @@ pub struct TranslateConfig {
     /// quantizes `gl_FragCoord.z` into `BuiltIn FragDepth` with exact 24-bit UNORM spacing
     /// (for host devices emulating `D24_UNORM_S8_UINT` via `D32_SFLOAT_S8_UINT`). Default `false`.
     pub quantize_frag_depth_unorm24: bool,
+    /// Optional fixed-function Fragment alpha-test (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
+    pub alpha_test: Option<AlphaTestConfig>,
 }
 
 impl Default for TranslateConfig {
@@ -214,6 +254,7 @@ impl Default for TranslateConfig {
             fixed_state_point_size: None,
             invert_point_coord_y: false,
             quantize_frag_depth_unorm24: false,
+            alpha_test: None,
         }
     }
 }
@@ -372,6 +413,13 @@ impl ShaderCacheKey {
                 }
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
+                }
+                if let Some(at) = config
+                    .alpha_test
+                    .filter(|a| a.func != AlphaTestFunc::Always)
+                {
+                    hasher.write_u64(u64::from(at.func.as_u8()).wrapping_add(2));
+                    hasher.write_u64(u64::from(at.ref_bits));
                 }
             }
             ShaderStage::Vertex => match config.fixed_state_point_size {
@@ -913,5 +961,50 @@ mod tests {
                 ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg)
             );
         }
+
+        // Fragment stage keys MUST differ across alpha_test funcs & refs (Always == None); Vertex invariant.
+        let mut cfg_at_always = cfg_float;
+        cfg_at_always.alpha_test = Some(AlphaTestConfig {
+            func: AlphaTestFunc::Always,
+            ref_bits: 0.5_f32.to_bits(),
+        });
+        assert_eq!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_at_always),
+            frag_float
+        );
+        let mut prev_keys = vec![frag_float];
+        for func in [
+            AlphaTestFunc::Never,
+            AlphaTestFunc::Less,
+            AlphaTestFunc::Equal,
+            AlphaTestFunc::LessOrEqual,
+            AlphaTestFunc::Greater,
+            AlphaTestFunc::NotEqual,
+            AlphaTestFunc::GreaterOrEqual,
+        ] {
+            let mut cfg_at = cfg_float;
+            cfg_at.alpha_test = Some(AlphaTestConfig {
+                func,
+                ref_bits: 0.5_f32.to_bits(),
+            });
+            let k = ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_at);
+            assert!(!prev_keys.contains(&k));
+            prev_keys.push(k);
+            assert_eq!(
+                ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_at),
+                vert_float
+            );
+        }
+        let mut cfg_at_ref2 = cfg_float;
+        cfg_at_ref2.alpha_test = Some(AlphaTestConfig {
+            func: AlphaTestFunc::Less,
+            ref_bits: 0.75_f32.to_bits(),
+        });
+        assert!(!prev_keys.contains(&ShaderCacheKey::compute_for_config(
+            &code,
+            ShaderStage::Fragment,
+            &hdr,
+            &cfg_at_ref2
+        )));
     }
 }

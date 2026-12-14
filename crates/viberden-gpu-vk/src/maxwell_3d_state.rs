@@ -106,6 +106,8 @@ pub struct RasterizerState {
     pub rasterizer_discard_enable: bool,
     /// When `true`, Fragment `AttrId::PointCoord(1)` emits `1.0 - gl_PointCoord.y` (`POINT_SPRITE.origin == Bottom`).
     pub invert_point_coord_y: bool,
+    /// Optional fixed-function Fragment alpha-test (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
+    pub alpha_test: Option<viberden_shader::AlphaTestConfig>,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1474,6 +1476,7 @@ mod tests {
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
+                alpha_test: None,
             }
         );
         let d_off_a = super::DepthState {

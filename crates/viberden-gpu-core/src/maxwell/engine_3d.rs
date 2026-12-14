@@ -88,8 +88,14 @@ pub mod maxwell3d_reg {
     pub const BLEND_PER_TARGET_ENABLED: u16 = 0x04B9;
     /// `DEPTH_WRITE_ENABLE` (`0x12E8 / 4`).
     pub const DEPTH_WRITE_ENABLE: u16 = 0x04BA;
+    /// `ALPHA_TEST_ENABLED` (`0x12EC / 4`).
+    pub const ALPHA_TEST_ENABLED: u16 = 0x04BB;
     /// `DEPTH_TEST_FUNC` (`0x130C / 4`).
     pub const DEPTH_TEST_FUNC: u16 = 0x04C3;
+    /// `ALPHA_TEST_REF` (`0x1310 / 4`, IEEE-754 `f32`).
+    pub const ALPHA_TEST_REF: u16 = 0x04C4;
+    /// `ALPHA_TEST_FUNC` (`0x1314 / 4`, Maxwell `ComparisonOp`).
+    pub const ALPHA_TEST_FUNC: u16 = 0x04C5;
     /// `BLEND_COLOR` base (`0x131C / 4`: `r`, `g`, `b`, `a` IEEE-754 `f32` words).
     pub const BLEND_COLOR_BASE: u16 = 0x04C7;
     /// `BLEND` common state base (`0x133C / 4`).
@@ -347,6 +353,27 @@ pub struct Maxwell3dDepthState {
     pub bounds_max_bits: u32,
 }
 
+/// Decoded Maxwell 3D fixed-function alpha-test state (`ALPHA_TEST_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dAlphaTestState {
+    /// Whether `ALPHA_TEST_ENABLED` (`0x04BB`) is non-zero.
+    pub enable: bool,
+    /// Raw Maxwell `ComparisonOp` code (`ALPHA_TEST_FUNC`, `0x04C5`).
+    pub func: u32,
+    /// Reference alpha IEEE-754 `f32` bits (`ALPHA_TEST_REF`, `0x04C4`).
+    pub ref_bits: u32,
+}
+
+impl Default for Maxwell3dAlphaTestState {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            func: 0x207, // Always_GL
+            ref_bits: 0,
+        }
+    }
+}
+
 /// Decoded Maxwell 3D RT[0] blend and color write-mask state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dBlendState {
@@ -502,6 +529,8 @@ pub struct Maxwell3dDrawState {
     pub scissor: Maxwell3dScissor,
     /// Depth test/write state.
     pub depth_state: Maxwell3dDepthState,
+    /// Fixed-function alpha-test state (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
+    pub alpha_test: Maxwell3dAlphaTestState,
     /// RT[0] blend and color write-mask state.
     pub blend_state: Maxwell3dBlendState,
     /// Per-attachment blend and color write-mask states (`RT[0..8]`).
@@ -780,6 +809,7 @@ impl Maxwell3dEngine {
         }
         regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_OP_FUNC, 0x207); // Always_GL
         regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_OP_FUNC, 0x207); // Always_GL
+        regs.set_reset_default(maxwell3d_reg::ALPHA_TEST_FUNC, 0x207); // Always_GL
         regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_FUNC_MASK, 0xFFFF_FFFF);
         regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_MASK, 0xFFFF_FFFF);
         regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_FUNC_MASK, 0xFFFF_FFFF);
@@ -1533,6 +1563,7 @@ impl Maxwell3dEngine {
         ];
         let scissor = self.decode_scissor0();
         let depth_state = self.decode_depth_state();
+        let alpha_test = self.decode_alpha_test_state();
         let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
         let blend_states = self.decode_blend_states(color_mask_common);
         let blend_state = blend_states[0];
@@ -1602,6 +1633,7 @@ impl Maxwell3dEngine {
             viewport_translate_bits,
             scissor,
             depth_state,
+            alpha_test,
             blend_state,
             blend_states,
             blend_color_bits,
@@ -1713,6 +1745,14 @@ impl Maxwell3dEngine {
             max_x: high_u16(sc_x),
             min_y: low_u16(sc_y),
             max_y: high_u16(sc_y),
+        }
+    }
+
+    fn decode_alpha_test_state(&self) -> Maxwell3dAlphaTestState {
+        Maxwell3dAlphaTestState {
+            enable: self.regs.read(maxwell3d_reg::ALPHA_TEST_ENABLED) != 0,
+            func: self.regs.read(maxwell3d_reg::ALPHA_TEST_FUNC),
+            ref_bits: self.regs.read(maxwell3d_reg::ALPHA_TEST_REF),
         }
     }
 
@@ -4382,6 +4422,32 @@ mod tests {
         assert!(state.depth_state.bounds_test_enable);
         assert_eq!(state.depth_state.bounds_min_bits, 0.25_f32.to_bits());
         assert_eq!(state.depth_state.bounds_max_bits, 0.75_f32.to_bits());
+        assert!(!state.alpha_test.enable);
+        assert_eq!(state.alpha_test.func, 0x207);
+        assert_eq!(state.alpha_test.ref_bits, 0);
+
+        write_reg(&mut eng, maxwell3d_reg::ALPHA_TEST_ENABLED, 1, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::ALPHA_TEST_FUNC, 0x204, &mut ops)?; // Greater_GL
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::ALPHA_TEST_REF,
+            0.5_f32.to_bits(),
+            &mut ops,
+        )?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for alpha_test".into());
+        };
+        assert!(state.alpha_test.enable);
+        assert_eq!(state.alpha_test.func, 0x204);
+        assert_eq!(state.alpha_test.ref_bits, 0.5_f32.to_bits());
         Ok(())
     }
 

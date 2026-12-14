@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
-    ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
-    TranslateConfig, cbuf_descriptor_binding,
+    AlphaTestConfig, AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
+    ShaderError, ShaderStage, TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
@@ -214,6 +214,7 @@ struct SpirvBuilder<'a> {
     color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
     fixed_state_point_size: Option<u32>,
     invert_point_coord_y: bool,
+    alpha_test: Option<AlphaTestConfig>,
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -269,6 +270,7 @@ impl<'a> SpirvBuilder<'a> {
         color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
         fixed_state_point_size: Option<u32>,
         invert_point_coord_y: bool,
+        alpha_test: Option<AlphaTestConfig>,
     ) -> Self {
         let mut b = Self {
             stage,
@@ -276,6 +278,7 @@ impl<'a> SpirvBuilder<'a> {
             color_output_types,
             fixed_state_point_size,
             invert_point_coord_y,
+            alpha_test,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -1275,6 +1278,65 @@ fn emit_alu_inst(
     Ok(Some(res))
 }
 
+fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> bool {
+    if b.stage != ShaderStage::Fragment {
+        return false;
+    }
+    let Some(at) = b.alpha_test.filter(|a| a.func != AlphaTestFunc::Always) else {
+        return false;
+    };
+    if b.color_output_types[0] != ColorOutputType::Float {
+        return false;
+    }
+    let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
+        return false;
+    };
+    if at.func == AlphaTestFunc::Never {
+        push_op(&mut b.body, OP_KILL, &[]);
+        return true;
+    }
+    let cmp_op = match at.func {
+        AlphaTestFunc::Less => OP_FORD_LESS_THAN,
+        AlphaTestFunc::Equal => OP_FORD_EQUAL,
+        AlphaTestFunc::LessOrEqual => OP_FORD_LESS_THAN_EQUAL,
+        AlphaTestFunc::Greater => OP_FORD_GREATER_THAN,
+        AlphaTestFunc::NotEqual => OP_FORD_NOT_EQUAL,
+        AlphaTestFunc::GreaterOrEqual => OP_FORD_GREATER_THAN_EQUAL,
+        AlphaTestFunc::Never | AlphaTestFunc::Always => return false,
+    };
+    let color_val = b.alloc_id();
+    let alpha_val = b.alloc_id();
+    let cond_id = b.alloc_id();
+    let ref_id = b.const_f32(at.ref_bits);
+    let keep_lbl = b.alloc_id();
+    let kill_lbl = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_LOAD,
+        &[b.ty_vec4_f32, color_val, color0_var],
+    );
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_f32, alpha_val, color_val, 3],
+    );
+    push_op(
+        &mut b.body,
+        cmp_op,
+        &[b.ty_bool, cond_id, alpha_val, ref_id],
+    );
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[keep_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[cond_id, keep_lbl, kill_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
+    push_op(&mut b.body, OP_KILL, &[]);
+    push_op(&mut b.body, OP_LABEL, &[keep_lbl]);
+    false
+}
+
 fn emit_terminator_inst(
     b: &mut SpirvBuilder<'_>,
     inst: &Inst,
@@ -1283,7 +1345,11 @@ fn emit_terminator_inst(
 ) -> Result<bool, ShaderError> {
     match *inst {
         Inst::Discard => push_op(&mut b.body, OP_KILL, &[]),
-        Inst::Return => push_op(&mut b.body, OP_RETURN, &[]),
+        Inst::Return => {
+            if !emit_return_epilogue(b) {
+                push_op(&mut b.body, OP_RETURN, &[]);
+            }
+        }
         Inst::Branch(target) => {
             let lbl = block_labels
                 .get(&target)
@@ -2230,6 +2296,11 @@ pub fn emit_spirv_with_config(
         program.stage == ShaderStage::Fragment && config.invert_point_coord_y;
     let quantize_frag_depth =
         program.stage == ShaderStage::Fragment && config.quantize_frag_depth_unorm24;
+    let alpha_test = if program.stage == ShaderStage::Fragment {
+        config.alpha_test
+    } else {
+        None
+    };
 
     let mut b = SpirvBuilder::new(
         program.stage,
@@ -2237,6 +2308,7 @@ pub fn emit_spirv_with_config(
         &config.color_output_types,
         fixed_ps,
         invert_point_coord_y,
+        alpha_test,
     );
     let main_fn_id = b.alloc_id();
 

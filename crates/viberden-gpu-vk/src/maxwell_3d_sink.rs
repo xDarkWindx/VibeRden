@@ -178,6 +178,7 @@ fn map_draw_rasterizer_state(
         fixed_point_size_bits: None,
         rasterizer_discard_enable: false,
         invert_point_coord_y: false,
+        alpha_test: None,
     })
 }
 
@@ -2591,6 +2592,28 @@ fn prepare_zeta_clear_raw(
     Ok(raw)
 }
 
+fn map_draw_alpha_test(
+    alpha_test: viberden_gpu_core::maxwell::Maxwell3dAlphaTestState,
+) -> Result<Option<viberden_shader::AlphaTestConfig>, GpuExecError> {
+    if !alpha_test.enable {
+        return Ok(None);
+    }
+    let func = match map_maxwell_compare_op(alpha_test.func)? {
+        CompareOp::Never => viberden_shader::AlphaTestFunc::Never,
+        CompareOp::Less => viberden_shader::AlphaTestFunc::Less,
+        CompareOp::Equal => viberden_shader::AlphaTestFunc::Equal,
+        CompareOp::LessOrEqual => viberden_shader::AlphaTestFunc::LessOrEqual,
+        CompareOp::Greater => viberden_shader::AlphaTestFunc::Greater,
+        CompareOp::NotEqual => viberden_shader::AlphaTestFunc::NotEqual,
+        CompareOp::GreaterOrEqual => viberden_shader::AlphaTestFunc::GreaterOrEqual,
+        CompareOp::Always => return Ok(None),
+    };
+    Ok(Some(viberden_shader::AlphaTestConfig {
+        func,
+        ref_bits: alpha_test.ref_bits,
+    }))
+}
+
 fn map_draw_depth_state(
     depth: viberden_gpu_core::Maxwell3dDepthState,
 ) -> Result<DepthState, GpuExecError> {
@@ -2648,6 +2671,37 @@ fn validate_fs_window_origin(
         });
     }
     Ok(())
+}
+
+fn fetch_all_draw_textures_2d(
+    vs_tex: &[viberden_shader::Texture2dBinding],
+    fs_tex: &[viberden_shader::Texture2dBinding],
+    cmd: &Maxwell3dDrawSnapshot,
+    via_header_index: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    let mut textures_2d = fetch_maxwell_textures_2d(
+        ShaderStage::Vertex,
+        vs_tex,
+        &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+        cmd.bindless_texture_cb_slot,
+        via_header_index,
+        cmd.tic_pool,
+        cmd.tsc_pool,
+        bus,
+    )?;
+    let mut fs_textures = fetch_maxwell_textures_2d(
+        ShaderStage::Fragment,
+        fs_tex,
+        &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+        cmd.bindless_texture_cb_slot,
+        via_header_index,
+        cmd.tic_pool,
+        cmd.tsc_pool,
+        bus,
+    )?;
+    textures_2d.append(&mut fs_textures);
+    Ok(textures_2d)
 }
 
 fn fetch_draw_vertex_buffers(
@@ -3006,9 +3060,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
+        let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
         let vs_cfg = self.translate_config;
         let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
         fs_cfg.invert_point_coord_y = invert_point_coord_y;
+        fs_cfg.alpha_test = alpha_test;
         let vs_tr =
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
@@ -3035,27 +3091,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut cbufs,
         )?;
 
-        let mut textures_2d = fetch_maxwell_textures_2d(
-            ShaderStage::Vertex,
+        let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
-            &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
-            cmd.bindless_texture_cb_slot,
-            ctx.via_header_index,
-            cmd.tic_pool,
-            cmd.tsc_pool,
-            bus,
-        )?;
-        let mut fs_textures = fetch_maxwell_textures_2d(
-            ShaderStage::Fragment,
             &fs_tr.resources.textures_2d,
-            &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
-            cmd.bindless_texture_cb_slot,
+            cmd,
             ctx.via_header_index,
-            cmd.tic_pool,
-            cmd.tsc_pool,
             bus,
         )?;
-        textures_2d.append(&mut fs_textures);
 
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
 
@@ -3111,6 +3153,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 fixed_point_size_bits,
                 rasterizer_discard_enable: !cmd.rasterize_enable,
                 invert_point_coord_y,
+                alpha_test,
                 ..ctx.rasterizer_state
             },
             instance_count: cmd.instance_count,
@@ -4154,6 +4197,7 @@ mod tests {
                 bounds_min_bits: 0,
                 bounds_max_bits: 1.0_f32.to_bits(),
             },
+            alpha_test: viberden_gpu_core::maxwell::Maxwell3dAlphaTestState::default(),
             stencil_state: viberden_gpu_core::maxwell::Maxwell3dStencilState::default(),
             blend_state: Maxwell3dBlendState {
                 enable: false,
@@ -8887,6 +8931,7 @@ mod tests {
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
+                alpha_test: None,
             })
         );
         assert_eq!(
@@ -8897,6 +8942,7 @@ mod tests {
                 fixed_point_size_bits: None,
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
+                alpha_test: None,
             })
         );
     }
@@ -12172,6 +12218,155 @@ mod tests {
         assert_eq!(sink.d24_emulated_via_d32_count(), 1);
         assert_eq!(sink.depth_fallback_logs().len(), 1);
 
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w19_alpha_test_all_eight_compare_ops() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0020_0000u32,
+            0x0030_0000u32,
+            0x0050_0000u64,
+        );
+        let (w, h) = (4u32, 4u32);
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        // FS outputs red with alpha = 0.5.
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 0.5_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va) + 0x1000, &fs);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 17).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        // Against fragment alpha = 0.5 with ref = 0.5:
+        // Never(0x200)=false, Less(0x201)=false, Equal(0x202)=true, LessOrEqual(0x203)=true,
+        // Greater(0x204)=false, NotEqual(0x205)=false, GreaterOrEqual(0x206)=true, Always(0x207)=true.
+        // Also verify Less(0x201) vs 0.75=true and Greater(0x204) vs 0.25=true and NotEqual(0x205) vs 0.25=true.
+        let cases: &[(u32, f32, bool)] = &[
+            (0x200, 0.5, false),
+            (0x201, 0.5, false),
+            (0x201, 0.75, true),
+            (0x202, 0.5, true),
+            (0x203, 0.5, true),
+            (0x204, 0.5, false),
+            (0x204, 0.25, true),
+            (0x205, 0.5, false),
+            (0x205, 0.25, true),
+            (0x206, 0.5, true),
+            (0x207, 0.5, true),
+        ];
+        for (idx, &(func, ref_val, expect_pass)) in cases.iter().enumerate() {
+            let mut pb = Vec::new();
+            if idx == 0 {
+                push_one(&mut pb, 0x0000, 0xB197);
+                push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+                push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+                push_inc(
+                    &mut pb,
+                    maxwell3d_reg::RT_BASE,
+                    &[0, rt_va, w * 4, h, 0xD5, 1 << 12, 1, 0, 0],
+                );
+                push_inc(
+                    &mut pb,
+                    maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+                    &[
+                        2.0_f32.to_bits(),
+                        2.0_f32.to_bits(),
+                        0.5_f32.to_bits(),
+                        2.0_f32.to_bits(),
+                        2.0_f32.to_bits(),
+                        0.5_f32.to_bits(),
+                    ],
+                );
+                push_inc(
+                    &mut pb,
+                    maxwell3d_reg::VIEWPORT_BASE,
+                    &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+                );
+                push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+                push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+                push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+                push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+                push_inc(
+                    &mut pb,
+                    maxwell3d_reg::VERTEX_STREAMS_BASE,
+                    &[(1 << 12) | 16, 0, vb_va],
+                );
+                push_inc(
+                    &mut pb,
+                    maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+                    &[0, vb_va + 47],
+                );
+                push_one(
+                    &mut pb,
+                    maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+                    (7 << 27) | (0x01 << 21),
+                );
+            }
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::CLEAR_COLOR_BASE,
+                &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+            );
+            push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_ENABLED, 1);
+            push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_FUNC, func);
+            push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_REF, ref_val.to_bits());
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            let va = cmd_va + (idx as u64) * 0x1000;
+            bus.write_words(va, &pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new((idx as u64) + 1),
+                &[make_gpfifo_entry(va, pb.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+            let px = bus.read_bytes(u64::from(rt_va), 4);
+            if expect_pass {
+                assert_eq!(px[0], 255, "func={func:#x} ref={ref_val}");
+                assert_eq!(px[2], 0, "func={func:#x} ref={ref_val}");
+            } else {
+                assert_eq!(px, [0, 0, 255, 255], "func={func:#x} ref={ref_val}");
+            }
+        }
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

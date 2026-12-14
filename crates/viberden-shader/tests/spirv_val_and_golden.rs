@@ -2797,3 +2797,55 @@ fn spirv_val_validates_fragment_quantize_frag_depth_unorm24_with_pos_locals_and_
     assert_eq!(vs_off.cache_key, vs_on.cache_key);
     assert_eq!(vs_off.spirv, vs_on.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w19_alpha_test_all_compare_ops() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let fs_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 0.5_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let base = translate_maxwell_to_spirv(&fs_stream, &TranslateConfig::default()).unwrap();
+    for func in [
+        viberden_shader::AlphaTestFunc::Never,
+        viberden_shader::AlphaTestFunc::Less,
+        viberden_shader::AlphaTestFunc::Equal,
+        viberden_shader::AlphaTestFunc::LessOrEqual,
+        viberden_shader::AlphaTestFunc::Greater,
+        viberden_shader::AlphaTestFunc::NotEqual,
+        viberden_shader::AlphaTestFunc::GreaterOrEqual,
+        viberden_shader::AlphaTestFunc::Always,
+    ] {
+        let cfg = TranslateConfig {
+            alpha_test: Some(viberden_shader::AlphaTestConfig {
+                func,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            ..TranslateConfig::default()
+        };
+        let res = translate_maxwell_to_spirv(&fs_stream, &cfg).unwrap();
+        assert_spirv_val_ok(&format!("w19_alpha_test_{func:?}"), &res.spirv);
+        if func == viberden_shader::AlphaTestFunc::Always {
+            assert_eq!(res.spirv, base.spirv);
+        } else {
+            assert_ne!(res.spirv, base.spirv);
+        }
+    }
+    // Integer RT0 ignores float alpha-test cleanly (no OpLoad type mismatch).
+    let mut cfg_uint = TranslateConfig {
+        alpha_test: Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Greater,
+            ref_bits: 0.5_f32.to_bits(),
+        }),
+        ..TranslateConfig::default()
+    };
+    cfg_uint.color_output_types[0] = viberden_shader::ColorOutputType::Uint;
+    let res_uint = translate_maxwell_to_spirv(&fs_stream, &cfg_uint).unwrap();
+    assert_spirv_val_ok("w19_alpha_test_uint_rt_ignored", &res_uint.spirv);
+}

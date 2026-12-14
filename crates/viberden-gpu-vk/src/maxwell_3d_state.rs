@@ -557,46 +557,71 @@ pub(crate) fn validate_clear_depth(depth: f32) -> Res<f32> {
     Ok(depth)
 }
 
-/// Offscreen `VK_FORMAT_D32_SFLOAT_S8_UINT` depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
+/// Host Vulkan depth-stencil attachment format for [`crate::Maxwell3dVkSession`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaxwellDepthFormat {
+    /// `VK_FORMAT_D32_SFLOAT_S8_UINT` (used for `Z32_FLOAT`, `Z32_FLOAT_X24S8_UINT`, `S8_UINT`, or no ZETA).
+    #[default]
+    D32SfloatS8Uint,
+    /// `VK_FORMAT_D24_UNORM_S8_UINT` (native 24-bit UNORM depth for `Z24_UNORM_S8_UINT` / `S8Z24_UNORM`).
+    D24UnormS8Uint,
+}
+
+impl MaxwellDepthFormat {
+    /// Returns the corresponding Vulkan 1.3 `VkFormat`.
+    #[must_use]
+    pub const fn to_vk(self) -> vk::Format {
+        match self {
+            Self::D32SfloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
+            Self::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
+        }
+    }
+}
+
+/// Offscreen depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
 pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) view: vk::ImageView,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) format: MaxwellDepthFormat,
     pub(crate) layout: Lay,
     pub(crate) initialized: bool,
     pub(crate) stencil_initialized: bool,
 }
 
 impl MaxwellDepthTarget {
-    pub(crate) fn create(ctx: &VkHeadlessContext, width: u32, height: u32) -> Res<Self> {
+    pub(crate) fn create(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        format: MaxwellDepthFormat,
+    ) -> Res<Self> {
+        let vk_format = format.to_vk();
         let (h, _) = dev_handles(ctx)?;
         // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
         let props = unsafe {
-            h.instance.get_physical_device_format_properties(
-                h.physical_device,
-                vk::Format::D32_SFLOAT_S8_UINT,
-            )
+            h.instance
+                .get_physical_device_format_properties(h.physical_device, vk_format)
         };
         let required = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::FormatFeatureFlags::TRANSFER_SRC)
             .bitor(vk::FormatFeatureFlags::TRANSFER_DST);
         if !props.optimal_tiling_features.contains(required) {
-            return Err(E::UnsupportedPacket(
-                "unsupported_maxwell_depth_stencil_vk_format",
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_depth_stencil_format_unsupported",
             ));
         }
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
-        let (image, memory) =
-            create_2d_image_and_mem(ctx, width, height, vk::Format::D32_SFLOAT_S8_UINT, usage)?;
+        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::D32_SFLOAT_S8_UINT)
+            .format(vk_format)
             .subresource_range(DEPTH_STENCIL_RANGE);
         // SAFETY: `image` is bound to valid device memory on `dev`.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
@@ -615,6 +640,7 @@ impl MaxwellDepthTarget {
             view,
             width,
             height,
+            format,
             layout: Lay::UNDEFINED,
             initialized: false,
             stencil_initialized: false,
@@ -1259,6 +1285,18 @@ mod tests {
                 vk::AttachmentLoadOp::DONT_CARE,
                 vk::AttachmentStoreOp::DONT_CARE
             )
+        );
+        assert_eq!(
+            super::MaxwellDepthFormat::default(),
+            super::MaxwellDepthFormat::D32SfloatS8Uint
+        );
+        assert_eq!(
+            super::MaxwellDepthFormat::D32SfloatS8Uint.to_vk(),
+            vk::Format::D32_SFLOAT_S8_UINT
+        );
+        assert_eq!(
+            super::MaxwellDepthFormat::D24UnormS8Uint.to_vk(),
+            vk::Format::D24_UNORM_S8_UINT
         );
         assert_eq!(
             depth_attachment_ops(true),

@@ -35,8 +35,8 @@ use crate::maxwell_3d_pool::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
-    MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS, StencilState,
-    Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS,
+    StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
     validate_clear_depth, validate_texture_2d_upload,
 };
@@ -633,6 +633,7 @@ pub struct Maxwell3dPipelineKey {
     pub vs_cache_key: ShaderCacheKey,
     pub fs_cache_key: ShaderCacheKey,
     pub target_format: MaxwellRtFormat,
+    pub depth_format: MaxwellDepthFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
@@ -647,6 +648,7 @@ pub struct PipelineCompileRequest {
     pub vs_bytecode: Vec<u8>,
     pub fs_bytecode: Vec<u8>,
     pub target_format: MaxwellRtFormat,
+    pub depth_format: MaxwellDepthFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
@@ -679,6 +681,7 @@ pub struct Maxwell3dSessionConfig {
     pub height: u32,
     pub format: PixelFormat,
     pub rt_format: Option<MaxwellRtFormat>,
+    pub depth_format: MaxwellDepthFormat,
     pub translate_config: TranslateConfig,
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
@@ -701,6 +704,7 @@ impl Maxwell3dSessionConfig {
             height,
             format,
             rt_format: None,
+            depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
             translate_config: TranslateConfig::from_policy_set(
                 policies,
                 ShaderDeviceCaps::default(),
@@ -1057,6 +1061,7 @@ pub(crate) fn compute_pipeline_key(
     vs_bytecode: &[u8],
     fs_bytecode: &[u8],
     target_format: MaxwellRtFormat,
+    depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
@@ -1082,6 +1087,7 @@ pub(crate) fn compute_pipeline_key(
         vs_cache_key,
         fs_cache_key,
         target_format,
+        depth_format,
         topology,
         vertex_layout: vertex_layout.clone(),
         depth_state,
@@ -1102,6 +1108,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vs_bytecode: &'a [u8],
     pub(crate) fs_bytecode: &'a [u8],
     pub(crate) target_format: MaxwellRtFormat,
+    pub(crate) depth_format: MaxwellDepthFormat,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
@@ -1233,6 +1240,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         vert_mod,
         frag_mod,
         vk_format,
+        inputs.depth_format,
         inputs.topology,
         inputs.vertex_layout,
         inputs.depth_state,
@@ -1288,6 +1296,7 @@ fn build_graphics_pipeline(
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
     vk_format: vk::Format,
+    depth_format: MaxwellDepthFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
@@ -1357,10 +1366,11 @@ fn build_graphics_pipeline(
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let color_fmts = [vk_format];
+    let depth_vk_format = depth_format.to_vk();
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&color_fmts)
-        .depth_attachment_format(vk::Format::D32_SFLOAT_S8_UINT)
-        .stencil_attachment_format(vk::Format::D32_SFLOAT_S8_UINT);
+        .depth_attachment_format(depth_vk_format)
+        .stencil_attachment_format(depth_vk_format);
     let gp = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
@@ -1858,7 +1868,12 @@ impl Maxwell3dVkSession {
         };
         let target = MaxwellColorTarget::create(&context, config.width, config.height, rt_format)?;
         let (_, dev) = dev_handles(&context)?;
-        let depth_target = match MaxwellDepthTarget::create(&context, config.width, config.height) {
+        let depth_target = match MaxwellDepthTarget::create(
+            &context,
+            config.width,
+            config.height,
+            config.depth_format,
+        ) {
             Ok(d) => d,
             Err(e) => {
                 target.destroy(dev);
@@ -1979,31 +1994,54 @@ impl Maxwell3dVkSession {
         height: u32,
         format: MaxwellRtFormat,
     ) -> Res<()> {
+        let cur_depth_fmt = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
+        self.reconfigure_target_with_depth(width, height, format, cur_depth_fmt)
+    }
+
+    /// Reconfigures the offscreen color and depth-stencil targets in-place while preserving the
+    /// live [`VkHeadlessContext`], `VkPipelineCache`, textures, and compiled pipeline pool.
+    pub fn reconfigure_target_with_depth(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: MaxwellRtFormat,
+        depth_format: MaxwellDepthFormat,
+    ) -> Res<()> {
         let (cur_w, cur_h, cur_fmt) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
             (t.width, t.height, t.rt_format)
         };
-        if cur_w == width && cur_h == height && cur_fmt == format {
+        let cur_depth_fmt = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
+        if cur_w == width && cur_h == height && cur_fmt == format && cur_depth_fmt == depth_format {
             return Ok(());
         }
         self.device_limits
             .validate_target_dimensions(width, height)?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let new_target = MaxwellColorTarget::create(ctx, width, height, format)?;
-        let resized = cur_w != width || cur_h != height;
-        let new_depth = if resized {
-            match MaxwellDepthTarget::create(ctx, width, height) {
+        let color_changed = cur_w != width || cur_h != height || cur_fmt != format;
+        let depth_changed = cur_w != width || cur_h != height || cur_depth_fmt != depth_format;
+        let new_target = if color_changed {
+            Some(MaxwellColorTarget::create(ctx, width, height, format)?)
+        } else {
+            None
+        };
+        let new_depth = if depth_changed {
+            match MaxwellDepthTarget::create(ctx, width, height, depth_format) {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    new_target.destroy(dev);
+                    if let Some(t) = new_target {
+                        t.destroy(dev);
+                    }
                     return Err(e);
                 }
             }
         } else {
             None
         };
-        if let Some(old_target) = self.target.replace(new_target) {
+        if let Some(t) = new_target
+            && let Some(old_target) = self.target.replace(t)
+        {
             old_target.destroy(dev);
         }
         if let Some(d) = new_depth
@@ -2033,10 +2071,12 @@ impl Maxwell3dVkSession {
         let target = self.target.as_ref().ok_or_else(finished_err)?;
         validate_rt_blend_support(blend_state.enable, target.rt_format, target.supports_blend)?;
         let target_format = target.rt_format;
+        let depth_format = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
         self.pool.get_or_compile(
             vs_bytecode,
             fs_bytecode,
             target_format,
+            depth_format,
             topology,
             vertex_layout,
             depth_state,
@@ -2284,11 +2324,34 @@ impl Maxwell3dVkSession {
 
     /// Uploads raw tightly-packed `D32_SFLOAT` depth bytes (`width * height * 4` bytes) into the
     /// offscreen depth target so guest RAM remains the source of truth for `ZETA`.
+    /// Uploads raw tightly-packed `D32_SFLOAT` depth bytes (`width * height * 4` bytes) into the
+    /// offscreen `D32_SFLOAT_S8_UINT` depth target.
     pub fn upload_depth_target_f32(&mut self, bytes: &[u8]) -> Res<()> {
-        let (old_layout, image, width, height) = {
+        self.upload_depth_aspect_4b(MaxwellDepthFormat::D32SfloatS8Uint, bytes)
+    }
+
+    /// Uploads raw tightly-packed `X8_D24_UNORM_PACK32` depth words (`width * height * 4` bytes,
+    /// little-endian, low 24 bits) into the offscreen `D24_UNORM_S8_UINT` depth target.
+    pub fn upload_depth_target_u24(&mut self, z24_words_le: &[u8]) -> Res<()> {
+        let mut masked = z24_words_le.to_vec();
+        for chunk in masked.as_chunks_mut::<4>().0 {
+            chunk[3] = 0;
+        }
+        self.upload_depth_aspect_4b(MaxwellDepthFormat::D24UnormS8Uint, &masked)
+    }
+
+    fn upload_depth_aspect_4b(
+        &mut self,
+        expected_format: MaxwellDepthFormat,
+        bytes: &[u8],
+    ) -> Res<()> {
+        let (old_layout, image, width, height, format) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-            (d.layout, d.image, d.width, d.height)
+            (d.layout, d.image, d.width, d.height, d.format)
         };
+        if format != expected_format {
+            return Err(E::RecorderStateViolation("depth_format_mismatch"));
+        }
         let expected_u64 = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|px| px.checked_mul(4))
@@ -2418,10 +2481,34 @@ impl Maxwell3dVkSession {
     /// Reads back the offscreen `D32_SFLOAT` depth aspect as tightly packed little-endian `f32`
     /// bytes (`width * height * 4`).
     pub fn readback_depth_f32(&mut self) -> Res<Vec<u8>> {
-        let (old_layout, initialized, image, width, height) = {
+        self.readback_depth_aspect_4b(MaxwellDepthFormat::D32SfloatS8Uint)
+    }
+
+    /// Reads back the offscreen `D24_UNORM_S8_UINT` depth aspect as tightly packed little-endian
+    /// `X8_D24_UNORM_PACK32` words (`width * height * 4`, top byte masked to `0`).
+    pub fn readback_depth_u24(&mut self) -> Res<Vec<u8>> {
+        let mut out = self.readback_depth_aspect_4b(MaxwellDepthFormat::D24UnormS8Uint)?;
+        for chunk in out.as_chunks_mut::<4>().0 {
+            chunk[3] = 0;
+        }
+        Ok(out)
+    }
+
+    fn readback_depth_aspect_4b(&mut self, expected_format: MaxwellDepthFormat) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, width, height, format) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-            (d.layout, d.initialized, d.image, d.width, d.height)
+            (
+                d.layout,
+                d.initialized,
+                d.image,
+                d.width,
+                d.height,
+                d.format,
+            )
         };
+        if format != expected_format {
+            return Err(E::RecorderStateViolation("depth_format_mismatch"));
+        }
         if !initialized {
             return Err(E::RecorderStateViolation("readback_uninitialized_depth"));
         }
@@ -3264,10 +3351,10 @@ mod tests {
         Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
         Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
         Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-        PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key, merge_cbuf_bindings,
-        validate_and_index_cbufs, validate_cbuf_upload_range, validate_indexed_vertex_bounds,
-        validate_rt_blend_support, validate_vs_inputs_against_layout,
-        verify_color_target_format_supported,
+        MaxwellDepthFormat, PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key,
+        merge_cbuf_bindings, validate_and_index_cbufs, validate_cbuf_upload_range,
+        validate_indexed_vertex_bounds, validate_rt_blend_support,
+        validate_vs_inputs_against_layout, verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
         BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, MAX_TEXTURE_2D_SLOTS,
@@ -3902,6 +3989,7 @@ mod tests {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -3960,6 +4048,7 @@ mod tests {
             vs_bytecode: vs.clone(),
             fs_bytecode: fs.clone(),
             target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+            depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: layout.clone(),
             depth_state: DepthState::default(),
@@ -4018,6 +4107,7 @@ mod tests {
                         vs_bytecode: vs.clone(),
                         fs_bytecode: fs_solid_color(r, 0.25, 0.75, 1.0),
                         target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                        depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                         topology: Maxwell3dTopology::TriangleList,
                         vertex_layout: layout.clone(),
                         depth_state: DepthState::default(),
@@ -4038,6 +4128,7 @@ mod tests {
                     vs_bytecode: vs.clone(),
                     fs_bytecode: fs_solid_color(0.5, g, 0.25, 1.0),
                     target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                    depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: layout.clone(),
                     depth_state: DepthState::default(),
@@ -5076,6 +5167,7 @@ mod tests {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -5090,6 +5182,7 @@ mod tests {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -5572,6 +5665,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5589,6 +5683,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5606,6 +5701,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5964,6 +6060,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5978,6 +6075,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::R32Uint,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5992,6 +6090,7 @@ mod tests {
             &vs,
             &fs,
             MaxwellRtFormat::R32Sint,
+            MaxwellDepthFormat::D32SfloatS8Uint,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -6009,6 +6108,7 @@ mod tests {
                 &vs,
                 &fs,
                 MaxwellRtFormat::R32Uint,
+                MaxwellDepthFormat::D32SfloatS8Uint,
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
@@ -6051,6 +6151,7 @@ mod tests {
                     &vs,
                     &fs,
                     MaxwellRtFormat::X8B8G8R8Unorm,
+                    MaxwellDepthFormat::D32SfloatS8Uint,
                     Maxwell3dTopology::TriangleList,
                     &layout,
                     DepthState::default(),
@@ -6071,6 +6172,7 @@ mod tests {
                 &vs,
                 &fs,
                 MaxwellRtFormat::X8B8G8R8Unorm,
+                MaxwellDepthFormat::D32SfloatS8Uint,
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
@@ -6518,6 +6620,7 @@ mod tests {
                 vs_bytecode: vs,
                 fs_bytecode: fs,
                 target_format: MaxwellRtFormat::X8B8G8R8Unorm,
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout,
                 depth_state: DepthState::default(),
@@ -6937,6 +7040,103 @@ mod tests {
         assert_eq!(session.pipelines_evicted(), 2);
         let rgba = session.readback_rgba().unwrap();
         assert_eq!(pixel_at(&rgba, 4, 2, 2), [0, 255, 0, 255]);
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w14_delta_depth_format_pipeline_key_and_upload_readback_guards() {
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let limits = test_device_limits();
+        let tcfg = viberden_shader::TranslateConfig::default();
+        let k32 = compute_pipeline_key(
+            &vs,
+            &fs,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            BlendState::default(),
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        let k24 = compute_pipeline_key(
+            &vs,
+            &fs,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            MaxwellDepthFormat::D24UnormS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            BlendState::default(),
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_ne!(k32, k24);
+
+        // On D32 session, u24 upload/readback fail closed with depth_format_mismatch.
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.upload_depth_target_u24(&[0u8; 16]),
+            Err(VkBackendError::RecorderStateViolation(
+                "depth_format_mismatch"
+            ))
+        );
+        assert_eq!(
+            session.readback_depth_u24(),
+            Err(VkBackendError::RecorderStateViolation(
+                "depth_format_mismatch"
+            ))
+        );
+
+        // Reconfigure in-place to D24UnormS8Uint: f32 upload/readback fail closed, u24 masks top byte.
+        session
+            .reconfigure_target_with_depth(
+                2,
+                2,
+                MaxwellRtFormat::A8B8G8R8Unorm,
+                MaxwellDepthFormat::D24UnormS8Uint,
+            )
+            .unwrap();
+        assert_eq!(
+            session.upload_depth_target_f32(&[0u8; 16]),
+            Err(VkBackendError::RecorderStateViolation(
+                "depth_format_mismatch"
+            ))
+        );
+        assert_eq!(
+            session.readback_depth_f32(),
+            Err(VkBackendError::RecorderStateViolation(
+                "depth_format_mismatch"
+            ))
+        );
+        let dirty_u24: Vec<u8> = [0xFF00_0000u32, 0xAB00_0001, 0xCD80_0000, 0xEEFF_FFFF]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        session.upload_depth_target_u24(&dirty_u24).unwrap();
+        let rb = session.readback_depth_u24().unwrap();
+        let words: Vec<u32> = rb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            words,
+            vec![0x0000_0000, 0x0000_0001, 0x0080_0000, 0x00FF_FFFF]
+        );
 
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);

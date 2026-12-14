@@ -21,7 +21,9 @@ use crate::maxwell_3d::{
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key,
 };
-use crate::maxwell_3d_state::{BlendState, DepthState, RasterizerState, StencilState};
+use crate::maxwell_3d_state::{
+    BlendState, DepthState, MaxwellDepthFormat, RasterizerState, StencilState,
+};
 
 type Res<T> = Result<T, E>;
 
@@ -243,6 +245,7 @@ impl PoolShared {
                     vs_bytecode: &job.req.vs_bytecode,
                     fs_bytecode: &job.req.fs_bytecode,
                     target_format: job.req.target_format,
+                    depth_format: job.req.depth_format,
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
                     depth_state: job.req.depth_state,
@@ -410,6 +413,7 @@ impl PipelineCompilePool {
             &req.vs_bytecode,
             &req.fs_bytecode,
             req.target_format,
+            req.depth_format,
             req.topology,
             &req.vertex_layout,
             req.depth_state,
@@ -491,6 +495,7 @@ impl PipelineCompilePool {
         vs_bytecode: &[u8],
         fs_bytecode: &[u8],
         target_format: MaxwellRtFormat,
+        depth_format: MaxwellDepthFormat,
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
@@ -507,6 +512,7 @@ impl PipelineCompilePool {
             vs_bytecode,
             fs_bytecode,
             target_format,
+            depth_format,
             topology,
             vertex_layout,
             depth_state,
@@ -558,6 +564,7 @@ impl PipelineCompilePool {
                         vs_bytecode,
                         fs_bytecode,
                         target_format,
+                        depth_format,
                         topology,
                         vertex_layout,
                         depth_state,

@@ -53,7 +53,8 @@ pub use maxwell_3d_sink::{
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
     MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig,
-    Maxwell3dTexture2dUpload, RasterizerState, StencilFaceState, StencilOp, StencilState,
+    Maxwell3dTexture2dUpload, MaxwellDepthFormat, RasterizerState, StencilFaceState, StencilOp,
+    StencilState,
 };
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
@@ -94,6 +95,8 @@ pub enum VkBackendError {
     RecorderStateViolation(&'static str),
     /// Packet variant or operand kind is unsupported by the current backend stage.
     UnsupportedPacket(&'static str),
+    /// Optional host Vulkan device format or feature required by the guest is unsupported.
+    UnsupportedDeviceFeature(&'static str),
     /// Monotonic `GpuFenceSeq` counter reached `u64::MAX` and cannot advance further.
     FenceExhausted,
     /// Referenced generational resource handle is unknown or retired in the backend table.
@@ -127,6 +130,9 @@ impl fmt::Display for VkBackendError {
             Self::PresentSlotViolation(r) => write!(f, "present slot violation: {r}"),
             Self::RecorderStateViolation(r) => write!(f, "recorder state violation: {r}"),
             Self::UnsupportedPacket(k) => write!(f, "unsupported render packet: {k}"),
+            Self::UnsupportedDeviceFeature(k) => {
+                write!(f, "unsupported Vulkan device feature: {k}")
+            }
             Self::FenceExhausted => write!(f, "GPU fence sequence exhausted"),
             Self::UnknownResourceHandle(k) => write!(f, "unknown resource handle: {k}"),
             Self::ReadbackError(m) => write!(f, "GPU readback error: {m}"),
@@ -152,7 +158,7 @@ mod tests {
     fn vk_backend_error_display_and_traits_cover_all_variants() {
         assert_send_sync::<VkBackendError>();
 
-        let cases: [(VkBackendError, &[&str]); 17] = [
+        let cases: [(VkBackendError, &[&str]); 18] = [
             (
                 VkBackendError::MissingBaselineFeature("dynamic_rendering"),
                 &["missing Vulkan 1.3 baseline", "dynamic_rendering"],
@@ -210,6 +216,10 @@ mod tests {
             (
                 VkBackendError::UnsupportedPacket("TemporalUpscale"),
                 &["unsupported render packet", "TemporalUpscale"],
+            ),
+            (
+                VkBackendError::UnsupportedDeviceFeature("d24_unorm_s8_uint"),
+                &["unsupported Vulkan device feature", "d24_unorm_s8_uint"],
             ),
             (
                 VkBackendError::FenceExhausted,

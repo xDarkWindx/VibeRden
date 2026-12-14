@@ -623,6 +623,77 @@ impl MaxwellDepthFormat {
     }
 }
 
+const Z24_MAX_U32: u32 = 0x00FF_FFFF;
+const Z24_MAX_F32: f32 = 16_777_215.0;
+const POW2_NEG24: f32 = f32::from_bits(0x3380_0000); // 2^-24 exact
+const F32_ABS_MASK: u32 = 0x7FFF_FFFF;
+const F32_INF_EXP_BITS: u32 = 0x7F80_0000;
+
+/// Maps a 24-bit UNORM depth word (`0..=0x00FF_FFFF`, top byte masked) strictly monotonically into
+/// IEEE-754 `f32` in `[0.0, 1.0]` using exact `2^-24` scaling (`t = n * 2^-24; t2 = t * 2^-24; t + t2`)
+/// matching the SPIR-V UNORM24 `FragDepth` quantization formula.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "24-bit integer fits exactly in IEEE-754 f32 significand"
+)]
+pub(crate) fn z24_to_f32(word: u32) -> f32 {
+    let n_f = (word & Z24_MAX_U32) as f32;
+    let t = n_f * POW2_NEG24;
+    let t2 = t * POW2_NEG24;
+    t + t2
+}
+
+/// Quantizes an `f32` depth value into a 24-bit UNORM integer (`0..=0x00FF_FFFF`), sanitizing
+/// non-finites (`NaN`, `+/-Inf`) to `0` and using ties-to-even rounding matching SPIR-V `RoundEven`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "non-finite inputs map to 0.0 and finite inputs are clamped to [0.0, 1.0] before multiplying by 16777215.0"
+)]
+pub(crate) fn f32_to_z24(depth: f32) -> u32 {
+    let abs_bits = depth.to_bits() & F32_ABS_MASK;
+    let finite = if abs_bits >= F32_INF_EXP_BITS {
+        0.0
+    } else {
+        depth
+    };
+    let clamped = finite.clamp(0.0, 1.0);
+    ((clamped * Z24_MAX_F32).round_ties_even() as u32).min(Z24_MAX_U32)
+}
+
+/// Resolves the physical host Vulkan depth-stencil `VkFormat` for `requested` and reports whether
+/// `D24UnormS8Uint` is emulated via `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+pub(crate) fn resolve_host_depth_vk_format(
+    requested: MaxwellDepthFormat,
+    d24_supported: bool,
+    d32_supported: bool,
+) -> Res<(vk::Format, bool)> {
+    match requested {
+        MaxwellDepthFormat::D32SfloatS8Uint => {
+            if d32_supported {
+                Ok((vk::Format::D32_SFLOAT_S8_UINT, false))
+            } else {
+                Err(E::UnsupportedDeviceFeature(
+                    requested.unsupported_feature_tag(),
+                ))
+            }
+        }
+        MaxwellDepthFormat::D24UnormS8Uint => {
+            if d24_supported {
+                Ok((vk::Format::D24_UNORM_S8_UINT, false))
+            } else if d32_supported {
+                Ok((vk::Format::D32_SFLOAT_S8_UINT, true))
+            } else {
+                Err(E::UnsupportedDeviceFeature(
+                    requested.unsupported_feature_tag(),
+                ))
+            }
+        }
+    }
+}
+
 /// Offscreen depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
 pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
@@ -631,6 +702,8 @@ pub(crate) struct MaxwellDepthTarget {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: MaxwellDepthFormat,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) emulated_d24_via_d32: bool,
     pub(crate) layout: Lay,
     pub(crate) initialized: bool,
     pub(crate) stencil_initialized: bool,
@@ -643,21 +716,11 @@ impl MaxwellDepthTarget {
         height: u32,
         format: MaxwellDepthFormat,
     ) -> Res<Self> {
-        let vk_format = format.to_vk();
-        let (h, _) = dev_handles(ctx)?;
-        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
-        let props = unsafe {
-            h.instance
-                .get_physical_device_format_properties(h.physical_device, vk_format)
-        };
-        let required = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
-            .bitor(vk::FormatFeatureFlags::TRANSFER_SRC)
-            .bitor(vk::FormatFeatureFlags::TRANSFER_DST);
-        if !props.optimal_tiling_features.contains(required) {
-            return Err(E::UnsupportedDeviceFeature(
-                format.unsupported_feature_tag(),
-            ));
-        }
+        let (vk_format, emulated_d24_via_d32) = resolve_host_depth_vk_format(
+            format,
+            ctx.d24_unorm_s8_supported(),
+            ctx.d32_sfloat_s8_supported(),
+        )?;
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
@@ -686,6 +749,8 @@ impl MaxwellDepthTarget {
             width,
             height,
             format,
+            vk_format,
+            emulated_d24_via_d32,
             layout: Lay::UNDEFINED,
             initialized: false,
             stencil_initialized: false,
@@ -1483,5 +1548,101 @@ mod tests {
         assert_eq!(vk_f.compare_mask, 0xFF);
         assert_eq!(vk_f.write_mask, 0x34);
         assert_eq!(vk_f.reference, 0xCD);
+    }
+
+    #[test]
+    fn resolve_host_depth_vk_format_covers_all_capability_pairs() {
+        use super::{MaxwellDepthFormat, resolve_host_depth_vk_format};
+
+        // D32SfloatS8Uint never emulates; succeeds iff d32_supported.
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D32SfloatS8Uint, true, true),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, false))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D32SfloatS8Uint, false, true),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, false))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D32SfloatS8Uint, true, false),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_d32_format_unsupported"
+            ))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D32SfloatS8Uint, false, false),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_d32_format_unsupported"
+            ))
+        );
+
+        // D24UnormS8Uint prefers native D24, falls back to emulated D32 when absent, else fails closed.
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D24UnormS8Uint, true, true),
+            Ok((vk::Format::D24_UNORM_S8_UINT, false))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D24UnormS8Uint, true, false),
+            Ok((vk::Format::D24_UNORM_S8_UINT, false))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D24UnormS8Uint, false, true),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true))
+        );
+        assert_eq!(
+            resolve_host_depth_vk_format(MaxwellDepthFormat::D24UnormS8Uint, false, false),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_d24_format_unsupported"
+            ))
+        );
+    }
+
+    #[test]
+    fn z24_f32_bijection_edges_non_finites_ties_to_even_and_full_sweep() {
+        use super::{Z24_MAX_U32, f32_to_z24, z24_to_f32};
+
+        // Exact anchor points and top-byte masking.
+        assert_eq!(z24_to_f32(0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(z24_to_f32(0x0080_0000).to_bits(), 0.5_f32.to_bits());
+        assert_eq!(z24_to_f32(Z24_MAX_U32).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(z24_to_f32(0xFF00_0001).to_bits(), z24_to_f32(1).to_bits());
+        assert_eq!(
+            z24_to_f32(0xABFF_FFFF).to_bits(),
+            z24_to_f32(Z24_MAX_U32).to_bits()
+        );
+
+        // Non-finites and out-of-range inputs.
+        assert_eq!(f32_to_z24(f32::NAN), 0);
+        assert_eq!(f32_to_z24(-f32::NAN), 0);
+        assert_eq!(f32_to_z24(f32::INFINITY), 0);
+        assert_eq!(f32_to_z24(f32::NEG_INFINITY), 0);
+        assert_eq!(f32_to_z24(-0.0), 0);
+        assert_eq!(f32_to_z24(-0.5), 0);
+        assert_eq!(f32_to_z24(f32::MIN), 0);
+        assert_eq!(f32_to_z24(1.0), Z24_MAX_U32);
+        assert_eq!(f32_to_z24(1.5), Z24_MAX_U32);
+        assert_eq!(f32_to_z24(f32::MAX), Z24_MAX_U32);
+
+        // Exact ties-to-even (distinguishes round_ties_even from round):
+        // (0.5 - 2^-24) * (2^24 - 1) == 8_388_606.5 exactly -> rounds to even 8_388_606.
+        let tie_even = 0.5_f32 - f32::from_bits(0x3380_0000);
+        assert_eq!(f32_to_z24(tie_even), 8_388_606);
+        assert_eq!(f32_to_z24(0.5_f32), 0x0080_0000);
+        // Non-power-of-2 round-trips: 0.3 and 1/3.
+        for sample in [0.3_f32, 1.0_f32 / 3.0_f32] {
+            let z = f32_to_z24(sample);
+            assert!(z > 0 && z < Z24_MAX_U32);
+            assert_eq!(f32_to_z24(z24_to_f32(z)), z);
+        }
+
+        // Exhaustive 2^24 sweep: strict monotonicity + exact round-trip across all 16,777,216 values.
+        let mut prev = -1.0_f32;
+        for n in 0u32..=Z24_MAX_U32 {
+            let f = z24_to_f32(n);
+            assert!(f > prev, "monotonicity broken at n={n}: {f} <= {prev}");
+            assert_eq!(f32_to_z24(f), n, "round-trip mismatch at n={n} (f={f})");
+            prev = f;
+        }
+        assert_eq!(prev.to_bits(), 1.0_f32.to_bits());
     }
 }

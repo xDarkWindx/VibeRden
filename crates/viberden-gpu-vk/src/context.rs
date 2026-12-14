@@ -470,10 +470,26 @@ fn init_logical_device(
     })
 }
 
+fn depth_stencil_format_features_supported(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        && features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+        && features.contains(vk::FormatFeatureFlags::TRANSFER_DST)
+}
+
+fn probe_depth_stencil_format_supported(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    vk_format: vk::Format,
+) -> bool {
+    // SAFETY: `instance` and `pdev` are live Vulkan handles from physical device enumeration.
+    let props = unsafe { instance.get_physical_device_format_properties(pdev, vk_format) };
+    depth_stencil_format_features_supported(props.optimal_tiling_features)
+}
+
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "context caches independent enabled Vulkan device feature flags"
+    reason = "context caches independent enabled Vulkan device feature and depth format capability flags"
 )]
 pub struct VkHeadlessContext {
     handles: Option<VkContextHandles>,
@@ -485,6 +501,8 @@ pub struct VkHeadlessContext {
     independent_blend: bool,
     large_points: bool,
     depth_bounds: bool,
+    d24_unorm_s8_supported: bool,
+    d32_sfloat_s8_supported: bool,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -492,7 +510,7 @@ impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
     /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
-        Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL)
+        Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL, true)
     }
 
     #[cfg(test)]
@@ -500,7 +518,12 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, allow_maintenance1, LogicalDeviceFeatureFlags::ALL)
+        Self::new_internal(
+            config,
+            allow_maintenance1,
+            LogicalDeviceFeatureFlags::ALL,
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -515,6 +538,7 @@ impl VkHeadlessContext {
                 independent_blend: allow_independent_blend,
                 ..LogicalDeviceFeatureFlags::ALL
             },
+            true,
         )
     }
 
@@ -530,6 +554,7 @@ impl VkHeadlessContext {
                 large_points: allow_large_points,
                 ..LogicalDeviceFeatureFlags::ALL
             },
+            true,
         )
     }
 
@@ -545,13 +570,20 @@ impl VkHeadlessContext {
                 depth_bounds: allow_depth_bounds,
                 ..LogicalDeviceFeatureFlags::ALL
             },
+            true,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_d24_unorm_s8(config: &VkHeadlessConfig, allow_d24: bool) -> Res<Self> {
+        Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL, allow_d24)
     }
 
     fn new_internal(
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
         allow_features: LogicalDeviceFeatureFlags,
+        allow_d24_unorm_s8: bool,
     ) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
@@ -647,6 +679,20 @@ impl VkHeadlessContext {
             swapchain_maintenance1,
             allow_features,
         )?;
+        let (d24_unorm_s8_supported, d32_sfloat_s8_supported) = {
+            let h = guard.0.as_ref().ok_or_else(destroyed_err)?;
+            let hw_d24 = probe_depth_stencil_format_supported(
+                &h.instance,
+                pdev,
+                vk::Format::D24_UNORM_S8_UINT,
+            );
+            let hw_d32 = probe_depth_stencil_format_supported(
+                &h.instance,
+                pdev,
+                vk::Format::D32_SFLOAT_S8_UINT,
+            );
+            (allow_d24_unorm_s8 && hw_d24, hw_d32)
+        };
         Ok(Self {
             handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
             validation_sink,
@@ -657,6 +703,8 @@ impl VkHeadlessContext {
             independent_blend: features.independent_blend,
             large_points: features.large_points,
             depth_bounds: features.depth_bounds,
+            d24_unorm_s8_supported,
+            d32_sfloat_s8_supported,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -687,6 +735,18 @@ impl VkHeadlessContext {
     #[must_use]
     pub const fn depth_bounds_enabled(&self) -> bool {
         self.depth_bounds
+    }
+
+    /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
+    #[must_use]
+    pub(crate) const fn d24_unorm_s8_supported(&self) -> bool {
+        self.d24_unorm_s8_supported
+    }
+
+    /// Returns whether `VK_FORMAT_D32_SFLOAT_S8_UINT` is supported with optimal depth-stencil + transfer features.
+    #[must_use]
+    pub(crate) const fn d32_sfloat_s8_supported(&self) -> bool {
+        self.d32_sfloat_s8_supported
     }
 
     #[must_use]
@@ -1276,5 +1336,46 @@ mod tests {
         let ctx_off = VkHeadlessContext::new_with_independent_blend(&cfg, false).unwrap();
         assert!(!ctx_off.independent_blend_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn depth_stencil_format_probe_and_d24_override_work_cleanly() {
+        use std::ops::BitOr;
+
+        use super::depth_stencil_format_features_supported;
+
+        let ds = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+        let src = vk::FormatFeatureFlags::TRANSFER_SRC;
+        let dst = vk::FormatFeatureFlags::TRANSFER_DST;
+        assert!(depth_stencil_format_features_supported(
+            ds.bitor(src).bitor(dst)
+        ));
+        assert!(!depth_stencil_format_features_supported(src.bitor(dst)));
+        assert!(!depth_stencil_format_features_supported(ds.bitor(dst)));
+        assert!(!depth_stencil_format_features_supported(ds.bitor(src)));
+
+        let cfg = base_config(true);
+        let ctx_default = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_default.d32_sfloat_s8_supported());
+        let hw_d24 = ctx_default.d24_unorm_s8_supported();
+        assert_eq!(ctx_default.finish().unwrap().error_count, 0);
+
+        let ctx_no_d24 = VkHeadlessContext::new_with_d24_unorm_s8(&cfg, false).unwrap();
+        assert!(!ctx_no_d24.d24_unorm_s8_supported());
+        assert!(ctx_no_d24.d32_sfloat_s8_supported());
+        assert_eq!(ctx_no_d24.finish().unwrap().error_count, 0);
+
+        let mut ctx_allow_d24 = VkHeadlessContext::new_with_d24_unorm_s8(&cfg, true).unwrap();
+        assert_eq!(ctx_allow_d24.d24_unorm_s8_supported(), hw_d24);
+        // Exercise both true/false getter branches independent of host GPU native D24 support.
+        ctx_allow_d24.d24_unorm_s8_supported = true;
+        assert!(ctx_allow_d24.d24_unorm_s8_supported());
+        ctx_allow_d24.d24_unorm_s8_supported = false;
+        assert!(!ctx_allow_d24.d24_unorm_s8_supported());
+        ctx_allow_d24.d32_sfloat_s8_supported = false;
+        assert!(!ctx_allow_d24.d32_sfloat_s8_supported());
+        ctx_allow_d24.d32_sfloat_s8_supported = true;
+        assert!(ctx_allow_d24.d32_sfloat_s8_supported());
+        assert_eq!(ctx_allow_d24.finish().unwrap().error_count, 0);
     }
 }

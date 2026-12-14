@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use viberden_gpu_core::PixelFormat;
@@ -47,7 +47,7 @@ use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
     MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig,
     Maxwell3dTexture2dUpload, MaxwellDepthFormat, RasterizerState, StencilFaceState, StencilOp,
-    StencilState,
+    StencilState, f32_to_z24,
 };
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -1052,23 +1052,6 @@ impl MaxwellZetaFormat {
     }
 }
 
-const Z24_MAX_U32: u32 = 0x00FF_FFFF;
-const Z24_MAX_F32: f32 = 16_777_215.0;
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to [0.0, 16777215.0] before u32 conversion"
-)]
-fn f32_to_z24(depth: f32) -> u32 {
-    let clamped = if depth.is_finite() {
-        depth.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    ((clamped * Z24_MAX_F32).round() as u32).min(Z24_MAX_U32)
-}
-
 fn validate_zeta_surface(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
 ) -> Result<(MaxwellZetaFormat, u32, usize), GpuExecError> {
@@ -1473,8 +1456,13 @@ enum WorkerMsg {
 
 struct WorkerState {
     config: VkMaxwell3dSinkConfig,
+    #[cfg(test)]
+    allow_d24_unorm_s8: bool,
     session: Option<Maxwell3dVkSession>,
     depth_reconfigures: Arc<AtomicU64>,
+    d24_emulated_via_d32_count: Arc<AtomicU64>,
+    d24_emulated_via_d32: Arc<AtomicBool>,
+    depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
 }
 
@@ -1488,11 +1476,15 @@ impl WorkerState {
             .first()
             .ok_or(VkBackendError::RecorderStateViolation("invalid_mrt_count"))?;
         if self.session.is_none() {
-            let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            let vk_cfg = VkHeadlessConfig {
                 require_validation: self.config.validation,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
-            })?;
+            };
+            #[cfg(test)]
+            let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, self.allow_d24_unorm_s8)?;
+            #[cfg(not(test))]
+            let ctx = VkHeadlessContext::new(&vk_cfg)?;
             let mut session_cfg = Maxwell3dSessionConfig::from_policy_set_rt(
                 target.width,
                 target.height,
@@ -1519,6 +1511,20 @@ impl WorkerState {
         )?;
         self.depth_reconfigures
             .store(session.depth_reconfigure_count(), Ordering::Relaxed);
+        self.d24_emulated_via_d32_count
+            .store(session.d24_emulated_via_d32_count(), Ordering::Relaxed);
+        self.d24_emulated_via_d32
+            .store(session.is_d24_emulated_via_d32(), Ordering::Relaxed);
+        let session_logs = session.depth_fallback_logs();
+        if !session_logs.is_empty() {
+            let mut logs = self
+                .depth_fallback_logs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if logs.len() != session_logs.len() {
+                *logs = session_logs.to_vec();
+            }
+        }
         Ok(session)
     }
 
@@ -1700,9 +1706,14 @@ struct WorkerHandle {
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
 pub struct VkMaxwell3dSink {
     config: VkMaxwell3dSinkConfig,
+    #[cfg(test)]
+    allow_d24_unorm_s8: bool,
     translate_config: TranslateConfig,
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
+    d24_emulated_via_d32_count: Arc<AtomicU64>,
+    d24_emulated_via_d32: Arc<AtomicBool>,
+    depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
@@ -1723,6 +1734,11 @@ impl fmt::Debug for VkMaxwell3dSink {
                     .as_ref()
                     .is_some_and(|w| w.alive.load(Ordering::Acquire)),
             )
+            .field("d24_emulated_via_d32", &self.is_d24_emulated_via_d32())
+            .field(
+                "d24_emulated_via_d32_count",
+                &self.d24_emulated_via_d32_count(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1740,9 +1756,14 @@ impl VkMaxwell3dSink {
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
         Self {
             config,
+            #[cfg(test)]
+            allow_d24_unorm_s8: true,
             translate_config,
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
+            d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
+            d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
+            depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
             last_vk_error: None,
             shader_watchdog_reports: 0,
             last_shader_watchdog: None,
@@ -1750,6 +1771,13 @@ impl VkMaxwell3dSink {
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_d24_unorm_s8(config: VkMaxwell3dSinkConfig, allow_d24: bool) -> Self {
+        let mut sink = Self::new(config);
+        sink.allow_d24_unorm_s8 = allow_d24;
+        sink
     }
 
     /// Returns `true` if the dedicated Vulkan owner thread has been lazily spawned.
@@ -1925,22 +1953,55 @@ impl VkMaxwell3dSink {
             .map_or(0, |w| w.depth_reconfigures.load(Ordering::Relaxed))
     }
 
+    /// Number of times the active session created a `D24UnormS8Uint` depth attachment emulated
+    /// via `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+    #[must_use]
+    pub fn d24_emulated_via_d32_count(&self) -> u64 {
+        self.d24_emulated_via_d32_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when the active session's depth target currently emulates `D24UnormS8Uint`
+    /// via `VK_FORMAT_D32_SFLOAT_S8_UINT`.
+    #[must_use]
+    pub fn is_d24_emulated_via_d32(&self) -> bool {
+        self.d24_emulated_via_d32.load(Ordering::Relaxed)
+    }
+
+    /// Canonical single-line depth format fallback logs recorded by the session (deduplicated).
+    #[must_use]
+    pub fn depth_fallback_logs(&self) -> Vec<String> {
+        self.depth_fallback_logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
             let cfg = self.config.clone();
+            #[cfg(test)]
+            let allow_d24_unorm_s8 = self.allow_d24_unorm_s8;
             let alive = Arc::new(AtomicBool::new(true));
             let worker_alive = Arc::clone(&alive);
             let depth_reconfigures = Arc::new(AtomicU64::new(0));
             let worker_depth_reconfigures = Arc::clone(&depth_reconfigures);
+            let worker_d24_emulated_count = Arc::clone(&self.d24_emulated_via_d32_count);
+            let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
+            let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
                     let state = WorkerState {
                         config: cfg,
+                        #[cfg(test)]
+                        allow_d24_unorm_s8,
                         session: None,
                         depth_reconfigures: worker_depth_reconfigures,
+                        d24_emulated_via_d32_count: worker_d24_emulated_count,
+                        d24_emulated_via_d32: worker_d24_emulated,
+                        depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
                     };
                     state.run(&rx);
@@ -11904,6 +11965,212 @@ mod tests {
                 "maxwell3d_invalid_depth_bounds"
             ))
         );
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    fn run_emulated_d24_sink_sample(
+        exec: &mut MaxwellChannelExecutor,
+        sink: &mut VkMaxwell3dSink,
+        bus: &mut SparseBus,
+        seq: &mut u64,
+        z_fmt: u32,
+        depth_val: f32,
+    ) {
+        let (rt_va, zeta_va, prog_va, vb_va) =
+            (0x0010_0000u64, 0x0020_0000, 0x0030_0000, 0x0040_0000);
+        let verts: Vec<u8> = [
+            -1.0_f32, -1.0, depth_val, 1.0, //
+            3.0, -1.0, depth_val, 1.0, //
+            -1.0, 3.0, depth_val, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(vb_va, &verts);
+
+        // Clear RT0 black + ZETA to depth_val (via CPU f32_to_z24) + draw EQUAL (must pass 16/16).
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, u32::try_from(zeta_va).unwrap(), z_fmt, 1 << 12],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[4, 4, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, 4, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        for off in 0u16..3 {
+            push_one(
+                &mut pb,
+                maxwell3d_reg::CLEAR_COLOR_BASE.saturating_add(off),
+                0.0_f32.to_bits(),
+            );
+        }
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE.saturating_add(3),
+            1.0_f32.to_bits(),
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, depth_val.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 0);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x202); // Equal
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        let pb_va = 0x0050_0000u64.saturating_add(seq.saturating_mul(0x1000));
+        bus.write_words(pb_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(*seq),
+            &[make_gpfifo_entry(pb_va, pb.len())],
+            bus,
+            sink,
+        )
+        .unwrap();
+        *seq = seq.saturating_add(1);
+
+        let eq_red = bus
+            .read_bytes(rt_va, 4 * 4 * 4)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == [255, 0, 0, 255])
+            .count();
+        assert_eq!(
+            eq_red, 16,
+            "EQUAL failed z_fmt=0x{z_fmt:x} depth={depth_val}"
+        );
+
+        // Color-only clear + LESS must reject all 16 pixels.
+        let mut pb_lt = Vec::new();
+        push_one(&mut pb_lt, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb_lt, maxwell3d_reg::DEPTH_TEST_FUNC, 0x201); // Less
+        push_one(&mut pb_lt, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_lt, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_lt, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb_lt, maxwell3d_reg::DRAW_END, 0);
+        let pb_lt_va = 0x0050_0000u64.saturating_add(seq.saturating_mul(0x1000));
+        bus.write_words(pb_lt_va, &pb_lt);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(*seq),
+            &[make_gpfifo_entry(pb_lt_va, pb_lt.len())],
+            bus,
+            sink,
+        )
+        .unwrap();
+        *seq = seq.saturating_add(1);
+
+        let lt_red = bus
+            .read_bytes(rt_va, 4 * 4 * 4)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == [255, 0, 0, 255])
+            .count();
+        assert_eq!(lt_red, 0, "LESS failed z_fmt=0x{z_fmt:x} depth={depth_val}");
+    }
+
+    #[test]
+    fn rtx_d14_1_sink_emulated_d24_non_pow2_depths_and_observability() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new_with_d24_unorm_s8(
+            VkMaxwell3dSinkConfig {
+                policies: PolicySet::resolve(&[], None).effective,
+                validation: true,
+            },
+            false,
+        );
+        assert!(!sink.is_d24_emulated_via_d32());
+        assert_eq!(sink.d24_emulated_via_d32_count(), 0);
+        assert_eq!(sink.depth_fallback_logs(), Vec::<String>::new());
+
+        let (rt_va, zeta_va, prog_va) = (0x0010_0000u64, 0x0020_0000u64, 0x0030_0000u64);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+        bus.map_zero(zeta_va, 4 * 4 * 4);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_red = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_red);
+
+        let mut seq = 1u64;
+        for (z_fmt, depth_val) in [
+            (0x14u32, 0.3_f32),
+            (0x14u32, 1.0_f32 / 3.0_f32),
+            (0x16u32, 1.0_f32),
+            (0x16u32, 0.5_f32),
+        ] {
+            run_emulated_d24_sink_sample(
+                &mut exec, &mut sink, &mut bus, &mut seq, z_fmt, depth_val,
+            );
+        }
+
+        // First draw opened session directly in emulated D24 -> count == 1, deduped log == 1.
+        assert!(sink.is_d24_emulated_via_d32());
+        assert_eq!(sink.d24_emulated_via_d32_count(), 1);
+        assert_eq!(
+            sink.depth_fallback_logs(),
+            vec![String::from(
+                crate::maxwell_3d::DEPTH_FALLBACK_D24_VIA_D32_LOG
+            )]
+        );
+        assert!(format!("{sink:?}").contains("d24_emulated_via_d32: true"));
+
+        // Switching to Z32_FLOAT (0x0A) flips is_d24_emulated_via_d32 to false while keeping logs/count.
+        let mut pb_z32 = Vec::new();
+        push_inc(
+            &mut pb_z32,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, u32::try_from(zeta_va).unwrap(), 0x0A, 1 << 12],
+        );
+        push_one(&mut pb_z32, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_one(&mut pb_z32, maxwell3d_reg::DEPTH_TEST_FUNC, 0x207); // Always
+        push_one(&mut pb_z32, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_z32, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_z32, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb_z32, maxwell3d_reg::DRAW_END, 0);
+        let pb_z32_va = 0x0050_0000 + seq * 0x1000;
+        bus.write_words(pb_z32_va, &pb_z32);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(seq),
+            &[make_gpfifo_entry(pb_z32_va, pb_z32.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!sink.is_d24_emulated_via_d32());
+        assert_eq!(sink.d24_emulated_via_d32_count(), 1);
+        assert_eq!(sink.depth_fallback_logs().len(), 1);
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

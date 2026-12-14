@@ -1190,25 +1190,29 @@ storage e extensões de amostragem (Wave 22B/22C).
      `viberden-gpu-core` produz os descritores lógicos do draw/dispatch; o backend (`viberden-gpu-vk`,
      fora do `Recorder`) resolve `(guest_va, range, MappingEpoch)` em `Handle<Buffer>` + offset no
      cache de buffers sob coerência do `PageLedger`. Como endereços globais vindos de `cbuf` podem ter
-     alinhamento arbitrário e o Vulkan exige `offset % minStorageBufferOffsetAlignment == 0`
-     (`align` potência de 2 efetiva do dispositivo em `16..=256` B), o backend vincula o `SSBO` na
-     base alinhada para baixo **`aligned_base = guest_va & !(align - 1)`**, enquanto o **shader
+     alinhamento arbitrário e o Vulkan exige `offset % minStorageBufferOffsetAlignment == 0`, o
+     backend adota o alinhamento efetivo potência de 2 **`align = max(device.minStorageBufferOffsetAlignment, 16)`**
+     (uniformizando AMD `4` B e NVIDIA `16` B no mesmo `16` B mínimo, até `256` B) e vincula o `SSBO`
+     na base alinhada para baixo **`aligned_base = guest_va & !(align - 1)`**, enquanto o **shader
      calcula o deslocamento sub-alinhado `sub_offset = low_u32(cbuf_addr) & (align - 1)`** diretamente
      a partir do endereço carregado do `cbuf` e o soma ao offset do acesso — consumindo **0 bytes** de
      push constants (evitando estourar o teto de 128 B com 64 SSBOs). O alinhamento efetivo
      (`ssbo_offset_align_log2` / `align_mask`) integra `DeviceCaps` e `ShaderCacheKey`, e qualquer
      alteração dessa regra incrementa `BINDING_PLAN_VERSION` / `PUSH_CONSTANT_ABI_VERSION`.
-  2. **Origem do tamanho da faixa e política fora da faixa:** quando o `cbuf` / descritor fornece um
-     par explícito `(addr, size)`, o backend usa `size` validado contra o mapeamento do guest; quando
-     o `cbuf` traz apenas um ponteiro base sem tamanho explícito (caso comum de `LDG`/`STG`/`ATOM`/`RED`
-     sobre ponteiro bruto), o backend resolve a **faixa contígua mapeada** que contém `aligned_base`,
-     limitada a `MAX_SSBO_BIND_RANGE` e às fronteiras do mapeamento GPU/guest. Se `aligned_base` não
-     estiver mapeado ou se uma faixa explícita cruzar páginas não mapeadas, **falha fechado** antes do
-     draw (sem binding parcial nem fallback silencioso). Em tempo de execução no shader, acessos fora
-     da faixa vinculada seguem política declarada de `robustBufferAccess` (leitura retorna `0`, escrita
-     descartada sem corromper memória vizinha), acompanhada de guarda/diagnóstico fail-closed quando o
-     offset estático do acesso exceder a faixa resolvida; a escolha de política fora da faixa integra
-     `DeviceCaps`/`ShaderCacheKey` e `BINDING_PLAN_VERSION`.
+  2. **Origem do tamanho da faixa e política fora da faixa (`VK_EXT_robustness2`):** quando o
+     `cbuf` / descritor fornece um par explícito `(addr, size)`, o backend usa `size` validado contra
+     o mapeamento do guest; quando o `cbuf` traz apenas um ponteiro base sem tamanho explícito (caso
+     comum de `LDG`/`STG`/`ATOM`/`RED` sobre ponteiro bruto), o backend resolve a **faixa contígua
+     mapeada** que contém `aligned_base`, limitada a **`MAX_SSBO_BIND_RANGE = 16 MiB`** e às
+     fronteiras do mapeamento GPU/guest. Se `aligned_base` não estiver mapeado ou se uma faixa
+     explícita cruzar páginas não mapeadas, **falha fechado** antes do draw (sem binding parcial nem
+     fallback silencioso). Em tempo de execução no shader, a garantia de leitura `0` e escrita
+     descartada fora da faixa vinculada exige **`VK_EXT_robustness2` (`robustBufferAccess2 = true`)**
+     — verificado em ambos os fabricantes (`true` na RX 9070 XT com granularidade `4` B e `true` na
+     RTX 5060 Ti com granularidade `1` B) — com gate explícito em `Maxwell3dDeviceLimits` (**falha
+     fechada** se ausente, bit em `DeviceCaps`/`ShaderCacheKey`), acompanhado de guarda/diagnóstico
+     fail-closed quando o offset estático do acesso exceder a faixa resolvida e contador observável
+     **`ssbo_conservative_dirty_bytes`** por draw/sessão.
   3. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
      posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
      timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.
@@ -1231,8 +1235,10 @@ storage e extensões de amostragem (Wave 22B/22C).
 - **Reversibilidade / critérios de saída do Modelo `(a)`:** o Modelo `(a)` será considerado
   insuficiente — acionando a implementação da tabela de páginas dinâmica de §8.3 — se um título-alvo
   real demonstrar: (i) *pointer chasing* / endereços globais carregados dinamicamente da própria
-  memória global (não rastreáveis a `cbuf`), ou (ii) explosão de variantes de `VkDescriptorSetLayout`
-  medida em trace real causada por variação de slots de SSBO por draw/dispatch.
+  memória global (não rastreáveis a `cbuf`), (ii) explosão de variantes de `VkDescriptorSetLayout`
+  medida em trace real causada por variação de slots de SSBO por draw/dispatch, ou (iii) readback
+  conservador medido via `ssbo_conservative_dirty_bytes` acima de `4 MiB` por quadro em cena de
+  referência.
 
 ##### 4. Critérios de aceitação AMD LLPC vs. NVIDIA (Wave 22B/22C)
 - **`RED.ADD.F32` / `ATOM.F32`:** exigem gate explícito em `shaderBufferFloat32AtomicAdd`

@@ -38,15 +38,15 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 4. `cargo xtask check --mutants [--mutants-base <git-ref>]`: recusa árvores com arquivos
    Rust/workspace não rastreados ou diffs vazios, resolve a base via `git merge-base` e exige
    `caught > 0`, `missed == 0` e `timeout == 0`.
-5. Estágio `[6/6] replay` obrigatório (fail-closed): compila `viberden-cli` em debug via build
-   controlado do `xtask` (wrapper final do `rustc`, diretório isolado) e executa
+5. Estágios `[6/7] replay` e `[7/7] shader` obrigatórios (fail-closed): compila `viberden-cli` em
+   debug via build controlado do `xtask` (wrapper final do `rustc`, diretório isolado) e executa
    `viberden-cli replay --synthetic-clear-quad` sobre `VK_EXT_headless_surface` (ou fallback no
    Windows para janela Win32 oculta Per-Monitor-V2 sobre `VK_KHR_win32_surface`, sempre registrado
    em `surface=...` no log) com `VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`
    (`VkValidationFeaturesEXT`) e round-trip `--record-from 2` (exigindo identidade binária
    confirmada, referência pré-WSI declarada, zero erros de validação, igualdade de dimensões e hash
-   `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros). Validação de
-   `viberden-shader` (`spirv-val` + testes estruturais do emissor) entra quando o crate for criado.
+   `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros), seguido por
+   `viberden-shader` (`spirv-val` + testes estruturais do emissor + corpus golden).
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
 **Pré-requisitos de ambiente:**
@@ -61,6 +61,34 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
   (`-Gpu default|nvidia|amd|both` via `VK_LOADER_DRIVERS_SELECT`), gravando todos os logs, binários
   controlados e relatórios (`report.txt`) fora do repositório git (`%LOCALAPPDATA%\VibeRden\runs`
   ou `-OutDir`).
+
+### 1.1 Mutação rápida e incremental (`cargo-mutants`)
+
+- **Regras no Windows (PowerShell 5.1):** nunca passe `-- --test-threads=4` ao `cargo mutants`
+  (quebra a invocação interna do `cargo test`). Configure sempre por ambiente, com diretórios de
+  saída e temporários fora do repositório git (ex.: `E:\Temp`) e um `target/` próprio por worktree
+  (nunca compartilhe `CARGO_TARGET_DIR`):
+  ```powershell
+  $env:TMP = 'E:\Temp\tmp'; $env:TEMP = 'E:\Temp\tmp'
+  $env:RUST_TEST_THREADS = '4'; $env:CARGO_INCREMENTAL = '1'
+  ```
+- **Paralelismo e modo incremental:** use `--jobs 6..8` (conforme o número de threads da CPU),
+  `--iterate` (pula mutantes já gravados em `mutants.out\caught.txt` em rodadas anteriores) e
+  `--in-diff <patch>` quando quiser mutar apenas o diff do lote.
+- **Receita em 2 passos para `viberden-gpu-vk`** (evita abrir Vulkan/`rtx_*` para mutantes de
+  funções puras de CPU):
+  ```powershell
+  # Passo 1 — só testes unitários de CPU (segundos com --jobs 8):
+  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d.rs `
+    --re "<regex>" --output E:\Temp\mutants-lote-vk --iterate --jobs 8 --baseline=skip `
+    -- --lib --skip rtx_
+
+  # Passo 2 — se restarem sobreviventes, preserve outcomes.json e rode rtx_* apenas neles:
+  Copy-Item E:\Temp\mutants-lote-vk\mutants.out\outcomes.json E:\Temp\mutants-lote-vk\outcomes-pass1.json
+  cargo mutants --package viberden-gpu-vk -f crates/viberden-gpu-vk/src/maxwell_3d.rs `
+    --re "<regex>" --output E:\Temp\mutants-lote-vk --iterate --jobs 4 --baseline=skip `
+    -- --lib rtx_
+  ```
 
 ---
 
@@ -200,3 +228,74 @@ buffer, descritor ou shader.
   ou `VIBERDEN_POLICY=cpu_jit_off=nome,...` (desliga otimizações individuais sem recompilar).
 - **Chaves experimentais:** toda chave temporária vive na tabela versionada de experimentos com
   data de validade cobrada por `cargo xtask check`.
+
+---
+
+## 8. Execução de homebrews e jogos (`viberden-cli run`: `amberlith`, `nxdiag`) e scripts `tools/`
+
+A lista canônica e sempre atualizada de subcomandos e flags é impressa por `viberden-cli --help`
+(fonte única em `crates/viberden-cli/src/args.rs`). Principais flags de `viberden-cli run`:
+`--cpu interp|dynarmic|verify-base`, `--sd-dir <dir>`, `--argv <str>`, `--max-steps <N>` (padrão
+`50_000_000`), `--platform switch1|switch2`, `--json`, `--stats <spec>`, `--log-file <path>`,
+`--service-gaps <path>`, `--dump-failed-shaders <dir>`, `--control-pipe <path>`,
+`--gamepad off|auto|0..3`, `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
+
+### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
+
+- **Arquivo de modo (`sdmc:/amberlith/mode`):** crie `<sd_dir>\amberlith\mode` (**sem extensão
+  `.txt`**), texto ASCII separado por espaços (máx. 4096 B).
+  - **Palavras de modo:** `quick` (execução automática sem tela inicial, imagens só de falhas) ou
+    `detailed`, `nowindow`, `noprogress`, `nojournal`, `notime`.
+  - **Palavras de família:** `graphics`, `cpu`, `fs`, `net`, `kernel`, `audio`, `video`, `nvn`,
+    `pace`, `deterministic`, `framework`, `stress`, `hooks`, `demo`, `listen`.
+- **Armadilhas comuns (evite!):**
+  1. Passar nomes de suíte individual (`fixed`, `depth`, `blend`, `raster`) no arquivo `mode` gera
+     `unknown words ignored` e cai nas famílias padrão. Use a família `graphics` e, para pular
+     suítes específicas, use `skip=<suite>` (ex.: `skip=selfcheck`, `skip=tex8k`).
+  2. O `--max-steps` padrão (`50_000_000`) ou binário `debug` estoura o limite antes de terminar
+     `graphics`. Compile em release (`cargo xtask build-cli --release --out-dir <dir_fora_do_git>`)
+     e passe `--max-steps 10000000000` (ou `2000000000`).
+  3. Grave `<sd_dir>` e `--log-file` sempre **fora do repositório git** (ex.: `E:\Temp\vr-runs\`).
+  4. Para selecionar fabricante Vulkan no Windows, defina `$env:VK_LOADER_DRIVERS_SELECT = '*amd*'`
+     ou `'*nvidia*'`.
+- **Exemplo pronto (Windows PowerShell 5.1):**
+  ```powershell
+  New-Item -ItemType Directory -Force -Path E:\Temp\vr-runs\amberlith-sd\amberlith | Out-Null
+  "quick nowindow noprogress graphics" | Set-Content -Encoding ascii E:\Temp\vr-runs\amberlith-sd\amberlith\mode
+  $env:VK_LOADER_DRIVERS_SELECT = '*amd*'   # ou '*nvidia*'
+  E:\Temp\vr-runs\bin-release\viberden-cli.exe run <caminho\amberlith.nro> `
+    --cpu dynarmic --sd-dir E:\Temp\vr-runs\amberlith-sd `
+    --max-steps 10000000000 --stats guest_debug,flush_line `
+    --log-file E:\Temp\vr-runs\amberlith.log
+  ```
+- **Onde ler os resultados:** linhas JSONL (`{"type":"note",...}`,
+  `{"type":"case","suite":...,"result":"pass"|"fail",...}`) emitidas via `svcOutputDebugString`
+  (no `--log-file` e no resumo `debug[N]:` do CLI) e artefatos em `<sd_dir>\amberlith\runs\<hash>\`.
+
+### 8.2 Como rodar o `nxdiag` (`nxdiag.nro`)
+
+```powershell
+viberden-cli.exe run <caminho\nxdiag.nro> --cpu dynarmic --sd-dir E:\Temp\vr-runs\nxdiag-sd `
+  --argv "nxdiag export" --max-steps 50000000
+```
+
+Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferencial `InterpA64` vs
+`dynarmic-base`, troque `--cpu dynarmic` por `--cpu verify-base`.
+
+### 8.3 Scripts auxiliares em `tools/`
+
+- [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) +
+  [`tools/windows/viberden.profiles.psd1`](../tools/windows/viberden.profiles.psd1): fluxo Windows
+  (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ...`, `gate -Gpu amd|nvidia|both`,
+  `runs`) com perfis componíveis (`play`, `base`, `medio`, `full`, `verify`, `renderdoc`,
+  `guestdbg`, `vkval`).
+- [`tools/debug-server/ctl.py`](../tools/debug-server/ctl.py),
+  [`debug_mcp.py`](../tools/debug-server/debug_mcp.py) e
+  [`run_route.py`](../tools/debug-server/run_route.py): cliente local (Named Pipe / `AF_UNIX`,
+  nunca TCP), adaptador MCP stdio e executor de rotas JSON com aborto imediato em erro de saúde.
+- [`tools/perf-report/perf_report.py`](../tools/perf-report/perf_report.py): resumo de logs e CSV
+  de frametimes (saúde, FPS, percentis e validação de benchmark).
+- [`tools/renderdoc/rdc.py`](../tools/renderdoc/rdc.py): wrapper `renderdoccmd` (`capture`,
+  `actions`, `draw`, `history`, `pixel`).
+- [`tools/logs-prune/logs_prune.py`](../tools/logs-prune/logs_prune.py): limpeza segura de pastas
+  de runs (só remove diretórios com marcador `VibeRden` e sem `.active`).

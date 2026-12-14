@@ -2527,3 +2527,28 @@ fn spirv_val_validates_w15_c2_bindless_textures_2d() {
     assert_eq!(offsets, vec![0x20, 0x24, 0x28, 0x2C]);
     assert_spirv_val_ok("w15_c2_bindless_textures_2d", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w16_fmnmx_ftz_and_i2f_directed_neg() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 0x0000_0001), // subnormal f32
+        enc_mov32i(2, 0x3F80_0000), // 1.0f
+        // FMNMX.FTZ R0, R1, R2, PT
+        (0x5C60u64 << 48) | (1u64 << 44) | (7u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8),
+        // I2F.F32.S32.RM -R1 -> R3
+        (0x5CB8u64 << 48)
+            | (1u64 << 45)
+            | (1u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 3,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w16_fmnmx_ftz_and_i2f_directed_neg", &res.spirv);
+}

@@ -55,16 +55,20 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FMNMX FTZ or CC not supported",
+                detail: "FMNMX CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let op_a = self.apply_fp_mods(src_a, ((raw >> 46) & 1) != 0, ((raw >> 48) & 1) != 0);
-        let op_b = self.apply_fp_mods(src_b, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
+        let mut op_a = self.apply_fp_mods(src_a, ((raw >> 46) & 1) != 0, ((raw >> 48) & 1) != 0);
+        let mut op_b = self.apply_fp_mods(src_b, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
+        if ((raw >> 44) & 1) != 0 {
+            op_a = self.flush_subnormal_f32(op_a);
+            op_b = self.flush_subnormal_f32(op_b);
+        }
         let pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
         let neg_pred = ((raw >> 42) & 1) != 0;
         let cond = self.read_pred(pred_idx, neg_pred);
@@ -719,7 +723,17 @@ impl LowerCtx<'_> {
             src = self.emit(Some(IrType::U32), Inst::SAbs(src));
         }
         let mut val = if int_fmt == 2 && fp_rounding != 0 {
-            self.convert_i32_to_f32_directed(src, is_signed, fp_rounding)
+            // Maxwell applies integer negation before rounding, so RM(-x) == -RP(x) and RP(-x) == -RM(x).
+            let effective_rounding = if neg {
+                match fp_rounding {
+                    1 => 2,
+                    2 => 1,
+                    other => other,
+                }
+            } else {
+                fp_rounding
+            };
+            self.convert_i32_to_f32_directed(src, is_signed, effective_rounding)
         } else if is_signed {
             self.emit(Some(IrType::F32), Inst::ConvertSToF(src))
         } else {
@@ -2168,6 +2182,19 @@ mod tests {
             !fm0.iter()
                 .any(|i| matches!(i, Inst::FAbs(_) | Inst::FNeg(_)))
         );
+        assert!(!fm0.contains(&Inst::ConstU32(0x0080_0000)));
+        // FMNMX.FTZ (bit 44) flushes subnormals on both operands before FMin/FMax.
+        let fm_ftz =
+            lower_fs(&[(0x5C60u64 << 48) | (1u64 << 44) | (7u64 << 39) | PT, EXIT]).unwrap();
+        assert_eq!(
+            fm_ftz
+                .iter()
+                .filter(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
+                .count(),
+            2
+        );
+        assert!(fm_ftz.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+        assert!(fm_ftz.iter().any(|i| matches!(i, Inst::FMax(_, _))));
         assert!(fm0.contains(&Inst::ConstBool(true)));
         for bit in [46u32, 49] {
             let f =
@@ -2808,7 +2835,6 @@ mod tests {
     fn stage2_fail_closed_guards_reject_unmodeled_flags() {
         let bad_cases: &[u64] = &[
             (0x5080u64 << 48) | (6u64 << 20) | PT,
-            (0x5C60u64 << 48) | (1u64 << 44) | PT,
             (0x5C60u64 << 48) | (1u64 << 47) | PT,
             (0x5C20u64 << 48) | (1u64 << 47) | PT,
             (0x5C20u64 << 48) | (1u64 << 43) | PT,
@@ -4299,6 +4325,30 @@ mod tests {
                 ..
             }
         )));
+
+        // Directed rounding with NEG flips RM(1) <-> RP(2) while keeping RZ(3) unchanged:
+        // S32 RM + NEG -> converts as RP (emits LogicalNot(!is_neg)); S32 RP + NEG -> converts as RM (no LogicalNot).
+        let s32_floor_neg = lower_fs(&[i2f_s32_neg | (1u64 << 39), EXIT]).unwrap();
+        assert!(
+            s32_floor_neg
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalNot(_)))
+        );
+        let s32_ceil_neg = lower_fs(&[i2f_s32_neg | (2u64 << 39), EXIT]).unwrap();
+        assert!(
+            !s32_ceil_neg
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalNot(_)))
+        );
+        // U32 RZ + NEG keeps RZ (1 IAdd for exp+127, no increment).
+        let u32_rz_neg = lower_fs(&[unsigned_32_neg | (3u64 << 39), EXIT]).unwrap();
+        assert_eq!(
+            u32_rz_neg
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            1
+        );
     }
 
     #[test]

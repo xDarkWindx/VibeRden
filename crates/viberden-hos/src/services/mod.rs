@@ -11,6 +11,7 @@ pub mod fsp_srv;
 pub mod hid;
 pub mod lm;
 pub mod nvdrv;
+pub mod pctl;
 pub mod romfs;
 pub mod sd_fs;
 pub mod set;
@@ -60,6 +61,10 @@ pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
     NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
     ZbcColorEntry, ZbcDepthEntry, ZbcTable,
+};
+pub use pctl::{
+    PCTL_FACTORY_COMMANDS, PCTL_SERVICE_COMMANDS, ParentalControlService,
+    ParentalControlServiceFactory, PctlState,
 };
 pub use romfs::{
     MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
@@ -117,6 +122,7 @@ pub struct ServiceSet {
     account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
     lm_state: Arc<Mutex<LmState>>,
+    pctl_state: Arc<Mutex<PctlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
     serial_number: String,
@@ -151,6 +157,7 @@ impl ServiceSet {
             account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             lm_state: Arc::new(Mutex::new(LmState::new())),
+            pctl_state: Arc::new(Mutex::new(PctlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
             ))),
@@ -281,6 +288,16 @@ impl ServiceSet {
         registry.register("lm", move || {
             Box::new(LogManager::with_state(Arc::clone(&lm_state)))
         })?;
+
+        for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
+            let pctl_state = Arc::clone(&self.pctl_state);
+            registry.register(name, move || {
+                Box::new(ParentalControlServiceFactory::new(
+                    name,
+                    Arc::clone(&pctl_state),
+                ))
+            })?;
+        }
 
         registry.register("aoc:u", || Box::new(AddOnContentManager::new()))?;
 
@@ -727,7 +744,9 @@ mod tests {
             "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
             "nvdrv:s", "nvdrv:t",
         ];
-        let extra_commercial_services = ["acc:u0", "acc:u1", "lm"];
+        let extra_commercial_services = [
+            "acc:u0", "acc:u1", "lm", "pctl", "pctl:a", "pctl:s", "pctl:r",
+        ];
         assert_eq!(
             reg.len(),
             registered_names.len() + extra_commercial_services.len()

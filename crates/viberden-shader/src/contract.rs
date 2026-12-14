@@ -300,6 +300,10 @@ pub struct TranslateConfig {
     pub quantize_frag_depth_unorm24: bool,
     /// Optional fixed-function Fragment alpha-test (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
     pub alpha_test: Option<AlphaTestConfig>,
+    /// Optional `WINDOW_ORIGIN::LowerLeft` `FragCoord.y` inversion height (IEEE-754 `f32` bits).
+    /// When `Some(height_bits)` on a Fragment shader, `AttrId::Position(1)` emits
+    /// `height - gl_FragCoord.y` (converting Vulkan `OriginUpperLeft` to Maxwell `OriginLowerLeft`).
+    pub lower_left_frag_coord_height_bits: Option<u32>,
     /// Clip-space `gl_Position` swizzle applied in the Vertex epilogue (`VIEWPORT_TRANSFORM.swizzle`).
     pub viewport_swizzle: ViewportSwizzle,
     /// When `true` on a Vertex shader, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` via `(z + w) * 0.5`.
@@ -319,6 +323,7 @@ impl Default for TranslateConfig {
             invert_point_coord_y: false,
             quantize_frag_depth_unorm24: false,
             alpha_test: None,
+            lower_left_frag_coord_height_bits: None,
             viewport_swizzle: ViewportSwizzle::IDENTITY,
             convert_depth_mode_minus_one_to_one: false,
         }
@@ -475,7 +480,10 @@ impl ShaderCacheKey {
                     .filter(|a| a.func != AlphaTestFunc::Always);
                 let frag_flags = u64::from(config.invert_point_coord_y)
                     .wrapping_add(u64::from(config.quantize_frag_depth_unorm24) << 1)
-                    .wrapping_add(u64::from(effective_alpha_test.is_some()) << 2);
+                    .wrapping_add(u64::from(effective_alpha_test.is_some()) << 2)
+                    .wrapping_add(
+                        u64::from(config.lower_left_frag_coord_height_bits.is_some()) << 3,
+                    );
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }
@@ -484,6 +492,9 @@ impl ShaderCacheKey {
                     if at.func != AlphaTestFunc::Never {
                         hasher.write_u64(u64::from(at.ref_bits));
                     }
+                }
+                if let Some(height_bits) = config.lower_left_frag_coord_height_bits {
+                    hasher.write_u64(u64::from(height_bits));
                 }
             }
             ShaderStage::Vertex => {
@@ -1153,6 +1164,32 @@ mod tests {
             &hdr,
             &cfg_at_ref2
         )));
+        // LowerLeft FragCoord.y height override distinguishes Fragment keys (and heights) while
+        // keeping Vertex and Compute stages invariant.
+        let cfg_ll_a = TranslateConfig {
+            lower_left_frag_coord_height_bits: Some(480.0_f32.to_bits()),
+            ..cfg_float
+        };
+        let cfg_ll_b = TranslateConfig {
+            lower_left_frag_coord_height_bits: Some(720.0_f32.to_bits()),
+            ..cfg_float
+        };
+        let k_ll_a =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ll_a);
+        let k_ll_b =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ll_b);
+        assert_ne!(k_ll_a, frag_float);
+        assert_ne!(k_ll_b, frag_float);
+        assert_ne!(k_ll_a, k_ll_b);
+        assert!(!all_frag_keys.contains(&k_ll_a));
+        assert_eq!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ll_a),
+            vert_float
+        );
+        assert_eq!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg_ll_a),
+            comp_default
+        );
     }
 
     #[test]

@@ -1389,18 +1389,29 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     else {
         return Ok(false);
     };
-    if b.config.color_output_types[0] != ColorOutputType::Float {
-        return Ok(false);
-    }
-    // `Never` and NaN `ref` always fail ordered comparisons (including `OpFOrdNotEqual` and
-    // depth-only shaders without RT0); emit unconditional `OpKill` without materializing NaN.
-    if at.func == AlphaTestFunc::Never || f32::from_bits(at.ref_bits).is_nan() {
+    // `Never` always discards regardless of RT0 format or presence.
+    if at.func == AlphaTestFunc::Never {
         push_op(&mut b.body, OP_KILL, &[]);
         return Ok(true);
     }
+    if b.config.color_output_types[0] != ColorOutputType::Float {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "alpha_test_non_float_rt0",
+        });
+    }
     let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
-        return Ok(false);
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "alpha_test_missing_rt0",
+        });
     };
+    // NaN `ref` always fails ordered comparisons (including `OpFOrdNotEqual`); emit
+    // unconditional `OpKill` without materializing NaN.
+    if f32::from_bits(at.ref_bits).is_nan() {
+        push_op(&mut b.body, OP_KILL, &[]);
+        return Ok(true);
+    }
     let cmp_op = match at.func {
         AlphaTestFunc::Less => OP_FORD_LESS_THAN,
         AlphaTestFunc::Equal => OP_FORD_EQUAL,
@@ -2176,6 +2187,15 @@ fn emit_block_inst(
                 let one_id = b.const_f32(1.0_f32.to_bits());
                 let inv_id = b.alloc_id();
                 push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
+                return Ok(Some(inv_id));
+            }
+            if b.stage == ShaderStage::Fragment
+                && attr == AttrId::Position(1)
+                && let Some(height_bits) = b.config.lower_left_frag_coord_height_bits
+            {
+                let height_id = b.const_f32(height_bits);
+                let inv_id = b.alloc_id();
+                push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, height_id, res_id]);
                 return Ok(Some(inv_id));
             }
             Ok(Some(res_id))
@@ -4215,5 +4235,190 @@ mod tests {
             let spv_b = emit_spirv_with_config(&non_frag, &DeviceCaps::default(), &cfg_on).unwrap();
             assert_eq!(spv_a, spv_b);
         }
+    }
+
+    #[test]
+    fn emit_spirv_alpha_test_fails_closed_without_float_rt0() {
+        use crate::{AlphaTestConfig, AlphaTestFunc};
+        // Depth-only Fragment shader (no OutputColor(0)).
+        let mut depth_only = IrProgram::new(ShaderStage::Fragment);
+        let b0 = depth_only.new_block();
+        let z = depth_only.emit(b0, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        let _ = depth_only.emit(
+            b0,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::FragDepth,
+                value: z,
+            },
+        );
+        let _ = depth_only.emit(b0, None, Inst::Return);
+        collect_resources(&mut depth_only, &mut IrPassBudget::new(64)).unwrap();
+
+        // Func not in {Always, Never} with missing RT0 MUST fail closed (D-W19-3).
+        let cfg_less = TranslateConfig {
+            alpha_test: Some(AlphaTestConfig {
+                func: AlphaTestFunc::Less,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            ..TranslateConfig::default()
+        };
+        assert_eq!(
+            emit_spirv_with_config(&depth_only, &DeviceCaps::default(), &cfg_less),
+            Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "alpha_test_missing_rt0",
+            })
+        );
+
+        // Func == Never still emits OpKill even without RT0 or with non-float RT0.
+        let mut cfg_never_uint = TranslateConfig {
+            alpha_test: Some(AlphaTestConfig {
+                func: AlphaTestFunc::Never,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            ..TranslateConfig::default()
+        };
+        cfg_never_uint.color_output_types[0] = ColorOutputType::Uint;
+        let spv_never =
+            emit_spirv_with_config(&depth_only, &DeviceCaps::default(), &cfg_never_uint).unwrap();
+        validate_spirv_structure(&spv_never).unwrap();
+        assert!(spv_insts(&spv_never).iter().any(|&(op, _)| op == OP_KILL));
+
+        // Fragment shader with RT0 present, but non-float ColorOutputType[0] MUST fail closed.
+        let mut color_fs = IrProgram::new(ShaderStage::Fragment);
+        let b1 = color_fs.new_block();
+        let one = color_fs.emit(b1, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        for c in 0..4u8 {
+            let _ = color_fs.emit(
+                b1,
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::ColorTarget(0, c),
+                    value: one,
+                },
+            );
+        }
+        let _ = color_fs.emit(b1, None, Inst::Return);
+        collect_resources(&mut color_fs, &mut IrPassBudget::new(64)).unwrap();
+
+        for bad_ty in [ColorOutputType::Uint, ColorOutputType::Sint] {
+            let mut cfg_bad = cfg_less;
+            cfg_bad.color_output_types[0] = bad_ty;
+            assert_eq!(
+                emit_spirv_with_config(&color_fs, &DeviceCaps::default(), &cfg_bad),
+                Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "alpha_test_non_float_rt0",
+                })
+            );
+        }
+
+        // Always remains a valid no-op even on non-float RT0.
+        let mut cfg_always_uint = TranslateConfig {
+            alpha_test: Some(AlphaTestConfig {
+                func: AlphaTestFunc::Always,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            ..TranslateConfig::default()
+        };
+        cfg_always_uint.color_output_types[0] = ColorOutputType::Uint;
+        let spv_always =
+            emit_spirv_with_config(&color_fs, &DeviceCaps::default(), &cfg_always_uint).unwrap();
+        validate_spirv_structure(&spv_always).unwrap();
+        assert!(!spv_insts(&spv_always).iter().any(|&(op, _)| op == OP_KILL));
+    }
+
+    #[test]
+    fn emit_spirv_lower_left_frag_coord_y_emits_fsub_from_height() {
+        let mut fs = IrProgram::new(ShaderStage::Fragment);
+        let b0 = fs.new_block();
+        let fx = fs.emit(
+            b0,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(0),
+            },
+        );
+        let fy = fs.emit(
+            b0,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(1),
+            },
+        );
+        let _ = fs.emit(
+            b0,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: fx,
+            },
+        );
+        let _ = fs.emit(
+            b0,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 1),
+                value: fy,
+            },
+        );
+        let _ = fs.emit(b0, None, Inst::Return);
+        collect_resources(&mut fs, &mut IrPassBudget::new(64)).unwrap();
+
+        let spv_off =
+            emit_spirv_with_config(&fs, &DeviceCaps::default(), &TranslateConfig::default())
+                .unwrap();
+        validate_spirv_structure(&spv_off).unwrap();
+        assert!(!spv_insts(&spv_off).iter().any(|&(op, _)| op == OP_FSUB));
+
+        let height_bits = 480.0_f32.to_bits();
+        let cfg_on = TranslateConfig {
+            lower_left_frag_coord_height_bits: Some(height_bits),
+            ..TranslateConfig::default()
+        };
+        let spv_on = emit_spirv_with_config(&fs, &DeviceCaps::default(), &cfg_on).unwrap();
+        validate_spirv_structure(&spv_on).unwrap();
+        let insts = spv_insts(&spv_on);
+        let height_const_id = insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_CONSTANT && ops.get(2) == Some(&height_bits)).then(|| ops[1])
+            })
+            .expect("height f32 constant must be emitted");
+        let fsub_count = insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_FSUB && ops.get(2) == Some(&height_const_id))
+            .count();
+        assert_eq!(
+            fsub_count, 1,
+            "only FragCoord.y (Position(1)) must emit height - y"
+        );
+
+        // Vertex shaders loading Position(1) are invariant to lower_left_frag_coord_height_bits.
+        let mut vs = IrProgram::new(ShaderStage::Vertex);
+        let vb = vs.new_block();
+        let vy = vs.emit(
+            vb,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 1),
+            },
+        );
+        let _ = vs.emit(
+            vb,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Position(1),
+                value: vy,
+            },
+        );
+        let _ = vs.emit(vb, None, Inst::Return);
+        collect_resources(&mut vs, &mut IrPassBudget::new(64)).unwrap();
+        assert_eq!(
+            emit_spirv_with_config(&vs, &DeviceCaps::default(), &TranslateConfig::default())
+                .unwrap(),
+            emit_spirv_with_config(&vs, &DeviceCaps::default(), &cfg_on).unwrap()
+        );
     }
 }

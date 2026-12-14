@@ -2835,7 +2835,7 @@ fn spirv_val_validates_w19_alpha_test_all_compare_ops() {
             assert_ne!(res.spirv, base.spirv);
         }
     }
-    // Integer RT0 ignores float alpha-test cleanly (no OpLoad type mismatch).
+    // D-W19-3: non-Always/Never alpha-test on integer RT0 fails closed explicitly.
     let mut cfg_uint = TranslateConfig {
         alpha_test: Some(viberden_shader::AlphaTestConfig {
             func: viberden_shader::AlphaTestFunc::Greater,
@@ -2844,8 +2844,37 @@ fn spirv_val_validates_w19_alpha_test_all_compare_ops() {
         ..TranslateConfig::default()
     };
     cfg_uint.color_output_types[0] = viberden_shader::ColorOutputType::Uint;
-    let res_uint = translate_maxwell_to_spirv(&fs_stream, &cfg_uint).unwrap();
-    assert_spirv_val_ok("w19_alpha_test_uint_rt_ignored", &res_uint.spirv);
+    assert_eq!(
+        translate_maxwell_to_spirv(&fs_stream, &cfg_uint),
+        Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "alpha_test_non_float_rt0",
+        })
+    );
+}
+
+#[test]
+fn spirv_val_validates_w20a_lower_left_frag_coord_y() {
+    // Fragment shader reading FragCoord.x/y (IPA 0x70, 0x74) -> RT0.xy.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let ipa_x = (0xE040u64 << 48) | (0x70u64 << 28) | PRED_PT | (255u64 << 8);
+    let ipa_y = (0xE040u64 << 48) | (0x74u64 << 28) | PRED_PT | (255u64 << 8) | 1;
+    let fs_stream = build_stream(
+        fs_hdr,
+        &[
+            ipa_x,
+            ipa_y,
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg = TranslateConfig {
+        lower_left_frag_coord_height_bits: Some(720.0_f32.to_bits()),
+        ..TranslateConfig::default()
+    };
+    let res = translate_maxwell_to_spirv(&fs_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w20a_lower_left_frag_coord_y", &res.spirv);
 }
 
 #[test]

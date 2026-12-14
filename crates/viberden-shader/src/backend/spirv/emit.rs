@@ -8,6 +8,7 @@ use crate::backend::spirv::emit_io::{
     emit_sysval_inst, emit_terminator_inst, emit_tex_inst, input_var_key, ir_writes_frag_depth,
     output_var_key,
 };
+use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
     BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX, BUILTIN_LOCAL_INVOCATION_ID,
     BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_SAMPLE_MASK,
@@ -15,11 +16,12 @@ use crate::backend::spirv::ops::{
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
     DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_LOCAL_SIZE,
     EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE,
-    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_FSUB, OP_FUNCTION,
-    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE,
-    OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER,
-    OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT,
-    STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
+    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
+    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
+    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
+    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION,
+    STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
+    encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -52,6 +54,7 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) stage: ShaderStage,
     pub(super) input_generic_imap: &'a BTreeMap<u8, PixelImap>,
     pub(super) config: &'a TranslateConfig,
+    pub(super) device_caps: DeviceCaps,
     pub(super) next_id: u32,
     pub(super) annotations: Vec<u32>,
     pub(super) types_consts_vars: Vec<u32>,
@@ -79,6 +82,12 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
     pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), u32>,
+    pub(super) ssbo_u32_types: Option<(u32, u32)>,
+    pub(super) ssbo_f32_types: Option<(u32, u32)>,
+    pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
+    pub(super) ssbo_f32_vars: BTreeMap<(u32, u32), u32>,
+    pub(super) local_mem_var: Option<(u32, u32)>,
+    pub(super) shared_mem_var: Option<(u32, u32)>,
 }
 
 impl<'a> SpirvBuilder<'a> {
@@ -86,11 +95,13 @@ impl<'a> SpirvBuilder<'a> {
         stage: ShaderStage,
         input_generic_imap: &'a BTreeMap<u8, PixelImap>,
         config: &'a TranslateConfig,
+        device_caps: DeviceCaps,
     ) -> Self {
         let mut b = Self {
             stage,
             input_generic_imap,
             config,
+            device_caps,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -118,6 +129,12 @@ impl<'a> SpirvBuilder<'a> {
             interface_order: Vec::new(),
             cbuf_vars: BTreeMap::new(),
             tex2d_vars: BTreeMap::new(),
+            ssbo_u32_types: None,
+            ssbo_f32_types: None,
+            ssbo_vars: BTreeMap::new(),
+            ssbo_f32_vars: BTreeMap::new(),
+            local_mem_var: None,
+            shared_mem_var: None,
         };
         b.glsl_ext_id = b.alloc_id();
         b.ty_void = b.alloc_id();
@@ -177,65 +194,74 @@ impl<'a> SpirvBuilder<'a> {
             OP_TYPE_POINTER,
             &[b.ty_ptr_uniform_u32, STORAGE_UNIFORM, b.ty_u32],
         );
+        b.preregister_hot_types();
+        b
+    }
+
+    fn preregister_hot_types(&mut self) {
         // Pre-register hot scalar/vec4/pointer types in the interner so later intern_type calls
         // reuse these exact IDs instead of emitting duplicate OpType* declarations (Wave 22-Prep D1).
-        b.types.insert(
-            SpvTypeKey::Int {
-                width: 32,
-                signed: false,
-            },
-            b.ty_u32,
-        );
-        b.types.insert(
-            SpvTypeKey::Vector {
-                elem: b.ty_f32,
-                count: 4,
-            },
-            b.ty_vec4_f32,
-        );
-        b.types.insert(
-            SpvTypeKey::Vector {
-                elem: b.ty_u32,
-                count: 4,
-            },
-            b.ty_vec4_u32,
-        );
-        b.types.insert(
-            SpvTypeKey::Pointer {
-                storage: STORAGE_INPUT,
-                pointee: b.ty_vec4_f32,
-            },
-            b.ty_ptr_in_vec4,
-        );
-        b.types.insert(
-            SpvTypeKey::Pointer {
-                storage: STORAGE_OUTPUT,
-                pointee: b.ty_vec4_f32,
-            },
-            b.ty_ptr_out_vec4,
-        );
-        b.types.insert(
-            SpvTypeKey::Pointer {
-                storage: STORAGE_INPUT,
-                pointee: b.ty_f32,
-            },
-            b.ty_ptr_in_f32,
-        );
-        b.types.insert(
-            SpvTypeKey::Pointer {
-                storage: STORAGE_OUTPUT,
-                pointee: b.ty_f32,
-            },
-            b.ty_ptr_out_f32,
-        );
-        b.types.insert(
-            SpvTypeKey::Pointer {
-                storage: STORAGE_UNIFORM,
-                pointee: b.ty_u32,
-            },
-            b.ty_ptr_uniform_u32,
-        );
-        b
+        let hot = [
+            (
+                SpvTypeKey::Int {
+                    width: 32,
+                    signed: false,
+                },
+                self.ty_u32,
+            ),
+            (
+                SpvTypeKey::Vector {
+                    elem: self.ty_f32,
+                    count: 4,
+                },
+                self.ty_vec4_f32,
+            ),
+            (
+                SpvTypeKey::Vector {
+                    elem: self.ty_u32,
+                    count: 4,
+                },
+                self.ty_vec4_u32,
+            ),
+            (
+                SpvTypeKey::Pointer {
+                    storage: STORAGE_INPUT,
+                    pointee: self.ty_vec4_f32,
+                },
+                self.ty_ptr_in_vec4,
+            ),
+            (
+                SpvTypeKey::Pointer {
+                    storage: STORAGE_OUTPUT,
+                    pointee: self.ty_vec4_f32,
+                },
+                self.ty_ptr_out_vec4,
+            ),
+            (
+                SpvTypeKey::Pointer {
+                    storage: STORAGE_INPUT,
+                    pointee: self.ty_f32,
+                },
+                self.ty_ptr_in_f32,
+            ),
+            (
+                SpvTypeKey::Pointer {
+                    storage: STORAGE_OUTPUT,
+                    pointee: self.ty_f32,
+                },
+                self.ty_ptr_out_f32,
+            ),
+            (
+                SpvTypeKey::Pointer {
+                    storage: STORAGE_UNIFORM,
+                    pointee: self.ty_u32,
+                },
+                self.ty_ptr_uniform_u32,
+            ),
+        ];
+        for (key, id) in hot {
+            self.types.insert(key, id);
+        }
     }
 
     pub(super) fn alloc_id(&mut self) -> u32 {
@@ -893,13 +919,17 @@ fn emit_block_inst(
             val_map,
         )?)),
         &Inst::LoadSysVal(sv) => Ok(Some(emit_sysval_inst(b, sv)?)),
-        _ => {
-            if let Some(id) = emit_tex_inst(b, inst, val_map)? {
-                Ok(Some(id))
-            } else {
-                emit_alu_inst(b, inst, val_map)
+        _ => match emit_mem_inst(b, inst, val_map)? {
+            MemEmitOutcome::HandledValue(id) => Ok(Some(id)),
+            MemEmitOutcome::HandledVoid => Ok(None),
+            MemEmitOutcome::NotMem => {
+                if let Some(id) = emit_tex_inst(b, inst, val_map)? {
+                    Ok(Some(id))
+                } else {
+                    emit_alu_inst(b, inst, val_map)
+                }
             }
-        }
+        },
     }
 }
 
@@ -936,6 +966,15 @@ fn assemble_spirv_module(
 ) -> Vec<u32> {
     let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
     b.capabilities.emit_into(&mut words);
+    if b.capabilities
+        .contains(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT)
+    {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_shader_atomic_float_add"),
+        );
+    }
 
     let mut ext_ops = vec![b.glsl_ext_id];
     ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
@@ -982,7 +1021,7 @@ fn assemble_spirv_module(
 /// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
 pub fn emit_spirv_with_config(
     program: &IrProgram,
-    _caps: &DeviceCaps,
+    caps: &DeviceCaps,
     config: &TranslateConfig,
 ) -> Result<Vec<u32>, ShaderError> {
     let exec_model: u32 = match program.stage {
@@ -992,7 +1031,12 @@ pub fn emit_spirv_with_config(
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
-    let mut b = SpirvBuilder::new(program.stage, &program.resources.input_generic_imap, config);
+    let mut b = SpirvBuilder::new(
+        program.stage,
+        &program.resources.input_generic_imap,
+        config,
+        *caps,
+    );
     let fixed_ps = if b.stage == ShaderStage::Vertex {
         b.config.fixed_state_point_size
     } else {
@@ -1038,6 +1082,20 @@ pub fn emit_spirv_with_config(
     }
     for tex in &program.resources.textures_2d {
         b.declare_tex2d(tex.binding, tex.cbuf_binding, tex.cbuf_byte_offset);
+    }
+    for ssbo in &program.resources.ssbos {
+        b.declare_ssbo(
+            ssbo.binding,
+            ssbo.cbuf_binding,
+            ssbo.cbuf_byte_offset,
+            ssbo.writable,
+        );
+    }
+    if program.resources.local_mem_words > 0 {
+        b.declare_local_mem(program.resources.local_mem_words);
+    }
+    if program.resources.shared_mem_words > 0 {
+        b.declare_shared_mem(program.resources.shared_mem_words);
     }
 
     if !program.locals.is_empty() && program.blocks.is_empty() {
@@ -3040,7 +3098,7 @@ mod tests {
     fn preregistered_hot_types_are_reused_by_intern_type() {
         let imap = BTreeMap::new();
         let cfg = TranslateConfig::default();
-        let mut b = SpirvBuilder::new(ShaderStage::Fragment, &imap, &cfg);
+        let mut b = SpirvBuilder::new(ShaderStage::Fragment, &imap, &cfg, DeviceCaps::default());
         let words_before = b.types_consts_vars.len();
         assert_eq!(
             b.intern_type(SpvTypeKey::Int {

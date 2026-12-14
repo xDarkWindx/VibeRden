@@ -3,6 +3,7 @@
 pub mod emit;
 mod emit_alu;
 mod emit_io;
+mod emit_mem;
 mod ops;
 mod types;
 pub mod validate;

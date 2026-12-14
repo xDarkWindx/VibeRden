@@ -8,8 +8,9 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use crate::backend::spirv::ops::{
-    CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, OP_CAPABILITY, OP_TYPE_IMAGE, OP_TYPE_INT,
-    OP_TYPE_POINTER, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+    CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, OP_CAPABILITY,
+    OP_TYPE_ARRAY, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
+    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
 };
 
 /// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
@@ -20,11 +21,13 @@ impl SpvCapabilities {
     pub(super) const SHADER: u64 = 1;
     pub(super) const GROUP_NON_UNIFORM: u64 = 1 << 1;
     pub(super) const IMAGE_QUERY: u64 = 1 << 2;
+    pub(super) const ATOMIC_FLOAT32_ADD_EXT: u64 = 1 << 3;
 
-    const ORDERED_CAPS: [(u64, u32); 3] = [
+    const ORDERED_CAPS: [(u64, u32); 4] = [
         (Self::SHADER, CAP_SHADER),
         (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
         (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
+        (Self::ATOMIC_FLOAT32_ADD_EXT, CAP_ATOMIC_FLOAT32_ADD_EXT),
     ];
 
     #[must_use]
@@ -59,6 +62,8 @@ pub(super) enum SpvTypeKey {
     StructPair { first: u32, second: u32 },
     Image2d { sampled_ty: u32 },
     SampledImage { image_ty: u32 },
+    Array { elem: u32, len_const: u32 },
+    RuntimeArray { elem: u32 },
 }
 
 /// Emits the SPIR-V `OpType*` instruction for `key` with result ID `id`.
@@ -82,6 +87,12 @@ pub(super) fn emit_type_op(key: SpvTypeKey, id: u32, out: &mut Vec<u32>) {
         }
         SpvTypeKey::SampledImage { image_ty } => {
             push_op(out, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
+        }
+        SpvTypeKey::Array { elem, len_const } => {
+            push_op(out, OP_TYPE_ARRAY, &[id, elem, len_const]);
+        }
+        SpvTypeKey::RuntimeArray { elem } => {
+            push_op(out, OP_TYPE_RUNTIME_ARRAY, &[id, elem]);
         }
     }
 }
@@ -114,6 +125,10 @@ impl<S: BuildHasher> SpvTypeInterner<S> {
     }
 
     pub(super) fn insert(&mut self, key: SpvTypeKey, id: u32) {
+        debug_assert!(
+            !self.index.contains_key(&key),
+            "duplicate SpvTypeKey inserted into SpvTypeInterner"
+        );
         self.arena.push((key, id));
         self.index.insert(key, id);
     }

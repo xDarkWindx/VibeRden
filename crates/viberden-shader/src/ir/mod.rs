@@ -86,6 +86,43 @@ pub enum CmpOp {
     Ge,
 }
 
+/// Global/shared atomic operation kind (`ATOM`, `RED`, `ATOMS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicOp {
+    IAdd,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    F32Add,
+}
+
+/// Memory barrier scope (`MEMBAR.CTA` vs `MEMBAR.GL`/`MEMBAR.SYS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarrierScope {
+    Workgroup,
+    Device,
+}
+
+/// Resolved SSBO binding summary (`Model (a)`, `docs/architecture.md` §8.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SsboBinding {
+    /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`ssbo_descriptor_binding(stage, slot)`).
+    pub binding: u32,
+    /// Guest Maxwell constant buffer bank holding the SSBO base address (`0..18`).
+    pub cbuf_binding: u32,
+    /// Byte offset of the base address within `cbuf_binding`.
+    pub cbuf_byte_offset: u32,
+    /// True when any instruction writes (`STG`/`ATOM`/`ATOMCAS`/`RED`) to this SSBO.
+    pub writable: bool,
+    /// Minimum byte range accessed above the base address (4-byte aligned, `>= 4`).
+    pub min_byte_range: u32,
+}
+
 /// Pure SSA IR instruction (Ampere superset).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inst {
@@ -278,6 +315,69 @@ pub enum Inst {
     },
     /// Function return (block terminator).
     Return,
+    /// Global SSBO 32-bit load (`LDG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
+    LoadGlobalU32 {
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        byte_offset: ValueId,
+    },
+    /// Global SSBO 32-bit store (`STG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
+    StoreGlobalU32 {
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        byte_offset: ValueId,
+        value: ValueId,
+    },
+    /// Global SSBO 32-bit atomic RMW (`ATOM` / `RED`, always side-effecting).
+    AtomicGlobalU32 {
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        byte_offset: ValueId,
+        op: AtomicOp,
+        value: ValueId,
+    },
+    /// Global SSBO 32-bit atomic compare-and-swap (`ATOM.CAS`).
+    AtomicGlobalCasU32 {
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        byte_offset: ValueId,
+        cmp: ValueId,
+        swap: ValueId,
+    },
+    /// Per-thread local memory 32-bit load (`LDL`).
+    LoadLocalMemU32 {
+        word_index: ValueId,
+    },
+    /// Per-thread local memory 32-bit store (`STL`).
+    StoreLocalMemU32 {
+        word_index: ValueId,
+        value: ValueId,
+    },
+    /// Workgroup shared memory 32-bit load (`LDS`).
+    LoadSharedU32 {
+        word_index: ValueId,
+    },
+    /// Workgroup shared memory 32-bit store (`STS`).
+    StoreSharedU32 {
+        word_index: ValueId,
+        value: ValueId,
+    },
+    /// Workgroup shared memory 32-bit atomic RMW (`ATOMS`).
+    AtomicSharedU32 {
+        word_index: ValueId,
+        op: AtomicOp,
+        value: ValueId,
+    },
+    /// Workgroup shared memory 32-bit atomic compare-and-swap (`ATOMS.CAS`).
+    AtomicSharedCasU32 {
+        word_index: ValueId,
+        cmp: ValueId,
+        swap: ValueId,
+    },
+    /// Workgroup execution + memory barrier (`BAR.SYNC` -> `OpControlBarrier`).
+    ControlBarrier,
+    /// Memory-only barrier (`MEMBAR` -> `OpMemoryBarrier`).
+    MemoryBarrier(BarrierScope),
 }
 
 impl Inst {
@@ -358,6 +458,13 @@ pub struct ResourceInfo {
     /// Bitmask of guest constant buffer banks (`0..18`) accessed via dynamic register offsets (`LDC`).
     pub dynamic_cbuf_mask: u32,
     pub textures_2d: Vec<Texture2dBinding>,
+    pub ssbos: Vec<SsboBinding>,
+    /// True when any instruction writes to an SSBO (`STG`/`ATOM`/`ATOMCAS`/`RED`).
+    pub uses_ssbo_writes: bool,
+    /// Per-thread local memory word count (`LDL`/`STL`), `0` when unused.
+    pub local_mem_words: u32,
+    /// Workgroup shared memory word count (`LDS`/`STS`/`ATOMS`), `0` when unused.
+    pub shared_mem_words: u32,
     pub input_attrs: Vec<AttrId>,
     pub output_attrs: Vec<AttrId>,
     /// Per-generic-slot interpolation mode for fragment shader inputs (`Location -> PixelImap`).

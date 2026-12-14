@@ -848,7 +848,7 @@ pub(super) fn ir_writes_frag_depth(program: &IrProgram) -> bool {
     })
 }
 
-/// Emits exact 24-bit UNORM quantization of an `f32` depth value `raw_z` (`D-Î”14-1` Â§2/Â§3.1),
+/// Emits exact 24-bit UNORM quantization of an `f32` depth value `raw_z` (`D-Δ14-1` §2/§3.1),
 /// guarding non-finite values bitwise and decorating all 4 FP ops with `NoContraction`.
 fn emit_quantize_unorm24_value(b: &mut SpirvBuilder<'_>, raw_z: u32) -> u32 {
     // Bitwise non-finite guard ((bits & 0x7FFF_FFFF) >= 0x7F80_0000 -> 0.0) stays immune to
@@ -948,7 +948,7 @@ fn emit_quantize_unorm24_value(b: &mut SpirvBuilder<'_>, raw_z: u32) -> u32 {
 }
 
 /// Must run strictly after all `StorageClass Function` `OpVariable` declarations in `blk_idx == 0`
-/// per SPIR-V Â§2.16.1.
+/// per SPIR-V §2.16.1.
 pub(super) fn emit_frag_depth_unorm24_prologue(
     b: &mut SpirvBuilder<'_>,
     frag_coord_var: u32,

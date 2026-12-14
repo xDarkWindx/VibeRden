@@ -1,0 +1,804 @@
+//! SPIR-V 1.3 emission for global (SSBO), local (`Private`), and shared (`Workgroup`) memory,
+//! atomic operations, and control/memory barriers (`docs/architecture.md` §8.3.1).
+
+use std::collections::BTreeMap;
+
+use crate::backend::spirv::emit::SpirvBuilder;
+use crate::backend::spirv::emit_alu::lookup_val;
+use crate::backend::spirv::ops::{
+    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET,
+    GLSL_UMIN, OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE,
+    OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN,
+    OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_CONTROL_BARRIER,
+    OP_DECORATE, OP_EXT_INST, OP_IADD, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER,
+    OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_VARIABLE, SCOPE_DEVICE,
+    SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE,
+    STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_WORKGROUP, push_op,
+};
+use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
+use crate::contract::{ShaderError, ShaderStage};
+use crate::ir::{AtomicOp, BarrierScope, Inst, ValueId};
+
+impl SpirvBuilder<'_> {
+    fn ensure_ssbo_u32_types(&mut self) -> (u32, u32) {
+        if let Some(pair) = self.ssbo_u32_types {
+            return pair;
+        }
+        let arr_ty = self.intern_type(SpvTypeKey::RuntimeArray { elem: self.ty_u32 });
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[arr_ty, DEC_ARRAY_STRIDE, 4],
+        );
+        let struct_ty = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_MEMBER_DECORATE,
+            &[struct_ty, 0, DEC_OFFSET, 0],
+        );
+        push_op(&mut self.annotations, OP_DECORATE, &[struct_ty, DEC_BLOCK]);
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_STRUCT,
+            &[struct_ty, arr_ty],
+        );
+        let ptr_struct = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_STORAGE_BUFFER,
+            pointee: struct_ty,
+        });
+        let ptr_elem = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_STORAGE_BUFFER,
+            pointee: self.ty_u32,
+        });
+        let pair = (ptr_struct, ptr_elem);
+        self.ssbo_u32_types = Some(pair);
+        pair
+    }
+
+    fn ensure_ssbo_f32_types(&mut self) -> (u32, u32) {
+        if let Some(pair) = self.ssbo_f32_types {
+            return pair;
+        }
+        let arr_ty = self.intern_type(SpvTypeKey::RuntimeArray { elem: self.ty_f32 });
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[arr_ty, DEC_ARRAY_STRIDE, 4],
+        );
+        let struct_ty = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_MEMBER_DECORATE,
+            &[struct_ty, 0, DEC_OFFSET, 0],
+        );
+        push_op(&mut self.annotations, OP_DECORATE, &[struct_ty, DEC_BLOCK]);
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_STRUCT,
+            &[struct_ty, arr_ty],
+        );
+        let ptr_struct = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_STORAGE_BUFFER,
+            pointee: struct_ty,
+        });
+        let ptr_elem = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_STORAGE_BUFFER,
+            pointee: self.ty_f32,
+        });
+        let pair = (ptr_struct, ptr_elem);
+        self.ssbo_f32_types = Some(pair);
+        pair
+    }
+
+    pub(super) fn declare_ssbo(
+        &mut self,
+        binding: u32,
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        writable: bool,
+    ) {
+        if self
+            .ssbo_vars
+            .contains_key(&(cbuf_binding, cbuf_byte_offset))
+        {
+            return;
+        }
+        let (ptr_struct, _) = self.ensure_ssbo_u32_types();
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, 0],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, binding],
+        );
+        if !writable {
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[var_id, DEC_NON_WRITABLE],
+            );
+        }
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
+        );
+        self.ssbo_vars
+            .insert((cbuf_binding, cbuf_byte_offset), (var_id, binding));
+    }
+
+    fn declare_ssbo_f32_alias(
+        &mut self,
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        binding: u32,
+    ) -> u32 {
+        if let Some(&var_id) = self.ssbo_f32_vars.get(&(cbuf_binding, cbuf_byte_offset)) {
+            return var_id;
+        }
+        let (ptr_struct, _) = self.ensure_ssbo_f32_types();
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, 0],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, binding],
+        );
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
+        );
+        self.ssbo_f32_vars
+            .insert((cbuf_binding, cbuf_byte_offset), var_id);
+        var_id
+    }
+
+    pub(super) fn declare_local_mem(&mut self, word_count: u32) {
+        if word_count == 0 || self.local_mem_var.is_some() {
+            return;
+        }
+        let len_id = self.const_u32(word_count);
+        let arr_ty = self.intern_type(SpvTypeKey::Array {
+            elem: self.ty_u32,
+            len_const: len_id,
+        });
+        let ptr_arr = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[ptr_arr, STORAGE_PRIVATE, arr_ty],
+        );
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_arr, var_id, STORAGE_PRIVATE],
+        );
+        self.local_mem_var = Some((var_id, word_count));
+    }
+
+    pub(super) fn declare_shared_mem(&mut self, word_count: u32) {
+        if word_count == 0 || self.shared_mem_var.is_some() {
+            return;
+        }
+        let len_id = self.const_u32(word_count);
+        let arr_ty = self.intern_type(SpvTypeKey::Array {
+            elem: self.ty_u32,
+            len_const: len_id,
+        });
+        let ptr_arr = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[ptr_arr, STORAGE_WORKGROUP, arr_ty],
+        );
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_arr, var_id, STORAGE_WORKGROUP],
+        );
+        self.shared_mem_var = Some((var_id, word_count));
+    }
+}
+
+/// Computes `word_idx = (byte_offset + (low_u32(cbuf_addr) & (align - 1))) >> 2` directly in the
+/// shader (`#239 [B1]`, consuming 0 bytes of push constants).
+fn emit_ssbo_word_index(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    cbuf_byte_offset: u32,
+    byte_offset_id: u32,
+) -> Result<u32, ShaderError> {
+    let (cbuf_var_id, _) =
+        b.cbuf_vars
+            .get(&cbuf_binding)
+            .copied()
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared cbuf binding for SSBO sub-alignment",
+            })?;
+    let zero_id = b.const_u32(0);
+    let vec_idx = b.const_u32(cbuf_byte_offset / 16);
+    let comp_idx = b.const_u32((cbuf_byte_offset % 16) / 4);
+    let cbuf_ptr = b.alloc_id();
+    let addr_lo = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[
+            b.ty_ptr_uniform_u32,
+            cbuf_ptr,
+            cbuf_var_id,
+            zero_id,
+            vec_idx,
+            comp_idx,
+        ],
+    );
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, addr_lo, cbuf_ptr]);
+
+    let align_mask = b
+        .device_caps
+        .effective_ssbo_offset_align()
+        .saturating_sub(1);
+    let mask_id = b.const_u32(align_mask);
+    let sub_off = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_BITWISE_AND,
+        &[b.ty_u32, sub_off, addr_lo, mask_id],
+    );
+    let eff_byte_off = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_IADD,
+        &[b.ty_u32, eff_byte_off, byte_offset_id, sub_off],
+    );
+    let shift_two = b.const_u32(2);
+    let word_idx = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, word_idx, eff_byte_off, shift_two],
+    );
+    Ok(word_idx)
+}
+
+fn emit_clamped_array_ptr(
+    b: &mut SpirvBuilder<'_>,
+    var_id: u32,
+    word_count: u32,
+    storage: u32,
+    word_index_id: u32,
+) -> u32 {
+    let max_idx = b.const_u32(word_count.saturating_sub(1));
+    let clamped = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            b.ty_u32,
+            clamped,
+            b.glsl_ext_id,
+            GLSL_UMIN,
+            word_index_id,
+            max_idx,
+        ],
+    );
+    let ptr_elem = b.intern_type(SpvTypeKey::Pointer {
+        storage,
+        pointee: b.ty_u32,
+    });
+    let elem_ptr = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[ptr_elem, elem_ptr, var_id, clamped],
+    );
+    elem_ptr
+}
+
+fn atomic_u32_opcode(op: AtomicOp) -> Option<u16> {
+    match op {
+        AtomicOp::IAdd => Some(OP_ATOMIC_IADD),
+        AtomicOp::UMin => Some(OP_ATOMIC_UMIN),
+        AtomicOp::UMax => Some(OP_ATOMIC_UMAX),
+        AtomicOp::SMin => Some(OP_ATOMIC_SMIN),
+        AtomicOp::SMax => Some(OP_ATOMIC_SMAX),
+        AtomicOp::And => Some(OP_ATOMIC_AND),
+        AtomicOp::Or => Some(OP_ATOMIC_OR),
+        AtomicOp::Xor => Some(OP_ATOMIC_XOR),
+        AtomicOp::Exchange => Some(OP_ATOMIC_EXCHANGE),
+        AtomicOp::F32Add => None,
+    }
+}
+
+fn emit_global_atomic_u32(
+    b: &mut SpirvBuilder<'_>,
+    cbuf_binding: u32,
+    cbuf_byte_offset: u32,
+    byte_offset_id: u32,
+    op: AtomicOp,
+    val_id: u32,
+) -> Result<u32, ShaderError> {
+    let &(ssbo_var, binding) =
+        b.ssbo_vars
+            .get(&(cbuf_binding, cbuf_byte_offset))
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared SSBO binding (run collect_resources first)",
+            })?;
+    let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, byte_offset_id)?;
+    let zero_id = b.const_u32(0);
+    let scope_id = b.const_u32(SCOPE_DEVICE);
+    let sem_id = b.const_u32(SEMANTICS_NONE);
+
+    if let Some(spv_op) = atomic_u32_opcode(op) {
+        let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+        let elem_ptr = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+        );
+        let res = b.alloc_id();
+        push_op(
+            &mut b.body,
+            spv_op,
+            &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
+        );
+        return Ok(res);
+    }
+
+    // AtomicOp::F32Add requires VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd.
+    if !b.device_caps.supports_buffer_f32_atomic_add {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "SSBO atomic F32 add requires shaderBufferFloat32AtomicAdd",
+        });
+    }
+    b.capabilities
+        .enable(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT);
+    let f32_var = b.declare_ssbo_f32_alias(cbuf_binding, cbuf_byte_offset, binding);
+    let (_, ptr_elem_f32) = b.ensure_ssbo_f32_types();
+    let elem_ptr = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[ptr_elem_f32, elem_ptr, f32_var, zero_id, word_idx],
+    );
+    let val_f32 = b.alloc_id();
+    push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, val_f32, val_id]);
+    let res_f32 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ATOMIC_FADD_EXT,
+        &[b.ty_f32, res_f32, elem_ptr, scope_id, sem_id, val_f32],
+    );
+    let bits_u32 = b.alloc_id();
+    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bits_u32, res_f32]);
+    Ok(bits_u32)
+}
+
+/// Dispatch outcome for [`emit_mem_inst`].
+pub(super) enum MemEmitOutcome {
+    NotMem,
+    HandledVoid,
+    HandledValue(u32),
+}
+
+fn emit_global_mem_inst(
+    b: &mut SpirvBuilder<'_>,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    match *inst {
+        Inst::LoadGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+        } => {
+            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
+                ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "undeclared SSBO binding (run collect_resources first)",
+                },
+            )?;
+            let off_id = lookup_val(byte_offset, val_map)?;
+            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
+            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+            let zero_id = b.const_u32(0);
+            let elem_ptr = b.alloc_id();
+            let res = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+            );
+            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::StoreGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            value,
+        } => {
+            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
+                ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "undeclared SSBO binding (run collect_resources first)",
+                },
+            )?;
+            let off_id = lookup_val(byte_offset, val_map)?;
+            let val_id = lookup_val(value, val_map)?;
+            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
+            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+            let zero_id = b.const_u32(0);
+            let elem_ptr = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+            );
+            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::AtomicGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            op,
+            value,
+        } => {
+            let off_id = lookup_val(byte_offset, val_map)?;
+            let val_id = lookup_val(value, val_map)?;
+            let res =
+                emit_global_atomic_u32(b, cbuf_binding, cbuf_byte_offset, off_id, op, val_id)?;
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::AtomicGlobalCasU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            cmp,
+            swap,
+        } => {
+            let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
+                ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "undeclared SSBO binding (run collect_resources first)",
+                },
+            )?;
+            let off_id = lookup_val(byte_offset, val_map)?;
+            let cmp_id = lookup_val(cmp, val_map)?;
+            let val_id = lookup_val(swap, val_map)?;
+            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
+            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+            let zero_id = b.const_u32(0);
+            let elem_ptr = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+            );
+            let scope_id = b.const_u32(SCOPE_DEVICE);
+            let sem_id = b.const_u32(SEMANTICS_NONE);
+            let res = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ATOMIC_COMPARE_EXCHANGE,
+                &[
+                    b.ty_u32, res, elem_ptr, scope_id, sem_id, sem_id, val_id, cmp_id,
+                ],
+            );
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        _ => Ok(MemEmitOutcome::NotMem),
+    }
+}
+
+fn shared_mem_elem_ptr(
+    b: &mut SpirvBuilder<'_>,
+    word_index: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+    stage_err: &'static str,
+) -> Result<u32, ShaderError> {
+    if b.stage != ShaderStage::Compute {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: stage_err,
+        });
+    }
+    let (arr_var, word_count) = b.shared_mem_var.ok_or(ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "undeclared shared memory array (run collect_resources first)",
+    })?;
+    let idx_id = lookup_val(word_index, val_map)?;
+    Ok(emit_clamped_array_ptr(
+        b,
+        arr_var,
+        word_count,
+        STORAGE_WORKGROUP,
+        idx_id,
+    ))
+}
+
+fn emit_local_shared_barrier_inst(
+    b: &mut SpirvBuilder<'_>,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    match *inst {
+        Inst::LoadLocalMemU32 { word_index } => {
+            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared local memory array (run collect_resources first)",
+            })?;
+            let idx_id = lookup_val(word_index, val_map)?;
+            let elem_ptr = emit_clamped_array_ptr(b, arr_var, word_count, STORAGE_PRIVATE, idx_id);
+            let res = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::StoreLocalMemU32 { word_index, value } => {
+            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared local memory array (run collect_resources first)",
+            })?;
+            let idx_id = lookup_val(word_index, val_map)?;
+            let val_id = lookup_val(value, val_map)?;
+            let elem_ptr = emit_clamped_array_ptr(b, arr_var, word_count, STORAGE_PRIVATE, idx_id);
+            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::LoadSharedU32 { word_index } => {
+            let elem_ptr = shared_mem_elem_ptr(
+                b,
+                word_index,
+                val_map,
+                "shared memory load outside Compute stage",
+            )?;
+            let res = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::StoreSharedU32 { word_index, value } => {
+            let elem_ptr = shared_mem_elem_ptr(
+                b,
+                word_index,
+                val_map,
+                "shared memory store outside Compute stage",
+            )?;
+            let val_id = lookup_val(value, val_map)?;
+            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::AtomicSharedU32 {
+            word_index,
+            op,
+            value,
+        } => {
+            let elem_ptr = shared_mem_elem_ptr(
+                b,
+                word_index,
+                val_map,
+                "shared memory atomic outside Compute stage",
+            )?;
+            let Some(spv_op) = atomic_u32_opcode(op) else {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "shared memory F32 atomic add",
+                });
+            };
+            let val_id = lookup_val(value, val_map)?;
+            let scope_id = b.const_u32(SCOPE_WORKGROUP);
+            let sem_id = b.const_u32(SEMANTICS_NONE);
+            let res = b.alloc_id();
+            push_op(
+                &mut b.body,
+                spv_op,
+                &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
+            );
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::AtomicSharedCasU32 {
+            word_index,
+            cmp,
+            swap,
+        } => {
+            let elem_ptr = shared_mem_elem_ptr(
+                b,
+                word_index,
+                val_map,
+                "shared memory atomic CAS outside Compute stage",
+            )?;
+            let cmp_id = lookup_val(cmp, val_map)?;
+            let swap_id = lookup_val(swap, val_map)?;
+            let scope_id = b.const_u32(SCOPE_WORKGROUP);
+            let sem_id = b.const_u32(SEMANTICS_NONE);
+            let res = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ATOMIC_COMPARE_EXCHANGE,
+                &[
+                    b.ty_u32, res, elem_ptr, scope_id, sem_id, sem_id, swap_id, cmp_id,
+                ],
+            );
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::ControlBarrier => {
+            if b.stage != ShaderStage::Compute {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "control barrier outside Compute stage",
+                });
+            }
+            let exec_scope = b.const_u32(SCOPE_WORKGROUP);
+            let mem_scope = b.const_u32(SCOPE_WORKGROUP);
+            let sem = b.const_u32(SEMANTICS_ACQ_REL_WORKGROUP);
+            push_op(
+                &mut b.body,
+                OP_CONTROL_BARRIER,
+                &[exec_scope, mem_scope, sem],
+            );
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::MemoryBarrier(scope) => {
+            let (spv_scope, spv_sem) = match scope {
+                BarrierScope::Workgroup => (SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_WORKGROUP),
+                BarrierScope::Device => (SCOPE_DEVICE, SEMANTICS_ACQ_REL_ALL),
+            };
+            let scope_id = b.const_u32(spv_scope);
+            let sem_id = b.const_u32(spv_sem);
+            push_op(&mut b.body, OP_MEMORY_BARRIER, &[scope_id, sem_id]);
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        _ => Ok(MemEmitOutcome::NotMem),
+    }
+}
+
+/// Emits SPIR-V for global/local/shared memory, atomic, and barrier IR instructions.
+pub(super) fn emit_mem_inst(
+    b: &mut SpirvBuilder<'_>,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    match emit_global_mem_inst(b, inst, val_map)? {
+        MemEmitOutcome::NotMem => emit_local_shared_barrier_inst(b, inst, val_map),
+        handled => Ok(handled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::spirv::emit::emit_spirv_with_config;
+    use crate::backend::spirv::validate::validate_spirv_structure;
+    use crate::contract::{DeviceCaps, TranslateConfig};
+    use crate::header::MaxwellHeader;
+    use crate::ir::{IrPassBudget, IrProgram, IrType, collect_resources};
+    use crate::translate_maxwell_parts;
+
+    fn pack_words(words: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in words.chunks(3) {
+            out.extend_from_slice(&0u64.to_le_bytes());
+            for &w in chunk {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            for _ in chunk.len()..3 {
+                out.extend_from_slice(&0x50B0_0000_0007_0F00u64.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn emit_mem_global_atomics_f32_gate_and_sub_alignment_mask() {
+        let pred_pt: u64 = 7 << 16;
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | pred_pt | (0x10u64 << 20) | (255u64 << 8);
+        let mov_r2_1 = (0x0100u64 << 48) | pred_pt | (0xFu64 << 12) | (1u64 << 20) | 2;
+        let red_0 = 0xEBF9_0000_0007_0002u64;
+        let red_4 = 0xEBF9_0000_4007_0002u64;
+        let ldg_r3 = (0xEED0u64 << 48) | (4u64 << 48) | pred_pt | (8u64 << 20) | 3;
+        let stg_r3 = (0xEED8u64 << 48) | (4u64 << 48) | pred_pt | (12u64 << 20) | 3;
+        let atom_cas =
+            (0xEEF0u64 << 48) | (1u64 << 48) | pred_pt | (16u64 << 28) | (2u64 << 20) | 5;
+        let exit = (0xE300u64 << 48) | pred_pt | 0x0F;
+        let code = pack_words(&[
+            ldc64_r0, mov_r2_1, red_0, red_4, ldg_r3, stg_r3, atom_cas, exit,
+        ]);
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+
+        let mut cfg16 = TranslateConfig::default();
+        cfg16.device_caps.min_storage_buffer_offset_align = 16;
+        let res16 = translate_maxwell_parts(&hdr, &code, &cfg16).unwrap();
+        assert!(res16.resources.uses_ssbo_writes);
+        assert_eq!(res16.resources.ssbos.len(), 1);
+        assert!(res16.spirv.contains(&15)); // align_mask = 16 - 1
+
+        let mut cfg256 = TranslateConfig::default();
+        cfg256.device_caps.min_storage_buffer_offset_align = 256;
+        let res256 = translate_maxwell_parts(&hdr, &code, &cfg256).unwrap();
+        assert_ne!(res16.cache_key, res256.cache_key);
+        assert_ne!(res16.spirv, res256.spirv);
+        assert!(res256.spirv.contains(&255)); // align_mask = 256 - 1
+
+        // F32 atomic add gate: fails closed without cap, succeeds with cap + extension.
+        let red_f32 = (0xEBF8u64 << 48) | (1u64 << 48) | (3u64 << 20) | pred_pt | 2;
+        let f32_code = pack_words(&[ldc64_r0, mov_r2_1, red_f32, exit]);
+        assert!(matches!(
+            translate_maxwell_parts(&hdr, &f32_code, &cfg16),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        let mut cfg_f32 = cfg16;
+        cfg_f32.device_caps.supports_buffer_f32_atomic_add = true;
+        let f32_res = translate_maxwell_parts(&hdr, &f32_code, &cfg_f32).unwrap();
+        assert!(validate_spirv_structure(&f32_res.spirv).is_ok());
+    }
+
+    #[test]
+    fn emit_mem_local_shared_barriers_and_stage_guards() {
+        let pred_pt: u64 = 7 << 16;
+        let mov_r2 = (0x0100u64 << 48) | pred_pt | (0xFu64 << 12) | (42u64 << 20) | 2;
+        let stl = (0xEF50u64 << 48) | (4u64 << 48) | pred_pt | (4u64 << 20) | (255u64 << 8) | 2;
+        let ldl = (0xEF40u64 << 48) | (4u64 << 48) | pred_pt | (4u64 << 20) | (255u64 << 8);
+        let shared_st = (0xEF58u64 << 48) | (4u64 << 48) | pred_pt | (255u64 << 8) | 2;
+        let shared_ld = (0xEF48u64 << 48) | (4u64 << 48) | pred_pt | (255u64 << 8) | 3;
+        let atoms_add =
+            (0xEC00u64 << 48) | pred_pt | (1u64 << 30) | (2u64 << 20) | (255u64 << 8) | 4;
+        let atoms_cas = (0xEE00u64 << 48)
+            | pred_pt
+            | (1u64 << 30)
+            | (4u64 << 20)
+            | (2u64 << 39)
+            | (255u64 << 8)
+            | 5;
+        let bar_sync = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | pred_pt;
+        let membar_cta = (0xEF98u64 << 48) | pred_pt;
+        let membar_gl = (0xEF98u64 << 48) | pred_pt | (1u64 << 8);
+        let exit = (0xE300u64 << 48) | pred_pt | 0x0F;
+
+        let comp_hdr = MaxwellHeader {
+            stage: ShaderStage::Compute,
+            ..MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap()
+        };
+        let comp_code = pack_words(&[
+            mov_r2, stl, ldl, shared_st, bar_sync, membar_cta, shared_ld, atoms_add, atoms_cas,
+            membar_gl, exit,
+        ]);
+        let cfg = TranslateConfig::default();
+        let res = translate_maxwell_parts(&comp_hdr, &comp_code, &cfg).unwrap();
+        assert!(res.resources.local_mem_words > 0);
+        assert!(res.resources.shared_mem_words > 0);
+        assert!(validate_spirv_structure(&res.spirv).is_ok());
+
+        // Shared memory / ControlBarrier outside Compute must fail closed in emitter too.
+        let mut bad_prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = bad_prog.new_block();
+        let idx = bad_prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let _ = bad_prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: idx },
+        );
+        bad_prog.emit(blk, None, Inst::Return);
+        let mut budget = IrPassBudget::new(1024);
+        collect_resources(&mut bad_prog, &mut budget).unwrap();
+        assert!(matches!(
+            emit_spirv_with_config(&bad_prog, &DeviceCaps::default(), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+}

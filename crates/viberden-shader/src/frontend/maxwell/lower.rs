@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
+use crate::contract::{
+    DeviceCaps, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
+};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
-use crate::frontend::maxwell::decode::{
-    MaxwellOpcode, MaxwellPredicate, decode_global_atom, decode_instruction, decode_ldg, decode_stg,
-};
+use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::MaxwellHeader;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{BlockId, CbufBinding, CmpOp, Inst, IrProgram, IrType, LocalId, ValueId};
@@ -68,6 +68,7 @@ struct PendingJoin {
 
 pub(super) struct LowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
+    pub(super) device_caps: DeviceCaps,
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     zero_u32: ValueId,
@@ -86,13 +87,14 @@ pub(super) struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
-    fn new(header: &'a MaxwellHeader, ir_visit_budget: u32) -> Self {
+    fn new(header: &'a MaxwellHeader, ir_visit_budget: u32, device_caps: DeviceCaps) -> Self {
         let mut program = IrProgram::new(header.stage);
         let entry = program.new_block();
         let zero_u32 = program.emit(entry, Some(IrType::U32), Inst::ConstU32(0));
         let false_u1 = program.emit(entry, Some(IrType::U1), Inst::ConstBool(false));
         Self {
             header,
+            device_caps,
             program,
             cur_block: entry,
             zero_u32,
@@ -111,11 +113,16 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn new_for_cfg(header: &'a MaxwellHeader, ir_visit_budget: u32) -> Self {
+    pub(super) fn new_for_cfg(
+        header: &'a MaxwellHeader,
+        ir_visit_budget: u32,
+        device_caps: DeviceCaps,
+    ) -> Self {
         let mut program = IrProgram::new(header.stage);
         let entry = program.new_block();
         Self {
             header,
+            device_caps,
             program,
             cur_block: entry,
             zero_u32: ValueId(0),
@@ -771,26 +778,21 @@ impl LowerCtx<'_> {
             MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
             MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
             MaxwellOpcode::TxqB => self.lower_txq(raw, true, guard, off),
-            MaxwellOpcode::Ldg => {
-                let _ = decode_ldg(raw);
-                Err(ShaderError::UnsupportedFeature {
-                    offset: off,
-                    detail: "LDG global memory load not supported yet",
-                })
-            }
-            MaxwellOpcode::Stg => {
-                let _ = decode_stg(raw, off)?;
-                Err(ShaderError::UnsupportedFeature {
-                    offset: off,
-                    detail: "STG global memory store not supported yet",
-                })
-            }
+            MaxwellOpcode::Ldg => self.lower_ldg(raw, guard, off),
+            MaxwellOpcode::Stg => self.lower_stg(raw, guard, off),
             MaxwellOpcode::Atom | MaxwellOpcode::AtomCas | MaxwellOpcode::Red => {
-                let _ = decode_global_atom(opcode, raw, off)?;
-                Err(ShaderError::UnsupportedFeature {
-                    offset: off,
-                    detail: "global atomic (ATOM/RED) not supported yet",
-                })
+                self.lower_global_atom(opcode, raw, guard, off)
+            }
+            MaxwellOpcode::Ldl => self.lower_ldl_or_lds(raw, false, guard, off),
+            MaxwellOpcode::Lds => self.lower_ldl_or_lds(raw, true, guard, off),
+            MaxwellOpcode::Stl => self.lower_stl_or_sts(raw, false, guard, off),
+            MaxwellOpcode::Sts => self.lower_stl_or_sts(raw, true, guard, off),
+            MaxwellOpcode::Atoms => self.lower_atoms(false, raw, guard, off),
+            MaxwellOpcode::AtomsCas => self.lower_atoms(true, raw, guard, off),
+            MaxwellOpcode::Bar => self.lower_bar(raw, guard, off),
+            MaxwellOpcode::Membar => {
+                self.lower_membar(raw, guard);
+                Ok(())
             }
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
@@ -851,7 +853,7 @@ pub fn lower_maxwell(
     if cfg::needs_general_cfg(&words) {
         return cfg::lower_maxwell_general_cfg(header, &words, config);
     }
-    let mut ctx = LowerCtx::new(header, config.ir_visit_budget);
+    let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`

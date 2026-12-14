@@ -18,22 +18,24 @@ pub use backend::spirv::{
     validate_spirv_structure,
 };
 pub use contract::{
-    AlphaTestConfig, AlphaTestFunc, BindingClass, BindingPlan, BindingPlanEntry,
-    COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
-    MAX_PUSH_CONSTANT_BYTES, MAX_SSBOS_PER_STAGE, MAX_STORAGE_IMAGES_PER_STAGE,
-    MAX_TEXTURES_PER_STAGE, MAX_UBOS_PER_STAGE, PUSH_CONSTANT_ABI_VERSION, PushConstantField,
-    ResourceAccess, SSBO_BINDING_BASE, STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE,
-    ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION,
-    TranslateConfig, TranslateResult, TranslateStats, UBO_BINDING_BASE, ViewportSwizzle,
-    build_binding_plan, cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types,
-    resolve_descriptor_binding, ssbo_descriptor_binding, stage_binding_base,
-    storage_image_descriptor_binding, texture_2d_descriptor_binding, validate_push_constant_layout,
+    AlphaTestConfig, AlphaTestFunc, BINDING_PLAN_VERSION, BindingClass, BindingPlan,
+    BindingPlanEntry, COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType, DeviceCaps,
+    MAX_COLOR_OUTPUT_TARGETS, MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,
+    MAX_STORAGE_IMAGES_PER_STAGE, MAX_TEXTURES_PER_STAGE, MAX_UBOS_PER_STAGE,
+    PUSH_CONSTANT_ABI_VERSION, PushConstantField, ResourceAccess, SSBO_BINDING_BASE,
+    STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE, ShaderCacheKey, ShaderError, ShaderStage,
+    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig, TranslateResult,
+    TranslateStats, UBO_BINDING_BASE, ViewportSwizzle, build_binding_plan, cbuf_descriptor_binding,
+    hash_spirv_words, pack_color_output_types, resolve_descriptor_binding, ssbo_descriptor_binding,
+    stage_binding_base, storage_image_descriptor_binding, texture_2d_descriptor_binding,
+    validate_push_constant_layout,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{
-    AttrId, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst, InstNode, IrPassBudget,
-    IrPassWatchdog, IrProgram, IrType, LocalId, LocalVar, MemoCache, ResourceInfo, SysVal,
-    TEXTURE_2D_BINDING_BASE, Texture2dBinding, ValueId, WatchdogReport,
+    AtomicOp, AttrId, BarrierScope, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst,
+    InstNode, IrPassBudget, IrPassWatchdog, IrProgram, IrType, LocalId, LocalVar, MemoCache,
+    ResourceInfo, SsboBinding, SysVal, TEXTURE_2D_BINDING_BASE, Texture2dBinding, ValueId,
+    WatchdogReport,
 };
 
 use std::time::Instant;

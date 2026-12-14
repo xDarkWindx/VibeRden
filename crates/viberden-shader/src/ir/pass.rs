@@ -6,8 +6,8 @@ use crate::contract::{
     BindingClass, ShaderCacheKey, ShaderError, cbuf_descriptor_binding, resolve_descriptor_binding,
 };
 use crate::ir::{
-    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SysVal, Texture2dBinding,
-    ValueId,
+    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SsboBinding, SysVal,
+    Texture2dBinding, ValueId,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -124,6 +124,10 @@ pub fn collect_resources(
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dynamic_cbuf_mask: u32 = 0;
     let mut tex_keys: BTreeSet<(Option<u32>, u32)> = BTreeSet::new();
+    // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
+    let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
+    let mut uses_local_mem = false;
+    let mut uses_shared_mem = false;
     let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut sys_vals: BTreeSet<SysVal> = BTreeSet::new();
@@ -185,11 +189,92 @@ pub fn collect_resources(
                 Inst::Discard => {
                     uses_discard = true;
                 }
+                Inst::LoadGlobalU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                } => {
+                    let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
+                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset);
+                    let min_range = static_ssbo_min_range(program, byte_offset);
+                    let entry = ssbo_map
+                        .entry((cbuf_binding, cbuf_byte_offset))
+                        .or_insert((false, 4));
+                    entry.1 = entry.1.max(min_range);
+                }
+                Inst::StoreGlobalU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                }
+                | Inst::AtomicGlobalU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                }
+                | Inst::AtomicGlobalCasU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                } => {
+                    let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
+                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset);
+                    let min_range = static_ssbo_min_range(program, byte_offset);
+                    let entry = ssbo_map
+                        .entry((cbuf_binding, cbuf_byte_offset))
+                        .or_insert((true, 4));
+                    entry.0 = true;
+                    entry.1 = entry.1.max(min_range);
+                }
+                Inst::LoadLocalMemU32 { .. } | Inst::StoreLocalMemU32 { .. } => {
+                    uses_local_mem = true;
+                }
+                Inst::LoadSharedU32 { .. }
+                | Inst::StoreSharedU32 { .. }
+                | Inst::AtomicSharedU32 { .. }
+                | Inst::AtomicSharedCasU32 { .. } => {
+                    uses_shared_mem = true;
+                }
                 _ => {}
             }
         }
     }
 
+    finalize_collected_resources(
+        program,
+        cbuf_max,
+        dynamic_cbuf_mask,
+        tex_keys,
+        ssbo_map,
+        uses_local_mem,
+        uses_shared_mem,
+        inputs,
+        outputs,
+        sys_vals,
+        uses_discard,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper splitting resource finalization from IR walk"
+)]
+fn finalize_collected_resources(
+    program: &mut IrProgram,
+    cbuf_max: BTreeMap<u32, u32>,
+    dynamic_cbuf_mask: u32,
+    tex_keys: BTreeSet<(Option<u32>, u32)>,
+    ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
+    uses_local_mem: bool,
+    uses_shared_mem: bool,
+    inputs: BTreeSet<AttrId>,
+    outputs: BTreeSet<AttrId>,
+    sys_vals: BTreeSet<SysVal>,
+    uses_discard: bool,
+) -> Result<(), ShaderError> {
     let mut cbufs = Vec::with_capacity(cbuf_max.len());
     for (binding, max_byte_offset) in cbuf_max {
         let descriptor_binding =
@@ -214,11 +299,44 @@ pub fn collect_resources(
         });
     }
     program.resources.textures_2d = textures_2d;
+    let mut ssbos = Vec::with_capacity(ssbo_map.len());
+    let mut uses_ssbo_writes = false;
+    for (idx, ((cbuf_binding, cbuf_byte_offset), (writable, min_byte_range))) in
+        ssbo_map.into_iter().enumerate()
+    {
+        let slot = u32::try_from(idx).unwrap_or(u32::MAX);
+        let binding = resolve_descriptor_binding(program.stage, BindingClass::Ssbo, slot)?;
+        if writable {
+            uses_ssbo_writes = true;
+        }
+        ssbos.push(SsboBinding {
+            binding,
+            cbuf_binding,
+            cbuf_byte_offset,
+            writable,
+            min_byte_range,
+        });
+    }
+    program.resources.ssbos = ssbos;
+    program.resources.uses_ssbo_writes = uses_ssbo_writes;
+    if uses_local_mem && program.resources.local_mem_words == 0 {
+        program.resources.local_mem_words = 256;
+    }
+    if uses_shared_mem && program.resources.shared_mem_words == 0 {
+        program.resources.shared_mem_words = 256;
+    }
     program.resources.input_attrs = inputs.into_iter().collect();
     program.resources.output_attrs = outputs.into_iter().collect();
     program.resources.sys_vals = sys_vals.into_iter().collect();
     program.resources.uses_discard = uses_discard;
     Ok(())
+}
+
+fn static_ssbo_min_range(program: &IrProgram, byte_offset: ValueId) -> u32 {
+    match program.get_inst(byte_offset).map(|n| &n.inst) {
+        Some(Inst::ConstU32(off)) => off.saturating_add(4),
+        _ => 4,
+    }
 }
 
 struct TraceFrame {

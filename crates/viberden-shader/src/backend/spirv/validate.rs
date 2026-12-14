@@ -26,6 +26,7 @@ const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
@@ -55,6 +56,17 @@ const OP_BITFIELD_S_EXTRACT: u16 = 202;
 const OP_BITFIELD_U_EXTRACT: u16 = 203;
 const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_SMIN: u16 = 236;
+const OP_ATOMIC_UMIN: u16 = 237;
+const OP_ATOMIC_SMAX: u16 = 238;
+const OP_ATOMIC_UMAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+const OP_ATOMIC_FADD_EXT: u16 = 6035;
 const OP_EXT_INST: u16 = 12;
 const OP_PHI: u16 = 245;
 const OP_LABEL: u16 = 248;
@@ -76,6 +88,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_TYPE_IMAGE
         | OP_TYPE_SAMPLED_IMAGE
         | OP_TYPE_ARRAY
+        | OP_TYPE_RUNTIME_ARRAY
         | OP_TYPE_STRUCT
         | OP_TYPE_POINTER
         | OP_TYPE_FUNCTION
@@ -107,7 +120,18 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_BITFIELD_S_EXTRACT
         | OP_BITFIELD_U_EXTRACT
         | OP_BIT_REVERSE
-        | OP_BIT_COUNT => Some(2),
+        | OP_BIT_COUNT
+        | OP_ATOMIC_EXCHANGE
+        | OP_ATOMIC_COMPARE_EXCHANGE
+        | OP_ATOMIC_IADD
+        | OP_ATOMIC_SMIN
+        | OP_ATOMIC_UMIN
+        | OP_ATOMIC_SMAX
+        | OP_ATOMIC_UMAX
+        | OP_ATOMIC_AND
+        | OP_ATOMIC_OR
+        | OP_ATOMIC_XOR
+        | OP_ATOMIC_FADD_EXT => Some(2),
         _ => None,
     }
 }

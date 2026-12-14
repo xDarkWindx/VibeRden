@@ -3146,3 +3146,190 @@ fn spirv_val_validates_d14_1_omap_depth_with_quantize_frag_depth_unorm24() {
     assert_eq!(no_contraction_decs, 4);
     assert_eq!(round_even_ops, 1);
 }
+
+#[test]
+fn spirv_val_validates_w22b_amberlith_stencil_red_and_global_mem_atomics() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // LDC.64 R0, c[0x0][0x10]: op=0xEF90, sz=5 (U64 -> bits [50:48]), bank=0, off=0x10, src=RZ(255), dst=R0.
+    let ldc64_r0_c0_10 =
+        (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
+    // Exact amberlith stencil opcodes:
+    //   0xebf9000000070002 = @PT RED.E.ADD.U32 [R0], R2
+    //   0xebf9000040070002 = @PT RED.E.ADD.U32 [R0 + 0x4], R2
+    let red_0 = 0xEBF9_0000_0007_0002u64;
+    let red_4 = 0xEBF9_0000_4007_0002u64;
+    let stream_red = build_stream(
+        fs_hdr,
+        &[
+            ldc64_r0_c0_10,
+            enc_mov32i(2, 1),
+            red_0,
+            red_4,
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg = TranslateConfig::default();
+    let res = translate_maxwell_to_spirv(&stream_red, &cfg).unwrap();
+    assert_spirv_val_ok("w22b_amberlith_stencil_red", &res.spirv);
+    assert!(res.resources.uses_ssbo_writes);
+    assert_eq!(res.resources.ssbos.len(), 1);
+    assert_eq!(res.resources.ssbos[0].cbuf_binding, 0);
+    assert_eq!(res.resources.ssbos[0].cbuf_byte_offset, 0x10);
+    assert!(res.resources.ssbos[0].writable);
+    assert_eq!(
+        res.resources.ssbos[0].binding,
+        viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0)
+    );
+
+    // Predicated RED + LDG + STG + ATOM (all U32/S32 ops) + ATOM.CAS + dynamic offset + sub-align 256.
+    let ldg_r3_r0_8 = (0xEED0u64 << 48) | (4u64 << 48) | PRED_PT | (8u64 << 20) | 3;
+    let stg_r0_12_r3 = (0xEED8u64 << 48) | (4u64 << 48) | PRED_PT | (12u64 << 20) | 3;
+    let atom_op = |op_code: u64, size_code: u64, off: u64, dst: u64, val: u64| {
+        (0xED00u64 << 48)
+            | (1u64 << 48) // .E
+            | (op_code << 52)
+            | (size_code << 49)
+            | PRED_PT
+            | (off << 28)
+            | (val << 20)
+            | dst
+    };
+    let atom_cas = (0xEEF0u64 << 48)
+        | (1u64 << 48) // .E, U32
+        | PRED_PT
+        | (16u64 << 28)
+        | (4u64 << 20)
+        | 5;
+    // Predicated RED under @P0 (P0 = R3 != 0)
+    let isetp_ne_p0 =
+        (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (3u64 << 8) | (7u64 << 3);
+    let pred_red = red_0 & !(0xFu64 << 16); // pred = P0 (0), not PT (7)
+    let stream_all = build_stream(
+        fs_hdr,
+        &[
+            ldc64_r0_c0_10,
+            ldg_r3_r0_8,
+            stg_r0_12_r3,
+            enc_mov32i(4, 7),
+            atom_op(0, 0, 0, 5, 4), // ADD U32
+            atom_op(1, 0, 4, 5, 4), // MIN U32
+            atom_op(1, 1, 4, 5, 4), // MIN S32
+            atom_op(2, 0, 4, 5, 4), // MAX U32
+            atom_op(2, 1, 4, 5, 4), // MAX S32
+            atom_op(5, 0, 4, 5, 4), // AND U32
+            atom_op(6, 0, 4, 5, 4), // OR U32
+            atom_op(7, 0, 4, 5, 4), // XOR U32
+            atom_op(8, 0, 4, 5, 4), // EXCH U32
+            atom_cas,
+            isetp_ne_p0,
+            pred_red,
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let mut cfg_align256 = TranslateConfig::default();
+    cfg_align256.device_caps.min_storage_buffer_offset_align = 256;
+    let res_all = translate_maxwell_to_spirv(&stream_all, &cfg_align256).unwrap();
+    assert_spirv_val_ok("w22b_ldg_stg_atom_cas_pred_red", &res_all.spirv);
+
+    // RED.E.ADD.F32: fails closed without supports_buffer_f32_atomic_add, validates when enabled.
+    let red_f32 = (0xEBF8u64 << 48) | (1u64 << 48) | (3u64 << 20) | PRED_PT | 2;
+    let stream_f32 = build_stream(
+        fs_hdr,
+        &[
+            ldc64_r0_c0_10,
+            enc_mov32i(2, 1.0_f32.to_bits()),
+            red_f32,
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&stream_f32, &TranslateConfig::default()),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut cfg_f32 = TranslateConfig::default();
+    cfg_f32.device_caps.supports_buffer_f32_atomic_add = true;
+    let f32_out = translate_maxwell_to_spirv(&stream_f32, &cfg_f32).unwrap();
+    assert_spirv_val_ok("w22b_red_add_f32_ext", &f32_out.spirv);
+}
+
+#[test]
+fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
+    // 1. Local memory LDL/STL in Fragment stage.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let stl_r2_off4 = (0xEF50u64 << 48) | (4u64 << 48) | PRED_PT | (4u64 << 20) | (255u64 << 8) | 2;
+    let ldl_r0_off4 = (0xEF40u64 << 48) | (4u64 << 48) | PRED_PT | (4u64 << 20) | (255u64 << 8);
+    let stream_local = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(2, 1.0_f32.to_bits()),
+            stl_r2_off4,
+            ldl_r0_off4,
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg = TranslateConfig::default();
+    let res_local = translate_maxwell_to_spirv(&stream_local, &cfg).unwrap();
+    assert_spirv_val_ok("w22b_ldl_stl_fragment", &res_local.spirv);
+    assert!(res_local.resources.local_mem_words > 0);
+
+    // 2. Shared memory LDS/STS/ATOMS/ATOMS.CAS + BAR.SYNC 0 + MEMBAR.CTA/GL in Compute stage.
+    let shared_st = (0xEF58u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8) | 2;
+    let shared_ld = (0xEF48u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8) | 3;
+    // ATOMS.ADD.U32 R4, [RZ+0x4], R2
+    let atoms_add = (0xEC00u64 << 48) | PRED_PT | (1u64 << 30) | (2u64 << 20) | (255u64 << 8) | 4;
+    // ATOMS.CAS.U32 R5, [RZ+0x4], R4, R2
+    let atoms_cas = (0xEE00u64 << 48)
+        | PRED_PT
+        | (1u64 << 30)
+        | (4u64 << 20)
+        | (2u64 << 39)
+        | (255u64 << 8)
+        | 5;
+    let bar_sync_0 = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | PRED_PT;
+    let membar_cta = (0xEF98u64 << 48) | PRED_PT;
+    let membar_gl = (0xEF98u64 << 48) | PRED_PT | (1u64 << 8);
+    let comp_words = [
+        enc_mov32i(2, 42),
+        shared_st,
+        bar_sync_0,
+        membar_cta,
+        shared_ld,
+        atoms_add,
+        atoms_cas,
+        membar_gl,
+        enc_exit(),
+    ];
+    let mut comp_bytes = Vec::new();
+    for chunk in comp_words.chunks(3) {
+        comp_bytes.extend_from_slice(&0u64.to_le_bytes());
+        for &w in chunk {
+            comp_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        for _ in chunk.len()..3 {
+            comp_bytes.extend_from_slice(&enc_nop().to_le_bytes());
+        }
+    }
+    let comp_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap();
+    let comp_hdr = MaxwellHeader {
+        stage: ShaderStage::Compute,
+        ..comp_hdr
+    };
+    let res_comp = viberden_shader::translate_maxwell_parts(&comp_hdr, &comp_bytes, &cfg).unwrap();
+    assert_spirv_val_ok("w22b_compute_shared_atoms_bar_membar", &res_comp.spirv);
+    assert!(res_comp.resources.shared_mem_words > 0);
+}

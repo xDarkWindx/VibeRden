@@ -11,6 +11,7 @@ mod lower_fp_ext;
 mod lower_int;
 mod lower_int_ext;
 mod lower_io;
+mod lower_mem;
 mod lower_stage2;
 mod lower_tex;
 

@@ -205,6 +205,14 @@ pub enum MaxwellOpcode {
     Atom,
     AtomCas,
     Red,
+    Ldl,
+    Stl,
+    Lds,
+    Sts,
+    Atoms,
+    AtomsCas,
+    Bar,
+    Membar,
 }
 
 impl MaxwellOpcode {
@@ -291,6 +299,12 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFFF8, 0xEED0, MaxwellOpcode::Ldg),
     (0xFFF8, 0xEED8, MaxwellOpcode::Stg),
     (0xFFF8, 0xEBF8, MaxwellOpcode::Red),
+    (0xFFF8, 0xEF40, MaxwellOpcode::Ldl),
+    (0xFFF8, 0xEF48, MaxwellOpcode::Lds),
+    (0xFFF8, 0xEF50, MaxwellOpcode::Stl),
+    (0xFFF8, 0xEF58, MaxwellOpcode::Sts),
+    (0xFFF8, 0xEF98, MaxwellOpcode::Membar),
+    (0xFFF8, 0xF0A8, MaxwellOpcode::Bar),
     // 12-bit prefix masks (bits 63..52)
     (0xFFF0, 0xEEF0, MaxwellOpcode::AtomCas),
     (0xFFF0, 0xE240, MaxwellOpcode::Bra),
@@ -378,6 +392,8 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFF00, 0xDC00, MaxwellOpcode::Tld),
     (0xFF00, 0xDD00, MaxwellOpcode::TldB),
     (0xFF00, 0xED00, MaxwellOpcode::Atom),
+    (0xFF00, 0xEC00, MaxwellOpcode::Atoms),
+    (0xFF00, 0xEE00, MaxwellOpcode::AtomsCas),
     (0xFE00, 0x3000, MaxwellOpcode::FsetImm),
     (0xFE00, 0x1C00, MaxwellOpcode::Iadd32i),
     (0xFE00, 0x0200, MaxwellOpcode::Lop3Cbuf),

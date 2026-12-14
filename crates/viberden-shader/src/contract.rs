@@ -38,6 +38,13 @@ pub const MAX_PUSH_CONSTANT_BYTES: u32 = 128;
 /// Versioned Push Constant ABI revision included in [`ShaderCacheKey`] (§8.3.1).
 pub const PUSH_CONSTANT_ABI_VERSION: u32 = 1;
 
+/// Versioned `DescriptorSet 0` binding plan revision included in [`ShaderCacheKey`] and
+/// graphics/compute `PipelineKey` (§8.3.1, `#239 [B1]`).
+pub const BINDING_PLAN_VERSION: u32 = 1;
+
+/// Hard upper bound on a single bound SSBO range in bytes (16 MiB, §8.3.1 `#241`).
+pub const MAX_SSBO_BIND_RANGE: u64 = 16 * 1024 * 1024;
+
 /// Resource descriptor class in `DescriptorSet 0` (§8.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BindingClass {
@@ -286,6 +293,16 @@ pub struct DeviceCaps {
     pub supports_buffer_device_address: bool,
     pub supports_descriptor_indexing: bool,
     pub supports_mesh_shader: bool,
+    /// `VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd` (gates `RED.ADD.F32`/`ATOM.F32`, §8.3.1).
+    pub supports_buffer_f32_atomic_add: bool,
+    /// `VK_KHR_shader_atomic_int64::shaderBufferInt64Atomics` (gates 64-bit global atomics, §8.3.1).
+    pub supports_buffer_i64_atomics: bool,
+    /// `VK_EXT_robustness2::robustBufferAccess2` (required for fail-closed SSBO OOB protection, `#241`).
+    pub supports_robust_buffer_access2: bool,
+    /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
+    /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
+    /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
+    pub min_storage_buffer_offset_align: u32,
     pub subgroup_size: u32,
 }
 
@@ -297,16 +314,34 @@ impl Default for DeviceCaps {
             supports_buffer_device_address: false,
             supports_descriptor_indexing: false,
             supports_mesh_shader: false,
+            supports_buffer_f32_atomic_add: false,
+            supports_buffer_i64_atomics: false,
+            supports_robust_buffer_access2: false,
+            min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
     }
 }
 
 impl DeviceCaps {
+    /// Effective power-of-two SSBO offset alignment in `16..=256` bytes (`#239 [B1]`).
+    #[must_use]
+    pub const fn effective_ssbo_offset_align(&self) -> u32 {
+        let clamped = if self.min_storage_buffer_offset_align < 16 {
+            16
+        } else if self.min_storage_buffer_offset_align > 256 {
+            256
+        } else {
+            self.min_storage_buffer_offset_align
+        };
+        clamped.next_power_of_two()
+    }
+
     /// Packs all capability fields into a deterministic 64-bit word for cache-key hashing.
     #[must_use]
     pub const fn caps_bits(&self) -> u64 {
-        let mut bits = (self.subgroup_size as u64) << 32;
+        let align_bits = (self.effective_ssbo_offset_align() as u64) << 16;
+        let mut bits = ((self.subgroup_size as u64) << 32) | align_bits;
         if self.supports_float16 {
             bits = bits.wrapping_add(1);
         }
@@ -321,6 +356,15 @@ impl DeviceCaps {
         }
         if self.supports_mesh_shader {
             bits = bits.wrapping_add(1 << 4);
+        }
+        if self.supports_buffer_f32_atomic_add {
+            bits = bits.wrapping_add(1 << 5);
+        }
+        if self.supports_buffer_i64_atomics {
+            bits = bits.wrapping_add(1 << 6);
+        }
+        if self.supports_robust_buffer_access2 {
+            bits = bits.wrapping_add(1 << 7);
         }
         bits
     }
@@ -635,6 +679,7 @@ impl ShaderCacheKey {
         hasher.write_u64(op_pol);
         hasher.write_u64(u64::from(translator_revision));
         hasher.write_u64(u64::from(PUSH_CONSTANT_ABI_VERSION));
+        hasher.write_u64(u64::from(BINDING_PLAN_VERSION));
         hasher.write_u64(device_caps.caps_bits());
         hasher
     }
@@ -1014,9 +1059,16 @@ mod tests {
             supports_buffer_device_address: true,
             supports_descriptor_indexing: true,
             supports_mesh_shader: true,
+            supports_buffer_f32_atomic_add: true,
+            supports_buffer_i64_atomics: true,
+            supports_robust_buffer_access2: true,
+            min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
-        assert_eq!(custom_caps.caps_bits(), (64u64 << 32) | 0x1F);
+        assert_eq!(
+            custom_caps.caps_bits(),
+            (64u64 << 32) | (64u64 << 16) | 0xFF
+        );
         let cfg_exact = TranslateConfig::from_policy_set(&exact, custom_caps);
         assert_eq!(
             cfg_exact.unknown_opcode_policy,

@@ -1697,6 +1697,8 @@ pub struct VkMaxwell3dSink {
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
     failed_shader_dump_dir: Option<std::path::PathBuf>,
+    failed_shader_dump_errors: u64,
+    last_failed_shader_dump_error: Option<String>,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -1735,6 +1737,8 @@ impl VkMaxwell3dSink {
             shader_watchdog_reports: 0,
             last_shader_watchdog: None,
             failed_shader_dump_dir: None,
+            failed_shader_dump_errors: 0,
+            last_failed_shader_dump_error: None,
         }
     }
 
@@ -1779,9 +1783,26 @@ impl VkMaxwell3dSink {
         self.failed_shader_dump_dir = dir;
     }
 
-    fn dump_failed_shader(&self, bytecode: &[u8], err_tag: &'static str, err_msg: &str) {
+    /// Returns the cumulative count of host I/O errors while dumping failed shaders.
+    #[must_use]
+    pub const fn failed_shader_dump_errors(&self) -> u64 {
+        self.failed_shader_dump_errors
+    }
+
+    /// Returns the most recent host I/O error encountered while dumping a failed shader, if any.
+    #[must_use]
+    pub fn last_failed_shader_dump_error(&self) -> Option<&str> {
+        self.last_failed_shader_dump_error.as_deref()
+    }
+
+    fn dump_failed_shader(
+        &self,
+        bytecode: &[u8],
+        err_tag: &'static str,
+        err_msg: &str,
+    ) -> Result<(), String> {
         let Some(dir) = &self.failed_shader_dump_dir else {
-            return;
+            return Ok(());
         };
         let stage = if err_tag.contains("vs") { "vs" } else { "fs" };
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1790,13 +1811,31 @@ impl VkMaxwell3dSink {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         let stem = format!("{stage}_{hash:016x}");
-        if std::fs::create_dir_all(dir).is_ok() {
-            let _ = std::fs::write(dir.join(format!("{stem}.bin")), bytecode);
-            let _ = std::fs::write(
-                dir.join(format!("{stem}.err.txt")),
-                format!("stage={stage}\ntag={err_tag}\nerror={err_msg}\n"),
-            );
-        }
+        std::fs::create_dir_all(dir).map_err(|err| {
+            format!(
+                "failed to create failed-shader dump dir `{}`: {err}",
+                dir.display()
+            )
+        })?;
+        let bin_path = dir.join(format!("{stem}.bin"));
+        std::fs::write(&bin_path, bytecode).map_err(|err| {
+            format!(
+                "failed to write failed shader binary `{}`: {err}",
+                bin_path.display()
+            )
+        })?;
+        let err_path = dir.join(format!("{stem}.err.txt"));
+        std::fs::write(
+            &err_path,
+            format!("stage={stage}\ntag={err_tag}\nerror={err_msg}\n"),
+        )
+        .map_err(|err| {
+            format!(
+                "failed to write failed shader error report `{}`: {err}",
+                err_path.display()
+            )
+        })?;
+        Ok(())
     }
 
     fn translate_stage_shader(
@@ -1807,8 +1846,19 @@ impl VkMaxwell3dSink {
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
         let res = translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
-            self.dump_failed_shader(bytecode, err_tag, &err_msg);
-            self.last_vk_error = Some(err_msg);
+            match self.dump_failed_shader(bytecode, err_tag, &err_msg) {
+                Ok(()) => {
+                    self.last_vk_error = Some(err_msg);
+                }
+                Err(dump_err) => {
+                    self.failed_shader_dump_errors =
+                        self.failed_shader_dump_errors.saturating_add(1);
+                    self.last_vk_error = Some(format!(
+                        "{err_msg} (failed shader dump I/O error: {dump_err})"
+                    ));
+                    self.last_failed_shader_dump_error = Some(dump_err);
+                }
+            }
             GpuExecError::InvalidSurface(err_tag)
         })?;
         for alert in &res.stats.watchdog_alerts {
@@ -10784,6 +10834,65 @@ mod tests {
             GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed")
         );
         assert!(dir.join(format!("fs_{expected_hash:016x}.bin")).is_file());
+        assert_eq!(sink.failed_shader_dump_errors(), 0);
+        assert_eq!(sink.last_failed_shader_dump_error(), None);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // 1) Dump path is an existing regular file -> `create_dir_all` fails and reports error.
+        let file_blocker = std::env::temp_dir().join(format!(
+            "viberden-failed-shader-blocker-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&file_blocker, b"not-a-dir").unwrap();
+        sink.set_failed_shader_dump_dir(Some(file_blocker.clone()));
+        let _ = sink
+            .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+            .unwrap_err();
+        assert_eq!(sink.failed_shader_dump_errors(), 1);
+        assert!(
+            sink.last_failed_shader_dump_error()
+                .is_some_and(|e| e.contains("failed-shader dump dir"))
+        );
+        assert!(
+            sink.last_vk_error()
+                .is_some_and(|e| e.contains("failed shader dump I/O error:"))
+        );
+        let _ = std::fs::remove_file(&file_blocker);
+
+        // 2) `<stem>.bin` is an existing directory -> `.bin` write fails and reports error.
+        let bin_dir = std::env::temp_dir().join(format!(
+            "viberden-failed-shader-binerr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        std::fs::create_dir_all(bin_dir.join(format!("vs_{expected_hash:016x}.bin"))).unwrap();
+        sink.set_failed_shader_dump_dir(Some(bin_dir.clone()));
+        let _ = sink
+            .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+            .unwrap_err();
+        assert_eq!(sink.failed_shader_dump_errors(), 2);
+        assert!(
+            sink.last_failed_shader_dump_error()
+                .is_some_and(|e| e.contains("failed shader binary"))
+        );
+        let _ = std::fs::remove_dir_all(&bin_dir);
+
+        // 3) `<stem>.err.txt` is an existing directory -> `.err.txt` write fails and reports error.
+        let err_dir = std::env::temp_dir().join(format!(
+            "viberden-failed-shader-txterr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&err_dir);
+        std::fs::create_dir_all(err_dir.join(format!("vs_{expected_hash:016x}.err.txt"))).unwrap();
+        sink.set_failed_shader_dump_dir(Some(err_dir.clone()));
+        let _ = sink
+            .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+            .unwrap_err();
+        assert_eq!(sink.failed_shader_dump_errors(), 3);
+        assert!(
+            sink.last_failed_shader_dump_error()
+                .is_some_and(|e| e.contains("failed shader error report"))
+        );
+        let _ = std::fs::remove_dir_all(&err_dir);
     }
 }

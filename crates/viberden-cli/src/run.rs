@@ -1050,6 +1050,8 @@ struct CliGpuExecDiagnostics {
     pipelines_evicted: u64,
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
+    failed_shader_dump_errors: u64,
+    last_failed_shader_dump_error: Option<String>,
     exec_errors: BTreeMap<String, u64>,
     exec_errors_overflow: u64,
 }
@@ -1087,6 +1089,9 @@ impl CliGpuExecDiagnostics {
         self.pipelines_evicted = sink.pipelines_evicted();
         self.shader_watchdog_reports = sink.shader_watchdog_reports();
         self.last_shader_watchdog = sink.last_shader_watchdog().map(str::to_owned);
+        self.failed_shader_dump_errors = sink.failed_shader_dump_errors();
+        self.last_failed_shader_dump_error =
+            sink.last_failed_shader_dump_error().map(str::to_owned);
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -2195,7 +2200,8 @@ struct SingleCpuRuntimeOptions<'a> {
     vk_validation: bool,
     failed_shader_dump_dir: Option<PathBuf>,
     control: Option<(&'a Arc<LiveControlMetrics>, &'a Arc<AtomicBool>)>,
-    frame_samples: Option<Arc<Mutex<Vec<FrametimeSample>>>>,
+    session_log: Option<Arc<Mutex<SessionLogWriter>>>,
+    selection: viberden_policy::LogSelection,
     run_started: Instant,
 }
 
@@ -2239,7 +2245,8 @@ where
             vk_validation: cfg!(debug_assertions),
             failed_shader_dump_dir: None,
             control: None,
-            frame_samples: None,
+            session_log: None,
+            selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
         },
         make_core,
@@ -2314,12 +2321,25 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
-        if let Some((live, quit)) = opts.control {
+        let mut periodic = opts
+            .session_log
+            .as_ref()
+            .filter(|_| opts.selection.is_enabled())
+            .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+        if opts.control.is_some() || periodic.is_some() {
             machine
                 .run_until_stop_with_observer(max_steps, |progress| {
-                    live.steps.store(progress.total_steps, Ordering::Relaxed);
-                    live.set_svc_breaks(progress.svc_breaks);
-                    quit.load(Ordering::Acquire)
+                    if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
+                    {
+                        let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                    }
+                    if let Some((live, quit)) = opts.control {
+                        live.steps.store(progress.total_steps, Ordering::Relaxed);
+                        live.set_svc_breaks(progress.svc_breaks);
+                        quit.load(Ordering::Acquire)
+                    } else {
+                        false
+                    }
                 })
                 .map_err(|err| format!("guest execution failed: {err}"))?
         } else {
@@ -3345,7 +3365,8 @@ where
             vk_validation: cfg!(debug_assertions),
             failed_shader_dump_dir: None,
             control: None,
-            frame_samples: None,
+            session_log: None,
+            selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
         },
         make_cores,
@@ -3449,11 +3470,25 @@ where
         icache_scratch_b: Vec::new(),
         policy: ComparePolicy::x64_verify(),
     };
-    let outcome = if let Some((live, quit)) = opts.control {
+    let mut periodic = opts
+        .session_log
+        .as_ref()
+        .filter(|_| opts.selection.is_enabled())
+        .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+    let outcome = if opts.control.is_some() || periodic.is_some() {
         session.run_until_stop_with_observer(max_steps, |progress| {
-            live.steps.store(progress.total_steps, Ordering::Relaxed);
-            live.set_svc_breaks(progress.svc_breaks);
-            quit.load(Ordering::Acquire)
+            if progress.total_steps.is_multiple_of(256)
+                && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
+            {
+                let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+            }
+            if let Some((live, quit)) = opts.control {
+                live.steps.store(progress.total_steps, Ordering::Relaxed);
+                live.set_svc_breaks(progress.svc_breaks);
+                quit.load(Ordering::Acquire)
+            } else {
+                false
+            }
         })?
     } else {
         session.run_until_stop(max_steps)?
@@ -4042,7 +4077,7 @@ fn format_run_report_text(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} pipelines_evicted={} shader_watchdog_reports={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} pipelines_evicted={} shader_watchdog_reports={} failed_shader_dump_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -4056,12 +4091,18 @@ fn format_run_report_text(
                 diag.i2m_uploads,
                 diag.pipelines_evicted,
                 diag.shader_watchdog_reports,
+                diag.failed_shader_dump_errors,
                 diag.exec_errors_overflow
             );
             if diag.shader_watchdog_reports > 0
                 && let Some(ref last) = diag.last_shader_watchdog
             {
                 let _ = writeln!(out, "last_shader_watchdog: {last}");
+            }
+            if diag.failed_shader_dump_errors > 0
+                && let Some(ref last) = diag.last_failed_shader_dump_error
+            {
+                let _ = writeln!(out, "last_failed_shader_dump_error: {last}");
             }
             for (detail, count) in &diag.exec_errors {
                 let _ = writeln!(out, "gpu_exec_error: count={count} detail={detail}");
@@ -4188,40 +4229,7 @@ fn format_run_report_json(
         report.gpu_counters.nvdrv_gpfifo_entries_rejected
     );
     if let Some(diag) = gpu_exec_diag {
-        let _ = write!(
-            out,
-            ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{}",
-            diag.vk_validation,
-            diag.submits_ok,
-            diag.clears_3d,
-            diag.draws_3d,
-            diag.blits_2d,
-            diag.dma_ops,
-            diag.i2m_uploads,
-            diag.pipelines_evicted,
-            diag.shader_watchdog_reports
-        );
-        if diag.shader_watchdog_reports > 0
-            && let Some(ref last) = diag.last_shader_watchdog
-        {
-            let _ = write!(out, ",\"last_shader_watchdog\":\"{}\"", json_escape(last));
-        }
-        let _ = write!(
-            out,
-            ",\"exec_errors_overflow\":{},\"exec_errors\":[",
-            diag.exec_errors_overflow
-        );
-        for (idx, (detail, count)) in diag.exec_errors.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"detail\":\"{}\",\"count\":{count}}}",
-                json_escape(detail)
-            );
-        }
-        out.push(']');
+        append_json_gpu_exec_diag(&mut out, diag);
     }
     out.push('}');
     if let Some(romfs) = romfs_diag {
@@ -4242,6 +4250,53 @@ fn format_run_report_json(
     }
     out.push_str("}\n");
     out
+}
+
+fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
+    let _ = write!(
+        out,
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{}",
+        diag.vk_validation,
+        diag.submits_ok,
+        diag.clears_3d,
+        diag.draws_3d,
+        diag.blits_2d,
+        diag.dma_ops,
+        diag.i2m_uploads,
+        diag.pipelines_evicted,
+        diag.shader_watchdog_reports,
+        diag.failed_shader_dump_errors
+    );
+    if diag.shader_watchdog_reports > 0
+        && let Some(ref last) = diag.last_shader_watchdog
+    {
+        let _ = write!(out, ",\"last_shader_watchdog\":\"{}\"", json_escape(last));
+    }
+    if diag.failed_shader_dump_errors > 0
+        && let Some(ref last) = diag.last_failed_shader_dump_error
+    {
+        let _ = write!(
+            out,
+            ",\"last_failed_shader_dump_error\":\"{}\"",
+            json_escape(last)
+        );
+    }
+    let _ = write!(
+        out,
+        ",\"exec_errors_overflow\":{},\"exec_errors\":[",
+        diag.exec_errors_overflow
+    );
+    for (idx, (detail, count)) in diag.exec_errors.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"detail\":\"{}\",\"count\":{count}}}",
+            json_escape(detail)
+        );
+    }
+    out.push(']');
 }
 
 fn append_json_verify_section(out: &mut String, compared_steps: u64) {
@@ -4477,42 +4532,153 @@ fn compute_run_health_summary(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViPresentEvent {
+    FirstFrame { latency_ms: f64 },
+    Interval(FrametimeSample),
+}
+
+#[derive(Debug, Default)]
+struct ViPresentTracker {
+    prev_present: Option<Instant>,
+    draws_3d: u64,
+    clears_3d: u64,
+}
+
+impl ViPresentTracker {
+    fn on_present_at(
+        &mut self,
+        now: Instant,
+        started: Instant,
+        total_draws: u64,
+        total_clears: u64,
+    ) -> ViPresentEvent {
+        if let Some(prev) = self.prev_present {
+            let frametime_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+            let delta_draws = total_draws.saturating_sub(self.draws_3d);
+            let delta_clears = total_clears.saturating_sub(self.clears_3d);
+            self.prev_present = Some(now);
+            self.draws_3d = total_draws;
+            self.clears_3d = total_clears;
+            ViPresentEvent::Interval(FrametimeSample {
+                timestamp_s: now.duration_since(started).as_secs_f64(),
+                frametime_ms,
+                draws_3d: delta_draws,
+                clears_3d: delta_clears,
+            })
+        } else {
+            let latency_ms = now.duration_since(started).as_secs_f64() * 1000.0;
+            self.prev_present = Some(now);
+            self.draws_3d = total_draws;
+            self.clears_3d = total_clears;
+            ViPresentEvent::FirstFrame { latency_ms }
+        }
+    }
+}
+
+struct PeriodicStatsState {
+    started: Instant,
+    last_emit: Instant,
+    interval: std::time::Duration,
+    selection: viberden_policy::LogSelection,
+}
+
+impl PeriodicStatsState {
+    fn new(started: Instant, selection: viberden_policy::LogSelection) -> Self {
+        Self {
+            started,
+            last_emit: started,
+            interval: std::time::Duration::from_secs(u64::from(selection.window_s())),
+            selection,
+        }
+    }
+
+    fn maybe_emit_at(
+        &mut self,
+        now: Instant,
+        progress: viberden_hos::RunnerQuantumProgress,
+        gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+        session_log: &Arc<Mutex<SessionLogWriter>>,
+    ) -> bool {
+        if !self.selection.is_enabled() || now.duration_since(self.last_emit) < self.interval {
+            return false;
+        }
+        // Snapshot `gpu_diag` and drop its lock BEFORE acquiring `session_log` (acyclic order).
+        let diag = snapshot_gpu_exec_diag(gpu_diag);
+        let elapsed_ms = now.duration_since(self.started).as_secs_f64() * 1000.0;
+        if let Ok(mut writer) = session_log.lock() {
+            if let Err(err) = writer.emit_stats_line(
+                viberden_policy::LogGroup::Perf,
+                viberden_policy::StatsLevel::Basic,
+                false,
+                &format!(
+                    "steps={} ticks={} elapsed_ms={elapsed_ms:.3}",
+                    progress.total_steps, progress.total_ticks
+                ),
+            ) {
+                writer.record_deferred_error(err);
+            }
+            if let Err(err) = writer.emit_stats_line(
+                viberden_policy::LogGroup::Gpu,
+                viberden_policy::StatsLevel::Medium,
+                false,
+                &format!(
+                    "submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={}",
+                    diag.submits_ok, diag.clears_3d, diag.draws_3d, diag.blits_2d, diag.dma_ops
+                ),
+            ) {
+                writer.record_deferred_error(err);
+            }
+        }
+        self.last_emit = now;
+        true
+    }
+}
+
 fn install_vi_present_hook(
     vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
 ) {
-    if opts.frame_samples.is_none() && opts.control.is_none() {
+    if opts.session_log.is_none() && opts.control.is_none() {
         return;
     }
     let diag_cb = Arc::clone(gpu_diag);
-    let samples_cb = opts.frame_samples.clone();
+    let log_cb = opts.session_log.clone();
     let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
     let started = opts.run_started;
-    let last_present = Mutex::new(started);
+    let tracker = Mutex::new(ViPresentTracker::default());
     if let Ok(mut vi_guard) = vi_state.lock() {
         vi_guard.set_frame_present_callback(Some(Arc::new(move |frame_num| {
             if let Some(live) = &live_cb {
                 live.frames_presented.store(frame_num, Ordering::Relaxed);
             }
-            if let Some(samples) = &samples_cb {
+            if let Some(log_arc) = &log_cb {
                 let now = Instant::now();
-                let frametime_ms = if let Ok(mut prev) = last_present.lock() {
-                    let dt = now.duration_since(*prev).as_secs_f64() * 1000.0;
-                    *prev = now;
-                    dt
-                } else {
-                    0.0
-                };
-                let (draws_3d, clears_3d) =
+                // Snapshot `gpu_diag` and drop its lock BEFORE locking `tracker` or `session_log`.
+                let (total_draws, total_clears) =
                     diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
-                if let Ok(mut vec) = samples.lock() {
-                    vec.push(FrametimeSample {
-                        timestamp_s: now.duration_since(started).as_secs_f64(),
-                        frametime_ms,
-                        draws_3d,
-                        clears_3d,
-                    });
+                let event = tracker
+                    .lock()
+                    .ok()
+                    .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
+                if let (Some(ev), Ok(mut writer)) = (event, log_arc.lock()) {
+                    let res = match ev {
+                        ViPresentEvent::FirstFrame { latency_ms } => writer
+                            .emit_stats_line(
+                                viberden_policy::LogGroup::Perf,
+                                viberden_policy::StatsLevel::Basic,
+                                false,
+                                &format!("first_frame_latency_ms={latency_ms:.3} frame=1"),
+                            )
+                            .map(|_| ()),
+                        ViPresentEvent::Interval(sample) => {
+                            writer.record_frametime(sample).map(|_| ())
+                        }
+                    };
+                    if let Err(err) = res {
+                        writer.record_deferred_error(err);
+                    }
                 }
             }
         })));
@@ -4540,7 +4706,6 @@ fn finish_session_log_on_error(
 
 struct RunArtifactSummary<'a> {
     selection: viberden_policy::LogSelection,
-    frame_samples: &'a [FrametimeSample],
     report: &'a RunReport,
     gpu_exec_diag: &'a CliGpuExecDiagnostics,
     elapsed_s: f64,
@@ -4565,6 +4730,15 @@ fn finish_run_session_artifacts(
         for (detail, &count) in &summary.gpu_exec_diag.exec_errors {
             writer.record_critical_error_count("gpu_exec", detail, count)?;
         }
+        writer.record_critical_error_count(
+            "shader_dump",
+            summary
+                .gpu_exec_diag
+                .last_failed_shader_dump_error
+                .as_deref()
+                .unwrap_or("failed_shader_dump_io_error"),
+            summary.gpu_exec_diag.failed_shader_dump_errors,
+        )?;
         let health = compute_run_health_summary(
             summary.report,
             summary.gpu_exec_diag,
@@ -4597,11 +4771,10 @@ fn finish_run_session_artifacts(
                 summary.gpu_exec_diag.dma_ops
             ),
         )?;
-        // Record ONLY real presented frames (0 presented frames -> header-only CSV).
-        for &sample in summary.frame_samples {
-            let _ = writer.record_frametime(sample)?;
-        }
         writer.finish(&health)?;
+        if let Some(err) = writer.take_deferred_error() {
+            return Err(err);
+        }
     }
     if let Some(gaps_path) = args.log.service_gaps.as_deref() {
         write_service_gaps_json(gaps_path, &summary.report.service_gaps)?;
@@ -4810,6 +4983,11 @@ fn run_guest_image(
         args.log.stats_window,
         viberden_policy::read_env_stats(),
     )?;
+    if args.log.stats_window.is_some() && (!selection.is_enabled() || args.log.log_file.is_none()) {
+        return Err(String::from(
+            "`--stats-window` requires enabled `--stats` and `--log-file`",
+        ));
+    }
     let vk_validation = cfg!(debug_assertions)
         || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
     let build_info = crate::replay::build_identity();
@@ -4833,11 +5011,6 @@ fn run_guest_image(
         }
     };
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
-    let frame_samples = args
-        .log
-        .frametimes_csv
-        .is_some()
-        .then(|| Arc::new(Mutex::new(Vec::<FrametimeSample>::new())));
 
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
@@ -4850,7 +5023,8 @@ fn run_guest_image(
                 vk_validation,
                 failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
                 control: control_ref,
-                frame_samples: frame_samples.clone(),
+                session_log: session_log.clone(),
+                selection,
                 run_started,
             },
         },
@@ -4872,16 +5046,12 @@ fn run_guest_image(
             return Err(err);
         }
     };
-    let captured_frames = frame_samples
-        .and_then(|s| s.lock().ok().map(|v| v.clone()))
-        .unwrap_or_default();
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     finish_run_session_artifacts(
         args,
         session_log.as_ref(),
         &RunArtifactSummary {
             selection,
-            frame_samples: &captured_frames,
             report: &report,
             gpu_exec_diag: &gpu_exec_diag,
             elapsed_s: run_started.elapsed().as_secs_f64(),
@@ -7215,7 +7385,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -7229,7 +7399,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 pipelines_evicted=4 shader_watchdog_reports=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 pipelines_evicted=4 shader_watchdog_reports=2 failed_shader_dump_errors=0 exec_errors_overflow=0\n"
         ));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
@@ -11869,7 +12039,6 @@ mod tests {
         );
 
         let log_only = tmp.0.join("log_only.log");
-        let csv_only = tmp.0.join("csv_only.csv");
         let base_sel = viberden_policy::parse_stats_spec("basic").unwrap();
         let base_args = RunArgs {
             target: RunTarget::Nro(PathBuf::from("x.nro")),
@@ -11893,14 +12062,16 @@ mod tests {
             .unwrap()
             .write_header("VibeRden build=t", "[Policy] effective: d")
             .unwrap();
+        let mut dump_err_diag = clean_diag.clone();
+        dump_err_diag.failed_shader_dump_errors = 2;
+        dump_err_diag.last_failed_shader_dump_error = Some(String::from("disk_full"));
         super::finish_run_session_artifacts(
             &base_args,
             Some(&lo_writer),
             &super::RunArtifactSummary {
                 selection: base_sel,
-                frame_samples: &[],
                 report: &fault_rep,
-                gpu_exec_diag: &clean_diag,
+                gpu_exec_diag: &dump_err_diag,
                 elapsed_s: 1.5,
                 build_benchmark_clean: true,
             },
@@ -11908,35 +12079,10 @@ mod tests {
         .unwrap();
         let lo_txt = fs::read_to_string(&log_only).unwrap();
         assert!(lo_txt.contains("[Error][stop]"));
+        assert!(lo_txt.contains("[Error][shader_dump] count=2"));
+        assert!(lo_txt.contains("disk_full"));
         assert!(lo_txt.contains("elapsed_ms=1500.000"));
         assert!(lo_txt.contains("[Exit] status=unclean"));
-
-        let csv_writer = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::session_log::SessionLogWriter::create(base_sel, None, Some(&csv_only)).unwrap(),
-        ));
-        super::finish_run_session_artifacts(
-            &base_args,
-            Some(&csv_writer),
-            &super::RunArtifactSummary {
-                selection: base_sel,
-                frame_samples: &[crate::session_log::FrametimeSample {
-                    timestamp_s: 0.5,
-                    frametime_ms: 16.5,
-                    draws_3d: 2,
-                    clears_3d: 1,
-                }],
-                report: &clean_report,
-                gpu_exec_diag: &clean_diag,
-                elapsed_s: 1.5,
-                build_benchmark_clean: true,
-            },
-        )
-        .unwrap();
-        assert!(
-            fs::read_to_string(&csv_only)
-                .unwrap()
-                .contains("0.500000,16.500,2,1")
-        );
 
         // Verify `finish_session_log_on_error` preserves non-zero `verify_mismatches`.
         let div_log = tmp.0.join("div.log");
@@ -11947,6 +12093,111 @@ mod tests {
         let div_txt = fs::read_to_string(&div_log).unwrap();
         assert!(div_txt.contains("verify_mismatches=2 benchmark_valid=false"));
         assert!(div_txt.contains("[Exit] status=unclean"));
+    }
+
+    #[test]
+    fn session_log_shader_dump_report_and_deferred_error_paths() {
+        let tmp = RunTempDir::new("session_log_dump_deferred");
+        let csv_only = tmp.0.join("csv_only.csv");
+        let base_sel = viberden_policy::parse_stats_spec("basic").unwrap();
+        let base_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("x.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(10).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                stats: Some(String::from("basic")),
+                ..RunLogArgs::default()
+            },
+        };
+        let clean_report = viberden_hos::runner::RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 10,
+            total_ticks: 10,
+            svc_histogram: std::collections::BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
+            gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+        };
+        let clean_diag = super::CliGpuExecDiagnostics::new(false);
+        let mut dump_err_diag = clean_diag.clone();
+        dump_err_diag.failed_shader_dump_errors = 2;
+        dump_err_diag.last_failed_shader_dump_error = Some(String::from("disk_full"));
+
+        // Verify `format_run_report_text` and `format_run_report_json` surface `failed_shader_dump_errors`.
+        let resolved_fmt = resolve_run_config(&base_args, Ok(None)).unwrap();
+        let txt_rep = super::format_run_report_text(
+            &resolved_fmt,
+            "mem",
+            &clean_report,
+            false,
+            Some(&dump_err_diag),
+            None,
+        );
+        assert!(txt_rep.contains("failed_shader_dump_errors=2"));
+        assert!(txt_rep.contains("last_failed_shader_dump_error: disk_full"));
+        let json_rep = super::format_run_report_json(
+            &resolved_fmt,
+            "mem",
+            &clean_report,
+            false,
+            Some(&dump_err_diag),
+            None,
+        );
+        assert!(json_rep.contains("\"failed_shader_dump_errors\":2"));
+        assert!(json_rep.contains("\"last_failed_shader_dump_error\":\"disk_full\""));
+
+        // When `failed_shader_dump_errors == 0`, stale `last_failed_shader_dump_error` is omitted.
+        let mut zero_dump_diag = clean_diag.clone();
+        zero_dump_diag.last_failed_shader_dump_error = Some(String::from("stale_err"));
+        let txt_zero = super::format_run_report_text(
+            &resolved_fmt,
+            "mem",
+            &clean_report,
+            false,
+            Some(&zero_dump_diag),
+            None,
+        );
+        assert!(!txt_zero.contains("last_failed_shader_dump_error"));
+        let json_zero = super::format_run_report_json(
+            &resolved_fmt,
+            "mem",
+            &clean_report,
+            false,
+            Some(&zero_dump_diag),
+            None,
+        );
+        assert!(!json_zero.contains("last_failed_shader_dump_error"));
+
+        // Verify deferred I/O errors recorded on `SessionLogWriter` fail `finish_run_session_artifacts`.
+        let csv_writer = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(base_sel, None, Some(&csv_only)).unwrap(),
+        ));
+        csv_writer
+            .lock()
+            .unwrap()
+            .record_deferred_error(String::from("simulated_csv_write_err"));
+        let deferred_err = super::finish_run_session_artifacts(
+            &base_args,
+            Some(&csv_writer),
+            &super::RunArtifactSummary {
+                selection: base_sel,
+                report: &clean_report,
+                gpu_exec_diag: &clean_diag,
+                elapsed_s: 1.5,
+                build_benchmark_clean: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(deferred_err, "simulated_csv_write_err");
+        assert_eq!(
+            fs::read_to_string(&csv_only).unwrap(),
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n"
+        );
     }
 
     #[test]
@@ -12030,14 +12281,53 @@ mod tests {
 
     #[test]
     fn session_log_vi_present_hook() {
-        // Verify `install_vi_present_hook` works with frame_samples-only (exact ms range) AND control-only.
+        let tmp = RunTempDir::new("session_log_vi_present");
+        let log_path = tmp.0.join("vi.log");
+        let csv_path = tmp.0.join("vi.csv");
+        let sel = viberden_policy::parse_stats_spec("basic").unwrap();
+
+        // Deterministic `ViPresentTracker` test: 500ms boot delay + two 16ms frame intervals
+        // with cumulative GPU counters producing exact per-frame deltas (`#169 [B4], [D2]`).
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        let t2 = t1 + std::time::Duration::from_millis(16);
+        let t3 = t2 + std::time::Duration::from_millis(16);
+        let mut tracker = super::ViPresentTracker::default();
+        assert_eq!(
+            tracker.on_present_at(t1, t0, 10, 2),
+            super::ViPresentEvent::FirstFrame { latency_ms: 500.0 }
+        );
+        assert_eq!(
+            tracker.on_present_at(t2, t0, 15, 3),
+            super::ViPresentEvent::Interval(crate::session_log::FrametimeSample {
+                timestamp_s: 0.516,
+                frametime_ms: 16.0,
+                draws_3d: 5,
+                clears_3d: 1,
+            })
+        );
+        assert_eq!(
+            tracker.on_present_at(t3, t0, 18, 5),
+            super::ViPresentEvent::Interval(crate::session_log::FrametimeSample {
+                timestamp_s: 0.532,
+                frametime_ms: 16.0,
+                draws_3d: 3,
+                clears_3d: 2,
+            })
+        );
+
+        // Live `install_vi_present_hook` streams 1st present to log (`first_frame_latency_ms`,
+        // 0 CSV rows) and 2nd present to CSV (1 data row with delta counters) + control-only hook!
         let vi = std::sync::Arc::new(std::sync::Mutex::new(
             viberden_hos::services::vi::ViState::new(),
         ));
         let gpu_diag_arc = std::sync::Arc::new(std::sync::Mutex::new(
             super::CliGpuExecDiagnostics::new(false),
         ));
-        let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(sel, Some(&log_path), Some(&csv_path))
+                .unwrap(),
+        ));
         let started = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(5))
             .unwrap_or_else(std::time::Instant::now);
@@ -12048,7 +12338,8 @@ mod tests {
                 vk_validation: false,
                 failed_shader_dump_dir: None,
                 control: None,
-                frame_samples: Some(std::sync::Arc::clone(&samples)),
+                session_log: Some(std::sync::Arc::clone(&writer)),
+                selection: sel,
                 run_started: started,
             },
         );
@@ -12093,31 +12384,250 @@ mod tests {
                 qb.extend_from_slice(&vec![0u8; q_sz]);
                 let _ = g.transact_binder(binder_id, 7, &make_binder_parcel(&qb));
             };
+        {
+            let mut d = gpu_diag_arc.lock().unwrap();
+            d.draws_3d = 4;
+            d.clears_3d = 1;
+        }
         queue_one_frame(&vi);
         {
-            let s = samples.lock().unwrap();
-            assert_eq!(s.len(), 1);
-            assert!(
-                s[0].frametime_ms >= 1.0 && s[0].frametime_ms < 500.0,
-                "unexpected frametime_ms={}",
-                s[0].frametime_ms
-            );
+            let mut d = gpu_diag_arc.lock().unwrap();
+            d.draws_3d = 7;
+            d.clears_3d = 3;
         }
+        queue_one_frame(&vi);
+        writer
+            .lock()
+            .unwrap()
+            .finish(&crate::session_log::HealthSummary::default())
+            .unwrap();
+        let log_txt = fs::read_to_string(&log_path).unwrap();
+        assert!(log_txt.contains("first_frame_latency_ms="), "log={log_txt}");
+        assert!(log_txt.contains("frame=1"), "log={log_txt}");
+        let csv_txt = fs::read_to_string(&csv_path).unwrap();
+        let csv_lines: Vec<&str> = csv_txt.lines().collect();
+        assert_eq!(csv_lines.len(), 2, "csv={csv_txt}");
+        assert!(csv_lines[1].ends_with(",3,2"), "row={}", csv_lines[1]);
+
         let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
         let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        super::install_vi_present_hook(
-            &vi,
-            &gpu_diag_arc,
-            &super::SingleCpuRuntimeOptions {
-                vk_validation: false,
-                failed_shader_dump_dir: None,
-                control: Some((&live, &quit)),
-                frame_samples: None,
-                run_started: started,
-            },
-        );
+        let opts_none = super::SingleCpuRuntimeOptions {
+            vk_validation: false,
+            failed_shader_dump_dir: None,
+            control: None,
+            session_log: None,
+            selection: viberden_policy::LogSelection::off(),
+            run_started: started,
+        };
+        assert!(opts_none.live_control().is_none());
+        let opts_ctrl = super::SingleCpuRuntimeOptions {
+            vk_validation: false,
+            failed_shader_dump_dir: None,
+            control: Some((&live, &quit)),
+            session_log: None,
+            selection: viberden_policy::LogSelection::off(),
+            run_started: started,
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &opts_ctrl.live_control().unwrap(),
+            &live
+        ));
+        super::install_vi_present_hook(&vi, &gpu_diag_arc, &opts_ctrl);
         queue_one_frame(&vi);
-        assert_eq!(live.frames_presented.load(Ordering::Relaxed), 2);
+        assert_eq!(live.frames_presented.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn stats_window_preboot_gate_and_periodic_stats_emission() {
+        let tmp = RunTempDir::new("w16d2_stats_window");
+        let nro_path = tmp.0.join("diag.nro");
+        fs::write(&nro_path, build_full_exercise_nro()).unwrap();
+
+        // Pre-boot rejection: `--stats-window` with `--stats off` or without `--log-file`.
+        for (stats, log_file) in [
+            (Some(String::from("off")), Some(tmp.0.join("off.log"))),
+            (Some(String::from("basic")), None),
+        ] {
+            let err = run_nro(
+                &RunArgs {
+                    target: RunTarget::Nro(nro_path.clone()),
+                    cpu: Some(CpuBackend::Interp),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: false,
+                    log: RunLogArgs {
+                        stats,
+                        stats_window: Some(2),
+                        log_file,
+                        ..RunLogArgs::default()
+                    },
+                },
+                Ok(None),
+            )
+            .unwrap_err();
+            assert!(err.contains("`--stats-window` requires"), "err={err}");
+        }
+
+        // Deterministic `PeriodicStatsState::maybe_emit_at` boundary tests.
+        let t0 = std::time::Instant::now();
+        let gpu_diag = std::sync::Arc::new(std::sync::Mutex::new(
+            super::CliGpuExecDiagnostics::new(false),
+        ));
+        let sel_off = viberden_policy::LogSelection::off();
+        let log_off = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(sel_off, None, None).unwrap(),
+        ));
+        let mut p_off = super::PeriodicStatsState::new(t0, sel_off);
+        let prog = viberden_hos::RunnerQuantumProgress {
+            total_steps: 100,
+            total_ticks: 200,
+            svc_breaks: 0,
+        };
+        assert!(!p_off.maybe_emit_at(
+            t0 + std::time::Duration::from_secs(10),
+            prog,
+            &gpu_diag,
+            &log_off
+        ));
+
+        let sel_med = viberden_policy::parse_stats_spec("medium")
+            .unwrap()
+            .with_window_s(2)
+            .unwrap();
+        let log_med = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::session_log::SessionLogWriter::create(sel_med, None, None).unwrap(),
+        ));
+        let mut p_med = super::PeriodicStatsState::new(t0, sel_med);
+        assert!(!p_med.maybe_emit_at(
+            t0 + std::time::Duration::from_millis(1999),
+            prog,
+            &gpu_diag,
+            &log_med
+        ));
+        assert!(p_med.maybe_emit_at(
+            t0 + std::time::Duration::from_secs(2),
+            prog,
+            &gpu_diag,
+            &log_med
+        ));
+        assert!(!p_med.maybe_emit_at(
+            t0 + std::time::Duration::from_secs(3),
+            prog,
+            &gpu_diag,
+            &log_med
+        ));
+        assert!(p_med.maybe_emit_at(
+            t0 + std::time::Duration::from_secs(4),
+            prog,
+            &gpu_diag,
+            &log_med
+        ));
+        let tail = log_med.lock().unwrap().tail_lines(16);
+        assert_eq!(
+            tail.iter().filter(|l| l.contains("[Stats][perf]")).count(),
+            2
+        );
+        assert!(tail.iter().any(|l| l.contains("elapsed_ms=2000.000")));
+        assert!(tail.iter().any(|l| l.contains("elapsed_ms=4000.000")));
+        assert_eq!(
+            tail.iter().filter(|l| l.contains("[Stats][gpu]")).count(),
+            2
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e2e_periodic_stats_window_streams_live_log_tail_before_quit() {
+        use std::fs::OpenOptions;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::time::Duration;
+
+        let loop_code: [u32; 2] = [0xD503_201F, 0x17FF_FFFF];
+        let (loop_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &loop_code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5F; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let dir = RunTempDir::new("w16d2_periodic_e2e");
+        let nro_path = dir.0.join("loop.nro");
+        let log_path = dir.0.join("periodic.log");
+        fs::write(&nro_path, &loop_nro).unwrap();
+        let pipe_name = format!(r"\\.\pipe\viberden-e2e-periodic-{}", std::process::id());
+        let run_args = RunArgs {
+            target: RunTarget::Nro(nro_path),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(500_000_000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                stats: Some(String::from("basic")),
+                stats_window: Some(1),
+                log_file: Some(log_path.clone()),
+                control_pipe: Some(PathBuf::from(&pipe_name)),
+                ..RunLogArgs::default()
+            },
+        };
+        let handle = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
+        let mut client = None;
+        for _ in 0..80_usize {
+            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                client = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let mut f = client.expect("periodic control pipe ready");
+        let mut r = BufReader::new(f.try_clone().unwrap());
+
+        // Wait > 1.0s for at least one periodic `[Stats][perf]` emission while guest is still running!
+        std::thread::sleep(Duration::from_millis(1150));
+        let mut tail_resp = String::new();
+        for _ in 0..50_usize {
+            tail_resp.clear();
+            writeln!(
+                f,
+                "{{\"id\":1,\"method\":\"log_tail\",\"params\":{{\"lines\":16}}}}"
+            )
+            .unwrap();
+            f.flush().unwrap();
+            r.read_line(&mut tail_resp).unwrap();
+            if tail_resp.contains("[Stats][perf]") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            tail_resp.contains("[Stats][perf]"),
+            "expected live periodic stats in log_tail: {tail_resp}"
+        );
+
+        writeln!(f, "{{\"id\":2,\"method\":\"quit\"}}").unwrap();
+        f.flush().unwrap();
+        let mut qresp = String::new();
+        r.read_line(&mut qresp).unwrap();
+        assert!(qresp.contains("\"quit_requested\":true"), "qresp={qresp}");
+        drop(r);
+        drop(f);
+
+        let out = handle.join().unwrap().unwrap();
+        assert!(out.text.contains("stop_reason: quit_requested"));
+        let final_log = fs::read_to_string(&log_path).unwrap();
+        let perf_lines = final_log
+            .lines()
+            .filter(|l| l.contains("[Stats][perf]"))
+            .count();
+        assert!(
+            perf_lines >= 2,
+            "expected >= 2 [Stats][perf] lines (periodic + final), got {perf_lines}:\n{final_log}"
+        );
     }
 
     #[test]
@@ -12401,7 +12911,8 @@ mod tests {
                     vk_validation: false,
                     failed_shader_dump_dir: None,
                     control: Some((&live_brk, &quit_brk)),
-                    frame_samples: None,
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -12485,7 +12996,8 @@ mod tests {
                         vk_validation: false,
                         failed_shader_dump_dir: None,
                         control: Some((&live, &quit)),
-                        frame_samples: None,
+                        session_log: None,
+                        selection: viberden_policy::LogSelection::off(),
                         run_started: std::time::Instant::now(),
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
@@ -12532,7 +13044,8 @@ mod tests {
                     vk_validation: false,
                     failed_shader_dump_dir: None,
                     control: Some((&live_f1, &quit_f1)),
-                    frame_samples: None,
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                 },
                 |_facts| Ok(InterpA64::new()),
@@ -12560,7 +13073,8 @@ mod tests {
                     vk_validation: false,
                     failed_shader_dump_dir: None,
                     control: Some((&live_f2, &quit_f2)),
-                    frame_samples: None,
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),

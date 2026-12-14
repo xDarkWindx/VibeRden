@@ -164,6 +164,7 @@ pub(crate) struct SessionLogWriter {
     budgets: BTreeMap<String, CategoryBudget>,
     overflow_budget: CategoryBudget,
     tail: VecDeque<String>,
+    deferred_io_error: Option<String>,
 }
 
 impl SessionLogWriter {
@@ -190,6 +191,7 @@ impl SessionLogWriter {
             budgets: BTreeMap::new(),
             overflow_budget: CategoryBudget::new(),
             tail: VecDeque::with_capacity(64),
+            deferred_io_error: None,
         })
     }
 
@@ -200,6 +202,19 @@ impl SessionLogWriter {
     )]
     pub(crate) const fn selection(&self) -> LogSelection {
         self.selection
+    }
+
+    /// Records the first deferred I/O error observed during incremental streaming so `finish`
+    /// never silently drops background log/CSV write failures.
+    pub(crate) fn record_deferred_error(&mut self, err: String) {
+        if self.deferred_io_error.is_none() {
+            self.deferred_io_error = Some(err);
+        }
+    }
+
+    /// Takes the first recorded deferred I/O error, if any.
+    pub(crate) fn take_deferred_error(&mut self) -> Option<String> {
+        self.deferred_io_error.take()
     }
 
     /// Returns the most recent `limit` emitted log lines (newest last).
@@ -805,6 +820,14 @@ mod tests {
         let mut sat = super::CategoryBudget::new();
         assert!(sat.record_count(u64::MAX).should_log);
         assert!(!sat.record_count(1).should_log);
+
+        // Deferred I/O error records only the first error and clears on take.
+        let mut def_w = SessionLogWriter::create(sel, None, None).unwrap();
+        assert_eq!(def_w.take_deferred_error(), None);
+        def_w.record_deferred_error(String::from("first_io_err"));
+        def_w.record_deferred_error(String::from("second_io_err"));
+        assert_eq!(def_w.take_deferred_error().as_deref(), Some("first_io_err"));
+        assert_eq!(def_w.take_deferred_error(), None);
 
         let csv_multi = dir.0.join("multi.csv");
         let mut w2 = SessionLogWriter::create(sel, None, Some(&csv_multi)).unwrap();

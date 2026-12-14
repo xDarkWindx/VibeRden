@@ -2300,14 +2300,14 @@ impl HidShmPublisher {
         target_npad: Option<viberden_hos::HidInputSample>,
         target_kb: Option<viberden_hos::HidKeyboardSample>,
         write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> bool {
+    ) -> Result<bool, E> {
         let config_dirty = hid_state.is_some_and(|s| s.generation() != self.applied_generation());
         let effective_npad = target_npad.or(self.current_live_npad);
         let npad_changed =
             target_npad.is_some_and(|sample| self.last_published_npad != Some(sample));
         let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
         if !config_dirty && !npad_changed && pending_kb.is_none() {
-            return true;
+            return Ok(false);
         }
         let next_cfg = if config_dirty {
             hid_state.map_or(
@@ -2328,10 +2328,11 @@ impl HidShmPublisher {
         );
         let kb_pushed = pending_kb
             .filter(|&kb| viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb));
-        if npad_mutated || kb_pushed.is_some() {
-            if write_shm(&self.hid_staging).is_err() {
+        let wrote = npad_mutated || kb_pushed.is_some();
+        if wrote {
+            if let Err(err) = write_shm(&self.hid_staging) {
                 self.shm_write_errors = self.shm_write_errors.saturating_add(1);
-                return false;
+                return Err(err);
             }
             std::mem::swap(&mut self.hid_mirror, &mut self.hid_staging);
         }
@@ -2343,27 +2344,70 @@ impl HidShmPublisher {
         if let Some(kb) = kb_pushed {
             self.last_keyboard = Some(kb);
         }
-        true
+        Ok(wrote)
     }
 
     fn sync_config_with_writer<E>(
         &mut self,
         hid_state: &viberden_hos::HidSharedState,
         write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> bool {
+    ) -> Result<bool, E> {
         self.publish_with_writer(Some(hid_state), None, None, write_shm)
     }
 
+    #[cfg(test)]
     fn sync_config(
         &mut self,
         host: &CliHostMemory,
         hid_paddr: GuestPAddr,
         hid_state: &viberden_hos::HidSharedState,
-    ) -> bool {
+    ) -> Result<bool, viberden_host_mem::HostMemoryError> {
         self.sync_config_with_writer(hid_state, |buf| {
             host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
         })
     }
+}
+
+fn sync_standalone_hid_for_observer<E>(
+    publisher: &mut HidShmPublisher,
+    hid_state: &viberden_hos::HidSharedState,
+    sync_error: &mut Option<String>,
+    write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    format_err: impl FnOnce(E) -> String,
+) -> bool {
+    match publisher.sync_config_with_writer(hid_state, write_shm) {
+        Ok(_) => false,
+        Err(err) => {
+            *sync_error = Some(format_err(err));
+            true
+        }
+    }
+}
+
+#[cfg(any(test, feature = "dynarmic"))]
+fn sync_verify_dual_hid_for_observer<E: std::fmt::Display>(
+    publisher: &mut HidShmPublisher,
+    hid_state: &viberden_hos::HidSharedState,
+    sync_error: &mut Option<String>,
+    write_a: impl FnOnce(&[u8]) -> Result<(), E>,
+    write_b: impl FnOnce(&[u8]) -> Result<(), E>,
+) -> bool {
+    sync_standalone_hid_for_observer(
+        publisher,
+        hid_state,
+        sync_error,
+        |buf| {
+            write_a(buf).map_err(|err| {
+                format!("failed to publish HID shared memory to verify host_a: {err}")
+            })?;
+            write_b(buf).map_err(|err| {
+                format!(
+                    "failed to publish HID shared memory to verify host_b after host_a write succeeded: {err}"
+                )
+            })
+        },
+        std::convert::identity,
+    )
 }
 
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
@@ -2487,9 +2531,10 @@ impl LiveInputHub {
                 .remote_kb
                 .then(viberden_hos::HidKeyboardSample::default),
         };
-        if !self
+        if self
             .publisher
             .publish_with_writer(hid_state, target_npad, target_kb, write_shm)
+            .is_err()
         {
             return;
         }
@@ -2716,31 +2761,42 @@ where
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
-        let mut standalone_hid = HidShmPublisher::new();
-        machine
+        let mut standalone_hid = opts.live_input.is_none().then(HidShmPublisher::new);
+        let mut hid_sync_error: Option<String> = None;
+        let report = machine
             .run_until_stop_with_observer(max_steps, |progress| {
-                if let Some(input_arc) = opts.live_input.as_ref()
-                    && let Ok(mut hub) = input_arc.lock()
-                {
-                    hub.poll_and_apply(host.as_ref(), hid_shmem_paddr, Some(hid_state.as_ref()));
-                    if let Some(reason) = hub.take_unlogged_disconnect_reason()
-                        && let Some(log_arc) = opts.session_log.as_ref()
-                        && let Ok(mut writer) = log_arc.lock()
-                        && let Err(err) = writer.emit_stats_line(
-                            viberden_policy::LogGroup::Gpu,
-                            viberden_policy::StatsLevel::Basic,
-                            false,
-                            &format!("frame_stream_warning: disconnected ({reason})"),
-                        )
-                    {
-                        writer.record_deferred_error(err);
+                if let Some(input_arc) = opts.live_input.as_ref() {
+                    if let Ok(mut hub) = input_arc.lock() {
+                        hub.poll_and_apply(
+                            host.as_ref(),
+                            hid_shmem_paddr,
+                            Some(hid_state.as_ref()),
+                        );
+                        if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                            && let Some(log_arc) = opts.session_log.as_ref()
+                            && let Ok(mut writer) = log_arc.lock()
+                            && let Err(err) = writer.emit_stats_line(
+                                viberden_policy::LogGroup::Gpu,
+                                viberden_policy::StatsLevel::Basic,
+                                false,
+                                &format!("frame_stream_warning: disconnected ({reason})"),
+                            )
+                        {
+                            writer.record_deferred_error(err);
+                        }
                     }
-                } else {
-                    let _ = standalone_hid.sync_config(
-                        host.as_ref(),
-                        hid_shmem_paddr,
+                } else if let Some(standalone) = standalone_hid.as_mut()
+                    && sync_standalone_hid_for_observer(
+                        standalone,
                         hid_state.as_ref(),
-                    );
+                        &mut hid_sync_error,
+                        |buf| {
+                            host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))
+                        },
+                        |err| format!("failed to publish HID shared memory: {err}"),
+                    )
+                {
+                    return true;
                 }
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
@@ -2753,7 +2809,11 @@ where
                     false
                 }
             })
-            .map_err(|err| format!("guest execution failed: {err}"))?
+            .map_err(|err| format!("guest execution failed: {err}"))?;
+        if let Some(err) = hid_sync_error {
+            return Err(err);
+        }
+        report
     };
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -3895,11 +3955,17 @@ where
     let hid_shmem_paddr = booted.hid_shmem_paddr;
     let hid_state = booted.service_set.hid_state();
     let mut standalone_hid = HidShmPublisher::new();
+    let mut hid_sync_error: Option<String> = None;
     let outcome = session.run_until_stop_with_observer(max_steps, |progress| {
-        let _ = standalone_hid.sync_config_with_writer(hid_state.as_ref(), |buf| {
-            host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))?;
-            host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))
-        });
+        if sync_verify_dual_hid_for_observer(
+            &mut standalone_hid,
+            hid_state.as_ref(),
+            &mut hid_sync_error,
+            |buf| host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+            |buf| host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+        ) {
+            return true;
+        }
         if progress.total_steps.is_multiple_of(256)
             && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
         {
@@ -3913,6 +3979,9 @@ where
             false
         }
     })?;
+    if let Some(err) = hid_sync_error {
+        return Err(err);
+    }
     if let Some((live, _)) = opts.control {
         match &outcome {
             VerifyOutcome::Matched(report) => {
@@ -15618,7 +15687,11 @@ mod tests {
             ),
             viberden_hos::ResultCode::SUCCESS
         );
-        assert!(standalone.sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref()));
+        assert!(
+            standalone
+                .sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref())
+                .unwrap()
+        );
         let mut readback = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
         host.read_physical_bytes(booted.hid_shmem_paddr, &mut readback)
             .unwrap();
@@ -15647,11 +15720,12 @@ mod tests {
         );
         assert_eq!(hid_state.generation(), gen_before);
         let mut invalid_writes = 0_u32;
-        assert!(
+        assert_eq!(
             standalone.sync_config_with_writer(hid_state.as_ref(), |_| -> Result<(), ()> {
                 invalid_writes += 1;
                 Ok(())
-            })
+            }),
+            Ok(false)
         );
         assert_eq!(invalid_writes, 0);
 
@@ -15673,12 +15747,19 @@ mod tests {
         );
         let mirror_before = standalone.hid_mirror.clone();
         let cfg_before = standalone.applied_cfg;
-        assert!(!standalone.sync_config_with_writer(hid_state.as_ref(), |_| Err::<(), ()>(())));
+        assert_eq!(
+            standalone.sync_config_with_writer(hid_state.as_ref(), |_| Err::<(), ()>(())),
+            Err(())
+        );
         assert_eq!(standalone.shm_write_errors(), 1);
         assert_eq!(standalone.applied_cfg, cfg_before);
         assert_eq!(standalone.hid_mirror, mirror_before);
 
-        assert!(standalone.sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref()));
+        assert!(
+            standalone
+                .sync_config(host.as_ref(), booted.hid_shmem_paddr, hid_state.as_ref())
+                .unwrap()
+        );
         assert_eq!(standalone.applied_generation(), hid_state.generation());
         host.read_physical_bytes(booted.hid_shmem_paddr, &mut readback)
             .unwrap();
@@ -15691,5 +15772,339 @@ mod tests {
             (2, 0, conn)
         );
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn single_cpu_observer_halts_and_propagates_err_on_hid_shm_write_failure() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use viberden_hos::ipc::IpcBridge as _;
+
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD503_201F, 0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA1; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let mut pub_gm = HostMappingPublisher::new(host.as_ref());
+        let mut booted = boot_nro_guest(
+            &nro_bytes,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut pub_gm,
+        )
+        .unwrap();
+        let hid_obj = booted.kernel.create_ipc_session("hid").unwrap();
+        booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
+        let hid_state = booted.service_set.hid_state();
+        assert_eq!(
+            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_hid_ipc_cmd(
+                &host,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&0_u32.to_le_bytes())
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+
+        let facts = booted.kernel.platform();
+        let wle = Rc::new(RefCell::new(None));
+        let env = super::HostRunnerEnv::new(&host, facts.cntfrq_hz, wle).unwrap();
+        let mut machine = super::GuestMachine::new(
+            InterpA64::new(),
+            env,
+            pub_gm,
+            booted.kernel,
+            booted.ipc,
+            booted.main_thread,
+            booted.plan.initial_context,
+            booted.plan.tls_va,
+            super::RunnerConfig::default(),
+        )
+        .unwrap();
+
+        let mut standalone_hid = super::HidShmPublisher::new();
+        let mut hid_sync_error: Option<String> = None;
+        let report = machine
+            .run_until_stop_with_observer(16, |_progress| {
+                super::sync_standalone_hid_for_observer(
+                    &mut standalone_hid,
+                    hid_state.as_ref(),
+                    &mut hid_sync_error,
+                    |_| Err("injected single-cpu SHM fault"),
+                    |err| format!("failed to publish HID shared memory: {err}"),
+                )
+            })
+            .unwrap();
+        assert_eq!(report.total_steps, 0);
+        assert_eq!(report.stop_reason, viberden_hos::StopReason::QuitRequested);
+        assert_eq!(standalone_hid.shm_write_errors(), 1);
+        assert_eq!(standalone_hid.applied_generation(), 0);
+        let outcome: Result<(), String> = match hid_sync_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        let err = outcome.unwrap_err();
+        assert!(
+            err.contains("failed to publish HID shared memory"),
+            "err={err}"
+        );
+        assert!(err.contains("injected single-cpu SHM fault"), "err={err}");
+        drop(machine);
+        teardown_host_memory(&host).unwrap();
+    }
+
+    fn build_verify_session_with_dirty_hid<'h>(
+        host_a: &'h super::CliHostMemory,
+        host_b: &'h super::CliHostMemory,
+        raw_nro: &[u8],
+    ) -> (
+        super::VerifySession<'h, InterpA64, InterpA64>,
+        std::sync::Arc<viberden_hos::HidSharedState>,
+        viberden_types::GuestPAddr,
+    ) {
+        use std::collections::BTreeMap;
+        use viberden_cpu_oracle::ComparePolicy;
+        use viberden_hos::ipc::IpcBridge as _;
+        use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
+        use viberden_hos::svc_abi::TlsSlotAllocator;
+
+        let mut publisher = super::MirroringPublisher::new(host_a, host_b);
+        let mut booted = boot_nro_guest(
+            raw_nro,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+        let hid_obj = booted.kernel.create_ipc_session("hid").unwrap();
+        booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
+        let hid_state = booted.service_set.hid_state();
+        let hid_paddr = booted.hid_shmem_paddr;
+        assert_eq!(
+            send_hid_ipc_cmd(
+                host_a,
+                &mut booted,
+                hid_obj,
+                100,
+                &1_u32.to_le_bytes(),
+                None
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_hid_ipc_cmd(
+                host_a,
+                &mut booted,
+                hid_obj,
+                102,
+                &[0_u8; 8],
+                Some(&0_u32.to_le_bytes())
+            ),
+            viberden_hos::ResultCode::SUCCESS
+        );
+        let facts = booted.kernel.platform();
+        let cpu_a = HostCpuMemoryAdapter::new(host_a, 0, 0, facts.cntfrq_hz).unwrap();
+        let cpu_b = HostCpuMemoryAdapter::new(host_b, 0, 0, facts.cntfrq_hz).unwrap();
+        let hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+        let hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+        let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
+        let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            booted.main_thread,
+            ThreadExecState {
+                ctx: booted.plan.initial_context,
+                tls_va: booted.plan.tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: DEFAULT_QUANTUM_TICKS,
+            },
+        );
+        let session = super::VerifySession {
+            host_a,
+            host_b,
+            publisher,
+            kernel: booted.kernel,
+            ipc: booted.ipc,
+            ref_core: InterpA64::new(),
+            cand_core: InterpA64::new(),
+            cpu_a,
+            cpu_b,
+            hle_a,
+            hle_b,
+            threads,
+            active_thread: None,
+            next_core_cursor: 0,
+            tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            icache_scratch_a: Vec::new(),
+            icache_scratch_b: Vec::new(),
+            policy: ComparePolicy::x64_verify(),
+        };
+        (session, hid_state, hid_paddr)
+    }
+
+    #[test]
+    fn verify_base_observer_halts_and_propagates_err_on_host_a_and_host_b_hid_shm_failure() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD503_201F, 0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA2; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        // Case 1: host_a succeeds, host_b fails -> halts at 0 steps, propagates host_b error.
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let (mut session, hid_state, hid_paddr) =
+                build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
+            let mut standalone_hid = super::HidShmPublisher::new();
+            let mut hid_sync_error: Option<String> = None;
+            let mut host_a_writes = 0_u32;
+            let outcome = session
+                .run_until_stop_with_observer(16, |_| {
+                    super::sync_verify_dual_hid_for_observer(
+                        &mut standalone_hid,
+                        hid_state.as_ref(),
+                        &mut hid_sync_error,
+                        |buf| {
+                            host_a_writes += 1;
+                            host_a
+                                .write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+                                .map_err(|e| e.to_string())
+                        },
+                        |_| Err(String::from("injected host_b fault")),
+                    )
+                })
+                .unwrap();
+            let super::VerifyOutcome::Matched(rep) = outcome else {
+                panic!("expected observer halt before any step");
+            };
+            assert_eq!(host_a_writes, 1);
+            assert_eq!(rep.total_steps, 0);
+            assert_eq!(rep.stop_reason, viberden_hos::StopReason::QuitRequested);
+            assert_eq!(standalone_hid.shm_write_errors(), 1);
+            assert_eq!(standalone_hid.applied_generation(), 0);
+            let err = hid_sync_error.expect("host_b failure must set hid_sync_error");
+            assert!(
+                err.contains(
+                    "failed to publish HID shared memory to verify host_b after host_a write succeeded"
+                ),
+                "err={err}"
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+
+        // Case 2: host_a fails -> host_b not called, halts at 0 steps, propagates host_a error.
+        {
+            let (host_a, host_b) = (
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            );
+            {
+                let (mut session, hid_state, _) =
+                    build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
+                let mut standalone_hid = super::HidShmPublisher::new();
+                let mut hid_sync_error: Option<String> = None;
+                let mut host_b_called = false;
+                let outcome = session
+                    .run_until_stop_with_observer(16, |_| {
+                        super::sync_verify_dual_hid_for_observer(
+                            &mut standalone_hid,
+                            hid_state.as_ref(),
+                            &mut hid_sync_error,
+                            |_| Err("injected host_a fault"),
+                            |_| {
+                                host_b_called = true;
+                                Ok(())
+                            },
+                        )
+                    })
+                    .unwrap();
+                let super::VerifyOutcome::Matched(rep) = outcome else {
+                    panic!("expected observer halt");
+                };
+                assert!(!host_b_called);
+                assert_eq!(rep.total_steps, 0);
+                assert_eq!(standalone_hid.shm_write_errors(), 1);
+                assert_eq!(standalone_hid.applied_generation(), 0);
+                let err = hid_sync_error.expect("host_a failure must set hid_sync_error");
+                assert!(
+                    err.contains("failed to publish HID shared memory to verify host_a"),
+                    "err={err}"
+                );
+            }
+            teardown_host_memory(&host_a).unwrap();
+            teardown_host_memory(&host_b).unwrap();
+        }
+
+        // Case 3: happy path -> both succeed, steps execute normally, both hosts see Fullkey-only.
+        {
+            let (host_a, host_b) = (
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            );
+            {
+                let (mut session, hid_state, hid_paddr) =
+                    build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
+                let mut standalone_hid = super::HidShmPublisher::new();
+                let mut hid_sync_error: Option<String> = None;
+                let outcome = session
+                    .run_until_stop_with_observer(16, |_| {
+                        super::sync_verify_dual_hid_for_observer(
+                            &mut standalone_hid,
+                            hid_state.as_ref(),
+                            &mut hid_sync_error,
+                            |buf| {
+                                host_a.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+                            },
+                            |buf| {
+                                host_b.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+                            },
+                        )
+                    })
+                    .unwrap();
+                assert!(hid_sync_error.is_none());
+                let super::VerifyOutcome::Matched(rep) = outcome else {
+                    panic!("expected matched verify outcome");
+                };
+                assert!(rep.total_steps > 0);
+                assert_eq!(standalone_hid.applied_generation(), hid_state.generation());
+                let mut rb_a = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+                let mut rb_b = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+                host_a.read_physical_bytes(hid_paddr, &mut rb_a).unwrap();
+                host_b.read_physical_bytes(hid_paddr, &mut rb_b).unwrap();
+                assert_eq!(rb_a, rb_b);
+                let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+                assert_eq!(
+                    read_hid_entry_style_and_latest_state(&rb_a, hh, 1),
+                    (0, 0, 0)
+                );
+            }
+            teardown_host_memory(&host_a).unwrap();
+            teardown_host_memory(&host_b).unwrap();
+        }
     }
 }

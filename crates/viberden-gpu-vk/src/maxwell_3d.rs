@@ -9233,4 +9233,54 @@ mod tests {
         assert_ne!(k_base.vs_cache_key, k_depth.vs_cache_key);
         assert_ne!(k_swiz.vs_cache_key, k_depth.vs_cache_key);
     }
+
+    #[test]
+    fn w19_non_polygon_topology_canonicalizes_polygon_mode_in_pipeline_key() {
+        let vs = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_exit()],
+        );
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_exit()],
+        );
+        let layout = Maxwell3dVertexLayout::default();
+        let limits = test_device_limits();
+        let tcfg = viberden_shader::TranslateConfig::default();
+        // Non-polygon topologies canonicalize polygon_mode to Fill in Maxwell3dPipelineKey.
+        let k_pt_fill = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        let k_pt_line = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                polygon_mode: crate::maxwell_3d_state::PolygonMode::Line,
+                ..RasterizerState::default()
+            },
+            &limits,
+            &tcfg,
+        )
+        .unwrap();
+        assert_eq!(k_pt_fill, k_pt_line);
+    }
 }

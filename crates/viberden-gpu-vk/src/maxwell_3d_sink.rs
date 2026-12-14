@@ -13389,19 +13389,40 @@ mod tests {
             (vp_l.x, vp_l.y, vp_l.width, vp_l.height),
             (2.0, 4.0, 4.0, -3.0)
         );
-        // Zero clip falls back to target dimensions and still applies LowerLeft Y-flip.
+        // Zero clip (either width==0 or height==0) falls back to target dimensions and applies LowerLeft Y-flip.
+        for clip_zero in [
+            Maxwell3dSurfaceClip {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            Maxwell3dSurfaceClip {
+                x: 2,
+                y: 1,
+                width: 0,
+                height: 4,
+            },
+            Maxwell3dSurfaceClip {
+                x: 2,
+                y: 1,
+                width: 4,
+                height: 0,
+            },
+        ] {
+            let vp_fb = map_maxwell_unscaled_viewport(lower, clip_zero, 8, 6).unwrap();
+            assert_eq!(
+                (vp_fb.x, vp_fb.y, vp_fb.width, vp_fb.height),
+                (0.0, 6.0, 8.0, -6.0)
+            );
+        }
+        // Zero target dimension with zero clip fails closed.
         let clip_zero = Maxwell3dSurfaceClip {
             x: 0,
             y: 0,
             width: 0,
             height: 0,
         };
-        let vp_fb = map_maxwell_unscaled_viewport(lower, clip_zero, 8, 6).unwrap();
-        assert_eq!(
-            (vp_fb.x, vp_fb.y, vp_fb.width, vp_fb.height),
-            (0.0, 6.0, 8.0, -6.0)
-        );
-        // Zero target dimension with zero clip fails closed.
         assert!(map_maxwell_unscaled_viewport(upper, clip_zero, 0, 6).is_err());
     }
 

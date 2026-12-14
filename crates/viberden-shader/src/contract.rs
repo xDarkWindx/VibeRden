@@ -474,8 +474,8 @@ impl ShaderCacheKey {
                     .alpha_test
                     .filter(|a| a.func != AlphaTestFunc::Always);
                 let frag_flags = u64::from(config.invert_point_coord_y)
-                    | (u64::from(config.quantize_frag_depth_unorm24) << 1)
-                    | (u64::from(effective_alpha_test.is_some()) << 2);
+                    .wrapping_add(u64::from(config.quantize_frag_depth_unorm24) << 1)
+                    .wrapping_add(u64::from(effective_alpha_test.is_some()) << 2);
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }

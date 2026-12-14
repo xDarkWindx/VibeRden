@@ -2269,21 +2269,19 @@ const F32_INF_EXP_BITS: u32 = 0x7F80_0000;
 /// with exact 24-bit UNORM spacing for host devices emulating `D24_UNORM_S8_UINT` via
 /// `D32_SFLOAT_S8_UINT`.
 ///
-/// Returns `true` when the IR explicitly stores `AttrId::FragDepth` (either in collected resources
-/// or directly in block instructions when `emit_spirv_with_config` is invoked without `collect_resources`).
+/// Returns `true` when any block instruction explicitly stores `AttrId::FragDepth`.
 fn ir_writes_frag_depth(program: &IrProgram) -> bool {
-    program.resources.output_attrs.contains(&AttrId::FragDepth)
-        || program.blocks.iter().any(|blk| {
-            blk.insts.iter().any(|n| {
-                matches!(
-                    n.inst,
-                    Inst::StoreAttr {
-                        attr: AttrId::FragDepth,
-                        ..
-                    }
-                )
-            })
+    program.blocks.iter().any(|blk| {
+        blk.insts.iter().any(|n| {
+            matches!(
+                n.inst,
+                Inst::StoreAttr {
+                    attr: AttrId::FragDepth,
+                    ..
+                }
+            )
         })
+    })
 }
 
 /// Emits exact 24-bit UNORM quantization of an `f32` depth value `raw_z` (`D-Δ14-1` §2/§3.1),

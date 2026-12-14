@@ -4,9 +4,15 @@ pub mod bundle;
 mod cfg;
 pub mod decode;
 pub mod lower;
+mod lower_bitfield;
+mod lower_conv;
+mod lower_fp;
 mod lower_fp_ext;
+mod lower_int;
 mod lower_int_ext;
+mod lower_io;
 mod lower_stage2;
+mod lower_tex;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};
 pub use decode::{

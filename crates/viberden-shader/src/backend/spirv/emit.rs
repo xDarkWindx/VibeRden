@@ -2,198 +2,37 @@
 
 use std::collections::BTreeMap;
 
+use crate::backend::spirv::emit_alu::{emit_alu_inst, lookup_val};
+use crate::backend::spirv::emit_io::{
+    emit_frag_depth_unorm24_prologue, emit_load_cbuf_dynamic, emit_store_attr_inst,
+    emit_sysval_inst, emit_terminator_inst, emit_tex_inst, input_var_key, ir_writes_frag_depth,
+    output_var_key,
+};
+use crate::backend::spirv::ops::{
+    BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX, BUILTIN_LOCAL_INVOCATION_ID,
+    BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_SAMPLE_MASK,
+    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_VERTEX_INDEX, BUILTIN_WORKGROUP_ID,
+    CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
+    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET,
+    EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN,
+    OP_CAPABILITY, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
+    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL,
+    OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
+    OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER,
+    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE,
+    STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
+    encode_literal_string, push_op,
+};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
-    AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
+    ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
     TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
-use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
-
-// SPIR-V 1.3 opcodes.
-const OP_EXT_INST_IMPORT: u16 = 11;
-const OP_EXT_INST: u16 = 12;
-const OP_MEMORY_MODEL: u16 = 14;
-const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
-const OP_CAPABILITY: u16 = 17;
-const OP_TYPE_VOID: u16 = 19;
-const OP_TYPE_BOOL: u16 = 20;
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_FLOAT: u16 = 22;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_TYPE_IMAGE: u16 = 25;
-const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
-const OP_TYPE_ARRAY: u16 = 28;
-const OP_TYPE_STRUCT: u16 = 30;
-const OP_TYPE_POINTER: u16 = 32;
-const OP_TYPE_FUNCTION: u16 = 33;
-const OP_CONSTANT_TRUE: u16 = 41;
-const OP_CONSTANT_FALSE: u16 = 42;
-const OP_CONSTANT: u16 = 43;
-const OP_FUNCTION: u16 = 54;
-const OP_FUNCTION_END: u16 = 56;
-const OP_VARIABLE: u16 = 59;
-const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
-const OP_ACCESS_CHAIN: u16 = 65;
-const OP_DECORATE: u16 = 71;
-const OP_MEMBER_DECORATE: u16 = 72;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_FETCH: u16 = 95;
-const OP_IMAGE: u16 = 100;
-const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
-const OP_IMAGE_QUERY_LEVELS: u16 = 106;
-const OP_CONVERT_F_TO_U: u16 = 109;
-const OP_CONVERT_F_TO_S: u16 = 110;
-const OP_CONVERT_S_TO_F: u16 = 111;
-const OP_CONVERT_U_TO_F: u16 = 112;
-const OP_BITCAST: u16 = 124;
-const OP_FNEGATE: u16 = 127;
-const OP_IADD: u16 = 128;
-const OP_FADD: u16 = 129;
-const OP_ISUB: u16 = 130;
-const OP_FSUB: u16 = 131;
-const OP_IMUL: u16 = 132;
-const OP_FMUL: u16 = 133;
-const OP_FDIV: u16 = 136;
-const OP_UMUL_EXTENDED: u16 = 151;
-const OP_SMUL_EXTENDED: u16 = 152;
-const OP_LOGICAL_NOT_EQUAL: u16 = 165;
-const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
-const OP_LOGICAL_NOT: u16 = 168;
-const OP_SELECT: u16 = 169;
-const OP_IEQUAL: u16 = 170;
-const OP_INOT_EQUAL: u16 = 171;
-const OP_UGREATER_THAN: u16 = 172;
-const OP_SGREATER_THAN: u16 = 173;
-const OP_UGREATER_THAN_EQUAL: u16 = 174;
-const OP_SGREATER_THAN_EQUAL: u16 = 175;
-const OP_ULESS_THAN: u16 = 176;
-const OP_SLESS_THAN: u16 = 177;
-const OP_ULESS_THAN_EQUAL: u16 = 178;
-const OP_SLESS_THAN_EQUAL: u16 = 179;
-const OP_FORD_EQUAL: u16 = 180;
-const OP_FUNORD_EQUAL: u16 = 181;
-const OP_FORD_NOT_EQUAL: u16 = 182;
-const OP_FUNORD_NOT_EQUAL: u16 = 183;
-const OP_FORD_LESS_THAN: u16 = 184;
-const OP_FUNORD_LESS_THAN: u16 = 185;
-const OP_FORD_GREATER_THAN: u16 = 186;
-const OP_FUNORD_GREATER_THAN: u16 = 187;
-const OP_FORD_LESS_THAN_EQUAL: u16 = 188;
-const OP_FUNORD_LESS_THAN_EQUAL: u16 = 189;
-const OP_FORD_GREATER_THAN_EQUAL: u16 = 190;
-const OP_FUNORD_GREATER_THAN_EQUAL: u16 = 191;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
-const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
-const OP_BITWISE_OR: u16 = 197;
-const OP_BITWISE_XOR: u16 = 198;
-const OP_BITWISE_AND: u16 = 199;
-const OP_NOT: u16 = 200;
-const OP_BITFIELD_INSERT: u16 = 201;
-const OP_BITFIELD_S_EXTRACT: u16 = 202;
-const OP_BITFIELD_U_EXTRACT: u16 = 203;
-const OP_BIT_REVERSE: u16 = 204;
-const OP_BIT_COUNT: u16 = 205;
-const OP_PHI: u16 = 245;
-const OP_LOOP_MERGE: u16 = 246;
-const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
-const OP_SWITCH: u16 = 251;
-const OP_KILL: u16 = 252;
-const OP_RETURN: u16 = 253;
-
-// Storage classes, capabilities, decorations, and GLSL.std.450 opcodes.
-const STORAGE_UNIFORM_CONSTANT: u32 = 0;
-const STORAGE_INPUT: u32 = 1;
-const STORAGE_UNIFORM: u32 = 2;
-const STORAGE_OUTPUT: u32 = 3;
-const STORAGE_FUNCTION: u32 = 7;
-const CAP_SHADER: u32 = 1;
-const CAP_IMAGE_QUERY: u32 = 50;
-const CAP_GROUP_NON_UNIFORM: u32 = 61;
-const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
-const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
-const EXEC_MODE_LOCAL_SIZE: u32 = 17;
-const DEC_BLOCK: u32 = 2;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_BUILT_IN: u32 = 11;
-const DEC_NO_PERSPECTIVE: u32 = 13;
-const DEC_FLAT: u32 = 14;
-const DEC_LOCATION: u32 = 30;
-const DEC_BINDING: u32 = 33;
-const DEC_DESCRIPTOR_SET: u32 = 34;
-const DEC_OFFSET: u32 = 35;
-const DEC_NO_CONTRACTION: u32 = 42;
-const BUILTIN_POSITION: u32 = 0;
-const BUILTIN_POINT_SIZE: u32 = 1;
-const BUILTIN_FRAG_COORD: u32 = 15;
-const BUILTIN_POINT_COORD: u32 = 16;
-const BUILTIN_SAMPLE_MASK: u32 = 20;
-const BUILTIN_FRAG_DEPTH: u32 = 22;
-const BUILTIN_WORKGROUP_ID: u32 = 26;
-const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
-const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
-const BUILTIN_VERTEX_INDEX: u32 = 42;
-const BUILTIN_INSTANCE_INDEX: u32 = 43;
-const IMAGE_OPERAND_LOD: u32 = 2;
-const IMAGE_OPERAND_GRAD: u32 = 4;
-const GLSL_ROUND_EVEN: u32 = 2;
-const GLSL_TRUNC: u32 = 3;
-const GLSL_FABS: u32 = 4;
-const GLSL_SABS: u32 = 5;
-const GLSL_FLOOR: u32 = 8;
-const GLSL_CEIL: u32 = 9;
-const GLSL_SIN: u32 = 13;
-const GLSL_COS: u32 = 14;
-const GLSL_EXP2: u32 = 29;
-const GLSL_LOG2: u32 = 30;
-const GLSL_SQRT: u32 = 31;
-const GLSL_INVERSE_SQRT: u32 = 32;
-const GLSL_FMIN: u32 = 37;
-const GLSL_UMIN: u32 = 38;
-const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
-const GLSL_UMAX: u32 = 41;
-const GLSL_SMAX: u32 = 42;
-const GLSL_FMA: u32 = 50;
-const GLSL_PACK_HALF_2X16: u32 = 58;
-const GLSL_UNPACK_HALF_2X16: u32 = 62;
-const GLSL_FIND_SMSB: u32 = 74;
-const GLSL_FIND_UMSB: u32 = 75;
-
-fn push_op(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let word_count = u32::try_from(operands.len().saturating_add(1)).unwrap_or(u32::MAX);
-    out.push((word_count << 16).wrapping_add(u32::from(opcode)));
-    out.extend_from_slice(operands);
-}
-
-fn encode_literal_string(s: &str) -> Vec<u32> {
-    let bytes = s.as_bytes();
-    let total = bytes.len().saturating_add(1);
-    let words = total.div_ceil(4);
-    let mut out = Vec::with_capacity(words);
-    for w in 0..words {
-        let base = w.saturating_mul(4);
-        let b0 = bytes.get(base).copied().unwrap_or(0);
-        let b1 = bytes.get(base.saturating_add(1)).copied().unwrap_or(0);
-        let b2 = bytes.get(base.saturating_add(2)).copied().unwrap_or(0);
-        let b3 = bytes.get(base.saturating_add(3)).copied().unwrap_or(0);
-        out.push(u32::from_le_bytes([b0, b1, b2, b3]));
-    }
-    out
-}
+use crate::ir::{AttrId, BlockId, Inst, IrProgram, IrType, LocalId, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum VarKey {
+pub(super) enum VarKey {
     InputPosition,
     OutputPosition,
     OutputPointSize,
@@ -210,60 +49,60 @@ enum VarKey {
     InputWorkgroupId,
 }
 
-struct SpirvBuilder<'a> {
-    stage: ShaderStage,
-    input_generic_imap: &'a BTreeMap<u8, PixelImap>,
-    config: &'a TranslateConfig,
-    next_id: u32,
-    annotations: Vec<u32>,
-    types_consts_vars: Vec<u32>,
-    body: Vec<u32>,
-    ty_void: u32,
-    ty_fn: u32,
-    ty_bool: u32,
-    ty_u32: u32,
-    ty_f32: u32,
-    ty_vec4_f32: u32,
-    ty_vec4_u32: u32,
-    ty_ptr_in_vec4: u32,
-    ty_ptr_out_vec4: u32,
-    ty_ptr_in_f32: u32,
-    ty_ptr_out_f32: u32,
-    ty_ptr_uniform_u32: u32,
-    ty_i32: Option<u32>,
-    ty_vec4_i32: Option<u32>,
-    ty_ptr_out_vec4_u32: Option<u32>,
-    ty_ptr_out_u32: Option<u32>,
-    ty_ptr_out_vec4_i32: Option<u32>,
-    ty_ptr_out_i32: Option<u32>,
-    ty_ptr_fn_u32: Option<u32>,
-    ty_ptr_fn_bool: Option<u32>,
-    ty_ptr_fn_f32: Option<u32>,
-    ty_struct_u32_pair: Option<u32>,
-    ty_vec2_f32: Option<u32>,
-    ty_ptr_in_vec2_f32: Option<u32>,
-    ty_vec2_u32: Option<u32>,
-    ty_vec3_u32: Option<u32>,
-    ty_ptr_in_u32: Option<u32>,
-    ty_ptr_in_vec3_u32: Option<u32>,
-    ty_image_2d: Option<u32>,
-    ty_sampled_image_2d: Option<u32>,
-    ty_ptr_uc_sampled_image_2d: Option<u32>,
-    glsl_ext_id: u32,
-    needs_group_non_uniform: bool,
-    needs_image_query: bool,
-    const_true: Option<u32>,
-    const_false: Option<u32>,
-    consts_u32: BTreeMap<u32, u32>,
-    consts_f32: BTreeMap<u32, u32>,
-    io_vars: BTreeMap<VarKey, u32>,
-    interface_order: Vec<u32>,
-    cbuf_vars: BTreeMap<u32, (u32, u32)>,
-    tex2d_vars: BTreeMap<(Option<u32>, u32), u32>,
+pub(super) struct SpirvBuilder<'a> {
+    pub(super) stage: ShaderStage,
+    pub(super) input_generic_imap: &'a BTreeMap<u8, PixelImap>,
+    pub(super) config: &'a TranslateConfig,
+    pub(super) next_id: u32,
+    pub(super) annotations: Vec<u32>,
+    pub(super) types_consts_vars: Vec<u32>,
+    pub(super) body: Vec<u32>,
+    pub(super) ty_void: u32,
+    pub(super) ty_fn: u32,
+    pub(super) ty_bool: u32,
+    pub(super) ty_u32: u32,
+    pub(super) ty_f32: u32,
+    pub(super) ty_vec4_f32: u32,
+    pub(super) ty_vec4_u32: u32,
+    pub(super) ty_ptr_in_vec4: u32,
+    pub(super) ty_ptr_out_vec4: u32,
+    pub(super) ty_ptr_in_f32: u32,
+    pub(super) ty_ptr_out_f32: u32,
+    pub(super) ty_ptr_uniform_u32: u32,
+    pub(super) ty_i32: Option<u32>,
+    pub(super) ty_vec4_i32: Option<u32>,
+    pub(super) ty_ptr_out_vec4_u32: Option<u32>,
+    pub(super) ty_ptr_out_u32: Option<u32>,
+    pub(super) ty_ptr_out_vec4_i32: Option<u32>,
+    pub(super) ty_ptr_out_i32: Option<u32>,
+    pub(super) ty_ptr_fn_u32: Option<u32>,
+    pub(super) ty_ptr_fn_bool: Option<u32>,
+    pub(super) ty_ptr_fn_f32: Option<u32>,
+    pub(super) ty_struct_u32_pair: Option<u32>,
+    pub(super) ty_vec2_f32: Option<u32>,
+    pub(super) ty_ptr_in_vec2_f32: Option<u32>,
+    pub(super) ty_vec2_u32: Option<u32>,
+    pub(super) ty_vec3_u32: Option<u32>,
+    pub(super) ty_ptr_in_u32: Option<u32>,
+    pub(super) ty_ptr_in_vec3_u32: Option<u32>,
+    pub(super) ty_image_2d: Option<u32>,
+    pub(super) ty_sampled_image_2d: Option<u32>,
+    pub(super) ty_ptr_uc_sampled_image_2d: Option<u32>,
+    pub(super) glsl_ext_id: u32,
+    pub(super) needs_group_non_uniform: bool,
+    pub(super) needs_image_query: bool,
+    pub(super) const_true: Option<u32>,
+    pub(super) const_false: Option<u32>,
+    pub(super) consts_u32: BTreeMap<u32, u32>,
+    pub(super) consts_f32: BTreeMap<u32, u32>,
+    pub(super) io_vars: BTreeMap<VarKey, u32>,
+    pub(super) interface_order: Vec<u32>,
+    pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
+    pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), u32>,
 }
 
 impl<'a> SpirvBuilder<'a> {
-    fn new(
+    pub(super) fn new(
         stage: ShaderStage,
         input_generic_imap: &'a BTreeMap<u8, PixelImap>,
         config: &'a TranslateConfig,
@@ -380,13 +219,13 @@ impl<'a> SpirvBuilder<'a> {
         b
     }
 
-    fn alloc_id(&mut self) -> u32 {
+    pub(super) fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         id
     }
 
-    fn type_id(&self, ty: IrType) -> u32 {
+    pub(super) fn type_id(&self, ty: IrType) -> u32 {
         match ty {
             IrType::U1 => self.ty_bool,
             IrType::U32 | IrType::U64 => self.ty_u32,
@@ -395,7 +234,7 @@ impl<'a> SpirvBuilder<'a> {
         }
     }
 
-    fn const_bool(&mut self, val: bool) -> u32 {
+    pub(super) fn const_bool(&mut self, val: bool) -> u32 {
         if val {
             if let Some(id) = self.const_true {
                 return id;
@@ -423,7 +262,7 @@ impl<'a> SpirvBuilder<'a> {
         }
     }
 
-    fn const_u32(&mut self, val: u32) -> u32 {
+    pub(super) fn const_u32(&mut self, val: u32) -> u32 {
         if let Some(&id) = self.consts_u32.get(&val) {
             return id;
         }
@@ -437,7 +276,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn const_f32(&mut self, bits: u32) -> u32 {
+    pub(super) fn const_f32(&mut self, bits: u32) -> u32 {
         if let Some(&id) = self.consts_f32.get(&bits) {
             return id;
         }
@@ -451,7 +290,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_struct_u32_pair(&mut self) -> u32 {
+    pub(super) fn ty_struct_u32_pair(&mut self) -> u32 {
         if let Some(id) = self.ty_struct_u32_pair {
             return id;
         }
@@ -465,7 +304,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_vec2_f32(&mut self) -> u32 {
+    pub(super) fn ty_vec2_f32(&mut self) -> u32 {
         if let Some(id) = self.ty_vec2_f32 {
             return id;
         }
@@ -479,7 +318,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_in_vec2_f32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_in_vec2_f32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_in_vec2_f32 {
             return id;
         }
@@ -494,7 +333,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_vec2_u32(&mut self) -> u32 {
+    pub(super) fn ty_vec2_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_vec2_u32 {
             return id;
         }
@@ -508,7 +347,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_vec3_u32(&mut self) -> u32 {
+    pub(super) fn ty_vec3_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_vec3_u32 {
             return id;
         }
@@ -522,7 +361,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_in_u32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_in_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_in_u32 {
             return id;
         }
@@ -536,7 +375,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_in_vec3_u32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_in_vec3_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_in_vec3_u32 {
             return id;
         }
@@ -551,7 +390,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_image_2d(&mut self) -> u32 {
+    pub(super) fn ty_image_2d(&mut self) -> u32 {
         if let Some(id) = self.ty_image_2d {
             return id;
         }
@@ -566,7 +405,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_sampled_image_2d(&mut self) -> u32 {
+    pub(super) fn ty_sampled_image_2d(&mut self) -> u32 {
         if let Some(id) = self.ty_sampled_image_2d {
             return id;
         }
@@ -581,7 +420,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_uc_sampled_image_2d(&mut self) -> u32 {
+    pub(super) fn ty_ptr_uc_sampled_image_2d(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_uc_sampled_image_2d {
             return id;
         }
@@ -596,7 +435,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_i32(&mut self) -> u32 {
+    pub(super) fn ty_i32(&mut self) -> u32 {
         if let Some(id) = self.ty_i32 {
             return id;
         }
@@ -606,7 +445,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_vec4_i32(&mut self) -> u32 {
+    pub(super) fn ty_vec4_i32(&mut self) -> u32 {
         if let Some(id) = self.ty_vec4_i32 {
             return id;
         }
@@ -621,7 +460,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_out_vec4_u32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_out_vec4_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_out_vec4_u32 {
             return id;
         }
@@ -635,7 +474,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_out_u32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_out_u32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_out_u32 {
             return id;
         }
@@ -649,7 +488,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_out_vec4_i32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_out_vec4_i32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_out_vec4_i32 {
             return id;
         }
@@ -664,7 +503,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_out_i32(&mut self) -> u32 {
+    pub(super) fn ty_ptr_out_i32(&mut self) -> u32 {
         if let Some(id) = self.ty_ptr_out_i32 {
             return id;
         }
@@ -679,7 +518,7 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    fn ty_ptr_fn(&mut self, ty: IrType) -> Result<u32, ShaderError> {
+    pub(super) fn ty_ptr_fn(&mut self, ty: IrType) -> Result<u32, ShaderError> {
         let (slot, pointee) = match ty {
             IrType::U32 => (&mut self.ty_ptr_fn_u32, self.ty_u32),
             IrType::U1 => (&mut self.ty_ptr_fn_bool, self.ty_bool),
@@ -705,7 +544,7 @@ impl<'a> SpirvBuilder<'a> {
         Ok(id)
     }
 
-    fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
+    pub(super) fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
         self.config
             .color_output_types
             .get(usize::from(rt))
@@ -716,7 +555,14 @@ impl<'a> SpirvBuilder<'a> {
             })
     }
 
-    fn emit_builtin_var(&mut self, id: u32, builtin: u32, ptr_ty: u32, storage: u32, flat: bool) {
+    pub(super) fn emit_builtin_var(
+        &mut self,
+        id: u32,
+        builtin: u32,
+        ptr_ty: u32,
+        storage: u32,
+        flat: bool,
+    ) {
         push_op(
             &mut self.annotations,
             OP_DECORATE,
@@ -732,7 +578,7 @@ impl<'a> SpirvBuilder<'a> {
         );
     }
 
-    fn declare_sample_mask_var(&mut self, id: u32) {
+    pub(super) fn declare_sample_mask_var(&mut self, id: u32) {
         let len_one = self.const_u32(1);
         let arr_ty = self.alloc_id();
         push_op(
@@ -749,7 +595,7 @@ impl<'a> SpirvBuilder<'a> {
         self.emit_builtin_var(id, BUILTIN_SAMPLE_MASK, ptr_arr_ty, STORAGE_OUTPUT, false);
     }
 
-    fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
+    pub(super) fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
         }
@@ -898,7 +744,12 @@ impl<'a> SpirvBuilder<'a> {
         Ok(id)
     }
 
-    fn declare_tex2d(&mut self, binding: u32, cbuf_binding: Option<u32>, cbuf_byte_offset: u32) {
+    pub(super) fn declare_tex2d(
+        &mut self,
+        binding: u32,
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+    ) {
         if self
             .tex2d_vars
             .contains_key(&(cbuf_binding, cbuf_byte_offset))
@@ -926,7 +777,7 @@ impl<'a> SpirvBuilder<'a> {
             .insert((cbuf_binding, cbuf_byte_offset), var_id);
     }
 
-    fn lookup_tex2d_var(
+    pub(super) fn lookup_tex2d_var(
         &self,
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
@@ -940,7 +791,12 @@ impl<'a> SpirvBuilder<'a> {
             })
     }
 
-    fn declare_cbuf(&mut self, guest_slot: u32, descriptor_binding: u32, max_byte_offset: u32) {
+    pub(super) fn declare_cbuf(
+        &mut self,
+        guest_slot: u32,
+        descriptor_binding: u32,
+        max_byte_offset: u32,
+    ) {
         let vec4_count = (max_byte_offset / 16).saturating_add(1);
         let len_id = self.const_u32(vec4_count);
         let arr_ty = self.alloc_id();
@@ -992,1122 +848,6 @@ impl<'a> SpirvBuilder<'a> {
         );
         self.cbuf_vars.insert(guest_slot, (var_id, vec4_count));
     }
-}
-
-fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
-    match (stage, attr) {
-        (ShaderStage::Fragment, AttrId::Position(c)) if c < 4 => {
-            Some((VarKey::InputPosition, u32::from(c)))
-        }
-        (ShaderStage::Fragment, AttrId::PointCoord(c)) if c < 2 => {
-            Some((VarKey::InputPointCoord, u32::from(c)))
-        }
-        (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::Generic(loc, c)) if c < 4 => {
-            Some((VarKey::InputGeneric(loc), u32::from(c)))
-        }
-        _ => None,
-    }
-}
-
-fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
-    match (stage, attr) {
-        (ShaderStage::Vertex, AttrId::Position(c)) if c < 4 => {
-            Some((VarKey::OutputPosition, u32::from(c)))
-        }
-        (ShaderStage::Vertex, AttrId::PointSize) => Some((VarKey::OutputPointSize, 0)),
-        (ShaderStage::Vertex, AttrId::Generic(loc, c)) if c < 4 => {
-            Some((VarKey::OutputGeneric(loc), u32::from(c)))
-        }
-        (ShaderStage::Fragment, AttrId::ColorTarget(rt, c)) if c < 4 => {
-            Some((VarKey::OutputColor(rt), u32::from(c)))
-        }
-        (ShaderStage::Fragment, AttrId::FragDepth) => Some((VarKey::OutputFragDepth, 0)),
-        (ShaderStage::Fragment, AttrId::SampleMask) => Some((VarKey::OutputSampleMask, 0)),
-        _ => None,
-    }
-}
-
-fn lookup_val(v: ValueId, map: &BTreeMap<ValueId, u32>) -> Result<u32, ShaderError> {
-    map.get(&v).copied().ok_or(ShaderError::InvalidSpirv {
-        word_offset: 0,
-        reason: "SSA value used before definition",
-    })
-}
-
-fn emit_binary(
-    b: &mut SpirvBuilder<'_>,
-    op: u16,
-    ty: u32,
-    lhs: ValueId,
-    rhs: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let la = lookup_val(lhs, val_map)?;
-    let lb = lookup_val(rhs, val_map)?;
-    let res = b.alloc_id();
-    push_op(&mut b.body, op, &[ty, res, la, lb]);
-    Ok(res)
-}
-
-fn emit_unary(
-    b: &mut SpirvBuilder<'_>,
-    op: u16,
-    ty: u32,
-    src: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let ls = lookup_val(src, val_map)?;
-    let res = b.alloc_id();
-    push_op(&mut b.body, op, &[ty, res, ls]);
-    Ok(res)
-}
-
-const fn cmp_f32_opcode(op: CmpOp, ordered: bool) -> u16 {
-    match (op, ordered) {
-        (CmpOp::Eq, true) => OP_FORD_EQUAL,
-        (CmpOp::Eq, false) => OP_FUNORD_EQUAL,
-        (CmpOp::Ne, true) => OP_FORD_NOT_EQUAL,
-        (CmpOp::Ne, false) => OP_FUNORD_NOT_EQUAL,
-        (CmpOp::Lt, true) => OP_FORD_LESS_THAN,
-        (CmpOp::Lt, false) => OP_FUNORD_LESS_THAN,
-        (CmpOp::Le, true) => OP_FORD_LESS_THAN_EQUAL,
-        (CmpOp::Le, false) => OP_FUNORD_LESS_THAN_EQUAL,
-        (CmpOp::Gt, true) => OP_FORD_GREATER_THAN,
-        (CmpOp::Gt, false) => OP_FUNORD_GREATER_THAN,
-        (CmpOp::Ge, true) => OP_FORD_GREATER_THAN_EQUAL,
-        (CmpOp::Ge, false) => OP_FUNORD_GREATER_THAN_EQUAL,
-    }
-}
-
-fn emit_glsl_unary(
-    b: &mut SpirvBuilder,
-    ext_op: u32,
-    ty: u32,
-    src: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let ls = lookup_val(src, val_map)?;
-    let res = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[ty, res, b.glsl_ext_id, ext_op, ls],
-    );
-    Ok(res)
-}
-
-fn emit_glsl_binary(
-    b: &mut SpirvBuilder,
-    ext_op: u32,
-    ty: u32,
-    lhs: ValueId,
-    rhs: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let la = lookup_val(lhs, val_map)?;
-    let lb = lookup_val(rhs, val_map)?;
-    let res = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[ty, res, b.glsl_ext_id, ext_op, la, lb],
-    );
-    Ok(res)
-}
-
-fn emit_mul_hi(
-    b: &mut SpirvBuilder<'_>,
-    spv_op: u16,
-    a: ValueId,
-    c: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let (la, lc) = (lookup_val(a, val_map)?, lookup_val(c, val_map)?);
-    let pair_ty = b.ty_struct_u32_pair();
-    let pair_id = b.alloc_id();
-    push_op(&mut b.body, spv_op, &[pair_ty, pair_id, la, lc]);
-    let hi_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_COMPOSITE_EXTRACT,
-        &[b.ty_u32, hi_id, pair_id, 1],
-    );
-    Ok(hi_id)
-}
-
-fn emit_alu_inst(
-    b: &mut SpirvBuilder<'_>,
-    inst: &Inst,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<Option<u32>, ShaderError> {
-    let res = match *inst {
-        Inst::FAdd(a, c) => emit_binary(b, OP_FADD, b.ty_f32, a, c, val_map)?,
-        Inst::FMul(a, c) => emit_binary(b, OP_FMUL, b.ty_f32, a, c, val_map)?,
-        Inst::FDiv(a, c) => emit_binary(b, OP_FDIV, b.ty_f32, a, c, val_map)?,
-        Inst::FFma(a, m, c) => {
-            let (la, lm, lc) = (
-                lookup_val(a, val_map)?,
-                lookup_val(m, val_map)?,
-                lookup_val(c, val_map)?,
-            );
-            let id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_EXT_INST,
-                &[b.ty_f32, id, b.glsl_ext_id, GLSL_FMA, la, lm, lc],
-            );
-            id
-        }
-        Inst::FNeg(a) => emit_unary(b, OP_FNEGATE, b.ty_f32, a, val_map)?,
-        Inst::FAbs(a) => emit_glsl_unary(b, GLSL_FABS, b.ty_f32, a, val_map)?,
-        Inst::FSqrt(a) => emit_glsl_unary(b, GLSL_SQRT, b.ty_f32, a, val_map)?,
-        Inst::FInvSqrt(a) => emit_glsl_unary(b, GLSL_INVERSE_SQRT, b.ty_f32, a, val_map)?,
-        Inst::FSin(a) => emit_glsl_unary(b, GLSL_SIN, b.ty_f32, a, val_map)?,
-        Inst::FCos(a) => emit_glsl_unary(b, GLSL_COS, b.ty_f32, a, val_map)?,
-        Inst::FExp2(a) => emit_glsl_unary(b, GLSL_EXP2, b.ty_f32, a, val_map)?,
-        Inst::FLog2(a) => emit_glsl_unary(b, GLSL_LOG2, b.ty_f32, a, val_map)?,
-        Inst::FMin(a, c) => emit_glsl_binary(b, GLSL_FMIN, b.ty_f32, a, c, val_map)?,
-        Inst::FMax(a, c) => emit_glsl_binary(b, GLSL_FMAX, b.ty_f32, a, c, val_map)?,
-        Inst::FRoundEven(a) => emit_glsl_unary(b, GLSL_ROUND_EVEN, b.ty_f32, a, val_map)?,
-        Inst::FFloor(a) => emit_glsl_unary(b, GLSL_FLOOR, b.ty_f32, a, val_map)?,
-        Inst::FCeil(a) => emit_glsl_unary(b, GLSL_CEIL, b.ty_f32, a, val_map)?,
-        Inst::FTrunc(a) => emit_glsl_unary(b, GLSL_TRUNC, b.ty_f32, a, val_map)?,
-        Inst::IAdd(a, c) => emit_binary(b, OP_IADD, b.ty_u32, a, c, val_map)?,
-        Inst::ISub(a, c) => emit_binary(b, OP_ISUB, b.ty_u32, a, c, val_map)?,
-        Inst::IMul(a, c) => emit_binary(b, OP_IMUL, b.ty_u32, a, c, val_map)?,
-        Inst::UMulHi(a, c) => emit_mul_hi(b, OP_UMUL_EXTENDED, a, c, val_map)?,
-        Inst::SMulHi(a, c) => emit_mul_hi(b, OP_SMUL_EXTENDED, a, c, val_map)?,
-        Inst::SMin(a, c) => emit_glsl_binary(b, GLSL_SMIN, b.ty_u32, a, c, val_map)?,
-        Inst::SMax(a, c) => emit_glsl_binary(b, GLSL_SMAX, b.ty_u32, a, c, val_map)?,
-        Inst::UMin(a, c) => emit_glsl_binary(b, GLSL_UMIN, b.ty_u32, a, c, val_map)?,
-        Inst::UMax(a, c) => emit_glsl_binary(b, GLSL_UMAX, b.ty_u32, a, c, val_map)?,
-        Inst::SAbs(a) => emit_glsl_unary(b, GLSL_SABS, b.ty_u32, a, val_map)?,
-        Inst::Shl(a, c) => emit_binary(b, OP_SHIFT_LEFT_LOGICAL, b.ty_u32, a, c, val_map)?,
-        Inst::ShrU(a, c) => emit_binary(b, OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, a, c, val_map)?,
-        Inst::ShrS(a, c) => emit_binary(b, OP_SHIFT_RIGHT_ARITHMETIC, b.ty_u32, a, c, val_map)?,
-        Inst::BitFieldExtract {
-            base,
-            offset,
-            count,
-            signed,
-        } => {
-            let (lb, lo, lc) = (
-                lookup_val(base, val_map)?,
-                lookup_val(offset, val_map)?,
-                lookup_val(count, val_map)?,
-            );
-            let id = b.alloc_id();
-            let op = if signed {
-                OP_BITFIELD_S_EXTRACT
-            } else {
-                OP_BITFIELD_U_EXTRACT
-            };
-            push_op(&mut b.body, op, &[b.ty_u32, id, lb, lo, lc]);
-            id
-        }
-        Inst::BitFieldInsert {
-            base,
-            insert,
-            offset,
-            count,
-        } => {
-            let (lb, li, lo, lc) = (
-                lookup_val(base, val_map)?,
-                lookup_val(insert, val_map)?,
-                lookup_val(offset, val_map)?,
-                lookup_val(count, val_map)?,
-            );
-            let id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_BITFIELD_INSERT,
-                &[b.ty_u32, id, lb, li, lo, lc],
-            );
-            id
-        }
-        Inst::ConvertSToF(src) => emit_unary(b, OP_CONVERT_S_TO_F, b.ty_f32, src, val_map)?,
-        Inst::ConvertUToF(src) => emit_unary(b, OP_CONVERT_U_TO_F, b.ty_f32, src, val_map)?,
-        Inst::ConvertFToS(src) => emit_unary(b, OP_CONVERT_F_TO_S, b.ty_u32, src, val_map)?,
-        Inst::ConvertFToU(src) => emit_unary(b, OP_CONVERT_F_TO_U, b.ty_u32, src, val_map)?,
-        Inst::PackHalf2x16(lo, hi) => emit_pack_half_2x16(b, lo, hi, val_map)?,
-        Inst::UnpackHalf2x16 { packed, high } => emit_unpack_half_2x16(b, packed, high, val_map)?,
-        Inst::BitAnd(a, c) => emit_binary(b, OP_BITWISE_AND, b.ty_u32, a, c, val_map)?,
-        Inst::BitOr(a, c) => emit_binary(b, OP_BITWISE_OR, b.ty_u32, a, c, val_map)?,
-        Inst::BitXor(a, c) => emit_binary(b, OP_BITWISE_XOR, b.ty_u32, a, c, val_map)?,
-        Inst::BitNot(a) => emit_unary(b, OP_NOT, b.ty_u32, a, val_map)?,
-        Inst::BitReverse(a) => emit_unary(b, OP_BIT_REVERSE, b.ty_u32, a, val_map)?,
-        Inst::BitCount(a) => emit_unary(b, OP_BIT_COUNT, b.ty_u32, a, val_map)?,
-        Inst::FindUMsb(a) => emit_glsl_unary(b, GLSL_FIND_UMSB, b.ty_u32, a, val_map)?,
-        Inst::FindSMsb(a) => emit_glsl_unary(b, GLSL_FIND_SMSB, b.ty_u32, a, val_map)?,
-        Inst::LogicalNot(a) => emit_unary(b, OP_LOGICAL_NOT, b.ty_bool, a, val_map)?,
-        Inst::LogicalAnd(a, c) => emit_binary(b, OP_LOGICAL_AND, b.ty_bool, a, c, val_map)?,
-        Inst::LogicalOr(a, c) => emit_binary(b, OP_LOGICAL_OR, b.ty_bool, a, c, val_map)?,
-        Inst::LogicalXor(a, c) => emit_binary(b, OP_LOGICAL_NOT_EQUAL, b.ty_bool, a, c, val_map)?,
-        Inst::Select {
-            cond,
-            if_true,
-            if_false,
-            ty,
-        } => {
-            let (lc, lt, lf) = (
-                lookup_val(cond, val_map)?,
-                lookup_val(if_true, val_map)?,
-                lookup_val(if_false, val_map)?,
-            );
-            let id = b.alloc_id();
-            let ty_id = b.type_id(ty);
-            push_op(&mut b.body, OP_SELECT, &[ty_id, id, lc, lt, lf]);
-            id
-        }
-        Inst::CmpF32 {
-            op,
-            ordered,
-            lhs,
-            rhs,
-        } => emit_binary(b, cmp_f32_opcode(op, ordered), b.ty_bool, lhs, rhs, val_map)?,
-        Inst::CmpU32 {
-            op,
-            signed,
-            lhs,
-            rhs,
-        } => {
-            let spv_op = match (op, signed) {
-                (CmpOp::Eq, _) => OP_IEQUAL,
-                (CmpOp::Ne, _) => OP_INOT_EQUAL,
-                (CmpOp::Lt, false) => OP_ULESS_THAN,
-                (CmpOp::Lt, true) => OP_SLESS_THAN,
-                (CmpOp::Le, false) => OP_ULESS_THAN_EQUAL,
-                (CmpOp::Le, true) => OP_SLESS_THAN_EQUAL,
-                (CmpOp::Gt, false) => OP_UGREATER_THAN,
-                (CmpOp::Gt, true) => OP_SGREATER_THAN,
-                (CmpOp::Ge, false) => OP_UGREATER_THAN_EQUAL,
-                (CmpOp::Ge, true) => OP_SGREATER_THAN_EQUAL,
-            };
-            emit_binary(b, spv_op, b.ty_bool, lhs, rhs, val_map)?
-        }
-        Inst::BitcastU32ToF32(src) => emit_unary(b, OP_BITCAST, b.ty_f32, src, val_map)?,
-        Inst::BitcastF32ToU32(src) => emit_unary(b, OP_BITCAST, b.ty_u32, src, val_map)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(res))
-}
-
-fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
-    let Some(&pos_var) = b.io_vars.get(&VarKey::OutputPosition) else {
-        return Ok(());
-    };
-    if !b.config.viewport_swizzle.is_identity() {
-        let lanes = b.config.viewport_swizzle.lanes();
-        if lanes.iter().any(|&lane| lane >= 8) {
-            return Err(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "viewport swizzle lane out of range (must be < 8)",
-            });
-        }
-        let loaded_pos = b.alloc_id();
-        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded_pos, pos_var]);
-        let mut comps = [0u32; 4];
-        for (dst, &lane) in comps.iter_mut().zip(lanes.iter()) {
-            let src_idx = u32::from(lane >> 1);
-            let extracted = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_EXTRACT,
-                &[b.ty_f32, extracted, loaded_pos, src_idx],
-            );
-            *dst = if (lane & 1) != 0 {
-                let neg = b.alloc_id();
-                push_op(&mut b.body, OP_FNEGATE, &[b.ty_f32, neg, extracted]);
-                neg
-            } else {
-                extracted
-            };
-        }
-        let swizzled = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_COMPOSITE_CONSTRUCT,
-            &[
-                b.ty_vec4_f32,
-                swizzled,
-                comps[0],
-                comps[1],
-                comps[2],
-                comps[3],
-            ],
-        );
-        push_op(&mut b.body, OP_STORE, &[pos_var, swizzled]);
-    }
-    if b.config.convert_depth_mode_minus_one_to_one {
-        let depth_pos = b.alloc_id();
-        let z_val = b.alloc_id();
-        let w_val = b.alloc_id();
-        let sum_val = b.alloc_id();
-        let half_val = b.const_f32(0.5_f32.to_bits());
-        let scaled_z = b.alloc_id();
-        let idx_z = b.const_u32(2);
-        let ptr_z = b.alloc_id();
-        push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, depth_pos, pos_var]);
-        push_op(
-            &mut b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[b.ty_f32, z_val, depth_pos, 2],
-        );
-        push_op(
-            &mut b.body,
-            OP_COMPOSITE_EXTRACT,
-            &[b.ty_f32, w_val, depth_pos, 3],
-        );
-        push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum_val, z_val, w_val]);
-        push_op(
-            &mut b.body,
-            OP_FMUL,
-            &[b.ty_f32, scaled_z, sum_val, half_val],
-        );
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[b.ty_ptr_out_f32, ptr_z, pos_var, idx_z],
-        );
-        push_op(&mut b.body, OP_STORE, &[ptr_z, scaled_z]);
-    }
-    Ok(())
-}
-
-fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
-    if b.stage == ShaderStage::Vertex {
-        emit_vertex_return_epilogue(b)?;
-        return Ok(false);
-    }
-    if b.stage != ShaderStage::Fragment {
-        return Ok(false);
-    }
-    let Some(at) = b
-        .config
-        .alpha_test
-        .filter(|a| a.func != AlphaTestFunc::Always)
-    else {
-        return Ok(false);
-    };
-    // `Never` always discards regardless of RT0 format or presence.
-    if at.func == AlphaTestFunc::Never {
-        push_op(&mut b.body, OP_KILL, &[]);
-        return Ok(true);
-    }
-    if b.config.color_output_types[0] != ColorOutputType::Float {
-        return Err(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "alpha_test_non_float_rt0",
-        });
-    }
-    let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
-        return Err(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "alpha_test_missing_rt0",
-        });
-    };
-    // NaN `ref` always fails ordered comparisons (including `OpFOrdNotEqual`); emit
-    // unconditional `OpKill` without materializing NaN.
-    if f32::from_bits(at.ref_bits).is_nan() {
-        push_op(&mut b.body, OP_KILL, &[]);
-        return Ok(true);
-    }
-    let cmp_op = match at.func {
-        AlphaTestFunc::Less => OP_FORD_LESS_THAN,
-        AlphaTestFunc::Equal => OP_FORD_EQUAL,
-        AlphaTestFunc::LessOrEqual => OP_FORD_LESS_THAN_EQUAL,
-        AlphaTestFunc::Greater => OP_FORD_GREATER_THAN,
-        AlphaTestFunc::NotEqual => OP_FORD_NOT_EQUAL,
-        AlphaTestFunc::GreaterOrEqual => OP_FORD_GREATER_THAN_EQUAL,
-        AlphaTestFunc::Never | AlphaTestFunc::Always => return Ok(false),
-    };
-    let color_val = b.alloc_id();
-    let alpha_val = b.alloc_id();
-    let alpha_bits = b.alloc_id();
-    let abs_mask = b.const_u32(F32_ABS_MASK);
-    let abs_bits = b.alloc_id();
-    let inf_bits = b.const_u32(F32_INF_EXP_BITS);
-    let is_nan = b.alloc_id();
-    let zero_f32 = b.const_f32(0.0_f32.to_bits());
-    let safe_alpha = b.alloc_id();
-    let ord_pass = b.alloc_id();
-    let not_nan = b.alloc_id();
-    let pass = b.alloc_id();
-    let ref_id = b.const_f32(at.ref_bits);
-    let keep_lbl = b.alloc_id();
-    let kill_lbl = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_LOAD,
-        &[b.ty_vec4_f32, color_val, color0_var],
-    );
-    push_op(
-        &mut b.body,
-        OP_COMPOSITE_EXTRACT,
-        &[b.ty_f32, alpha_val, color_val, 3],
-    );
-    // IEEE-754 bitwise NaN guard keeps `OpFOrd*` immune to backend `nnan` fast-math (AMD LLPC):
-    // NaN never enters the FP compare and always evaluates to discard.
-    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, alpha_bits, alpha_val]);
-    push_op(
-        &mut b.body,
-        OP_BITWISE_AND,
-        &[b.ty_u32, abs_bits, alpha_bits, abs_mask],
-    );
-    push_op(
-        &mut b.body,
-        OP_UGREATER_THAN,
-        &[b.ty_bool, is_nan, abs_bits, inf_bits],
-    );
-    push_op(
-        &mut b.body,
-        OP_SELECT,
-        &[b.ty_f32, safe_alpha, is_nan, zero_f32, alpha_val],
-    );
-    push_op(
-        &mut b.body,
-        cmp_op,
-        &[b.ty_bool, ord_pass, safe_alpha, ref_id],
-    );
-    push_op(&mut b.body, OP_LOGICAL_NOT, &[b.ty_bool, not_nan, is_nan]);
-    push_op(
-        &mut b.body,
-        OP_LOGICAL_AND,
-        &[b.ty_bool, pass, not_nan, ord_pass],
-    );
-    push_op(&mut b.body, OP_SELECTION_MERGE, &[keep_lbl, 0]);
-    push_op(
-        &mut b.body,
-        OP_BRANCH_CONDITIONAL,
-        &[pass, keep_lbl, kill_lbl],
-    );
-    push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
-    push_op(&mut b.body, OP_KILL, &[]);
-    push_op(&mut b.body, OP_LABEL, &[keep_lbl]);
-    Ok(false)
-}
-
-fn emit_terminator_inst(
-    b: &mut SpirvBuilder<'_>,
-    inst: &Inst,
-    block_labels: &BTreeMap<BlockId, u32>,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<bool, ShaderError> {
-    match *inst {
-        Inst::Discard => push_op(&mut b.body, OP_KILL, &[]),
-        Inst::Return => {
-            if !emit_return_epilogue(b)? {
-                push_op(&mut b.body, OP_RETURN, &[]);
-            }
-        }
-        Inst::Branch(target) => {
-            let lbl = block_labels
-                .get(&target)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing branch target label",
-                })?;
-            push_op(&mut b.body, OP_BRANCH, &[lbl]);
-        }
-        Inst::CondBranch {
-            cond,
-            true_block,
-            false_block,
-            merge_block,
-        } => {
-            let lc = lookup_val(cond, val_map)?;
-            let tl = block_labels
-                .get(&true_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing true branch label",
-                })?;
-            let fl = block_labels
-                .get(&false_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing false branch label",
-                })?;
-            let ml = block_labels
-                .get(&merge_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing merge block label",
-                })?;
-            push_op(&mut b.body, OP_SELECTION_MERGE, &[ml, 0]);
-            push_op(&mut b.body, OP_BRANCH_CONDITIONAL, &[lc, tl, fl]);
-        }
-        Inst::LoopCondBranch {
-            cond,
-            body_block,
-            merge_block,
-            continue_block,
-        } => {
-            let lc = lookup_val(cond, val_map)?;
-            let bl = block_labels
-                .get(&body_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing loop body label",
-                })?;
-            let ml = block_labels
-                .get(&merge_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing loop merge label",
-                })?;
-            let cl =
-                block_labels
-                    .get(&continue_block)
-                    .copied()
-                    .ok_or(ShaderError::InvalidSpirv {
-                        word_offset: 0,
-                        reason: "missing loop continue label",
-                    })?;
-            push_op(&mut b.body, OP_LOOP_MERGE, &[ml, cl, 0]);
-            push_op(&mut b.body, OP_BRANCH_CONDITIONAL, &[lc, bl, ml]);
-        }
-        _ => return emit_switch_terminator(b, inst, block_labels, val_map),
-    }
-    Ok(true)
-}
-
-fn emit_switch_terminator(
-    b: &mut SpirvBuilder<'_>,
-    inst: &Inst,
-    block_labels: &BTreeMap<BlockId, u32>,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<bool, ShaderError> {
-    let Inst::Switch {
-        selector,
-        default_block,
-        merge_block,
-        targets,
-    } = inst
-    else {
-        return Ok(false);
-    };
-    let sel = lookup_val(*selector, val_map)?;
-    let dl = block_labels
-        .get(default_block)
-        .copied()
-        .ok_or(ShaderError::InvalidSpirv {
-            word_offset: 0,
-            reason: "missing switch default label",
-        })?;
-    let ml = block_labels
-        .get(merge_block)
-        .copied()
-        .ok_or(ShaderError::InvalidSpirv {
-            word_offset: 0,
-            reason: "missing switch merge label",
-        })?;
-    let mut ops = Vec::with_capacity(targets.len().saturating_mul(2).saturating_add(2));
-    ops.push(sel);
-    ops.push(dl);
-    for &(lit, tgt) in targets {
-        let tl = block_labels
-            .get(&tgt)
-            .copied()
-            .ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "missing switch target label",
-            })?;
-        ops.push(lit);
-        ops.push(tl);
-    }
-    push_op(&mut b.body, OP_SELECTION_MERGE, &[ml, 0]);
-    push_op(&mut b.body, OP_SWITCH, &ops);
-    Ok(true)
-}
-
-fn emit_load_cbuf_dynamic(
-    b: &mut SpirvBuilder,
-    binding: u32,
-    byte_offset: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let (var_id, vec4_count) =
-        b.cbuf_vars
-            .get(&binding)
-            .copied()
-            .ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared cbuf binding (run collect_resources first)",
-            })?;
-    let off_id = lookup_val(byte_offset, val_map)?;
-    let zero_id = b.const_u32(0);
-    let c2 = b.const_u32(2);
-    let c3 = b.const_u32(3);
-    let c4 = b.const_u32(4);
-    let count_id = b.const_u32(vec4_count);
-    let max_vec_id = b.const_u32(vec4_count.saturating_sub(1));
-    let raw_vec_idx = b.alloc_id();
-    let in_bounds = b.alloc_id();
-    let vec_idx = b.alloc_id();
-    let word_idx = b.alloc_id();
-    let comp_idx = b.alloc_id();
-    let ptr_id = b.alloc_id();
-    let loaded_id = b.alloc_id();
-    let res_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_SHIFT_RIGHT_LOGICAL,
-        &[b.ty_u32, raw_vec_idx, off_id, c4],
-    );
-    push_op(
-        &mut b.body,
-        OP_ULESS_THAN,
-        &[b.ty_bool, in_bounds, raw_vec_idx, count_id],
-    );
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[
-            b.ty_u32,
-            vec_idx,
-            b.glsl_ext_id,
-            GLSL_UMIN,
-            raw_vec_idx,
-            max_vec_id,
-        ],
-    );
-    push_op(
-        &mut b.body,
-        OP_SHIFT_RIGHT_LOGICAL,
-        &[b.ty_u32, word_idx, off_id, c2],
-    );
-    push_op(
-        &mut b.body,
-        OP_BITWISE_AND,
-        &[b.ty_u32, comp_idx, word_idx, c3],
-    );
-    push_op(
-        &mut b.body,
-        OP_ACCESS_CHAIN,
-        &[
-            b.ty_ptr_uniform_u32,
-            ptr_id,
-            var_id,
-            zero_id,
-            vec_idx,
-            comp_idx,
-        ],
-    );
-    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, loaded_id, ptr_id]);
-    push_op(
-        &mut b.body,
-        OP_SELECT,
-        &[b.ty_u32, res_id, in_bounds, loaded_id, zero_id],
-    );
-    Ok(res_id)
-}
-
-fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError> {
-    let res_id = match sv {
-        SysVal::VertexIndex | SysVal::InstanceIndex => {
-            if b.stage != ShaderStage::Vertex {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "VertexIndex/InstanceIndex only valid in vertex stage",
-                });
-            }
-            let key = if sv == SysVal::VertexIndex {
-                VarKey::InputVertexIndex
-            } else {
-                VarKey::InputInstanceIndex
-            };
-            let var_id = b.declare_io_var(key)?;
-            let id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
-            id
-        }
-        SysVal::SubgroupLocalInvocationId => {
-            let var_id = b.declare_io_var(VarKey::InputSubgroupLocalInvocationId)?;
-            let id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
-            id
-        }
-        SysVal::LocalInvocationId(comp) | SysVal::WorkgroupId(comp) => {
-            if b.stage != ShaderStage::Compute {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "LocalInvocationId/WorkgroupId only valid in compute stage",
-                });
-            }
-            if comp >= 3 {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "invalid compute sysval component",
-                });
-            }
-            let key = if matches!(sv, SysVal::LocalInvocationId(_)) {
-                VarKey::InputLocalInvocationId
-            } else {
-                VarKey::InputWorkgroupId
-            };
-            let var_id = b.declare_io_var(key)?;
-            let ptr_ty = b.ty_ptr_in_u32();
-            let idx_id = b.const_u32(u32::from(comp));
-            let ptr_id = b.alloc_id();
-            let id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_ty, ptr_id, var_id, idx_id],
-            );
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, ptr_id]);
-            id
-        }
-    };
-    Ok(res_id)
-}
-
-fn emit_tex_inst(
-    b: &mut SpirvBuilder,
-    inst: &Inst,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<Option<u32>, ShaderError> {
-    let res = match *inst {
-        Inst::SampleTex2d {
-            cbuf_binding,
-            cbuf_byte_offset,
-            coord_u,
-            coord_v,
-        } => {
-            if b.stage != ShaderStage::Fragment {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "implicit-LOD SampleTex2d only valid in fragment stage",
-                });
-            }
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let lu = lookup_val(coord_u, val_map)?;
-            let lv = lookup_val(coord_v, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_v2f = b.ty_vec2_f32();
-            let si_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, coord_id, lu, lv],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                &[b.ty_vec4_f32, res_id, si_id, coord_id],
-            );
-            res_id
-        }
-        Inst::FetchTex2d {
-            cbuf_binding,
-            cbuf_byte_offset,
-            coord_x,
-            coord_y,
-            lod,
-        } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let lx = lookup_val(coord_x, val_map)?;
-            let ly = lookup_val(coord_y, val_map)?;
-            let ll = lookup_val(lod, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
-            let ty_v2u = b.ty_vec2_u32();
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2u, coord_id, lx, ly],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_FETCH,
-                &[
-                    b.ty_vec4_f32,
-                    res_id,
-                    img_id,
-                    coord_id,
-                    IMAGE_OPERAND_LOD,
-                    ll,
-                ],
-            );
-            res_id
-        }
-        _ => return emit_tex_query_or_grad(b, inst, val_map),
-    };
-    Ok(Some(res))
-}
-
-fn emit_pack_half_2x16(
-    b: &mut SpirvBuilder,
-    lo: ValueId,
-    hi: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let (llo, lhi) = (lookup_val(lo, val_map)?, lookup_val(hi, val_map)?);
-    let ty_v2f = b.ty_vec2_f32();
-    let vec_id = b.alloc_id();
-    let res_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_COMPOSITE_CONSTRUCT,
-        &[ty_v2f, vec_id, llo, lhi],
-    );
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[b.ty_u32, res_id, b.glsl_ext_id, GLSL_PACK_HALF_2X16, vec_id],
-    );
-    Ok(res_id)
-}
-
-fn emit_unpack_half_2x16(
-    b: &mut SpirvBuilder,
-    packed: ValueId,
-    high: bool,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<u32, ShaderError> {
-    let lp = lookup_val(packed, val_map)?;
-    let ty_v2f = b.ty_vec2_f32();
-    let vec_id = b.alloc_id();
-    let res_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[ty_v2f, vec_id, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, lp],
-    );
-    push_op(
-        &mut b.body,
-        OP_COMPOSITE_EXTRACT,
-        &[b.ty_f32, res_id, vec_id, u32::from(high)],
-    );
-    Ok(res_id)
-}
-
-fn emit_tex_query_or_grad(
-    b: &mut SpirvBuilder,
-    inst: &Inst,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<Option<u32>, ShaderError> {
-    let res = match *inst {
-        Inst::SampleTex2dGrad {
-            cbuf_binding,
-            cbuf_byte_offset,
-            coord_u,
-            coord_v,
-            ddx_x,
-            ddx_y,
-            ddy_x,
-            ddy_y,
-        } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let (lu, lv) = (lookup_val(coord_u, val_map)?, lookup_val(coord_v, val_map)?);
-            let horiz_0 = lookup_val(ddx_x, val_map)?;
-            let horiz_1 = lookup_val(ddx_y, val_map)?;
-            let vert_0 = lookup_val(ddy_x, val_map)?;
-            let vert_1 = lookup_val(ddy_y, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_v2f = b.ty_vec2_f32();
-            let si_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let horiz_grad = b.alloc_id();
-            let vert_grad = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, coord_id, lu, lv],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, horiz_grad, horiz_0, horiz_1],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, vert_grad, vert_0, vert_1],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                &[
-                    b.ty_vec4_f32,
-                    res_id,
-                    si_id,
-                    coord_id,
-                    IMAGE_OPERAND_GRAD,
-                    horiz_grad,
-                    vert_grad,
-                ],
-            );
-            res_id
-        }
-        Inst::QueryTex2dSize {
-            cbuf_binding,
-            cbuf_byte_offset,
-            lod,
-            component,
-        } => {
-            if component >= 2 {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "invalid QueryTex2dSize component index",
-                });
-            }
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let ll = lookup_val(lod, val_map)?;
-            b.needs_image_query = true;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
-            let ty_v2u = b.ty_vec2_u32();
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let size_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_IMAGE_QUERY_SIZE_LOD,
-                &[ty_v2u, size_id, img_id, ll],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_EXTRACT,
-                &[b.ty_u32, res_id, size_id, u32::from(component)],
-            );
-            res_id
-        }
-        Inst::QueryTex2dLevels {
-            cbuf_binding,
-            cbuf_byte_offset,
-        } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            b.needs_image_query = true;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_IMAGE_QUERY_LEVELS,
-                &[b.ty_u32, res_id, img_id],
-            );
-            res_id
-        }
-        Inst::Vec4ExtractF32 { vec, component } => {
-            if component >= 4 {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "invalid Vec4F32 component index",
-                });
-            }
-            let lv = lookup_val(vec, val_map)?;
-            let res_id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_EXTRACT,
-                &[b.ty_f32, res_id, lv, u32::from(component)],
-            );
-            res_id
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(res))
-}
-
-fn emit_store_attr_inst(
-    b: &mut SpirvBuilder<'_>,
-    attr: AttrId,
-    value: ValueId,
-    val_map: &BTreeMap<ValueId, u32>,
-) -> Result<(), ShaderError> {
-    let (key, comp) = output_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
-        word_offset: 0,
-        reason: "invalid output attribute for stage",
-    })?;
-    if key == VarKey::OutputPointSize {
-        if b.config.fixed_state_point_size.is_some() {
-            return Ok(());
-        }
-        let var_id = b.declare_io_var(key)?;
-        let src_id = lookup_val(value, val_map)?;
-        push_op(&mut b.body, OP_STORE, &[var_id, src_id]);
-        return Ok(());
-    }
-    if key == VarKey::OutputFragDepth {
-        let var_id = b.declare_io_var(key)?;
-        let src_id = lookup_val(value, val_map)?;
-        let out_id = if b.stage == ShaderStage::Fragment && b.config.quantize_frag_depth_unorm24 {
-            emit_quantize_unorm24_value(b, src_id)
-        } else {
-            src_id
-        };
-        push_op(&mut b.body, OP_STORE, &[var_id, out_id]);
-        return Ok(());
-    }
-    if key == VarKey::OutputSampleMask {
-        let var_id = b.declare_io_var(key)?;
-        let src_id = lookup_val(value, val_map)?;
-        let idx_id = b.const_u32(0);
-        let ptr_ty = b.ty_ptr_out_u32();
-        let ptr_id = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[ptr_ty, ptr_id, var_id, idx_id],
-        );
-        push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
-        return Ok(());
-    }
-    let var_id = b.declare_io_var(key)?;
-    let src_id = lookup_val(value, val_map)?;
-    let idx_id = b.const_u32(comp);
-    let out_ty = match key {
-        VarKey::OutputColor(rt) => b.color_output_type(rt)?,
-        _ => ColorOutputType::Float,
-    };
-    let (ptr_ty, store_val) = match out_ty {
-        ColorOutputType::Float => (b.ty_ptr_out_f32, src_id),
-        ColorOutputType::Uint => {
-            let bc_id = b.alloc_id();
-            push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc_id, src_id]);
-            (b.ty_ptr_out_u32(), bc_id)
-        }
-        ColorOutputType::Sint => {
-            let ty_i32 = b.ty_i32();
-            let bc_id = b.alloc_id();
-            push_op(&mut b.body, OP_BITCAST, &[ty_i32, bc_id, src_id]);
-            (b.ty_ptr_out_i32(), bc_id)
-        }
-    };
-    let ptr_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_ACCESS_CHAIN,
-        &[ptr_ty, ptr_id, var_id, idx_id],
-    );
-    push_op(&mut b.body, OP_STORE, &[ptr_id, store_val]);
-    Ok(())
 }
 
 fn emit_block_inst(
@@ -2277,149 +1017,6 @@ pub fn emit_spirv_with_outputs(
         ..TranslateConfig::default()
     };
     emit_spirv_with_config(program, caps, &cfg)
-}
-
-const Z24_MAX_F32_BITS: u32 = 16_777_215.0_f32.to_bits();
-const POW2_NEG24_F32_BITS: u32 = 0x3380_0000;
-const F32_ABS_MASK: u32 = 0x7FFF_FFFF;
-const F32_INF_EXP_BITS: u32 = 0x7F80_0000;
-
-/// Emits the entry-block Fragment prologue quantizing `gl_FragCoord.z` into `BuiltIn FragDepth`
-/// with exact 24-bit UNORM spacing for host devices emulating `D24_UNORM_S8_UINT` via
-/// `D32_SFLOAT_S8_UINT`.
-///
-/// Returns `true` when any block instruction explicitly stores `AttrId::FragDepth`.
-fn ir_writes_frag_depth(program: &IrProgram) -> bool {
-    program.blocks.iter().any(|blk| {
-        blk.insts.iter().any(|n| {
-            matches!(
-                n.inst,
-                Inst::StoreAttr {
-                    attr: AttrId::FragDepth,
-                    ..
-                }
-            )
-        })
-    })
-}
-
-/// Emits exact 24-bit UNORM quantization of an `f32` depth value `raw_z` (`D-Δ14-1` §2/§3.1),
-/// guarding non-finite values bitwise and decorating all 4 FP ops with `NoContraction`.
-fn emit_quantize_unorm24_value(b: &mut SpirvBuilder<'_>, raw_z: u32) -> u32 {
-    // Bitwise non-finite guard ((bits & 0x7FFF_FFFF) >= 0x7F80_0000 -> 0.0) stays immune to
-    // fast-math/nnan assumptions and aligns NaN / +/-Inf handling with CPU UNORM24 conversion.
-    let abs_mask = b.const_u32(F32_ABS_MASK);
-    let inf_exp = b.const_u32(F32_INF_EXP_BITS);
-    let zero_f = b.const_f32(0.0_f32.to_bits());
-    let one_f = b.const_f32(1.0_f32.to_bits());
-    let z24_max_f = b.const_f32(Z24_MAX_F32_BITS);
-    let pow2_neg24 = b.const_f32(POW2_NEG24_F32_BITS);
-
-    let bits = b.alloc_id();
-    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bits, raw_z]);
-    let abs_bits = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_BITWISE_AND,
-        &[b.ty_u32, abs_bits, bits, abs_mask],
-    );
-    let is_non_finite = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_UGREATER_THAN_EQUAL,
-        &[b.ty_bool, is_non_finite, abs_bits, inf_exp],
-    );
-    let finite_z = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_SELECT,
-        &[b.ty_f32, finite_z, is_non_finite, zero_f, raw_z],
-    );
-
-    let clamped_lo = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[
-            b.ty_f32,
-            clamped_lo,
-            b.glsl_ext_id,
-            GLSL_FMAX,
-            finite_z,
-            zero_f,
-        ],
-    );
-    let clamped = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[
-            b.ty_f32,
-            clamped,
-            b.glsl_ext_id,
-            GLSL_FMIN,
-            clamped_lo,
-            one_f,
-        ],
-    );
-
-    // `NoContraction` prevents reassociation (e.g. AMD LLPC) from folding `t + (t * 2^-24)`
-    // into `t * (1.0 + 2^-24) == t`, which would drop the low ULP across 2^24 values.
-    let scaled = b.alloc_id();
-    push_op(
-        &mut b.annotations,
-        OP_DECORATE,
-        &[scaled, DEC_NO_CONTRACTION],
-    );
-    push_op(
-        &mut b.body,
-        OP_FMUL,
-        &[b.ty_f32, scaled, clamped, z24_max_f],
-    );
-
-    let rounded = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[b.ty_f32, rounded, b.glsl_ext_id, GLSL_ROUND_EVEN, scaled],
-    );
-
-    let t = b.alloc_id();
-    push_op(&mut b.annotations, OP_DECORATE, &[t, DEC_NO_CONTRACTION]);
-    push_op(&mut b.body, OP_FMUL, &[b.ty_f32, t, rounded, pow2_neg24]);
-
-    let t2 = b.alloc_id();
-    push_op(&mut b.annotations, OP_DECORATE, &[t2, DEC_NO_CONTRACTION]);
-    push_op(&mut b.body, OP_FMUL, &[b.ty_f32, t2, t, pow2_neg24]);
-
-    let quantized = b.alloc_id();
-    push_op(
-        &mut b.annotations,
-        OP_DECORATE,
-        &[quantized, DEC_NO_CONTRACTION],
-    );
-    push_op(&mut b.body, OP_FADD, &[b.ty_f32, quantized, t, t2]);
-    quantized
-}
-
-/// Must run strictly after all `StorageClass Function` `OpVariable` declarations in `blk_idx == 0`
-/// per SPIR-V §2.16.1.
-fn emit_frag_depth_unorm24_prologue(
-    b: &mut SpirvBuilder<'_>,
-    frag_coord_var: u32,
-    frag_depth_var: u32,
-) {
-    let idx_z = b.const_u32(2);
-    let ptr_z = b.alloc_id();
-    let raw_z = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_ACCESS_CHAIN,
-        &[b.ty_ptr_in_f32, ptr_z, frag_coord_var, idx_z],
-    );
-    push_op(&mut b.body, OP_LOAD, &[b.ty_f32, raw_z, ptr_z]);
-    let quantized = emit_quantize_unorm24_value(b, raw_z);
-    push_op(&mut b.body, OP_STORE, &[frag_depth_var, quantized]);
 }
 
 fn assemble_spirv_module(
@@ -2622,9 +1219,23 @@ pub fn emit_spirv_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::spirv::ops::{
+        DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMAX,
+        GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SIN, GLSL_SMAX,
+        GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, OP_BITCAST, OP_BITFIELD_INSERT,
+        OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_COMPOSITE_CONSTRUCT,
+        OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
+        OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL,
+        OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL, OP_FUNORD_LESS_THAN,
+        OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE, OP_IMAGE_FETCH,
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB, OP_KILL, OP_LOGICAL_NOT_EQUAL,
+        OP_LOOP_MERGE, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC,
+        OP_SHIFT_RIGHT_LOGICAL, OP_SWITCH, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
+    };
     use crate::backend::spirv::validate::validate_spirv_structure;
     use crate::ir::IrPassBudget;
     use crate::ir::collect_resources;
+    use crate::ir::{CmpOp, SysVal};
 
     #[test]
     fn emit_spirv_handles_imul_logical_xor_and_rejects_bad_attr_components() {

@@ -1,0 +1,551 @@
+//! Maxwell `SM_53` I/O, attribute, constant-load, and exit/kill lowering (`MOV`, `LDC`, `ALD`, `AST`, `IPA`, `EXIT`, `KIL`).
+//
+//! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
+
+use crate::contract::{ShaderError, ShaderStage};
+use crate::frontend::maxwell::decode::MaxwellOpcode;
+use crate::frontend::maxwell::lower::{LowerCtx, REG_RZ, check_flow_test, reg_field};
+use crate::header::PixelImap;
+use crate::ir::{AttrId, Inst, IrType, SysVal, ValueId};
+
+fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
+    if !byte_offset.is_multiple_of(4) {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: insn_offset,
+            detail: "unaligned attribute byte offset",
+        });
+    }
+    if byte_offset == 0x6C {
+        return Ok(AttrId::PointSize);
+    }
+    if (0x70..=0x7C).contains(&byte_offset) {
+        let comp = u8::try_from(byte_offset.saturating_sub(0x70) / 4).unwrap_or(0);
+        return Ok(AttrId::Position(comp));
+    }
+    if (0x80..=0x27C).contains(&byte_offset) {
+        let rel = byte_offset.saturating_sub(0x80) / 4;
+        let loc = u8::try_from(rel / 4).unwrap_or(0);
+        let comp = u8::try_from(rel % 4).unwrap_or(0);
+        return Ok(AttrId::Generic(loc, comp));
+    }
+    if byte_offset == 0x2E0 {
+        return Ok(AttrId::PointCoord(0));
+    }
+    if byte_offset == 0x2E4 {
+        return Ok(AttrId::PointCoord(1));
+    }
+    Err(ShaderError::UnsupportedFeature {
+        offset: insn_offset,
+        detail: "unsupported attribute offset",
+    })
+}
+
+impl LowerCtx<'_> {
+    pub(super) fn emit_fragment_outputs(&mut self) {
+        if self.header.stage != ShaderStage::Fragment {
+            return;
+        }
+        let mut reg_idx = 0u8;
+        for rt in 0u8..8u8 {
+            let mask = self.header.ps_render_target_mask(rt);
+            if mask == 0 {
+                continue;
+            }
+            for comp in 0u8..4u8 {
+                if ((mask >> comp) & 1) != 0 {
+                    let val = self.read_f32(reg_idx);
+                    self.emit(
+                        None,
+                        Inst::StoreAttr {
+                            attr: AttrId::ColorTarget(rt, comp),
+                            value: val,
+                        },
+                    );
+                }
+                reg_idx = reg_idx.saturating_add(1);
+            }
+        }
+        // Maxwell fragment exit register assignment (per hardware / Vibeden exit_program.cpp):
+        // sample_mask occupies `reg_idx` (u32), and depth always occupies `reg_idx + 1` (f32),
+        // reserving the sample_mask slot even when `ps_omap_sample_mask` is disabled.
+        if self.header.ps_omap_sample_mask {
+            let val = self.read_u32(reg_idx);
+            self.emit(
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::SampleMask,
+                    value: val,
+                },
+            );
+        }
+        if self.header.ps_omap_depth {
+            let val = self.read_f32(reg_idx.saturating_add(1));
+            self.emit(
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::FragDepth,
+                    value: val,
+                },
+            );
+        }
+    }
+
+    fn record_fragment_generic_imap(
+        &mut self,
+        slot: u8,
+        comp: u8,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let modes = self.header.ps_generic_imap(slot);
+        let mode = modes
+            .get(usize::from(comp))
+            .copied()
+            .unwrap_or(PixelImap::Unused);
+        if mode == PixelImap::Unused {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "fragment generic input marked Unused in SPH",
+            });
+        }
+        if let Some(&prev) = self.program.resources.input_generic_imap.get(&slot) {
+            if prev != mode {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "mixed interpolation modes within a single generic slot",
+                });
+            }
+        } else {
+            self.program.resources.input_generic_imap.insert(slot, mode);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_exit(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if !check_flow_test(raw, offset, "EXIT non-T/F flow_test not supported")? {
+            return Ok(());
+        }
+        if let Some(cond) = guard {
+            let exit_blk = self.program.new_block();
+            let cont_blk = self.program.reserve_block_id();
+            self.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: exit_blk,
+                    false_block: cont_blk,
+                    merge_block: cont_blk,
+                },
+            );
+            self.cur_block = exit_blk;
+            self.emit_fragment_outputs();
+            self.emit(None, Inst::Return);
+            self.program.push_block(cont_blk);
+            self.cur_block = cont_blk;
+        } else {
+            self.emit_fragment_outputs();
+            self.emit(None, Inst::Return);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_kil(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "KIL outside fragment stage",
+            });
+        }
+        if !check_flow_test(raw, offset, "KIL non-T/F flow_test not supported")? {
+            return Ok(());
+        }
+        if let Some(cond) = guard {
+            let kill_blk = self.program.new_block();
+            let cont_blk = self.program.new_block();
+            self.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: kill_blk,
+                    false_block: cont_blk,
+                    merge_block: cont_blk,
+                },
+            );
+            self.program.emit(kill_blk, None, Inst::Discard);
+            self.cur_block = cont_blk;
+        } else {
+            self.emit(None, Inst::Discard);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_mov_or_ldc(
+        &mut self,
+        opcode: MaxwellOpcode,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        match opcode {
+            MaxwellOpcode::MovReg | MaxwellOpcode::MovCbuf | MaxwellOpcode::MovImm => {
+                let mask = (raw >> 39) & 0x0F;
+                if mask != 0x0F && mask != 0x01 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "unsupported MOV lane mask",
+                    });
+                }
+                let src = match opcode {
+                    MaxwellOpcode::MovReg => self.read_u32(reg_field(raw, 20)),
+                    MaxwellOpcode::MovCbuf => self.read_cbuf_u32(raw, off)?,
+                    _ => self.read_imm20_u32(raw),
+                };
+                self.write_u32(reg_field(raw, 0), src, guard);
+            }
+            MaxwellOpcode::Mov32i => {
+                let mask = (raw >> 12) & 0x0F;
+                if mask != 0x0F && mask != 0x01 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "unsupported MOV32I lane mask",
+                    });
+                }
+                let src = self.read_imm32_u32(raw);
+                self.write_u32(reg_field(raw, 0), src, guard);
+            }
+            MaxwellOpcode::Ldc => {
+                let src_reg = reg_field(raw, 8);
+                let mode = (raw >> 44) & 3;
+                let size = (raw >> 48) & 7;
+                if mode != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "LDC non-default addressing mode not supported",
+                    });
+                }
+                let binding = u32::try_from((raw >> 36) & 0x1F).unwrap_or(0);
+                if binding >= 18 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "LDC out-of-range binding or unaligned offset",
+                    });
+                }
+                let dest = reg_field(raw, 0);
+                if usize::from(src_reg) == REG_RZ {
+                    let byte_offset = u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    if !byte_offset.is_multiple_of(4) {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "LDC out-of-range binding or unaligned offset",
+                        });
+                    }
+                    match size {
+                        4 => {
+                            let v = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset,
+                                },
+                            );
+                            self.write_u32(dest, v, guard);
+                        }
+                        5 => {
+                            let v0 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset,
+                                },
+                            );
+                            let v1 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbuf {
+                                    binding,
+                                    byte_offset: byte_offset.saturating_add(4),
+                                },
+                            );
+                            self.write_u32(dest, v0, guard);
+                            self.write_u32(dest.saturating_add(1), v1, guard);
+                        }
+                        _ => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "LDC sub-32-bit size",
+                            });
+                        }
+                    }
+                } else {
+                    let imm16 = u16::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    let imm_sext = i32::from(imm16.cast_signed()).cast_unsigned();
+                    let base = self.read_u32(src_reg);
+                    let addr = if imm_sext == 0 {
+                        base
+                    } else {
+                        let imm_v = self.const_u32(imm_sext);
+                        self.emit(Some(IrType::U32), Inst::IAdd(base, imm_v))
+                    };
+                    match size {
+                        4 => {
+                            let v = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr,
+                                },
+                            );
+                            self.write_u32(dest, v, guard);
+                        }
+                        5 => {
+                            if !dest.is_multiple_of(2) {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "unaligned LDC B64 destination register",
+                                });
+                            }
+                            let v0 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr,
+                                },
+                            );
+                            let c4 = self.const_u32(4);
+                            let addr4 = self.emit(Some(IrType::U32), Inst::IAdd(addr, c4));
+                            let v1 = self.emit(
+                                Some(IrType::U32),
+                                Inst::LoadCbufDynamic {
+                                    binding,
+                                    byte_offset: addr4,
+                                },
+                            );
+                            self.write_u32(dest, v0, guard);
+                            self.write_u32(dest.saturating_add(1), v1, guard);
+                        }
+                        _ => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "LDC sub-32-bit size",
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_attr_op(
+        &mut self,
+        opcode: MaxwellOpcode,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        match opcode {
+            MaxwellOpcode::Ald => {
+                let index_reg = reg_field(raw, 8);
+                let patch = ((raw >> 31) & 1) != 0;
+                let output_read = ((raw >> 32) & 1) != 0;
+                if usize::from(index_reg) != REG_RZ || patch || output_read {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "ALD indexed, patch, or output-read (.O) load",
+                    });
+                }
+                let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
+                let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
+                let dest = reg_field(raw, 0);
+                for e in 0..elems {
+                    let byte_off = base_off.saturating_add(e.saturating_mul(4));
+                    let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
+                    match byte_off {
+                        0x2F8 => {
+                            if self.header.stage != ShaderStage::Vertex {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "ALD InstanceId only valid in vertex stage",
+                                });
+                            }
+                            let val = self
+                                .emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::InstanceIndex));
+                            self.write_u32(reg, val, guard);
+                        }
+                        0x2FC => {
+                            if self.header.stage != ShaderStage::Vertex {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "ALD VertexId only valid in vertex stage",
+                                });
+                            }
+                            let val =
+                                self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+                            self.write_u32(reg, val, guard);
+                        }
+                        _ => {
+                            let attr = attr_from_byte_offset(byte_off, off)?;
+                            match (self.header.stage, attr) {
+                                (ShaderStage::Vertex, AttrId::Position(_)) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD Position not valid in vertex stage",
+                                    });
+                                }
+                                (ShaderStage::Vertex, AttrId::PointCoord(_)) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD PointCoord not valid in vertex stage",
+                                    });
+                                }
+                                (_, AttrId::PointSize) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD PointSize not valid as shader input",
+                                    });
+                                }
+                                (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
+                                    self.record_fragment_generic_imap(slot, comp, off)?;
+                                }
+                                _ => {}
+                            }
+                            let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                            self.write_f32(reg, val, guard);
+                        }
+                    }
+                }
+            }
+            MaxwellOpcode::Ast => {
+                if self.header.stage != ShaderStage::Vertex {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "AST only valid in vertex stage",
+                    });
+                }
+                let index_reg = reg_field(raw, 8);
+                let patch = ((raw >> 31) & 1) != 0;
+                if usize::from(index_reg) != REG_RZ || patch {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "AST indexed or patch store",
+                    });
+                }
+                let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
+                let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
+                let src = reg_field(raw, 0);
+                let mut stores = Vec::with_capacity(usize::try_from(elems).unwrap_or(1));
+                for e in 0..elems {
+                    let attr =
+                        attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
+                    if matches!(attr, AttrId::PointCoord(_)) {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "AST PointCoord not valid as vertex output",
+                        });
+                    }
+                    let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
+                    let val = self.read_f32(reg);
+                    stores.push((attr, val));
+                }
+                if let Some(cond) = guard {
+                    let then_blk = self.program.new_block();
+                    let merge_blk = self.program.reserve_block_id();
+                    self.emit(
+                        None,
+                        Inst::CondBranch {
+                            cond,
+                            true_block: then_blk,
+                            false_block: merge_blk,
+                            merge_block: merge_blk,
+                        },
+                    );
+                    self.cur_block = then_blk;
+                    for (attr, val) in stores {
+                        self.emit(None, Inst::StoreAttr { attr, value: val });
+                    }
+                    self.emit(None, Inst::Branch(merge_blk));
+                    self.program.push_block(merge_blk);
+                    self.cur_block = merge_blk;
+                } else {
+                    for (attr, val) in stores {
+                        self.emit(None, Inst::StoreAttr { attr, value: val });
+                    }
+                }
+            }
+            MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn lower_ipa(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA only valid in fragment stage",
+            });
+        }
+        let idx_flag = ((raw >> 38) & 1) != 0;
+        let index_reg = reg_field(raw, 8);
+        if idx_flag && usize::from(index_reg) != REG_RZ {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA indexed varying",
+            });
+        }
+        let sample_mode = (raw >> 52) & 3;
+        if sample_mode != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA non-default sample_mode not supported",
+            });
+        }
+        let interp_mode = (raw >> 54) & 3;
+        if interp_mode == 3 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA SC interpolation_mode not supported",
+            });
+        }
+        let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
+        let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
+        if matches!(attr, AttrId::PointSize) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA PointSize not valid in fragment stage",
+            });
+        }
+        let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+        if let AttrId::Generic(slot, comp) = attr {
+            self.record_fragment_generic_imap(slot, comp, off)?;
+            if self.program.resources.input_generic_imap.get(&slot) == Some(&PixelImap::Perspective)
+            {
+                let pos_w = self.emit(
+                    Some(IrType::F32),
+                    Inst::LoadAttr {
+                        attr: AttrId::Position(3),
+                    },
+                );
+                val = self.emit(Some(IrType::F32), Inst::FMul(val, pos_w));
+            }
+        }
+        if interp_mode == 1 {
+            let mult = self.read_f32(reg_field(raw, 20));
+            val = self.emit(Some(IrType::F32), Inst::FMul(val, mult));
+        }
+        if ((raw >> 51) & 1) != 0 {
+            val = self.apply_fp_sat(val);
+        }
+        self.write_f32(reg_field(raw, 0), val, guard);
+        Ok(())
+    }
+}

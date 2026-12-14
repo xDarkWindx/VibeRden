@@ -178,6 +178,7 @@ impl KeySet {
     /// so full `prod.keys` files load cleanly; recognized keys are strictly validated.
     pub fn parse_prod_keys(text: &str) -> Result<Self, KeyParseError> {
         let mut keys = Self::default();
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx.saturating_add(1);
@@ -215,6 +216,9 @@ impl KeySet {
                 if let Some(slot) = keys.titlekek.get_mut(gen_idx) {
                     *slot = Some(decoded);
                 }
+            } else if name == "master_key_source" {
+                // Standard non-indexed keyblob derivation source present in real prod.keys;
+                // ignored without triggering the `master_key_XX` generation parser below.
             } else if let Some(suffix) = name.strip_prefix("master_key_") {
                 let gen_idx = parse_generation_suffix(line_no, name, suffix)?;
                 let decoded = decode_hex_fixed::<16>(line_no, name, val)?;
@@ -525,5 +529,24 @@ titlekek_02 = fedcba98765432101122334455667788
         assert!(err_msgs[1].contains("invalid hex"));
         assert!(err_msgs[2].contains("requires 32 bytes, got 16"));
         assert!(err_msgs[3].contains("invalid generation index"));
+    }
+
+    #[test]
+    fn skips_master_key_source_and_leading_utf8_bom() {
+        let sample = "\u{FEFF}header_key = 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n\
+                      master_key_source = 112233445566778899aabbccddeeff00\n\
+                      master_key_00 = aabbccddeeff00112233445566778899\n";
+        let keys = KeySet::parse_prod_keys(sample);
+        assert!(keys.is_ok());
+        if let Ok(parsed) = keys {
+            assert!(parsed.header_key.is_some());
+            assert_eq!(
+                parsed.master_key[0],
+                Some([
+                    0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                    0x77, 0x88, 0x99
+                ])
+            );
+        }
     }
 }

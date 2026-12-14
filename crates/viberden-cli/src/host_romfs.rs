@@ -206,10 +206,6 @@ impl HostDirRomFsStorage {
     }
 
     /// Returns the cumulative count of host backing-file I/O errors observed during `read_at`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "diagnostic accessor for CLI reporting and tests")
-    )]
     pub(crate) fn io_errors(&self) -> u64 {
         self.io_state
             .lock()
@@ -217,10 +213,6 @@ impl HostDirRomFsStorage {
     }
 
     /// Returns the most recent host backing-file I/O error detail, if any.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "diagnostic accessor for CLI reporting and tests")
-    )]
     pub(crate) fn last_io_error(&self) -> Option<String> {
         self.io_state
             .lock()
@@ -228,10 +220,11 @@ impl HostDirRomFsStorage {
             .and_then(|state| state.last_io_error.clone())
     }
 
-    #[cfg(test)]
+    /// Returns `(currently_open_files, total_opens, lru_evictions)` for the bounded host file cache.
     pub(crate) fn open_file_stats(&self) -> (usize, u64, u64) {
-        let state = self.io_state.lock().unwrap();
-        (state.lru.len(), state.open_count, state.eviction_count)
+        self.io_state.lock().map_or((0, 0, 0), |state| {
+            (state.lru.len(), state.open_count, state.eviction_count)
+        })
     }
 }
 

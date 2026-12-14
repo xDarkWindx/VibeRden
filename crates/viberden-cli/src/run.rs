@@ -1039,8 +1039,32 @@ struct CliGpuExecDiagnostics {
     blits_2d: u64,
     dma_ops: u64,
     i2m_uploads: u64,
+    pipelines_evicted: u64,
+    shader_watchdog_reports: u64,
+    last_shader_watchdog: Option<String>,
     exec_errors: BTreeMap<String, u64>,
     exec_errors_overflow: u64,
+}
+
+/// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CliRomFsDiagnostics {
+    io_errors: u64,
+    last_io_error: Option<String>,
+    open_files: usize,
+    evictions: u64,
+}
+
+impl CliRomFsDiagnostics {
+    fn from_host_romfs(storage: &HostDirRomFsStorage) -> Self {
+        let (open_files, _open_count, evictions) = storage.open_file_stats();
+        Self {
+            io_errors: storage.io_errors(),
+            last_io_error: storage.last_io_error(),
+            open_files,
+            evictions,
+        }
+    }
 }
 
 impl CliGpuExecDiagnostics {
@@ -1049,6 +1073,12 @@ impl CliGpuExecDiagnostics {
             vk_validation,
             ..Self::default()
         }
+    }
+
+    fn sync_sink_diag(&mut self, sink: &VkMaxwell3dSink) {
+        self.pipelines_evicted = sink.pipelines_evicted();
+        self.shader_watchdog_reports = sink.shader_watchdog_reports();
+        self.last_shader_watchdog = sink.last_shader_watchdog().map(str::to_owned);
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -1184,6 +1214,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             Ok(stats) => {
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_ok(stats);
+                    d.sync_sink_diag(&self.sink_3d);
                 }
                 NvResult::Success
             }
@@ -1191,6 +1222,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                 let label = format_gpu_exec_error_label(&err, self.sink_3d.last_vk_error());
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_err(label);
+                    d.sync_sink_diag(&self.sink_3d);
                 }
                 map_gpu_exec_error(err)
             }
@@ -3704,6 +3736,7 @@ fn format_run_report_text(
     report: &RunReport,
     verify_ok: bool,
     gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
+    romfs_diag: Option<&CliRomFsDiagnostics>,
 ) -> String {
     let mut out = String::new();
     let _ = write!(out, "{}", format_build_info_line());
@@ -3789,7 +3822,7 @@ fn format_run_report_text(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} pipelines_evicted={} shader_watchdog_reports={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -3801,8 +3834,15 @@ fn format_run_report_text(
                 diag.blits_2d,
                 diag.dma_ops,
                 diag.i2m_uploads,
+                diag.pipelines_evicted,
+                diag.shader_watchdog_reports,
                 diag.exec_errors_overflow
             );
+            if diag.shader_watchdog_reports > 0
+                && let Some(ref last) = diag.last_shader_watchdog
+            {
+                let _ = writeln!(out, "last_shader_watchdog: {last}");
+            }
             for (detail, count) in &diag.exec_errors {
                 let _ = writeln!(out, "gpu_exec_error: count={count} detail={detail}");
             }
@@ -3818,6 +3858,18 @@ fn format_run_report_text(
             );
         }
     }
+    if let Some(romfs) = romfs_diag {
+        let _ = writeln!(
+            out,
+            "romfs_diag: romfs_io_errors={} romfs_open_files={} romfs_evictions={}",
+            romfs.io_errors, romfs.open_files, romfs.evictions
+        );
+        if romfs.io_errors > 0
+            && let Some(ref err) = romfs.last_io_error
+        {
+            let _ = writeln!(out, "romfs_last_io_error: {err}");
+        }
+    }
     out
 }
 
@@ -3827,6 +3879,7 @@ fn format_run_report_json(
     report: &RunReport,
     verify_ok: bool,
     gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
+    romfs_diag: Option<&CliRomFsDiagnostics>,
 ) -> String {
     let mut out = String::new();
     let build_line = format_build_info_line();
@@ -3917,7 +3970,7 @@ fn format_run_report_json(
     if let Some(diag) = gpu_exec_diag {
         let _ = write!(
             out,
-            ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"exec_errors_overflow\":{},\"exec_errors\":[",
+            ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{}",
             diag.vk_validation,
             diag.submits_ok,
             diag.clears_3d,
@@ -3925,6 +3978,17 @@ fn format_run_report_json(
             diag.blits_2d,
             diag.dma_ops,
             diag.i2m_uploads,
+            diag.pipelines_evicted,
+            diag.shader_watchdog_reports
+        );
+        if diag.shader_watchdog_reports > 0
+            && let Some(ref last) = diag.last_shader_watchdog
+        {
+            let _ = write!(out, ",\"last_shader_watchdog\":\"{}\"", json_escape(last));
+        }
+        let _ = write!(
+            out,
+            ",\"exec_errors_overflow\":{},\"exec_errors\":[",
             diag.exec_errors_overflow
         );
         for (idx, (detail, count)) in diag.exec_errors.iter().enumerate() {
@@ -3940,6 +4004,19 @@ fn format_run_report_json(
         out.push(']');
     }
     out.push('}');
+    if let Some(romfs) = romfs_diag {
+        let _ = write!(
+            out,
+            ",\"romfs_diag\":{{\"romfs_io_errors\":{},\"romfs_open_files\":{},\"romfs_evictions\":{}",
+            romfs.io_errors, romfs.open_files, romfs.evictions
+        );
+        if romfs.io_errors > 0
+            && let Some(ref err) = romfs.last_io_error
+        {
+            let _ = write!(out, ",\"romfs_last_io_error\":\"{}\"", json_escape(err));
+        }
+        out.push('}');
+    }
     if verify_ok {
         append_json_verify_section(&mut out, report.total_steps);
     }
@@ -3990,6 +4067,7 @@ pub(crate) fn run_nro(
                 args,
                 &resolved,
                 &GuestImage::Nro(&raw_nro),
+                None,
                 sd_fs,
                 &sd_display,
                 DEFAULT_CLI_DRAM_BYTES,
@@ -4000,7 +4078,7 @@ pub(crate) fn run_nro(
             romfs_dir,
         } => {
             let (npdm_bytes, modules) = read_exefs_dir(exefs_dir)?;
-            let romfs_storage: Option<Arc<dyn VirtualStorage>> = match romfs_dir.as_deref() {
+            let host_romfs: Option<Arc<HostDirRomFsStorage>> = match romfs_dir.as_deref() {
                 Some(dir) => {
                     let storage = HostDirRomFsStorage::open(dir)
                         .map_err(|err| format!("invalid `--romfs-dir`: {err}"))?;
@@ -4008,6 +4086,9 @@ pub(crate) fn run_nro(
                 }
                 None => None,
             };
+            let romfs_storage: Option<Arc<dyn VirtualStorage>> = host_romfs
+                .as_ref()
+                .map(|s| Arc::clone(s) as Arc<dyn VirtualStorage>);
             run_guest_image(
                 args,
                 &resolved,
@@ -4016,6 +4097,7 @@ pub(crate) fn run_nro(
                     modules: &modules,
                     romfs_storage,
                 },
+                host_romfs.as_deref(),
                 sd_fs,
                 &sd_display,
                 DEFAULT_CLI_DRAM_BYTES,
@@ -4037,6 +4119,7 @@ fn run_nro_bytes(
         args,
         resolved,
         &GuestImage::Nro(raw_nro),
+        None,
         sd_fs,
         sd_display,
         dram_bytes,
@@ -4047,6 +4130,7 @@ fn run_guest_image(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
     image: &GuestImage<'_>,
+    host_romfs: Option<&HostDirRomFsStorage>,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
     dram_bytes: u64,
@@ -4138,6 +4222,7 @@ fn run_guest_image(
         }
     };
 
+    let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     let exit_code = stop_reason_exit_code(report.stop_reason);
     let text = if args.json {
         format_run_report_json(
@@ -4146,6 +4231,7 @@ fn run_guest_image(
             &report,
             verify_ok,
             Some(&gpu_exec_diag),
+            romfs_diag.as_ref(),
         )
     } else {
         format_run_report_text(
@@ -4154,6 +4240,7 @@ fn run_guest_image(
             &report,
             verify_ok,
             Some(&gpu_exec_diag),
+            romfs_diag.as_ref(),
         )
     };
     Ok(RunCommandOutput { text, exit_code })
@@ -6402,7 +6489,7 @@ mod tests {
                 nvdrv_gpfifo_entries_rejected: 11,
             },
         };
-        let json = super::format_run_report_json(&resolved, "<memory>", &report, true, None);
+        let json = super::format_run_report_json(&resolved, "<memory>", &report, true, None, None);
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
         assert!(json.contains("\"debug_strings\":[\"a\",\"b\",\"c\"]"));
         assert!(json.contains(&format!(
@@ -6411,7 +6498,7 @@ mod tests {
         assert!(json.contains(
             "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11}"
         ));
-        let text = super::format_run_report_text(&resolved, "<memory>", &report, true, None);
+        let text = super::format_run_report_text(&resolved, "<memory>", &report, true, None, None);
         assert!(text.contains(&format!(
             "break[1]: reason=0x4 addr=0x5 size=0x4 payload_u32=0x{oom_raw:08x} result_code=1-104\n"
         )));
@@ -6419,8 +6506,8 @@ mod tests {
             "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11\n"
         ));
 
-        // Also verify `Some(&CliGpuExecDiagnostics)` formatting in both JSON and text, including
-        // JSON escaping and comma placement across multiple `exec_errors`.
+        // Also verify `Some(&CliGpuExecDiagnostics)` + `Some(&CliRomFsDiagnostics)` formatting in
+        // both JSON and text, including escaping, watchdogs, pipeline evictions, and RomFS I/O errors.
         let mut gpu_diag = super::CliGpuExecDiagnostics::new(true);
         gpu_diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
             clears_3d: 2,
@@ -6431,27 +6518,129 @@ mod tests {
             i2m_uploads: 6,
             ..Default::default()
         });
+        gpu_diag.pipelines_evicted = 4;
+        gpu_diag.shader_watchdog_reports = 2;
+        gpu_diag.last_shader_watchdog =
+            Some(String::from("pass=lower elapsed_ms=250 ir_nodes=9000"));
         gpu_diag.record_err(String::from("err_a\"quote\\slash"));
         gpu_diag.record_err(String::from("err_b"));
         gpu_diag.record_err(String::from("err_b"));
-        let json_diag =
-            super::format_run_report_json(&resolved, "<memory>", &report, false, Some(&gpu_diag));
+        let romfs_diag = super::CliRomFsDiagnostics {
+            io_errors: 3,
+            last_io_error: Some(String::from("read \"foo\\bar\" failed")),
+            open_files: 16,
+            evictions: 9,
+        };
+        let json_diag = super::format_run_report_json(
+            &resolved,
+            "<memory>",
+            &report,
+            false,
+            Some(&gpu_diag),
+            Some(&romfs_diag),
+        );
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
-        let text_diag =
-            super::format_run_report_text(&resolved, "<memory>", &report, false, Some(&gpu_diag));
+        assert!(json_diag.contains(
+            "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
+        ));
+        let text_diag = super::format_run_report_text(
+            &resolved,
+            "<memory>",
+            &report,
+            false,
+            Some(&gpu_diag),
+            Some(&romfs_diag),
+        );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 pipelines_evicted=4 shader_watchdog_reports=2 exec_errors_overflow=0\n"
         ));
+        assert!(
+            text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
+        );
         assert!(text_diag.contains("gpu_exec_error: count=1 detail=err_a\"quote\\slash\n"));
         assert!(text_diag.contains("gpu_exec_error: count=2 detail=err_b\n"));
+        assert!(
+            text_diag
+                .contains("romfs_diag: romfs_io_errors=3 romfs_open_files=16 romfs_evictions=9\n")
+        );
+        assert!(text_diag.contains("romfs_last_io_error: read \"foo\\bar\" failed\n"));
         assert!(json.contains("\"entries\":[{\"kind\":"));
         assert!(!json.contains("\"entries\":[,"));
         assert!(!json.contains("}{\"kind\":"));
         assert!(json.contains("\"not_compared\":[{\"field\":"));
         assert!(!json.contains("\"not_compared\":[,"));
         assert!(!json.contains("}{\"field\":"));
+    }
+
+    #[test]
+    fn format_run_report_omits_last_diagnostics_when_counts_are_zero() {
+        use std::collections::BTreeMap;
+        use viberden_hos::ipc::ServiceGapReport;
+        use viberden_hos::runner::RunReport;
+
+        let resolved = ResolvedRunConfig {
+            cpu: CpuBackend::Interp,
+            platform: Platform::Switch1,
+            dram_layout: DramLayout::Gb4,
+            policies: PolicySet::default(),
+        };
+        let report = RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 1,
+            total_ticks: 1,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::default(),
+            gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+        };
+        let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
+        zero_gpu.pipelines_evicted = 9;
+        zero_gpu.shader_watchdog_reports = 5;
+        zero_gpu.last_shader_watchdog = Some(String::from("stale"));
+        let fresh_sink = viberden_gpu_vk::VkMaxwell3dSink::new(
+            viberden_gpu_vk::VkMaxwell3dSinkConfig::default(),
+        );
+        zero_gpu.sync_sink_diag(&fresh_sink);
+        assert_eq!(zero_gpu.pipelines_evicted, 0);
+        assert_eq!(zero_gpu.shader_watchdog_reports, 0);
+        assert_eq!(zero_gpu.last_shader_watchdog, None);
+        zero_gpu.last_shader_watchdog = Some(String::from("ignored_when_zero"));
+        let zero_romfs = super::CliRomFsDiagnostics {
+            io_errors: 0,
+            last_io_error: Some(String::from("ignored_when_zero")),
+            open_files: 2,
+            evictions: 0,
+        };
+        let json_zero = super::format_run_report_json(
+            &resolved,
+            "<memory>",
+            &report,
+            false,
+            Some(&zero_gpu),
+            Some(&zero_romfs),
+        );
+        assert!(json_zero.contains(
+            "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":2,\"romfs_evictions\":0}"
+        ));
+        assert!(!json_zero.contains("last_shader_watchdog"));
+        assert!(!json_zero.contains("romfs_last_io_error"));
+        let text_zero = super::format_run_report_text(
+            &resolved,
+            "<memory>",
+            &report,
+            false,
+            Some(&zero_gpu),
+            Some(&zero_romfs),
+        );
+        assert!(
+            text_zero
+                .contains("romfs_diag: romfs_io_errors=0 romfs_open_files=2 romfs_evictions=0\n")
+        );
+        assert!(!text_zero.contains("last_shader_watchdog"));
+        assert!(!text_zero.contains("romfs_last_io_error"));
     }
 
     #[test]
@@ -10291,6 +10480,13 @@ mod tests {
             );
             assert!(
                 out.text.contains("hello-from-lazy-romfs-storage!"),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains(
+                    "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":1,\"romfs_evictions\":0}"
+                ),
                 "backend={backend:?} out={}",
                 out.text
             );

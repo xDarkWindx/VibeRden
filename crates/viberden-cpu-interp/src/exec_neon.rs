@@ -1279,15 +1279,14 @@ fn var_shift_left_lane(a: u64, s: u32, esize: ElemSize, signed: bool, sat: bool)
     }
     if signed {
         let x = i128::from(sign_ext_lane(a, esize));
-        if x == 0 {
-            return (0, false);
-        }
         let half = 1i128 << w.wrapping_sub(1);
         let min_s = half.wrapping_neg();
         let max_s = half.wrapping_sub(1);
-        if s >= w {
-            let bound = if x > 0 { max_s } else { min_s };
-            return (low_u64_u128(bound.cast_unsigned()), true);
+        match x.cmp(&0) {
+            Ordering::Equal => return (0, false),
+            Ordering::Greater if s >= w => return (low_u64_u128(max_s.cast_unsigned()), true),
+            Ordering::Less if s >= w => return (low_u64_u128(min_s.cast_unsigned()), true),
+            Ordering::Greater | Ordering::Less => {}
         }
         let wide = x << s;
         let clamped = wide.clamp(min_s, max_s);
@@ -1548,13 +1547,7 @@ fn eval_two_reg_lane(lane: u64, esize: ElemSize, op: TwoRegOp) -> u64 {
                 u64::from(u32::from_le_bytes([b0, b1, b2, b3]).leading_zeros())
             }
         },
-        TwoRegOp::Abs => {
-            if sign_ext_lane(lane, esize) < 0 {
-                0u64.wrapping_sub(lane)
-            } else {
-                lane
-            }
-        }
+        TwoRegOp::Abs => sign_ext_lane(lane, esize).unsigned_abs(),
         TwoRegOp::Neg => 0u64.wrapping_sub(lane),
         TwoRegOp::Fabs => match esize {
             ElemSize::S => lane & 0x7FFF_FFFF,
@@ -2643,16 +2636,24 @@ mod tests {
         assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([u64::MAX, 30]));
         assert!(core.ctx().fpsr.qc());
 
-        // UQADD 4H non-saturating keeps QC=0.
+        // UQADD 4H exact max_u (0xFF00 + 0x00FF == 0xFFFF) must NOT set QC.
         core.ctx_mut().fpsr = Fpsr::new(0);
-        core.ctx_mut().v[1] = u128::from(100u16);
-        core.ctx_mut().v[2] = u128::from(200u16);
+        core.ctx_mut().v[1] = u128::from(0xFF00u16);
+        core.ctx_mut().v[2] = u128::from(0x00FFu16);
         run_one(&mut core, enc_three_same(0, 1, 1, 2, 0b00001, 1, 0)); // UQADD 4H
-        assert_eq!(core.ctx().v[0], u128::from(300u16));
+        assert_eq!(core.ctx().v[0], u128::from(0xFFFFu16));
         assert!(!core.ctx().fpsr.qc());
 
-        // UQSUB 4S: [10, 5, 0, 100] - [3, 9, 1, 100] -> [7, 0, 0, 0] and QC=1.
+        // UQSUB 4H exact zero (100 - 100 == 0) must NOT set QC.
         core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from(100u16);
+        core.ctx_mut().v[2] = u128::from(100u16);
+        run_one(&mut core, enc_three_same(0, 1, 1, 2, 0b00101, 1, 0)); // UQSUB 4H
+        assert_eq!(core.ctx().v[0], 0);
+        assert!(!core.ctx().fpsr.qc());
+
+        // UQSUB 4S: [10, 5, 0, 100] - [3, 9, 1, 100] -> [7, 0, 0, 0] and QC=1 (sticky when already set).
+        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
         core.ctx_mut().v[1] =
             u128::from(10u32) | (u128::from(5u32) << 32) | (u128::from(100u32) << 96);
         core.ctx_mut().v[2] = u128::from(3u32)
@@ -2677,9 +2678,9 @@ mod tests {
             DecodeOutcome::Undefined
         );
 
-        // SSHL 8B: shifts [+2, +8 (overshift->0), -1 (arith right), -8 (neg->-1), -8 (pos->0), 0, ...]
+        // SSHL 8B: shifts [+2, +8 (overshift->0), -1 (arith right), -8 (neg->-1), -8 (pos->0), 0, -8 (zero->0)]
         core.ctx_mut().v[1] = u128::from_le_bytes([
-            0x03, 0x05, 0xFC, 0x80, 0x7F, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x03, 0x05, 0xFC, 0x80, 0x7F, 0x12, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
         core.ctx_mut().v[2] = u128::from_le_bytes([
             2,
@@ -2688,7 +2689,7 @@ mod tests {
             (-8i8).cast_unsigned(),
             (-8i8).cast_unsigned(),
             0,
-            0,
+            (-8i8).cast_unsigned(),
             0,
             0,
             0,
@@ -2846,17 +2847,20 @@ mod tests {
         );
         assert!(core.ctx().fpsr.qc());
 
-        // UQSHL 8B: x=0 with s=8 does NOT saturate; x=1 with s=8 -> 255; x=0x90 with s=1 -> 255; x=3 with s=2 -> 12.
+        // UQSHL 8B: x=0 with s=8 and x=255 with s=0 (exact max_u) must NOT saturate (QC=0).
         core.ctx_mut().fpsr = Fpsr::new(0);
-        core.ctx_mut().v[1] = u128::from_le_bytes([0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([0, 3, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         core.ctx_mut().v[2] = u128::from_le_bytes([8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         run_one(&mut core, enc_three_same(0, 1, 0, 2, 0b01001, 1, 0)); // UQSHL 8B non-sat
         assert_eq!(
             core.ctx().v[0],
-            u128::from_le_bytes([0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            u128::from_le_bytes([0, 12, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         );
         assert!(!core.ctx().fpsr.qc());
 
+        // UQSHL 8B saturating with QC already set must keep QC=1 (sticky OR, not XOR).
+        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
         core.ctx_mut().v[1] =
             u128::from_le_bytes([1, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         core.ctx_mut().v[2] = u128::from_le_bytes([8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);

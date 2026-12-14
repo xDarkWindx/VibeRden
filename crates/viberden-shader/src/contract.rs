@@ -234,9 +234,7 @@ pub fn validate_push_constant_layout(fields: &[PushConstantField]) -> Result<u32
             });
         }
         ranges.push((f.offset, end));
-        if end > max_end {
-            max_end = end;
-        }
+        max_end = max_end.max(end);
     }
     ranges.sort_unstable_by_key(|&(start, _)| start);
     for pair in ranges.windows(2) {
@@ -327,12 +325,10 @@ impl DeviceCaps {
     /// Effective power-of-two SSBO offset alignment in `16..=256` bytes (`#239 [B1]`).
     #[must_use]
     pub const fn effective_ssbo_offset_align(&self) -> u32 {
-        let clamped = if self.min_storage_buffer_offset_align < 16 {
-            16
-        } else if self.min_storage_buffer_offset_align > 256 {
-            256
-        } else {
-            self.min_storage_buffer_offset_align
+        let clamped = match self.min_storage_buffer_offset_align {
+            ..=16 => 16,
+            256.. => 256,
+            v => v,
         };
         clamped.next_power_of_two()
     }
@@ -341,7 +337,7 @@ impl DeviceCaps {
     #[must_use]
     pub const fn caps_bits(&self) -> u64 {
         let align_bits = (self.effective_ssbo_offset_align() as u64) << 16;
-        let mut bits = ((self.subgroup_size as u64) << 32) | align_bits;
+        let mut bits = ((self.subgroup_size as u64) << 32).wrapping_add(align_bits);
         if self.supports_float16 {
             bits = bits.wrapping_add(1);
         }
@@ -1079,6 +1075,45 @@ mod tests {
             custom_caps.caps_bits(),
             (64u64 << 32) | (64u64 << 16) | 0xFF
         );
+        assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
+        for (raw_align, expected) in [
+            (0, 16),
+            (15, 16),
+            (16, 16),
+            (17, 32),
+            (64, 64),
+            (256, 256),
+            (257, 256),
+            (512, 256),
+        ] {
+            let dc = DeviceCaps {
+                min_storage_buffer_offset_align: raw_align,
+                ..DeviceCaps::default()
+            };
+            assert_eq!(dc.effective_ssbo_offset_align(), expected);
+        }
+        let exact_128 = [PushConstantField {
+            offset: 0,
+            size: MAX_PUSH_CONSTANT_BYTES,
+            align: 4,
+            stage_mask: 0x1F,
+        }];
+        assert_eq!(validate_push_constant_layout(&exact_128), Ok(128));
+        let exact_tail = [
+            PushConstantField {
+                offset: 0,
+                size: 64,
+                align: 4,
+                stage_mask: 0x1F,
+            },
+            PushConstantField {
+                offset: 64,
+                size: 64,
+                align: 4,
+                stage_mask: 0x1F,
+            },
+        ];
+        assert_eq!(validate_push_constant_layout(&exact_tail), Ok(128));
         let cfg_exact = TranslateConfig::from_policy_set(&exact, custom_caps);
         assert_eq!(
             cfg_exact.unknown_opcode_policy,

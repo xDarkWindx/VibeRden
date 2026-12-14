@@ -9976,6 +9976,63 @@ mod tests {
         assert_eq!(unsupported_tic, ALL_KNOWN_TEXTURE_FORMATS.len() - 1);
     }
 
+    #[test]
+    fn w22b_device_limits_ssbo_caps_merge_and_pipeline_key() {
+        use super::{DepthFormatSupport, merge_ssbo_bindings};
+        use viberden_shader::SsboBinding;
+
+        let mut vk_lim = vk::PhysicalDeviceLimits::default();
+        for (raw, expected) in [(4u64, 16u32), (16, 16), (64, 64), (256, 256), (512, 256)] {
+            vk_lim.min_storage_buffer_offset_alignment = raw;
+            let mut lim = Maxwell3dDeviceLimits::from_vk_limits(
+                &vk_lim,
+                true,
+                true,
+                true,
+                DepthFormatSupport {
+                    d24_unorm_s8: true,
+                    d32_sfloat_s8: true,
+                },
+                Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
+            );
+            lim.shader_buffer_f32_atomic_add = true;
+            lim.shader_buffer_i64_atomics = true;
+            assert_eq!(lim.effective_ssbo_offset_align(), expected);
+            let caps = lim.to_shader_device_caps();
+            assert_eq!(caps.min_storage_buffer_offset_align, expected);
+            assert!(caps.supports_robust_buffer_access2);
+            assert!(caps.supports_buffer_f32_atomic_add);
+            assert!(caps.supports_buffer_i64_atomics);
+        }
+
+        // merge_ssbo_bindings validates deterministic binding plan for VS and FS.
+        let vs_s = SsboBinding {
+            binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Vertex, 0),
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            writable: false,
+            min_byte_range: 16,
+        };
+        let fs_s = SsboBinding {
+            binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+            cbuf_binding: 0,
+            cbuf_byte_offset: 16,
+            writable: true,
+            min_byte_range: 8,
+        };
+        let merged = merge_ssbo_bindings(&[vs_s], &[fs_s]).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].stage, ShaderStage::Vertex);
+        assert!(!merged[0].writable);
+        assert_eq!(merged[1].stage, ShaderStage::Fragment);
+        assert!(merged[1].writable);
+        let bad_s = SsboBinding {
+            binding: fs_s.binding + 1,
+            ..fs_s
+        };
+        assert!(merge_ssbo_bindings(&[], &[bad_s]).is_err());
+    }
+
     fn w22b_fullscreen_tri_at_z(z: f32) -> Vec<u8> {
         let verts: [[f32; 4]; 3] = [
             [-1.0, -1.0, z, 1.0],

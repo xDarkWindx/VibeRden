@@ -1610,6 +1610,22 @@ mod tests {
             assert!(!without.contains(bit));
         }
 
+        // Verify optional SSBO/atomic getters on real headless context (and opt-out of robustBufferAccess2).
+        let cfg = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        };
+        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_on.robust_buffer_access2_enabled());
+        let _ = ctx_on.shader_buffer_f32_atomic_add_enabled();
+        let _ = ctx_on.shader_buffer_i64_atomics_enabled();
+        ctx_on.finish().unwrap();
+
+        let ctx_off = VkHeadlessContext::new_with_robust_buffer_access2(&cfg, false).unwrap();
+        assert!(!ctx_off.robust_buffer_access2_enabled());
+        ctx_off.finish().unwrap();
+
         // Live context getters reflect both enabled (ALL) and disabled (F(0)) states.
         let cfg = base_config(true);
         let ctx_on = VkHeadlessContext::new(&cfg).unwrap();

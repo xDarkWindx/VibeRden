@@ -14694,8 +14694,14 @@ mod tests {
 
     #[test]
     fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
-        use super::{fetch_stage_ssbos, probe_contiguous_mapped_ssbo};
+        use super::{
+            fetch_all_draw_ssbos, fetch_stage_ssbos, probe_contiguous_mapped_ssbo,
+            resolve_draw_rasterizer_and_bias, write_draw_readbacks_to_bus,
+        };
         use viberden_shader::SsboBinding;
+
+        let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert_eq!(sink.ssbo_conservative_dirty_bytes(), 0);
 
         let mut bus = SparseBus::default();
         // Map a 48-byte contiguous region at 0x2_0000 with sentinel words.
@@ -14703,9 +14709,21 @@ mod tests {
         bus.write_bytes(0x2_0000, &0xAAAA_BBBBu32.to_le_bytes());
         bus.write_bytes(0x2_002C, &0xCCCC_DDDDu32.to_le_bytes());
 
-        // Null / unmapped base fails closed immediately.
+        // Null / zero / oversized / unmapped base fail closed immediately.
         assert!(matches!(
             probe_contiguous_mapped_ssbo(0, 16, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(0x2_0000, 0, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(
+                0x2_0000,
+                viberden_shader::MAX_SSBO_BIND_RANGE + 4,
+                &mut bus
+            ),
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
         assert!(matches!(
@@ -14713,8 +14731,8 @@ mod tests {
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
 
-        // Contiguous probe finds exact 48-byte mapped region.
-        let probed = probe_contiguous_mapped_ssbo(0x2_0000, 8, &mut bus).unwrap();
+        // Contiguous probe finds exact 48-byte mapped region even from unaligned min_bytes = 5.
+        let probed = probe_contiguous_mapped_ssbo(0x2_0000, 5, &mut bus).unwrap();
         assert_eq!(probed.len(), 48);
         assert_eq!(&probed[0..4], &0xAAAA_BBBBu32.to_le_bytes());
         assert_eq!(&probed[44..48], &0xCCCC_DDDDu32.to_le_bytes());
@@ -14731,10 +14749,14 @@ mod tests {
         };
         let mut out_slices = Vec::new();
         let mut out_wb = Vec::new();
+        let cbufs_both = vec![
+            (ShaderStage::Vertex, 0, vec![0u8; 32]),
+            (ShaderStage::Fragment, 0, cbuf0),
+        ];
         fetch_stage_ssbos(
             ShaderStage::Fragment,
             &[ssbo],
-            &[(ShaderStage::Fragment, 0, cbuf0)],
+            &cbufs_both,
             16,
             &mut bus,
             &mut out_slices,
@@ -14746,5 +14768,47 @@ mod tests {
         assert_eq!(out_slices[0].1, ssbo.binding);
         assert_eq!(out_slices[0].2.len(), 48);
         assert_eq!(out_wb, vec![(ssbo.binding, GpuVAddr::new(0x2_0000))]);
+
+        let (all_s, all_wb) =
+            fetch_all_draw_ssbos(&[], &[ssbo], &cbufs_both, 16, &mut bus).unwrap();
+        assert_eq!(all_s.len(), 1);
+        assert_eq!(all_wb, out_wb);
+
+        // write_draw_readbacks_to_bus publishes SSBO bytes back to guest bus.
+        let mut updated = vec![0u8; 48];
+        updated[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        write_draw_readbacks_to_bus(
+            &[],
+            None,
+            &all_wb,
+            (Vec::new(), None, None, vec![(ssbo.binding, updated)]),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(0x2_0004, 4), 0x1234_5678u32.to_le_bytes());
+
+        // resolve_draw_rasterizer_and_bias propagates mandated_early_z.
+        let mut snap = sample_draw_snapshot(Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1_0000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1_0000), ByteLen::new(64)).unwrap(),
+        });
+        snap.mandated_early_z = true;
+        let (rast, _) = resolve_draw_rasterizer_and_bias(
+            &snap,
+            Maxwell3dTopology::TriangleList,
+            RasterizerState::default(),
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rast.mandated_early_z);
     }
 }

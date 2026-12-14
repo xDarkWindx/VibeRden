@@ -218,7 +218,7 @@ impl LowerCtx<'_> {
                 });
             }
         };
-        if words > 1 && !desc.data_reg.is_multiple_of(words) {
+        if !desc.data_reg.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "unaligned STG multi-word data register",
@@ -406,13 +406,7 @@ impl LowerCtx<'_> {
                 },
             );
             self.cur_block = then_blk;
-            let raw_res = emit_op(self);
-            let u32_res = if self.program.get_inst(raw_res).and_then(|n| n.ty) == Some(IrType::F32)
-            {
-                self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(raw_res))
-            } else {
-                raw_res
-            };
+            let u32_res = emit_op(self);
             self.emit(None, Inst::Branch(merge_blk));
             self.program.push_block(merge_blk);
             self.cur_block = merge_blk;
@@ -474,7 +468,7 @@ impl LowerCtx<'_> {
             }
         };
         let dest = reg_field(raw, 0);
-        if words > 1 && !dest.is_multiple_of(words) {
+        if !dest.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "unaligned LDL/LDS destination register",
@@ -519,7 +513,7 @@ impl LowerCtx<'_> {
             }
         };
         let src = reg_field(raw, 0);
-        if words > 1 && !src.is_multiple_of(words) {
+        if !src.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "unaligned STL/STS source register",
@@ -697,5 +691,437 @@ impl LowerCtx<'_> {
         self.emit_predicated_side_effect(guard, |ctx| {
             ctx.emit(None, Inst::MemoryBarrier(scope));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{ShaderStage, TranslateConfig};
+    use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
+    use crate::header::MaxwellHeader;
+    use crate::ir::IrProgram;
+
+    const PRED_PT: u64 = 7 << 16;
+    const EXIT: u64 = (0xE300u64 << 48) | PRED_PT | 0x0F;
+
+    fn mov32i(dst: u64, imm: u32) -> u64 {
+        (0x0100u64 << 48) | PRED_PT | (0xFu64 << 12) | (u64::from(imm) << 20) | dst
+    }
+
+    fn lower_frag(words: &[u64], cfg: &TranslateConfig) -> Result<IrProgram, ShaderError> {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let code = pack_bundles(words);
+        lower_maxwell(&hdr, &code, cfg).map(|l| l.program)
+    }
+
+    fn lower_comp(words: &[u64], cfg: &TranslateConfig) -> Result<IrProgram, ShaderError> {
+        let hdr = MaxwellHeader {
+            stage: ShaderStage::Compute,
+            ..MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap()
+        };
+        let code = pack_bundles(words);
+        lower_maxwell(&hdr, &code, cfg).map(|l| l.program)
+    }
+
+    fn collect_insts(prog: &IrProgram) -> Vec<Inst> {
+        prog.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|n| n.inst.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn lower_mem_global_ldg_stg_widths_dynamic_addr_and_alignment_guards() {
+        let cfg = TranslateConfig::default();
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
+        // IADD R2, R0, R4 and IADD R3, R4, R0 (both lhs/rhs cbuf base with imm_off == 0 and != 0).
+        let iadd_r2_r0_r4 = (0x5C10u64 << 48) | PRED_PT | (4u64 << 20) | 2;
+        let iadd_r3_r4_r0 = (0x5C10u64 << 48) | PRED_PT | (4u64 << 8) | 3;
+        let ldg_sz = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEED0u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | dst
+        };
+        let stg_sz = |sz: u64, data: u64, addr: u64, off: u64| {
+            (0xEED8u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | data
+        };
+
+        let prog = lower_frag(
+            &[
+                ldc64_r0,
+                mov32i(4, 16),
+                iadd_r2_r0_r4,
+                iadd_r3_r4_r0,
+                ldg_sz(0, 6, 2, 0),   // U8, imm_off=0 (lhs base)
+                ldg_sz(1, 6, 2, 4),   // S8, imm_off=4 (lhs base)
+                ldg_sz(2, 6, 3, 0),   // U16, imm_off=0 (rhs base)
+                ldg_sz(3, 6, 3, 4),   // S16, imm_off=4 (rhs base)
+                ldg_sz(4, 255, 0, 0), // B32 -> RZ
+                ldg_sz(5, 8, 0, 0),   // B64 -> R8:R9
+                ldg_sz(6, 12, 0, 0),  // B128 -> R12..R15
+                stg_sz(4, 4, 0, 0),   // B32
+                stg_sz(5, 8, 0, 8),   // B64
+                stg_sz(6, 12, 0, 16), // B128
+                EXIT,
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let insts = collect_insts(&prog);
+        let ldg_cnt = insts
+            .iter()
+            .filter(|i| matches!(i, Inst::LoadGlobalU32 { .. }))
+            .count();
+        let stg_cnt = insts
+            .iter()
+            .filter(|i| matches!(i, Inst::StoreGlobalU32 { .. }))
+            .count();
+        assert_eq!(ldg_cnt, 1 + 1 + 1 + 1 + 1 + 2 + 4);
+        assert_eq!(stg_cnt, 1 + 2 + 4);
+        let mut u8_ext = 0usize;
+        let mut s8_ext = 0usize;
+        let mut u16_ext = 0usize;
+        let mut s16_ext = 0usize;
+        for inst in &insts {
+            if let Inst::BitFieldExtract { signed, count, .. } = *inst {
+                match (signed, prog.get_inst(count).map(|n| &n.inst)) {
+                    (false, Some(Inst::ConstU32(8))) => u8_ext += 1,
+                    (true, Some(Inst::ConstU32(8))) => s8_ext += 1,
+                    (false, Some(Inst::ConstU32(16))) => u16_ext += 1,
+                    (true, Some(Inst::ConstU32(16))) => s16_ext += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((u8_ext, s8_ext, u16_ext, s16_ext), (1, 1, 1, 1));
+
+        let iadd_count = |words: &[u64]| -> usize {
+            collect_insts(&lower_frag(words, &cfg).unwrap())
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(..)))
+                .count()
+        };
+        assert_eq!(
+            iadd_count(&[
+                ldc64_r0,
+                mov32i(4, 16),
+                iadd_r2_r0_r4,
+                ldg_sz(4, 6, 2, 0),
+                EXIT
+            ]),
+            1
+        );
+        assert_eq!(
+            iadd_count(&[
+                ldc64_r0,
+                mov32i(4, 16),
+                iadd_r2_r0_r4,
+                ldg_sz(4, 6, 2, 4),
+                EXIT
+            ]),
+            2
+        );
+        assert_eq!(
+            iadd_count(&[
+                ldc64_r0,
+                mov32i(4, 16),
+                iadd_r3_r4_r0,
+                ldg_sz(4, 6, 3, 0),
+                EXIT
+            ]),
+            1
+        );
+        assert_eq!(
+            iadd_count(&[
+                ldc64_r0,
+                mov32i(4, 16),
+                iadd_r3_r4_r0,
+                ldg_sz(4, 6, 3, 4),
+                EXIT
+            ]),
+            2
+        );
+        assert_eq!(iadd_count(&[ldc64_r0, ldg_sz(5, 8, 0, 0), EXIT]), 1);
+        let discard_dest_prog = lower_frag(&[ldc64_r0, ldg_sz(4, 255, 0, 0), EXIT], &cfg).unwrap();
+        let write_r0_prog = lower_frag(&[ldc64_r0, ldg_sz(4, 0, 0, 0), EXIT], &cfg).unwrap();
+        let r0_is_ldg = |p: &IrProgram| -> bool {
+            collect_insts(p).iter().any(|i| {
+                if let Inst::StoreAttr {
+                    attr: crate::ir::AttrId::ColorTarget(0, 0),
+                    value,
+                } = *i
+                {
+                    matches!(
+                        p.get_inst(value).map(|n| &n.inst),
+                        Some(Inst::BitcastU32ToF32(src))
+                            if matches!(
+                                p.get_inst(*src).map(|n| &n.inst),
+                                Some(Inst::LoadGlobalU32 { .. })
+                            )
+                    )
+                } else {
+                    false
+                }
+            })
+        };
+        assert!(!r0_is_ldg(&discard_dest_prog));
+        assert!(r0_is_ldg(&write_r0_prog));
+
+        // Unaligned B64/B128 LDG/STG destination/data registers must fail closed.
+        assert!(lower_frag(&[ldc64_r0, ldg_sz(5, 3, 0, 0), EXIT], &cfg).is_err());
+        assert!(lower_frag(&[ldc64_r0, stg_sz(5, 3, 0, 0), EXIT], &cfg).is_err());
+        assert!(lower_frag(&[ldc64_r0, stg_sz(6, 2, 0, 0), EXIT], &cfg).is_err());
+    }
+
+    #[test]
+    fn lower_mem_global_atomics_predication_and_cap_gates() {
+        let cfg = TranslateConfig::default();
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
+        let isetp_ne_p0 =
+            (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (4u64 << 8) | (7u64 << 3);
+        let pred_atom = (0xED00u64 << 48) | (1u64 << 48) | (4u64 << 20) | 6;
+        let atom_to_r0 = (0xED00u64 << 48) | (1u64 << 48) | PRED_PT | (4u64 << 20);
+        let atom_discard = (0xED00u64 << 48) | (1u64 << 48) | PRED_PT | (4u64 << 20) | 255;
+        let pred_cas = (0xEEF0u64 << 48) | (1u64 << 48) | (4u64 << 20) | 8;
+        let cas_to_r0 = (0xEEF0u64 << 48) | (1u64 << 48) | PRED_PT | (4u64 << 20);
+        let cas_discard = (0xEEF0u64 << 48) | (1u64 << 48) | PRED_PT | (4u64 << 20) | 255;
+        let pred_red = 0xEBF9_0000_0007_0002u64 & !(0xFu64 << 16);
+        let unpred_red = 0xEBF9_0000_0007_0002u64;
+
+        let has_phi = |p: &IrProgram| {
+            collect_insts(p)
+                .iter()
+                .any(|i| matches!(i, Inst::Phi { .. }))
+        };
+        let p_atom_p0 = lower_frag(
+            &[ldc64_r0, mov32i(4, 1), isetp_ne_p0, pred_atom, EXIT],
+            &cfg,
+        )
+        .unwrap();
+        assert!(has_phi(&p_atom_p0));
+        let p_cas_p0 =
+            lower_frag(&[ldc64_r0, mov32i(4, 1), isetp_ne_p0, pred_cas, EXIT], &cfg).unwrap();
+        assert!(has_phi(&p_cas_p0));
+        let p_red_p0 =
+            lower_frag(&[ldc64_r0, mov32i(4, 1), isetp_ne_p0, pred_red, EXIT], &cfg).unwrap();
+        assert!(!has_phi(&p_red_p0));
+        let p_atom_p0_rz = lower_frag(
+            &[
+                ldc64_r0,
+                mov32i(4, 1),
+                isetp_ne_p0,
+                (pred_atom & !0xFF) | 255,
+                EXIT,
+            ],
+            &cfg,
+        )
+        .unwrap();
+        assert!(!has_phi(&p_atom_p0_rz));
+        let writes_r0_atomic = |p: &IrProgram| -> bool {
+            collect_insts(p).iter().any(|i| {
+                if let Inst::StoreAttr {
+                    attr: crate::ir::AttrId::ColorTarget(0, 0),
+                    value,
+                } = *i
+                {
+                    matches!(
+                        p.get_inst(value).map(|n| &n.inst),
+                        Some(Inst::BitcastU32ToF32(src))
+                            if matches!(
+                                p.get_inst(*src).map(|n| &n.inst),
+                                Some(Inst::AtomicGlobalU32 { .. } | Inst::AtomicGlobalCasU32 { .. })
+                            )
+                    )
+                } else {
+                    false
+                }
+            })
+        };
+        assert!(writes_r0_atomic(
+            &lower_frag(&[ldc64_r0, mov32i(4, 1), atom_to_r0, EXIT], &cfg).unwrap()
+        ));
+        assert!(!writes_r0_atomic(
+            &lower_frag(&[ldc64_r0, mov32i(4, 1), atom_discard, EXIT], &cfg).unwrap()
+        ));
+        assert!(writes_r0_atomic(
+            &lower_frag(&[ldc64_r0, mov32i(4, 1), cas_to_r0, EXIT], &cfg).unwrap()
+        ));
+        assert!(!writes_r0_atomic(
+            &lower_frag(&[ldc64_r0, mov32i(4, 1), cas_discard, EXIT], &cfg).unwrap()
+        ));
+        assert!(!writes_r0_atomic(
+            &lower_frag(&[ldc64_r0, mov32i(2, 1), unpred_red, EXIT], &cfg).unwrap()
+        ));
+
+        let atom_u64 = (0xED00u64 << 48) | (1u64 << 48) | (2u64 << 49) | PRED_PT | (4u64 << 20) | 6;
+        let err_no_cap = lower_frag(&[ldc64_r0, atom_u64, EXIT], &cfg).unwrap_err();
+        assert!(matches!(
+            err_no_cap,
+            ShaderError::UnsupportedFeature { detail, .. } if detail.contains("shaderBufferInt64Atomics")
+        ));
+        let mut cfg_i64 = cfg;
+        cfg_i64.device_caps.supports_buffer_i64_atomics = true;
+        let err_with_cap = lower_frag(&[ldc64_r0, atom_u64, EXIT], &cfg_i64).unwrap_err();
+        assert!(matches!(
+            err_with_cap,
+            ShaderError::UnsupportedFeature { detail, .. } if !detail.contains("shaderBufferInt64Atomics")
+        ));
+
+        // Verify signed vs unsigned ATOM.MIN/MAX op ordering (kills is_signed == -> !=).
+        let unsigned_min =
+            (0xED00u64 << 48) | (1u64 << 48) | (1u64 << 52) | PRED_PT | (4u64 << 20) | 6;
+        let signed_min = (0xED00u64 << 48)
+            | (1u64 << 48)
+            | (1u64 << 52)
+            | (1u64 << 49)
+            | PRED_PT
+            | (4u64 << 20)
+            | 6;
+        let p_minmax = lower_frag(
+            &[ldc64_r0, mov32i(4, 1), unsigned_min, signed_min, EXIT],
+            &cfg,
+        )
+        .unwrap();
+        let g_ops: Vec<AtomicOp> = collect_insts(&p_minmax)
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::AtomicGlobalU32 { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(g_ops, vec![AtomicOp::UMin, AtomicOp::SMin]);
+    }
+
+    #[test]
+    fn lower_mem_local_shared_atoms_bar_and_membar_variants() {
+        let cfg = TranslateConfig::default();
+        let local_ld = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEF40u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | dst
+        };
+        let local_st = |sz: u64, data: u64, addr: u64, off: u64| {
+            (0xEF50u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | data
+        };
+        let shared_ld = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEF48u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | dst
+        };
+        let shared_st = |sz: u64, data: u64, addr: u64, off: u64| {
+            (0xEF58u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | data
+        };
+        let atoms_op = |op_code: u64, sz: u64, dst: u64, addr: u64, word_off: u64| {
+            (0xEC00u64 << 48)
+                | (op_code << 52)
+                | (sz << 28)
+                | PRED_PT
+                | (word_off << 30)
+                | (2u64 << 20)
+                | (addr << 8)
+                | dst
+        };
+        let atoms_cas_rz = (0xEE00u64 << 48)
+            | PRED_PT
+            | (1u64 << 30)
+            | (2u64 << 20)
+            | (4u64 << 39)
+            | (255u64 << 8)
+            | 255;
+        let bar_sync = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | PRED_PT;
+        let membar_cta = (0xEF98u64 << 48) | PRED_PT;
+        let membar_gl = (0xEF98u64 << 48) | PRED_PT | (1u64 << 8);
+
+        let prog = lower_comp(
+            &[
+                mov32i(2, 8),
+                mov32i(4, 16),
+                local_st(4, 2, 4, 4),        // B32 with non-RZ base + offset
+                local_st(5, 8, 255, 0),      // B64 with RZ base
+                local_st(6, 12, 255, 0),     // B128
+                local_ld(4, 6, 4, 4),        // B32 with non-RZ base
+                local_ld(5, 8, 255, 0),      // B64
+                local_ld(6, 12, 255, 0),     // B128
+                shared_st(5, 8, 255, 0),     // shared B64
+                shared_ld(5, 8, 255, 0),     // shared B64
+                atoms_op(0, 0, 6, 4, 2),     // IAdd with non-RZ base + word_off=2
+                atoms_op(1, 0, 6, 255, 1),   // UMin
+                atoms_op(1, 1, 6, 255, 1),   // SMin
+                atoms_op(2, 0, 6, 255, 1),   // UMax
+                atoms_op(2, 1, 6, 255, 1),   // SMax
+                atoms_op(5, 0, 6, 255, 1),   // And
+                atoms_op(6, 0, 6, 255, 1),   // Or
+                atoms_op(7, 0, 6, 255, 1),   // Xor
+                atoms_op(8, 0, 255, 255, 1), // Exchange -> RZ
+                atoms_cas_rz,
+                bar_sync,
+                membar_cta,
+                membar_gl,
+                EXIT,
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let insts = collect_insts(&prog);
+        assert!(insts.iter().any(|i| matches!(i, Inst::ControlBarrier)));
+        let membars: Vec<BarrierScope> = insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::MemoryBarrier(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(membars, vec![BarrierScope::Workgroup, BarrierScope::Device]);
+        let neg4_24 = 0xFF_FFFCu64;
+        let p_ldl_neg =
+            lower_comp(&[mov32i(4, 16), local_ld(4, 6, 4, neg4_24), EXIT], &cfg).unwrap();
+        assert!(collect_insts(&p_ldl_neg).contains(&Inst::ConstU32(0xFFFF_FFFC)));
+        let p_ldl_rz = lower_comp(&[local_ld(4, 6, 255, 16), EXIT], &cfg).unwrap();
+        assert!(collect_insts(&p_ldl_rz).contains(&Inst::ConstU32(16)));
+        assert!(
+            !collect_insts(&p_ldl_rz)
+                .iter()
+                .any(|i| matches!(i, Inst::IAdd(..)))
+        );
+        let neg1_22 = 0x3F_FFFFu64;
+        let p_atoms_neg =
+            lower_comp(&[mov32i(4, 16), atoms_op(0, 0, 6, 4, neg1_22), EXIT], &cfg).unwrap();
+        assert!(collect_insts(&p_atoms_neg).contains(&Inst::ConstU32(0xFFFF_FFFC)));
+        let p_atoms_rz = lower_comp(&[atoms_op(0, 0, 6, 255, 3), EXIT], &cfg).unwrap();
+        assert!(collect_insts(&p_atoms_rz).contains(&Inst::ConstU32(3)));
+        assert!(
+            !collect_insts(&p_atoms_rz)
+                .iter()
+                .any(|i| matches!(i, Inst::IAdd(..)))
+        );
+        let shared_ops: Vec<AtomicOp> = insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::AtomicSharedU32 { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shared_ops,
+            vec![
+                AtomicOp::IAdd,
+                AtomicOp::UMin,
+                AtomicOp::SMin,
+                AtomicOp::UMax,
+                AtomicOp::SMax,
+                AtomicOp::And,
+                AtomicOp::Or,
+                AtomicOp::Xor,
+                AtomicOp::Exchange,
+            ]
+        );
+
+        // Unaligned LDL/STL/LDS/STS and invalid ATOMS/BAR encodings must fail closed.
+        assert!(lower_comp(&[local_ld(5, 3, 255, 0), EXIT], &cfg).is_err());
+        assert!(lower_comp(&[local_st(5, 3, 255, 0), EXIT], &cfg).is_err());
+        assert!(lower_comp(&[local_st(6, 2, 255, 0), EXIT], &cfg).is_err());
+        assert!(lower_comp(&[atoms_op(0, 2, 6, 255, 0), EXIT], &cfg).is_err()); // U64 ATOMS
+        assert!(lower_comp(&[bar_sync & !(1u64 << 43), EXIT], &cfg).is_err()); // !is_a_imm
+        assert!(lower_comp(&[bar_sync & !(1u64 << 44), EXIT], &cfg).is_err()); // !is_b_imm
+        assert!(lower_comp(&[bar_sync | (1u64 << 8), EXIT], &cfg).is_err()); // imm_a != 0
+        assert!(lower_comp(&[bar_sync | (1u64 << 20), EXIT], &cfg).is_err()); // imm_b != 0
+        assert!(lower_comp(&[bar_sync & !(0xFu64 << 16), EXIT], &cfg).is_err()); // predicated BAR
+        assert!(lower_frag(&[bar_sync, EXIT], &cfg).is_err()); // BAR outside compute
     }
 }

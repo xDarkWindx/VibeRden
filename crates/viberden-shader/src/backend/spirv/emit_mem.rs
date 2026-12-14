@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn emit_mem_global_atomics_f32_gate_and_sub_alignment_mask() {
         let pred_pt: u64 = 7 << 16;
-        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | pred_pt | (0x10u64 << 20) | (255u64 << 8);
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | pred_pt | (0x18u64 << 20) | (255u64 << 8);
         let mov_r2_1 = (0x0100u64 << 48) | pred_pt | (0xFu64 << 12) | (1u64 << 20) | 2;
         let red_0 = 0xEBF9_0000_0007_0002u64;
         let red_4 = 0xEBF9_0000_4007_0002u64;
@@ -721,12 +721,72 @@ mod tests {
         let hdr =
             MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
 
+        let count_op = |words: &[u32], target_op: u16| -> usize {
+            let mut n = 0usize;
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xFFFF) as u16;
+                if op == target_op {
+                    n += 1;
+                }
+                i += wc.max(1);
+            }
+            n
+        };
+        let has_decorate = |words: &[u32], dec: u32| -> bool {
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xFFFF) as u16;
+                if op == OP_DECORATE && wc >= 3 && words[i + 2] == dec {
+                    return true;
+                }
+                i += wc.max(1);
+            }
+            false
+        };
+
         let mut cfg16 = TranslateConfig::default();
         cfg16.device_caps.min_storage_buffer_offset_align = 16;
         let res16 = translate_maxwell_parts(&hdr, &code, &cfg16).unwrap();
         assert!(res16.resources.uses_ssbo_writes);
         assert_eq!(res16.resources.ssbos.len(), 1);
+        assert_eq!(res16.resources.ssbos[0].min_byte_range, 20);
         assert!(res16.spirv.contains(&15)); // align_mask = 16 - 1
+        assert_eq!(count_op(&res16.spirv, OP_STORE), 5); // 4 FS color outputs + 1 STG
+        assert_eq!(count_op(&res16.spirv, OP_ATOMIC_COMPARE_EXCHANGE), 1);
+        assert!(!has_decorate(&res16.spirv, DEC_NON_WRITABLE));
+
+        // Read-only SSBO (LDG only) sets NonWritable, !uses_ssbo_writes, and cbuf_byte_offset=0x18 -> (1, 2).
+        let ro_code = pack_words(&[ldc64_r0, ldg_r3, exit]);
+        let ro_res = translate_maxwell_parts(&hdr, &ro_code, &cfg16).unwrap();
+        assert!(!ro_res.resources.uses_ssbo_writes);
+        assert_eq!(ro_res.resources.ssbos.len(), 1);
+        assert!(!ro_res.resources.ssbos[0].writable);
+        assert_eq!(ro_res.resources.ssbos[0].min_byte_range, 12);
+        assert!(has_decorate(&ro_res.spirv, DEC_NON_WRITABLE));
+        let mut const_u32_map = BTreeMap::new();
+        let mut idx = 5usize;
+        let mut cbuf_chain_1_2_count = 0usize;
+        while idx < ro_res.spirv.len() {
+            let wc = (ro_res.spirv[idx] >> 16) as usize;
+            let op = (ro_res.spirv[idx] & 0xFFFF) as u16;
+            if op == 43 && wc == 4 {
+                const_u32_map.insert(ro_res.spirv[idx + 2], ro_res.spirv[idx + 3]);
+            } else if op == OP_ACCESS_CHAIN && wc == 7 {
+                let v_idx = const_u32_map.get(&ro_res.spirv[idx + 5]).copied();
+                let c_idx = const_u32_map.get(&ro_res.spirv[idx + 6]).copied();
+                if v_idx == Some(1) && c_idx == Some(2) {
+                    cbuf_chain_1_2_count += 1;
+                }
+            }
+            idx += wc.max(1);
+        }
+        assert_eq!(
+            cbuf_chain_1_2_count, 2,
+            "both LDC.64 low word and emit_ssbo_word_index must access cbuf vec_idx=1, comp_idx=2"
+        );
 
         let mut cfg256 = TranslateConfig::default();
         cfg256.device_caps.min_storage_buffer_offset_align = 256;
@@ -783,6 +843,46 @@ mod tests {
         assert!(res.resources.local_mem_words > 0);
         assert!(res.resources.shared_mem_words > 0);
         assert!(validate_spirv_structure(&res.spirv).is_ok());
+
+        let (mut stores, mut cas_ops, mut ctrl_bars, mut mem_bars) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut idx = 5usize;
+        while idx < res.spirv.len() {
+            let wc = (res.spirv[idx] >> 16) as usize;
+            let op = (res.spirv[idx] & 0xFFFF) as u16;
+            match op {
+                OP_STORE => stores += 1,
+                OP_ATOMIC_COMPARE_EXCHANGE => cas_ops += 1,
+                OP_CONTROL_BARRIER => ctrl_bars += 1,
+                OP_MEMORY_BARRIER => mem_bars += 1,
+                _ => {}
+            }
+            idx += wc.max(1);
+        }
+        assert!(stores >= 2, "expected STL + STS OpStore");
+        assert_eq!(cas_ops, 1, "expected ATOMS.CAS OpAtomicCompareExchange");
+        assert_eq!(ctrl_bars, 1, "expected BAR OpControlBarrier");
+        assert_eq!(
+            mem_bars, 2,
+            "expected MEMBAR.CTA + MEMBAR.GL OpMemoryBarrier"
+        );
+
+        let imap = BTreeMap::new();
+        let mut b = SpirvBuilder::new(ShaderStage::Compute, &imap, &cfg, DeviceCaps::default());
+        b.declare_local_mem(0);
+        assert!(b.local_mem_var.is_none());
+        b.declare_local_mem(16);
+        let first_local = b.local_mem_var;
+        assert!(first_local.is_some());
+        b.declare_local_mem(32);
+        assert_eq!(b.local_mem_var, first_local);
+        b.declare_shared_mem(0);
+        assert!(b.shared_mem_var.is_none());
+        b.declare_shared_mem(16);
+        let first_shared = b.shared_mem_var;
+        assert!(first_shared.is_some());
+        b.declare_shared_mem(32);
+        assert_eq!(b.shared_mem_var, first_shared);
 
         // Shared memory / ControlBarrier outside Compute must fail closed in emitter too.
         let mut bad_prog = IrProgram::new(ShaderStage::Fragment);

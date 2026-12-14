@@ -1106,12 +1106,8 @@ pub fn emit_spirv_with_config(
             ssbo.writable,
         );
     }
-    if program.resources.local_mem_words > 0 {
-        b.declare_local_mem(program.resources.local_mem_words);
-    }
-    if program.resources.shared_mem_words > 0 {
-        b.declare_shared_mem(program.resources.shared_mem_words);
-    }
+    b.declare_local_mem(program.resources.local_mem_words);
+    b.declare_shared_mem(program.resources.shared_mem_words);
 
     if !program.locals.is_empty() && program.blocks.is_empty() {
         return Err(ShaderError::InvalidSpirv {

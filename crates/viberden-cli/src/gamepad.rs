@@ -238,8 +238,8 @@ mod win_xinput {
     #[repr(C)]
     #[derive(Default)]
     pub(super) struct XInputState {
-        packet_number: u32,
-        gamepad: RawXInputGamepad,
+        pub(super) packet_number: u32,
+        pub(super) gamepad: RawXInputGamepad,
     }
 
     #[link(name = "kernel32")]
@@ -329,9 +329,12 @@ mod win_xinput {
         (rc == ERROR_SUCCESS).then_some(state.gamepad)
     }
 
-    pub(super) fn free_dll(module: HModule) {
+    pub(super) fn free_dll(module: HModule) -> bool {
+        if module.is_null() {
+            return false;
+        }
         // SAFETY: `module` was obtained non-null from `LoadLibraryW` and is freed once on drop.
-        let _ = unsafe { FreeLibrary(module) };
+        unsafe { FreeLibrary(module) != 0 }
     }
 }
 
@@ -341,6 +344,8 @@ pub(crate) struct XInputPoller {
     module: win_xinput::HModule,
     #[cfg(windows)]
     get_state: win_xinput::XInputGetStateFn,
+    #[cfg(windows)]
+    free_module: fn(win_xinput::HModule) -> bool,
 }
 
 #[cfg(windows)]
@@ -357,7 +362,11 @@ impl XInputPoller {
         #[cfg(windows)]
         {
             let (module, get_state) = win_xinput::load_dll()?;
-            Some(Self { module, get_state })
+            Some(Self {
+                module,
+                get_state,
+                free_module: win_xinput::free_dll,
+            })
         }
         #[cfg(not(windows))]
         {
@@ -388,7 +397,7 @@ impl XInputPoller {
 #[cfg(windows)]
 impl Drop for XInputPoller {
     fn drop(&mut self) {
-        win_xinput::free_dll(self.module);
+        let _ = (self.free_module)(self.module);
     }
 }
 
@@ -521,7 +530,21 @@ mod tests {
             None
         );
         assert_eq!(
-            poll_with_reader(GamepadSelection::Slot(4), GamepadLayout::Nintendo, reader),
+            poll_with_reader(GamepadSelection::Slot(4), GamepadLayout::Nintendo, |_| {
+                Some(RawXInputGamepad {
+                    buttons: 0x2000,
+                    ..RawXInputGamepad::default()
+                })
+            }),
+            None
+        );
+        assert_eq!(
+            poll_with_reader(GamepadSelection::Slot(5), GamepadLayout::Nintendo, |_| {
+                Some(RawXInputGamepad {
+                    buttons: 0x2000,
+                    ..RawXInputGamepad::default()
+                })
+            }),
             None
         );
         assert_eq!(
@@ -565,6 +588,78 @@ mod tests {
             );
             // Calling live poll(Auto) exercises Win32 XInputGetState cleanly regardless of attached pad.
             let _ = poller.poll(GamepadSelection::Auto, GamepadLayout::Nintendo);
+            drop(poller);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "unit test fake XInputGetState ABI callback for deterministic Win32 poller verification"
+    )]
+    fn win_xinput_read_slot_free_dll_and_poller_drop_semantics() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static DROPPED: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn fake_get_state(
+            slot: u32,
+            out: *mut win_xinput::XInputState,
+        ) -> u32 {
+            if slot == 0 && !out.is_null() {
+                // SAFETY: caller (`win_xinput::read_slot`) passes a valid writable `&mut XInputState`.
+                unsafe {
+                    *out = win_xinput::XInputState {
+                        packet_number: 1,
+                        gamepad: RawXInputGamepad {
+                            buttons: 0x2000, // Xbox B -> Switch A in Nintendo layout
+                            ..RawXInputGamepad::default()
+                        },
+                    };
+                }
+                0
+            } else {
+                1167
+            }
+        }
+
+        fn record_free(_module: win_xinput::HModule) -> bool {
+            DROPPED.store(true, Ordering::SeqCst);
+            true
+        }
+
+        assert_eq!(
+            win_xinput::read_slot(fake_get_state, 0),
+            Some(RawXInputGamepad {
+                buttons: 0x2000,
+                ..RawXInputGamepad::default()
+            })
+        );
+        assert_eq!(win_xinput::read_slot(fake_get_state, 1), None);
+
+        DROPPED.store(false, Ordering::SeqCst);
+        let poller = XInputPoller {
+            module: core::ptr::null_mut(),
+            get_state: fake_get_state,
+            free_module: record_free,
+        };
+        assert_eq!(
+            poller
+                .poll(GamepadSelection::Auto, GamepadLayout::Nintendo)
+                .unwrap()
+                .buttons,
+            npad_button::A
+        );
+        assert_eq!(
+            poller.poll(GamepadSelection::Slot(1), GamepadLayout::Nintendo),
+            None
+        );
+        drop(poller);
+        assert!(DROPPED.load(Ordering::SeqCst));
+
+        assert!(!win_xinput::free_dll(core::ptr::null_mut()));
+        let (module, _get_state) = win_xinput::load_dll().expect("Windows ships xinput1_4.dll");
+        assert!(win_xinput::free_dll(module));
     }
 }

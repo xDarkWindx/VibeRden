@@ -155,6 +155,12 @@ impl FrameStreamClient {
         res
     }
 
+    fn append_rx_bytes(&mut self, chunk: &[u8]) {
+        self.rx_buf.extend_from_slice(chunk);
+        let drop_n = self.rx_buf.len().saturating_sub(MAX_INBOUND_RING_BYTES);
+        self.rx_buf.drain(..drop_n);
+    }
+
     /// Drains any available `VRIN` / `VRKB` packets without blocking and returns decoded updates.
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
         let mut tmp = [0_u8; 512];
@@ -163,11 +169,7 @@ impl FrameStreamClient {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Some(chunk) = tmp.get(..n) {
-                        self.rx_buf.extend_from_slice(chunk);
-                        if self.rx_buf.len() > MAX_INBOUND_RING_BYTES {
-                            let drop_n = self.rx_buf.len().saturating_sub(MAX_INBOUND_RING_BYTES);
-                            self.rx_buf.drain(..drop_n);
-                        }
+                        self.append_rx_bytes(chunk);
                     }
                 }
             }
@@ -248,23 +250,22 @@ mod tests {
 
         assert!(decode_vrin_packet(&[0_u8; 27]).is_none());
         assert!(decode_vrin_packet(&[0_u8; 28]).is_none());
-        let mut vrin = [0_u8; VRIN_PACKET_SIZE];
+        let mut vrin = [0_u8; VRIN_PACKET_SIZE + 4];
         vrin[0..4].copy_from_slice(b"VRIN");
         vrin[4..12].copy_from_slice(&0x105_u64.to_le_bytes());
         vrin[12..16].copy_from_slice(&(-12_345_i32).to_le_bytes());
         vrin[16..20].copy_from_slice(&23_456_i32.to_le_bytes());
         vrin[20..24].copy_from_slice(&1_000_i32.to_le_bytes());
         vrin[24..28].copy_from_slice(&(-2_000_i32).to_le_bytes());
-        assert_eq!(
-            decode_vrin_packet(&vrin),
-            Some(HidInputSample {
-                buttons: 0x105,
-                left_x: -12_345,
-                left_y: 23_456,
-                right_x: 1_000,
-                right_y: -2_000,
-            })
-        );
+        let expected_vrin = Some(HidInputSample {
+            buttons: 0x105,
+            left_x: -12_345,
+            left_y: 23_456,
+            right_x: 1_000,
+            right_y: -2_000,
+        });
+        assert_eq!(decode_vrin_packet(&vrin[..VRIN_PACKET_SIZE]), expected_vrin);
+        assert_eq!(decode_vrin_packet(&vrin), expected_vrin);
 
         assert!(decode_vrkb_packet(&[0_u8; 43]).is_none());
         assert!(decode_vrkb_packet(&[0_u8; 44]).is_none());
@@ -273,21 +274,25 @@ mod tests {
         vrkb[4..12].copy_from_slice(&0x03_u64.to_le_bytes());
         vrkb[12..20].copy_from_slice(&0x10_u64.to_le_bytes());
         vrkb[36..44].copy_from_slice(&0x8000_u64.to_le_bytes());
-        assert_eq!(
-            decode_vrkb_packet(&vrkb),
-            Some(HidKeyboardSample {
-                modifier: 0x03,
-                keys: [0x10, 0, 0, 0x8000],
-            })
-        );
+        let expected_vrkb = Some(HidKeyboardSample {
+            modifier: 0x03,
+            keys: [0x10, 0, 0, 0x8000],
+        });
+        assert_eq!(decode_vrkb_packet(&vrkb[..VRKB_PACKET_SIZE]), expected_vrkb);
+        assert_eq!(decode_vrkb_packet(&vrkb), expected_vrkb);
+        assert!(FrameStreamClient::connect("192.168.1.10:19876".parse().unwrap()).is_err());
     }
 
     #[test]
     fn frame_stream_client_sends_vrfr_and_receives_vrin_and_vrkb_over_loopback() {
+        use std::sync::mpsc;
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (step_tx, step_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut hdr = [0_u8; VRFR_HEADER_SIZE];
             sock.read_exact(&mut hdr).unwrap();
             let mut px = [0_u8; 16];
@@ -296,17 +301,34 @@ mod tests {
             let mut vrin = [0_u8; VRIN_PACKET_SIZE];
             vrin[0..4].copy_from_slice(b"VRIN");
             vrin[4..12].copy_from_slice(&1_u64.to_le_bytes());
+            let mut vrin2 = [0_u8; VRIN_PACKET_SIZE];
+            vrin2[0..4].copy_from_slice(b"VRIN");
+            vrin2[4..12].copy_from_slice(&3_u64.to_le_bytes());
             let mut vrkb = [0_u8; VRKB_PACKET_SIZE];
             vrkb[0..4].copy_from_slice(b"VRKB");
             vrkb[4..12].copy_from_slice(&2_u64.to_le_bytes());
             vrkb[12..20].copy_from_slice(&0x20_u64.to_le_bytes());
-            sock.write_all(&vec![0xFF_u8; MAX_INBOUND_RING_BYTES + 16])
-                .unwrap(); // overflow + resync
+            let mut vrkb2 = [0_u8; VRKB_PACKET_SIZE];
+            vrkb2[0..4].copy_from_slice(b"VRKB");
+            vrkb2[4..12].copy_from_slice(&4_u64.to_le_bytes());
+            vrkb2[12..20].copy_from_slice(&0x40_u64.to_le_bytes());
+
+            // Phase 1: resync junk + fragmented standalone exact-length VRIN (28 B).
+            sock.write_all(&[0xFF_u8; 16]).unwrap();
             sock.write_all(&vrin[..10]).unwrap();
             thread::sleep(Duration::from_millis(10));
             sock.write_all(&vrin[10..]).unwrap();
-            thread::sleep(Duration::from_millis(10));
-            sock.write_all(&vrkb).unwrap();
+            step_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Phase 2: VRKB followed immediately by VRIN (> 44 B buffered at once).
+            let mut combined = Vec::with_capacity(VRKB_PACKET_SIZE + VRIN_PACKET_SIZE);
+            combined.extend_from_slice(&vrkb);
+            combined.extend_from_slice(&vrin2);
+            sock.write_all(&combined).unwrap();
+            step_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Phase 3: standalone exact-length VRKB (44 B).
+            sock.write_all(&vrkb2).unwrap();
             (hdr, px)
         });
 
@@ -323,15 +345,20 @@ mod tests {
         let rgba = [0xAA_u8; 16];
         client.send_frame(hdr, &rgba).unwrap();
 
-        let mut received = Vec::new();
-        for _ in 0..100 {
-            received.extend(client.poll_inputs());
-            if received.len() >= 2 {
-                break;
+        let poll_until = |c: &mut FrameStreamClient, target: usize| -> Vec<InboundInputPacket> {
+            let mut batch = Vec::new();
+            for _ in 0..100 {
+                batch.extend(c.poll_inputs());
+                if batch.len() >= target {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(received.len(), 2);
+            batch
+        };
+
+        let p1 = poll_until(&mut client, 1);
+        assert_eq!(p1.len(), 1);
         assert_eq!(
             client.latest_npad(),
             Some(HidInputSample {
@@ -339,6 +366,10 @@ mod tests {
                 ..HidInputSample::default()
             })
         );
+        step_tx.send(()).unwrap();
+
+        let p2 = poll_until(&mut client, 2);
+        assert_eq!(p2.len(), 2);
         assert_eq!(
             client.latest_keyboard(),
             Some(HidKeyboardSample {
@@ -346,6 +377,33 @@ mod tests {
                 keys: [0x20, 0, 0, 0],
             })
         );
+        assert_eq!(
+            client.latest_npad(),
+            Some(HidInputSample {
+                buttons: 3,
+                ..HidInputSample::default()
+            })
+        );
+        step_tx.send(()).unwrap();
+
+        let p3 = poll_until(&mut client, 1);
+        assert_eq!(p3.len(), 1);
+        assert_eq!(
+            client.latest_keyboard(),
+            Some(HidKeyboardSample {
+                modifier: 4,
+                keys: [0x40, 0, 0, 0],
+            })
+        );
+
+        // Deterministic ring-buffer cap boundary check (exact cap keeps prefix; +1 byte evicts).
+        client.append_rx_bytes(b"VRIN");
+        client.append_rx_bytes(&vec![0xFF_u8; MAX_INBOUND_RING_BYTES - 4]);
+        assert_eq!(client.rx_buf.len(), MAX_INBOUND_RING_BYTES);
+        assert_eq!(&client.rx_buf[..4], b"VRIN");
+        client.append_rx_bytes(&[0xEE_u8]);
+        assert_eq!(client.rx_buf.len(), MAX_INBOUND_RING_BYTES);
+        assert_eq!(&client.rx_buf[..3], b"RIN");
 
         let (rx_hdr, rx_px) = server.join().unwrap();
         assert_eq!(rx_hdr, encode_vrfr_header(hdr));

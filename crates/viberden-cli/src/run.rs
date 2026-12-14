@@ -13292,13 +13292,18 @@ mod tests {
             gamepad: Some(crate::gamepad::GamepadSelection::Auto),
             ..crate::args::RunLogArgs::default()
         };
-        assert!(super::LiveInputHub::open(&auto_pad_args).unwrap().is_some());
+        let auto_hub = super::LiveInputHub::open(&auto_pad_args).unwrap().unwrap();
+        #[cfg(windows)]
+        assert!(auto_hub.xinput.is_some());
+        drop(auto_hub);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             use std::io::Read as _;
             let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
             let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
             vrin[0..4].copy_from_slice(b"VRIN");
             vrin[4..12].copy_from_slice(&viberden_hos::npad_button::A.to_le_bytes());
@@ -13320,6 +13325,7 @@ mod tests {
             ..crate::args::RunLogArgs::default()
         };
         let mut hub = super::LiveInputHub::open(&log_args).unwrap().unwrap();
+        assert!(hub.xinput.is_none());
         hub.send_present_frame(7, 1234, 5, 2);
         let vrfr = srv.join().unwrap();
         assert_eq!(&vrfr[0..4], b"VRFR");
@@ -13365,5 +13371,75 @@ mod tests {
             1_u64 << 4
         );
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn execute_single_cpu_with_live_input_only_polls_observer() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
+            vrin[0..4].copy_from_slice(b"VRIN");
+            vrin[4..12].copy_from_slice(&viberden_hos::npad_button::B.to_le_bytes());
+            sock.write_all(&vrin).unwrap();
+            sock.flush().unwrap();
+        });
+        let log_args = crate::args::RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Off),
+            frame_tcp: Some(addr),
+            ..crate::args::RunLogArgs::default()
+        };
+        let hub = std::sync::Arc::new(std::sync::Mutex::new(
+            super::LiveInputHub::open(&log_args).unwrap().unwrap(),
+        ));
+        srv.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0], // RET
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x6A; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let policies = PolicySet::default();
+        super::run_with_single_host(super::DEFAULT_CLI_DRAM_BYTES, |host| {
+            let _ = super::execute_single_cpu_on_host_with_control(
+                host,
+                &GuestImage::Nro(&ret_nro),
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &policies,
+                None,
+                100,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: None,
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::off(),
+                    run_started: std::time::Instant::now(),
+                    live_input: Some(std::sync::Arc::clone(&hub)),
+                },
+                |_facts| Ok(InterpA64::new()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            hub.lock().unwrap().last_npad,
+            Some(viberden_hos::HidInputSample {
+                buttons: viberden_hos::npad_button::B,
+                ..viberden_hos::HidInputSample::default()
+            })
+        );
     }
 }

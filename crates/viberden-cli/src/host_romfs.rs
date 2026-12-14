@@ -5,22 +5,91 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use viberden_hos::result::ResultCode;
 use viberden_hos::{RomFsFileMeta, RomFsLayout, VirtualStorage, build_romfs_layout};
 
 /// Hard ceiling on the number of regular files indexed under a host `--romfs-dir`.
 pub(crate) const MAX_HOST_ROMFS_FILES: usize = 65_536;
+/// Maximum number of host [`File`] handles kept open concurrently in the LRU cache.
+pub(crate) const MAX_OPEN_FILES: usize = 16;
+/// Distinct Horizon `ResultCode` returned on host backing-file I/O failures (distinct from
+/// `FS_OUT_OF_RANGE`, which is reserved strictly for guest out-of-bounds offsets/lengths).
+pub(crate) const HOST_IO_ERROR_RESULT: ResultCode = ResultCode::KERNEL_INVALID_STATE;
+
+#[derive(Debug)]
+struct CachedFile {
+    idx: usize,
+    file: File,
+}
+
+#[derive(Debug, Default)]
+struct RomFsIoState {
+    /// Least-recently-used handle at index `0`; most-recently-used handle at the back.
+    lru: Vec<CachedFile>,
+    open_count: u64,
+    eviction_count: u64,
+    io_errors: u64,
+    last_io_error: Option<String>,
+}
+
+impl RomFsIoState {
+    fn record_error(&mut self, detail: String) -> ResultCode {
+        self.io_errors = self.io_errors.saturating_add(1);
+        self.last_io_error = Some(detail);
+        HOST_IO_ERROR_RESULT
+    }
+
+    fn read_file_slice(
+        &mut self,
+        idx: usize,
+        host_path: &Path,
+        file_off: u64,
+        dst: &mut [u8],
+    ) -> Result<(), ResultCode> {
+        let mut entry = if let Some(pos) = self.lru.iter().position(|e| e.idx == idx) {
+            self.lru.remove(pos)
+        } else {
+            let file = File::open(host_path).map_err(|err| {
+                self.record_error(format!("open `{}` failed: {err}", host_path.display()))
+            })?;
+            self.open_count = self.open_count.saturating_add(1);
+            if self.lru.len() >= MAX_OPEN_FILES {
+                let _ = self.lru.remove(0);
+                self.eviction_count = self.eviction_count.saturating_add(1);
+            }
+            CachedFile { idx, file }
+        };
+
+        let io_res = entry
+            .file
+            .seek(SeekFrom::Start(file_off))
+            .and_then(|_| entry.file.read_exact(dst));
+        match io_res {
+            Ok(()) => {
+                self.lru.push(entry);
+                Ok(())
+            }
+            Err(err) => Err(self.record_error(format!(
+                "read `{}` at offset 0x{file_off:x} ({} bytes) failed: {err}",
+                host_path.display(),
+                dst.len()
+            ))),
+        }
+    }
+}
 
 /// Read-only lazy [`VirtualStorage`] synthesizing a Horizon OS `RomFS` level-3 byte stream from a
 /// host directory tree.
 ///
-/// Only the `0x50`-byte header, metadata tables, and sorted host file paths reside in memory;
-/// file payloads are read on demand via `File::seek` + `read_exact`.
+/// Only the `0x50`-byte header, metadata tables, sorted host file paths, and a bounded
+/// `MAX_OPEN_FILES`-slot open-file LRU cache reside in memory; file payloads are read on demand.
 #[derive(Debug)]
 pub(crate) struct HostDirRomFsStorage {
     layout: RomFsLayout,
     file_paths: Vec<PathBuf>,
+    io_state: Mutex<RomFsIoState>,
 }
 
 impl HostDirRomFsStorage {
@@ -129,7 +198,40 @@ impl HostDirRomFsStorage {
                 .ok_or_else(|| format!("internal RomFS path mismatch for `{}`", span.path))?;
             file_paths.push(host_path);
         }
-        Ok(Self { layout, file_paths })
+        Ok(Self {
+            layout,
+            file_paths,
+            io_state: Mutex::new(RomFsIoState::default()),
+        })
+    }
+
+    /// Returns the cumulative count of host backing-file I/O errors observed during `read_at`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor for CLI reporting and tests")
+    )]
+    pub(crate) fn io_errors(&self) -> u64 {
+        self.io_state
+            .lock()
+            .map_or(u64::MAX, |state| state.io_errors)
+    }
+
+    /// Returns the most recent host backing-file I/O error detail, if any.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor for CLI reporting and tests")
+    )]
+    pub(crate) fn last_io_error(&self) -> Option<String> {
+        self.io_state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_io_error.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_file_stats(&self) -> (usize, u64, u64) {
+        let state = self.io_state.lock().unwrap();
+        (state.lru.len(), state.open_count, state.eviction_count)
     }
 }
 
@@ -229,12 +331,8 @@ impl VirtualStorage for HostDirRomFsStorage {
                 .file_paths
                 .get(idx)
                 .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
-            let mut file = File::open(host_path).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
-            let _ = file
-                .seek(SeekFrom::Start(file_off))
-                .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
-            file.read_exact(dst_slice)
-                .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+            let mut io_state = self.io_state.lock().map_err(|_| HOST_IO_ERROR_RESULT)?;
+            io_state.read_file_slice(idx, host_path, file_off, dst_slice)?;
         }
 
         copy_overlap(
@@ -351,5 +449,111 @@ mod tests {
         let file_path = tmp.0.join("plain.txt");
         fs::write(&file_path, b"not a dir").unwrap();
         assert!(HostDirRomFsStorage::open(&file_path).is_err());
+    }
+
+    #[test]
+    fn host_dir_romfs_caches_open_handles_evicts_lru_and_reports_io_errors() {
+        use super::{HOST_IO_ERROR_RESULT, MAX_OPEN_FILES};
+
+        let tmp = TempRomFsDir::new("lru_and_io_err");
+        let file_count = MAX_OPEN_FILES + 4;
+        for i in 0..file_count {
+            let name = format!("f_{i:02}.bin");
+            let byte = u8::try_from(i + 1).unwrap();
+            fs::write(tmp.0.join(name), [byte; 32]).unwrap();
+        }
+
+        let storage = HostDirRomFsStorage::open(&tmp.0).unwrap();
+        assert_eq!(storage.io_errors(), 0);
+        assert_eq!(storage.last_io_error(), None);
+        assert_eq!(storage.open_file_stats(), (0, 0, 0));
+
+        // 1. Repeated reads from file 0 reuse the single cached handle (open_count stays 1).
+        let f0_off = storage.layout.files[0].data_offset;
+        let mut buf = [0u8; 8];
+        for chunk in 0..4_u64 {
+            storage.read_at(f0_off + chunk * 8, &mut buf).unwrap();
+            assert_eq!(buf, [1u8; 8]);
+        }
+        assert_eq!(storage.open_file_stats(), (1, 1, 0));
+
+        // 2. Reading files 1..MAX_OPEN_FILES fills the cache to exact capacity with 0 evictions.
+        for i in 1..MAX_OPEN_FILES {
+            let off = storage.layout.files[i].data_offset;
+            storage.read_at(off, &mut buf).unwrap();
+            assert_eq!(buf, [u8::try_from(i + 1).unwrap(); 8]);
+        }
+        assert_eq!(
+            storage.open_file_stats(),
+            (MAX_OPEN_FILES, u64::try_from(MAX_OPEN_FILES).unwrap(), 0)
+        );
+
+        // Touch file 0 again so file 1 becomes the least-recently-used entry.
+        storage.read_at(f0_off, &mut buf).unwrap();
+        assert_eq!(
+            storage.open_file_stats(),
+            (MAX_OPEN_FILES, u64::try_from(MAX_OPEN_FILES).unwrap(), 0)
+        );
+
+        // Reading file `MAX_OPEN_FILES` evicts file 1 (not file 0!).
+        let next_off = storage.layout.files[MAX_OPEN_FILES].data_offset;
+        storage.read_at(next_off, &mut buf).unwrap();
+        assert_eq!(
+            storage.open_file_stats(),
+            (
+                MAX_OPEN_FILES,
+                u64::try_from(MAX_OPEN_FILES + 1).unwrap(),
+                1
+            )
+        );
+
+        // File 0 is still hot (no reopen); file 1 was evicted (reopen + 1 more eviction).
+        storage.read_at(f0_off, &mut buf).unwrap();
+        assert_eq!(
+            storage.open_file_stats(),
+            (
+                MAX_OPEN_FILES,
+                u64::try_from(MAX_OPEN_FILES + 1).unwrap(),
+                1
+            )
+        );
+        let f1_off = storage.layout.files[1].data_offset;
+        storage.read_at(f1_off, &mut buf).unwrap();
+        assert_eq!(
+            storage.open_file_stats(),
+            (
+                MAX_OPEN_FILES,
+                u64::try_from(MAX_OPEN_FILES + 2).unwrap(),
+                2
+            )
+        );
+
+        // 3. Truncate a cached file (`f_00.bin`) and delete an uncached file (`f_19.bin`):
+        //    both must return `HOST_IO_ERROR_RESULT` (NOT `FS_OUT_OF_RANGE`), increment
+        //    `io_errors()`, and populate `last_io_error()`.
+        fs::write(tmp.0.join("f_00.bin"), [1u8; 2]).unwrap();
+        let err_trunc = storage.read_at(f0_off, &mut buf).unwrap_err();
+        assert_eq!(err_trunc, HOST_IO_ERROR_RESULT);
+        assert_ne!(err_trunc, ResultCode::FS_OUT_OF_RANGE);
+        assert_eq!(storage.io_errors(), 1);
+        assert!(
+            storage
+                .last_io_error()
+                .as_deref()
+                .is_some_and(|s| s.contains("read") && s.contains("f_00.bin"))
+        );
+
+        let last_idx = file_count - 1;
+        let last_off = storage.layout.files[last_idx].data_offset;
+        fs::remove_file(tmp.0.join(format!("f_{last_idx:02}.bin"))).unwrap();
+        let err_missing = storage.read_at(last_off, &mut buf).unwrap_err();
+        assert_eq!(err_missing, HOST_IO_ERROR_RESULT);
+        assert_eq!(storage.io_errors(), 2);
+        assert!(
+            storage
+                .last_io_error()
+                .as_deref()
+                .is_some_and(|s| s.contains("open") && s.contains(&format!("f_{last_idx:02}.bin")))
+        );
     }
 }

@@ -1149,9 +1149,12 @@ storage e extensões de amostragem (Wave 22B/22C).
   | `CombinedImageSampler` | `96..224` | `128` | `COMBINED_IMAGE_SAMPLER` |
   | `StorageImage` | `224..256` | `32` | `STORAGE_IMAGE` |
 
-  `binding = stage.as_u8() * 256 + class_base + logical_index`. Qualquer colisão de índice,
-  estouro do limite duro por estágio ou divergência entre `ResourceInfo` e o plano **falha fechado**
-  com erro explícito e contador (zero truncamento silencioso).
+  `binding = stage.as_u8() * 256 + class_base + logical_index`. O plano carrega versão explícita
+  **`BINDING_PLAN_VERSION`** (integrante de `ShaderCacheKey` e `PipelineKey`). Qualquer colisão de
+  índice, estouro do limite duro por estágio ou divergência entre `ResourceInfo` e o plano **falha
+  fechado** com erro explícito e contador (zero truncamento silencioso). A inclusão futura de novas
+  classes de descritor (`UniformTexelBuffer`, `StorageTexelBuffer` ou arrays *bindless*) exige
+  incremento explícito de `BINDING_PLAN_VERSION` quando alterar o particionamento.
 - **Identidade de layout vs. conteúdo:** a identidade do `VkDescriptorSetLayout` (conjunto ordenado
   de `(binding, vk_descriptor_type, stage_flags)`) faz parte da chave de pipeline (`PipelineKey`),
   enquanto o conteúdo e a geração dos recursos (`Handle<Buffer>`, `Handle<Image>`, endereços do
@@ -1183,23 +1186,44 @@ storage e extensões de amostragem (Wave 22B/22C).
   §8.3 (falta explícita em cruzamento de página de 4 KiB e atualização ordenada da tabela na
   submissão), nunca leitura silenciosa de zero nem BDA bruto.
 - **Responsabilidades de resolução, tempo de vida, ordenação e publicação:**
-  1. **Resolução `(guest_va, range, epoch)`:** `viberden-gpu-core` produz os descritores lógicos do
-     draw/dispatch; o backend (`viberden-gpu-vk`, fora do `Recorder`) resolve
-     `(guest_va, range, MappingEpoch)` em `Handle<Buffer>` + offset no cache de buffers sob
-     coerência do `PageLedger`, validando cobertura e alinhamento antes da gravação.
-  2. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
+  1. **Resolução `(guest_va, range, epoch)` e sub-alinhamento (`minStorageBufferOffsetAlignment`):**
+     `viberden-gpu-core` produz os descritores lógicos do draw/dispatch; o backend (`viberden-gpu-vk`,
+     fora do `Recorder`) resolve `(guest_va, range, MappingEpoch)` em `Handle<Buffer>` + offset no
+     cache de buffers sob coerência do `PageLedger`. Como endereços globais vindos de `cbuf` podem ter
+     alinhamento arbitrário e o Vulkan exige `offset % minStorageBufferOffsetAlignment == 0`
+     (`align` potência de 2 efetiva do dispositivo em `16..=256` B), o backend vincula o `SSBO` na
+     base alinhada para baixo **`aligned_base = guest_va & !(align - 1)`**, enquanto o **shader
+     calcula o deslocamento sub-alinhado `sub_offset = low_u32(cbuf_addr) & (align - 1)`** diretamente
+     a partir do endereço carregado do `cbuf` e o soma ao offset do acesso — consumindo **0 bytes** de
+     push constants (evitando estourar o teto de 128 B com 64 SSBOs). O alinhamento efetivo
+     (`ssbo_offset_align_log2` / `align_mask`) integra `DeviceCaps` e `ShaderCacheKey`, e qualquer
+     alteração dessa regra incrementa `BINDING_PLAN_VERSION` / `PUSH_CONSTANT_ABI_VERSION`.
+  2. **Origem do tamanho da faixa e política fora da faixa:** quando o `cbuf` / descritor fornece um
+     par explícito `(addr, size)`, o backend usa `size` validado contra o mapeamento do guest; quando
+     o `cbuf` traz apenas um ponteiro base sem tamanho explícito (caso comum de `LDG`/`STG`/`ATOM`/`RED`
+     sobre ponteiro bruto), o backend resolve a **faixa contígua mapeada** que contém `aligned_base`,
+     limitada a `MAX_SSBO_BIND_RANGE` e às fronteiras do mapeamento GPU/guest. Se `aligned_base` não
+     estiver mapeado ou se uma faixa explícita cruzar páginas não mapeadas, **falha fechado** antes do
+     draw (sem binding parcial nem fallback silencioso). Em tempo de execução no shader, acessos fora
+     da faixa vinculada seguem política declarada de `robustBufferAccess` (leitura retorna `0`, escrita
+     descartada sem corromper memória vizinha), acompanhada de guarda/diagnóstico fail-closed quando o
+     offset estático do acesso exceder a faixa resolvida; a escolha de política fora da faixa integra
+     `DeviceCaps`/`ShaderCacheKey` e `BINDING_PLAN_VERSION`.
+  3. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
      posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
      timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.
-  3. **Ordenação GPU (`VkMemoryBarrier2`):** antes de draws/dispatches que acessam `SSBO`, o
+  4. **Ordenação GPU (`VkMemoryBarrier2`):** antes de draws/dispatches que acessam `SSBO`, o
      `Recorder` emite `VkMemoryBarrier2` com `stageMask` e `accessMask` explícitos
      (`SHADER_STORAGE_READ_BIT`, `SHADER_STORAGE_WRITE_BIT` e `TRANSFER_*` em fronteiras de
      upload/readback), sob verificação contínua de `SYNCHRONIZATION_VALIDATION` (§8.4).
-  4. **Registro e publicação de escritas:** todo draw/dispatch contendo `STG`, `ATOM` ou `RED`
-     registra seus intervalos escritos em `GpuOp::guest_memory_writes` (§8.2.1), publicando-os
-     para: (i) o próximo leitor GPU (barreiras RAW/WAW/WAR e invalidação de visões dependentes),
-     (ii) coerência/readback de CPU (`PageLedger` marca as páginas como sujas na GPU para readback
-     antes da leitura pela CPU) e (iii) replay `.vrtrace` (que grava apenas entradas do guest e
-     reexecuta deterministicamente resolução, barreiras e publicação de escritas).
+  5. **Registro e publicação de escritas (marcação conservadora):** todo draw/dispatch contendo `STG`,
+     `ATOM` ou `RED` registra em `GpuOp::guest_memory_writes` (§8.2.1) de forma **conservadora** a
+     faixa vinculada inteira de cada binding `ReadWrite` (alinhada a páginas de 4 KiB, já que sob o
+     Modelo `(a)` o emissor não conhece o sub-intervalo dinâmico exato escrito por cada thread),
+     publicando-a para: (i) o próximo leitor GPU (barreiras RAW/WAW/WAR e invalidação de visões
+     dependentes), (ii) coerência/readback de CPU (`PageLedger` marca as páginas como sujas na GPU para
+     readback antes da leitura pela CPU) e (iii) replay `.vrtrace` (que grava apenas entradas do guest
+     e reexecuta deterministicamente resolução, barreiras e publicação de escritas).
 - **Invariante de `RED`:** `RED` (redução atômica sem valor de retorno) é **efeito colateral
   observável obrigatório** mesmo sem resultado SSA — nunca é removido por DCE na IR, exige binding
   `ReadWrite`, registra escrita em `guest_memory_writes` e participa das regras de ordenação e

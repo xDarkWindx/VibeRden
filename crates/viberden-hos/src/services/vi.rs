@@ -255,6 +255,31 @@ pub enum BufferSlotState {
     Acquired = 3,
 }
 
+/// Metadata of a presented VI framebuffer decoded from `NvGraphicBuffer` and `QueueBufferInput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentedFrameInfo {
+    /// Monotonic presented frame number (`1`-based across the session).
+    pub frame_number: u64,
+    /// Buffer width in pixels (`NvGraphicBuffer + 0x04`).
+    pub width: u32,
+    /// Buffer height in pixels (`NvGraphicBuffer + 0x08`).
+    pub height: u32,
+    /// Buffer stride in pixels (`NvGraphicBuffer + 0x0C`, falling back to `width` if `0`).
+    pub stride: u32,
+    /// Android/HOS pixel format (`NvGraphicBuffer + 0x10`).
+    pub format: u32,
+    /// External/NVIDIA pixel format (`NvGraphicBuffer + 0x48`).
+    pub external_format: u32,
+    /// `/dev/nvmap` buffer handle (`NvGraphicBuffer + 0x2C`, falling back to `+0x74` if `0`).
+    pub buffer_handle: u32,
+    /// Byte offset inside the `nvmap` backing buffer (`NvGraphicBuffer + 0x78`).
+    pub offset: u32,
+    /// Buffer transform flags (`QueueBufferInput + 0x20`, falling back to `+0x24` if `0`).
+    pub transform: u32,
+    /// Crop rectangle `[left, top, right, bottom]` (`QueueBufferInput + 0x0C..0x1C`).
+    pub crop: [i32; 4],
+}
+
 /// Single buffer history entry returned by `IGraphicBufferProducer::GetBufferHistory` (32 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferHistoryInfo {
@@ -503,6 +528,7 @@ pub struct BinderBufferQueue {
     frame_counter: u64,
     queued_frames: u64,
     last_presented_slot: Option<i32>,
+    last_presented_frame_info: Option<PresentedFrameInfo>,
     strong_refcount: i32,
     weak_refcount: i32,
     buffer_history: VecDeque<BufferHistoryInfo>,
@@ -531,6 +557,7 @@ impl BinderBufferQueue {
             frame_counter: 0,
             queued_frames: 0,
             last_presented_slot: None,
+            last_presented_frame_info: None,
             strong_refcount: 0,
             weak_refcount: 0,
             buffer_history: VecDeque::with_capacity(BUFFER_HISTORY_CAPACITY),
@@ -564,6 +591,12 @@ impl BinderBufferQueue {
     #[must_use]
     pub const fn last_presented_slot(&self) -> Option<i32> {
         self.last_presented_slot
+    }
+
+    /// Returns the decoded [`PresentedFrameInfo`] for the most recently queued frame, if any.
+    #[must_use]
+    pub const fn last_presented_frame_info(&self) -> Option<PresentedFrameInfo> {
+        self.last_presented_frame_info
     }
 
     /// Returns the currently connected `NativeWindowApi` (`0` when disconnected).
@@ -803,6 +836,11 @@ impl BinderBufferQueue {
         self.frame_counter = self.frame_counter.saturating_add(1);
         self.queued_frames = self.queued_frames.saturating_add(1);
         self.last_presented_slot = Some(slot_i32);
+        self.last_presented_frame_info = self
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.graphic_buffer.as_deref())
+            .and_then(|buf| decode_presented_frame_info(self.frame_counter, buf, input_body));
 
         // Headless consumer auto-recycle: release any previously acquired slot back to Free so
         // single-threaded homebrews never stall on DequeueBuffer.
@@ -986,6 +1024,54 @@ fn no_fence_bytes() -> [u8; FENCE_SIZE] {
     bytes
 }
 
+fn decode_presented_frame_info(
+    frame_number: u64,
+    graphic_buffer: &[u8],
+    queue_input: &[u8],
+) -> Option<PresentedFrameInfo> {
+    let width = read_u32_le(graphic_buffer, 0x04)?;
+    let height = read_u32_le(graphic_buffer, 0x08)?;
+    let raw_stride = read_u32_le(graphic_buffer, 0x0C)?;
+    let stride = if raw_stride == 0 { width } else { raw_stride };
+    let format = read_u32_le(graphic_buffer, 0x10)?;
+    let raw_buffer_id = read_u32_le(graphic_buffer, 0x2C)?;
+    let raw_handle = read_u32_le(graphic_buffer, 0x74)?;
+    let buffer_handle = if raw_buffer_id != 0 {
+        raw_buffer_id
+    } else {
+        raw_handle
+    };
+    let external_format = read_u32_le(graphic_buffer, 0x48)?;
+    let offset = read_u32_le(graphic_buffer, 0x78)?;
+
+    let crop = [
+        read_i32_le(queue_input, 0x0C)?,
+        read_i32_le(queue_input, 0x10)?,
+        read_i32_le(queue_input, 0x14)?,
+        read_i32_le(queue_input, 0x18)?,
+    ];
+    let queue_transform = read_u32_le(queue_input, 0x20)?;
+    let sticky_transform = read_u32_le(queue_input, 0x24)?;
+    let transform = if queue_transform != 0 {
+        queue_transform
+    } else {
+        sticky_transform
+    };
+
+    Some(PresentedFrameInfo {
+        frame_number,
+        width,
+        height,
+        stride,
+        format,
+        external_format,
+        buffer_handle,
+        offset,
+        transform,
+        crop,
+    })
+}
+
 fn make_synthetic_nv_graphic_buffer(width: u32, height: u32, format: u32, usage: u32) -> Vec<u8> {
     let mut buf = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
     write_bytes_at(&mut buf, 4, &width.to_le_bytes());
@@ -1050,6 +1136,17 @@ impl std::fmt::Debug for FramePresentHook {
     }
 }
 
+/// Host-supplied callback invoked with decoded [`PresentedFrameInfo`] whenever a guest presents
+/// a frame via `IHOSBinderDriver::TransactParcel(QueueBuffer)`.
+#[derive(Clone)]
+struct FramePresentInfoHook(Arc<dyn Fn(PresentedFrameInfo) + Send + Sync>);
+
+impl std::fmt::Debug for FramePresentInfoHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FramePresentInfoHook(..)")
+    }
+}
+
 /// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
 /// `am::ISelfController::CreateManagedDisplayLayer`.
 #[derive(Debug)]
@@ -1063,6 +1160,7 @@ pub struct ViState {
     vsync_events: BTreeSet<KernelObjectHandle>,
     next_vsync_deadline: Option<u64>,
     frame_present_hook: Option<FramePresentHook>,
+    frame_present_info_hook: Option<FramePresentInfoHook>,
 }
 
 impl Default for ViState {
@@ -1096,6 +1194,7 @@ impl ViState {
             vsync_events: BTreeSet::new(),
             next_vsync_deadline: None,
             frame_present_hook: None,
+            frame_present_info_hook: None,
         }
     }
 
@@ -1103,6 +1202,15 @@ impl ViState {
     /// whenever a guest queues a frame via `transact_binder`.
     pub fn set_frame_present_callback(&mut self, cb: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
         self.frame_present_hook = cb.map(FramePresentHook);
+    }
+
+    /// Registers (or clears) a host callback invoked with decoded [`PresentedFrameInfo`]
+    /// whenever a guest queues a frame via `transact_binder`.
+    pub fn set_frame_present_info_callback(
+        &mut self,
+        cb: Option<Arc<dyn Fn(PresentedFrameInfo) + Send + Sync>>,
+    ) {
+        self.frame_present_info_hook = cb.map(FramePresentInfoHook);
     }
 
     /// Opens a display by canonical name (`"Default"`, `"External"`, `"Edid"`, `"Internal"`,
@@ -1325,11 +1433,20 @@ impl ViState {
         let before = binder.queued_frames();
         let (reply, status) = binder.transact_with_status(code, parcel_data);
         let delta = binder.queued_frames().saturating_sub(before);
+        let presented_info = (delta > 0)
+            .then(|| binder.last_presented_frame_info())
+            .flatten();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
-        if delta > 0
-            && let Some(hook) = &self.frame_present_hook
-        {
-            (hook.0)(self.total_queued_frames);
+        if delta > 0 {
+            if let Some(hook) = &self.frame_present_hook {
+                (hook.0)(self.total_queued_frames);
+            }
+            if let Some(hook) = &self.frame_present_info_hook
+                && let Some(mut info) = presented_info
+            {
+                info.frame_number = self.total_queued_frames;
+                (hook.0)(info);
+            }
         }
         Some((reply, status))
     }
@@ -4884,5 +5001,161 @@ mod tests {
             assert_eq!(vi.total_queued_frames(), expected);
         }
         assert_eq!(*seen.lock().expect("lock"), vec![1, 2]);
+    }
+
+    #[test]
+    fn vi_state_presented_frame_info_decodes_nv_graphic_buffer_and_queue_input() {
+        // Direct decoder coverage for all offsets and fallback branches.
+        assert!(
+            decode_presented_frame_info(1, &[0u8; 0x78], &[0u8; QUEUE_BUFFER_INPUT_SIZE]).is_none()
+        );
+        assert!(
+            decode_presented_frame_info(1, &[0u8; NV_GRAPHIC_BUFFER_SIZE], &[0u8; 0x24]).is_none()
+        );
+
+        let mut vi = ViState::new();
+        let seen_nums = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_infos = Arc::new(Mutex::new(Vec::<PresentedFrameInfo>::new()));
+        let nums_cb = Arc::clone(&seen_nums);
+        let infos_cb = Arc::clone(&seen_infos);
+        vi.set_frame_present_callback(Some(Arc::new(move |n| {
+            nums_cb.lock().expect("lock").push(n);
+        })));
+        vi.set_frame_present_info_callback(Some(Arc::new(move |info| {
+            infos_cb.lock().expect("lock").push(info);
+        })));
+        assert!(format!("{vi:?}").contains("FramePresentInfoHook"));
+
+        let disp_id = vi.open_display("Default").expect("open_display");
+        let (_, binder1) = vi.create_stray_layer(disp_id).expect("layer1");
+        let (_, binder2) = vi.create_stray_layer(disp_id).expect("layer2");
+
+        // Preallocate slot 0 on binder1 with explicit stride, buffer_id (+0x2C), external_format, offset.
+        let mut gbuf1 = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
+        write_bytes_at(&mut gbuf1, 0x04, &1280_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf1, 0x08, &720_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf1, 0x0C, &1344_u32.to_le_bytes()); // explicit stride
+        write_bytes_at(&mut gbuf1, 0x10, &1_u32.to_le_bytes()); // format = RGBA8888
+        write_bytes_at(&mut gbuf1, 0x2C, &0x11_u32.to_le_bytes()); // buffer_id (preferred)
+        write_bytes_at(&mut gbuf1, 0x48, &5_u32.to_le_bytes()); // external_format = BGRA8888
+        write_bytes_at(&mut gbuf1, 0x74, &0x22_u32.to_le_bytes()); // handle (ignored since buffer_id != 0)
+        write_bytes_at(&mut gbuf1, 0x78, &0x4000_u32.to_le_bytes()); // offset
+
+        let set_prealloc = |vi: &mut ViState, binder_id: i32, buf: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&0_i32.to_le_bytes()); // slot 0
+            body.extend_from_slice(&1_u32.to_le_bytes()); // is_valid = 1
+            body.extend_from_slice(&u32::try_from(buf.len()).expect("len").to_le_bytes());
+            body.extend_from_slice(&0_u32.to_le_bytes()); // fd_count = 0
+            body.extend_from_slice(buf);
+            let (_, status) = vi
+                .transact_binder(binder_id, 14, &build_input_parcel(&body))
+                .expect("set_preallocated");
+            assert_eq!(status, BinderStatus::NoError);
+        };
+        set_prealloc(&mut vi, binder1, &gbuf1);
+
+        let queue_frame = |vi: &mut ViState,
+                           binder_id: i32,
+                           w: u32,
+                           h: u32,
+                           fmt: u32,
+                           crop: [i32; 4],
+                           q_transform: u32,
+                           sticky_transform: u32| {
+            let mut dq_in = Vec::new();
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            dq_in.extend_from_slice(&w.to_le_bytes());
+            dq_in.extend_from_slice(&h.to_le_bytes());
+            dq_in.extend_from_slice(&fmt.to_le_bytes());
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            let (dq_reply, _) = vi
+                .transact_binder(binder_id, 3, &build_input_parcel(&dq_in))
+                .expect("dequeue");
+            let slot = i32::from_le_bytes(
+                dq_reply[PARCEL_HEADER_SIZE..PARCEL_HEADER_SIZE + 4]
+                    .try_into()
+                    .expect("slot"),
+            );
+            let _ = vi.transact_binder(binder_id, 1, &build_input_parcel(&slot.to_le_bytes()));
+
+            let mut q_input = [0u8; QUEUE_BUFFER_INPUT_SIZE];
+            write_bytes_at(&mut q_input, 0x0C, &crop[0].to_le_bytes());
+            write_bytes_at(&mut q_input, 0x10, &crop[1].to_le_bytes());
+            write_bytes_at(&mut q_input, 0x14, &crop[2].to_le_bytes());
+            write_bytes_at(&mut q_input, 0x18, &crop[3].to_le_bytes());
+            write_bytes_at(&mut q_input, 0x20, &q_transform.to_le_bytes());
+            write_bytes_at(&mut q_input, 0x24, &sticky_transform.to_le_bytes());
+
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(
+                &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                    .expect("size")
+                    .to_le_bytes(),
+            );
+            q_body.extend_from_slice(&0_u32.to_le_bytes());
+            q_body.extend_from_slice(&q_input);
+            let (_, status) = vi
+                .transact_binder(binder_id, 7, &build_input_parcel(&q_body))
+                .expect("queue");
+            assert_eq!(status, BinderStatus::NoError);
+        };
+
+        // Frame 1 on binder1: explicit stride, buffer_id, queue_transform (overrides sticky).
+        queue_frame(&mut vi, binder1, 1280, 720, 1, [4, 8, 640, 360], 0x02, 0x01);
+
+        // Frame 2 on binder2: fallback stride (0 -> width), fallback handle (+0x74), fallback sticky_transform.
+        let mut gbuf2 = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
+        write_bytes_at(&mut gbuf2, 0x04, &640_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf2, 0x08, &480_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf2, 0x0C, &0_u32.to_le_bytes()); // stride fallback -> 640
+        write_bytes_at(&mut gbuf2, 0x10, &2_u32.to_le_bytes()); // format = RGBX8888
+        write_bytes_at(&mut gbuf2, 0x2C, &0_u32.to_le_bytes()); // buffer_id = 0 -> fallback to +0x74
+        write_bytes_at(&mut gbuf2, 0x48, &0_u32.to_le_bytes()); // external_format = 0
+        write_bytes_at(&mut gbuf2, 0x74, &0x33_u32.to_le_bytes()); // handle
+        write_bytes_at(&mut gbuf2, 0x78, &0x8000_u32.to_le_bytes()); // offset
+        set_prealloc(&mut vi, binder2, &gbuf2);
+
+        queue_frame(&mut vi, binder2, 640, 480, 2, [0, 0, 0, 0], 0, 0x01);
+
+        assert_eq!(*seen_nums.lock().expect("lock"), vec![1, 2]);
+        let infos = seen_infos.lock().expect("lock").clone();
+        assert_eq!(
+            infos,
+            vec![
+                PresentedFrameInfo {
+                    frame_number: 1,
+                    width: 1280,
+                    height: 720,
+                    stride: 1344,
+                    format: 1,
+                    external_format: 5,
+                    buffer_handle: 0x11,
+                    offset: 0x4000,
+                    transform: 0x02,
+                    crop: [4, 8, 640, 360],
+                },
+                PresentedFrameInfo {
+                    frame_number: 2, // session total_queued_frames, NOT binder2's local frame_counter (1)!
+                    width: 640,
+                    height: 480,
+                    stride: 640,
+                    format: 2,
+                    external_format: 0,
+                    buffer_handle: 0x33,
+                    offset: 0x8000,
+                    transform: 0x01,
+                    crop: [0, 0, 0, 0],
+                },
+            ]
+        );
+        assert_eq!(
+            vi.binder(binder2)
+                .expect("binder2")
+                .last_presented_frame_info()
+                .map(|i| i.buffer_handle),
+            Some(0x33)
+        );
     }
 }

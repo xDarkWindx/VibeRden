@@ -60,7 +60,7 @@ use viberden_hos::services::nvdrv::{
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
 use viberden_hos::services::{
-    FileSystemProxy, HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, VirtualStorage,
+    FileSystemProxy, HEADLESS_BUFFER_QUEUE_MODE, ServiceDiagnostics, ServiceSet, VirtualStorage,
     register_default_services,
 };
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
@@ -1326,6 +1326,7 @@ struct BootedGuest {
     #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
     vi_state: std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
+    service_set: ServiceSet,
 }
 
 /// Loader-agnostic bootstrapped guest process (homebrew NRO or multi-NSO `ExeFS`).
@@ -1338,6 +1339,7 @@ struct BootedProcess {
     hid_shmem_paddr: GuestPAddr,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
+    service_set: ServiceSet,
 }
 
 impl BootedGuest {
@@ -1351,6 +1353,7 @@ impl BootedGuest {
             hid_shmem_paddr: self.hid_shmem_paddr,
             nvdrv_state: self.nvdrv_state,
             vi_state: self.vi_state,
+            service_set: self.service_set,
         }
     }
 }
@@ -1698,13 +1701,14 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
     )
 }
 
-type BootServicesInit = (
-    IpcRouter,
-    GuestPAddr,
-    GuestPAddr,
-    Arc<Mutex<viberden_hos::services::ViState>>,
-    Arc<Mutex<NvDrvState>>,
-);
+struct BootServicesInit {
+    ipc: IpcRouter,
+    hid_shmem_paddr: GuestPAddr,
+    time_shmem_paddr: GuestPAddr,
+    vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
+    service_set: ServiceSet,
+}
 
 fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
@@ -1777,13 +1781,16 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
-    Ok((
+    let vi_state = service_set.vi_state();
+    let nvdrv_state = service_set.nvdrv_state();
+    Ok(BootServicesInit {
         ipc,
-        hid_paddr,
-        time_paddr,
-        service_set.vi_state(),
-        service_set.nvdrv_state(),
-    ))
+        hid_shmem_paddr: hid_paddr,
+        time_shmem_paddr: time_paddr,
+        vi_state,
+        nvdrv_state,
+        service_set,
+    })
 }
 
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
@@ -1806,8 +1813,14 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (mut kernel, main_thread, plan) =
         create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
-    let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state, nvdrv_state) =
-        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
+    let BootServicesInit {
+        ipc,
+        hid_shmem_paddr,
+        time_shmem_paddr,
+        vi_state,
+        nvdrv_state,
+        service_set,
+    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
     #[cfg(not(test))]
     let _ = time_shmem_paddr;
 
@@ -1821,6 +1834,7 @@ fn boot_nro_guest<P: MappingPublisher>(
         #[cfg(test)]
         time_shmem_paddr,
         vi_state,
+        service_set,
     })
 }
 
@@ -2003,8 +2017,14 @@ fn boot_exefs_guest<P: MappingPublisher>(
         main_guest_handle.raw(),
     )?;
 
-    let (ipc, hid_paddr, _time_paddr, vi_state, nvdrv_state) =
-        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
+    let BootServicesInit {
+        ipc,
+        hid_shmem_paddr: hid_paddr,
+        time_shmem_paddr: _time_paddr,
+        vi_state,
+        nvdrv_state,
+        service_set,
+    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
 
     let mut initial_context = CpuContext {
         pc: plan.entry_va,
@@ -2023,6 +2043,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         hid_shmem_paddr: hid_paddr,
         nvdrv_state,
         vi_state,
+        service_set,
     })
 }
 
@@ -2216,6 +2237,18 @@ fn format_frame_stream_summary_line(diag: &FrameStreamDiagnostics) -> String {
         diag.send_errors,
         diag.disconnect_events,
         diag.shm_write_errors
+    )
+}
+
+fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
+    format!(
+        "service_diag: offline_net_rejects={} bsd_offline={} nifm_offline={} friend_offline={} bsd_inf_timeout_returns={} audout_instant_releases={}\n",
+        diag.total_offline_network_rejections(),
+        diag.bsd_offline_rejections,
+        diag.nifm_offline_rejections,
+        diag.friend_offline_rejections,
+        diag.bsd_infinite_timeout_immediate_returns,
+        diag.audout_instant_releases
     )
 }
 
@@ -2492,6 +2525,7 @@ where
         },
         make_core,
     )
+    .map(|(report, gpu_diag, _)| (report, gpu_diag))
 }
 
 #[expect(
@@ -2510,7 +2544,7 @@ fn execute_single_cpu_on_host_with_control<'a, C>(
     sd_fs: Box<dyn VirtualSdFs>,
     mut opts: SingleCpuRuntimeOptions<'_>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
-) -> Result<(RunReport, CliGpuExecDiagnostics), String>
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
 where
     C: CpuCore<HostRunnerEnv<'a>>,
 {
@@ -2622,7 +2656,8 @@ where
     if let Some(err) = write_log_error.borrow_mut().take() {
         return Err(err);
     }
-    Ok((report, snapshot_gpu_exec_diag(&gpu_diag)))
+    let service_diag = booted.service_set.diagnostics_snapshot();
+    Ok((report, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
 }
 
 fn run_with_single_host<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
@@ -3637,6 +3672,7 @@ where
         },
         make_cores,
     )
+    .map(|(outcome, gpu_diag, _)| (outcome, gpu_diag))
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
@@ -3656,7 +3692,7 @@ fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
     sd_fs: Box<dyn VirtualSdFs>,
     mut opts: SingleCpuRuntimeOptions<'_>,
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
-) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
+) -> Result<(VerifyOutcome, CliGpuExecDiagnostics, ServiceDiagnostics), String>
 where
     R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
     C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
@@ -3778,7 +3814,8 @@ where
             }
         }
     }
-    Ok((outcome, snapshot_gpu_exec_diag(&gpu_diag)))
+    let service_diag = booted.service_set.diagnostics_snapshot();
+    Ok((outcome, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
@@ -5263,7 +5300,7 @@ struct GuestBackendExecParams<'a> {
 fn execute_run_guest_backend(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(RunReport, CliGpuExecDiagnostics, bool), (String, u64)> {
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics, bool), (String, u64)> {
     let GuestBackendExecParams {
         args,
         resolved,
@@ -5288,7 +5325,7 @@ fn execute_run_guest_backend(
                 |_facts| Ok(InterpA64::new()),
             )
         })
-        .map(|(r, g)| (r, g, false))
+        .map(|(r, g, s)| (r, g, s, false))
         .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
@@ -5315,7 +5352,7 @@ fn execute_run_guest_backend(
                         },
                     )
                 })
-                .map(|(r, g)| (r, g, false))
+                .map(|(r, g, s)| (r, g, s, false))
                 .map_err(|e| (e, 0))
             }
             #[cfg(not(feature = "dynarmic"))]
@@ -5350,8 +5387,10 @@ fn execute_run_guest_backend(
                         },
                     )
                 }) {
-                    Ok((VerifyOutcome::Matched(report), gpu_diag)) => Ok((*report, gpu_diag, true)),
-                    Ok((VerifyOutcome::Diverged(div), _)) => {
+                    Ok((VerifyOutcome::Matched(report), gpu_diag, service_diag)) => {
+                        Ok((*report, gpu_diag, service_diag, true))
+                    }
+                    Ok((VerifyOutcome::Diverged(div), _, _)) => {
                         Err((format_divergence_error(resolved, sd_display, &div), 1))
                     }
                     Err(e) => Err((e, 0)),
@@ -5452,7 +5491,7 @@ fn run_guest_image(
             return Err(msg);
         }
     }
-    let (report, gpu_exec_diag, verify_ok) = match exec_result {
+    let (report, gpu_exec_diag, service_diag, verify_ok) = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
             finish_session_log_on_error(session_log.as_ref(), "run_error", &err, verify_mismatches);
@@ -5491,6 +5530,9 @@ fn run_guest_image(
             romfs_diag.as_ref(),
         )
     };
+    if !args.json {
+        text.push_str(&format_service_diag_summary_line(&service_diag));
+    }
     if !args.json
         && args.log.frame_tcp.is_some()
         && let Some(input_arc) = live_input_summary.as_ref()
@@ -13320,7 +13362,7 @@ mod tests {
         let live_brk = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
         live_brk.benchmark_valid.store(true, Ordering::Release);
         let quit_brk = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (rep, _) = run_with_single_host(super::DEFAULT_CLI_DRAM_BYTES, |host| {
+        let (rep, _, _) = run_with_single_host(super::DEFAULT_CLI_DRAM_BYTES, |host| {
             super::execute_single_cpu_on_host_with_control(
                 host,
                 &GuestImage::Nro(&break_nro),
@@ -13405,7 +13447,7 @@ mod tests {
             quit_trigger.store(true, Ordering::Release);
         });
         let policies = PolicySet::resolve(&[], None).effective;
-        let (outcome, gpu_diag) =
+        let (outcome, gpu_diag, _) =
             super::run_with_dual_hosts(super::DEFAULT_CLI_DRAM_BYTES, |host_a, host_b| {
                 super::execute_verify_dual_cpu_on_hosts_with_options(
                     host_a,
@@ -14889,5 +14931,260 @@ mod tests {
         .unwrap();
         assert!(!active.live.benchmark_valid.load(Ordering::Acquire));
         active.server.shutdown();
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper building a minimal CMIF frame over a producer memory view"
+    )]
+    fn dispatch_test_cmif(
+        router: &mut viberden_hos::ipc::IpcRouter,
+        kernel: &mut viberden_hos::svc::KernelState,
+        caller: viberden_types::KernelObjectHandle,
+        mem: &mut dyn viberden_memory_model::GuestMemoryAccess,
+        tls_va: GuestVAddr,
+        sess: viberden_types::KernelObjectHandle,
+        cmd_id: u32,
+        raw_in: &[u8],
+        buf_a: Option<(u64, &[u8])>,
+        buf_b: Option<(u64, u64)>,
+    ) -> (Vec<u8>, Vec<u32>) {
+        let mut frame = [0_u8; 256];
+        let a_cnt = u32::from(buf_a.is_some());
+        let b_cnt = u32::from(buf_b.is_some());
+        if let Some((va, data)) = buf_a {
+            mem.write_bytes(GuestVAddr::new(va), WriterId::HleService(0), data)
+                .unwrap();
+        }
+        let raw_words = 4 + raw_in.len().div_ceil(4) + 4;
+        frame[0..4].copy_from_slice(&(4_u32 | (a_cnt << 20) | (b_cnt << 24)).to_le_bytes());
+        frame[4..8].copy_from_slice(&(raw_words as u32).to_le_bytes());
+        let mut off = 8;
+        for (va, sz) in buf_a
+            .map(|(va, d)| (va, d.len() as u64))
+            .into_iter()
+            .chain(buf_b)
+        {
+            frame[off..off + 4].copy_from_slice(&(sz as u32).to_le_bytes());
+            frame[off + 4..off + 8].copy_from_slice(&(va as u32).to_le_bytes());
+            let flags =
+                (((va >> 36) & 0xF) << 2) | (((sz >> 32) & 0xF) << 24) | (((va >> 32) & 0xF) << 28);
+            frame[off + 8..off + 12].copy_from_slice(&(flags as u32).to_le_bytes());
+            off += 12;
+        }
+        let raw_off = off + ((16 - (off % 16)) % 16);
+        frame[raw_off..raw_off + 4].copy_from_slice(&0x4943_4653_u32.to_le_bytes()); // SFCI
+        frame[raw_off + 8..raw_off + 12].copy_from_slice(&cmd_id.to_le_bytes());
+        frame[raw_off + 16..raw_off + 16 + raw_in.len()].copy_from_slice(raw_in);
+        mem.write_bytes(tls_va, WriterId::HleService(0), &frame)
+            .unwrap();
+        let pre = router.step1_precopy(tls_va, mem).unwrap();
+        let prep = router.step2_dispatch(kernel, caller, sess, &pre);
+        let _ = router.step3_writeback_or_rollback(kernel, tls_va, mem, &prep);
+        let mut resp = [0_u8; 256];
+        mem.read_bytes(tls_va, &mut resp).unwrap();
+        let rw1 = u32::from_le_bytes(resp[4..8].try_into().unwrap());
+        let mut roff = 8;
+        let mut move_handles = Vec::new();
+        if (rw1 >> 31) != 0 {
+            let sh = u32::from_le_bytes(resp[roff..roff + 4].try_into().unwrap());
+            let send_pid = (sh & 1) != 0;
+            let copy_cnt = ((sh >> 1) & 0xF) as usize;
+            let move_cnt = ((sh >> 5) & 0xF) as usize;
+            roff += 4 + if send_pid { 8 } else { 0 } + copy_cnt * 4;
+            for _ in 0..move_cnt {
+                move_handles.push(u32::from_le_bytes(resp[roff..roff + 4].try_into().unwrap()));
+                roff += 4;
+            }
+        }
+        let sfco_off = roff + ((16 - (roff % 16)) % 16);
+        (resp[sfco_off + 16..].to_vec(), move_handles)
+    }
+
+    #[test]
+    fn service_diagnostics_summary_line_formats_real_service_set() {
+        use viberden_hos::ipc::IpcBridge as _;
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x9C; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        run_with_single_host(TEST_DRAM_BYTES, |host| {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )?;
+            let mut mem = host.open_producer_view(WriterId::HleService(0)).unwrap();
+            let tls_va = booted.plan.tls_va;
+            let scratch_va = booted.plan.stack_base_va.get();
+            let caller = booted.main_thread;
+            let open_svc = |kernel: &mut viberden_hos::svc::KernelState,
+                            router: &mut viberden_hos::ipc::IpcRouter,
+                            name: &str| {
+                let sess = kernel.create_ipc_session(name).unwrap();
+                let _ = kernel.insert_ipc_handle(sess).unwrap();
+                router.attach_port_session(sess, name).unwrap();
+                sess
+            };
+            let resolve_move = |kernel: &viberden_hos::svc::KernelState, raw: u32| {
+                match kernel.handle_table().resolve(raw).unwrap() {
+                    viberden_hos::handle_table::ResolvedHandle::Object(h) => h,
+                    other => panic!("expected object handle, got {other:?}"),
+                }
+            };
+
+            // 1. bsd:u -> 1 offline Connect rejection + 5 infinite-timeout Select returns.
+            let bsd = open_svc(&mut booted.kernel, &mut booted.ipc, "bsd:u");
+            let mut sock_in = Vec::new();
+            sock_in.extend_from_slice(&2_u32.to_le_bytes());
+            sock_in.extend_from_slice(&1_u32.to_le_bytes());
+            sock_in.extend_from_slice(&0_u32.to_le_bytes());
+            let (sock_out, _) = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, bsd, 2, &sock_in,
+                None, None,
+            );
+            let fd = i32::from_le_bytes(sock_out[..4].try_into().unwrap());
+            let _ = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, bsd, 14,
+                &fd.to_le_bytes(), None, None,
+            );
+            let mut sel_inf = vec![0_u8; 25];
+            sel_inf[0..4].copy_from_slice(&1_i32.to_le_bytes());
+            sel_inf[24] = 1;
+            for _ in 0..5 {
+                let _ = dispatch_test_cmif(
+                    &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, bsd, 5,
+                    &sel_inf, None, None,
+                );
+            }
+
+            // 2. nifm:u -> 2 offline GetCurrentIpAddress rejections.
+            let nifm = open_svc(&mut booted.kernel, &mut booted.ipc, "nifm:u");
+            let (_, nifm_mv) = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, nifm, 5, &[], None,
+                None,
+            );
+            let nifm_gen = resolve_move(&booted.kernel, nifm_mv[0]);
+            for _ in 0..2 {
+                let _ = dispatch_test_cmif(
+                    &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, nifm_gen, 12,
+                    &[], None, None,
+                );
+            }
+
+            // 3. friend:u -> 3 offline INotificationService::Pop rejections.
+            let friend = open_svc(&mut booted.kernel, &mut booted.ipc, "friend:u");
+            let (_, fr_mv) = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, friend, 1,
+                &[1_u8; 16], None, None,
+            );
+            let fr_notif = resolve_move(&booted.kernel, fr_mv[0]);
+            for _ in 0..3 {
+                let _ = dispatch_test_cmif(
+                    &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, fr_notif, 2, &[],
+                    None, None,
+                );
+            }
+
+            // 4. audout:u -> 4 instant releases on AppendAudioOutBuffer.
+            let audout = open_svc(&mut booted.kernel, &mut booted.ipc, "audout:u");
+            let mut open_in = Vec::new();
+            open_in.extend_from_slice(&48_000_u32.to_le_bytes());
+            open_in.extend_from_slice(&2_u16.to_le_bytes());
+            open_in.extend_from_slice(&0_u16.to_le_bytes());
+            let (_, ao_mv) = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, audout, 1, &open_in,
+                None, Some((scratch_va, 256)),
+            );
+            let ao_sess = resolve_move(&booted.kernel, ao_mv[0]);
+            let _ = dispatch_test_cmif(
+                &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, ao_sess, 1, &[],
+                None, None,
+            );
+            let mut buf_desc = [0_u8; 40];
+            buf_desc[0x18..0x20].copy_from_slice(&480_u64.to_le_bytes());
+            for tag in 1_u64..=4 {
+                let _ = dispatch_test_cmif(
+                    &mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, ao_sess, 3,
+                    &tag.to_le_bytes(), Some((scratch_va + 256, &buf_desc)), None,
+                );
+            }
+
+            let snap = booted.service_set.diagnostics_snapshot();
+            assert_eq!(
+                super::format_service_diag_summary_line(&snap),
+                "service_diag: offline_net_rejects=6 bsd_offline=1 nifm_offline=2 friend_offline=3 bsd_inf_timeout_returns=5 audout_instant_releases=4\n"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn run_nro_emits_service_diag_line_in_text_mode_only() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0], // ret
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x9D; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let tmp = RunTempDir::new("w21d_svc_diag");
+        let nro_path = tmp.0.join("ret.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+
+        let text_out = super::run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path.clone()),
+                platform: Some(Platform::Switch1),
+                cpu: Some(CpuBackend::Interp),
+                max_steps: NonZeroU64::new(16).unwrap(),
+                argv: None,
+                sd_dir: None,
+                json: false,
+                log: crate::args::RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(
+            text_out.text.contains(
+                "service_diag: offline_net_rejects=0 bsd_offline=0 nifm_offline=0 friend_offline=0 bsd_inf_timeout_returns=0 audout_instant_releases=0\n"
+            ),
+            "text={}",
+            text_out.text
+        );
+
+        let json_out = super::run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                platform: Some(Platform::Switch1),
+                cpu: Some(CpuBackend::Interp),
+                max_steps: NonZeroU64::new(16).unwrap(),
+                argv: None,
+                sd_dir: None,
+                json: true,
+                log: crate::args::RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(
+            !json_out.text.contains("service_diag:"),
+            "json={}",
+            json_out.text
+        );
     }
 }

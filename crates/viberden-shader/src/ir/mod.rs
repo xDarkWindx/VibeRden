@@ -54,6 +54,10 @@ pub enum AttrId {
     Generic(u8, u8),
     /// Fragment color attachment `(render_target: 0..8, component: 0..4)`.
     ColorTarget(u8, u8),
+    /// Built-in fragment depth output (`gl_FragDepth`, Maxwell SPH `ps.omap.depth`).
+    FragDepth,
+    /// Built-in fragment sample mask output (`gl_SampleMask[0]`, Maxwell SPH `ps.omap.sample_mask`).
+    SampleMask,
 }
 
 /// Built-in integer system value (`ALD` system attributes and `S2R` special registers).

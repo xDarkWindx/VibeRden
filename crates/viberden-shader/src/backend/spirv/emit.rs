@@ -137,6 +137,7 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_POINT_SIZE: u32 = 1;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_POINT_COORD: u32 = 16;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
@@ -196,11 +197,12 @@ enum VarKey {
     InputPosition,
     OutputPosition,
     OutputPointSize,
-    OutputFragDepth,
     InputPointCoord,
     InputGeneric(u8),
     OutputGeneric(u8),
     OutputColor(u8),
+    OutputFragDepth,
+    OutputSampleMask,
     InputVertexIndex,
     InputInstanceIndex,
     InputSubgroupLocalInvocationId,
@@ -730,6 +732,23 @@ impl<'a> SpirvBuilder<'a> {
         );
     }
 
+    fn declare_sample_mask_var(&mut self, id: u32) {
+        let len_one = self.const_u32(1);
+        let arr_ty = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_ARRAY,
+            &[arr_ty, self.ty_u32, len_one],
+        );
+        let ptr_arr_ty = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[ptr_arr_ty, STORAGE_OUTPUT, arr_ty],
+        );
+        self.emit_builtin_var(id, BUILTIN_SAMPLE_MASK, ptr_arr_ty, STORAGE_OUTPUT, false);
+    }
+
     fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -758,15 +777,6 @@ impl<'a> SpirvBuilder<'a> {
                 self.emit_builtin_var(
                     id,
                     BUILTIN_POINT_SIZE,
-                    self.ty_ptr_out_f32,
-                    STORAGE_OUTPUT,
-                    false,
-                );
-            }
-            VarKey::OutputFragDepth => {
-                self.emit_builtin_var(
-                    id,
-                    BUILTIN_FRAG_DEPTH,
                     self.ty_ptr_out_f32,
                     STORAGE_OUTPUT,
                     false,
@@ -843,6 +853,16 @@ impl<'a> SpirvBuilder<'a> {
                     &[ptr_ty, id, STORAGE_OUTPUT],
                 );
             }
+            VarKey::OutputFragDepth => {
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_FRAG_DEPTH,
+                    self.ty_ptr_out_f32,
+                    STORAGE_OUTPUT,
+                    false,
+                );
+            }
+            VarKey::OutputSampleMask => self.declare_sample_mask_var(id),
             VarKey::InputVertexIndex
             | VarKey::InputInstanceIndex
             | VarKey::InputSubgroupLocalInvocationId => {
@@ -1001,6 +1021,8 @@ fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
         (ShaderStage::Fragment, AttrId::ColorTarget(rt, c)) if c < 4 => {
             Some((VarKey::OutputColor(rt), u32::from(c)))
         }
+        (ShaderStage::Fragment, AttrId::FragDepth) => Some((VarKey::OutputFragDepth, 0)),
+        (ShaderStage::Fragment, AttrId::SampleMask) => Some((VarKey::OutputSampleMask, 0)),
         _ => None,
     }
 }
@@ -1970,13 +1992,30 @@ fn emit_store_attr_inst(
         word_offset: 0,
         reason: "invalid output attribute for stage",
     })?;
-    if key == VarKey::OutputPointSize {
-        if b.stage == ShaderStage::Vertex && b.config.fixed_state_point_size.is_some() {
+    if key == VarKey::OutputPointSize || key == VarKey::OutputFragDepth {
+        if key == VarKey::OutputPointSize
+            && b.stage == ShaderStage::Vertex
+            && b.config.fixed_state_point_size.is_some()
+        {
             return Ok(());
         }
         let var_id = b.declare_io_var(key)?;
         let src_id = lookup_val(value, val_map)?;
         push_op(&mut b.body, OP_STORE, &[var_id, src_id]);
+        return Ok(());
+    }
+    if key == VarKey::OutputSampleMask {
+        let var_id = b.declare_io_var(key)?;
+        let src_id = lookup_val(value, val_map)?;
+        let idx_id = b.const_u32(0);
+        let ptr_ty = b.ty_ptr_out_u32();
+        let ptr_id = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_ty, ptr_id, var_id, idx_id],
+        );
+        push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
         return Ok(());
     }
     let var_id = b.declare_io_var(key)?;
@@ -2486,7 +2525,7 @@ pub fn emit_spirv_with_config(
         program.stage,
         exec_model,
         main_fn_id,
-        quantize_frag_depth,
+        quantize_frag_depth || b.io_vars.contains_key(&VarKey::OutputFragDepth),
     ))
 }
 

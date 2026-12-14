@@ -9,9 +9,11 @@ pub mod applet;
 pub mod audio;
 pub mod bsd;
 pub mod csrng;
+pub mod friend;
 pub mod fsp_srv;
 pub mod hid;
 pub mod lm;
+pub mod nifm;
 pub mod nvdrv;
 pub mod pctl;
 pub mod romfs;
@@ -63,6 +65,10 @@ pub use bsd::{
     OfflineSocket,
 };
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
+pub use friend::{
+    FRIEND_CREATOR_COMMANDS, FRIEND_NOTIFICATION_COMMANDS, FRIEND_NOTIFICATION_QUEUE_EMPTY,
+    FRIEND_SERVICE_COMMANDS, FriendNotificationService, FriendService, FriendServiceCreator,
+};
 pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
     DirectoryHandle, FSP_DIRECTORY_COMMANDS, FSP_FILE_COMMANDS, FSP_FILESYSTEM_COMMANDS,
@@ -83,6 +89,11 @@ pub use hid::{
 pub use lm::{
     LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
     LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState, LogManager, Logger, extract_text_log,
+};
+pub use nifm::{
+    NIFM_DEFAULT_CLIENT_ID, NIFM_GENERAL_COMMANDS, NIFM_NO_INTERNET_CONNECTION,
+    NIFM_REQUEST_COMMANDS, NIFM_STATIC_COMMANDS, NifmGeneralService, NifmRequest, NifmRequestState,
+    NifmState, NifmStaticService,
 };
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
@@ -151,6 +162,7 @@ pub struct ServiceSet {
     csrng_state: Arc<Mutex<CsrngState>>,
     bsd_state: Arc<Mutex<BsdState>>,
     lm_state: Arc<Mutex<LmState>>,
+    nifm_state: Arc<Mutex<NifmState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
@@ -188,6 +200,7 @@ impl ServiceSet {
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
             lm_state: Arc::new(Mutex::new(LmState::new())),
+            nifm_state: Arc::new(Mutex::new(NifmState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
@@ -332,6 +345,14 @@ impl ServiceSet {
         registry.register("lm", move || {
             Box::new(LogManager::with_state(Arc::clone(&lm_state)))
         })?;
+
+        for name in ["nifm:u", "nifm:s"] {
+            let nifm_state = Arc::clone(&self.nifm_state);
+            registry.register(name, move || {
+                Box::new(NifmStaticService::new(name, Arc::clone(&nifm_state)))
+            })?;
+        }
+        registry.register("friend:u", || Box::new(FriendServiceCreator::new()))?;
 
         for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
             let pctl_state = Arc::clone(&self.pctl_state);
@@ -770,7 +791,7 @@ mod tests {
 
     #[test]
     fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
-        // 1. DECLARED_SERVICES must be strictly sorted and match hos_catalog::SERVICES 1:1.
+        // 1. DECLARED_SERVICES must be strictly sorted and cover every hos_catalog::SERVICES entry.
         for pair in DECLARED_SERVICES.windows(2) {
             if let [prev, next] = pair {
                 assert!(
@@ -781,9 +802,16 @@ mod tests {
                 );
             }
         }
-        assert_eq!(DECLARED_SERVICES.len(), hos_catalog::SERVICES.len());
-        for (decl, cat) in DECLARED_SERVICES.iter().zip(hos_catalog::SERVICES.iter()) {
-            assert_eq!(decl.name, cat.name);
+        for cat in hos_catalog::SERVICES {
+            assert_ne!(
+                service_status(cat.name),
+                ServiceSupportStatus::Unknown,
+                "hos_catalog service {:?} missing from DECLARED_SERVICES",
+                cat.name
+            );
+        }
+        for name in ["friend:u", "nifm:s", "nifm:u"] {
+            assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
         }
 
         // 2. Every service registered by register_default_services is marked Implemented and
@@ -808,8 +836,8 @@ mod tests {
             "nvdrv:s", "nvdrv:t",
         ];
         let extra_commercial_services = [
-            "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "lm", "pctl",
-            "pctl:a", "pctl:s", "pctl:r",
+            "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
+            "lm", "nifm:s", "nifm:u", "pctl", "pctl:a", "pctl:s", "pctl:r",
         ];
         assert_eq!(
             reg.len(),

@@ -426,11 +426,23 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "friend:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "fsp-srv",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "hid",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "nifm:s",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "nifm:u",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {

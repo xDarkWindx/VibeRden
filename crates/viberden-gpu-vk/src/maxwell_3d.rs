@@ -16,7 +16,9 @@ use ash::vk::{
     MemoryPropertyFlags as Mpf, PipelineStageFlags as Stg,
 };
 use viberden_gpu_core::PixelFormat;
-use viberden_hw_spec::maxwell::{MaxwellRtFormat, RenderTargetNumericClass};
+use viberden_hw_spec::maxwell::{
+    ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
+};
 use viberden_policy::{PolicyId, PolicySet};
 use viberden_shader::{
     AttrId, CbufBinding, ColorOutputType, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES,
@@ -714,6 +716,60 @@ pub const fn map_rt_format_to_vk(format: MaxwellRtFormat) -> vk::Format {
         MaxwellRtFormat::R8Snorm => vk::Format::R8_SNORM,
         MaxwellRtFormat::R8Sint => vk::Format::R8_SINT,
         MaxwellRtFormat::R8Uint => vk::Format::R8_UINT,
+    }
+}
+
+/// Explicit reason why a guest Maxwell format from `viberden-hw-spec` has no host Vulkan mapping yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnsupportedHostFormatReason {
+    /// Guest Zeta format (`Z16Unorm`, `X8Z24Unorm`, `V8Z24Unorm`) lacks host pack/unpack support.
+    ZetaFormatNotImplemented,
+    /// Guest TIC texture format, component type, or sRGB mode is not yet supported by the 2D uploader.
+    TicFormatNotImplemented,
+}
+
+/// Maps a guest [`MaxwellZetaFormat`] from `viberden-hw-spec` to its host [`MaxwellDepthFormat`],
+/// or returns an explicit [`UnsupportedHostFormatReason`].
+pub const fn map_zeta_format_to_host_depth(
+    format: MaxwellZetaFormat,
+) -> Result<MaxwellDepthFormat, UnsupportedHostFormatReason> {
+    match format {
+        MaxwellZetaFormat::Z24UnormS8Uint | MaxwellZetaFormat::S8Z24Unorm => {
+            Ok(MaxwellDepthFormat::D24UnormS8Uint)
+        }
+        MaxwellZetaFormat::Z32Float
+        | MaxwellZetaFormat::S8Uint
+        | MaxwellZetaFormat::Z32FloatX24S8Uint => Ok(MaxwellDepthFormat::D32SfloatS8Uint),
+        MaxwellZetaFormat::Z16Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => {
+            Err(UnsupportedHostFormatReason::ZetaFormatNotImplemented)
+        }
+    }
+}
+
+/// Maps a guest Maxwell TIC [`TextureFormat`] + component types + sRGB flag to its host
+/// [`vk::Format`], or returns an explicit [`UnsupportedHostFormatReason`].
+pub const fn map_tic_format_to_vk(
+    format: TextureFormat,
+    component_types: [ComponentType; 4],
+    srgb: bool,
+) -> Result<vk::Format, UnsupportedHostFormatReason> {
+    if format.raw() == TextureFormat::A8B8G8R8.raw()
+        && matches!(
+            component_types,
+            [
+                ComponentType::Unorm,
+                ComponentType::Unorm,
+                ComponentType::Unorm,
+                ComponentType::Unorm
+            ]
+        )
+        && !srgb
+    {
+        Ok(vk::Format::R8G8B8A8_UNORM)
+    } else {
+        Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
     }
 }
 
@@ -9472,5 +9528,93 @@ mod tests {
             assert_eq!(unq.min_depth.to_bits(), 0.3125_f32.to_bits());
             assert_eq!(unq.max_depth.to_bits(), 0.4375_f32.to_bits());
         }
+    }
+
+    #[test]
+    fn w22_all_hw_spec_formats_map_deterministically_to_vk_or_unsupported() {
+        use viberden_hw_spec::maxwell::{
+            ALL_KNOWN_TEXTURE_FORMATS, ALL_MAXWELL_RT_FORMATS, ALL_MAXWELL_ZETA_FORMATS,
+            ComponentType, MaxwellFormatAspect, MaxwellZetaFormat, TextureFormat,
+        };
+
+        use super::{
+            UnsupportedHostFormatReason, map_rt_format_to_vk, map_tic_format_to_vk,
+            map_zeta_format_to_host_depth,
+        };
+        use crate::maxwell_3d_state::resolve_host_depth_vk_format;
+
+        // 1) Every Maxwell RT format in viberden-hw-spec maps to a concrete non-UNDEFINED VkFormat.
+        for fmt in ALL_MAXWELL_RT_FORMATS {
+            let vk_fmt = map_rt_format_to_vk(fmt);
+            assert_ne!(vk_fmt, vk::Format::UNDEFINED, "unmapped RT {fmt:?}");
+            let info = fmt.format_info();
+            assert_eq!(info.aspect, MaxwellFormatAspect::Color);
+            assert_eq!(info.bytes_per_block, fmt.bytes_per_pixel());
+            assert!(!info.is_compressed);
+        }
+
+        // 2) Every Maxwell Zeta format in viberden-hw-spec maps to either a concrete VkFormat
+        //    (via MaxwellDepthFormat) or an explicit UnsupportedHostFormatReason.
+        let mut supported_zeta = 0usize;
+        let mut unsupported_zeta = 0usize;
+        for fmt in ALL_MAXWELL_ZETA_FORMATS {
+            let info = fmt.format_info();
+            assert_eq!(info.bytes_per_block, fmt.bytes_per_pixel());
+            match map_zeta_format_to_host_depth(fmt) {
+                Ok(host_depth) => {
+                    let (vk_fmt, emulated) =
+                        resolve_host_depth_vk_format(host_depth, true, true).unwrap();
+                    assert_ne!(vk_fmt, vk::Format::UNDEFINED, "unmapped Zeta {fmt:?}");
+                    assert!(!emulated);
+                    supported_zeta += 1;
+                }
+                Err(UnsupportedHostFormatReason::ZetaFormatNotImplemented) => {
+                    assert!(matches!(
+                        fmt,
+                        MaxwellZetaFormat::Z16Unorm
+                            | MaxwellZetaFormat::X8Z24Unorm
+                            | MaxwellZetaFormat::V8Z24Unorm
+                    ));
+                    unsupported_zeta += 1;
+                }
+                Err(other) => panic!("unexpected reason for Zeta {fmt:?}: {other:?}"),
+            }
+        }
+        assert_eq!(supported_zeta, 5);
+        assert_eq!(unsupported_zeta, 3);
+
+        // 3) Every catalogued TIC TextureFormat in viberden-hw-spec carries format_info and maps
+        //    deterministically to either a concrete VkFormat or TicFormatNotImplemented.
+        let mut supported_tic = 0usize;
+        let mut unsupported_tic = 0usize;
+        for fmt in ALL_KNOWN_TEXTURE_FORMATS {
+            assert!(
+                fmt.format_info().is_some(),
+                "missing format_info for {fmt:?}"
+            );
+            match map_tic_format_to_vk(fmt, [ComponentType::Unorm; 4], false) {
+                Ok(vk_fmt) => {
+                    assert_eq!(fmt, TextureFormat::A8B8G8R8);
+                    assert_eq!(vk_fmt, vk::Format::R8G8B8A8_UNORM);
+                    supported_tic += 1;
+                }
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented) => {
+                    assert_ne!(fmt, TextureFormat::A8B8G8R8);
+                    unsupported_tic += 1;
+                }
+                Err(other) => panic!("unexpected reason for TIC {fmt:?}: {other:?}"),
+            }
+            // sRGB and non-Unorm component types fail closed deterministically.
+            assert_eq!(
+                map_tic_format_to_vk(fmt, [ComponentType::Unorm; 4], true),
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+            );
+            assert_eq!(
+                map_tic_format_to_vk(fmt, [ComponentType::Float; 4], false),
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+            );
+        }
+        assert_eq!(supported_tic, 1);
+        assert_eq!(unsupported_tic, ALL_KNOWN_TEXTURE_FORMATS.len() - 1);
     }
 }

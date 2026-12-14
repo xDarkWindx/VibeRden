@@ -1268,6 +1268,8 @@ pub(crate) fn compute_pipeline_key(
     vertex_layout.validate_against(device_limits)?;
     let vs_cfg = TranslateConfig {
         fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
+        viewport_swizzle: rasterizer_state.viewport_swizzle,
+        convert_depth_mode_minus_one_to_one: rasterizer_state.convert_depth_mode_minus_one_to_one,
         ..*translate_config
     };
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
@@ -1385,6 +1387,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
 
     let vs_cfg = TranslateConfig {
         fixed_state_point_size: inputs.rasterizer_state.fixed_point_size_bits,
+        viewport_swizzle: inputs.rasterizer_state.viewport_swizzle,
+        convert_depth_mode_minus_one_to_one: inputs
+            .rasterizer_state
+            .convert_depth_mode_minus_one_to_one,
         ..*inputs.translate_config
     };
     let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
@@ -7172,6 +7178,8 @@ mod tests {
                     rasterizer_discard_enable: false,
                     invert_point_coord_y: false,
                     alpha_test: None,
+                    viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
+                    convert_depth_mode_minus_one_to_one: false,
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(

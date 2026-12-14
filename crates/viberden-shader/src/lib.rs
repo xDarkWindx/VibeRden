@@ -20,8 +20,9 @@ pub use backend::spirv::{
 pub use contract::{
     AlphaTestConfig, AlphaTestFunc, ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS,
     STAGE_BINDING_STRIDE, ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy,
-    TRANSLATOR_REVISION, TranslateConfig, TranslateResult, TranslateStats, cbuf_descriptor_binding,
-    hash_spirv_words, pack_color_output_types, stage_binding_base, texture_2d_descriptor_binding,
+    TRANSLATOR_REVISION, TranslateConfig, TranslateResult, TranslateStats, ViewportSwizzle,
+    cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types, stage_binding_base,
+    texture_2d_descriptor_binding,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{

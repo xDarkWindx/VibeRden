@@ -108,6 +108,10 @@ pub struct RasterizerState {
     pub invert_point_coord_y: bool,
     /// Optional fixed-function Fragment alpha-test (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
     pub alpha_test: Option<viberden_shader::AlphaTestConfig>,
+    /// Clip-space `gl_Position` swizzle (`VIEWPORT_TRANSFORM[0].swizzle`).
+    pub viewport_swizzle: viberden_shader::ViewportSwizzle,
+    /// When `true`, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` (`DEPTH_MODE == MinusOneToOne`).
+    pub convert_depth_mode_minus_one_to_one: bool,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1477,6 +1481,8 @@ mod tests {
                 rasterizer_discard_enable: false,
                 invert_point_coord_y: false,
                 alpha_test: None,
+                viewport_swizzle: viberden_shader::ViewportSwizzle::IDENTITY,
+                convert_depth_mode_minus_one_to_one: false,
             }
         );
         let d_off_a = super::DepthState {

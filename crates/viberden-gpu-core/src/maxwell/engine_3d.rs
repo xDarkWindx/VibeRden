@@ -40,6 +40,8 @@ pub mod maxwell3d_reg {
     pub const VERTEX_BUFFER_FIRST: u16 = 0x035D;
     /// `VERTEX_BUFFER_COUNT` (`0x0D78 / 4`).
     pub const VERTEX_BUFFER_COUNT: u16 = 0x035E;
+    /// `DEPTH_MODE` (`0x0D7C / 4`: `0 = MinusOneToOne`, `1 = ZeroToOne`, default `1`).
+    pub const DEPTH_MODE: u16 = 0x035F;
     /// `CLEAR_COLOR[0]` (`0x0D80 / 4`, 4 `f32` words).
     pub const CLEAR_COLOR_BASE: u16 = 0x0360;
     /// `CLEAR_DEPTH` (`0x0D90 / 4`).
@@ -168,6 +170,8 @@ pub mod maxwell3d_reg {
     pub const GL_FRONT_FACE: u16 = 0x0647;
     /// `GL_CULL_FACE` (`0x1920 / 4`).
     pub const GL_CULL_FACE: u16 = 0x0648;
+    /// `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x192C / 4`, power-on default `1`).
+    pub const VIEWPORT_SCALE_OFFSET_ENABLED: u16 = 0x064B;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `TOPOLOGY_OVERRIDE` (`0x1970 / 4`).
@@ -525,6 +529,12 @@ pub struct Maxwell3dDrawState {
     pub viewport_scale_bits: [u32; 3],
     /// Primary viewport transform translate IEEE-754 bits (`VIEWPORT_TRANSFORM[0].translate_{x,y,z}`).
     pub viewport_translate_bits: [u32; 3],
+    /// Primary viewport swizzle register (`VIEWPORT_TRANSFORM[0].swizzle`, `0x0286`, default `0x6420`).
+    pub viewport_swizzle_raw: u32,
+    /// Whether `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x064B`, default `true`) is enabled.
+    pub viewport_scale_offset_enable: bool,
+    /// Whether `DEPTH_MODE` (`0x035F`) is `MinusOneToOne` (`0`) instead of `ZeroToOne` (`1`).
+    pub depth_mode_minus_one_to_one: bool,
     /// Primary scissor rectangle (`SCISSOR_TEST[0]`).
     pub scissor: Maxwell3dScissor,
     /// Depth test/write state.
@@ -788,6 +798,12 @@ impl Maxwell3dEngine {
         }
         let mut regs = RegisterBank::new();
         regs.set_reset_default(maxwell3d_reg::RASTERIZE_ENABLE, 1);
+        regs.set_reset_default(maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED, 1);
+        regs.set_reset_default(maxwell3d_reg::DEPTH_MODE, 1); // ZeroToOne
+        regs.set_reset_default(
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE.wrapping_add(6),
+            0x6420, // +X, +Y, +Z, +W identity swizzle
+        );
         regs.set_reset_default(
             maxwell3d_reg::DEPTH_BOUNDS_BASE.wrapping_add(1),
             1.0_f32.to_bits(),
@@ -1512,7 +1528,24 @@ impl Maxwell3dEngine {
         })
     }
 
-    fn capture_draw_state(&self, topology: u32) -> Result<Maxwell3dDrawState, MaxwellFrontError> {
+    fn decode_descriptor_pool(
+        &self,
+        base_reg: u16,
+        label: &'static str,
+    ) -> Result<Maxwell3dDescriptorPool, MaxwellFrontError> {
+        Ok(Maxwell3dDescriptorPool {
+            address: combine_gpu_va_40(
+                self.regs.read(base_reg),
+                self.regs.read(base_reg.wrapping_add(1)),
+                label,
+            )?,
+            limit: self.regs.read(base_reg.wrapping_add(2)),
+        })
+    }
+
+    fn decode_render_target_slots(
+        &self,
+    ) -> Result<Vec<Option<Maxwell3dRenderTarget>>, MaxwellFrontError> {
         let rt_ctrl = self.regs.read(maxwell3d_reg::RT_CONTROL);
         let raw_rt_count = usize::try_from(rt_ctrl & 0xF).unwrap_or(0);
         if raw_rt_count > NUM_RENDER_TARGETS {
@@ -1534,6 +1567,11 @@ impl Maxwell3dEngine {
             seen_slots |= bit;
             render_target_slots.push(self.decode_rt(slot)?);
         }
+        Ok(render_target_slots)
+    }
+
+    fn capture_draw_state(&self, topology: u32) -> Result<Maxwell3dDrawState, MaxwellFrontError> {
+        let render_target_slots = self.decode_render_target_slots()?;
         let render_targets: Vec<Maxwell3dRenderTarget> =
             render_target_slots.iter().flatten().copied().collect();
 
@@ -1561,6 +1599,10 @@ impl Maxwell3dEngine {
             self.regs.read(vp_xf_base.wrapping_add(4)),
             self.regs.read(vp_xf_base.wrapping_add(5)),
         ];
+        let viewport_swizzle_raw = self.regs.read(vp_xf_base.wrapping_add(6));
+        let viewport_scale_offset_enable =
+            self.regs.read(maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED) != 0;
+        let depth_mode_minus_one_to_one = self.regs.read(maxwell3d_reg::DEPTH_MODE) == 0;
         let scissor = self.decode_scissor0();
         let depth_state = self.decode_depth_state();
         let alpha_test = self.decode_alpha_test_state();
@@ -1571,28 +1613,10 @@ impl Maxwell3dEngine {
         let vertex_streams = self.decode_vertex_streams()?;
         let vertex_buffers = vertex_streams.iter().map(|s| s.range).collect();
         let vertex_attribs = self.decode_vertex_attribs();
-        let header_pool = Maxwell3dDescriptorPool {
-            address: combine_gpu_va_40(
-                self.regs.read(maxwell3d_reg::TEX_HEADER_BASE),
-                self.regs
-                    .read(maxwell3d_reg::TEX_HEADER_BASE.wrapping_add(1)),
-                "maxwell3d_tic_pool",
-            )?,
-            limit: self
-                .regs
-                .read(maxwell3d_reg::TEX_HEADER_BASE.wrapping_add(2)),
-        };
-        let sampler_pool = Maxwell3dDescriptorPool {
-            address: combine_gpu_va_40(
-                self.regs.read(maxwell3d_reg::TEX_SAMPLER_BASE),
-                self.regs
-                    .read(maxwell3d_reg::TEX_SAMPLER_BASE.wrapping_add(1)),
-                "maxwell3d_tsc_pool",
-            )?,
-            limit: self
-                .regs
-                .read(maxwell3d_reg::TEX_SAMPLER_BASE.wrapping_add(2)),
-        };
+        let header_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_HEADER_BASE, "maxwell3d_tic_pool")?;
+        let sampler_pool =
+            self.decode_descriptor_pool(maxwell3d_reg::TEX_SAMPLER_BASE, "maxwell3d_tsc_pool")?;
         let program_region = combine_gpu_va_40(
             self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
             self.regs
@@ -1631,6 +1655,9 @@ impl Maxwell3dEngine {
             viewport,
             viewport_scale_bits,
             viewport_translate_bits,
+            viewport_swizzle_raw,
+            viewport_scale_offset_enable,
+            depth_mode_minus_one_to_one,
             scissor,
             depth_state,
             alpha_test,
@@ -4448,6 +4475,37 @@ mod tests {
         assert!(state.alpha_test.enable);
         assert_eq!(state.alpha_test.func, 0x204);
         assert_eq!(state.alpha_test.ref_bits, 0.5_f32.to_bits());
+        assert_eq!(state.viewport_swizzle_raw, 0x6420);
+        assert!(state.viewport_scale_offset_enable);
+        assert!(!state.depth_mode_minus_one_to_one);
+
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE + 6,
+            0x6430,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VIEWPORT_SCALE_OFFSET_ENABLED,
+            0,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::DEPTH_MODE, 0, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for viewport_swizzle/depth_mode".into());
+        };
+        assert_eq!(state.viewport_swizzle_raw, 0x6430);
+        assert!(!state.viewport_scale_offset_enable);
+        assert!(state.depth_mode_minus_one_to_one);
         Ok(())
     }
 

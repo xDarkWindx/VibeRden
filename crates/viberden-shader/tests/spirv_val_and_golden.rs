@@ -2849,3 +2849,29 @@ fn spirv_val_validates_w19_alpha_test_all_compare_ops() {
     let res_uint = translate_maxwell_to_spirv(&fs_stream, &cfg_uint).unwrap();
     assert_spirv_val_ok("w19_alpha_test_uint_rt_ignored", &res_uint.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w19_viewport_swizzle_and_depth_mode() {
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+    let ald_pos = (0xEFD8u64 << 48) | (3u64 << 47) | (0x80u64 << 20) | PRED_PT | (255u64 << 8);
+    let ast_pos = (0xEFF0u64 << 48) | (3u64 << 47) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+    let vs_stream = build_stream(vs_hdr, &[ald_pos, ast_pos, enc_exit()]);
+
+    let base = translate_maxwell_to_spirv(&vs_stream, &TranslateConfig::default()).unwrap();
+    let cfg_negy = TranslateConfig {
+        viewport_swizzle: viberden_shader::ViewportSwizzle::from_maxwell_raw(0x6430),
+        ..TranslateConfig::default()
+    };
+    let res_negy = translate_maxwell_to_spirv(&vs_stream, &cfg_negy).unwrap();
+    assert_ne!(base.spirv, res_negy.spirv);
+    assert_spirv_val_ok("w19_vs_swizzle_negy", &res_negy.spirv);
+
+    let cfg_swap_xy = TranslateConfig {
+        viewport_swizzle: viberden_shader::ViewportSwizzle::from_maxwell_raw(0x6402),
+        convert_depth_mode_minus_one_to_one: true,
+        ..TranslateConfig::default()
+    };
+    let res_swap = translate_maxwell_to_spirv(&vs_stream, &cfg_swap_xy).unwrap();
+    assert_ne!(res_negy.spirv, res_swap.spirv);
+    assert_spirv_val_ok("w19_vs_swizzle_swap_xy_and_depth_mode", &res_swap.spirv);
+}

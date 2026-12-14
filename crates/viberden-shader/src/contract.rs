@@ -218,6 +218,53 @@ pub struct AlphaTestConfig {
     pub ref_bits: u32,
 }
 
+/// Maxwell `VIEWPORT_TRANSFORM.swizzle` 4-lane clip-space swizzle (`0..=7`: `+X,-X,+Y,-Y,+Z,-Z,+W,-W`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewportSwizzle {
+    pub lanes: [u8; 4],
+}
+
+impl ViewportSwizzle {
+    /// Identity clip-space swizzle (`+X, +Y, +Z, +W`).
+    pub const IDENTITY: Self = Self {
+        lanes: [0, 2, 4, 6],
+    };
+
+    /// Decodes a raw Maxwell `VIEWPORT_TRANSFORM.swizzle` register word (`x=[2:0], y=[6:4], z=[10:8], w=[14:12]`).
+    #[must_use]
+    pub const fn from_maxwell_raw(raw: u32) -> Self {
+        Self {
+            lanes: [
+                (raw & 7) as u8,
+                ((raw >> 4) & 7) as u8,
+                ((raw >> 8) & 7) as u8,
+                ((raw >> 12) & 7) as u8,
+            ],
+        }
+    }
+
+    /// Returns `true` when all 4 lanes are identity (`+X, +Y, +Z, +W`).
+    #[must_use]
+    pub const fn is_identity(self) -> bool {
+        self.lanes[0] == 0 && self.lanes[1] == 2 && self.lanes[2] == 4 && self.lanes[3] == 6
+    }
+
+    /// Packs the 4 3-bit lanes into a 12-bit integer for deterministic cache-key hashing.
+    #[must_use]
+    pub const fn packed(self) -> u64 {
+        (self.lanes[0] as u64)
+            | ((self.lanes[1] as u64) << 3)
+            | ((self.lanes[2] as u64) << 6)
+            | ((self.lanes[3] as u64) << 9)
+    }
+}
+
+impl Default for ViewportSwizzle {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranslateConfig {
@@ -240,6 +287,10 @@ pub struct TranslateConfig {
     pub quantize_frag_depth_unorm24: bool,
     /// Optional fixed-function Fragment alpha-test (`ALPHA_TEST_ENABLED`/`FUNC`/`REF`).
     pub alpha_test: Option<AlphaTestConfig>,
+    /// Clip-space `gl_Position` swizzle applied in the Vertex epilogue (`VIEWPORT_TRANSFORM.swizzle`).
+    pub viewport_swizzle: ViewportSwizzle,
+    /// When `true` on a Vertex shader, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` via `(z + w) * 0.5`.
+    pub convert_depth_mode_minus_one_to_one: bool,
 }
 
 impl Default for TranslateConfig {
@@ -255,6 +306,8 @@ impl Default for TranslateConfig {
             invert_point_coord_y: false,
             quantize_frag_depth_unorm24: false,
             alpha_test: None,
+            viewport_swizzle: ViewportSwizzle::IDENTITY,
+            convert_depth_mode_minus_one_to_one: false,
         }
     }
 }
@@ -422,13 +475,25 @@ impl ShaderCacheKey {
                     hasher.write_u64(u64::from(at.ref_bits));
                 }
             }
-            ShaderStage::Vertex => match config.fixed_state_point_size {
-                Some(bits) => {
-                    hasher.write_u64(1);
-                    hasher.write_u64(u64::from(bits));
+            ShaderStage::Vertex => {
+                match config.fixed_state_point_size {
+                    Some(bits) => {
+                        hasher.write_u64(1);
+                        hasher.write_u64(u64::from(bits));
+                    }
+                    None => hasher.write_u64(0),
                 }
-                None => hasher.write_u64(0),
-            },
+                if !config.viewport_swizzle.is_identity()
+                    || config.convert_depth_mode_minus_one_to_one
+                {
+                    let depth_bit = if config.convert_depth_mode_minus_one_to_one {
+                        1u64 << 16
+                    } else {
+                        0
+                    };
+                    hasher.write_u64(config.viewport_swizzle.packed().wrapping_add(depth_bit));
+                }
+            }
             _ => hasher.write_u64(0),
         }
         Self(hasher.finish())
@@ -1006,5 +1071,30 @@ mod tests {
             &hdr,
             &cfg_at_ref2
         )));
+
+        // Vertex stage keys MUST differ for non-identity viewport_swizzle and depth_mode; Fragment invariant.
+        assert!(ViewportSwizzle::IDENTITY.is_identity());
+        assert_eq!(
+            ViewportSwizzle::from_maxwell_raw(0x6420),
+            ViewportSwizzle::IDENTITY
+        );
+        let swiz_negy = ViewportSwizzle::from_maxwell_raw(0x6430);
+        assert!(!swiz_negy.is_identity());
+        assert_eq!(swiz_negy.lanes, [0, 3, 4, 6]);
+        let mut cfg_swiz = cfg_float;
+        cfg_swiz.viewport_swizzle = swiz_negy;
+        let vert_swiz =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_swiz);
+        assert_ne!(vert_float, vert_swiz);
+        assert_eq!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_swiz),
+            frag_float
+        );
+        let mut cfg_depth = cfg_float;
+        cfg_depth.convert_depth_mode_minus_one_to_one = true;
+        let vert_depth =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_depth);
+        assert_ne!(vert_float, vert_depth);
+        assert_ne!(vert_swiz, vert_depth);
     }
 }

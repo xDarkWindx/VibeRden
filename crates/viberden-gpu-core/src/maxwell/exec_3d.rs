@@ -170,6 +170,12 @@ pub struct Maxwell3dDrawSnapshot {
     pub zeta: Option<Maxwell3dZetaTarget>,
     /// Primary viewport (`VIEWPORT_TRANSFORM[0]` + `VIEWPORTS[0]`).
     pub viewport: Maxwell3dViewportSnapshot,
+    /// Primary viewport swizzle register (`VIEWPORT_TRANSFORM[0].swizzle`, `0x0286`, default `0x6420`).
+    pub viewport_swizzle_raw: u32,
+    /// Whether `VIEWPORT_SCALE_OFFSET_ENABLED` (`0x064B`, default `true`) is enabled.
+    pub viewport_scale_offset_enable: bool,
+    /// Whether `DEPTH_MODE` (`0x035F`) is `MinusOneToOne` (`0`) instead of `ZeroToOne` (`1`).
+    pub depth_mode_minus_one_to_one: bool,
     /// Primary scissor rectangle (`SCISSOR_TEST[0]`).
     pub scissor: Maxwell3dScissor,
     /// Depth test/write state.
@@ -383,6 +389,9 @@ fn build_draw_snapshot_common(
         render_targets: state.render_target_slots,
         zeta: state.zeta,
         viewport,
+        viewport_swizzle_raw: state.viewport_swizzle_raw,
+        viewport_scale_offset_enable: state.viewport_scale_offset_enable,
+        depth_mode_minus_one_to_one: state.depth_mode_minus_one_to_one,
         scissor: state.scissor,
         depth_state: state.depth_state,
         alpha_test: state.alpha_test,

@@ -539,6 +539,7 @@ fn gui_settings_roundtrip_and_platform_memory_validation() {
         memory_layout: MemoryLayoutMode::Gb12,
         sd_dir: Some(String::from("D:/SD")),
         vulkan_validation: true,
+        ..GuiSettings::default()
     };
     let serialized = cfg.to_kv_string();
     let parsed = GuiSettings::from_kv_str(&format!("# comment\n\n{serialized}")).unwrap();

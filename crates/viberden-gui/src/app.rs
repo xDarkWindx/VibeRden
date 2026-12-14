@@ -19,7 +19,9 @@ use crate::runner::{
     BTN_Y, BTN_ZL, BTN_ZR, CliRunner, ControllerInputState, load_settings_from, save_settings_to,
     settings_file_path,
 };
-use crate::settings_ui::{show_settings_window, sync_linked_layers, ui_palette_choices};
+use crate::settings_ui::{
+    SettingsTab, show_settings_window, sync_linked_layers, ui_palette_choices,
+};
 use crate::standard_view::{StandardCommand, show_standard_view};
 
 /// Top-level VibeRden desktop GUI application.
@@ -37,6 +39,7 @@ pub(crate) struct VibeRdenApp {
     emuamp_panels: EmuAmpPanelState,
     playlist_sort: PlaylistSort,
     settings_open: bool,
+    settings_tab: SettingsTab,
     fullscreen: bool,
     status_banner: Option<String>,
     diagnostics: Vec<String>,
@@ -97,6 +100,7 @@ impl VibeRdenApp {
             emuamp_panels: EmuAmpPanelState::default(),
             playlist_sort: PlaylistSort::Name,
             settings_open: false,
+            settings_tab: SettingsTab::Appearance,
             fullscreen: false,
             status_banner: load_err,
             diagnostics,
@@ -438,6 +442,7 @@ impl eframe::App for VibeRdenApp {
             }
             // Float overlay ONLY while a game is actively running; when idle it docks in Details.
             if self.settings.show_overlay && self.runner.is_running() {
+                let log_badge = self.settings.active_log_badge();
                 show_floating_overlay(
                     ctx,
                     &ov_res,
@@ -445,6 +450,7 @@ impl eframe::App for VibeRdenApp {
                     self.runner.elapsed_secs(),
                     true,
                     &telemetry,
+                    log_badge.as_deref(),
                 );
             }
         }
@@ -452,6 +458,7 @@ impl eframe::App for VibeRdenApp {
         let cfg_act = show_settings_window(
             ctx,
             &mut self.settings_open,
+            &mut self.settings_tab,
             &mut self.settings,
             &self.catalog,
             &self.diagnostics,

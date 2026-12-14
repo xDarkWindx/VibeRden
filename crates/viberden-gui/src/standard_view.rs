@@ -920,7 +920,17 @@ fn render_details_sidebar(
                 ui.separator();
                 ui.label(RichText::new("Prévia do Overlay").small().color(pal.muted));
                 ui.add_space(4.0);
-                paint_overlay_panel(ui, ov, assets, 0.0, false, &LiveTelemetry::default(), true);
+                let log_badge = settings.active_log_badge();
+                paint_overlay_panel(
+                    ui,
+                    ov,
+                    assets,
+                    0.0,
+                    false,
+                    &LiveTelemetry::default(),
+                    log_badge.as_deref(),
+                    true,
+                );
             }
         });
 }

@@ -1234,29 +1234,46 @@ impl HidServer {
         Ok(())
     }
 
-    fn handle_disconnect_npad(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_disconnect_npad(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         if !is_valid_npad_id_type(npad_id) {
             return IpcResponse::err(HID_INVALID_NPAD_ID);
         }
-        match npad_id {
+        let changed = match npad_id {
             0 => {
                 let Ok(mut guard) = self.shared.inner.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.player1_disconnected = true;
-                self.shared.bump_generation();
+                if guard.player1_disconnected {
+                    false
+                } else {
+                    guard.player1_disconnected = true;
+                    self.shared.bump_generation();
+                    true
+                }
             }
             0x20 => {
                 let Ok(mut guard) = self.shared.inner.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.handheld_disconnected = true;
-                self.shared.bump_generation();
+                if guard.handheld_disconnected {
+                    false
+                } else {
+                    guard.handheld_disconnected = true;
+                    self.shared.bump_generation();
+                    true
+                }
             }
-            _ => {}
+            _ => false,
+        };
+        if changed && let Some(ev) = self.npad_style_update_event {
+            let _ = ctx.signal_event(ev);
         }
         IpcResponse::ok()
     }
@@ -1304,7 +1321,7 @@ impl HidServer {
                 }
             }
             106 => self.handle_acquire_npad_style_update_event(ctx),
-            107 => self.handle_disconnect_npad(req),
+            107 => self.handle_disconnect_npad(ctx, req),
             108 => {
                 let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -3971,5 +3988,136 @@ mod tests {
         );
         let cfg_back_on = shared.publication_config();
         assert!(cfg_back_on.player1_fullkey_enabled && cfg_back_on.handheld_enabled);
+    }
+
+    #[test]
+    fn hid_disconnect_npad_signals_event_is_idempotent_and_cross_pairs_reconnect() {
+        use crate::services::ServiceSet;
+        use crate::svc::SvcRequest;
+
+        let (mut kernel, dummy_caller) = make_kernel(PlatformFacts::SWITCH1);
+        let caller = spawn_running_thread(&mut kernel, dummy_caller);
+        let mut router = IpcRouter::new().unwrap();
+        let set = ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]);
+        let ev_h =
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
+        let poll_ev = |k: &mut crate::svc::KernelState| {
+            k.dispatch_svc(
+                caller,
+                SvcRequest::WaitSynchronization {
+                    handles: vec![ev_h],
+                    timeout_ns: 0,
+                },
+                None,
+            )
+            .result
+        };
+        let clear_ev = |k: &mut crate::svc::KernelState| {
+            assert_eq!(
+                k.dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev_h }, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+        };
+        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
+
+        // 1. 107(0x20) disconnects handheld, bumps generation, signals event; repeated 107(0x20) is idempotent.
+        let gen0 = shared.generation();
+        let f107_hh = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0x20_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_hh
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let gen1 = shared.generation();
+        assert_eq!(gen1, gen0 + 1);
+        assert!(!shared.publication_config().handheld_enabled);
+        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
+        clear_ev(&mut kernel);
+
+        // Second 107(0x20) must NOT bump generation or re-signal event.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_hh
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(shared.generation(), gen1);
+        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
+
+        // Cross-pair: 107(0x20) -> 103 reconnects handheld.
+        let f103 = build_cmif_req(true, &[], &[], &[], &[], &[], 103, &[0_u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f103).result,
+            ResultCode::SUCCESS
+        );
+        assert!(shared.publication_config().handheld_enabled);
+
+        // 2. 107(0) disconnects player1, bumps generation, signals event; repeated 107(0) is idempotent.
+        let gen2 = shared.generation();
+        let f107_p1 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_p1
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let gen3 = shared.generation();
+        assert_eq!(gen3, gen2 + 1);
+        assert!(!shared.publication_config().player1_fullkey_enabled);
+        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
+        clear_ev(&mut kernel);
+
+        // Second 107(0) must NOT bump generation or re-signal event.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_p1
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(shared.generation(), gen3);
+        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
+
+        // Cross-pair: 107(0) -> 109 reconnects player1.
+        let mut raw_109 = Vec::new();
+        raw_109.extend_from_slice(&3_u32.to_le_bytes());
+        raw_109.extend_from_slice(&0_u32.to_le_bytes());
+        let f109 = build_cmif_req(true, &[], &[], &[], &[], &[], 109, &raw_109);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f109).result,
+            ResultCode::SUCCESS
+        );
+        assert!(shared.publication_config().player1_fullkey_enabled);
     }
 }

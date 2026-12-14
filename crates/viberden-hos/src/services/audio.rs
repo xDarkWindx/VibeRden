@@ -416,6 +416,13 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
     fn paces_buffer_release(&self) -> bool {
         false
     }
+
+    /// Drains and returns the number of previously submitted buffers that a paced sink
+    /// (`paces_buffer_release() == true`) has finished consuming and is ready to release back
+    /// to the guest. Ignored when `paces_buffer_release() == false`.
+    fn take_released_buffer_count(&self) -> usize {
+        0
+    }
 }
 
 /// Shared per-session state for `audout:u`, `audren:u`, and `audctl`.
@@ -941,6 +948,7 @@ impl ServiceHandler for AudioOutManager {
 struct QueuedAudioOutBuffer {
     client_ptr: u64,
     sample_count: u64,
+    submitted_to_sink: bool,
 }
 
 /// Horizon OS `audout:u::IAudioOut` sub-interface handler.
@@ -989,12 +997,44 @@ impl AudioOut {
             .lock()
             .ok()
             .and_then(|guard| guard.pcm_sink.clone());
-        let paced = sink.as_ref().is_some_and(|s| s.paces_buffer_release());
+        let paced = count_as_played && sink.as_ref().is_some_and(|s| s.paces_buffer_release());
+        if paced {
+            let Some(s) = &sink else {
+                return false;
+            };
+            for buf in &mut self.queued {
+                if !buf.submitted_to_sink {
+                    s.submit_pcm_metadata(
+                        self.sample_rate,
+                        self.channel_count,
+                        self.volume,
+                        buf.sample_count,
+                    );
+                    buf.submitted_to_sink = true;
+                }
+            }
+            let ready = s.take_released_buffer_count().min(self.queued.len());
+            if ready == 0 {
+                return false;
+            }
+            for _ in 0..ready {
+                if let Some(buf) = self.queued.pop_front() {
+                    self.played_samples = self.played_samples.saturating_add(buf.sample_count);
+                    self.released.push_back(buf.client_ptr);
+                }
+            }
+            if let Some(ev) = self.buffer_event {
+                let _ = ctx.signal_event(ev);
+            }
+            return true;
+        }
         let mut instant_count = 0_u64;
         while let Some(buf) = self.queued.pop_front() {
             if count_as_played {
                 self.played_samples = self.played_samples.saturating_add(buf.sample_count);
-                if let Some(s) = &sink {
+                if let Some(s) = &sink
+                    && !buf.submitted_to_sink
+                {
                     s.submit_pcm_metadata(
                         self.sample_rate,
                         self.channel_count,
@@ -1002,9 +1042,7 @@ impl AudioOut {
                         buf.sample_count,
                     );
                 }
-                if !paced {
-                    instant_count = instant_count.saturating_add(1);
-                }
+                instant_count = instant_count.saturating_add(1);
             }
             self.released.push_back(buf.client_ptr);
         }
@@ -1046,6 +1084,7 @@ impl AudioOut {
         self.queued.push_back(QueuedAudioOutBuffer {
             client_ptr,
             sample_count,
+            submitted_to_sink: false,
         });
         if self.started {
             let _ = self.drain_queued_to_released(ctx, true);
@@ -1075,7 +1114,15 @@ impl AudioOut {
         }
     }
 
-    fn handle_get_released_buffers(&mut self, req: &IpcRequest<'_>, auto: bool) -> IpcResponse {
+    fn handle_get_released_buffers(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        auto: bool,
+    ) -> IpcResponse {
+        if self.started {
+            let _ = self.drain_queued_to_released(ctx, true);
+        }
         let Some(slot) = select_out_buffer(req, 0, auto) else {
             return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
         };
@@ -1138,7 +1185,7 @@ impl ServiceHandler for AudioOut {
             }
             3 => self.handle_append_buffer(ctx, req, false),
             4 => self.handle_register_buffer_event(ctx),
-            5 => self.handle_get_released_buffers(req, false),
+            5 => self.handle_get_released_buffers(ctx, req, false),
             6 => {
                 let Ok(ptr) = read_u64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1148,7 +1195,7 @@ impl ServiceHandler for AudioOut {
                 IpcResponse::ok_raw(vec![u8::from(found)])
             }
             7 => self.handle_append_buffer(ctx, req, true),
-            8 => self.handle_get_released_buffers(req, true),
+            8 => self.handle_get_released_buffers(ctx, req, true),
             9 => {
                 // GetAudioOutBufferCount returns queued buffers only (excluding released).
                 let count = u32::try_from(self.queued.len()).unwrap_or(u32::MAX);
@@ -3112,6 +3159,7 @@ mod tests {
                 ao.queued.push_back(QueuedAudioOutBuffer {
                     client_ptr: 0xCAFE_BABE,
                     sample_count: 512,
+                    submitted_to_sink: false,
                 });
                 Box::new(ao)
             })
@@ -3229,6 +3277,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct PacedMockSink {
         submitted: Mutex<Vec<u64>>,
+        ready_to_release: std::sync::atomic::AtomicUsize,
     }
 
     impl AudioPcmSink for PacedMockSink {
@@ -3244,6 +3293,11 @@ mod tests {
 
         fn paces_buffer_release(&self) -> bool {
             true
+        }
+
+        fn take_released_buffer_count(&self) -> usize {
+            self.ready_to_release
+                .swap(0, std::sync::atomic::Ordering::AcqRel)
         }
     }
 
@@ -3350,14 +3404,44 @@ mod tests {
         );
         assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 3);
         assert_eq!(non_pacing.submitted.lock().unwrap().as_slice(), &[120]);
+        assert_eq!(non_pacing.take_released_buffer_count(), 0);
+    }
 
-        // Paced sink (paces_buffer_release() == true) suppresses instant release increment while
-        // still receiving PCM metadata.
+    #[test]
+    fn audout_paced_sink_holds_buffers_until_explicit_consumption() {
+        let mut env = Env::new();
+        let mgr = env.open("audout:u");
+        let mut open_raw = Vec::new();
+        open_raw.extend_from_slice(&48_000_u32.to_le_bytes());
+        open_raw.extend_from_slice(&2_u16.to_le_bytes());
+        open_raw.extend_from_slice(&0_u16.to_le_bytes());
+        let b_name = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x100,
+            flags: 0,
+        };
+        let open_r = env.call_bufs(mgr, 1, &open_raw, &[], &[], &[b_name], &[]);
+        let out_sess = resolve_move_session(&env.kernel, open_r.move_handles[0]);
+        let mut pcm_desc = [0_u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        pcm_desc[0x18..0x20].copy_from_slice(&480_u64.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &pcm_desc);
+        let a_desc = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            flags: 0,
+        };
+        let b_rel = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 64,
+            flags: 0,
+        };
+
         let pacing = Arc::new(PacedMockSink::default());
         env.state
             .lock()
             .unwrap()
             .set_pcm_sink(Arc::clone(&pacing) as Arc<dyn AudioPcmSink>);
+        assert_eq!(env.call(out_sess, 1, &[]).result, ResultCode::SUCCESS);
         assert_eq!(
             env.call_bufs(
                 out_sess,
@@ -3371,7 +3455,40 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
-        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 3);
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 0);
         assert_eq!(pacing.submitted.lock().unwrap().as_slice(), &[120]);
+        // Without explicit sink consumption, buffer stays queued and is NOT released.
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            1
+        );
+        let rel0 = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(rel0.result, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(rel0.raw_out[..4].try_into().unwrap()), 0);
+        assert_eq!(pacing.submitted.lock().unwrap().as_slice(), &[120]);
+        assert_eq!(
+            u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
+            0
+        );
+
+        // Explicit sink consumption releases exactly 1 buffer and advances played_samples.
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let rel1 = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(rel1.result, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(rel1.raw_out[..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+            0x5555
+        );
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
+            120
+        );
     }
 }

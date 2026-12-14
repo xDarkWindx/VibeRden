@@ -431,7 +431,10 @@ impl BsdService {
         ) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        if nfds < 0 {
+        let Ok(nfds_usize) = usize::try_from(nfds) else {
+            return bsd_ret_errno(-1, BsdErrno::Inval);
+        };
+        if nfds_usize > MAX_BSD_FDS {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
         let is_infinite_timeout = timeout_is_null != 0;
@@ -2030,5 +2033,43 @@ mod tests {
         let after = mem.read_raw(BUF_B0_VA, 32);
         assert_eq!(&after[..16], &[0_u8; 16]);
         assert_eq!(&after[16..], &[0xAA_u8; 16]);
+
+        // 3. nfds == MAX_BSD_FDS (128) succeeds; nfds > MAX_BSD_FDS (129) with a 128 B fd_set
+        //    buffer and negative nfds both return EINVAL (#216 D-W21-2).
+        let make_sel_raw = |nfds: i32| {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&nfds.to_le_bytes());
+            raw.extend_from_slice(&0_u32.to_le_bytes());
+            raw.extend_from_slice(&0_i64.to_le_bytes());
+            raw.extend_from_slice(&0_i64.to_le_bytes());
+            raw.push(0_u8);
+            raw
+        };
+        for (nfds, expected_ret, expected_errno, expect_out_bufs) in [
+            (128_i32, 0_i32, BsdErrno::Success as u32, 1usize),
+            (129_i32, -1_i32, BsdErrno::Inval as u32, 0usize),
+            (-1_i32, -1_i32, BsdErrno::Inval as u32, 0usize),
+        ] {
+            let sel_raw = make_sel_raw(nfds);
+            let req = IpcRequest {
+                is_tipc: false,
+                cmd_id: 5,
+                raw_in: &sel_raw,
+                buffers_a: &[],
+                buffer_b_lens: &[128],
+                buffers_x: &[],
+                buffer_c_lens: &[],
+                copy_handles: &[],
+                move_handles: &[],
+                caller_pid: None,
+                domain_in_objects: &[],
+            };
+            let resp = bsd_u.handle_select(&req);
+            assert_eq!(
+                parse_ret_errno(&resp.raw_out),
+                (expected_ret, expected_errno)
+            );
+            assert_eq!(resp.out_buffers_b.len(), expect_out_bufs);
+        }
     }
 }

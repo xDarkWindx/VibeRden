@@ -271,6 +271,12 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 - **Onde ler os resultados:** linhas JSONL (`{"type":"note",...}`,
   `{"type":"case","suite":...,"result":"pass"|"fail",...}`) emitidas via `svcOutputDebugString`
   (no `--log-file` e no resumo `debug[N]:` do CLI) e artefatos em `<sd_dir>\amberlith\runs\<hash>\`.
+- **Retomada via *journal* e `skip=reference`:** quando o `VibeRden` (fail-closed) rejeita um
+  recurso ainda não implementado, o `amberlith` encerra com `svcBreak` e grava o progresso no
+  *journal* dentro de `<sd_dir>\amberlith\`; relançar apontando para o **mesmo `--sd-dir`** pula
+  automaticamente o caso que falhou e retoma a partir da suíte seguinte (`clear` → `format` →
+  `raster` → `intmath` → `blend` → `depth` → `fixed`). Para pular o rasterizador de referência em
+  CPU ao iterar só em GPU, acrescente `skip=reference` ao arquivo `mode`.
 
 ### 8.2 Como rodar o `nxdiag` (`nxdiag.nro`)
 

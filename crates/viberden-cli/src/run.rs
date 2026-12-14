@@ -2410,6 +2410,106 @@ fn sync_verify_dual_hid_for_observer<E: std::fmt::Display>(
     )
 }
 
+const fn should_override_with_hid_sync_error(hid_sync_error: Option<&str>) -> bool {
+    hid_sync_error.is_some()
+}
+
+fn finalize_observer_hid_sync<T>(
+    run_result: Result<T, String>,
+    hid_sync_error: Option<String>,
+) -> Result<T, String> {
+    if should_override_with_hid_sync_error(hid_sync_error.as_deref()) {
+        return Err(hid_sync_error.unwrap_or_default());
+    }
+    run_result
+}
+
+fn poll_live_input_for_observer(
+    input_arc: &Arc<Mutex<LiveInputHub>>,
+    hid_sync_error: &mut Option<String>,
+    on_live_hub: impl FnOnce(&mut LiveInputHub),
+) -> bool {
+    if let Ok(mut hub) = input_arc.lock() {
+        on_live_hub(&mut hub);
+        false
+    } else {
+        *hid_sync_error = Some(String::from("live input hub mutex poisoned"));
+        true
+    }
+}
+
+fn run_single_cpu_with_hid_sync<'a, C, E: std::fmt::Display>(
+    machine: &mut GuestMachine<
+        C,
+        HostRunnerEnv<'a>,
+        HostMappingPublisher<'a>,
+        viberden_hos::IpcRouter,
+    >,
+    max_steps: u64,
+    hid_state: &viberden_hos::HidSharedState,
+    live_input: Option<&Arc<Mutex<LiveInputHub>>>,
+    mut on_live_hub: impl FnMut(&mut LiveInputHub),
+    mut write_standalone_shm: impl FnMut(&[u8]) -> Result<(), E>,
+    mut on_progress: impl FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
+) -> Result<RunReport, String>
+where
+    C: CpuCore<HostRunnerEnv<'a>>,
+{
+    let mut standalone_hid = live_input.is_none().then(HidShmPublisher::new);
+    let mut hid_sync_error: Option<String> = None;
+    let run_res = machine
+        .run_until_stop_with_observer(max_steps, |progress| {
+            if let Some(input_arc) = live_input {
+                if poll_live_input_for_observer(input_arc, &mut hid_sync_error, &mut on_live_hub) {
+                    return true;
+                }
+            } else if let Some(standalone) = standalone_hid.as_mut()
+                && sync_standalone_hid_for_observer(
+                    standalone,
+                    hid_state,
+                    &mut hid_sync_error,
+                    |buf| write_standalone_shm(buf),
+                    |err| format!("failed to publish HID shared memory: {err}"),
+                )
+            {
+                return true;
+            }
+            on_progress(progress)
+        })
+        .map_err(|err| format!("guest execution failed: {err}"));
+    finalize_observer_hid_sync(run_res, hid_sync_error)
+}
+
+#[cfg(any(test, feature = "dynarmic"))]
+fn run_verify_with_hid_sync<'h, R, C, E: std::fmt::Display>(
+    session: &mut VerifySession<'h, R, C>,
+    max_steps: u64,
+    hid_state: &viberden_hos::HidSharedState,
+    mut write_a: impl FnMut(&[u8]) -> Result<(), E>,
+    mut write_b: impl FnMut(&[u8]) -> Result<(), E>,
+    mut on_progress: impl FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
+) -> Result<VerifyOutcome, String>
+where
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+{
+    let mut standalone_hid = HidShmPublisher::new();
+    let mut hid_sync_error: Option<String> = None;
+    let run_res = session.run_until_stop_with_observer(max_steps, |progress| {
+        if sync_verify_dual_hid_for_observer(
+            &mut standalone_hid,
+            hid_state,
+            &mut hid_sync_error,
+            |buf| write_a(buf),
+            |buf| write_b(buf),
+        ) {
+            return true;
+        }
+        on_progress(progress)
+    });
+    finalize_observer_hid_sync(run_res, hid_sync_error)
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 struct LiveInputHub {
@@ -2761,43 +2861,28 @@ where
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
-        let mut standalone_hid = opts.live_input.is_none().then(HidShmPublisher::new);
-        let mut hid_sync_error: Option<String> = None;
-        let report = machine
-            .run_until_stop_with_observer(max_steps, |progress| {
-                if let Some(input_arc) = opts.live_input.as_ref() {
-                    if let Ok(mut hub) = input_arc.lock() {
-                        hub.poll_and_apply(
-                            host.as_ref(),
-                            hid_shmem_paddr,
-                            Some(hid_state.as_ref()),
-                        );
-                        if let Some(reason) = hub.take_unlogged_disconnect_reason()
-                            && let Some(log_arc) = opts.session_log.as_ref()
-                            && let Ok(mut writer) = log_arc.lock()
-                            && let Err(err) = writer.emit_stats_line(
-                                viberden_policy::LogGroup::Gpu,
-                                viberden_policy::StatsLevel::Basic,
-                                false,
-                                &format!("frame_stream_warning: disconnected ({reason})"),
-                            )
-                        {
-                            writer.record_deferred_error(err);
-                        }
-                    }
-                } else if let Some(standalone) = standalone_hid.as_mut()
-                    && sync_standalone_hid_for_observer(
-                        standalone,
-                        hid_state.as_ref(),
-                        &mut hid_sync_error,
-                        |buf| {
-                            host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))
-                        },
-                        |err| format!("failed to publish HID shared memory: {err}"),
+        run_single_cpu_with_hid_sync(
+            &mut machine,
+            max_steps,
+            hid_state.as_ref(),
+            opts.live_input.as_ref(),
+            |hub| {
+                hub.poll_and_apply(host.as_ref(), hid_shmem_paddr, Some(hid_state.as_ref()));
+                if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                    && let Some(log_arc) = opts.session_log.as_ref()
+                    && let Ok(mut writer) = log_arc.lock()
+                    && let Err(err) = writer.emit_stats_line(
+                        viberden_policy::LogGroup::Gpu,
+                        viberden_policy::StatsLevel::Basic,
+                        false,
+                        &format!("frame_stream_warning: disconnected ({reason})"),
                     )
                 {
-                    return true;
+                    writer.record_deferred_error(err);
                 }
+            },
+            |buf| host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+            |progress| {
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
                 }
@@ -2808,12 +2893,8 @@ where
                 } else {
                     false
                 }
-            })
-            .map_err(|err| format!("guest execution failed: {err}"))?;
-        if let Some(err) = hid_sync_error {
-            return Err(err);
-        }
-        report
+            },
+        )?
     };
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
@@ -3954,34 +4035,27 @@ where
         .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
     let hid_shmem_paddr = booted.hid_shmem_paddr;
     let hid_state = booted.service_set.hid_state();
-    let mut standalone_hid = HidShmPublisher::new();
-    let mut hid_sync_error: Option<String> = None;
-    let outcome = session.run_until_stop_with_observer(max_steps, |progress| {
-        if sync_verify_dual_hid_for_observer(
-            &mut standalone_hid,
-            hid_state.as_ref(),
-            &mut hid_sync_error,
-            |buf| host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
-            |buf| host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
-        ) {
-            return true;
-        }
-        if progress.total_steps.is_multiple_of(256)
-            && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
-        {
-            let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
-        }
-        if let Some((live, quit)) = opts.control {
-            live.steps.store(progress.total_steps, Ordering::Relaxed);
-            live.set_svc_breaks(progress.svc_breaks);
-            quit.load(Ordering::Acquire)
-        } else {
-            false
-        }
-    })?;
-    if let Some(err) = hid_sync_error {
-        return Err(err);
-    }
+    let outcome = run_verify_with_hid_sync(
+        &mut session,
+        max_steps,
+        hid_state.as_ref(),
+        |buf| host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+        |buf| host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+        |progress| {
+            if progress.total_steps.is_multiple_of(256)
+                && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
+            {
+                let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+            }
+            if let Some((live, quit)) = opts.control {
+                live.steps.store(progress.total_steps, Ordering::Relaxed);
+                live.set_svc_breaks(progress.svc_breaks);
+                quit.load(Ordering::Acquire)
+            } else {
+                false
+            }
+        },
+    )?;
     if let Some((live, _)) = opts.control {
         match &outcome {
             VerifyOutcome::Matched(report) => {
@@ -15774,25 +15848,26 @@ mod tests {
         teardown_host_memory(&host).unwrap();
     }
 
-    #[test]
-    fn single_cpu_observer_halts_and_propagates_err_on_hid_shm_write_failure() {
+    fn build_single_cpu_machine_with_dirty_hid<'a>(
+        host: &'a super::CliHostMemory,
+        nro_bytes: &[u8],
+    ) -> (
+        super::GuestMachine<
+            InterpA64,
+            super::HostRunnerEnv<'a>,
+            HostMappingPublisher<'a>,
+            viberden_hos::IpcRouter,
+        >,
+        std::sync::Arc<viberden_hos::HidSharedState>,
+        viberden_types::GuestPAddr,
+    ) {
         use std::cell::RefCell;
         use std::rc::Rc;
         use viberden_hos::ipc::IpcBridge as _;
 
-        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
-            text_insns: &[0xD503_201F, 0xD65F_03C0],
-            rodata: &[],
-            data: &[],
-            bss_size: 0,
-            build_id: [0xA1; 0x20],
-            include_mod0: true,
-        })
-        .unwrap();
-        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
-        let mut pub_gm = HostMappingPublisher::new(host.as_ref());
+        let mut pub_gm = HostMappingPublisher::new(host);
         let mut booted = boot_nro_guest(
-            &nro_bytes,
+            nro_bytes,
             Platform::Switch1,
             DramLayout::Gb4,
             TEST_DRAM_BYTES,
@@ -15804,13 +15879,14 @@ mod tests {
         let hid_obj = booted.kernel.create_ipc_session("hid").unwrap();
         booted.ipc.attach_port_session(hid_obj, "hid").unwrap();
         let hid_state = booted.service_set.hid_state();
+        let hid_paddr = booted.hid_shmem_paddr;
         assert_eq!(
-            send_hid_ipc_cmd(&host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
+            send_hid_ipc_cmd(host, &mut booted, hid_obj, 100, &1_u32.to_le_bytes(), None),
             viberden_hos::ResultCode::SUCCESS
         );
         assert_eq!(
             send_hid_ipc_cmd(
-                &host,
+                host,
                 &mut booted,
                 hid_obj,
                 102,
@@ -15819,11 +15895,10 @@ mod tests {
             ),
             viberden_hos::ResultCode::SUCCESS
         );
-
         let facts = booted.kernel.platform();
         let wle = Rc::new(RefCell::new(None));
-        let env = super::HostRunnerEnv::new(&host, facts.cntfrq_hz, wle).unwrap();
-        let mut machine = super::GuestMachine::new(
+        let env = super::HostRunnerEnv::new(host, facts.cntfrq_hz, wle).unwrap();
+        let machine = super::GuestMachine::new(
             InterpA64::new(),
             env,
             pub_gm,
@@ -15835,35 +15910,152 @@ mod tests {
             super::RunnerConfig::default(),
         )
         .unwrap();
+        (machine, hid_state, hid_paddr)
+    }
 
-        let mut standalone_hid = super::HidShmPublisher::new();
-        let mut hid_sync_error: Option<String> = None;
-        let report = machine
-            .run_until_stop_with_observer(16, |_progress| {
-                super::sync_standalone_hid_for_observer(
-                    &mut standalone_hid,
-                    hid_state.as_ref(),
-                    &mut hid_sync_error,
-                    |_| Err("injected single-cpu SHM fault"),
-                    |err| format!("failed to publish HID shared memory: {err}"),
-                )
-            })
+    fn dummy_live_input_hub() -> super::LiveInputHub {
+        super::LiveInputHub {
+            gamepad: crate::gamepad::GamepadSelection::Off,
+            layout: crate::gamepad::GamepadLayout::Nintendo,
+            xinput: None,
+            frame_client: None,
+            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            publisher: super::HidShmPublisher::new(),
+            active_sources: super::ActiveHidSources::default(),
+            frame_decode_errors: 0,
+            disconnect_logged: false,
+        }
+    }
+
+    #[test]
+    fn single_cpu_observer_halts_and_propagates_err_on_hid_shm_write_failure() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD503_201F, 0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA1; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        // Case 1: standalone first-write failure -> production helper returns Err, 0 steps executed.
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let (mut machine, hid_state, _) =
+                build_single_cpu_machine_with_dirty_hid(&host, &nro_bytes);
+            let mut observed_steps = 0_u64;
+            let mut progress_calls = 0_u32;
+            let err = super::run_single_cpu_with_hid_sync(
+                &mut machine,
+                16,
+                hid_state.as_ref(),
+                None,
+                |_| panic!("standalone path must not invoke on_live_hub"),
+                |_| Err("injected single-cpu SHM fault"),
+                |progress| {
+                    progress_calls += 1;
+                    observed_steps = progress.total_steps;
+                    false
+                },
+            )
+            .unwrap_err();
+            assert_eq!(progress_calls, 0);
+            assert_eq!(observed_steps, 0);
+            assert!(
+                err.contains("failed to publish HID shared memory"),
+                "err={err}"
+            );
+            assert!(err.contains("injected single-cpu SHM fault"), "err={err}");
+        }
+        teardown_host_memory(&host).unwrap();
+
+        // Case 2: standalone happy path -> Ok(report) with total_steps > 0 and Fullkey-only SHM.
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let (mut machine, hid_state, hid_paddr) =
+                build_single_cpu_machine_with_dirty_hid(&host, &nro_bytes);
+            let mut progress_calls = 0_u32;
+            let report = super::run_single_cpu_with_hid_sync(
+                &mut machine,
+                16,
+                hid_state.as_ref(),
+                None,
+                |_| panic!("standalone path must not invoke on_live_hub"),
+                |buf| host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0)),
+                |_| {
+                    progress_calls += 1;
+                    false
+                },
+            )
             .unwrap();
-        assert_eq!(report.total_steps, 0);
-        assert_eq!(report.stop_reason, viberden_hos::StopReason::QuitRequested);
-        assert_eq!(standalone_hid.shm_write_errors(), 1);
-        assert_eq!(standalone_hid.applied_generation(), 0);
-        let outcome: Result<(), String> = match hid_sync_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        };
-        let err = outcome.unwrap_err();
-        assert!(
-            err.contains("failed to publish HID shared memory"),
-            "err={err}"
-        );
-        assert!(err.contains("injected single-cpu SHM fault"), "err={err}");
-        drop(machine);
+            assert!(report.total_steps > 0);
+            assert!(progress_calls > 0);
+            let mut rb = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+            host.read_physical_bytes(hid_paddr, &mut rb).unwrap();
+            let hh = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+            assert_eq!(read_hid_entry_style_and_latest_state(&rb, hh, 1), (0, 0, 0));
+        }
+        teardown_host_memory(&host).unwrap();
+
+        // Case 3: poisoned live_input mutex -> production helper halts & returns Err, 0 steps.
+        let poisoned = std::sync::Arc::new(std::sync::Mutex::new(dummy_live_input_hub()));
+        let poison_clone = std::sync::Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_clone.lock().unwrap();
+            panic!("intentional poison for single_cpu_observer test");
+        })
+        .join();
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let (mut machine, hid_state, _) =
+                build_single_cpu_machine_with_dirty_hid(&host, &nro_bytes);
+            let mut observed_steps = 0_u64;
+            let mut progress_calls = 0_u32;
+            let err = super::run_single_cpu_with_hid_sync(
+                &mut machine,
+                16,
+                hid_state.as_ref(),
+                Some(&poisoned),
+                |_| panic!("poisoned lock must not invoke on_live_hub"),
+                |_| Ok::<(), &str>(()),
+                |progress| {
+                    progress_calls += 1;
+                    observed_steps = progress.total_steps;
+                    false
+                },
+            )
+            .unwrap_err();
+            assert_eq!(progress_calls, 0);
+            assert_eq!(observed_steps, 0);
+            assert!(err.contains("live input hub mutex poisoned"), "err={err}");
+        }
+        teardown_host_memory(&host).unwrap();
+
+        // Case 4: healthy live_input mutex -> invokes on_live_hub and runs normally.
+        let healthy = std::sync::Arc::new(std::sync::Mutex::new(dummy_live_input_hub()));
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let (mut machine, hid_state, _) =
+                build_single_cpu_machine_with_dirty_hid(&host, &nro_bytes);
+            let mut live_calls = 0_u32;
+            let report = super::run_single_cpu_with_hid_sync(
+                &mut machine,
+                16,
+                hid_state.as_ref(),
+                Some(&healthy),
+                |_| {
+                    live_calls += 1;
+                },
+                |_| -> Result<(), &str> {
+                    panic!("live_input path must not invoke standalone writer")
+                },
+                |_| false,
+            )
+            .unwrap();
+            assert!(live_calls > 0);
+            assert!(report.total_steps > 0);
+        }
         teardown_host_memory(&host).unwrap();
     }
 
@@ -15971,7 +16163,7 @@ mod tests {
         })
         .unwrap();
 
-        // Case 1: host_a succeeds, host_b fails -> halts at 0 steps, propagates host_b error.
+        // Case 1: host_a succeeds, host_b fails -> production helper returns Err, 0 steps executed.
         let (host_a, host_b) = (
             create_host_memory(TEST_DRAM_BYTES).unwrap(),
             create_host_memory(TEST_DRAM_BYTES).unwrap(),
@@ -15979,34 +16171,30 @@ mod tests {
         {
             let (mut session, hid_state, hid_paddr) =
                 build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
-            let mut standalone_hid = super::HidShmPublisher::new();
-            let mut hid_sync_error: Option<String> = None;
             let mut host_a_writes = 0_u32;
-            let outcome = session
-                .run_until_stop_with_observer(16, |_| {
-                    super::sync_verify_dual_hid_for_observer(
-                        &mut standalone_hid,
-                        hid_state.as_ref(),
-                        &mut hid_sync_error,
-                        |buf| {
-                            host_a_writes += 1;
-                            host_a
-                                .write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
-                                .map_err(|e| e.to_string())
-                        },
-                        |_| Err(String::from("injected host_b fault")),
-                    )
-                })
-                .unwrap();
-            let super::VerifyOutcome::Matched(rep) = outcome else {
-                panic!("expected observer halt before any step");
-            };
+            let mut observed_steps = 0_u64;
+            let mut progress_calls = 0_u32;
+            let err = super::run_verify_with_hid_sync(
+                &mut session,
+                16,
+                hid_state.as_ref(),
+                |buf| {
+                    host_a_writes += 1;
+                    host_a
+                        .write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
+                        .map_err(|e| e.to_string())
+                },
+                |_| Err(String::from("injected host_b fault")),
+                |progress| {
+                    progress_calls += 1;
+                    observed_steps = progress.total_steps;
+                    false
+                },
+            )
+            .unwrap_err();
             assert_eq!(host_a_writes, 1);
-            assert_eq!(rep.total_steps, 0);
-            assert_eq!(rep.stop_reason, viberden_hos::StopReason::QuitRequested);
-            assert_eq!(standalone_hid.shm_write_errors(), 1);
-            assert_eq!(standalone_hid.applied_generation(), 0);
-            let err = hid_sync_error.expect("host_b failure must set hid_sync_error");
+            assert_eq!(progress_calls, 0);
+            assert_eq!(observed_steps, 0);
             assert!(
                 err.contains(
                     "failed to publish HID shared memory to verify host_b after host_a write succeeded"
@@ -16017,7 +16205,7 @@ mod tests {
         teardown_host_memory(&host_a).unwrap();
         teardown_host_memory(&host_b).unwrap();
 
-        // Case 2: host_a fails -> host_b not called, halts at 0 steps, propagates host_a error.
+        // Case 2: host_a fails -> host_b not called, production helper returns Err, 0 steps.
         {
             let (host_a, host_b) = (
                 create_host_memory(TEST_DRAM_BYTES).unwrap(),
@@ -16026,31 +16214,28 @@ mod tests {
             {
                 let (mut session, hid_state, _) =
                     build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
-                let mut standalone_hid = super::HidShmPublisher::new();
-                let mut hid_sync_error: Option<String> = None;
                 let mut host_b_called = false;
-                let outcome = session
-                    .run_until_stop_with_observer(16, |_| {
-                        super::sync_verify_dual_hid_for_observer(
-                            &mut standalone_hid,
-                            hid_state.as_ref(),
-                            &mut hid_sync_error,
-                            |_| Err("injected host_a fault"),
-                            |_| {
-                                host_b_called = true;
-                                Ok(())
-                            },
-                        )
-                    })
-                    .unwrap();
-                let super::VerifyOutcome::Matched(rep) = outcome else {
-                    panic!("expected observer halt");
-                };
+                let mut observed_steps = 0_u64;
+                let mut progress_calls = 0_u32;
+                let err = super::run_verify_with_hid_sync(
+                    &mut session,
+                    16,
+                    hid_state.as_ref(),
+                    |_| Err("injected host_a fault"),
+                    |_| {
+                        host_b_called = true;
+                        Ok(())
+                    },
+                    |progress| {
+                        progress_calls += 1;
+                        observed_steps = progress.total_steps;
+                        false
+                    },
+                )
+                .unwrap_err();
                 assert!(!host_b_called);
-                assert_eq!(rep.total_steps, 0);
-                assert_eq!(standalone_hid.shm_write_errors(), 1);
-                assert_eq!(standalone_hid.applied_generation(), 0);
-                let err = hid_sync_error.expect("host_a failure must set hid_sync_error");
+                assert_eq!(progress_calls, 0);
+                assert_eq!(observed_steps, 0);
                 assert!(
                     err.contains("failed to publish HID shared memory to verify host_a"),
                     "err={err}"
@@ -16060,7 +16245,7 @@ mod tests {
             teardown_host_memory(&host_b).unwrap();
         }
 
-        // Case 3: happy path -> both succeed, steps execute normally, both hosts see Fullkey-only.
+        // Case 3: happy path -> production helper returns Ok(Matched), both hosts see Fullkey-only.
         {
             let (host_a, host_b) = (
                 create_host_memory(TEST_DRAM_BYTES).unwrap(),
@@ -16069,29 +16254,24 @@ mod tests {
             {
                 let (mut session, hid_state, hid_paddr) =
                     build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
-                let mut standalone_hid = super::HidShmPublisher::new();
-                let mut hid_sync_error: Option<String> = None;
-                let outcome = session
-                    .run_until_stop_with_observer(16, |_| {
-                        super::sync_verify_dual_hid_for_observer(
-                            &mut standalone_hid,
-                            hid_state.as_ref(),
-                            &mut hid_sync_error,
-                            |buf| {
-                                host_a.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
-                            },
-                            |buf| {
-                                host_b.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0))
-                            },
-                        )
-                    })
-                    .unwrap();
-                assert!(hid_sync_error.is_none());
+                let mut progress_calls = 0_u32;
+                let outcome = super::run_verify_with_hid_sync(
+                    &mut session,
+                    16,
+                    hid_state.as_ref(),
+                    |buf| host_a.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0)),
+                    |buf| host_b.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0)),
+                    |_| {
+                        progress_calls += 1;
+                        false
+                    },
+                )
+                .unwrap();
                 let super::VerifyOutcome::Matched(rep) = outcome else {
                     panic!("expected matched verify outcome");
                 };
                 assert!(rep.total_steps > 0);
-                assert_eq!(standalone_hid.applied_generation(), hid_state.generation());
+                assert!(progress_calls > 0);
                 let mut rb_a = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
                 let mut rb_b = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
                 host_a.read_physical_bytes(hid_paddr, &mut rb_a).unwrap();

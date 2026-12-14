@@ -101,7 +101,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             if (ordered) code.mfence();
             if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig>) {
                 if (ordered) {
-                    Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks).EmitCall(code);
+                    Devirtualize<&Axx::UserCallbacks::MemoryReadOrdered>(conf.callbacks).EmitCall(code);
                 } else {
                     Devirtualize<callback>(conf.callbacks).EmitCall(code);
                 }
@@ -200,7 +200,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             code.mov(code.ABI_PARAM4.cvt32(), bitsize / CHAR_BIT);
             if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig>) {
                 if (ordered) {
-                    Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks).EmitCall(code);
+                    Devirtualize<&Axx::UserCallbacks::MemoryWriteOrdered>(conf.callbacks).EmitCall(code);
                 } else {
                     Devirtualize<callback>(conf.callbacks).EmitCall(code);
                 }

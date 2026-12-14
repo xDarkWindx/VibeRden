@@ -87,11 +87,30 @@ struct UserCallbacks : public TranslateCallbacks {
     // Writes through these callbacks may not be aligned.
     virtual void MemoryWrite(VAddr vaddr, std::uint64_t value, std::size_t size) = 0;
 
+    // Ordered loads/stores (LDA/STL): default to standard MemoryRead/MemoryWrite.
+    virtual std::uint64_t MemoryReadOrdered(VAddr vaddr, std::size_t size) { return MemoryRead(vaddr, size); }
+    virtual void MemoryWriteOrdered(VAddr vaddr, std::uint64_t value, std::size_t size) { MemoryWrite(vaddr, value, size); }
+
     // Writes through these callbacks may not be aligned.
     virtual bool MemoryWriteExclusive8(VAddr /*vaddr*/, std::uint8_t /*value*/, std::uint8_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive16(VAddr /*vaddr*/, std::uint16_t /*value*/, std::uint16_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive32(VAddr /*vaddr*/, std::uint32_t /*value*/, std::uint32_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
+
+    // Lock-free exclusive callbacks delegating directly to the host exclusive monitor.
+    virtual std::uint8_t MemoryReadExclusive8(VAddr vaddr) { return static_cast<std::uint8_t>(MemoryRead(vaddr, 1)); }
+    virtual std::uint16_t MemoryReadExclusive16(VAddr vaddr) { return static_cast<std::uint16_t>(MemoryRead(vaddr, 2)); }
+    virtual std::uint32_t MemoryReadExclusive32(VAddr vaddr) { return static_cast<std::uint32_t>(MemoryRead(vaddr, 4)); }
+    virtual std::uint64_t MemoryReadExclusive64(VAddr vaddr) { return MemoryRead(vaddr, 8); }
+    virtual std::array<std::uint64_t, 2> MemoryReadExclusive128(VAddr /*vaddr*/) { return {}; }
+
+    virtual bool MemoryWriteExclusiveDirect8(VAddr vaddr, std::uint8_t value) { return MemoryWriteExclusive8(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect16(VAddr vaddr, std::uint16_t value) { return MemoryWriteExclusive16(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect32(VAddr vaddr, std::uint32_t value) { return MemoryWriteExclusive32(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect64(VAddr vaddr, std::uint64_t value) { return MemoryWriteExclusive64(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect128(VAddr /*vaddr*/, std::array<std::uint64_t, 2> /*value*/) { return false; }
+
+    virtual void MemoryClearExclusive() {}
 
     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
     // return the same value at any point in time for this vaddr. The JIT may use this information

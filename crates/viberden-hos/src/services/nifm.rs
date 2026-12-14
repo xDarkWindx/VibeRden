@@ -336,6 +336,7 @@ pub struct NifmRequest {
     requirement_preset: u32,
     confirmation_option: u8,
     event1: Option<KernelObjectHandle>,
+    event1_pending_signal: bool,
     event2: Option<KernelObjectHandle>,
 }
 
@@ -349,7 +350,20 @@ impl NifmRequest {
             requirement_preset: 0,
             confirmation_option: 0,
             event1: None,
+            event1_pending_signal: false,
             event2: None,
+        }
+    }
+
+    /// Updates the request state and signals `event1` (or latches a pending signal if `event1`
+    /// has not been lazily created yet via `GetSystemEventReadableHandles`).
+    fn update_state(&mut self, ctx: &mut IpcContext<'_>, new_state: NifmRequestState) {
+        self.state = new_state;
+        if let Some(ev1) = self.event1 {
+            let _ = ctx.signal_event(ev1);
+            self.event1_pending_signal = false;
+        } else {
+            self.event1_pending_signal = true;
         }
     }
 
@@ -357,9 +371,11 @@ impl NifmRequest {
         let h1 = if let Some(h) = self.event1 {
             h
         } else {
-            match ctx.create_owned_event(false) {
+            let initial_signal = self.event1_pending_signal;
+            match ctx.create_owned_event(initial_signal) {
                 Ok(h) => {
                     self.event1 = Some(h);
+                    self.event1_pending_signal = false;
                     h
                 }
                 Err(rc) => return IpcResponse::err(rc),
@@ -406,12 +422,14 @@ impl ServiceHandler for NifmRequest {
             1 => IpcResponse::err(NIFM_NO_INTERNET_CONNECTION),
             2 => self.handle_get_events(ctx),
             3 => {
-                self.state = NifmRequestState::NotSubmitted;
+                if self.state != NifmRequestState::NotSubmitted {
+                    self.update_state(ctx, NifmRequestState::NotSubmitted);
+                }
                 IpcResponse::ok()
             }
             4 => {
                 if self.state == NifmRequestState::NotSubmitted {
-                    self.state = NifmRequestState::OnHold;
+                    self.update_state(ctx, NifmRequestState::OnHold);
                 }
                 IpcResponse::ok()
             }
@@ -456,13 +474,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use viberden_hw_spec::PlatformFacts;
+    use viberden_types::GuestVAddr;
 
     use super::*;
     use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::scheduler::ThreadCreateParams;
     use crate::services::test_harness::{
         MockGuestMem, build_cmif_req, make_kernel, open_direct_session, resolve_move_session,
         send_cmif,
     };
+    use crate::svc::{KernelState, SvcPayload, SvcRequest};
 
     fn empty_unpadded_cmif(cmd_id: u32) -> [u8; 256] {
         let mut buf = [0_u8; 256];
@@ -862,6 +883,368 @@ mod tests {
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
+        router.reclaim_session(&mut kernel, req_sess);
+    }
+
+    fn open_nifm_request() -> (
+        KernelState,
+        KernelObjectHandle,
+        IpcRouter,
+        KernelObjectHandle,
+    ) {
+        let (mut kernel, dummy_caller) = make_kernel(PlatformFacts::SWITCH1);
+        let thread_resp = kernel.dispatch_svc(
+            dummy_caller,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: GuestVAddr::new(0x0008_0000_0000),
+                arg: 0,
+                stack_top: GuestVAddr::new(0x1_0000_0000),
+                tls_addr: GuestVAddr::new(0x1_0001_0000),
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0b1111,
+            }),
+            None,
+        );
+        assert_eq!(thread_resp.result, ResultCode::SUCCESS);
+        let SvcPayload::Handle(thread_gh) = thread_resp.payload else {
+            panic!("expected thread handle");
+        };
+        let caller = kernel
+            .handle_table()
+            .resolve_without_pseudo(thread_gh.raw())
+            .unwrap();
+        assert_eq!(
+            kernel
+                .dispatch_svc(
+                    caller,
+                    SvcRequest::StartThread {
+                        handle: thread_gh.raw()
+                    },
+                    None
+                )
+                .result,
+            ResultCode::SUCCESS
+        );
+        let mut router = IpcRouter::new().unwrap();
+        let state = Arc::new(Mutex::new(NifmState::new()));
+        router
+            .registry_mut()
+            .register("nifm:u", move || {
+                Box::new(NifmStaticService::new("nifm:u", Arc::clone(&state)))
+            })
+            .unwrap();
+        let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "nifm:u");
+        let mut mem = MockGuestMem::new();
+        let gen_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        assert_eq!(gen_resp.result, ResultCode::SUCCESS);
+        let gen_sess = resolve_move_session(&kernel, gen_resp.move_handles[0]);
+        let req_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            gen_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(req_resp.result, ResultCode::SUCCESS);
+        let req_sess = resolve_move_session(&kernel, req_resp.move_handles[0]);
+        (kernel, caller, router, req_sess)
+    }
+
+    fn wait_event_poll(
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        handle: u32,
+    ) -> (ResultCode, SvcPayload) {
+        let reply = kernel.dispatch_svc(
+            caller,
+            SvcRequest::WaitSynchronization {
+                handles: vec![handle],
+                timeout_ns: 0,
+            },
+            None,
+        );
+        (reply.result, reply.payload)
+    }
+
+    fn req_state(
+        router: &mut IpcRouter,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        req_sess: KernelObjectHandle,
+        mem: &mut MockGuestMem,
+    ) -> u32 {
+        let resp = send_cmif(
+            router,
+            kernel,
+            caller,
+            req_sess,
+            mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        u32::from_le_bytes(resp.raw_out[..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn nifm_request_submit_and_cancel_signal_event1() {
+        let (mut kernel, caller, mut router, req_sess) = open_nifm_request();
+        let mut mem = MockGuestMem::new();
+
+        // GetSystemEventReadableHandles (2): event1 and event2 both start unsignaled.
+        let ev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(ev_resp.result, ResultCode::SUCCESS);
+        assert_eq!(ev_resp.copy_handles.len(), 2);
+        let ev1 = ev_resp.copy_handles[0];
+        let ev2 = ev_resp.copy_handles[1];
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev2).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Cancel (3) while already NotSubmitted must not signal event1.
+        let cancel_noop = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        assert_eq!(cancel_noop.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Submit (4) transitions NotSubmitted -> OnHold and signals event1.
+        let submit1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(submit1.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1),
+            (ResultCode::SUCCESS, SvcPayload::U32(0))
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev2).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        assert_eq!(
+            req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
+            NifmRequestState::OnHold as u32
+        );
+
+        // Reset event1 -> WaitSynchronization(0) times out again.
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Submit (4) while already OnHold must not re-signal event1.
+        let submit_dup = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(submit_dup.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Cancel (3) transitions OnHold -> NotSubmitted and signals event1.
+        let cancel1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        assert_eq!(cancel1.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1),
+            (ResultCode::SUCCESS, SvcPayload::U32(0))
+        );
+        assert_eq!(
+            req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
+            NifmRequestState::NotSubmitted as u32
+        );
+
+        // Reset event1 again -> Submit a second time -> signals again, GetResult stays offline.
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        let submit2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(submit2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1),
+            (ResultCode::SUCCESS, SvcPayload::U32(0))
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                req_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+
+        for h in [ev1, ev2] {
+            let _ = kernel.dispatch_svc(caller, SvcRequest::CloseHandle { handle: h }, None);
+        }
+        router.reclaim_session(&mut kernel, req_sess);
+    }
+
+    #[test]
+    fn nifm_request_submit_before_get_events_latches_initial_signal() {
+        let (mut kernel, caller, mut router, req_sess) = open_nifm_request();
+        let mut mem = MockGuestMem::new();
+
+        // Submit (4) BEFORE GetSystemEventReadableHandles (2).
+        let submit = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(submit.result, ResultCode::SUCCESS);
+        assert_eq!(
+            req_state(&mut router, &mut kernel, caller, req_sess, &mut mem),
+            NifmRequestState::OnHold as u32
+        );
+
+        // Lazily created event1 must start signaled; event2 remains unsignaled.
+        let ev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(ev_resp.result, ResultCode::SUCCESS);
+        assert_eq!(ev_resp.copy_handles.len(), 2);
+        let ev1 = ev_resp.copy_handles[0];
+        let ev2 = ev_resp.copy_handles[1];
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1),
+            (ResultCode::SUCCESS, SvcPayload::U32(0))
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev2).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Resetting event1 clears the signal; pending latch must not double-signal.
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        let ev_resp2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(ev_resp2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1).0,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Subsequent Cancel (3) signals event1 normally and GetResult stays offline.
+        let cancel = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            req_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        assert_eq!(cancel.result, ResultCode::SUCCESS);
+        assert_eq!(
+            wait_event_poll(&mut kernel, caller, ev1),
+            (ResultCode::SUCCESS, SvcPayload::U32(0))
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                req_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+
+        for h in [ev1, ev2, ev_resp2.copy_handles[0], ev_resp2.copy_handles[1]] {
+            let _ = kernel.dispatch_svc(caller, SvcRequest::CloseHandle { handle: h }, None);
+        }
         router.reclaim_session(&mut kernel, req_sess);
     }
 }

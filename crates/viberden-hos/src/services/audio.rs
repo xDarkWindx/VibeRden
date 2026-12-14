@@ -1162,13 +1162,19 @@ impl ServiceHandler for AudioOut {
             7 => self.handle_append_buffer(ctx, req, true),
             8 => self.handle_get_released_buffers(req, true),
             9 => {
-                let count = u32::try_from(self.total_buffers()).unwrap_or(u32::MAX);
+                // GetAudioOutBufferCount returns queued buffers only (excluding released).
+                let count = u32::try_from(self.queued.len()).unwrap_or(u32::MAX);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
             10 => IpcResponse::ok_raw(self.played_samples.to_le_bytes().to_vec()),
             11 => {
-                let flushed = self.drain_queued_to_released(ctx, false);
-                IpcResponse::ok_raw(vec![u8::from(flushed)])
+                // FlushAudioOutBuffers returns false without draining when Stopped; when Started,
+                // drains queued -> released (signaling event if any moved) and returns true.
+                if !self.started {
+                    return IpcResponse::ok_raw(vec![0]);
+                }
+                let _ = self.drain_queued_to_released(ctx, false);
+                IpcResponse::ok_raw(vec![1])
             }
             12 => {
                 let Ok(vol) = read_f32_le(req.raw_in, 0) else {
@@ -2198,6 +2204,9 @@ mod tests {
         assert_eq!(env.call(out, 1, &[]).result, AUDIO_RESULT_OPERATION_FAILED);
         assert_eq!(sink.total_samples.load(Ordering::Relaxed), 1024);
         assert_eq!(Env::u64_of(&env.call(out, 10, &[])), 1024);
+        // GetAudioOutBufferCount (9) excludes released buffers; Contains (6) still finds tag1.
+        assert_eq!(Env::u32_of(&env.call(out, 9, &[])), 0);
+        assert_eq!(env.call(out, 6, &tag1.to_le_bytes()).raw_out[0], 1);
 
         // GetReleasedAudioOutBuffers (5) pops tag1.
         let b_rel = [BufferDescriptorABW {
@@ -2212,7 +2221,7 @@ mod tests {
             tag1
         );
 
-        // Stop (2), AppendAudioOutBufferAuto (7), Flush (11), GetReleasedAuto (8).
+        // Stop (2), AppendAudioOutBufferAuto (7), Flush (11) while Stopped preserves queue.
         assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
         env.mem.write_raw(BUF_X0_VA, &desc);
         let x_buf = [BufferDescriptorX {
@@ -2226,12 +2235,20 @@ mod tests {
                 .result,
             ResultCode::SUCCESS
         );
-        assert_eq!(env.call(out, 11, &[]).raw_out[0], 1);
-        assert_eq!(env.call(out, 11, &[]).raw_out[0], 0);
         let c_rel = [BufferDescriptorC {
             address: BUF_C0_VA,
             size: 64,
         }];
+        assert_eq!(env.call(out, 11, &[]).raw_out[0], 0);
+        assert_eq!(Env::u32_of(&env.call(out, 9, &[])), 1);
+        assert_eq!(
+            Env::u32_of(&env.call_bufs(out, 8, &[], &[], &[], &[], &c_rel)),
+            0
+        );
+        // Start (1) drains tag2 -> released; Flush (11) returns true while Started; GetReleasedAuto pops tag2.
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&env.call(out, 9, &[])), 0);
+        assert_eq!(env.call(out, 11, &[]).raw_out[0], 1);
         let rel2 = env.call_bufs(out, 8, &[], &[], &[], &[], &c_rel);
         assert_eq!(Env::u32_of(&rel2), 1);
         assert_eq!(
@@ -2239,8 +2256,14 @@ mod tests {
             tag2
         );
 
-        // 32-buffer cap enforcement + Volume (12/13) + unknown cmd.
-        for i in 0..AUDIO_OUT_MAX_BUFFERS {
+        // 32-buffer cap counts queued + released while GetAudioOutBufferCount counts queued only.
+        assert_eq!(
+            env.call_bufs(out, 3, &0xAA_u64.to_le_bytes(), &[], &a_buf, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
+        for i in 0..(AUDIO_OUT_MAX_BUFFERS - 1) {
             let t = u64::try_from(i).unwrap();
             assert_eq!(
                 env.call_bufs(out, 3, &t.to_le_bytes(), &[], &a_buf, &[], &[])
@@ -2248,6 +2271,10 @@ mod tests {
                 ResultCode::SUCCESS
             );
         }
+        assert_eq!(
+            Env::u32_of(&env.call(out, 9, &[])),
+            u32::try_from(AUDIO_OUT_MAX_BUFFERS - 1).unwrap()
+        );
         assert_eq!(
             env.call_bufs(out, 3, &99_u64.to_le_bytes(), &[], &a_buf, &[], &[])
                 .result,
@@ -3077,6 +3104,57 @@ mod tests {
                 (BUF_B0_VA, MAX_BUFFER_COPY_BYTES_PER_DESC),
                 (BUF_B0_VA + 0x0200_0000, MAX_BUFFER_COPY_BYTES_PER_DESC),
             ]
+        );
+    }
+
+    #[test]
+    fn audout_flush_while_started_drains_queued_without_counting_played_and_signals_event() {
+        let mut env = Env::new();
+        let st = Arc::clone(&env.state);
+        env.router
+            .registry_mut()
+            .register("test:out", move || {
+                let mut ao = AudioOut::new(Arc::clone(&st), 48_000, 2);
+                ao.started = true;
+                ao.queued.push_back(QueuedAudioOutBuffer {
+                    client_ptr: 0xCAFE_BABE,
+                    sample_count: 512,
+                });
+                Box::new(ao)
+            })
+            .unwrap();
+        let sess = env.open("test:out");
+        let ev_h = env.call(sess, 4, &[]).copy_handles[0];
+        let ev_obj = resolve_move_session(&env.kernel, ev_h);
+        assert!(matches!(
+            env.kernel.objects().get(ev_obj),
+            Ok(KObject::Event(ev)) if !ev.signaled
+        ));
+        assert_eq!(Env::u32_of(&env.call(sess, 9, &[])), 1);
+
+        let flush_r = env.call(sess, 11, &[]);
+        assert_eq!(flush_r.result, ResultCode::SUCCESS);
+        assert_eq!(flush_r.raw_out[0], 1);
+        assert!(matches!(
+            env.kernel.objects().get(ev_obj),
+            Ok(KObject::Event(ev)) if ev.signaled
+        ));
+        assert_eq!(Env::u32_of(&env.call(sess, 9, &[])), 0);
+        assert_eq!(Env::u64_of(&env.call(sess, 10, &[])), 0);
+        assert_eq!(
+            env.call(sess, 6, &0xCAFE_BABE_u64.to_le_bytes()).raw_out[0],
+            1
+        );
+        let b_rel = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        let rel = env.call_bufs(sess, 5, &[], &[], &[], &b_rel, &[]);
+        assert_eq!(Env::u32_of(&rel), 1);
+        assert_eq!(
+            u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+            0xCAFE_BABE
         );
     }
 }

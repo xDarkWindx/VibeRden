@@ -1322,7 +1322,6 @@ struct BootedGuest {
     main_thread: KernelObjectHandle,
     plan: HomebrewBootPlan,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
-    #[cfg(test)]
     hid_shmem_paddr: GuestPAddr,
     #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
@@ -1336,6 +1335,7 @@ struct BootedProcess {
     main_thread: KernelObjectHandle,
     initial_context: CpuContext,
     tls_va: GuestVAddr,
+    hid_shmem_paddr: GuestPAddr,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
 }
@@ -1348,6 +1348,7 @@ impl BootedGuest {
             main_thread: self.main_thread,
             initial_context: self.plan.initial_context,
             tls_va: self.plan.tls_va,
+            hid_shmem_paddr: self.hid_shmem_paddr,
             nvdrv_state: self.nvdrv_state,
             vi_state: self.vi_state,
         }
@@ -1808,7 +1809,7 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state, nvdrv_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
     #[cfg(not(test))]
-    let _ = (hid_shmem_paddr, time_shmem_paddr);
+    let _ = time_shmem_paddr;
 
     Ok(BootedGuest {
         kernel,
@@ -1816,7 +1817,6 @@ fn boot_nro_guest<P: MappingPublisher>(
         main_thread,
         plan,
         nvdrv_state,
-        #[cfg(test)]
         hid_shmem_paddr,
         #[cfg(test)]
         time_shmem_paddr,
@@ -2003,7 +2003,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         main_guest_handle.raw(),
     )?;
 
-    let (ipc, _hid_paddr, _time_paddr, vi_state, nvdrv_state) =
+    let (ipc, hid_paddr, _time_paddr, vi_state, nvdrv_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
 
     let mut initial_context = CpuContext {
@@ -2020,6 +2020,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         main_thread,
         initial_context,
         tls_va,
+        hid_shmem_paddr: hid_paddr,
         nvdrv_state,
         vi_state,
     })
@@ -2195,6 +2196,102 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     }
 }
 
+/// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
+/// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
+struct LiveInputHub {
+    gamepad: crate::gamepad::GamepadSelection,
+    layout: crate::gamepad::GamepadLayout,
+    xinput: Option<crate::gamepad::XInputPoller>,
+    frame_client: Option<crate::frame_stream::FrameStreamClient>,
+    hid_mirror: Vec<u8>,
+    last_npad: Option<viberden_hos::HidInputSample>,
+    last_keyboard: Option<viberden_hos::HidKeyboardSample>,
+}
+
+impl LiveInputHub {
+    fn open(log_args: &crate::args::RunLogArgs) -> Result<Option<Self>, String> {
+        let gamepad = log_args.effective_gamepad();
+        let frame_client = match log_args.frame_tcp {
+            Some(addr) => Some(crate::frame_stream::FrameStreamClient::connect(addr)?),
+            None => None,
+        };
+        if gamepad == crate::gamepad::GamepadSelection::Off && frame_client.is_none() {
+            return Ok(None);
+        }
+        let xinput = if gamepad == crate::gamepad::GamepadSelection::Off {
+            None
+        } else {
+            crate::gamepad::XInputPoller::open()
+        };
+        Ok(Some(Self {
+            gamepad,
+            layout: log_args.gamepad_layout,
+            xinput,
+            frame_client,
+            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
+            last_npad: None,
+            last_keyboard: None,
+        }))
+    }
+
+    fn poll_and_apply(&mut self, host: &CliHostMemory, hid_paddr: GuestPAddr) {
+        if let Some(client) = self.frame_client.as_mut() {
+            let _ = client.poll_inputs();
+        }
+        let xinput_sample = self
+            .xinput
+            .as_ref()
+            .and_then(|p| p.poll(self.gamepad, self.layout));
+        let remote_npad = self
+            .frame_client
+            .as_ref()
+            .and_then(crate::frame_stream::FrameStreamClient::latest_npad);
+        let merged_npad = match (xinput_sample, remote_npad) {
+            (Some(a), Some(b)) => Some(crate::gamepad::merge_hid_samples(a, b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mut dirty = false;
+        if let Some(sample) = merged_npad
+            && self.last_npad != Some(sample)
+            && viberden_hos::push_hid_npad_sample(&mut self.hid_mirror, 0, sample, true)
+        {
+            self.last_npad = Some(sample);
+            dirty = true;
+        }
+        let remote_kb = self
+            .frame_client
+            .as_ref()
+            .and_then(crate::frame_stream::FrameStreamClient::latest_keyboard);
+        if let Some(kb) = remote_kb
+            && self.last_keyboard != Some(kb)
+            && viberden_hos::push_hid_keyboard_sample(&mut self.hid_mirror, kb)
+        {
+            self.last_keyboard = Some(kb);
+            dirty = true;
+        }
+        if dirty {
+            let _ = host.write_physical_bytes(hid_paddr, &self.hid_mirror, WriterId::HleService(0));
+        }
+    }
+
+    fn send_present_frame(&mut self, frame_index: u64, steps: u64, draws_3d: u64, clears_3d: u64) {
+        let Some(client) = self.frame_client.as_mut() else {
+            return;
+        };
+        let hdr = crate::frame_stream::FrameStreamHeader {
+            width: 1,
+            height: 1,
+            frame_index,
+            steps,
+            draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
+            clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
+        };
+        let _ = client.send_frame(hdr, &[0, 0, 0, 0xFF]);
+    }
+}
+
 /// Runs a guest image (`NRO` or `ExeFS`) on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
 struct SingleCpuRuntimeOptions<'a> {
     vk_validation: bool,
@@ -2203,6 +2300,7 @@ struct SingleCpuRuntimeOptions<'a> {
     session_log: Option<Arc<Mutex<SessionLogWriter>>>,
     selection: viberden_policy::LogSelection,
     run_started: Instant,
+    live_input: Option<Arc<Mutex<LiveInputHub>>>,
 }
 
 impl SingleCpuRuntimeOptions<'_> {
@@ -2248,6 +2346,7 @@ where
             session_log: None,
             selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
+            live_input: None,
         },
         make_core,
     )
@@ -2326,9 +2425,15 @@ where
             .as_ref()
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
-        if opts.control.is_some() || periodic.is_some() {
+        let hid_shmem_paddr = booted.hid_shmem_paddr;
+        if opts.control.is_some() || periodic.is_some() || opts.live_input.is_some() {
             machine
                 .run_until_stop_with_observer(max_steps, |progress| {
+                    if let Some(input_arc) = opts.live_input.as_ref()
+                        && let Ok(mut hub) = input_arc.lock()
+                    {
+                        hub.poll_and_apply(host.as_ref(), hid_shmem_paddr);
+                    }
                     if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
                     {
                         let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
@@ -3368,6 +3473,7 @@ where
             session_log: None,
             selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
+            live_input: None,
         },
         make_cores,
     )
@@ -4640,24 +4746,31 @@ fn install_vi_present_hook(
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
 ) {
-    if opts.session_log.is_none() && opts.control.is_none() {
+    if opts.session_log.is_none() && opts.control.is_none() && opts.live_input.is_none() {
         return;
     }
     let diag_cb = Arc::clone(gpu_diag);
     let log_cb = opts.session_log.clone();
     let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
+    let input_cb = opts.live_input.clone();
     let started = opts.run_started;
     let tracker = Mutex::new(ViPresentTracker::default());
     if let Ok(mut vi_guard) = vi_state.lock() {
         vi_guard.set_frame_present_callback(Some(Arc::new(move |frame_num| {
-            if let Some(live) = &live_cb {
+            let steps = live_cb.as_ref().map_or(0, |live| {
                 live.frames_presented.store(frame_num, Ordering::Relaxed);
+                live.steps.load(Ordering::Relaxed)
+            });
+            // Snapshot `gpu_diag` and drop its lock BEFORE locking `input_cb`, `tracker`, or `session_log`.
+            let (total_draws, total_clears) =
+                diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
+            if let Some(input_arc) = &input_cb
+                && let Ok(mut hub) = input_arc.lock()
+            {
+                hub.send_present_frame(frame_num, steps, total_draws, total_clears);
             }
             if let Some(log_arc) = &log_cb {
                 let now = Instant::now();
-                // Snapshot `gpu_diag` and drop its lock BEFORE locking `tracker` or `session_log`.
-                let (total_draws, total_clears) =
-                    diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
                 let event = tracker
                     .lock()
                     .ok()
@@ -5011,6 +5124,13 @@ fn run_guest_image(
         }
     };
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
+    let live_input = match LiveInputHub::open(&args.log) {
+        Ok(hub) => hub.map(|h| Arc::new(Mutex::new(h))),
+        Err(err) => {
+            finish_session_log_on_error(session_log.as_ref(), "frame_stream", &err, 0);
+            return Err(err);
+        }
+    };
 
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
@@ -5026,6 +5146,7 @@ fn run_guest_image(
                 session_log: session_log.clone(),
                 selection,
                 run_started,
+                live_input,
             },
         },
         sd_fs,
@@ -12341,6 +12462,7 @@ mod tests {
                 session_log: Some(std::sync::Arc::clone(&writer)),
                 selection: sel,
                 run_started: started,
+                live_input: None,
             },
         );
         let binder_id = {
@@ -12418,6 +12540,7 @@ mod tests {
             session_log: None,
             selection: viberden_policy::LogSelection::off(),
             run_started: started,
+            live_input: None,
         };
         assert!(opts_none.live_control().is_none());
         let opts_ctrl = super::SingleCpuRuntimeOptions {
@@ -12427,6 +12550,7 @@ mod tests {
             session_log: None,
             selection: viberden_policy::LogSelection::off(),
             run_started: started,
+            live_input: None,
         };
         assert!(std::sync::Arc::ptr_eq(
             &opts_ctrl.live_control().unwrap(),
@@ -12914,6 +13038,7 @@ mod tests {
                     session_log: None,
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
+                    live_input: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -12999,6 +13124,7 @@ mod tests {
                         session_log: None,
                         selection: viberden_policy::LogSelection::off(),
                         run_started: std::time::Instant::now(),
+                        live_input: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
                 )
@@ -13047,6 +13173,7 @@ mod tests {
                     session_log: None,
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
+                    live_input: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -13076,6 +13203,7 @@ mod tests {
                     session_log: None,
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
+                    live_input: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
             )
@@ -13151,5 +13279,79 @@ mod tests {
         drop(f);
         let out = h.join().unwrap().unwrap();
         assert!(out.text.contains("stop_reason: quit_requested"));
+    }
+
+    #[test]
+    fn live_input_hub_injects_vrin_and_vrkb_into_guest_hid_shmem() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let default_args = crate::args::RunLogArgs::default();
+        assert!(super::LiveInputHub::open(&default_args).unwrap().is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
+            vrin[0..4].copy_from_slice(b"VRIN");
+            vrin[4..12].copy_from_slice(&viberden_hos::npad_button::A.to_le_bytes());
+            vrin[12..16].copy_from_slice(&20_000_i32.to_le_bytes());
+            let mut vrkb = [0_u8; crate::frame_stream::VRKB_PACKET_SIZE];
+            vrkb[0..4].copy_from_slice(b"VRKB");
+            vrkb[4..12].copy_from_slice(&0x01_u64.to_le_bytes());
+            vrkb[12..20].copy_from_slice(&(1_u64 << 4).to_le_bytes());
+            sock.write_all(&vrin).unwrap();
+            sock.write_all(&vrkb).unwrap();
+        });
+
+        let log_args = crate::args::RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Off),
+            frame_tcp: Some(addr),
+            ..crate::args::RunLogArgs::default()
+        };
+        let mut hub = super::LiveInputHub::open(&log_args).unwrap().unwrap();
+        srv.join().unwrap();
+
+        let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let hid_paddr = viberden_types::GuestPAddr::new(0x10_0000);
+        let init_img = viberden_hos::services::encode_hid_shared_memory();
+        host.write_physical_bytes(
+            hid_paddr,
+            &init_img,
+            viberden_types::WriterId::HleService(0),
+        )
+        .unwrap();
+
+        for _ in 0..50 {
+            hub.poll_and_apply(host.as_ref(), hid_paddr);
+            if hub.last_npad.is_some() && hub.last_keyboard.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(hub.last_npad.is_some());
+        assert!(hub.last_keyboard.is_some());
+
+        let mut readback = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+        host.read_physical_bytes(hid_paddr, &mut readback).unwrap();
+        let p1_slot2 = viberden_hos::services::HID_NPAD_SHM_OFFSET
+            + viberden_hos::services::HID_NPAD_FIRST_LIFO_OFFSET
+            + 0x20
+            + 2 * viberden_hos::services::HID_NPAD_ATOMIC_STORAGE_SIZE;
+        let p1_btns =
+            u64::from_le_bytes(readback[p1_slot2 + 16..p1_slot2 + 24].try_into().unwrap());
+        assert_eq!(
+            p1_btns,
+            viberden_hos::npad_button::A | viberden_hos::npad_button::STICK_L_RIGHT
+        );
+        let kb_slot2 = viberden_hos::services::HID_KEYBOARD_SHM_OFFSET
+            + 0x20
+            + 2 * viberden_hos::services::HID_KEYBOARD_ATOMIC_STORAGE_SIZE;
+        assert_eq!(
+            u64::from_le_bytes(readback[kb_slot2 + 24..kb_slot2 + 32].try_into().unwrap()),
+            1_u64 << 4
+        );
+        teardown_host_memory(&host).unwrap();
     }
 }

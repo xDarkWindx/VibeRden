@@ -1292,12 +1292,18 @@ fn emit_alu_inst(
     Ok(Some(res))
 }
 
-fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) {
+fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<(), ShaderError> {
     let Some(&pos_var) = b.io_vars.get(&VarKey::OutputPosition) else {
-        return;
+        return Ok(());
     };
     if !b.config.viewport_swizzle.is_identity() {
-        let lanes = b.config.viewport_swizzle.lanes;
+        let lanes = b.config.viewport_swizzle.lanes();
+        if lanes.iter().any(|&lane| lane >= 8) {
+            return Err(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "viewport swizzle lane out of range (must be < 8)",
+            });
+        }
         let loaded_pos = b.alloc_id();
         push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded_pos, pos_var]);
         let mut comps = [0u32; 4];
@@ -1365,32 +1371,33 @@ fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) {
         );
         push_op(&mut b.body, OP_STORE, &[ptr_z, scaled_z]);
     }
+    Ok(())
 }
 
-fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> bool {
+fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     if b.stage == ShaderStage::Vertex {
-        emit_vertex_return_epilogue(b);
-        return false;
+        emit_vertex_return_epilogue(b)?;
+        return Ok(false);
     }
     if b.stage != ShaderStage::Fragment {
-        return false;
+        return Ok(false);
     }
     let Some(at) = b
         .config
         .alpha_test
         .filter(|a| a.func != AlphaTestFunc::Always)
     else {
-        return false;
+        return Ok(false);
     };
     if b.config.color_output_types[0] != ColorOutputType::Float {
-        return false;
+        return Ok(false);
     }
     let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
-        return false;
+        return Ok(false);
     };
     if at.func == AlphaTestFunc::Never {
         push_op(&mut b.body, OP_KILL, &[]);
-        return true;
+        return Ok(true);
     }
     let cmp_op = match at.func {
         AlphaTestFunc::Less => OP_FORD_LESS_THAN,
@@ -1399,7 +1406,7 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> bool {
         AlphaTestFunc::Greater => OP_FORD_GREATER_THAN,
         AlphaTestFunc::NotEqual => OP_FORD_NOT_EQUAL,
         AlphaTestFunc::GreaterOrEqual => OP_FORD_GREATER_THAN_EQUAL,
-        AlphaTestFunc::Never | AlphaTestFunc::Always => return false,
+        AlphaTestFunc::Never | AlphaTestFunc::Always => return Ok(false),
     };
     let color_val = b.alloc_id();
     let alpha_val = b.alloc_id();
@@ -1431,7 +1438,7 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> bool {
     push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
     push_op(&mut b.body, OP_KILL, &[]);
     push_op(&mut b.body, OP_LABEL, &[keep_lbl]);
-    false
+    Ok(false)
 }
 
 fn emit_terminator_inst(
@@ -1443,7 +1450,7 @@ fn emit_terminator_inst(
     match *inst {
         Inst::Discard => push_op(&mut b.body, OP_KILL, &[]),
         Inst::Return => {
-            if !emit_return_epilogue(b) {
+            if !emit_return_epilogue(b)? {
                 push_op(&mut b.body, OP_RETURN, &[]);
             }
         }

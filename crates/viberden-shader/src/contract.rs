@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 9;
+pub const TRANSLATOR_REVISION: u32 = 10;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline.
@@ -221,7 +221,7 @@ pub struct AlphaTestConfig {
 /// Maxwell `VIEWPORT_TRANSFORM.swizzle` 4-lane clip-space swizzle (`0..=7`: `+X,-X,+Y,-Y,+Z,-Z,+W,-W`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewportSwizzle {
-    pub lanes: [u8; 4],
+    lanes: [u8; 4],
 }
 
 impl ViewportSwizzle {
@@ -229,6 +229,22 @@ impl ViewportSwizzle {
     pub const IDENTITY: Self = Self {
         lanes: [0, 2, 4, 6],
     };
+
+    /// Constructs a [`ViewportSwizzle`] from 4 raw lane codes, returning `None` if any lane is `>= 8`.
+    #[must_use]
+    pub const fn try_from_lanes(lanes: [u8; 4]) -> Option<Self> {
+        if lanes[0] < 8 && lanes[1] < 8 && lanes[2] < 8 && lanes[3] < 8 {
+            Some(Self { lanes })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the 4 validated clip-space lane codes (`0..=7`).
+    #[must_use]
+    pub const fn lanes(self) -> [u8; 4] {
+        self.lanes
+    }
 
     /// Decodes a raw Maxwell `VIEWPORT_TRANSFORM.swizzle` register word (`x=[2:0], y=[6:4], z=[10:8], w=[14:12]`).
     #[must_use]
@@ -454,22 +470,20 @@ impl ShaderCacheKey {
         match stage {
             ShaderStage::Fragment => {
                 hasher.write_u64(pack_color_output_types(&config.color_output_types));
-                let mut frag_flags = 0u64;
-                if config.invert_point_coord_y {
-                    frag_flags |= 1;
-                }
-                if config.quantize_frag_depth_unorm24 {
-                    frag_flags |= 1 << 1;
-                }
+                let effective_alpha_test = config
+                    .alpha_test
+                    .filter(|a| a.func != AlphaTestFunc::Always);
+                let frag_flags = u64::from(config.invert_point_coord_y)
+                    | (u64::from(config.quantize_frag_depth_unorm24) << 1)
+                    | (u64::from(effective_alpha_test.is_some()) << 2);
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }
-                if let Some(at) = config
-                    .alpha_test
-                    .filter(|a| a.func != AlphaTestFunc::Always)
-                {
-                    hasher.write_u64(u64::from(at.func.as_u8()).wrapping_add(2));
-                    hasher.write_u64(u64::from(at.ref_bits));
+                if let Some(at) = effective_alpha_test {
+                    hasher.write_u64(u64::from(at.func.as_u8()).wrapping_add(1));
+                    if at.func != AlphaTestFunc::Never {
+                        hasher.write_u64(u64::from(at.ref_bits));
+                    }
                 }
             }
             ShaderStage::Vertex => {
@@ -1030,35 +1044,93 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_at_always),
             frag_float
         );
-        let mut prev_keys = vec![frag_float];
-        for func in [
-            AlphaTestFunc::Never,
-            AlphaTestFunc::Less,
-            AlphaTestFunc::Equal,
-            AlphaTestFunc::LessOrEqual,
-            AlphaTestFunc::Greater,
-            AlphaTestFunc::NotEqual,
-            AlphaTestFunc::GreaterOrEqual,
-        ] {
-            let mut cfg_at = cfg_float;
-            cfg_at.alpha_test = Some(AlphaTestConfig {
-                func,
+        // Exhaustive collision check across all combinations of
+        // (invert_point_coord_y, quantize_frag_depth_unorm24, alpha_test_func).
+        let alpha_variants: [Option<AlphaTestConfig>; 8] = [
+            None,
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::Never,
                 ref_bits: 0.5_f32.to_bits(),
-            });
-            let k = ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_at);
-            assert!(!prev_keys.contains(&k));
-            prev_keys.push(k);
-            assert_eq!(
-                ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_at),
-                vert_float
-            );
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::Less,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::Equal,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::LessOrEqual,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::Greater,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::NotEqual,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::GreaterOrEqual,
+                ref_bits: 0.5_f32.to_bits(),
+            }),
+        ];
+        let mut all_frag_keys = Vec::new();
+        for inv in [false, true] {
+            for q24 in [false, true] {
+                for at in alpha_variants {
+                    let cfg = TranslateConfig {
+                        invert_point_coord_y: inv,
+                        quantize_frag_depth_unorm24: q24,
+                        alpha_test: at,
+                        ..cfg_float
+                    };
+                    let k =
+                        ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg);
+                    assert!(
+                        !all_frag_keys.contains(&k),
+                        "collision for inv={inv} q24={q24} at={at:?}"
+                    );
+                    all_frag_keys.push(k);
+                    assert_eq!(
+                        ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg),
+                        vert_float
+                    );
+                    assert_eq!(
+                        ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg),
+                        comp_default
+                    );
+                }
+            }
         }
+        // AlphaTestFunc::Never ignores ref_bits to avoid redundant cache splits.
+        let cfg_never_a = TranslateConfig {
+            alpha_test: Some(AlphaTestConfig {
+                func: AlphaTestFunc::Never,
+                ref_bits: 0.25_f32.to_bits(),
+            }),
+            ..cfg_float
+        };
+        let cfg_never_b = TranslateConfig {
+            alpha_test: Some(AlphaTestConfig {
+                func: AlphaTestFunc::Never,
+                ref_bits: 0.75_f32.to_bits(),
+            }),
+            ..cfg_float
+        };
+        assert_eq!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_never_a),
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_never_b)
+        );
+        // Non-Never ops MUST distinguish different ref_bits.
         let mut cfg_at_ref2 = cfg_float;
         cfg_at_ref2.alpha_test = Some(AlphaTestConfig {
             func: AlphaTestFunc::Less,
             ref_bits: 0.75_f32.to_bits(),
         });
-        assert!(!prev_keys.contains(&ShaderCacheKey::compute_for_config(
+        assert!(!all_frag_keys.contains(&ShaderCacheKey::compute_for_config(
             &code,
             ShaderStage::Fragment,
             &hdr,
@@ -1084,7 +1156,15 @@ mod tests {
         );
         let swiz_negy = ViewportSwizzle::from_maxwell_raw(0x6430);
         assert!(!swiz_negy.is_identity());
-        assert_eq!(swiz_negy.lanes, [0, 3, 4, 6]);
+        assert_eq!(swiz_negy.lanes(), [0, 3, 4, 6]);
+        assert_eq!(
+            ViewportSwizzle::try_from_lanes([0, 2, 4, 6]),
+            Some(ViewportSwizzle::IDENTITY)
+        );
+        assert_eq!(ViewportSwizzle::try_from_lanes([8, 2, 4, 6]), None);
+        assert_eq!(ViewportSwizzle::try_from_lanes([0, 8, 4, 6]), None);
+        assert_eq!(ViewportSwizzle::try_from_lanes([0, 2, 8, 6]), None);
+        assert_eq!(ViewportSwizzle::try_from_lanes([0, 2, 4, 8]), None);
         assert_eq!(
             swiz_negy.packed(),
             u64::from(u32::from_le_bytes([0, 3, 4, 6]))

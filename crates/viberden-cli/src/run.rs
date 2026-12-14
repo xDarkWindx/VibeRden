@@ -23,6 +23,11 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor, SubmitStats};
+use viberden_gpu_core::replay::LiveTraceRecorder;
+use viberden_gpu_core::{
+    PixelFormat, PresentLayer, PresentTransform, SurfaceBacking, SurfaceMemoryLayout, SurfaceRect,
+    VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
+};
 use viberden_gpu_vk::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -1033,6 +1038,106 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     }
 }
 
+type SharedLiveTraceRecorder = Arc<Mutex<Option<LiveTraceRecorder>>>;
+
+struct RecordingGpuBus<'a> {
+    inner: CliGpuMemoryBus<'a>,
+    recorder: Option<&'a SharedLiveTraceRecorder>,
+}
+
+impl RecordingGpuBus<'_> {
+    fn sync_gpu_access(&self, gpu_va: GpuVAddr, data: &[u8], is_gpu_write: bool) {
+        let Some(rec_arc) = self.recorder else {
+            return;
+        };
+        let Some(primary) = self.inner.guards.first() else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = rec_arc.lock() else {
+            return;
+        };
+        let Some(rec) = guard.as_mut() else {
+            return;
+        };
+        let mut cur_va = gpu_va.get();
+        let mut off = 0_usize;
+        let mut rem = u64::try_from(data.len()).unwrap_or(0);
+        let mut phys_segs = Vec::new();
+        while rem != 0 {
+            let Some((guest_va, chunk_u64)) = self.inner.as_space.translate_gpu_va(cur_va, rem)
+            else {
+                break;
+            };
+            phys_segs.clear();
+            if primary
+                .translate_guest_range(guest_va, ByteLen::new(chunk_u64), &mut phys_segs)
+                .is_err()
+            {
+                break;
+            }
+            let mut seg_va = cur_va;
+            for seg in &phys_segs {
+                let seg_len = seg.len.get();
+                let take = usize::try_from(seg_len).unwrap_or(0);
+                rec.sync_gpu_mapping(GpuVAddr::new(seg_va), seg.paddr, seg.len);
+                if let Some(slice) = data.get(off..off.saturating_add(take)) {
+                    if is_gpu_write {
+                        rec.record_gpu_write(seg.paddr, slice);
+                    } else {
+                        rec.sync_cpu_bytes(seg.paddr, slice);
+                    }
+                }
+                off = off.saturating_add(take);
+                seg_va = seg_va.saturating_add(seg_len);
+            }
+            cur_va = cur_va.saturating_add(chunk_u64);
+            rem = rem.saturating_sub(chunk_u64);
+        }
+    }
+}
+
+impl GpuMemoryBus for RecordingGpuBus<'_> {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.inner.read_gpu(gpu_va, dst)?;
+        self.sync_gpu_access(gpu_va, dst, false);
+        Ok(())
+    }
+
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        self.inner.write_gpu(gpu_va, src)?;
+        self.sync_gpu_access(gpu_va, src, true);
+        Ok(())
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        self.inner.increment_syncpoint(id)?;
+        if let Some(rec_arc) = self.recorder
+            && let Some(slot) = self.inner.syncpoints.slot(id)
+            && let Ok(mut guard) = rec_arc.lock()
+            && let Some(rec) = guard.as_mut()
+        {
+            rec.record_syncpoint(id, u64::from(slot.min_val));
+        }
+        Ok(())
+    }
+
+    fn timestamp_ns(&self) -> u64 {
+        self.inner.timestamp_ns()
+    }
+
+    fn resolve_backing_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_backing_ranges(gpu_va, len, out)
+    }
+}
+
 /// Maximum distinct GPU execution error detail strings tracked per run before incrementing
 /// `exec_errors_overflow`.
 const MAX_GPU_EXEC_ERROR_KINDS: usize = 32;
@@ -1149,6 +1254,7 @@ struct CliMaxwellGpuBackend {
     sink_3d: VkMaxwell3dSink,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
+    trace_recorder: Option<SharedLiveTraceRecorder>,
     next_work_seq: u64,
 }
 
@@ -1159,6 +1265,7 @@ impl CliMaxwellGpuBackend {
         vk_validation: bool,
         failed_shader_dump_dir: Option<PathBuf>,
         live_control: Option<Arc<LiveControlMetrics>>,
+        trace_recorder: Option<SharedLiveTraceRecorder>,
     ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
@@ -1179,13 +1286,14 @@ impl CliMaxwellGpuBackend {
             sink_3d,
             diag,
             live_control,
+            trace_recorder,
             next_work_seq: 0,
         })
     }
 
     #[cfg(test)]
     fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
-        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None, None)
+        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None, None, None)
     }
 
     fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
@@ -1226,19 +1334,34 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             guards.push(guard);
         }
 
+        let Ok(channel_index) = u32::try_from(channel_fd) else {
+            return NvResult::BadValue;
+        };
+        let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+            return NvResult::BadValue;
+        };
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
             return NvResult::InvalidState;
         };
         let work_seq = WorkSeq::new(self.next_work_seq);
         self.next_work_seq = self.next_work_seq.saturating_add(1);
-        let mut bus = CliGpuMemoryBus {
-            guards,
-            as_space,
-            syncpoints,
-            gpu_time_ns,
+        let mut bus = RecordingGpuBus {
+            inner: CliGpuMemoryBus {
+                guards,
+                as_space,
+                syncpoints,
+                gpu_time_ns,
+            },
+            recorder: self.trace_recorder.as_ref(),
         };
         match executor.submit_gpfifo_with_3d_sink(work_seq, entries, &mut bus, &mut self.sink_3d) {
             Ok(stats) => {
+                if let Some(rec_arc) = &self.trace_recorder
+                    && let Ok(mut guard) = rec_arc.lock()
+                    && let Some(rec) = guard.as_mut()
+                {
+                    rec.record_gpu_submit(channel_handle, entries);
+                }
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_ok(stats);
                     d.sync_sink_diag(&self.sink_3d);
@@ -1283,6 +1406,7 @@ fn attach_maxwell_gpu_backend_with_options(
     vk_validation: bool,
     failed_shader_dump_dir: Option<PathBuf>,
     live_control: Option<Arc<LiveControlMetrics>>,
+    trace_recorder: Option<SharedLiveTraceRecorder>,
 ) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
     let backend = CliMaxwellGpuBackend::new_with_options(
         hosts,
@@ -1290,6 +1414,7 @@ fn attach_maxwell_gpu_backend_with_options(
         vk_validation,
         failed_shader_dump_dir,
         live_control,
+        trace_recorder,
     )?;
     let diag = backend.diagnostics();
     let mut guard = nvdrv_state
@@ -1310,6 +1435,7 @@ fn attach_maxwell_gpu_backend(
         hosts,
         policies,
         cfg!(debug_assertions),
+        None,
         None,
         None,
     )
@@ -2728,6 +2854,7 @@ struct SingleCpuRuntimeOptions<'a> {
     selection: viberden_policy::LogSelection,
     run_started: Instant,
     live_input: Option<Arc<Mutex<LiveInputHub>>>,
+    trace_recorder: Option<SharedLiveTraceRecorder>,
 }
 
 impl SingleCpuRuntimeOptions<'_> {
@@ -2774,6 +2901,7 @@ where
             selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
             live_input: None,
+            trace_recorder: None,
         },
         make_core,
     )
@@ -2818,6 +2946,7 @@ where
         opts.vk_validation,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
+        opts.trace_recorder.clone(),
     )?;
     install_vi_present_hook(
         &booted.vi_state,
@@ -3919,6 +4048,7 @@ where
             selection: viberden_policy::LogSelection::off(),
             run_started: Instant::now(),
             live_input: None,
+            trace_recorder: None,
         },
         make_cores,
     )
@@ -3969,6 +4099,7 @@ where
         opts.vk_validation,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
+        opts.trace_recorder.clone(),
     )?;
     install_vi_present_hook(
         &booted.vi_state,
@@ -5253,6 +5384,131 @@ fn read_and_decode_presented_frame(
     Some((w, h, scratch.rgba))
 }
 
+fn presented_frame_to_layer(
+    info: viberden_hos::PresentedFrameInfo,
+    backing: SurfaceBacking,
+) -> Option<PresentLayer> {
+    let raw_fmt = if info.external_format != 0 {
+        info.external_format
+    } else {
+        info.format
+    };
+    let format = match raw_fmt {
+        crate::frame_stream::PIXEL_FORMAT_RGBA8888 | crate::frame_stream::PIXEL_FORMAT_RGBX8888 => {
+            PixelFormat::Rgba8Unorm
+        }
+        crate::frame_stream::PIXEL_FORMAT_BGRA8888 => PixelFormat::Bgra8Unorm,
+        _ => return None,
+    };
+    let transform = match info.transform {
+        0 => PresentTransform::Identity,
+        crate::frame_stream::TRANSFORM_FLIP_H => PresentTransform::FlipH,
+        crate::frame_stream::TRANSFORM_FLIP_V => PresentTransform::FlipV,
+        _ => return None,
+    };
+    let surface_w = info.stride.max(info.width);
+    let crop = if info.crop == [0, 0, 0, 0] {
+        SurfaceRect {
+            x: 0,
+            y: 0,
+            width: info.width,
+            height: info.height,
+        }
+    } else {
+        let [left, top, right, bottom] = info.crop;
+        let x = u32::try_from(left).ok()?;
+        let y = u32::try_from(top).ok()?;
+        let width = u32::try_from(right.checked_sub(left)?).ok()?;
+        let height = u32::try_from(bottom.checked_sub(top)?).ok()?;
+        SurfaceRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    };
+    Some(PresentLayer {
+        backing,
+        layout: SurfaceMemoryLayout::TegraBlockLinear {
+            block_height_log2: 4,
+            block_depth_log2: 0,
+        },
+        width: surface_w,
+        height: info.height,
+        format,
+        crop,
+        transform,
+    })
+}
+
+fn record_vi_present_for_trace(
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+    recorder: &SharedLiveTraceRecorder,
+) {
+    let Some(tiled_size) = crate::frame_stream::presented_frame_tiled_size(info) else {
+        return;
+    };
+    let Some(guest_va) = nvdrv_state.lock().ok().and_then(|nv| {
+        let handle = nv.nvmap().get(info.buffer_handle)?;
+        resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)
+    }) else {
+        return;
+    };
+    let Ok(mut guard) = host.open_producer_view(GPU_WRITER_ID) else {
+        return;
+    };
+    let mut raw = vec![0_u8; tiled_size];
+    if guard.read_bytes(guest_va, &mut raw).is_err() {
+        return;
+    }
+    let mut phys_segs = Vec::new();
+    let Ok(tiled_len) = u64::try_from(tiled_size) else {
+        return;
+    };
+    if guard
+        .translate_guest_range(guest_va, ByteLen::new(tiled_len), &mut phys_segs)
+        .is_err()
+    {
+        return;
+    }
+    drop(guard);
+
+    let Ok(mut rec_guard) = recorder.lock() else {
+        return;
+    };
+    let Some(rec) = rec_guard.as_mut() else {
+        return;
+    };
+    let mut off = 0_usize;
+    for seg in &phys_segs {
+        let take = usize::try_from(seg.len.get()).unwrap_or(0);
+        if let Some(chunk) = raw.get(off..off.saturating_add(take)) {
+            rec.sync_cpu_bytes(seg.paddr, chunk);
+        }
+        off = off.saturating_add(take);
+    }
+    let backing = if let [only] = phys_segs.as_slice() {
+        SurfaceBacking::GuestPhysical { paddr: only.paddr }
+    } else {
+        // Map multi-segment framebuffers at a dedicated high 40-bit GMMU slot.
+        let mut cursor_va = 0x00F0_0000_0000_u64;
+        let base_va = GpuVAddr::new(cursor_va);
+        for seg in &phys_segs {
+            rec.sync_gpu_mapping(GpuVAddr::new(cursor_va), seg.paddr, seg.len);
+            cursor_va = cursor_va.saturating_add(seg.len.get());
+        }
+        SurfaceBacking::GpuVirtual {
+            address_space: rec.primary_space(),
+            gpu_va: base_va,
+        }
+    };
+    if let Some(layer) = presented_frame_to_layer(info, backing) {
+        rec.record_present(layer);
+    }
+}
+
 fn install_vi_present_hook(
     vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
@@ -5260,13 +5516,18 @@ fn install_vi_present_hook(
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
 ) {
-    if opts.session_log.is_none() && opts.control.is_none() && opts.live_input.is_none() {
+    if opts.session_log.is_none()
+        && opts.control.is_none()
+        && opts.live_input.is_none()
+        && opts.trace_recorder.is_none()
+    {
         return;
     }
     let diag_cb = Arc::clone(gpu_diag);
     let log_cb = opts.session_log.clone();
     let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
     let input_cb = opts.live_input.clone();
+    let trace_cb = opts.trace_recorder.clone();
     let stream_frames = input_cb
         .as_ref()
         .is_some_and(|arc| arc.lock().is_ok_and(|h| h.has_frame_client()));
@@ -5284,6 +5545,9 @@ fn install_vi_present_hook(
             // Snapshot `gpu_diag` and drop its lock BEFORE reading guest memory or locking `input_cb`.
             let (total_draws, total_clears) =
                 diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
+            if let Some(rec_arc) = &trace_cb {
+                record_vi_present_for_trace(host_cb.as_ref(), &nvdrv_cb, info, rec_arc);
+            }
             let mut disconnect_warning: Option<String> = None;
             if stream_frames {
                 let maybe_scratch = input_cb.as_ref().and_then(|arc| {
@@ -5665,6 +5929,74 @@ fn execute_run_guest_backend(
     }
 }
 
+fn format_trace_policy_list(policies: &PolicySet) -> String {
+    let raw = policies.format_effective_log();
+    raw.strip_prefix("[Policy] effective: ")
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|tok| tok.contains('='))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+const fn trace_memory_layout_str(layout: DramLayout) -> &'static str {
+    match layout {
+        DramLayout::Gb4 => "4gb",
+        DramLayout::Gb6 => "6gb",
+        DramLayout::Gb8 => "8gb",
+        DramLayout::Gb12 => "12gb",
+    }
+}
+
+fn open_live_trace_recorder(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    build_info: &viberden_build_info::BuildIdentity,
+) -> Result<Option<SharedLiveTraceRecorder>, String> {
+    let Some(rec) = args.log.record_trace.as_ref() else {
+        return Ok(None);
+    };
+    if rec.out_trace.is_dir() {
+        return Err(format!(
+            "`--record-trace` path is a directory: {}",
+            rec.out_trace.display()
+        ));
+    }
+    let meta = VrTraceMetadata {
+        platform: resolved.platform,
+        title_id: TitleId::new(0),
+        trace_revision: 1,
+        producer_build: build_info.version_tag(),
+        memory_layout: String::from(trace_memory_layout_str(resolved.dram_layout)),
+        effective_policies: format_trace_policy_list(&resolved.policies),
+        surface_width: 1280,
+        surface_height: 720,
+    };
+    let recorder = LiveTraceRecorder::new(meta, VrTraceLimits::default(), rec.from_frame)
+        .map_err(|err| format!("failed to initialize live trace recorder: {err}"))?;
+    Ok(Some(Arc::new(Mutex::new(Some(recorder)))))
+}
+
+fn finish_and_publish_live_trace(
+    rec_args: Option<&crate::args::RecordArgs>,
+    recorder: Option<SharedLiveTraceRecorder>,
+) -> Result<(), String> {
+    let (Some(rec), Some(rec_arc)) = (rec_args, recorder) else {
+        return Ok(());
+    };
+    let taken = rec_arc
+        .lock()
+        .map_err(|_| String::from("live trace recorder mutex poisoned"))?
+        .take()
+        .ok_or_else(|| String::from("live trace recorder already finalized"))?;
+    let doc = taken
+        .finish()
+        .map_err(|err| format!("failed to finalize live trace capture: {err}"))?;
+    let encoded = encode_trace(&doc, VrTraceCodec::Lz4Chunks, &VrTraceLimits::default())
+        .map_err(|err| format!("failed to encode live trace capture: {err}"))?;
+    crate::replay::publish_atomic_file(&rec.out_trace, &encoded)
+}
+
 fn run_guest_image(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
@@ -5717,6 +6049,13 @@ fn run_guest_image(
         }
     };
     let live_input_summary = live_input.clone();
+    let trace_recorder = match open_live_trace_recorder(args, resolved, build_info) {
+        Ok(rec) => rec,
+        Err(err) => {
+            finish_session_log_on_error(session_log.as_ref(), "record_trace", &err, 0);
+            return Err(err);
+        }
+    };
 
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
@@ -5733,6 +6072,7 @@ fn run_guest_image(
                 selection,
                 run_started,
                 live_input,
+                trace_recorder: trace_recorder.clone(),
             },
         },
         sd_fs,
@@ -5753,6 +6093,11 @@ fn run_guest_image(
             return Err(err);
         }
     };
+    if let Err(err) = finish_and_publish_live_trace(args.log.record_trace.as_ref(), trace_recorder)
+    {
+        finish_session_log_on_error(session_log.as_ref(), "record_trace", &err, 0);
+        return Err(err);
+    }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     finish_run_session_artifacts(
         args,
@@ -13062,6 +13407,7 @@ mod tests {
             selection: sel,
             run_started: started,
             live_input: None,
+            trace_recorder: None,
         };
         super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log);
         let binder_id = {
@@ -13137,16 +13483,12 @@ mod tests {
             selection: viberden_policy::LogSelection::off(),
             run_started: started,
             live_input: None,
+            trace_recorder: None,
         };
         assert!(opts_none.live_control().is_none());
         let opts_ctrl = super::SingleCpuRuntimeOptions {
-            vk_validation: false,
-            failed_shader_dump_dir: None,
             control: Some((&live, &quit)),
-            session_log: None,
-            selection: viberden_policy::LogSelection::off(),
-            run_started: started,
-            live_input: None,
+            ..opts_none
         };
         assert!(std::sync::Arc::ptr_eq(
             &opts_ctrl.live_control().unwrap(),
@@ -13636,6 +13978,7 @@ mod tests {
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                     live_input: None,
+                    trace_recorder: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -13655,6 +13998,7 @@ mod tests {
             false,
             None,
             Some(std::sync::Arc::clone(&live)),
+            None,
         )
         .unwrap();
         let as_view = viberden_hos::services::nvdrv::OwnedNvGpuAsView::unbound();
@@ -13722,6 +14066,7 @@ mod tests {
                         selection: viberden_policy::LogSelection::off(),
                         run_started: std::time::Instant::now(),
                         live_input: None,
+                        trace_recorder: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
                 )
@@ -13771,6 +14116,7 @@ mod tests {
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                     live_input: None,
+                    trace_recorder: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -13801,6 +14147,7 @@ mod tests {
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                     live_input: None,
+                    trace_recorder: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
             )
@@ -14040,6 +14387,7 @@ mod tests {
                     selection: viberden_policy::LogSelection::off(),
                     run_started: std::time::Instant::now(),
                     live_input: Some(std::sync::Arc::clone(&hub)),
+                    trace_recorder: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )?;
@@ -14586,6 +14934,7 @@ mod tests {
                 selection: viberden_policy::LogSelection::off(),
                 run_started: std::time::Instant::now(),
                 live_input: Some(std::sync::Arc::clone(&hub)),
+                trace_recorder: None,
             },
         );
 
@@ -16286,5 +16635,426 @@ mod tests {
             teardown_host_memory(&host_a).unwrap();
             teardown_host_memory(&host_b).unwrap();
         }
+    }
+
+    fn open_test_live_recorder(
+        out_trace: PathBuf,
+    ) -> (
+        crate::args::RecordArgs,
+        super::ResolvedRunConfig,
+        super::SharedLiveTraceRecorder,
+    ) {
+        let rec_args = crate::args::RecordArgs {
+            out_trace,
+            from_frame: NonZeroU64::new(1).unwrap(),
+        };
+        let run_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(16).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: crate::args::RunLogArgs {
+                record_trace: Some(rec_args.clone()),
+                ..crate::args::RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&run_args, Ok(None)).unwrap();
+        let recorder =
+            super::open_live_trace_recorder(&run_args, &resolved, crate::replay::build_identity())
+                .unwrap()
+                .unwrap();
+        (rec_args, resolved, recorder)
+    }
+
+    #[test]
+    fn live_vrtrace_capture_decodes_replays_and_round_trips_with_identical_hashes() {
+        let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA7; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let tmp = RunTempDir::new("w22_live_vrtrace_rt");
+        let (captured_path, re_path, out_dir) = (
+            tmp.0.join("captured.vrtrace"),
+            tmp.0.join("re.vrtrace"),
+            tmp.0.join("replay_out"),
+        );
+
+        let mut linear1_bgra = Vec::with_capacity(32);
+        let mut expected1_rgba = Vec::with_capacity(32);
+        for y in 0_u8..2 {
+            for x in 0_u8..4 {
+                let (r, g, b, a) = (x * 40 + 10, y * 100 + 20, x * 20 + 5, 0xFF);
+                linear1_bgra.extend_from_slice(&[b, g, r, a]);
+                expected1_rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let mut linear2_rgba = Vec::with_capacity(32);
+        for y in 0_u8..2 {
+            for x in 0_u8..4 {
+                linear2_rgba.extend_from_slice(&[y * 120 + 3, x * 50 + 7, 0xCC, 0xEE]);
+            }
+        }
+        let mut expected2_flipv = Vec::with_capacity(32);
+        expected2_flipv.extend_from_slice(&linear2_rgba[16..32]);
+        expected2_flipv.extend_from_slice(&linear2_rgba[0..16]);
+
+        let (rec_args, resolved, recorder) = open_test_live_recorder(captured_path.clone());
+
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let mut publisher = HostMappingPublisher::new(host.as_ref());
+        let mut booted = boot_nro_guest(
+            &ret_nro,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap()
+        .into_process();
+        let (handle1, handle2, _) = test_setup_swizzled_nvmap_surfaces(
+            host.as_ref(),
+            &mut booted,
+            &mut publisher,
+            &linear1_bgra,
+            &linear2_rgba,
+        );
+        let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+            &booted.nvdrv_state,
+            vec![std::sync::Arc::clone(&host)],
+            &resolved.policies,
+            false,
+            None,
+            None,
+            Some(std::sync::Arc::clone(&recorder)),
+        )
+        .unwrap();
+        super::install_vi_present_hook(
+            &booted.vi_state,
+            &booted.nvdrv_state,
+            &host,
+            &gpu_diag,
+            &super::SingleCpuRuntimeOptions {
+                vk_validation: false,
+                failed_shader_dump_dir: None,
+                control: None,
+                session_log: None,
+                selection: viberden_policy::LogSelection::off(),
+                run_started: std::time::Instant::now(),
+                live_input: None,
+                trace_recorder: Some(std::sync::Arc::clone(&recorder)),
+            },
+        );
+
+        let binder_id = {
+            let mut g = booted.vi_state.lock().unwrap();
+            let d = g.open_display("Default").unwrap();
+            g.create_stray_layer(d).unwrap().1
+        };
+        test_prealloc_and_queue_4x2(
+            &booted.vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_BGRA8888,
+            handle1,
+            0,
+        );
+        test_prealloc_and_queue_4x2(
+            &booted.vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            handle2,
+            crate::frame_stream::TRANSFORM_FLIP_V,
+        );
+        drop(booted);
+        teardown_host_memory(&host).unwrap();
+
+        super::finish_and_publish_live_trace(Some(&rec_args), Some(recorder)).unwrap();
+        assert!(captured_path.is_file());
+        let cap_doc = viberden_gpu_core::decode_trace(
+            &fs::read(&captured_path).unwrap(),
+            &viberden_gpu_core::VrTraceLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            !cap_doc.metadata().effective_policies.is_empty()
+                && cap_doc.metadata().effective_policies.contains('='),
+            "policies={}",
+            cap_doc.metadata().effective_policies
+        );
+
+        // Decode + replay + round-trip (`--record re.vrtrace --record-from 2`).
+        let replay_report = crate::replay::run_replay(
+            &crate::args::ReplayArgs {
+                input: crate::args::TraceInput::File(captured_path),
+                out_dir: out_dir.clone(),
+                frame_limit: None,
+                validation: false,
+                record: Some(crate::args::RecordArgs {
+                    out_trace: re_path.clone(),
+                    from_frame: NonZeroU64::new(2).unwrap(),
+                }),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(
+            replay_report.contains("round_trip: status=ok from_frame=2 compared=1"),
+            "report={replay_report}"
+        );
+        assert!(re_path.is_file());
+        let h1 = viberden_gpu_core::Xxh3Hash128::of(&expected1_rgba);
+        let h2 = viberden_gpu_core::Xxh3Hash128::of(&expected2_flipv);
+        let hashes = fs::read_to_string(out_dir.join("hashes.txt")).unwrap();
+        assert!(hashes.contains(&format!("1 4x2 {h1}")), "hashes={hashes}");
+        assert!(hashes.contains(&format!("2 4x2 {h2}")), "hashes={hashes}");
+    }
+
+    #[test]
+    fn run_nro_record_trace_fails_closed_on_directory_or_zero_frames() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA8; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let tmp = RunTempDir::new("w22_live_vrtrace_err");
+        let nro_path = tmp.0.join("ret.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+
+        // 1. Target path is an existing directory -> fail closed before execution.
+        let dir_err = super::run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path.clone()),
+                platform: Some(Platform::Switch1),
+                cpu: Some(CpuBackend::Interp),
+                max_steps: NonZeroU64::new(16).unwrap(),
+                argv: None,
+                sd_dir: None,
+                json: false,
+                log: crate::args::RunLogArgs {
+                    record_trace: Some(crate::args::RecordArgs {
+                        out_trace: tmp.0.clone(),
+                        from_frame: NonZeroU64::new(1).unwrap(),
+                    }),
+                    ..crate::args::RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("is a directory"), "err={dir_err}");
+
+        // 2. Zero presented frames -> fail closed without creating a partial trace file.
+        let zero_path = tmp.0.join("zero.vrtrace");
+        let zero_err = super::run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                platform: Some(Platform::Switch1),
+                cpu: Some(CpuBackend::Interp),
+                max_steps: NonZeroU64::new(16).unwrap(),
+                argv: None,
+                sd_dir: None,
+                json: false,
+                log: crate::args::RunLogArgs {
+                    record_trace: Some(crate::args::RecordArgs {
+                        out_trace: zero_path.clone(),
+                        from_frame: NonZeroU64::new(1).unwrap(),
+                    }),
+                    ..crate::args::RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(
+            zero_err.contains("finalize live trace capture"),
+            "err={zero_err}"
+        );
+        assert!(!zero_path.exists());
+
+        // 3. `presented_frame_to_layer` maps `TRANSFORM_FLIP_H` -> `PresentTransform::FlipH`.
+        let flip_h_layer = super::presented_frame_to_layer(
+            viberden_hos::PresentedFrameInfo {
+                frame_number: 1,
+                width: 4,
+                height: 2,
+                stride: 4,
+                format: crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+                external_format: 0,
+                buffer_handle: 1,
+                offset: 0,
+                transform: crate::frame_stream::TRANSFORM_FLIP_H,
+                crop: [0, 0, 0, 0],
+            },
+            viberden_gpu_core::SurfaceBacking::GuestPhysical {
+                paddr: viberden_types::GuestPAddr::new(0x1000),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            flip_h_layer.transform,
+            viberden_gpu_core::PresentTransform::FlipH
+        );
+    }
+
+    #[test]
+    fn recording_gpu_bus_captures_real_gpfifo_dma_and_replays_identically() {
+        use viberden_hos::ipc::IpcBridge as _;
+        let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA9; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let tmp = RunTempDir::new("w22_gpfifo_live_cap");
+        let (captured_path, re_path, out_dir) = (
+            tmp.0.join("dma_cap.vrtrace"),
+            tmp.0.join("dma_re.vrtrace"),
+            tmp.0.join("dma_replay_out"),
+        );
+        let (rec_args, resolved, recorder) = open_test_live_recorder(captured_path.clone());
+
+        let expected_pixels = [0x33_u8, 0x66, 0x99, 0xFF].repeat(16);
+        run_with_single_host(TEST_DRAM_BYTES, |host| {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &ret_nro,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )?;
+            let _gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+                &booted.nvdrv_state,
+                vec![std::sync::Arc::clone(host)],
+                &resolved.policies,
+                false,
+                None,
+                None,
+                Some(std::sync::Arc::clone(&recorder)),
+            )?;
+            let base_va = 0x2000_0000_u64;
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                GuestVAddr::new(base_va),
+                ByteLen::new(0x4000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )?;
+            let (src_guest_va, pb_guest_va) = (base_va + 0x1000, base_va + 0x3000);
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+            let tls_va = booted.plan.tls_va;
+            let mut client = NvDrvTestClient {
+                booted: &mut booted,
+                hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                host_ops: SingleHostOps {
+                    publisher: &mut publisher,
+                },
+                tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1),
+                nv_gh,
+                a_addr: base_va,
+                inline_addr: base_va + 0x400,
+                b_addr: base_va + 0x800,
+            };
+            let (gpu_fd, gpu_base) =
+                client.setup_gpu_channel_and_map(tmem_gh, src_guest_va, 0x3000);
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(src_guest_va),
+                    WriterId::HleService(0),
+                    &expected_pixels,
+                )
+                .unwrap();
+            let (src_gpu, dst_gpu, pb_gpu) = (gpu_base, gpu_base + 0x1000, gpu_base + 0x2000);
+            let hdr = |m: u32, cnt: u32, inc: bool| -> u32 {
+                (if inc { 1_u32 } else { 3_u32 } << 29) | (cnt << 16) | (4 << 13) | m
+            };
+            let dma_words = [
+                hdr(0x0000, 1, false),
+                viberden_hw_spec::maxwell::MaxwellEngineClass::MaxwellDma as u32,
+                hdr(0x0100, 4, true),
+                (src_gpu >> 32) as u32,
+                src_gpu as u32,
+                (dst_gpu >> 32) as u32,
+                dst_gpu as u32,
+                hdr(0x0106, 1, false),
+                64,
+                hdr(0x00C0, 1, false),
+                2 | (1 << 7) | (1 << 8),
+            ];
+            assert_eq!(
+                client.submit_words(gpu_fd, pb_guest_va, pb_gpu, &dma_words),
+                viberden_hos::services::nvdrv::NvResult::Success.as_u32()
+            );
+            let mut g = recorder.lock().unwrap();
+            let rec = g.as_mut().unwrap();
+            let sp = rec.primary_space();
+            rec.record_present(viberden_gpu_core::PresentLayer {
+                backing: viberden_gpu_core::SurfaceBacking::GpuVirtual {
+                    address_space: sp,
+                    gpu_va: viberden_types::GpuVAddr::new(dst_gpu),
+                },
+                layout: viberden_gpu_core::SurfaceMemoryLayout::Linear { stride_bytes: 16 },
+                width: 4,
+                height: 4,
+                format: viberden_gpu_core::PixelFormat::Rgba8Unorm,
+                crop: viberden_gpu_core::SurfaceRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                },
+                transform: viberden_gpu_core::PresentTransform::Identity,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        super::finish_and_publish_live_trace(Some(&rec_args), Some(recorder)).unwrap();
+        let report = crate::replay::run_replay(
+            &crate::args::ReplayArgs {
+                input: crate::args::TraceInput::File(captured_path),
+                out_dir: out_dir.clone(),
+                frame_limit: None,
+                validation: false,
+                record: Some(crate::args::RecordArgs {
+                    out_trace: re_path,
+                    from_frame: NonZeroU64::new(1).unwrap(),
+                }),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(report.contains("round_trip: status=ok from_frame=1 compared=1"));
+        let want_hash = viberden_gpu_core::Xxh3Hash128::of(&expected_pixels);
+        let hashes = fs::read_to_string(out_dir.join("hashes.txt")).unwrap();
+        assert!(
+            hashes.contains(&format!("1 4x4 {want_hash}")),
+            "hashes={hashes}"
+        );
     }
 }

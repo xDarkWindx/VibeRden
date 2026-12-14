@@ -2665,7 +2665,7 @@ fn spirv_val_validates_w18_point_size_and_point_coord() {
     assert_spirv_val_ok("w18_fs_ignores_fixed_point_size", &res_fs_with_ps.spirv);
 
     // Fragment invert_point_coord_y (POINT_SPRITE.origin == Bottom) emits OpFSub (131) ONLY on PointCoord.y.
-    const OP_FSUB: u16 = 131;
+    let op_fsub: u16 = 131;
     let count_op = |words: &[u32], opcode: u16| -> usize {
         let mut idx = 5usize;
         let mut hits = 0usize;
@@ -2679,19 +2679,19 @@ fn spirv_val_validates_w18_point_size_and_point_coord() {
         }
         hits
     };
-    assert_eq!(count_op(&res_fs.spirv, OP_FSUB), 0);
+    assert_eq!(count_op(&res_fs.spirv, op_fsub), 0);
     let cfg_inv = TranslateConfig {
         invert_point_coord_y: true,
         ..TranslateConfig::default()
     };
     let res_fs_inv = translate_maxwell_to_spirv(&fs_stream, &cfg_inv).unwrap();
     assert_ne!(res_fs.cache_key, res_fs_inv.cache_key);
-    assert_eq!(count_op(&res_fs_inv.spirv, OP_FSUB), 1);
+    assert_eq!(count_op(&res_fs_inv.spirv, op_fsub), 1);
     assert_spirv_val_ok("w18_fs_point_coord_bottom_invert", &res_fs_inv.spirv);
 
     // PointCoord.x alone must NEVER be inverted even when invert_point_coord_y is true.
     let fs_x_only = build_stream(fs_hdr, &[ipa_s, enc_exit()]);
     let res_fs_x_inv = translate_maxwell_to_spirv(&fs_x_only, &cfg_inv).unwrap();
-    assert_eq!(count_op(&res_fs_x_inv.spirv, OP_FSUB), 0);
+    assert_eq!(count_op(&res_fs_x_inv.spirv, op_fsub), 0);
     assert_spirv_val_ok("w18_fs_point_coord_x_not_inverted", &res_fs_x_inv.spirv);
 }

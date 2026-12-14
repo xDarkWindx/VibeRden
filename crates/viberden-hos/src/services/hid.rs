@@ -1,11 +1,15 @@
 //! Horizon OS `hid` pure Layer 1 service (`#![forbid(unsafe_code)]`).
 //!
 //! Implements:
-//! - [`HidServer`] (`hid::IHidServer`): `CreateAppletResource` (0) and explicit `StubOk` commands
-//!   required by `libnx` `padConfigureInput` (`100`, `102`, `103`, `109`, `120`, `122`).
+//! - Authentic Switch Pro Controller (`NpadStyleTag::Fullkey`, Player 1 `entry_idx = 0`) and
+//!   optional Handheld (`entry_idx = 8`) mirror in `NpadSharedMemoryFormat` (`0x9A00`), plus
+//!   Switch HID Keyboard LIFO (`0x3800`, `KeyboardState` = `0x30` B).
+//! - [`HidServer`] (`hid::IHidServer`): `CreateAppletResource` (0), device activation (`1`, `11`,
+//!   `21`, `31`), stateful Npad configuration/query (`100..=104`, `106..=109`, `120..=124`, `128`,
+//!   `129`), and vibration (`200..=206`).
 //! - [`AppletResource`] (`hid::IAppletResource`): `GetSharedMemoryHandle` (0) returning a
-//!   persistent service-owned `KSharedMemory` (`0x40000` bytes, `Perm_R` user) backed by
-//!   `ctx.hid_shared_memory_paddr()`, released in `on_close`.
+//!   persistent service-owned `KSharedMemory` (`0x40000` bytes, `Perm_R` user).
+//! - [`ActiveVibrationDeviceList`] (`hid::IActiveVibrationDeviceList`).
 
 use std::collections::BTreeMap;
 
@@ -21,26 +25,190 @@ use crate::result::ResultCode;
 
 /// Exact Horizon OS HID shared memory size (`0x40000` bytes = 256 KiB).
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
+/// Byte offset of `KeyboardSharedMemoryFormat` inside `SharedMemoryFormat` (`0x3800`).
+pub const HID_KEYBOARD_SHM_OFFSET: usize = 0x3800;
+/// Byte size of `Lifo<KeyboardState, 17>` (`0x3D8` = `0x20` header + `17 * 0x38`).
+pub const HID_KEYBOARD_LIFO_SIZE: usize = 0x3D8;
+/// Byte size of `AtomicStorage<KeyboardState>` (`0x38` = `8` outer seq + `0x30` state).
+pub const HID_KEYBOARD_ATOMIC_STORAGE_SIZE: usize = 0x38;
 /// Byte offset of `NpadSharedMemoryFormat` inside `SharedMemoryFormat` (`0x9A00`).
 pub const HID_NPAD_SHM_OFFSET: usize = 0x9A00;
 /// Number of `NpadSharedMemoryEntry` slots (`10`: No1..No8, Handheld, Other).
 pub const HID_NPAD_ENTRY_COUNT: usize = 10;
 /// Byte stride of each `NpadSharedMemoryEntry` (`0x5000`).
 pub const HID_NPAD_ENTRY_STRIDE: usize = 0x5000;
+/// Byte offset of `fullkey_color` (`NpadFullKeyColorState`) inside `NpadInternalState` (`0x08`).
+pub const HID_NPAD_FULLKEY_COLOR_OFFSET: usize = 0x08;
 /// Byte offset of `fullkey_lifo` inside `NpadInternalState` (`0x28`).
 pub const HID_NPAD_FIRST_LIFO_OFFSET: usize = 0x28;
 /// Number of generic `Lifo<NPadGenericState, 17>` rings per `NpadInternalState` (`7`).
 pub const HID_NPAD_GENERIC_LIFO_COUNT: usize = 7;
 /// Byte size of a single `Lifo<NPadGenericState, 17>` (`0x350` = `0x20` header + `17 * 0x30`).
 pub const HID_NPAD_GENERIC_LIFO_SIZE: usize = 0x350;
+/// Byte offset of `device_type` inside `NpadInternalState` (`0x4188`).
+pub const HID_NPAD_DEVICE_TYPE_OFFSET: usize = 0x4188;
+/// Byte offset of `system_properties` inside `NpadInternalState` (`0x4190`).
+pub const HID_NPAD_SYSTEM_PROPERTIES_OFFSET: usize = 0x4190;
+/// Byte offset of `battery_level_dual` inside `NpadInternalState` (`0x419C`).
+pub const HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET: usize = 0x419C;
+/// Byte offset of `applet_footer_type` inside `NpadInternalState` (`0x41AC`).
+pub const HID_NPAD_APPLET_FOOTER_TYPE_OFFSET: usize = 0x41AC;
 /// Total ring buffer capacity of each HID LIFO (`17` entries).
 pub const HID_LIFO_TOTAL_BUFFER_COUNT: i64 = 17;
 /// Byte size of `AtomicStorage<NPadGenericState>` (`0x30` = `8` outer seq + `0x28` state).
 pub const HID_NPAD_ATOMIC_STORAGE_SIZE: usize = 0x30;
+/// Entry index for Player 1 (`NpadIdType::Player1 = 0`).
+pub const HID_NPAD_PLAYER1_ENTRY_IDX: usize = 0;
+/// Entry index for Handheld (`NpadIdType::Handheld = 0x20` -> slot `8`).
+pub const HID_NPAD_HANDHELD_ENTRY_IDX: usize = 8;
+/// `NpadAttribute` bits: `IsConnected (1 << 0) | IsWired (1 << 1)`.
+pub const HID_NPAD_ATTR_CONNECTED_WIRED: u32 = 0x3;
+/// `NpadBatteryLevel::Full` (`4`).
+pub const HID_NPAD_BATTERY_FULL: u32 = 4;
+/// Maximum absolute analog stick axis magnitude (`32767`).
+pub const HID_NPAD_STICK_AXIS_MAX: i32 = 32_767;
+/// Analog stick threshold (`16384`) for deriving digital `StickL*` / `StickR*` button bits.
+pub const HID_NPAD_STICK_DIGITAL_THRESHOLD: i32 = 16_384;
+/// Default Switch Pro Controller body RGBA color (`#323232FF`).
+pub const HID_NPAD_PRO_BODY_COLOR: u32 = 0xFF32_3232;
+/// Default Switch Pro Controller button RGBA color (`#E6E6E6FF`).
+pub const HID_NPAD_PRO_BUTTON_COLOR: u32 = 0xFFE6_E6E6;
+
+/// Horizon OS `nn::hid::NpadButton` bit masks (`hid_types.h`).
+pub mod npad_button {
+    /// A button (`1 << 0`).
+    pub const A: u64 = 1 << 0;
+    /// B button (`1 << 1`).
+    pub const B: u64 = 1 << 1;
+    /// X button (`1 << 2`).
+    pub const X: u64 = 1 << 2;
+    /// Y button (`1 << 3`).
+    pub const Y: u64 = 1 << 3;
+    /// Left stick click (`1 << 4`).
+    pub const STICK_L: u64 = 1 << 4;
+    /// Right stick click (`1 << 5`).
+    pub const STICK_R: u64 = 1 << 5;
+    /// L shoulder button (`1 << 6`).
+    pub const L: u64 = 1 << 6;
+    /// R shoulder button (`1 << 7`).
+    pub const R: u64 = 1 << 7;
+    /// ZL trigger button (`1 << 8`).
+    pub const ZL: u64 = 1 << 8;
+    /// ZR trigger button (`1 << 9`).
+    pub const ZR: u64 = 1 << 9;
+    /// Plus (`+`) button (`1 << 10`).
+    pub const PLUS: u64 = 1 << 10;
+    /// Minus (`-`) button (`1 << 11`).
+    pub const MINUS: u64 = 1 << 11;
+    /// D-Pad Left (`1 << 12`).
+    pub const LEFT: u64 = 1 << 12;
+    /// D-Pad Up (`1 << 13`).
+    pub const UP: u64 = 1 << 13;
+    /// D-Pad Right (`1 << 14`).
+    pub const RIGHT: u64 = 1 << 14;
+    /// D-Pad Down (`1 << 15`).
+    pub const DOWN: u64 = 1 << 15;
+    /// Left stick virtual Left (`1 << 16`).
+    pub const STICK_L_LEFT: u64 = 1 << 16;
+    /// Left stick virtual Up (`1 << 17`).
+    pub const STICK_L_UP: u64 = 1 << 17;
+    /// Left stick virtual Right (`1 << 18`).
+    pub const STICK_L_RIGHT: u64 = 1 << 18;
+    /// Left stick virtual Down (`1 << 19`).
+    pub const STICK_L_DOWN: u64 = 1 << 19;
+    /// Right stick virtual Left (`1 << 20`).
+    pub const STICK_R_LEFT: u64 = 1 << 20;
+    /// Right stick virtual Up (`1 << 21`).
+    pub const STICK_R_UP: u64 = 1 << 21;
+    /// Right stick virtual Right (`1 << 22`).
+    pub const STICK_R_RIGHT: u64 = 1 << 22;
+    /// Right stick virtual Down (`1 << 23`).
+    pub const STICK_R_DOWN: u64 = 1 << 23;
+}
+
+/// Controller input sample written into Horizon OS `NPadGenericState` LIFO rings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidInputSample {
+    /// Physical `nn::hid::NpadButton` bitmask (bits `0..16`, plus any explicit extended bits).
+    pub buttons: u64,
+    /// Left analog stick X axis (clamped to `-32767..=32767`).
+    pub left_x: i32,
+    /// Left analog stick Y axis (clamped to `-32767..=32767`).
+    pub left_y: i32,
+    /// Right analog stick X axis (clamped to `-32767..=32767`).
+    pub right_x: i32,
+    /// Right analog stick Y axis (clamped to `-32767..=32767`).
+    pub right_y: i32,
+}
+
+impl HidInputSample {
+    /// Clamps all 4 analog stick axes to Horizon's valid `-32767..=32767` range.
+    #[must_use]
+    pub const fn clamped_sticks(&self) -> (i32, i32, i32, i32) {
+        (
+            clamp_stick(self.left_x),
+            clamp_stick(self.left_y),
+            clamp_stick(self.right_x),
+            clamp_stick(self.right_y),
+        )
+    }
+
+    /// Returns `self.buttons` combined with digital stick pseudo-buttons (`StickL*`/`StickR*`)
+    /// derived automatically at `±16384`.
+    #[must_use]
+    pub const fn effective_buttons(&self) -> u64 {
+        let (lx, ly, rx, ry) = self.clamped_sticks();
+        let mut bits = self.buttons;
+        if lx <= -HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_L_LEFT;
+        }
+        if lx >= HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_L_RIGHT;
+        }
+        if ly >= HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_L_UP;
+        }
+        if ly <= -HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_L_DOWN;
+        }
+        if rx <= -HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_R_LEFT;
+        }
+        if rx >= HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_R_RIGHT;
+        }
+        if ry >= HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_R_UP;
+        }
+        if ry <= -HID_NPAD_STICK_DIGITAL_THRESHOLD {
+            bits |= npad_button::STICK_R_DOWN;
+        }
+        bits
+    }
+}
+
+/// Switch HID keyboard sample written into `KeyboardSharedMemoryFormat` (`0x3800`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidKeyboardSample {
+    /// Keyboard modifier bitmask (low 32 bits match `nn::hid::KeyboardModifier`).
+    pub modifier: u64,
+    /// 256-bit USB HID keycode bitset (`[u64; 4]`).
+    pub keys: [u64; 4],
+}
+
+const fn clamp_stick(v: i32) -> i32 {
+    if v > HID_NPAD_STICK_AXIS_MAX {
+        HID_NPAD_STICK_AXIS_MAX
+    } else if v < -HID_NPAD_STICK_AXIS_MAX {
+        -HID_NPAD_STICK_AXIS_MAX
+    } else {
+        v
+    }
+}
 
 /// Allocates and initializes a deterministic `0x40000`-byte Horizon OS HID shared memory image
-/// with `>= 2` consecutive valid Npad LIFO states per entry (outer `AtomicStorage::sampling_number`
-/// encoded as `state.sampling_number << 1`, incrementing by `1`, zero torn reads).
+/// with authentic Switch Pro Controller metadata on Player 1 (`entry_idx = 0`), Handheld mirror
+/// (`entry_idx = 8`), and an initialized Switch Keyboard LIFO at `0x3800`.
 #[must_use]
 pub fn encode_hid_shared_memory() -> Vec<u8> {
     let mut buf = vec![0u8; HID_SHARED_MEMORY_SIZE];
@@ -48,29 +216,96 @@ pub fn encode_hid_shared_memory() -> Vec<u8> {
     buf
 }
 
-/// Initializes an existing `0x40000`-byte HID shared memory buffer in place with valid Npad LIFO
-/// entries (2 consecutive states at slots `0` and `1` with inner `sampling_number` `1` and `2`
-/// and outer `AtomicStorage::sampling_number` `2` and `4`).
+/// Initializes an existing `0x40000`-byte HID shared memory buffer in place with valid Keyboard
+/// (`0x3800`) and Npad (`0x9A00`) LIFO entries (`2` consecutive untorn states per ring).
 pub fn init_hid_shared_memory(buf: &mut [u8]) {
+    init_keyboard_shared_memory(buf);
     for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
         let Some(entry_base) =
             HID_NPAD_SHM_OFFSET.checked_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE))
         else {
             continue;
         };
-        // Mark Handheld (index 8) and Player 1 Fullkey (index 0) as connected styles.
-        let (style_tag, connected_attr): (u32, u32) = match entry_idx {
-            0 => (1, 1), // NpadStyleSet::Fullkey (1 << 0), is_connected
-            8 => (2, 1), // NpadStyleSet::Handheld (1 << 1), is_connected
-            _ => (0, 0),
+        let (style_tag, device_type, color_attr, connected_attr, footer_type): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u8,
+        ) = match entry_idx {
+            HID_NPAD_PLAYER1_ENTRY_IDX => (
+                1,                             // NpadStyleSet::Fullkey
+                1,                             // DeviceType::FullKey
+                0,                             // ColorAttribute::Ok
+                HID_NPAD_ATTR_CONNECTED_WIRED, // IsConnected | IsWired
+                12,                            // AppletFooterUiType::SwitchProController
+            ),
+            HID_NPAD_HANDHELD_ENTRY_IDX => (
+                2,                             // NpadStyleSet::Handheld
+                0x0C,                          // handheld_left | handheld_right
+                2,                             // ColorAttribute::NoController (fullkey color)
+                HID_NPAD_ATTR_CONNECTED_WIRED, // IsConnected | IsWired
+                4,                             // AppletFooterUiType::HandheldJoyConLeftJoyConRight
+            ),
+            _ => (0, 0, 2, 0, 0),
         };
         write_u32_le(buf, entry_base, style_tag);
+        // fullkey_color: attribute, body RGBA, button RGBA.
+        write_u32_le(
+            buf,
+            entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET),
+            color_attr,
+        );
+        if entry_idx == HID_NPAD_PLAYER1_ENTRY_IDX {
+            write_u32_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET + 4),
+                HID_NPAD_PRO_BODY_COLOR,
+            );
+            write_u32_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET + 8),
+                HID_NPAD_PRO_BUTTON_COLOR,
+            );
+        }
+        write_u32_le(
+            buf,
+            entry_base.saturating_add(HID_NPAD_DEVICE_TYPE_OFFSET),
+            device_type,
+        );
+        if connected_attr != 0 {
+            // is_charging_joy_dual (bit 0) | is_powered_joy_dual (bit 3).
+            write_i64_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_SYSTEM_PROPERTIES_OFFSET),
+                0x09,
+            );
+            write_u32_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET),
+                HID_NPAD_BATTERY_FULL,
+            );
+            write_u32_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 4),
+                HID_NPAD_BATTERY_FULL,
+            );
+            write_u32_le(
+                buf,
+                entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 8),
+                HID_NPAD_BATTERY_FULL,
+            );
+            if let Some(footer) =
+                buf.get_mut(entry_base.saturating_add(HID_NPAD_APPLET_FOOTER_TYPE_OFFSET))
+            {
+                *footer = footer_type;
+            }
+        }
 
         for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
             let lifo_base = entry_base
                 .saturating_add(HID_NPAD_FIRST_LIFO_OFFSET)
                 .saturating_add(lifo_idx.saturating_mul(HID_NPAD_GENERIC_LIFO_SIZE));
-            // Lifo header: timestamp (0), total_buffer_count (17), buffer_tail (1), buffer_count (2).
             write_i64_le(buf, lifo_base, 0);
             write_i64_le(
                 buf,
@@ -80,25 +315,182 @@ pub fn init_hid_shared_memory(buf: &mut [u8]) {
             write_i64_le(buf, lifo_base.saturating_add(0x10), 1);
             write_i64_le(buf, lifo_base.saturating_add(0x18), 2);
 
-            // Populate 2 consecutive states (slot 0 -> sampling_number 1, slot 1 -> sampling_number 2).
             for slot in 0..2_usize {
                 let seq = i64::try_from(slot.saturating_add(1)).unwrap_or(1);
                 let slot_base = lifo_base
                     .saturating_add(0x20)
                     .saturating_add(slot.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
-                // Outer AtomicStorage::sampling_number (+0x00) is `state.sampling_number << 1`
-                // (`ring_lifo.h:50`), paired with inner NPadGenericState::sampling_number (+0x08).
                 write_i64_le(buf, slot_base, seq.wrapping_shl(1));
                 write_i64_le(buf, slot_base.saturating_add(0x08), seq);
-                // connection_status at +0x28 inside AtomicStorage (+0x20 inside NPadGenericState).
                 write_u32_le(buf, slot_base.saturating_add(0x28), connected_attr);
             }
         }
     }
 }
 
+fn init_keyboard_shared_memory(buf: &mut [u8]) {
+    let base = HID_KEYBOARD_SHM_OFFSET;
+    write_i64_le(buf, base, 0);
+    write_i64_le(buf, base.saturating_add(0x08), HID_LIFO_TOTAL_BUFFER_COUNT);
+    write_i64_le(buf, base.saturating_add(0x10), 1);
+    write_i64_le(buf, base.saturating_add(0x18), 2);
+    for slot in 0..2_usize {
+        let seq = i64::try_from(slot.saturating_add(1)).unwrap_or(1);
+        let slot_base = base
+            .saturating_add(0x20)
+            .saturating_add(slot.saturating_mul(HID_KEYBOARD_ATOMIC_STORAGE_SIZE));
+        write_i64_le(buf, slot_base, seq.wrapping_shl(1));
+        write_i64_le(buf, slot_base.saturating_add(0x08), seq);
+        // KeyboardAttribute::is_connected (bit 0) at +0x14 inside AtomicStorage (+0x0C in KeyboardState).
+        write_u32_le(buf, slot_base.saturating_add(0x14), 1);
+    }
+}
+
+/// Pushes a new controller sample into the Npad LIFO ring for `entry_idx` (`0..10`), optionally
+/// mirroring to `Handheld` (`entry_idx = 8`) so handheld-only titles/homebrews receive input too.
+///
+/// Returns `false` if `entry_idx >= HID_NPAD_ENTRY_COUNT` or `buf` is smaller than
+/// `HID_SHARED_MEMORY_SIZE`.
+pub fn push_hid_npad_sample(
+    buf: &mut [u8],
+    entry_idx: usize,
+    sample: HidInputSample,
+    mirror_handheld: bool,
+) -> bool {
+    if entry_idx >= HID_NPAD_ENTRY_COUNT || buf.len() < HID_SHARED_MEMORY_SIZE {
+        return false;
+    }
+    let buttons = sample.effective_buttons();
+    let (lx, ly, rx, ry) = sample.clamped_sticks();
+    let primary_lifo = usize::from(entry_idx == HID_NPAD_HANDHELD_ENTRY_IDX);
+    push_npad_entry_lifo(buf, entry_idx, primary_lifo, buttons, lx, ly, rx, ry);
+    if mirror_handheld && entry_idx != HID_NPAD_HANDHELD_ENTRY_IDX {
+        push_npad_entry_lifo(buf, HID_NPAD_HANDHELD_ENTRY_IDX, 1, buttons, lx, ly, rx, ry);
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper writing NPadGenericState fields directly into HID shared memory"
+)]
+fn push_npad_entry_lifo(
+    buf: &mut [u8],
+    entry_idx: usize,
+    lifo_idx: usize,
+    buttons: u64,
+    lx: i32,
+    ly: i32,
+    rx: i32,
+    ry: i32,
+) {
+    let entry_base =
+        HID_NPAD_SHM_OFFSET.saturating_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE));
+    let lifo_base = entry_base
+        .saturating_add(HID_NPAD_FIRST_LIFO_OFFSET)
+        .saturating_add(lifo_idx.saturating_mul(HID_NPAD_GENERIC_LIFO_SIZE));
+    let prev_tail = read_i64_le(buf, lifo_base.saturating_add(0x10)).unwrap_or(0);
+    let prev_count = read_i64_le(buf, lifo_base.saturating_add(0x18)).unwrap_or(0);
+    let prev_slot_idx =
+        usize::try_from(prev_tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap_or(0);
+    let prev_slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(prev_slot_idx.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
+    let prev_seq = read_i64_le(buf, prev_slot_base.saturating_add(0x08)).unwrap_or(0);
+    let next_seq = prev_seq.saturating_add(1);
+    let next_tail = prev_tail
+        .saturating_add(1)
+        .rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_count = prev_count
+        .saturating_add(1)
+        .min(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_slot_idx = usize::try_from(next_tail).unwrap_or(0);
+    let slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(next_slot_idx.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
+
+    write_i64_le(buf, slot_base, next_seq.wrapping_shl(1));
+    write_i64_le(buf, slot_base.saturating_add(0x08), next_seq);
+    write_u64_le(buf, slot_base.saturating_add(0x10), buttons);
+    write_i32_le(buf, slot_base.saturating_add(0x18), lx);
+    write_i32_le(buf, slot_base.saturating_add(0x1C), ly);
+    write_i32_le(buf, slot_base.saturating_add(0x20), rx);
+    write_i32_le(buf, slot_base.saturating_add(0x24), ry);
+    write_u32_le(
+        buf,
+        slot_base.saturating_add(0x28),
+        HID_NPAD_ATTR_CONNECTED_WIRED,
+    );
+    write_i64_le(buf, lifo_base.saturating_add(0x10), next_tail);
+    write_i64_le(buf, lifo_base.saturating_add(0x18), next_count);
+}
+
+/// Pushes a new Switch HID keyboard sample into `KeyboardSharedMemoryFormat` (`0x3800`).
+///
+/// Returns `false` if `buf` is too small to hold the keyboard LIFO.
+pub fn push_hid_keyboard_sample(buf: &mut [u8], sample: HidKeyboardSample) -> bool {
+    let min_len = HID_KEYBOARD_SHM_OFFSET.saturating_add(HID_KEYBOARD_LIFO_SIZE);
+    if buf.len() < min_len {
+        return false;
+    }
+    let lifo_base = HID_KEYBOARD_SHM_OFFSET;
+    let prev_tail = read_i64_le(buf, lifo_base.saturating_add(0x10)).unwrap_or(0);
+    let prev_count = read_i64_le(buf, lifo_base.saturating_add(0x18)).unwrap_or(0);
+    let prev_slot_idx =
+        usize::try_from(prev_tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap_or(0);
+    let prev_slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(prev_slot_idx.saturating_mul(HID_KEYBOARD_ATOMIC_STORAGE_SIZE));
+    let prev_seq = read_i64_le(buf, prev_slot_base.saturating_add(0x08)).unwrap_or(0);
+    let next_seq = prev_seq.saturating_add(1);
+    let next_tail = prev_tail
+        .saturating_add(1)
+        .rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_count = prev_count
+        .saturating_add(1)
+        .min(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_slot_idx = usize::try_from(next_tail).unwrap_or(0);
+    let slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(next_slot_idx.saturating_mul(HID_KEYBOARD_ATOMIC_STORAGE_SIZE));
+
+    write_i64_le(buf, slot_base, next_seq.wrapping_shl(1));
+    write_i64_le(buf, slot_base.saturating_add(0x08), next_seq);
+    let modifier_lo = u32::try_from(sample.modifier & u64::from(u32::MAX)).unwrap_or(0);
+    write_u32_le(buf, slot_base.saturating_add(0x10), modifier_lo);
+    write_u32_le(buf, slot_base.saturating_add(0x14), 1); // is_connected
+    for (idx, &word) in sample.keys.iter().enumerate() {
+        write_u64_le(
+            buf,
+            slot_base
+                .saturating_add(0x18)
+                .saturating_add(idx.saturating_mul(8)),
+            word,
+        );
+    }
+    write_i64_le(buf, lifo_base.saturating_add(0x10), next_tail);
+    write_i64_le(buf, lifo_base.saturating_add(0x18), next_count);
+    true
+}
+
+fn write_i32_le(dst: &mut [u8], offset: usize, val: i32) {
+    if let Some(end) = offset.checked_add(4)
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
 fn write_u32_le(dst: &mut [u8], offset: usize, val: u32) {
     if let Some(end) = offset.checked_add(4)
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_u64_le(dst: &mut [u8], offset: usize, val: u64) {
+    if let Some(end) = offset.checked_add(8)
         && let Some(slice) = dst.get_mut(offset..end)
     {
         slice.copy_from_slice(&val.to_le_bytes());
@@ -113,6 +505,12 @@ fn write_i64_le(dst: &mut [u8], offset: usize, val: i64) {
     }
 }
 
+fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
+}
+
 /// Static command table for `hid::IHidServer`.
 pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
@@ -121,39 +519,104 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 1,
+        name: "ActivateDebugPad",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 11,
         name: "ActivateTouchScreen",
         status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
+        cmd_id: 21,
+        name: "ActivateMouse",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 31,
+        name: "ActivateKeyboard",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 100,
         name: "SetSupportedNpadStyleSet",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "GetSupportedNpadStyleSet",
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 102,
         name: "SetSupportedNpadIdType",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 103,
         name: "ActivateNpad",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 104,
+        name: "DeactivateNpad",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 106,
+        name: "AcquireNpadStyleSetUpdateEventHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 107,
+        name: "DisconnectNpad",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 108,
+        name: "GetPlayerLedPattern",
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 109,
         name: "ActivateNpadWithRevision",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 120,
         name: "SetNpadJoyHoldType",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 121,
+        name: "GetNpadJoyHoldType",
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 122,
         name: "SetNpadJoyAssignmentModeSingleByDefault",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 123,
+        name: "SetNpadJoyAssignmentModeSingle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 124,
+        name: "SetNpadJoyAssignmentModeDual",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 128,
+        name: "SetNpadHandheldActivationMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 129,
+        name: "GetNpadHandheldActivationMode",
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 200,
@@ -275,6 +738,11 @@ impl VibrationValue {
 pub struct HidServer {
     vibration_permitted: bool,
     vibration_values: BTreeMap<u32, VibrationValue>,
+    supported_npad_style_set: u32,
+    npad_joy_hold_type: u64,
+    handheld_activation_mode: u64,
+    active_devices_mask: u8,
+    npad_style_update_event: Option<KernelObjectHandle>,
 }
 
 impl Default for HidServer {
@@ -290,6 +758,119 @@ impl HidServer {
         Self {
             vibration_permitted: true,
             vibration_values: BTreeMap::new(),
+            supported_npad_style_set: 0x07, // Fullkey | Handheld | JoyDual
+            npad_joy_hold_type: 0,          // Vertical
+            handheld_activation_mode: 0,    // Dual
+            active_devices_mask: 0,
+            npad_style_update_event: None,
+        }
+    }
+
+    /// Computes the Horizon OS `LedPattern` (`hid_server.cpp:743-771`) for `npad_id`.
+    #[must_use]
+    pub const fn player_led_pattern(npad_id: u32) -> u64 {
+        match npad_id {
+            0 => 0b0001,
+            1 => 0b0011,
+            2 => 0b0111,
+            3 => 0b1111,
+            4 => 0b1001,
+            5 => 0b0101,
+            6 => 0b1101,
+            7 => 0b0110,
+            _ => 0,
+        }
+    }
+
+    fn handle_acquire_npad_style_update_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let obj_h = if let Some(existing) = self.npad_style_update_event {
+            existing
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    self.npad_style_update_event = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_npad_config(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                self.active_devices_mask |= 1 << 0;
+                IpcResponse::ok()
+            }
+            21 => {
+                self.active_devices_mask |= 1 << 1;
+                IpcResponse::ok()
+            }
+            31 => {
+                self.active_devices_mask |= 1 << 2;
+                IpcResponse::ok()
+            }
+            100 => {
+                let Some(style_set) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                self.supported_npad_style_set = style_set;
+                IpcResponse::ok()
+            }
+            101 => IpcResponse::ok_raw(self.supported_npad_style_set.to_le_bytes().to_vec()),
+            102 | 103 | 109 | 122 | 123 | 124 => {
+                self.active_devices_mask |= 1 << 3;
+                IpcResponse::ok()
+            }
+            104 | 107 => {
+                self.active_devices_mask &= !(1 << 3);
+                IpcResponse::ok()
+            }
+            106 => self.handle_acquire_npad_style_update_event(ctx),
+            108 => {
+                let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                IpcResponse::ok_raw(Self::player_led_pattern(npad_id).to_le_bytes().to_vec())
+            }
+            120 => {
+                let Some(hold_type) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if hold_type > 1 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                self.npad_joy_hold_type = hold_type;
+                IpcResponse::ok()
+            }
+            121 => IpcResponse::ok_raw(self.npad_joy_hold_type.to_le_bytes().to_vec()),
+            128 => {
+                let Some(mode) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if mode >= 3 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                self.handheld_activation_mode = mode;
+                IpcResponse::ok()
+            }
+            129 => IpcResponse::ok_raw(self.handheld_activation_mode.to_le_bytes().to_vec()),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 
@@ -425,9 +1006,12 @@ impl ServiceHandler for HidServer {
                     always_move_handles: false,
                 }
             }
-            11 | 100 | 102 | 103 | 109 | 120 | 122 => {
+            11 => {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
+            }
+            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=124 | 128 | 129 => {
+                self.handle_npad_config(ctx, req)
             }
             // GetVibrationDeviceInfo (200): returns 8-byte VibrationDeviceInfo (LinearResonantActuator, None).
             200 => {
@@ -470,6 +1054,12 @@ impl ServiceHandler for HidServer {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(obj_h) = self.npad_style_update_event.take() {
+            let _ = ctx.release_service_ref(obj_h);
         }
     }
 }
@@ -757,21 +1347,31 @@ mod tests {
         router.reclaim_session(&mut kernel, res_sess);
         assert!(kernel.objects().get(obj1).is_err());
 
-        // All 7 declared StubOk commands (ActivateTouchScreen + padConfigureInput) succeed and are
-        // counted as StubOkCommand.
-        for cmd_id in [11_u32, 100, 102, 103, 109, 120, 122] {
+        // ActivateTouchScreen (11) stays StubOkCommand; padConfigureInput commands are Implemented.
+        let touch_req = build_cmif_req(true, &[], &[], &[], &[], &[], 11, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &touch_req
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            router
+                .gaps()
+                .ranked_entries()
+                .into_iter()
+                .any(|e| e.key.cmd_id == 11 && e.key.gap_kind == ServiceGapKind::StubOkCommand)
+        );
+        for cmd_id in [100_u32, 102, 103, 109, 120, 122] {
             let req = build_cmif_req(true, &[], &[], &[], &[], &[], cmd_id, &[0u8; 16]);
             let resp = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &req);
             assert_eq!(resp.result, ResultCode::SUCCESS);
-            assert!(
-                router
-                    .gaps()
-                    .ranked_entries()
-                    .into_iter()
-                    .any(|e| e.key.cmd_id == cmd_id
-                        && e.key.gap_kind == ServiceGapKind::StubOkCommand),
-                "cmd {cmd_id} must be recorded as StubOkCommand"
-            );
         }
     }
 
@@ -1338,5 +1938,432 @@ mod tests {
             ResultCode::KERNEL_OUT_OF_RESOURCE
         );
         assert_eq!(env.router.gaps().ranked_entries().len(), 0);
+    }
+
+    #[test]
+    fn hid_pro_controller_metadata_npad_push_and_keyboard_lifo() {
+        let shm = encode_hid_shared_memory();
+        let p1 = HID_NPAD_SHM_OFFSET;
+        assert_eq!(u32::from_le_bytes(shm[p1..p1 + 4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_FULLKEY_COLOR_OFFSET..p1 + HID_NPAD_FULLKEY_COLOR_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_FULLKEY_COLOR_OFFSET + 4..p1 + HID_NPAD_FULLKEY_COLOR_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            HID_NPAD_PRO_BODY_COLOR
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_FULLKEY_COLOR_OFFSET + 8
+                    ..p1 + HID_NPAD_FULLKEY_COLOR_OFFSET + 12]
+                    .try_into()
+                    .unwrap()
+            ),
+            HID_NPAD_PRO_BUTTON_COLOR
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_DEVICE_TYPE_OFFSET..p1 + HID_NPAD_DEVICE_TYPE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                shm[p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET
+                    ..p1 + HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            HID_NPAD_BATTERY_FULL
+        );
+        assert_eq!(shm[p1 + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 12);
+    }
+
+    #[test]
+    fn hid_npad_push_sample_clamping_stick_bits_and_handheld_mirror() {
+        let mut shm = encode_hid_shared_memory();
+        let p1 = HID_NPAD_SHM_OFFSET;
+        let sample = HidInputSample {
+            buttons: npad_button::A | npad_button::ZL | npad_button::PLUS,
+            left_x: -40_000,
+            left_y: 20_000,
+            right_x: 16_384,
+            right_y: -16_384,
+        };
+        assert_eq!(sample.clamped_sticks(), (-32_767, 20_000, 16_384, -16_384));
+        let eff = sample.effective_buttons();
+        assert_eq!(
+            eff,
+            npad_button::A
+                | npad_button::ZL
+                | npad_button::PLUS
+                | npad_button::STICK_L_LEFT
+                | npad_button::STICK_L_UP
+                | npad_button::STICK_R_RIGHT
+                | npad_button::STICK_R_DOWN
+        );
+        let below = HidInputSample {
+            buttons: 0,
+            left_x: 16_383,
+            left_y: -16_383,
+            right_x: -16_383,
+            right_y: 16_383,
+        };
+        assert_eq!(below.effective_buttons(), 0);
+        let opp = HidInputSample {
+            buttons: 0,
+            left_x: 40_000,
+            left_y: -40_000,
+            right_x: -40_000,
+            right_y: 40_000,
+        };
+        assert_eq!(opp.clamped_sticks(), (32_767, -32_767, -32_767, 32_767));
+        assert_eq!(
+            opp.effective_buttons(),
+            npad_button::STICK_L_RIGHT
+                | npad_button::STICK_L_DOWN
+                | npad_button::STICK_R_LEFT
+                | npad_button::STICK_R_UP
+        );
+
+        assert!(!push_hid_npad_sample(
+            &mut shm,
+            HID_NPAD_ENTRY_COUNT,
+            sample,
+            true
+        ));
+        assert!(!push_hid_npad_sample(&mut [0u8; 16], 0, sample, true));
+        assert!(push_hid_npad_sample(&mut shm, 0, sample, true));
+
+        let p1_lifo = p1 + HID_NPAD_FIRST_LIFO_OFFSET;
+        assert_eq!(
+            i64::from_le_bytes(shm[p1_lifo + 0x10..p1_lifo + 0x18].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            i64::from_le_bytes(shm[p1_lifo + 0x18..p1_lifo + 0x20].try_into().unwrap()),
+            3
+        );
+        let slot2 = p1_lifo + 0x20 + 2 * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        assert_eq!(
+            i64::from_le_bytes(shm[slot2..slot2 + 8].try_into().unwrap()),
+            6
+        );
+        assert_eq!(
+            i64::from_le_bytes(shm[slot2 + 8..slot2 + 16].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u64::from_le_bytes(shm[slot2 + 16..slot2 + 24].try_into().unwrap()),
+            eff
+        );
+        assert_eq!(
+            i32::from_le_bytes(shm[slot2 + 24..slot2 + 28].try_into().unwrap()),
+            -32_767
+        );
+        assert_eq!(
+            i32::from_le_bytes(shm[slot2 + 28..slot2 + 32].try_into().unwrap()),
+            20_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm[slot2 + 0x28..slot2 + 0x2C].try_into().unwrap()),
+            3
+        );
+
+        let hh_lifo = HID_NPAD_SHM_OFFSET
+            + HID_NPAD_HANDHELD_ENTRY_IDX * HID_NPAD_ENTRY_STRIDE
+            + HID_NPAD_FIRST_LIFO_OFFSET
+            + HID_NPAD_GENERIC_LIFO_SIZE;
+        assert_eq!(
+            i64::from_le_bytes(shm[hh_lifo + 0x10..hh_lifo + 0x18].try_into().unwrap()),
+            2
+        );
+        let hh_slot2 = hh_lifo + 0x20 + 2 * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        assert_eq!(
+            u64::from_le_bytes(shm[hh_slot2 + 16..hh_slot2 + 24].try_into().unwrap()),
+            eff
+        );
+
+        // Push without mirror does not advance Handheld lifo.
+        assert!(push_hid_npad_sample(&mut shm, 0, below, false));
+        assert_eq!(
+            i64::from_le_bytes(shm[p1_lifo + 0x10..p1_lifo + 0x18].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            i64::from_le_bytes(shm[hh_lifo + 0x10..hh_lifo + 0x18].try_into().unwrap()),
+            2
+        );
+    }
+
+    #[test]
+    fn hid_keyboard_lifo_init_and_push_sample() {
+        let mut shm = encode_hid_shared_memory();
+        assert!(!push_hid_keyboard_sample(
+            &mut [0u8; 16],
+            HidKeyboardSample::default()
+        ));
+        let kb = HidKeyboardSample {
+            modifier: 0x02,
+            keys: [1 << 4, 0, 0, 1 << 63],
+        };
+        assert!(push_hid_keyboard_sample(&mut shm, kb));
+        let kb_base = HID_KEYBOARD_SHM_OFFSET;
+        assert_eq!(
+            i64::from_le_bytes(shm[kb_base + 0x10..kb_base + 0x18].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            i64::from_le_bytes(shm[kb_base + 0x18..kb_base + 0x20].try_into().unwrap()),
+            3
+        );
+        let kb_slot2 = kb_base + 0x20 + 2 * HID_KEYBOARD_ATOMIC_STORAGE_SIZE;
+        assert_eq!(
+            i64::from_le_bytes(shm[kb_slot2..kb_slot2 + 8].try_into().unwrap()),
+            6
+        );
+        assert_eq!(
+            i64::from_le_bytes(shm[kb_slot2 + 8..kb_slot2 + 16].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm[kb_slot2 + 16..kb_slot2 + 20].try_into().unwrap()),
+            0x02
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm[kb_slot2 + 20..kb_slot2 + 24].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(shm[kb_slot2 + 24..kb_slot2 + 32].try_into().unwrap()),
+            1 << 4
+        );
+        assert_eq!(
+            u64::from_le_bytes(shm[kb_slot2 + 48..kb_slot2 + 56].try_into().unwrap()),
+            1 << 63
+        );
+    }
+
+    #[test]
+    fn hid_server_stateful_npad_commands_and_led_pattern() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hid", || Box::new(HidServer::new()))
+            .unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        for cmd_id in [1_u32, 21, 31, 104, 107, 123, 124] {
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], cmd_id, &[0u8; 16]),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+        }
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_unpadded_empty_cmif(100)
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x1F_u32.to_le_bytes())
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let style_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 101, &[0u8; 8]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(style_resp.raw_out[..4].try_into().unwrap()),
+            0x1F
+        );
+
+        let ev1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]),
+        );
+        let ev2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]),
+        );
+        assert_eq!(ev1.result, ResultCode::SUCCESS);
+        assert_eq!(ev2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap(),
+            kernel.handle_table().resolve(ev2.copy_handles[0]).unwrap()
+        );
+        router.reclaim_session(&mut kernel, hid_sess);
+    }
+
+    #[test]
+    fn hid_server_led_pattern_hold_type_and_handheld_mode() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hid", || Box::new(HidServer::new()))
+            .unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_unpadded_empty_cmif(108)
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        for (id, pat) in [
+            (0_u32, 0b0001_u64),
+            (1, 0b0011),
+            (2, 0b0111),
+            (3, 0b1111),
+            (4, 0b1001),
+            (5, 0b0101),
+            (6, 0b1101),
+            (7, 0b0110),
+            (0x20, 0),
+        ] {
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 108, &id.to_le_bytes()),
+            );
+            assert_eq!(
+                u64::from_le_bytes(resp.raw_out[..8].try_into().unwrap()),
+                pat
+            );
+        }
+
+        let mut raw16 = [0u8; 16];
+        raw16[8..16].copy_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 120, &raw16)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let hold_get = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 121, &[0u8; 8]),
+        );
+        assert_eq!(
+            u64::from_le_bytes(hold_get.raw_out[..8].try_into().unwrap()),
+            1
+        );
+        raw16[8..16].copy_from_slice(&2_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 120, &raw16)
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 128, &raw16)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let hh_get = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            hid_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 129, &[0u8; 8]),
+        );
+        assert_eq!(
+            u64::from_le_bytes(hh_get.raw_out[..8].try_into().unwrap()),
+            2
+        );
+        raw16[8..16].copy_from_slice(&3_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 128, &raw16)
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+        router.reclaim_session(&mut kernel, hid_sess);
     }
 }

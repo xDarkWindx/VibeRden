@@ -261,6 +261,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub primitive_restart: Maxwell3dPrimitiveRestartState,
     /// Framebuffer logic-op state.
     pub logic_op: Maxwell3dLogicOpState,
+    /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
+    pub mandated_early_z: bool,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -444,6 +446,7 @@ fn build_draw_snapshot_common(
         polygon_offset: state.polygon_offset,
         primitive_restart: state.primitive_restart,
         logic_op: state.logic_op,
+        mandated_early_z: state.mandated_early_z,
     })
 }
 

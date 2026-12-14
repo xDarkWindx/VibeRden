@@ -14,14 +14,14 @@ use crate::backend::spirv::ops::{
     BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_SAMPLE_MASK,
     BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_VERTEX_INDEX, BUILTIN_WORKGROUP_ID,
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
-    DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_LOCAL_SIZE,
-    EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE,
-    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
-    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
-    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
-    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION,
-    STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
-    encode_literal_string, push_op,
+    DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING,
+    EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
+    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
+    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END,
+    OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY,
+    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT,
+    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT,
+    STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -963,6 +963,7 @@ fn assemble_spirv_module(
     exec_model: u32,
     main_fn_id: u32,
     quantize_frag_depth: bool,
+    early_fragment_tests: bool,
 ) -> Vec<u32> {
     let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
     b.capabilities.emit_into(&mut words);
@@ -995,6 +996,13 @@ fn assemble_spirv_module(
             OP_EXECUTION_MODE,
             &[main_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
         );
+        if early_fragment_tests {
+            push_op(
+                &mut words,
+                OP_EXECUTION_MODE,
+                &[main_fn_id, EXEC_MODE_EARLY_FRAGMENT_TESTS],
+            );
+        }
         if quantize_frag_depth {
             push_op(
                 &mut words,
@@ -1066,6 +1074,13 @@ pub fn emit_spirv_with_config(
         None
     };
     let writes_frag_depth = ir_writes_frag_depth(program);
+    let early_fragment_tests = b.stage == ShaderStage::Fragment && b.config.mandated_early_z;
+    if early_fragment_tests && (quantize_frag_depth || writes_frag_depth) {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "mandated_early_z cannot preserve early-Z equivalence when FragDepth/DepthReplacing is active",
+        });
+    }
     let frag_depth_vars = if quantize_frag_depth && !writes_frag_depth {
         let frag_coord_var = b.declare_io_var(VarKey::InputPosition)?;
         let frag_depth_var = b.declare_io_var(VarKey::OutputFragDepth)?;
@@ -1173,6 +1188,7 @@ pub fn emit_spirv_with_config(
         exec_model,
         main_fn_id,
         quantize_frag_depth || b.io_vars.contains_key(&VarKey::OutputFragDepth),
+        early_fragment_tests,
     ))
 }
 

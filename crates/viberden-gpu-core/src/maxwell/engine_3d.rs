@@ -24,6 +24,8 @@ use super::{
 pub mod maxwell3d_reg {
     /// `WAIT_FOR_IDLE` (`0x0110 / 4`).
     pub const WAIT_FOR_IDLE: u16 = 0x0044;
+    /// `MANDATED_EARLY_Z` (`0x0210 / 4`, verified in `Vibeden` `maxwell_3d.h:2679,3545`, default `0`).
+    pub const MANDATED_EARLY_Z: u16 = 0x0084;
     /// `SYNC_INFO` (`0x02C8 / 4`).
     pub const SYNC_INFO: u16 = 0x00B2;
     /// `RASTERIZE_ENABLE` (`0x037C / 4`, power-on default `1`).
@@ -730,6 +732,8 @@ pub struct Maxwell3dDrawState {
     pub primitive_restart: Maxwell3dPrimitiveRestartState,
     /// Framebuffer logic-op state.
     pub logic_op: Maxwell3dLogicOpState,
+    /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
+    pub mandated_early_z: bool,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1848,6 +1852,7 @@ impl Maxwell3dEngine {
                 enable: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_ENABLE) != 0,
                 index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
             },
+            mandated_early_z: self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0,
             logic_op: Maxwell3dLogicOpState {
                 enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
                 op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),
@@ -4577,11 +4582,13 @@ mod tests {
         assert!(state.point_sprite_enable);
         assert!(state.point_sprite_origin_top);
         assert!(state.rasterize_enable);
+        assert!(!state.mandated_early_z);
         assert!(!state.depth_state.bounds_test_enable);
         assert_eq!(state.depth_state.bounds_min_bits, 0);
         assert_eq!(state.depth_state.bounds_max_bits, 1.0_f32.to_bits());
 
         write_reg(&mut eng, maxwell3d_reg::RASTERIZE_ENABLE, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::MANDATED_EARLY_Z, 1, &mut ops)?;
         write_reg(&mut eng, maxwell3d_reg::DEPTH_BOUNDS_ENABLE, 1, &mut ops)?;
         write_reg(
             &mut eng,
@@ -4607,6 +4614,7 @@ mod tests {
             return Err("expected DrawArrays for rasterize/depth_bounds".into());
         };
         assert!(!state.rasterize_enable);
+        assert!(state.mandated_early_z);
         assert!(state.depth_state.bounds_test_enable);
         assert_eq!(state.depth_state.bounds_min_bits, 0.25_f32.to_bits());
         assert_eq!(state.depth_state.bounds_max_bits, 0.75_f32.to_bits());

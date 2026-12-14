@@ -376,7 +376,10 @@ impl LogicalDeviceFeatureFlags {
     const DEPTH_BIAS_CLAMP: u32 = 0x10;
     const LOGIC_OP: u32 = 0x20;
     const DEPTH_CLAMP: u32 = 0x40;
-    const ALL: Self = Self(0x7F);
+    const ROBUST_BUFFER_ACCESS2: u32 = 0x80;
+    const SHADER_BUFFER_F32_ATOMIC_ADD: u32 = 0x100;
+    const SHADER_BUFFER_I64_ATOMICS: u32 = 0x200;
+    const ALL: Self = Self(0x3FF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -443,6 +446,48 @@ fn select_enabled_10_features(
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
 
+const EXT_ROBUSTNESS2: &str = "VK_EXT_robustness2";
+const EXT_SHADER_ATOMIC_FLOAT: &str = "VK_EXT_shader_atomic_float";
+
+fn probe_optional_ssbo_atomic_features(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+    allow_features: LogicalDeviceFeatureFlags,
+) -> Res<(bool, bool, bool)> {
+    // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
+    let raw_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }
+        .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
+    let has_robust2_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_ROBUSTNESS2);
+    let has_f32_atomic_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_SHADER_ATOMIC_FLOAT);
+
+    let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut f32_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+    let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12);
+    if has_robust2_ext {
+        feats2 = feats2.push_next(&mut robust2);
+    }
+    if has_f32_atomic_ext {
+        feats2 = feats2.push_next(&mut f32_atomic);
+    }
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
+    unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
+
+    let en_robust2 = has_robust2_ext
+        && robust2.robust_buffer_access2 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2);
+    let f32_add_ok = has_f32_atomic_ext
+        && f32_atomic.shader_buffer_float32_atomic_add == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD);
+    let i64_atom_ok = vk12.shader_buffer_int64_atomics == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS);
+    Ok((en_robust2, f32_add_ok, i64_atom_ok))
+}
+
 fn init_logical_device(
     h: &mut VkContextHandles,
     pdev: vk::PhysicalDevice,
@@ -451,9 +496,17 @@ fn init_logical_device(
     enable_maint1: bool,
     allow_features: LogicalDeviceFeatureFlags,
 ) -> Res<LogicalDeviceFeatureFlags> {
+    let (en_robust2, f32_add_ok, i64_atom_ok) =
+        probe_optional_ssbo_atomic_features(&h.instance, pdev, allow_features)?;
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
+    }
+    if en_robust2 {
+        append_unique_ext(&mut final_exts, EXT_ROBUSTNESS2);
+    }
+    if f32_add_ok {
+        append_unique_ext(&mut final_exts, EXT_SHADER_ATOMIC_FLOAT);
     }
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
@@ -463,11 +516,36 @@ fn init_logical_device(
         .queue_priorities(&prio);
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let (enabled_flags, en10) = select_enabled_10_features(allow_features, &supported_10);
-    let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-    let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    let en_robust2 = en_robust2 && supported_10.robust_buffer_access == vk::TRUE;
+    let (mut enabled_flags, mut en10) = select_enabled_10_features(allow_features, &supported_10);
+    if en_robust2 {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2;
+        en10 = en10.robust_buffer_access(true);
+    }
+    if supported_10.fragment_stores_and_atomics == vk::TRUE {
+        en10 = en10.fragment_stores_and_atomics(true);
+    }
+    if supported_10.vertex_pipeline_stores_and_atomics == vk::TRUE {
+        en10 = en10.vertex_pipeline_stores_and_atomics(true);
+    }
+    if f32_add_ok {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD;
+    }
+    if i64_atom_ok {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS;
+    }
+    let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
+        .timeline_semaphore(true)
+        .shader_buffer_int64_atomics(i64_atom_ok);
+    let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
+        .dynamic_rendering(true)
+        .synchronization2(true);
     let mut en_maint1 =
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
+    let mut en_robust2_feat =
+        vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
+    let mut en_f32_atomic_feat = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+        .shader_buffer_float32_atomic_add(true);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -476,6 +554,12 @@ fn init_logical_device(
         .push_next(&mut en13);
     if enable_maint1 {
         dev_info = dev_info.push_next(&mut en_maint1);
+    }
+    if en_robust2 {
+        dev_info = dev_info.push_next(&mut en_robust2_feat);
+    }
+    if f32_add_ok {
+        dev_info = dev_info.push_next(&mut en_f32_atomic_feat);
     }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, `en13`, and `en_maint1` live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
@@ -613,6 +697,22 @@ impl VkHeadlessContext {
     #[cfg(test)]
     pub(crate) fn new_with_d24_unorm_s8(config: &VkHeadlessConfig, allow_d24: bool) -> Res<Self> {
         Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL, allow_d24)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_robust_buffer_access2(
+        config: &VkHeadlessConfig,
+        allow_robust2: bool,
+    ) -> Res<Self> {
+        Self::new_internal(
+            config,
+            true,
+            LogicalDeviceFeatureFlags::ALL.with(
+                LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2,
+                allow_robust2,
+            ),
+            true,
+        )
     }
 
     fn new_internal(
@@ -800,6 +900,27 @@ impl VkHeadlessContext {
     pub const fn depth_clamp_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::DEPTH_CLAMP)
+    }
+
+    /// Returns whether `VK_EXT_robustness2::robustBufferAccess2` was enabled on the logical device.
+    #[must_use]
+    pub const fn robust_buffer_access2_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2)
+    }
+
+    /// Returns whether `VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd` was enabled.
+    #[must_use]
+    pub const fn shader_buffer_f32_atomic_add_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD)
+    }
+
+    /// Returns whether Vulkan 1.2 `shaderBufferInt64Atomics` was enabled on the logical device.
+    #[must_use]
+    pub const fn shader_buffer_i64_atomics_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1461,9 +1582,9 @@ mod tests {
         assert_eq!(select_enabled_10_features(F(0), &all_sup).0, F(0));
         assert_eq!(select_enabled_10_features(F::ALL, &none_sup).0, F(0));
 
-        // All allowed + all supported -> all 7 enabled in both bitmask and PhysicalDeviceFeatures.
+        // All allowed + all supported -> all 7 Vulkan 1.0 bits enabled in both bitmask and PhysicalDeviceFeatures.
         let (flags, en10) = select_enabled_10_features(F::ALL, &all_sup);
-        assert_eq!(flags, F::ALL);
+        assert_eq!(flags, F(0x7F));
         assert_eq!(en10.independent_blend, vk::TRUE);
         assert_eq!(en10.large_points, vk::TRUE);
         assert_eq!(en10.depth_bounds, vk::TRUE);

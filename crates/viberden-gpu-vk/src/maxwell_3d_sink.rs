@@ -32,9 +32,9 @@ use viberden_hw_spec::maxwell::{
 use viberden_policy::PolicySet;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
-    AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
-    ShaderStage, Texture2dBinding, TranslateConfig, texture_2d_descriptor_binding,
-    translate_maxwell_to_spirv,
+    AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
+    MaxwellHeader, ShaderStage, SsboBinding, Texture2dBinding, TranslateConfig,
+    texture_2d_descriptor_binding, translate_maxwell_to_spirv,
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
@@ -1624,6 +1624,7 @@ struct WorkerDrawReq {
     vertex_layout: Maxwell3dVertexLayout,
     vertex_buffers: Vec<(u32, Vec<u8>)>,
     cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
+    ssbos: Vec<(ShaderStage, u32, Vec<u8>)>,
     textures_2d: Vec<DecodedTexture2d>,
     viewport: Maxwell3dViewport,
     scissor: Maxwell3dScissor,
@@ -1638,7 +1639,15 @@ struct WorkerDrawReq {
     kind: WorkerDrawKind,
 }
 
-type WorkerDrawReply = Result<(Vec<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>), VkBackendError>;
+type WorkerDrawReply = Result<
+    (
+        Vec<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Vec<(u32, Vec<u8>)>,
+    ),
+    VkBackendError,
+>;
 
 enum WorkerMsg {
     Clear {
@@ -1667,6 +1676,7 @@ struct WorkerState {
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
+    ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
 }
 
 impl WorkerState {
@@ -1807,15 +1817,21 @@ impl WorkerState {
             blend_state: blend0,
             rasterizer_state: req.rasterizer_state,
         };
+        let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = req
+            .ssbos
+            .iter()
+            .map(|(stage, binding, bytes)| (*stage, *binding, bytes.as_slice()))
+            .collect();
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
-        match &req.kind {
+        let ssbo_readbacks = match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
-            } => session.draw_arrays_instanced_mrt(
+            } => session.draw_arrays_instanced_mrt_with_ssbos(
                 &desc,
                 extra_blends,
+                &ssbo_refs,
                 *vertex_count,
                 req.instance_count,
                 *first_vertex,
@@ -1827,9 +1843,10 @@ impl WorkerState {
                 index_count,
                 first_index,
                 vertex_offset,
-            } => session.draw_indexed_instanced_mrt(
+            } => session.draw_indexed_instanced_mrt_with_ssbos(
                 &desc,
                 extra_blends,
+                &ssbo_refs,
                 indices,
                 *index_type,
                 *index_count,
@@ -1838,7 +1855,7 @@ impl WorkerState {
                 *vertex_offset,
                 req.first_instance,
             )?,
-        }
+        };
         let mut color_raw = Vec::with_capacity(req.target.formats.len());
         for idx in 0..req.target.formats.len() {
             color_raw.push(session.readback_color_raw_at(idx)?);
@@ -1857,8 +1874,11 @@ impl WorkerState {
             None
         };
         let evicted = session.pipelines_evicted();
+        let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         self.pipelines_evicted.store(evicted, Ordering::Relaxed);
-        Ok((color_raw, depth, stencil))
+        self.ssbo_conservative_dirty_bytes
+            .store(ssbo_dirty, Ordering::Relaxed);
+        Ok((color_raw, depth, stencil, ssbo_readbacks))
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -1915,6 +1935,7 @@ pub struct VkMaxwell3dSink {
     translate_config: TranslateConfig,
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
+    ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
@@ -1965,6 +1986,7 @@ impl VkMaxwell3dSink {
             translate_config,
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
+            ssbo_conservative_dirty_bytes: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
@@ -2012,6 +2034,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn pipelines_evicted(&self) -> u64 {
         self.pipelines_evicted.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative bytes conservatively marked dirty by `ReadWrite` SSBO readbacks (`#241`).
+    #[must_use]
+    pub fn ssbo_conservative_dirty_bytes(&self) -> u64 {
+        self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if `VK_LAYER_KHRONOS_validation` is enabled for this sink.
@@ -2194,6 +2222,7 @@ impl VkMaxwell3dSink {
             let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
+            let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -2207,6 +2236,7 @@ impl VkMaxwell3dSink {
                         d24_emulated_via_d32: worker_d24_emulated,
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
+                        ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -2366,6 +2396,156 @@ fn fetch_stage_cbufs(
         out.push((stage, cbuf.binding, data));
     }
     Ok(())
+}
+
+/// Probes the contiguous mapped guest VA region starting at `aligned_base` (at least `min_bytes`,
+/// clamped to [`MAX_SSBO_BIND_RANGE`]), failing closed if `aligned_base` is null or unmapped.
+fn probe_contiguous_mapped_ssbo(
+    aligned_base: u64,
+    min_bytes: u64,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    if aligned_base == 0 || min_bytes == 0 || min_bytes > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va: GpuVAddr::new(aligned_base),
+            len: ByteLen::new(min_bytes.max(4)),
+        });
+    }
+    let min_aligned = (min_bytes.saturating_add(3)) & !3;
+    let min_usize = usize::try_from(min_aligned)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+    let mut initial = vec![0u8; min_usize];
+    bus.read_gpu(GpuVAddr::new(aligned_base), &mut initial)?;
+
+    // Expand exponentially to discover the contiguous mapped region (4-byte granularity).
+    let mut lo = min_aligned;
+    let mut step = 4096u64.max(min_aligned);
+    let mut hi_unmapped: Option<u64> = None;
+    let mut probe = [0u8; 4];
+    while lo < MAX_SSBO_BIND_RANGE {
+        let candidate = lo.saturating_add(step).min(MAX_SSBO_BIND_RANGE) & !3;
+        if candidate <= lo {
+            break;
+        }
+        let check_va = aligned_base.saturating_add(candidate.saturating_sub(4));
+        if bus.read_gpu(GpuVAddr::new(check_va), &mut probe).is_ok() {
+            // Confirm full contiguous span before advancing `lo`.
+            let span_len = usize::try_from(candidate.saturating_sub(lo)).unwrap_or(0);
+            let mut span = vec![0u8; span_len];
+            if bus
+                .read_gpu(GpuVAddr::new(aligned_base.saturating_add(lo)), &mut span)
+                .is_ok()
+            {
+                lo = candidate;
+                step = step.saturating_mul(2);
+                continue;
+            }
+        }
+        hi_unmapped = Some(candidate);
+        break;
+    }
+
+    if let Some(mut hi) = hi_unmapped {
+        while hi.saturating_sub(lo) > 4 {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1) & !3;
+            if mid <= lo {
+                break;
+            }
+            let span_len = usize::try_from(mid.saturating_sub(lo)).unwrap_or(0);
+            let mut span = vec![0u8; span_len];
+            if bus
+                .read_gpu(GpuVAddr::new(aligned_base.saturating_add(lo)), &mut span)
+                .is_ok()
+            {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+
+    if lo == min_aligned {
+        return Ok(initial);
+    }
+    let total_usize = usize::try_from(lo)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+    let mut full = vec![0u8; total_usize];
+    bus.read_gpu(GpuVAddr::new(aligned_base), &mut full)?;
+    Ok(full)
+}
+
+fn fetch_stage_ssbos(
+    stage: ShaderStage,
+    ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+    out_slices: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
+    out_writebacks: &mut Vec<(u32, GpuVAddr)>,
+) -> Result<(), GpuExecError> {
+    let align_u64 = u64::from(effective_align.max(16));
+    let align_mask = align_u64.saturating_sub(1);
+    for ssbo in ssbos {
+        let cbuf_bytes = cbufs
+            .iter()
+            .find(|(st, slot, _)| *st == stage && *slot == ssbo.cbuf_binding)
+            .map(|(_, _, data)| data.as_slice())
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
+        let off = usize::try_from(ssbo.cbuf_byte_offset)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
+        let end = off
+            .checked_add(8)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
+        let addr_slice = cbuf_bytes
+            .get(off..end)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
+        let mut addr_le = [0u8; 8];
+        addr_le.copy_from_slice(addr_slice);
+        let guest_va = u64::from_le_bytes(addr_le);
+        let aligned_base = guest_va & !align_mask;
+        let sub_offset = guest_va & align_mask;
+        let min_bytes = u64::from(ssbo.min_byte_range)
+            .saturating_add(sub_offset)
+            .max(4);
+        let bytes = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+        out_slices.push((stage, ssbo.binding, bytes));
+        if ssbo.writable {
+            out_writebacks.push((ssbo.binding, GpuVAddr::new(aligned_base)));
+        }
+    }
+    Ok(())
+}
+
+type FetchedDrawSsbos = (Vec<(ShaderStage, u32, Vec<u8>)>, Vec<(u32, GpuVAddr)>);
+
+fn fetch_all_draw_ssbos(
+    vs_ssbos: &[SsboBinding],
+    fs_ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<FetchedDrawSsbos, GpuExecError> {
+    let mut ssbos = Vec::new();
+    let mut writebacks = Vec::new();
+    fetch_stage_ssbos(
+        ShaderStage::Vertex,
+        vs_ssbos,
+        cbufs,
+        effective_align,
+        bus,
+        &mut ssbos,
+        &mut writebacks,
+    )?;
+    fetch_stage_ssbos(
+        ShaderStage::Fragment,
+        fs_ssbos,
+        cbufs,
+        effective_align,
+        bus,
+        &mut ssbos,
+        &mut writebacks,
+    )?;
+    Ok((ssbos, writebacks))
 }
 
 fn read_bounded_gpu_buffer(
@@ -2920,6 +3100,7 @@ fn resolve_draw_rasterizer_and_bias(
             primitive_restart_mode,
             logic_op,
             lower_left_frag_coord_height_bits,
+            mandated_early_z: cmd.mandated_early_z,
             ..base
         },
         depth_bias,
@@ -3349,6 +3530,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
         fs_cfg.invert_point_coord_y = invert_point_coord_y;
         fs_cfg.alpha_test = alpha_test;
+        fs_cfg.mandated_early_z = cmd.mandated_early_z;
         let vs_tr =
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
@@ -3377,6 +3559,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
             bus,
             &mut cbufs,
+        )?;
+
+        let (ssbos, ssbo_writebacks) = fetch_all_draw_ssbos(
+            &vs_tr.resources.ssbos,
+            &fs_tr.resources.ssbos,
+            &cbufs,
+            self.translate_config
+                .device_caps
+                .effective_ssbo_offset_align(),
+            bus,
         )?;
 
         let textures_2d = fetch_all_draw_textures_2d(
@@ -3439,6 +3631,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             vertex_layout,
             vertex_buffers,
             cbufs,
+            ssbos,
             textures_2d,
             viewport,
             scissor,
@@ -3462,23 +3655,49 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let (rt_pixels_out, depth_out, stencil_out) = self.finish_worker_reply(reply_rx.recv())?;
-        for (rt, raw) in ctx.rts.iter().zip(rt_pixels_out.iter()) {
-            write_rt_readback_to_bus(rt, raw, bus)?;
-        }
-        if let Some((zeta, zeta_fmt, mut raw_zeta)) = zeta_state
-            && (depth_out.is_some() || stencil_out.is_some())
-        {
-            pack_zeta_depth_stencil(
-                zeta_fmt,
-                &mut raw_zeta,
-                depth_out.as_deref(),
-                stencil_out.as_deref(),
-            )?;
-            write_zeta_raw_to_bus(&zeta, &raw_zeta, bus)?;
-        }
-        Ok(())
+        let reply = self.finish_worker_reply(reply_rx.recv())?;
+        write_draw_readbacks_to_bus(&ctx.rts, zeta_state, &ssbo_writebacks, reply, bus)
     }
+}
+
+type DrawReplyPayload = (
+    Vec<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Vec<(u32, Vec<u8>)>,
+);
+
+fn write_draw_readbacks_to_bus(
+    rts: &[Maxwell3dRenderTarget],
+    zeta_state: Option<(
+        viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
+        MaxwellZetaFormat,
+        Vec<u8>,
+    )>,
+    ssbo_writebacks: &[(u32, GpuVAddr)],
+    (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks): DrawReplyPayload,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    for (binding, bytes) in ssbo_readbacks {
+        if let Some(&(_, aligned_base)) = ssbo_writebacks.iter().find(|(b, _)| *b == binding) {
+            bus.write_gpu(aligned_base, &bytes)?;
+        }
+    }
+    for (rt, raw) in rts.iter().zip(rt_pixels_out.iter()) {
+        write_rt_readback_to_bus(rt, raw, bus)?;
+    }
+    if let Some((zeta, zeta_fmt, mut raw_zeta)) = zeta_state
+        && (depth_out.is_some() || stencil_out.is_some())
+    {
+        pack_zeta_depth_stencil(
+            zeta_fmt,
+            &mut raw_zeta,
+            depth_out.as_deref(),
+            stencil_out.as_deref(),
+        )?;
+        write_zeta_raw_to_bus(&zeta, &raw_zeta, bus)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4569,6 +4788,7 @@ mod tests {
                 enable: false,
                 op: 0x1503,
             },
+            mandated_early_z: false,
         }
     }
 
@@ -14470,5 +14690,61 @@ mod tests {
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w22b_probe_and_fetch_stage_ssbos_sub_align_and_unmapped_fail_closed() {
+        use super::{fetch_stage_ssbos, probe_contiguous_mapped_ssbo};
+        use viberden_shader::SsboBinding;
+
+        let mut bus = SparseBus::default();
+        // Map a 48-byte contiguous region at 0x2_0000 with sentinel words.
+        bus.map_zero(0x2_0000, 48);
+        bus.write_bytes(0x2_0000, &0xAAAA_BBBBu32.to_le_bytes());
+        bus.write_bytes(0x2_002C, &0xCCCC_DDDDu32.to_le_bytes());
+
+        // Null / unmapped base fails closed immediately.
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(0, 16, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(0x9_0000, 16, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+
+        // Contiguous probe finds exact 48-byte mapped region.
+        let probed = probe_contiguous_mapped_ssbo(0x2_0000, 8, &mut bus).unwrap();
+        assert_eq!(probed.len(), 48);
+        assert_eq!(&probed[0..4], &0xAAAA_BBBBu32.to_le_bytes());
+        assert_eq!(&probed[44..48], &0xCCCC_DDDDu32.to_le_bytes());
+
+        // fetch_stage_ssbos aligns guest VA 0x2_0004 down to 0x2_0000 (align=16) and records writable base.
+        let mut cbuf0 = vec![0u8; 32];
+        cbuf0[16..24].copy_from_slice(&0x2_0004u64.to_le_bytes());
+        let ssbo = SsboBinding {
+            binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+            cbuf_binding: 0,
+            cbuf_byte_offset: 16,
+            writable: true,
+            min_byte_range: 8,
+        };
+        let mut out_slices = Vec::new();
+        let mut out_wb = Vec::new();
+        fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0, cbuf0)],
+            16,
+            &mut bus,
+            &mut out_slices,
+            &mut out_wb,
+        )
+        .unwrap();
+        assert_eq!(out_slices.len(), 1);
+        assert_eq!(out_slices[0].0, ShaderStage::Fragment);
+        assert_eq!(out_slices[0].1, ssbo.binding);
+        assert_eq!(out_slices[0].2.len(), 48);
+        assert_eq!(out_wb, vec![(ssbo.binding, GpuVAddr::new(0x2_0000))]);
     }
 }

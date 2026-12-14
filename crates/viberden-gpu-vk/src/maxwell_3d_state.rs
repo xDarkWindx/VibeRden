@@ -219,6 +219,8 @@ pub struct RasterizerState {
     pub depth_clamp_enable: bool,
     /// Optional `WINDOW_ORIGIN::LowerLeft` `FragCoord.y` inversion height (IEEE-754 `f32` bits).
     pub lower_left_frag_coord_height_bits: Option<u32>,
+    /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210`).
+    pub mandated_early_z: bool,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1596,6 +1598,7 @@ mod tests {
                 logic_op: None,
                 depth_clamp_enable: false,
                 lower_left_frag_coord_height_bits: None,
+                mandated_early_z: false,
             }
         );
         let d_off_a = super::DepthState {

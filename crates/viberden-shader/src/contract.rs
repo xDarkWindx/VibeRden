@@ -532,6 +532,10 @@ impl Default for ViewportSwizzle {
 }
 
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "translation options mirror independent Maxwell fixed-function stage flags entering ShaderCacheKey"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranslateConfig {
     pub unknown_opcode_policy: ShaderUnknownOpcodePolicy,
@@ -561,6 +565,10 @@ pub struct TranslateConfig {
     pub viewport_swizzle: ViewportSwizzle,
     /// When `true` on a Vertex shader, remaps OpenGL `[-w, w]` clip Z to Vulkan `[0, w]` via `(z + w) * 0.5`.
     pub convert_depth_mode_minus_one_to_one: bool,
+    /// When `true` on a Fragment shader, emits `OpExecutionMode %main EarlyFragmentTests`
+    /// (Maxwell 3D `MANDATED_EARLY_Z` `0x0210` / SPH `early_fragment_tests`). Fails closed if
+    /// `FragDepth` / `DepthReplacing` is active (cannot preserve early-Z equivalence).
+    pub mandated_early_z: bool,
 }
 
 impl Default for TranslateConfig {
@@ -579,6 +587,7 @@ impl Default for TranslateConfig {
             lower_left_frag_coord_height_bits: None,
             viewport_swizzle: ViewportSwizzle::IDENTITY,
             convert_depth_mode_minus_one_to_one: false,
+            mandated_early_z: false,
         }
     }
 }
@@ -738,7 +747,8 @@ impl ShaderCacheKey {
                     .wrapping_add(u64::from(effective_alpha_test.is_some()) << 2)
                     .wrapping_add(
                         u64::from(config.lower_left_frag_coord_height_bits.is_some()) << 3,
-                    );
+                    )
+                    .wrapping_add(u64::from(config.mandated_early_z) << 4);
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }

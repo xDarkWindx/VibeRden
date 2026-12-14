@@ -3333,3 +3333,58 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
     assert_spirv_val_ok("w22b_compute_shared_atoms_bar_membar", &res_comp.spirv);
     assert!(res_comp.resources.shared_mem_words > 0);
 }
+
+#[test]
+fn spirv_val_validates_w22b_mandated_early_z_and_fails_closed_with_frag_depth() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg_off = TranslateConfig::default();
+    let cfg_on = TranslateConfig {
+        mandated_early_z: true,
+        ..TranslateConfig::default()
+    };
+    let r_off = translate_maxwell_to_spirv(&stream, &cfg_off).unwrap();
+    let r_on = translate_maxwell_to_spirv(&stream, &cfg_on).unwrap();
+    assert_ne!(r_off.cache_key, r_on.cache_key);
+    assert_ne!(r_off.spirv, r_on.spirv);
+    assert_spirv_val_ok("w22b_mandated_early_z", &r_on.spirv);
+
+    // Must fail closed when combined with quantize_frag_depth_unorm24 (DepthReplacing).
+    let cfg_conflict = TranslateConfig {
+        mandated_early_z: true,
+        quantize_frag_depth_unorm24: true,
+        ..TranslateConfig::default()
+    };
+    assert!(matches!(
+        translate_maxwell_to_spirv(&stream, &cfg_conflict),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // Must also fail closed when shader explicitly writes FragDepth (omap_depth = 1).
+    let mut fs_depth_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    fs_depth_hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes());
+    let stream_depth = build_stream(
+        fs_depth_hdr,
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_mov32i(4, 0.5_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&stream_depth, &cfg_on),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+}

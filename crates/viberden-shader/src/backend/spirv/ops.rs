@@ -137,6 +137,7 @@ pub(super) const SEMANTICS_NONE: u32 = 0;
 pub(super) const SEMANTICS_ACQ_REL_WORKGROUP: u32 = 0x0108; // AcquireRelease(0x8) | WorkgroupMemory(0x100)
 pub(super) const SEMANTICS_ACQ_REL_ALL: u32 = 0x0148; // AcquireRelease | UniformMemory | WorkgroupMemory
 pub(super) const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+pub(super) const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
 pub(super) const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 pub(super) const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 pub(super) const DEC_BLOCK: u32 = 2;

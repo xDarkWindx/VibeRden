@@ -704,6 +704,7 @@ mod tests {
             pipeline_layout: vk::PipelineLayout::null(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
             cbuf_bindings: Vec::new(),
+            ssbo_bindings: Vec::new(),
             tex2d_bindings: Vec::new(),
         });
         let held = Arc::clone(&dummy);

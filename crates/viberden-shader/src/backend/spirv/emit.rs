@@ -2189,8 +2189,7 @@ fn emit_block_inst(
                 push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
                 return Ok(Some(inv_id));
             }
-            if b.stage == ShaderStage::Fragment
-                && attr == AttrId::Position(1)
+            if attr == AttrId::Position(1)
                 && let Some(height_bits) = b.config.lower_left_frag_coord_height_bits
             {
                 let height_id = b.const_f32(height_bits);

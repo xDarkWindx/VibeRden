@@ -1182,6 +1182,14 @@ mod tests {
         assert_ne!(k_ll_b, frag_float);
         assert_ne!(k_ll_a, k_ll_b);
         assert!(!all_frag_keys.contains(&k_ll_a));
+        // LowerLeft height=Some(1) MUST NOT collide with invert_point_coord_y-only (frag_flags=1).
+        let cfg_ll_one = TranslateConfig {
+            lower_left_frag_coord_height_bits: Some(1),
+            ..cfg_float
+        };
+        let k_ll_one =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ll_one);
+        assert!(!all_frag_keys.contains(&k_ll_one));
         assert_eq!(
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ll_a),
             vert_float

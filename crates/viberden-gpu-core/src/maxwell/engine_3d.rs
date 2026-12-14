@@ -4850,6 +4850,36 @@ mod tests {
         assert_eq!(state.viewport.clip_control.geometry_clip, 2);
         assert_eq!(state.viewport.clip_control.depth_clamp_enable(), Some(true));
 
+        // Verify each bitfield of VIEWPORT_CLIP_CONTROL in isolation (zero vs single-field).
+        let zero_cc = Maxwell3dViewportClipControl::from_raw(0);
+        assert!(!zero_cc.min_z_zero_max_z_one);
+        assert_eq!(zero_cc.geometry_guardband_z, 0);
+        assert!(!zero_cc.pixel_min_z_clamp);
+        assert!(!zero_cc.pixel_max_z_clamp);
+        assert_eq!(zero_cc.geometry_guardband, 0);
+        assert_eq!(zero_cc.geometry_clip, 0);
+
+        let only_b0 = Maxwell3dViewportClipControl::from_raw(1 << 0);
+        assert!(only_b0.min_z_zero_max_z_one);
+        assert!(!only_b0.pixel_min_z_clamp);
+        assert!(!only_b0.pixel_max_z_clamp);
+        assert_eq!(only_b0.geometry_guardband_z, 0);
+
+        let only_gbz = Maxwell3dViewportClipControl::from_raw(1 << 1);
+        assert_eq!(only_gbz.geometry_guardband_z, 1);
+        assert!(!only_gbz.min_z_zero_max_z_one);
+        assert!(!only_gbz.pixel_min_z_clamp);
+
+        let only_pmin = Maxwell3dViewportClipControl::from_raw(1 << 3);
+        assert!(only_pmin.pixel_min_z_clamp);
+        assert!(!only_pmin.min_z_zero_max_z_one);
+        assert!(!only_pmin.pixel_max_z_clamp);
+
+        let only_pmax = Maxwell3dViewportClipControl::from_raw(1 << 4);
+        assert!(only_pmax.pixel_max_z_clamp);
+        assert!(!only_pmax.min_z_zero_max_z_one);
+        assert!(!only_pmax.pixel_min_z_clamp);
+
         // Verify all 8 3-bit geometry_clip values.
         for (gc, expected) in [
             (0u32, Some(true)),

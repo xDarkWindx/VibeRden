@@ -86,7 +86,10 @@ impl InFlightSlot {
 
 enum CacheEntry {
     InFlight(Arc<InFlightSlot>),
-    Ready(Arc<Maxwell3dVkPipeline>),
+    Ready {
+        pipe: Arc<Maxwell3dVkPipeline>,
+        last_used_seq: u64,
+    },
 }
 
 struct CompileJob {
@@ -102,7 +105,8 @@ struct QueueState {
 
 struct CacheState {
     entries: HashMap<Maxwell3dPipelineKey, CacheEntry>,
-    ready_lru: VecDeque<Maxwell3dPipelineKey>,
+    next_lru_seq: u64,
+    ready_count: usize,
     retired: Vec<Arc<Maxwell3dVkPipeline>>,
 }
 
@@ -110,40 +114,19 @@ impl CacheState {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            ready_lru: VecDeque::new(),
+            next_lru_seq: 0,
+            ready_count: 0,
             retired: Vec::new(),
         }
     }
 
-    fn touch_ready(&mut self, key: &Maxwell3dPipelineKey) {
-        if let Some(pos) = self.ready_lru.iter().position(|k| k == key) {
-            self.ready_lru.remove(pos);
-        }
-        self.ready_lru.push_back(key.clone());
+    const fn next_seq(&mut self) -> u64 {
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
+        self.next_lru_seq
     }
 
-    fn insert_ready_and_evict(
-        &mut self,
-        key: &Maxwell3dPipelineKey,
-        pipe: Arc<Maxwell3dVkPipeline>,
-        max_compiled_pipelines: usize,
-    ) -> (Vec<Maxwell3dVkPipeline>, u64) {
-        self.entries.insert(key.clone(), CacheEntry::Ready(pipe));
-        self.touch_ready(key);
+    fn sweep_retired(&mut self) -> Vec<Maxwell3dVkPipeline> {
         let mut to_destroy = Vec::new();
-        let mut evicted = 0u64;
-        while self.ready_lru.len() > max_compiled_pipelines {
-            let Some(oldest) = self.ready_lru.pop_front() else {
-                break;
-            };
-            if let Some(CacheEntry::Ready(old_pipe)) = self.entries.remove(&oldest) {
-                evicted = evicted.saturating_add(1);
-                match Arc::try_unwrap(old_pipe) {
-                    Ok(owned) => to_destroy.push(owned),
-                    Err(still_used) => self.retired.push(still_used),
-                }
-            }
-        }
         let mut still_retired = Vec::new();
         for ret in self.retired.drain(..) {
             match Arc::try_unwrap(ret) {
@@ -152,6 +135,51 @@ impl CacheState {
             }
         }
         self.retired = still_retired;
+        to_destroy
+    }
+
+    fn insert_ready_and_evict(
+        &mut self,
+        key: &Maxwell3dPipelineKey,
+        pipe: Arc<Maxwell3dVkPipeline>,
+        max_compiled_pipelines: usize,
+    ) -> (Vec<Maxwell3dVkPipeline>, u64) {
+        let seq = self.next_seq();
+        let prev = self.entries.insert(
+            key.clone(),
+            CacheEntry::Ready {
+                pipe,
+                last_used_seq: seq,
+            },
+        );
+        if !matches!(prev, Some(CacheEntry::Ready { .. })) {
+            self.ready_count = self.ready_count.saturating_add(1);
+        }
+        let mut to_destroy = Vec::new();
+        let mut evicted = 0u64;
+        while self.ready_count > max_compiled_pipelines {
+            let oldest_key = self
+                .entries
+                .iter()
+                .filter_map(|(k, entry)| match entry {
+                    CacheEntry::Ready { last_used_seq, .. } => Some((k, *last_used_seq)),
+                    CacheEntry::InFlight(_) => None,
+                })
+                .min_by_key(|(_, seq_val)| *seq_val)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest_key else {
+                break;
+            };
+            if let Some(CacheEntry::Ready { pipe: old_pipe, .. }) = self.entries.remove(&oldest) {
+                self.ready_count = self.ready_count.saturating_sub(1);
+                evicted = evicted.saturating_add(1);
+                match Arc::try_unwrap(old_pipe) {
+                    Ok(owned) => to_destroy.push(owned),
+                    Err(still_used) => self.retired.push(still_used),
+                }
+            }
+        }
+        to_destroy.extend(self.sweep_retired());
         (to_destroy, evicted)
     }
 }
@@ -401,10 +429,7 @@ impl PipelineCompilePool {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .values()
-            .filter(|entry| matches!(entry, CacheEntry::Ready(_)))
-            .count()
+            .ready_count
     }
 
     /// Enqueues a non-blocking background compile when `AsyncPipelineCompileMode::Graphics` is active.
@@ -522,17 +547,20 @@ impl PipelineCompilePool {
             &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
-        let action = {
+        let (action, retired_to_destroy) = {
             let mut guard = self
                 .shared
                 .cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            match guard.entries.get(&key) {
-                Some(CacheEntry::Ready(pipe)) => {
-                    let pipe = Arc::clone(pipe);
-                    guard.touch_ready(&key);
-                    Lookup::Ready(pipe)
+            let next_seq = guard.next_seq();
+            let lookup = match guard.entries.get_mut(&key) {
+                Some(CacheEntry::Ready {
+                    pipe,
+                    last_used_seq,
+                }) => {
+                    *last_used_seq = next_seq;
+                    Lookup::Ready(Arc::clone(pipe))
                 }
                 Some(CacheEntry::InFlight(slot)) => Lookup::Wait(Arc::clone(slot)),
                 None => {
@@ -542,8 +570,13 @@ impl PipelineCompilePool {
                         .insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
                     Lookup::Compile(slot)
                 }
-            }
+            };
+            let retired = guard.sweep_retired();
+            (lookup, retired)
         };
+        for old in retired_to_destroy {
+            old.destroy(&self.shared.dev);
+        }
 
         match action {
             Lookup::Ready(pipe) => {
@@ -620,12 +653,12 @@ impl PipelineCompilePool {
                 .cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.ready_lru.clear();
+            guard.ready_count = 0;
             let mut pipes: Vec<Arc<Maxwell3dVkPipeline>> = guard
                 .entries
                 .drain()
                 .filter_map(|(_, entry)| match entry {
-                    CacheEntry::Ready(pipe) => Some(pipe),
+                    CacheEntry::Ready { pipe, .. } => Some(pipe),
                     CacheEntry::InFlight(_) => None,
                 })
                 .collect();
@@ -640,7 +673,14 @@ impl PipelineCompilePool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, is_prefetch_queue_full};
+    use std::sync::Arc;
+
+    use ash::vk;
+
+    use super::{
+        CacheState, DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, Maxwell3dVkPipeline,
+        is_prefetch_queue_full,
+    };
 
     #[test]
     fn prefetch_queue_full_boundary_checks() {
@@ -650,5 +690,30 @@ mod tests {
         assert!(is_prefetch_queue_full(1, 1));
         assert!(is_prefetch_queue_full(2, 1));
         assert!(is_prefetch_queue_full(0, 0));
+    }
+
+    #[test]
+    fn cache_state_seq_is_monotonic_and_sweep_retired_reaps_unreferenced() {
+        let mut st = CacheState::new();
+        assert_eq!(st.next_seq(), 1);
+        assert_eq!(st.next_seq(), 2);
+        assert_eq!(st.next_seq(), 3);
+
+        let dummy = Arc::new(Maxwell3dVkPipeline {
+            pipeline: vk::Pipeline::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            descriptor_set_layout: vk::DescriptorSetLayout::null(),
+            cbuf_bindings: Vec::new(),
+            tex2d_bindings: Vec::new(),
+        });
+        let held = Arc::clone(&dummy);
+        st.retired.push(dummy);
+        // While external Arc is held, sweep keeps it in retired.
+        assert!(st.sweep_retired().is_empty());
+        assert_eq!(st.retired.len(), 1);
+        // Once external Arc drops, sweep reaps it for destruction.
+        drop(held);
+        assert_eq!(st.sweep_retired().len(), 1);
+        assert!(st.retired.is_empty());
     }
 }

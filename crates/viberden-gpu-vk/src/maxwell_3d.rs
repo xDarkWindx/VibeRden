@@ -1846,6 +1846,7 @@ pub struct Maxwell3dVkSession {
     textures_2d: BTreeMap<(u8, u32), MaxwellTexture2d>,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
+    depth_reconfigure_count: u64,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -1917,6 +1918,7 @@ impl Maxwell3dVkSession {
             textures_2d: BTreeMap::new(),
             pool,
             fence_seq: GpuFenceSeq::ZERO,
+            depth_reconfigure_count: 0,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -1934,6 +1936,12 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub fn pipelines_evicted(&self) -> u64 {
         self.pool.pipelines_evicted()
+    }
+
+    /// Number of times the offscreen depth-stencil attachment was recreated via reconfiguration.
+    #[must_use]
+    pub const fn depth_reconfigure_count(&self) -> u64 {
+        self.depth_reconfigure_count
     }
 
     #[must_use]
@@ -2048,6 +2056,7 @@ impl Maxwell3dVkSession {
             && let Some(old_depth) = self.depth_target.replace(d)
         {
             old_depth.destroy(dev);
+            self.depth_reconfigure_count = self.depth_reconfigure_count.saturating_add(1);
         }
         Ok(())
     }
@@ -2323,9 +2332,7 @@ impl Maxwell3dVkSession {
     }
 
     /// Uploads raw tightly-packed `D32_SFLOAT` depth bytes (`width * height * 4` bytes) into the
-    /// offscreen depth target so guest RAM remains the source of truth for `ZETA`.
-    /// Uploads raw tightly-packed `D32_SFLOAT` depth bytes (`width * height * 4` bytes) into the
-    /// offscreen `D32_SFLOAT_S8_UINT` depth target.
+    /// offscreen `D32_SFLOAT_S8_UINT` depth target so guest RAM remains the source of truth for `ZETA`.
     pub fn upload_depth_target_f32(&mut self, bytes: &[u8]) -> Res<()> {
         self.upload_depth_aspect_4b(MaxwellDepthFormat::D32SfloatS8Uint, bytes)
     }
@@ -7109,6 +7116,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
             )
             .unwrap();
+        assert_eq!(session.depth_reconfigure_count(), 1);
         assert_eq!(
             session.upload_depth_target_f32(&[0u8; 16]),
             Err(VkBackendError::RecorderStateViolation(

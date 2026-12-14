@@ -576,6 +576,13 @@ impl MaxwellDepthFormat {
             Self::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
         }
     }
+
+    pub(crate) const fn unsupported_feature_tag(self) -> &'static str {
+        match self {
+            Self::D32SfloatS8Uint => "maxwell3d_depth_d32_format_unsupported",
+            Self::D24UnormS8Uint => "maxwell3d_depth_d24_format_unsupported",
+        }
+    }
 }
 
 /// Offscreen depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
@@ -610,7 +617,7 @@ impl MaxwellDepthTarget {
             .bitor(vk::FormatFeatureFlags::TRANSFER_DST);
         if !props.optimal_tiling_features.contains(required) {
             return Err(E::UnsupportedDeviceFeature(
-                "maxwell3d_depth_stencil_format_unsupported",
+                format.unsupported_feature_tag(),
             ));
         }
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -1297,6 +1304,14 @@ mod tests {
         assert_eq!(
             super::MaxwellDepthFormat::D24UnormS8Uint.to_vk(),
             vk::Format::D24_UNORM_S8_UINT
+        );
+        assert_eq!(
+            super::MaxwellDepthFormat::D32SfloatS8Uint.unsupported_feature_tag(),
+            "maxwell3d_depth_d32_format_unsupported"
+        );
+        assert_eq!(
+            super::MaxwellDepthFormat::D24UnormS8Uint.unsupported_feature_tag(),
+            "maxwell3d_depth_d24_format_unsupported"
         );
         assert_eq!(
             depth_attachment_ops(true),

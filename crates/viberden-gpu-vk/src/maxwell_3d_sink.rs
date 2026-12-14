@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -1398,7 +1398,9 @@ struct ActiveSessionKey {
     width: u32,
     height: u32,
     format: MaxwellRtFormat,
-    depth_format: MaxwellDepthFormat,
+    /// `None` preserves the active session's current depth format (defaulting to `D32SfloatS8Uint`
+    /// when creating the initial session) so color-only clears never recreate a live D24 target.
+    depth_format: Option<MaxwellDepthFormat>,
 }
 
 enum WorkerDrawKind {
@@ -1462,6 +1464,7 @@ enum WorkerMsg {
 struct WorkerState {
     config: VkMaxwell3dSinkConfig,
     session: Option<Maxwell3dVkSession>,
+    depth_reconfigures: Arc<AtomicU64>,
 }
 
 impl WorkerState {
@@ -1481,7 +1484,9 @@ impl WorkerState {
                 target.format,
                 &self.config.policies,
             );
-            session_cfg.depth_format = target.depth_format;
+            session_cfg.depth_format = target
+                .depth_format
+                .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
             let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             self.session = Some(session);
         }
@@ -1491,12 +1496,17 @@ impl WorkerState {
             .ok_or(VkBackendError::RecorderStateViolation(
                 "missing_active_vk_session",
             ))?;
-        session.reconfigure_target_with_depth(
-            target.width,
-            target.height,
-            target.format,
-            target.depth_format,
-        )?;
+        match target.depth_format {
+            Some(depth_format) => session.reconfigure_target_with_depth(
+                target.width,
+                target.height,
+                target.format,
+                depth_format,
+            )?,
+            None => session.reconfigure_target(target.width, target.height, target.format)?,
+        }
+        self.depth_reconfigures
+            .store(session.depth_reconfigure_count(), Ordering::Relaxed);
         Ok(session)
     }
 
@@ -1521,8 +1531,12 @@ impl WorkerState {
         let session = self.ensure_session(req.target)?;
         session.upload_color_target_raw(&req.initial_rt_pixels)?;
         session.invalidate_depth_target();
+        let draw_depth_format = req
+            .target
+            .depth_format
+            .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
         if let Some(depth_bytes) = req.initial_depth_d32.as_deref() {
-            match req.target.depth_format {
+            match draw_depth_format {
                 MaxwellDepthFormat::D32SfloatS8Uint => {
                     session.upload_depth_target_f32(depth_bytes)?;
                 }
@@ -1598,7 +1612,7 @@ impl WorkerState {
         }
         let color_raw = session.readback_color_raw()?;
         let depth = if req.readback_depth {
-            Some(match req.target.depth_format {
+            Some(match draw_depth_format {
                 MaxwellDepthFormat::D32SfloatS8Uint => session.readback_depth_f32()?,
                 MaxwellDepthFormat::D24UnormS8Uint => session.readback_depth_u24()?,
             })
@@ -1654,6 +1668,7 @@ impl WorkerState {
 struct WorkerHandle {
     tx: SyncSender<WorkerMsg>,
     alive: Arc<AtomicBool>,
+    depth_reconfigures: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1756,18 +1771,29 @@ impl VkMaxwell3dSink {
         self.worker.as_ref().map(|w| Arc::clone(&w.alive))
     }
 
+    /// Number of times the active session recreated its depth-stencil attachment.
+    #[must_use]
+    pub fn depth_reconfigure_count(&self) -> u64 {
+        self.worker
+            .as_ref()
+            .map_or(0, |w| w.depth_reconfigures.load(Ordering::Relaxed))
+    }
+
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
             let cfg = self.config.clone();
             let alive = Arc::new(AtomicBool::new(true));
             let worker_alive = Arc::clone(&alive);
+            let depth_reconfigures = Arc::new(AtomicU64::new(0));
+            let worker_depth_reconfigures = Arc::clone(&depth_reconfigures);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
                     let state = WorkerState {
                         config: cfg,
                         session: None,
+                        depth_reconfigures: worker_depth_reconfigures,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -1776,6 +1802,7 @@ impl VkMaxwell3dSink {
             self.worker = Some(WorkerHandle {
                 tx,
                 alive,
+                depth_reconfigures,
                 join: Some(join),
             });
         }
@@ -1858,7 +1885,12 @@ fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
                 op: "maxwell3d_vk_unsupported",
             }
         }
-        VkBackendError::UnsupportedDeviceFeature("maxwell3d_depth_stencil_format_unsupported") => {
+        VkBackendError::UnsupportedDeviceFeature("maxwell3d_depth_d32_format_unsupported") => {
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_d32_unsupported_on_device",
+            }
+        }
+        VkBackendError::UnsupportedDeviceFeature("maxwell3d_depth_d24_format_unsupported") => {
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_zeta_d24_unsupported_on_device",
             }
@@ -2580,7 +2612,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 width: pixel_width,
                 height: rt.height,
                 format,
-                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                depth_format: None,
             };
             let all_channels = effective_mask == physical_mask;
             let native_pixels = if all_channels && is_full_target_rect(rect, pixel_width, rt.height)
@@ -2720,7 +2752,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             width: pixel_width,
             height: rt.height,
             format,
-            depth_format,
+            depth_format: Some(depth_format),
         };
         let req = Box::new(WorkerDrawReq {
             target,
@@ -5065,6 +5097,7 @@ mod tests {
         dead_sink.worker = Some(super::WorkerHandle {
             tx: dead_tx,
             alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            depth_reconfigures: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             join: None,
         });
         assert!(dead_sink.finish().is_err());
@@ -6522,6 +6555,7 @@ mod tests {
             sink.worker = Some(WorkerHandle {
                 tx,
                 alive: Arc::new(AtomicBool::new(false)),
+                depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 join: None,
             });
             assert_eq!(
@@ -6551,6 +6585,7 @@ mod tests {
             sink.worker = Some(WorkerHandle {
                 tx,
                 alive: Arc::new(AtomicBool::new(true)),
+                depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 join: Some(join),
             });
 
@@ -6596,6 +6631,7 @@ mod tests {
             sink.worker = Some(WorkerHandle {
                 tx,
                 alive: Arc::new(AtomicBool::new(false)),
+                depth_reconfigures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 join: None,
             });
             sink.last_vk_error = None;
@@ -9357,7 +9393,15 @@ mod tests {
         clr.zeta.as_mut().unwrap().format = 0x0A;
         assert_eq!(
             vk_err_to_exec_err(&VkBackendError::UnsupportedDeviceFeature(
-                "maxwell3d_depth_stencil_format_unsupported"
+                "maxwell3d_depth_d32_format_unsupported"
+            )),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_d32_unsupported_on_device"
+            }
+        );
+        assert_eq!(
+            vk_err_to_exec_err(&VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_d24_format_unsupported"
             )),
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_zeta_d24_unsupported_on_device"
@@ -10023,6 +10067,138 @@ mod tests {
                 "bit-exact Z24 + stencil round-trip failed for z_fmt=0x{z_fmt:x}"
             );
         }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w15_c1_color_clear_preserves_active_d24_depth_target() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 12).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        let rt_va = 0x0010_0000u64;
+        let zeta_va = 0x0020_0000u64;
+        let prog_va = 0x0030_0000u64;
+        let vb_va = 0x0040_0000u64;
+        bus.map_zero(rt_va, 4 * 4 * 4);
+        bus.map_zero(zeta_va, 4 * 4 * 4);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0.0f32.to_bits()),
+                enc_mov32i(1, 1.0f32.to_bits()),
+                enc_mov32i(2, 0.0f32.to_bits()),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, //
+            3.0, -1.0, 0.5, 1.0, //
+            -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(vb_va, &verts);
+
+        // 1) First op is D24 draw (0x14): opens session directly in D24UnormS8Uint.
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, u32::try_from(zeta_va).unwrap(), 0x14, 1 << 12],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[4, 4, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, 4, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x207); // Always
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        // 2) Color-only clear (0x3C) MUST preserve active D24 depth target without reconfiguring.
+        push_one(&mut pb, maxwell3d_reg::CLEAR_COLOR_BASE, 0.0f32.to_bits());
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE + 1,
+            0.0f32.to_bits(),
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE + 2,
+            0.0f32.to_bits(),
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE + 3,
+            1.0f32.to_bits(),
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        // 3) Second D24 draw (EQUAL): still D24 with 0 depth target recreations!
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 0);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x202); // Equal
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(sink.depth_reconfigure_count(), 0);
+        assert_eq!(bus.read_bytes(rt_va, 4), vec![0, 255, 0, 255]);
+
+        // 4) Switching to D32 (0x0A) increments depth_reconfigure_count to 1.
+        let mut pb_d32 = Vec::new();
+        push_one(&mut pb_d32, maxwell3d_reg::ZETA_BASE + 2, 0x0A);
+        push_one(&mut pb_d32, maxwell3d_reg::DEPTH_TEST_FUNC, 0x207);
+        push_one(&mut pb_d32, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_d32, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_d32, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb_d32, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0051_0000, &pb_d32);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(0x0051_0000, pb_d32.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(sink.depth_reconfigure_count(), 1);
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

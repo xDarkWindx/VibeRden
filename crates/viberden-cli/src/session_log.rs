@@ -30,10 +30,6 @@ const MAX_ERROR_BUDGET_CATEGORIES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitMarker {
     Clean,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by control-pipe quit path in Commit 2")
-    )]
     QuitRequested,
     Unclean,
 }

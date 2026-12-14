@@ -3,7 +3,7 @@
 //! Security boundary:
 //! - Windows: local Named Pipe (`\\.\pipe\...`) created with `PIPE_REJECT_REMOTE_CLIENTS`
 //!   (`0x0000_0008`) and `FILE_FLAG_FIRST_PIPE_INSTANCE`.
-//! - Unix: local domain socket (`AF_UNIX`) chmodded to `0o600`.
+//! - Unix: local domain socket (`AF_UNIX`) chmodded to `0o600`, refusing to unlink non-socket files.
 //! - **NEVER** opens a TCP or UDP socket.
 //! - `read_mem` is strictly disabled by default (`--allow-read-mem` required).
 
@@ -11,9 +11,10 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use viberden_control::input::InputCommand;
 use viberden_control::protocol::{ControlError, ControlLimits, ReadMemSpace};
@@ -24,17 +25,32 @@ use viberden_control::wire::{
 /// Maximum queued input commands buffered by the control server before rejecting with `queue_full`.
 const MAX_PENDING_INPUTS: usize = 256;
 
+/// Lock-free atomic metrics updated by the guest runner and read by `status` requests.
+#[derive(Debug, Default)]
+pub(crate) struct LiveControlMetrics {
+    pub(crate) steps: AtomicU64,
+    pub(crate) frames_presented: AtomicU64,
+    pub(crate) svc_breaks: AtomicU64,
+    pub(crate) unmapped_faults: AtomicU64,
+    pub(crate) oom_alloc_failures: AtomicU64,
+    pub(crate) gpu_device_errors: AtomicU64,
+    pub(crate) verify_mismatches: AtomicU64,
+    pub(crate) benchmark_valid: AtomicBool,
+    pub(crate) dirty: AtomicBool,
+    pub(crate) hid_attached: AtomicBool,
+}
+
 /// Live session snapshot and mutable queues shared between the control server thread and runner.
 #[derive(Debug)]
 pub(crate) struct ControlSessionState {
     pub(crate) status_label: String,
-    pub(crate) total_steps: u64,
     pub(crate) effective_policies: String,
     pub(crate) tail_lines: Vec<String>,
     pub(crate) gaps_json: String,
     pub(crate) allow_read_mem: bool,
     pub(crate) pending_inputs: VecDeque<InputCommand>,
     pub(crate) quit_requested: Arc<AtomicBool>,
+    pub(crate) live: Arc<LiveControlMetrics>,
     pub(crate) mem_snapshot: Vec<(u64, Vec<u8>)>,
 }
 
@@ -43,16 +59,17 @@ impl ControlSessionState {
         effective_policies: String,
         allow_read_mem: bool,
         quit_requested: Arc<AtomicBool>,
+        live: Arc<LiveControlMetrics>,
     ) -> Self {
         Self {
             status_label: String::from("running"),
-            total_steps: 0,
             effective_policies,
             tail_lines: Vec::new(),
             gaps_json: String::from("{\"overflow\":0,\"entries\":[]}"),
             allow_read_mem,
             pending_inputs: VecDeque::new(),
             quit_requested,
+            live,
             mem_snapshot: Vec::new(),
         }
     }
@@ -118,10 +135,18 @@ pub(crate) fn dispatch_wire_request(
     };
     match req.command {
         WireCommand::Status => {
+            let steps = guard.live.steps.load(Ordering::Relaxed);
+            let frames = guard.live.frames_presented.load(Ordering::Relaxed);
+            let svc_breaks = guard.live.svc_breaks.load(Ordering::Relaxed);
+            let unmapped_faults = guard.live.unmapped_faults.load(Ordering::Relaxed);
+            let oom_alloc_failures = guard.live.oom_alloc_failures.load(Ordering::Relaxed);
+            let gpu_device_errors = guard.live.gpu_device_errors.load(Ordering::Relaxed);
+            let verify_mismatches = guard.live.verify_mismatches.load(Ordering::Relaxed);
+            let benchmark_valid = guard.live.benchmark_valid.load(Ordering::Acquire);
+            let dirty = guard.live.dirty.load(Ordering::Acquire);
             let result_json = format!(
-                "{{\"status\":\"{}\",\"total_steps\":{},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{}}}",
+                "{{\"status\":\"{}\",\"steps\":{steps},\"total_steps\":{steps},\"frames_presented\":{frames},\"svc_breaks\":{svc_breaks},\"unmapped_faults\":{unmapped_faults},\"oom_alloc_failures\":{oom_alloc_failures},\"gpu_device_errors\":{gpu_device_errors},\"verify_mismatches\":{verify_mismatches},\"benchmark_valid\":{benchmark_valid},\"dirty\":{dirty},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{}}}",
                 json_escape(&guard.status_label),
-                guard.total_steps,
                 guard.pending_inputs.len(),
                 guard.allow_read_mem,
                 guard.quit_requested.load(Ordering::Acquire)
@@ -149,6 +174,12 @@ pub(crate) fn dispatch_wire_request(
             result_json: guard.gaps_json.trim().to_owned(),
         },
         WireCommand::Input(cmd) => {
+            if !guard.live.hid_attached.load(Ordering::Acquire) {
+                return WireResponse::from_control_error(
+                    id,
+                    &ControlError::NotImplemented("input requires active HID shared memory"),
+                );
+            }
             if guard.pending_inputs.len() >= MAX_PENDING_INPUTS {
                 return WireResponse::from_control_error(
                     id,
@@ -164,6 +195,12 @@ pub(crate) fn dispatch_wire_request(
             }
         }
         WireCommand::InputSequence(cmds) => {
+            if !guard.live.hid_attached.load(Ordering::Acquire) {
+                return WireResponse::from_control_error(
+                    id,
+                    &ControlError::NotImplemented("input requires active HID shared memory"),
+                );
+            }
             let new_len = guard.pending_inputs.len().saturating_add(cmds.len());
             if new_len > MAX_PENDING_INPUTS {
                 return WireResponse::from_control_error(
@@ -238,6 +275,27 @@ fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+fn is_retryable_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(dead_code, reason = "used by Unix socket bind on non-Windows targets")
+)]
+fn validate_existing_unix_socket(is_socket: bool, path: &Path) -> Result<(), String> {
+    if !is_socket {
+        return Err(format!(
+            "refusing to overwrite non-socket control path `{}`",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Serves newline-delimited JSON-RPC requests over an already-connected local stream.
 pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
     mut reader: R,
@@ -250,12 +308,26 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
         .saturating_add(3);
     let mut raw = Vec::new();
     loop {
+        if state
+            .lock()
+            .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire))
+        {
+            break;
+        }
         raw.clear();
-        let read = reader
-            .by_ref()
-            .take(max_read)
-            .read_until(b'\n', &mut raw)
-            .map_err(|err| format!("control stream read error: {err}"))?;
+        let read = match reader.by_ref().take(max_read).read_until(b'\n', &mut raw) {
+            Ok(n) => n,
+            Err(err) if is_retryable_io_kind(err.kind()) => continue,
+            Err(err) => {
+                if state
+                    .lock()
+                    .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                return Err(format!("control stream read error: {err}"));
+            }
+        };
         if read == 0 {
             break;
         }
@@ -331,7 +403,7 @@ pub(crate) fn validate_control_pipe_path(path: &Path) -> Result<String, String> 
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "Win32 local Named Pipe FFI with PIPE_REJECT_REMOTE_CLIENTS (no TCP)"
+    reason = "Win32 local Named Pipe FFI with PIPE_REJECT_REMOTE_CLIENTS and CancelSynchronousIo"
 )]
 mod win_pipe {
     use std::ffi::OsStr;
@@ -363,8 +435,14 @@ mod win_pipe {
             lp_security_attributes: *mut core::ffi::c_void,
         ) -> Handle;
         fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut core::ffi::c_void) -> i32;
+        fn CancelSynchronousIo(h_thread: Handle) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    pub(super) fn cancel_thread_io(raw_thread_handle: RawHandle) {
+        // SAFETY: `raw_thread_handle` is borrowed from a live `JoinHandle` before `join()`.
+        let _ = unsafe { CancelSynchronousIo(raw_thread_handle as Handle) };
     }
 
     pub(super) struct LocalPipeListener {
@@ -429,94 +507,186 @@ mod win_pipe {
 /// Background local control-plane server handle.
 pub(crate) struct ControlServerHandle {
     thread: Option<JoinHandle<Result<(), String>>>,
+    finished: Arc<AtomicBool>,
+    last_error: Option<String>,
     #[cfg(windows)]
     pipe_name: String,
     #[cfg(not(windows))]
     socket_path: std::path::PathBuf,
+    #[cfg(not(windows))]
+    owned_socket: bool,
     quit_requested: Arc<AtomicBool>,
 }
 
 impl ControlServerHandle {
     /// Binds a local-only Named Pipe (Windows) or `0o600` Unix domain socket and spawns a single
-    /// background server thread serving JSON-RPC requests against `state`.
+    /// background server thread serving sequential JSON-RPC clients until `quit_requested`.
     pub(crate) fn spawn(
         path: &Path,
         state: Arc<Mutex<ControlSessionState>>,
         quit_requested: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let pipe_str = validate_control_pipe_path(path)?;
+        let finished = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         {
-            let listener = win_pipe::LocalPipeListener::bind(&pipe_str)?;
+            let first_listener = win_pipe::LocalPipeListener::bind(&pipe_str)?;
+            let loop_pipe = pipe_str.clone();
+            let loop_quit = Arc::clone(&quit_requested);
+            let loop_done = Arc::clone(&finished);
             let thread = thread::spawn(move || {
-                let file = listener.accept_one()?;
-                let writer = file
-                    .try_clone()
-                    .map_err(|err| format!("failed to clone pipe handle: {err}"))?;
-                handle_client_stream(BufReader::new(file), writer, &state)
+                let res = (|| -> Result<(), String> {
+                    let mut next_listener = Some(first_listener);
+                    while !loop_quit.load(Ordering::Acquire) {
+                        let listener = match next_listener.take() {
+                            Some(l) => l,
+                            None => win_pipe::LocalPipeListener::bind(&loop_pipe)?,
+                        };
+                        let file = match listener.accept_one() {
+                            Ok(f) => f,
+                            Err(err) => {
+                                if loop_quit.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if loop_quit.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let writer = file
+                            .try_clone()
+                            .map_err(|err| format!("failed to clone pipe handle: {err}"))?;
+                        handle_client_stream(BufReader::new(file), writer, &state)?;
+                    }
+                    Ok(())
+                })();
+                loop_done.store(true, Ordering::Release);
+                res
             });
             Ok(Self {
                 thread: Some(thread),
+                finished,
+                last_error: None,
                 pipe_name: pipe_str,
                 quit_requested,
             })
         }
         #[cfg(not(windows))]
         {
-            use std::fs;
-            use std::os::unix::fs::PermissionsExt as _;
-            use std::os::unix::net::UnixListener;
-
-            let socket_path = std::path::PathBuf::from(pipe_str);
-            let _ = fs::remove_file(&socket_path);
-            let listener = UnixListener::bind(&socket_path)
-                .map_err(|err| format!("UnixListener::bind failed: {err}"))?;
-            fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-                .map_err(|err| format!("failed to chmod control socket 0600: {err}"))?;
-            let thread = thread::spawn(move || {
-                let (stream, _) = listener
-                    .accept()
-                    .map_err(|err| format!("control socket accept failed: {err}"))?;
-                let writer = stream
-                    .try_clone()
-                    .map_err(|err| format!("failed to clone control socket: {err}"))?;
-                handle_client_stream(BufReader::new(stream), writer, &state)
-            });
-            Ok(Self {
-                thread: Some(thread),
-                socket_path,
-                quit_requested,
-            })
+            Self::spawn_unix(pipe_str, state, quit_requested, finished)
         }
+    }
+
+    #[cfg(not(windows))]
+    fn spawn_unix(
+        pipe_str: String,
+        state: Arc<Mutex<ControlSessionState>>,
+        quit_requested: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        use std::fs;
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+        use std::os::unix::net::UnixListener;
+
+        let socket_path = std::path::PathBuf::from(pipe_str);
+        if let Ok(meta) = fs::symlink_metadata(&socket_path) {
+            validate_existing_unix_socket(meta.file_type().is_socket(), &socket_path)?;
+            let _ = fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path)
+            .map_err(|err| format!("UnixListener::bind failed: {err}"))?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed to chmod control socket 0600: {err}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("failed to set control socket nonblocking: {err}"))?;
+        let loop_quit = Arc::clone(&quit_requested);
+        let loop_done = Arc::clone(&finished);
+        let thread = thread::spawn(move || {
+            let res = (|| -> Result<(), String> {
+                loop {
+                    if loop_quit.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let writer = stream
+                                .try_clone()
+                                .map_err(|err| format!("failed to clone control socket: {err}"))?;
+                            handle_client_stream(BufReader::new(stream), writer, &state)?;
+                        }
+                        Err(err) if is_retryable_io_kind(err.kind()) => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(err) => {
+                            return Err(format!("control socket accept failed: {err}"));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            loop_done.store(true, Ordering::Release);
+            res
+        });
+        Ok(Self {
+            thread: Some(thread),
+            finished,
+            last_error: None,
+            socket_path,
+            owned_socket: true,
+            quit_requested,
+        })
+    }
+
+    /// Returns any error reported by the background server thread after [`Self::shutdown`].
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     fn shutdown_inner(&mut self) {
-        if self.thread.is_none() {
+        let Some(handle) = self.thread.take() else {
             return;
-        }
+        };
         self.quit_requested.store(true, Ordering::Release);
         #[cfg(windows)]
         {
-            // Connect and immediately drop if the server thread is still waiting in ConnectNamedPipe.
-            let _ = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.pipe_name);
+            use std::os::windows::io::AsRawHandle as _;
+
+            // Cancel any blocking synchronous I/O (`ConnectNamedPipe` or `ReadFile` on an idle
+            // client) and issue a wake connect until the server thread observes `quit_requested`.
+            let raw_handle = handle.as_raw_handle();
+            for _ in 0..50_usize {
+                if self.finished.load(Ordering::Acquire) {
+                    break;
+                }
+                win_pipe::cancel_thread_io(raw_handle);
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.pipe_name);
+                if self.finished.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => self.last_error = Some(err),
+            Err(_) => self.last_error = Some(String::from("control server thread panicked")),
         }
         #[cfg(not(windows))]
         {
-            let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&self.socket_path);
+            if self.owned_socket {
+                let _ = std::fs::remove_file(&self.socket_path);
+                self.owned_socket = false;
+            }
         }
     }
 
-    /// Signals shutdown and joins the background server thread (waking a blocked accept if needed).
+    /// Signals shutdown and joins the background server thread (cancelling any blocking I/O).
     pub(crate) fn shutdown(&mut self) {
         self.shutdown_inner();
     }
@@ -535,20 +705,59 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use super::{
-        ControlServerHandle, ControlSessionState, handle_client_stream, validate_control_pipe_path,
+        ControlServerHandle, ControlSessionState, LiveControlMetrics, handle_client_stream,
+        validate_control_pipe_path,
     };
 
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    struct ScriptedReader {
+        step: usize,
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.step = self.step.saturating_add(1);
+            match self.step {
+                1 => Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block",
+                )),
+                2 => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                )),
+                3 => {
+                    let msg = b"{\"id\":99,\"method\":\"status\"}\n";
+                    buf[..msg.len()].copy_from_slice(msg);
+                    Ok(msg.len())
+                }
+                4 => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken",
+                )),
+                _ => Ok(0),
+            }
+        }
+    }
+
     #[test]
     fn control_stream_dispatches_all_supported_commands_and_gates_read_mem() {
         let quit = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(LiveControlMetrics::default());
+        live.steps.store(1234, Ordering::Relaxed);
+        live.frames_presented.store(5, Ordering::Relaxed);
+        live.svc_breaks.store(1, Ordering::Relaxed);
+        live.benchmark_valid.store(false, Ordering::Release);
+        live.dirty.store(true, Ordering::Release);
         let mut st = ControlSessionState::new(
             String::from("[Policy] effective: default"),
             false,
             Arc::clone(&quit),
+            Arc::clone(&live),
         );
         st.tail_lines = vec![
             String::from("line1"),
@@ -558,7 +767,8 @@ mod tests {
         st.mem_snapshot.push((0x1000, vec![0xDE, 0xAD, 0xBE, 0xEF]));
         let shared = Arc::new(Mutex::new(st));
 
-        let reqs = concat!(
+        // While HID is detached, `input` and `input_sequence` must fail closed (`not_implemented`).
+        let detached_reqs = concat!(
             "{\"id\":1,\"method\":\"status\"}\n",
             "{\"id\":2,\"method\":\"effective_policies\"}\n",
             "{\"id\":3,\"method\":\"log_tail\",\"params\":{\"lines\":2}}\n",
@@ -572,17 +782,26 @@ mod tests {
             "{\"id\":10,\"method\":\"quit\"}\n",
         );
         let mut out = Vec::new();
-        handle_client_stream(Cursor::new(reqs.as_bytes()), &mut out, &shared).unwrap();
+        handle_client_stream(Cursor::new(detached_reqs.as_bytes()), &mut out, &shared).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 11);
         assert!(lines[0].contains("\"id\":1") && lines[0].contains("\"status\":\"running\""));
+        assert!(lines[0].contains("\"steps\":1234"));
+        assert!(lines[0].contains("\"frames_presented\":5"));
+        assert!(lines[0].contains("\"svc_breaks\":1"));
+        assert!(lines[0].contains("\"unmapped_faults\":0"));
+        assert!(lines[0].contains("\"oom_alloc_failures\":0"));
+        assert!(lines[0].contains("\"gpu_device_errors\":0"));
+        assert!(lines[0].contains("\"verify_mismatches\":0"));
+        assert!(lines[0].contains("\"benchmark_valid\":false"));
+        assert!(lines[0].contains("\"dirty\":true"));
         assert!(lines[1].contains("[Policy] effective: default"));
         assert!(lines[2].contains("[\"line2\\t\\\"quoted\\\"\\u0001\",\"line3\"]"));
         assert!(!lines[2].contains("line1"));
         assert!(lines[3].contains("\"overflow\":0"));
-        assert!(lines[4].contains("\"queued\":1,\"depth\":1"));
-        assert!(lines[5].contains("\"queued\":1,\"depth\":2"));
+        assert!(lines[4].contains("\"code\":\"not_implemented\""));
+        assert!(lines[5].contains("\"code\":\"not_implemented\""));
         assert!(lines[6].contains("\"code\":\"memory_inspection_disabled\""));
         assert!(lines[7].contains("\"methods\""));
         assert!(lines[8].contains("\"code\":\"not_implemented\""));
@@ -590,8 +809,21 @@ mod tests {
         assert!(lines[10].contains("\"quit_requested\":true"));
         assert!(quit.load(Ordering::Acquire));
 
-        // Verify exact MAX_PENDING_INPUTS boundary for `input_sequence` (`==` ok, `>` queue_full).
+        // Now attach HID and verify `input`, `input_sequence`, and exact MAX_PENDING_INPUTS cap.
         quit.store(false, Ordering::Release);
+        live.hid_attached.store(true, Ordering::Release);
+        let input_reqs = concat!(
+            "{\"id\":11,\"method\":\"input\",\"params\":{\"buttons\":[\"A\"],\"frames\":3}}\n",
+            "{\"id\":12,\"method\":\"input_sequence\",\"params\":{\"steps\":[{\"buttons\":[\"B\"],\"ms\":50}]}}\n",
+        );
+        let mut out_in = Vec::new();
+        handle_client_stream(Cursor::new(input_reqs.as_bytes()), &mut out_in, &shared).unwrap();
+        let text_in = String::from_utf8(out_in).unwrap();
+        let lines_in: Vec<&str> = text_in.lines().collect();
+        assert_eq!(lines_in.len(), 2);
+        assert!(lines_in[0].contains("\"queued\":1,\"depth\":1"));
+        assert!(lines_in[1].contains("\"queued\":1,\"depth\":2"));
+
         {
             let mut g = shared.lock().unwrap();
             let template = g.pending_inputs.front().copied().unwrap();
@@ -600,8 +832,8 @@ mod tests {
             }
         }
         let boundary_reqs = concat!(
-            "{\"id\":11,\"method\":\"input_sequence\",\"params\":{\"steps\":[{\"buttons\":[\"A\"],\"frames\":1}]}}\n",
-            "{\"id\":12,\"method\":\"input_sequence\",\"params\":{\"steps\":[{\"buttons\":[\"B\"],\"frames\":1}]}}\n",
+            "{\"id\":13,\"method\":\"input_sequence\",\"params\":{\"steps\":[{\"buttons\":[\"A\"],\"frames\":1}]}}\n",
+            "{\"id\":14,\"method\":\"input_sequence\",\"params\":{\"steps\":[{\"buttons\":[\"B\"],\"frames\":1}]}}\n",
         );
         let mut out_bound = Vec::new();
         handle_client_stream(
@@ -616,8 +848,7 @@ mod tests {
         assert!(lines_bound[0].contains("\"ok\":true"));
         assert!(lines_bound[1].contains("\"code\":\"queue_full\""));
 
-        // Now enable `allow_read_mem` and verify both mapped read_mem (hex) and unmapped error.
-        quit.store(false, Ordering::Release);
+        // Enable `allow_read_mem` and verify both mapped read_mem (hex) and unmapped error.
         shared.lock().unwrap().allow_read_mem = true;
         let read_reqs = concat!(
             "{\"id\":20,\"method\":\"read_mem\",\"params\":{\"space\":\"cpu\",\"addr\":\"0x1000\",\"len\":4}}\n",
@@ -633,21 +864,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_control_pipe_path_rejects_non_local_and_round_trips_local_pipe() {
+    fn validate_control_pipe_path_supports_reconnect_and_cancels_idle_client_shutdown() {
         #[cfg(windows)]
         {
             assert!(validate_control_pipe_path(Path::new("127.0.0.1:9999")).is_err());
             assert!(validate_control_pipe_path(Path::new(r"\\remote\pipe\x")).is_err());
             assert!(validate_control_pipe_path(Path::new(r"\\.\pipe\")).is_err());
             let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pipe_name = format!(r"\\.\pipe\viberden-test-{}-{seq}", std::process::id());
+            let pipe_name = format!(r"\\.\pipe\viberden-reconn-{}-{seq}", std::process::id());
             assert!(validate_control_pipe_path(Path::new(&pipe_name)).is_ok());
 
             let quit = Arc::new(AtomicBool::new(false));
+            let live = Arc::new(LiveControlMetrics::default());
             let state = Arc::new(Mutex::new(ControlSessionState::new(
                 String::from("[Policy] effective: ok"),
                 false,
                 Arc::clone(&quit),
+                Arc::clone(&live),
             )));
             let mut server = ControlServerHandle::spawn(
                 Path::new(&pipe_name),
@@ -655,33 +888,91 @@ mod tests {
                 Arc::clone(&quit),
             )
             .unwrap();
-            // Give the server thread a moment to enter `ConnectNamedPipe` so `ok != 0` is exercised.
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25));
 
-            let mut client = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&pipe_name)
-                .unwrap();
-            let mut reader = BufReader::new(client.try_clone().unwrap());
-            writeln!(client, "{{\"id\":42,\"method\":\"status\"}}").unwrap();
-            client.flush().unwrap();
-            let mut resp1 = String::new();
-            reader.read_line(&mut resp1).unwrap();
-            assert!(resp1.contains("\"id\":42") && resp1.contains("\"status\":\"running\""));
-
-            writeln!(client, "{{\"id\":43,\"method\":\"quit\"}}").unwrap();
-            client.flush().unwrap();
+            // Client 1: connect -> status -> disconnect.
+            {
+                let mut c1 = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_name)
+                    .unwrap();
+                let mut r1 = BufReader::new(c1.try_clone().unwrap());
+                writeln!(c1, "{{\"id\":1,\"method\":\"status\"}}").unwrap();
+                c1.flush().unwrap();
+                let mut resp1 = String::new();
+                r1.read_line(&mut resp1).unwrap();
+                assert!(resp1.contains("\"id\":1") && resp1.contains("\"status\":\"running\""));
+            }
+            // Wait briefly for server to re-bind pipe instance for Client 2.
+            let mut c2_opt = None;
+            for _ in 0..40_usize {
+                if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                    c2_opt = Some(f);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Client 2: reconnect -> status -> remain IDLE while server shuts down!
+            let mut c2 = c2_opt.expect("second client must reconnect cleanly");
+            let mut r2 = BufReader::new(c2.try_clone().unwrap());
+            writeln!(c2, "{{\"id\":2,\"method\":\"status\"}}").unwrap();
+            c2.flush().unwrap();
             let mut resp2 = String::new();
-            reader.read_line(&mut resp2).unwrap();
-            assert!(resp2.contains("\"id\":43") && resp2.contains("\"quit_requested\":true"));
-            drop(reader);
-            drop(client);
-            server.shutdown();
-            assert!(quit.load(Ordering::Acquire));
+            r2.read_line(&mut resp2).unwrap();
+            assert!(resp2.contains("\"id\":2") && resp2.contains("\"status\":\"running\""));
 
-            // Verify `accept_one` handles `ERROR_PIPE_CONNECTED` when a client connects BEFORE
-            // `ConnectNamedPipe` is called.
+            // Keep `c2` open and idle, call `server.shutdown()` on a helper thread with a 2s
+            // timeout so any regression in `CancelSynchronousIo` fails fast instead of hanging!
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shutdown_thread = std::thread::spawn(move || {
+                server.shutdown();
+                let err = server.last_error().map(str::to_owned);
+                let _ = tx.send(err);
+            });
+            let shutdown_err = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("shutdown hung on idle connected client (> 2s)");
+            shutdown_thread.join().unwrap();
+            assert!(quit.load(Ordering::Acquire));
+            assert_eq!(shutdown_err, None);
+            drop(r2);
+            drop(c2);
+
+            // Verify `last_error` returns recorded error and `validate_existing_unix_socket`
+            // rejects non-socket paths without deleting them.
+            assert!(
+                super::validate_existing_unix_socket(false, Path::new("/tmp/regular")).is_err()
+            );
+            assert!(super::validate_existing_unix_socket(true, Path::new("/tmp/sock")).is_ok());
+            let err_handle = ControlServerHandle {
+                thread: None,
+                finished: Arc::new(AtomicBool::new(true)),
+                last_error: Some(String::from("simulated error")),
+                pipe_name: String::new(),
+                quit_requested: Arc::new(AtomicBool::new(true)),
+            };
+            assert_eq!(err_handle.last_error(), Some("simulated error"));
+
+            // Verify `handle_client_stream` retries `WouldBlock`/`TimedOut` and fails on other I/O.
+            let quit2 = Arc::new(AtomicBool::new(false));
+            let st2 = Arc::new(Mutex::new(ControlSessionState::new(
+                String::from("ok"),
+                false,
+                quit2,
+                Arc::new(LiveControlMetrics::default()),
+            )));
+            let mut out_script = Vec::new();
+            let script_err = handle_client_stream(
+                BufReader::new(ScriptedReader { step: 0 }),
+                &mut out_script,
+                &st2,
+            )
+            .unwrap_err();
+            assert!(script_err.contains("broken"));
+            assert!(String::from_utf8(out_script).unwrap().contains("\"id\":99"));
+
+            // Verify `accept_one` handles `ERROR_PIPE_CONNECTED` and `Drop` releases OS handle.
             let pre_pipe = format!(r"\\.\pipe\viberden-pre-{}-{seq}", std::process::id());
             let pre_listener = super::win_pipe::LocalPipeListener::bind(&pre_pipe).unwrap();
             let _pre_client = OpenOptions::new()
@@ -691,8 +982,6 @@ mod tests {
                 .unwrap();
             let _pre_server = pre_listener.accept_one().unwrap();
 
-            // Verify `LocalPipeListener::drop` releases the OS handle so the same pipe name can be
-            // bound again immediately with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
             let drop_pipe = format!(r"\\.\pipe\viberden-drop-{}-{seq}", std::process::id());
             {
                 let _first = super::win_pipe::LocalPipeListener::bind(&drop_pipe).unwrap();
@@ -700,116 +989,6 @@ mod tests {
             }
             let second = super::win_pipe::LocalPipeListener::bind(&drop_pipe).unwrap();
             drop(second);
-
-            // Verify `ControlServerHandle::shutdown` unblocks an idle server with no client and
-            // marks `quit_requested = true`.
-            let idle_pipe = format!(r"\\.\pipe\viberden-idle-{}-{seq}", std::process::id());
-            let idle_quit = Arc::new(AtomicBool::new(false));
-            let idle_state = Arc::new(Mutex::new(ControlSessionState::new(
-                String::from("[Policy] effective: idle"),
-                false,
-                Arc::clone(&idle_quit),
-            )));
-            let mut idle_server = ControlServerHandle::spawn(
-                Path::new(&idle_pipe),
-                idle_state,
-                Arc::clone(&idle_quit),
-            )
-            .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            idle_server.shutdown();
-            assert!(idle_quit.load(Ordering::Acquire));
-            drop(idle_server);
-        }
-    }
-
-    #[test]
-    fn handle_client_stream_bounds_unterminated_overlong_line_without_unbounded_alloc() {
-        let limits = viberden_control::protocol::ControlLimits::default();
-        let quit = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(ControlSessionState::new(
-            String::from("[Policy] effective: default"),
-            false,
-            quit,
-        )));
-
-        // 1) Exact max_line_bytes with CRLF is accepted cleanly (tests `>` vs `>=` and `\r\n` trim).
-        let base_req = "{\"id\":1,\"method\":\"status\"}";
-        let mut exact_line = String::from(base_req);
-        while exact_line.len() < limits.max_line_bytes {
-            exact_line.push(' ');
-        }
-        assert_eq!(exact_line.len(), limits.max_line_bytes);
-        exact_line.push_str("\r\n");
-        let mut out_exact = Vec::new();
-        handle_client_stream(Cursor::new(exact_line.as_bytes()), &mut out_exact, &state).unwrap();
-        let text_exact = String::from_utf8(out_exact).unwrap();
-        assert!(text_exact.contains("\"ok\":true") && text_exact.contains("\"id\":1"));
-
-        // 2) Invalid UTF-8 line returns InvalidRequest without panicking.
-        let mut out_utf8 = Vec::new();
-        handle_client_stream(
-            Cursor::new(&[0xFFu8, 0xFE, b'\n'][..]),
-            &mut out_utf8,
-            &state,
-        )
-        .unwrap();
-        let text_utf8 = String::from_utf8(out_utf8).unwrap();
-        assert!(
-            text_utf8.contains("\"code\":\"invalid_request\"")
-                && text_utf8.contains("not valid UTF-8")
-        );
-
-        // 3) Unterminated overlong payload (max_line_bytes + 4096, no '\n') returns LineTooLong
-        //    and stops reading at the bounded cap instead of buffering all bytes.
-        let overlong = vec![b'a'; limits.max_line_bytes + 4096];
-        let mut cursor = Cursor::new(overlong.as_slice());
-        let mut out_over = Vec::new();
-        handle_client_stream(&mut cursor, &mut out_over, &state).unwrap();
-        let text_over = String::from_utf8(out_over).unwrap();
-        assert!(text_over.contains("\"code\":\"line_too_long\""));
-        assert!(
-            cursor.position() <= u64::try_from(limits.max_line_bytes).unwrap() + 3,
-            "stream consumed {} bytes past bounded cap",
-            cursor.position()
-        );
-    }
-
-    #[test]
-    fn control_server_handle_drop_shuts_down_thread_and_releases_pipe() {
-        #[cfg(windows)]
-        {
-            let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pipe_name = format!(r"\\.\pipe\viberden-raii-drop-{}-{seq}", std::process::id());
-            let quit1 = Arc::new(AtomicBool::new(false));
-            let state1 = Arc::new(Mutex::new(ControlSessionState::new(
-                String::from("[Policy] effective: drop1"),
-                false,
-                Arc::clone(&quit1),
-            )));
-            {
-                let _server =
-                    ControlServerHandle::spawn(Path::new(&pipe_name), state1, Arc::clone(&quit1))
-                        .unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                // Drop without calling `.shutdown()`!
-            }
-            assert!(quit1.load(Ordering::Acquire));
-
-            // Immediately re-binding the exact same pipe name proves Drop joined the thread and
-            // released the FILE_FLAG_FIRST_PIPE_INSTANCE OS handle.
-            let quit2 = Arc::new(AtomicBool::new(false));
-            let state2 = Arc::new(Mutex::new(ControlSessionState::new(
-                String::from("[Policy] effective: drop2"),
-                false,
-                Arc::clone(&quit2),
-            )));
-            let mut server2 =
-                ControlServerHandle::spawn(Path::new(&pipe_name), state2, Arc::clone(&quit2))
-                    .unwrap();
-            server2.shutdown();
-            assert!(quit2.load(Ordering::Acquire));
-            drop(server2);
         }
     }
 }

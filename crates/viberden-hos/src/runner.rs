@@ -225,6 +225,8 @@ pub enum StopReason {
     AllThreadsExited,
     /// Reached caller-supplied `max_steps` budget.
     StepLimitReached,
+    /// Halted cleanly after a host or control-plane quit request.
+    QuitRequested,
     /// Guest invoked `svcBreak`.
     GuestBreak(BreakEvent),
     /// Guest invoked an unimplemented SVC with `halt_on_unimplemented_svc = true`.
@@ -520,9 +522,26 @@ where
     /// Runs the guest machine deterministically until a terminal [`StopReason`] occurs or
     /// `max_steps` instructions/ticks have been executed.
     pub fn run_until_stop(&mut self, max_steps: u64) -> Result<RunReport, RunnerError> {
+        self.run_until_stop_with_observer(max_steps, |_| false)
+    }
+
+    /// Runs the guest machine deterministically, invoking `on_quantum(total_steps)` at each quantum
+    /// boundary. Returning `true` from `on_quantum` halts cleanly with
+    /// [`StopReason::QuitRequested`].
+    pub fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        mut on_quantum: F,
+    ) -> Result<RunReport, RunnerError>
+    where
+        F: FnMut(u64) -> bool,
+    {
         let mut total_steps: u64 = 0;
 
         loop {
+            if on_quantum(total_steps) {
+                return Ok(self.build_report(StopReason::QuitRequested, total_steps));
+            }
             // Step 1: Pre-check `max_steps` before executing the next instruction (`#50 [B]`).
             if total_steps >= max_steps {
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
@@ -3257,5 +3276,31 @@ mod tests {
             publisher.physical_writes,
             vec![(paddr, vec![0xAB, 0xCD], WriterId::HleService(0))]
         );
+    }
+
+    #[test]
+    fn run_until_stop_with_observer_halts_with_quit_requested() {
+        let entry = GuestVAddr::new(0x0010_0000);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[0xD503_201F; 16]);
+        let (mut m, _h) = build_machine(
+            entry,
+            env,
+            RunnerConfig {
+                quantum_ticks: 2,
+                ticks_per_step: 1,
+                ..RunnerConfig::default()
+            },
+        );
+        let mut observed = Vec::new();
+        let rep = m
+            .run_until_stop_with_observer(100, |steps| {
+                observed.push(steps);
+                steps >= 4
+            })
+            .unwrap();
+        assert_eq!(rep.stop_reason, StopReason::QuitRequested);
+        assert_eq!(rep.total_steps, 4);
+        assert_eq!(observed, vec![0, 2, 4]);
     }
 }

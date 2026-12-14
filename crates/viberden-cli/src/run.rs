@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -95,7 +95,7 @@ use viberden_cpu_dynarmic::{
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
-use crate::control_server::{ControlServerHandle, ControlSessionState};
+use crate::control_server::{ControlServerHandle, ControlSessionState, LiveControlMetrics};
 use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::HostSdFs;
 use crate::inspect::load_keyset_from_path;
@@ -2152,6 +2152,7 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     clippy::too_many_arguments,
     reason = "binds host memory, guest boot params, overshoot guard, and core factory explicitly"
 )]
+#[cfg(test)]
 fn execute_single_cpu_on_host<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -2162,6 +2163,41 @@ fn execute_single_cpu_on_host<'a, C>(
     max_steps: u64,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
+    make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
+) -> Result<(RunReport, CliGpuExecDiagnostics), String>
+where
+    C: CpuCore<HostRunnerEnv<'a>>,
+{
+    execute_single_cpu_on_host_with_control(
+        host,
+        image,
+        platform,
+        dram_layout,
+        policies,
+        argv,
+        max_steps,
+        max_run_overshoot_guard,
+        sd_fs,
+        None,
+        make_core,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-CPU host runner helper wiring optional live control metrics"
+)]
+fn execute_single_cpu_on_host_with_control<'a, C>(
+    host: &'a Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: u64,
+    max_run_overshoot_guard: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    control: Option<(&Arc<LiveControlMetrics>, &Arc<AtomicBool>)>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics), String>
 where
@@ -2208,9 +2244,18 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
-        machine
-            .run_until_stop(max_steps)
-            .map_err(|err| format!("guest execution failed: {err}"))?
+        if let Some((live, quit)) = control {
+            machine
+                .run_until_stop_with_observer(max_steps, |steps| {
+                    live.steps.store(steps, Ordering::Relaxed);
+                    quit.load(Ordering::Acquire)
+                })
+                .map_err(|err| format!("guest execution failed: {err}"))?
+        } else {
+            machine
+                .run_until_stop(max_steps)
+                .map_err(|err| format!("guest execution failed: {err}"))?
+        }
     };
     if let Some(err) = write_log_error.borrow_mut().take() {
         return Err(err);
@@ -3373,7 +3418,9 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
 
 const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
     match reason {
-        StopReason::ProcessExited | StopReason::AllThreadsExited => ExitCode::SUCCESS,
+        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::QuitRequested => {
+            ExitCode::SUCCESS
+        }
         StopReason::StepLimitReached
         | StopReason::GuestBreak(_)
         | StopReason::UnimplementedSvc { .. }
@@ -3631,6 +3678,7 @@ fn stop_reason_label(reason: StopReason) -> String {
         StopReason::ProcessExited => String::from("process_exited"),
         StopReason::AllThreadsExited => String::from("all_threads_exited"),
         StopReason::StepLimitReached => String::from("step_limit_reached"),
+        StopReason::QuitRequested => String::from("quit_requested"),
         StopReason::GuestBreak(ev) => match ev.payload_u32 {
             Some(word) => format!(
                 "guest_break(reason=0x{:x},addr=0x{:x},size=0x{:x},payload_u32=0x{:08x},result_code={})",
@@ -4252,7 +4300,9 @@ fn compute_run_health_summary(
         gpu_device_errors,
         verify_mismatches: 0,
         benchmark_valid,
-        exit_marker: Some(if clean_exit {
+        exit_marker: Some(if matches!(report.stop_reason, StopReason::QuitRequested) {
+            ExitMarker::QuitRequested
+        } else if clean_exit {
             ExitMarker::Clean
         } else {
             ExitMarker::Unclean
@@ -4344,21 +4394,29 @@ fn run_guest_image(
     dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
     let run_started = Instant::now();
-    let control_server = if let Some(pipe_path) = args.log.control_pipe.as_deref() {
+    let control_ctx = if let Some(pipe_path) = args.log.control_pipe.as_deref() {
         let quit = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(LiveControlMetrics::default());
+        let build_info = crate::replay::build_identity();
+        live.dirty.store(build_info.git_dirty, Ordering::Release);
+        live.benchmark_valid
+            .store(build_info.is_benchmark_clean(), Ordering::Release);
         let ctrl_state = Arc::new(Mutex::new(ControlSessionState::new(
             resolved.policies.format_effective_log(),
             args.log.allow_read_mem,
             Arc::clone(&quit),
+            Arc::clone(&live),
         )));
-        Some(ControlServerHandle::spawn(pipe_path, ctrl_state, quit)?)
+        let server = ControlServerHandle::spawn(pipe_path, ctrl_state, Arc::clone(&quit))?;
+        Some((server, live, quit))
     } else {
         None
     };
+    let control_ref = control_ctx.as_ref().map(|(_, live, quit)| (live, quit));
     let (report, gpu_exec_diag, verify_ok) = match resolved.cpu {
         CpuBackend::Interp => {
             let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
-                execute_single_cpu_on_host(
+                execute_single_cpu_on_host_with_control(
                     host,
                     image,
                     resolved.platform,
@@ -4368,6 +4426,7 @@ fn run_guest_image(
                     args.max_steps.get(),
                     0,
                     sd_fs,
+                    control_ref,
                     |_facts| Ok(InterpA64::new()),
                 )
             })?;
@@ -4378,7 +4437,7 @@ fn run_guest_image(
             {
                 let (report, gpu_diag) = run_with_single_host_fastmem(dram_bytes, |host| {
                     let arena = host.fastmem_arena().cloned();
-                    execute_single_cpu_on_host(
+                    execute_single_cpu_on_host_with_control(
                         host,
                         image,
                         resolved.platform,
@@ -4388,6 +4447,7 @@ fn run_guest_image(
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
+                        control_ref,
                         |facts| {
                             create_dynarmic_base_core_opt_fastmem(
                                 facts,
@@ -4442,8 +4502,11 @@ fn run_guest_image(
         }
     };
 
-    if let Some(mut server) = control_server {
+    if let Some((mut server, _live, _quit)) = control_ctx {
         server.shutdown();
+        if let Some(err) = server.last_error() {
+            return Err(format!("control server error: {err}"));
+        }
     }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
     emit_run_session_artifacts(
@@ -11516,6 +11579,127 @@ mod tests {
         assert_eq!(
             viberden_hos::VirtualStorage::read_at(&storage, region.size, &mut oob),
             Err(viberden_hos::ResultCode::FS_OUT_OF_RANGE)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn e2e_control_pipe_live_status_input_and_quit_halts_looping_guest() {
+        use std::fs::OpenOptions;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::time::Duration;
+
+        // Infinite NOP + `b -4` loop NRO so the guest runs continuously until `quit`.
+        let code: [u32; 2] = [
+            0xD503_201F, // nop
+            0x17FF_FFFF, // b -4 (back to nop)
+        ];
+        let spec = SyntheticNroSpec {
+            text_insns: &code,
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x5A; 0x20],
+            include_mod0: true,
+        };
+        let (nro_bytes, _) = build_synthetic_nro(&spec).unwrap();
+        let dir = RunTempDir::new("w16_delta_ctrl_quit");
+        let nro_path = dir.0.join("loop.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+
+        let pipe_name = format!(r"\\.\pipe\viberden-e2e-quit-{}", std::process::id());
+        let run_args = RunArgs {
+            target: RunTarget::Nro(nro_path),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(500_000_000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                control_pipe: Some(PathBuf::from(&pipe_name)),
+                ..RunLogArgs::default()
+            },
+        };
+        let handle = std::thread::spawn(move || run_nro(&run_args, Ok(None)));
+
+        // Connect #1: query `status` and verify `steps > 0` + health fields + `input` fails closed.
+        let mut c1 = None;
+        for _ in 0..80_usize {
+            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                c1 = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let mut f = c1.expect("control pipe should become ready");
+            let mut r = BufReader::new(f.try_clone().unwrap());
+            // Poll `status` until the guest finishes boot and executes at least one quantum.
+            let mut resp1 = String::new();
+            for _ in 0..150_usize {
+                resp1.clear();
+                writeln!(f, "{{\"id\":1,\"method\":\"status\"}}").unwrap();
+                f.flush().unwrap();
+                r.read_line(&mut resp1).unwrap();
+                if !resp1.contains("\"steps\":0,") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(resp1.contains("\"ok\":true"), "resp1={resp1}");
+            assert!(resp1.contains("\"svc_breaks\":0"), "resp1={resp1}");
+            assert!(resp1.contains("\"benchmark_valid\":"), "resp1={resp1}");
+            assert!(
+                !resp1.contains("\"steps\":0,"),
+                "expected live steps > 0: {resp1}"
+            );
+
+            writeln!(
+                f,
+                "{{\"id\":2,\"method\":\"input\",\"params\":{{\"buttons\":[\"A\"],\"frames\":1}}}}"
+            )
+            .unwrap();
+            f.flush().unwrap();
+            let mut resp2 = String::new();
+            r.read_line(&mut resp2).unwrap();
+            assert!(
+                resp2.contains("\"code\":\"not_implemented\""),
+                "resp2={resp2}"
+            );
+        }
+
+        // Connect #2 (reconnect): query `status` again, then send `quit`!
+        let mut c2 = None;
+        for _ in 0..80_usize {
+            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                c2 = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let mut f = c2.expect("second client should reconnect cleanly");
+            let mut r = BufReader::new(f.try_clone().unwrap());
+            writeln!(f, "{{\"id\":3,\"method\":\"status\"}}").unwrap();
+            f.flush().unwrap();
+            let mut resp3 = String::new();
+            r.read_line(&mut resp3).unwrap();
+            assert!(resp3.contains("\"id\":3") && resp3.contains("\"ok\":true"));
+
+            writeln!(f, "{{\"id\":4,\"method\":\"quit\"}}").unwrap();
+            f.flush().unwrap();
+            let mut resp4 = String::new();
+            r.read_line(&mut resp4).unwrap();
+            assert!(resp4.contains("\"quit_requested\":true"), "resp4={resp4}");
+        }
+
+        let out = handle.join().expect("runner thread joined").unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
+        assert!(
+            out.text.contains("stop_reason: quit_requested"),
+            "out={}",
+            out.text
         );
     }
 }

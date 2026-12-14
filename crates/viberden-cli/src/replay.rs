@@ -32,6 +32,10 @@ const MAX_STAGE_BASE_CHARS: usize = 32;
 const MAX_SYMLINK_HOPS: usize = 40;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const fn build_identity() -> &'static BuildIdentity {
+    &BINARY_BUILD_INFO
+}
+
 pub(crate) fn format_build_info_line() -> String {
     format!("{}\n", BINARY_BUILD_INFO.format_header_line())
 }

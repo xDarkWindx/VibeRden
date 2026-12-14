@@ -3,6 +3,7 @@
 //! Houses the pure virtual SD card filesystem contract ([`sd_fs`]) shared by `MemorySdFs`
 //! (Layer 1) and `HostSdFs` (Layer 3), and the Horizon OS service implementations.
 
+pub mod acc;
 pub mod aoc;
 pub mod applet;
 pub mod csrng;
@@ -19,6 +20,11 @@ pub mod vi;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+pub use acc::{
+    ACC_U0_COMMANDS, ACC_U1_COMMANDS, AccountService, AccountState, DEFAULT_PROFILE_NAME,
+    DEFAULT_USER_ID, MAX_USERS, PROFILE_BASE_SIZE, PROFILE_COMMANDS, PROFILE_USERNAME_SIZE,
+    ProfileService, USER_DATA_SIZE, USER_ID_ARRAY_SIZE, USER_ID_SIZE,
+};
 pub use aoc::{
     AOC_APPLICATION_RECORD_NOT_FOUND, AOC_MANAGER_COMMANDS, AddOnContentManager, aoc_base_title_id,
 };
@@ -103,6 +109,7 @@ pub struct ServiceSet {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
     apm_state: Arc<Mutex<ApmState>>,
+    account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
@@ -135,6 +142,7 @@ impl ServiceSet {
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
             apm_state,
+            account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
@@ -263,6 +271,15 @@ impl ServiceSet {
         })?;
 
         registry.register("aoc:u", || Box::new(AddOnContentManager::new()))?;
+
+        let acc_u0_state = Arc::clone(&self.account_state);
+        registry.register("acc:u0", move || {
+            Box::new(AccountService::new_u0(Arc::clone(&acc_u0_state)))
+        })?;
+        let acc_u1_state = Arc::clone(&self.account_state);
+        registry.register("acc:u1", move || {
+            Box::new(AccountService::new_u1(Arc::clone(&acc_u1_state)))
+        })?;
 
         for permission in [
             ViPermission::User,
@@ -698,7 +715,17 @@ mod tests {
             "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
             "nvdrv:s", "nvdrv:t",
         ];
-        assert_eq!(reg.len(), registered_names.len());
+        let extra_commercial_services = ["acc:u0", "acc:u1"];
+        assert_eq!(
+            reg.len(),
+            registered_names.len() + extra_commercial_services.len()
+        );
+        for name in extra_commercial_services {
+            let handler = reg
+                .create(name)
+                .expect("registered account service factory");
+            assert_eq!(handler.service_name(), name);
+        }
         for name in registered_names {
             assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
             let handler = reg.create(name).expect("registered service factory");

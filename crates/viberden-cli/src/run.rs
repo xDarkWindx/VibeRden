@@ -10581,4 +10581,226 @@ mod tests {
             }
         }
     }
+
+    fn build_commercial_services_e2e_nso(main_base_va: u64) -> Vec<u8> {
+        use viberden_hos::services::DEFAULT_USER_ID;
+
+        let ro_va = main_base_va + 0x1000;
+        // 18 CMIF frames + 0x100 header = 0x1300 bytes -> 2 pages of .rodata (+0x1000..+0x3000).
+        let data_va = main_base_va + 0x3000;
+
+        let make_sm_get = |name: &str| {
+            let mut raw = [0u8; 8];
+            raw[..name.len()].copy_from_slice(name.as_bytes());
+            build_cmif_frame_with_b(false, &[], 1, &raw)
+        };
+        let f_sm_init = build_cmif_frame_with_b(true, &[], 0, &0_u64.to_le_bytes());
+        let f_get_apm = make_sm_get("apm");
+        let f_apm_open = build_cmif_frame_with_b(false, &[], 0, &[]);
+        let mut perf_in = [0u8; 8];
+        perf_in[0..4].copy_from_slice(&0_u32.to_le_bytes()); // mode = Normal
+        perf_in[4..8].copy_from_slice(&0x0002_0003_u32.to_le_bytes()); // config
+        let f_apm_set = build_cmif_frame_with_b(false, &[], 0, &perf_in);
+        let f_apm_get = build_cmif_frame_with_b(false, &[], 1, &0_u32.to_le_bytes());
+        let f_get_set = make_sm_get("set");
+        let f_set_lang = build_cmif_frame_with_b(false, &[], 0, &[]);
+        let f_get_acc = make_sm_get("acc:u0");
+        let f_acc_init = build_cmif_frame_with_b(false, &[], 100, &[]);
+        let f_acc_cnt = build_cmif_frame_with_b(false, &[], 0, &[]);
+        let f_acc_prof = build_cmif_frame_with_b(false, &[], 5, &DEFAULT_USER_ID);
+        let f_prof_base = build_cmif_frame_with_b(false, &[], 1, &[]);
+        let f_get_oe = make_sm_get("appletOE");
+        // OpenApplicationProxy requires send_pid=true + 1 copy handle (PSEUDO_HANDLE_CURRENT_PROCESS).
+        let f_oe_proxy = {
+            let mut f = build_cmif_frame_with_b(true, &[], 0, &0_u64.to_le_bytes());
+            // Rebuild with copy_count = 1 (bit 1..5 in handle descriptor word 2) + handle 0xFFFF_8001 at word 5.
+            let mut words = vec![
+                0_u32,
+                0,
+                1 | (1 << 1), // send_pid=1, num_copy=1
+                0,            // pid lo
+                0,            // pid hi
+                0xFFFF_8001,  // PSEUDO_HANDLE_CURRENT_PROCESS
+            ];
+            let raw_start = words.len();
+            let pad =
+                (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+            words.extend(std::iter::repeat_n(0, pad));
+            words.push(CMIF_IN_MAGIC);
+            words.push(0);
+            words.push(0); // cmd 0: OpenApplicationProxy
+            words.push(0);
+            words.push(0); // reserved u64 lo
+            words.push(0); // reserved u64 hi
+            words.extend(std::iter::repeat_n(
+                0,
+                CMIF_ALIGNMENT_WORDS.saturating_sub(pad),
+            ));
+            let data_words = u16::try_from(words.len() - raw_start).unwrap();
+            let hdr = CommandHeader {
+                command_type: CommandType::Request,
+                num_buf_x: 0,
+                num_buf_a: 0,
+                num_buf_b: 0,
+                num_buf_w: 0,
+                data_words,
+                c_descriptor_flags: viberden_hos::ipc::wire::BufferCFlags::Disabled,
+                enable_handle_descriptor: true,
+            };
+            let [w0, w1] = hdr.encode();
+            words[0] = w0;
+            words[1] = w1;
+            f.fill(0);
+            for (i, &w) in words.iter().enumerate() {
+                f[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            f
+        };
+        let f_oe_sc = build_cmif_frame_with_b(false, &[], 1, &[]);
+        let f_sc_restart = build_cmif_frame_with_b(false, &[], 14, &[1]);
+        let f_sc_tick = build_cmif_frame_with_b(false, &[], 90, &[]);
+        let f_sc_ev = build_cmif_frame_with_b(false, &[], 91, &[]);
+
+        let frames = [
+            f_sm_init,
+            f_get_apm,
+            f_apm_open,
+            f_apm_set,
+            f_apm_get,
+            f_get_set,
+            f_set_lang,
+            f_get_acc,
+            f_acc_init,
+            f_acc_cnt,
+            f_acc_prof,
+            f_prof_base,
+            f_get_oe,
+            f_oe_proxy,
+            f_oe_sc,
+            f_sc_restart,
+            f_sc_tick,
+            f_sc_ev,
+        ];
+        let mut rodata = vec![0u8; 0x100 + frames.len() * 0x100];
+        rodata[0x00..0x04].copy_from_slice(b"sm:\0");
+        for (i, frame) in frames.iter().enumerate() {
+            let off = 0x100 + i * 0x100;
+            rodata[off..off + 0x100].copy_from_slice(frame);
+        }
+
+        let mut insns = Vec::<u32>::new();
+        let emit_send = |insns: &mut Vec<u32>, handle_reg: u32, frame_idx: usize| {
+            emit_copy_256_to_tls(insns, ro_va + 0x100 + (frame_idx as u64) * 0x100);
+            insns.push(op_mov_reg(0, handle_reg));
+            insns.push(op_svc(0x21));
+            // Check CMIF response result at [TLS + 0x18] == 0 (when no handles) or just check svc result X0 == 0.
+            insns.push(0xB400_0040); // CBZ X0, +2
+            insns.push(0xD420_0000); // BRK #0
+        };
+
+        insns.push(op_mrs_tpidrro(19)); // X19 = TLS
+        emit_load_u64(&mut insns, 1, ro_va);
+        insns.push(op_svc(0x1F)); // ConnectToNamedPort("sm:")
+        insns.push(op_mov_reg(20, 1)); // X20 = sm:
+
+        emit_send(&mut insns, 20, 0); // sm::Initialize
+        // apm -> OpenSession -> SetPerformanceConfiguration -> GetPerformanceConfiguration
+        emit_send(&mut insns, 20, 1);
+        insns.push(op_ldr_u32_imm(21, 19, 12)); // apm
+        emit_send(&mut insns, 21, 2);
+        insns.push(op_ldr_u32_imm(22, 19, 12)); // ISession
+        emit_send(&mut insns, 22, 3); // SetPerformanceConfiguration
+        emit_send(&mut insns, 22, 4); // GetPerformanceConfiguration -> [TLS + 0x20] == 0x0002_0003
+        insns.push(op_ldr_u32_imm(14, 19, 0x20));
+        emit_load_u64(&mut insns, 15, 0x0002_0003);
+        insns.push(0xCB0F_01CE); // SUB X14, X14, X15
+        insns.push(0xB400_004E); // CBZ X14, +2
+        insns.push(0xD420_0020); // BRK #1
+
+        // set -> GetLanguageCode
+        emit_send(&mut insns, 20, 5);
+        insns.push(op_ldr_u32_imm(21, 19, 12));
+        emit_send(&mut insns, 21, 6);
+
+        // acc:u0 -> InitializeApplicationInfo -> GetUserCount -> GetProfile -> IProfile::GetBase
+        emit_send(&mut insns, 20, 7);
+        insns.push(op_ldr_u32_imm(21, 19, 12)); // acc:u0
+        emit_send(&mut insns, 21, 8); // InitializeApplicationInfo
+        emit_send(&mut insns, 21, 9); // GetUserCount
+        emit_send(&mut insns, 21, 10); // GetProfile
+        insns.push(op_ldr_u32_imm(22, 19, 12)); // IProfile
+        emit_send(&mut insns, 22, 11); // IProfile::GetBase -> ProfileBase at [TLS + 0x20], username at [TLS + 0x38]
+        // Copy 8-byte username ("VibeRden") from [TLS + 0x38] to `data_va` and emit via svcOutputDebugString.
+        insns.push(op_ldr_u64_imm(14, 19, 0x38));
+        emit_load_u64(&mut insns, 15, data_va);
+        insns.push(op_str_u64_imm(14, 15, 0));
+        emit_load_u64(&mut insns, 0, data_va);
+        insns.push(op_movz(1, 8, 0));
+        insns.push(op_svc(0x27));
+
+        // appletOE -> OpenApplicationProxy -> GetSelfController -> cmd 14, 90, 91 (0x5b)
+        emit_send(&mut insns, 20, 12);
+        insns.push(op_ldr_u32_imm(21, 19, 12)); // appletOE
+        emit_send(&mut insns, 21, 13); // OpenApplicationProxy
+        insns.push(op_ldr_u32_imm(22, 19, 12)); // IApplicationProxy
+        emit_send(&mut insns, 22, 14); // GetSelfController
+        insns.push(op_ldr_u32_imm(23, 19, 12)); // ISelfController
+        emit_send(&mut insns, 23, 15); // SetRestartMessageEnabled(true)
+        emit_send(&mut insns, 23, 16); // GetAccumulatedSuspendedTickValue()
+        emit_send(&mut insns, 23, 17); // GetAccumulatedSuspendedTickChangedEvent() (0x5b)
+
+        insns.push(op_svc(0x07)); // svcExitProcess
+
+        let text: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_uncompressed_nso(&text, &rodata, &[0u8; 64], 0)
+    }
+
+    #[test]
+    fn e2e_commercial_bringup_services_apm_set_acc_and_applet_oe_in_interp_and_dynarmic() {
+        let tmp = RunTempDir::new("w15_commercial_services_e2e");
+        let main_nso = build_commercial_services_e2e_nso(viberden_hos::HOS_ASLR_START_39);
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_00F5, 0x20_0000);
+        let exefs_dir = tmp.0.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm).unwrap();
+        fs::write(exefs_dir.join("main"), &main_nso).unwrap();
+
+        for &backend in available_test_backends() {
+            let out = run_nro(
+                &RunArgs {
+                    target: RunTarget::Exefs {
+                        exefs_dir: exefs_dir.clone(),
+                        romfs_dir: None,
+                    },
+                    cpu: Some(backend),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert_eq!(
+                out.exit_code,
+                ExitCode::SUCCESS,
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains("\"stop_reason\":\"process_exited\""),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains("\"VibeRden\""),
+                "expected IProfile::GetBase username in debug output, backend={backend:?} out={}",
+                out.text
+            );
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
+    }
 }

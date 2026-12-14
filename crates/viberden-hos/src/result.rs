@@ -32,6 +32,8 @@ pub enum ErrorModule {
     Vi = 114,
     /// Time service (`time:*`) module (`116`).
     Time = 116,
+    /// Account service (`acc:*`) module (`124`).
+    Account = 124,
     /// Applet manager (`am`/`appletOE`/`appletAE`) module (`128`).
     Am = 128,
     /// Application performance manager (`apm`) module (`148`).
@@ -216,6 +218,14 @@ impl ResultCode {
     pub const TIME_INVALID_ARGUMENT: Self = Self::new_module(ErrorModule::Time, 901);
     /// Time: time zone out of range (`module = 116, desc = 902`).
     pub const TIME_ZONE_OUT_OF_RANGE: Self = Self::new_module(ErrorModule::Time, 902);
+
+    /// Account: invalid user ID (`module = 124, desc = 20`).
+    pub const ACC_INVALID_USER_ID: Self = Self::new_module(ErrorModule::Account, 20);
+    /// Account: invalid array / buffer length (`module = 124, desc = 32`).
+    pub const ACC_INVALID_ARRAY_LENGTH: Self = Self::new_module(ErrorModule::Account, 32);
+    /// Account: application info already initialized (`module = 124, desc = 41`).
+    pub const ACC_APPLICATION_INFO_ALREADY_INITIALIZED: Self =
+        Self::new_module(ErrorModule::Account, 41);
 
     /// AM: no data in channel (`module = 128, desc = 2`).
     pub const AM_NO_DATA_IN_CHANNEL: Self = Self::new_module(ErrorModule::Am, 2);

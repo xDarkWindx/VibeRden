@@ -91,13 +91,16 @@ pub struct FocusHandlingMode {
     pub suspend: bool,
 }
 
-/// Notification flags persisted by `ISelfController::Set*ChangedNotification`.
+/// Notification flags persisted by `ISelfController::Set*ChangedNotification` and
+/// `ISelfController::SetRestartMessageEnabled`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AppletNotificationFlags {
     /// Operation-mode change notifications enabled.
     pub operation_mode_changed: bool,
     /// Performance-mode change notifications enabled.
     pub performance_mode_changed: bool,
+    /// Restart message notifications enabled (`SetRestartMessageEnabled`).
+    pub restart_message_enabled: bool,
 }
 
 /// Power and VR mode flags persisted on [`AppletState`].
@@ -200,6 +203,7 @@ impl AppletState {
             notifications: AppletNotificationFlags {
                 operation_mode_changed: false,
                 performance_mode_changed: false,
+                restart_message_enabled: false,
             },
             focus_handling: FocusHandlingMode {
                 notify: false,
@@ -475,6 +479,11 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 14,
+        name: "SetRestartMessageEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 16,
         name: "SetOutOfFocusSuspendingEnabled",
         status: ServiceCmdStatus::Implemented,
@@ -502,6 +511,16 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 69,
         name: "IsAutoSleepDisabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 90,
+        name: "GetAccumulatedSuspendedTickValue",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 91,
+        name: "GetAccumulatedSuspendedTickChangedEvent",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -1244,6 +1263,7 @@ pub struct SelfController {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
     created_layers: Vec<u64>,
+    accumulated_suspended_tick_event: Option<KernelObjectHandle>,
 }
 
 impl SelfController {
@@ -1254,6 +1274,7 @@ impl SelfController {
             service,
             state,
             created_layers: Vec::new(),
+            accumulated_suspended_tick_event: None,
         }
     }
     fn handle_create_managed_display_layer(&mut self, ctx: &IpcContext<'_>) -> IpcResponse {
@@ -1328,6 +1349,16 @@ impl ServiceHandler for SelfController {
                 };
                 IpcResponse::ok()
             }
+            14 => {
+                let Some(&enabled) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.notifications.restart_message_enabled = enabled != 0;
+                IpcResponse::ok()
+            }
             16 => {
                 let Some(&enabled) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1374,6 +1405,11 @@ impl ServiceHandler for SelfController {
                 };
                 IpcResponse::ok_raw(vec![u8::from(guard.power_flags.auto_sleep_disabled)])
             }
+            90 => IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec()),
+            91 => CommonStateGetter::get_or_create_event(
+                &mut self.accumulated_suspended_tick_event,
+                ctx,
+            ),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1381,7 +1417,10 @@ impl ServiceHandler for SelfController {
         }
     }
 
-    fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(obj_h) = self.accumulated_suspended_tick_event.take() {
+            let _ = ctx.release_service_ref(obj_h);
+        }
         let layers = std::mem::take(&mut self.created_layers);
         if layers.is_empty() {
             return;
@@ -2282,8 +2321,7 @@ mod tests {
         )
         .domain_out_ids[0];
 
-        // 7. ISelfController cmd 91 (GetAccumulatedSuspendedTickChangedEvent: unimplemented gap,
-        //    ignored by libnx on older/stubbed paths).
+        // 7. ISelfController unknown cmd 999 -> KERNEL_NOT_IMPLEMENTED.
         assert_eq!(
             send_domain(
                 &mut router,
@@ -2291,7 +2329,7 @@ mod tests {
                 caller,
                 oe_sess,
                 &mut mem,
-                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 91, &[]),
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 999, &[]),
             )
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
@@ -4679,5 +4717,151 @@ mod tests {
         for oh in ev_objs {
             assert_eq!(kernel.service_ref_count(oh), 0);
         }
+    }
+
+    #[test]
+    fn self_controller_restart_message_and_accumulated_suspended_tick_cmds() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let state = Arc::new(Mutex::new(AppletState::new()));
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        let oe_state = Arc::clone(&state);
+        reg.register("appletOE", move || {
+            Box::new(ApplicationProxyService::with_state(Arc::clone(&oe_state)))
+        })
+        .expect("register appletOE");
+        let mut router = IpcRouter::with_registry_and_sd(
+            reg,
+            Box::new(crate::services::sd_fs::MemorySdFs::new()),
+        )
+        .expect("router");
+        let mut mem = MockGuestMem::new();
+        let (_oe_gh, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &0_u64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(proxy_resp.result, ResultCode::SUCCESS);
+        let proxy = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+
+        let sc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(sc_resp.result, ResultCode::SUCCESS);
+        let sc = resolve_move_session(&kernel, sc_resp.move_handles[0]);
+
+        // Cmd 14: SetRestartMessageEnabled rejects empty input (via domain framing with exact 0-byte raw_in)
+        // and persists bool on valid 1-byte input.
+        let mut exact_empty = build_cmif_req(false, &[], &[], &[], &[], &[], 14, &[]);
+        // Trim CMIF post-pad words: header at word 0..2, 2 pre-pad words, 4-word SFCI header -> data_words = 6.
+        let w1 = u32::from_le_bytes([
+            exact_empty[4],
+            exact_empty[5],
+            exact_empty[6],
+            exact_empty[7],
+        ]);
+        let trimmed_w1 = (w1 & !0x3FF) | 6;
+        exact_empty[4..8].copy_from_slice(&trimmed_w1.to_le_bytes());
+        let r_bad = send_cmif(&mut router, &mut kernel, caller, sc, &mut mem, &exact_empty);
+        assert_eq!(r_bad.result, ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+
+        let r_on = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 14, &[1]),
+        );
+        assert_eq!(r_on.result, ResultCode::SUCCESS);
+        assert!(
+            state
+                .lock()
+                .expect("lock")
+                .notifications
+                .restart_message_enabled
+        );
+
+        let r_off = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 14, &[0]),
+        );
+        assert_eq!(r_off.result, ResultCode::SUCCESS);
+        assert!(
+            !state
+                .lock()
+                .expect("lock")
+                .notifications
+                .restart_message_enabled
+        );
+
+        // Cmd 90: GetAccumulatedSuspendedTickValue returns 0u64.
+        let r_tick = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 90, &[]),
+        );
+        assert_eq!(r_tick.result, ResultCode::SUCCESS);
+        assert_eq!(&r_tick.raw_out[..8], &0_u64.to_le_bytes());
+
+        // Cmd 91 (0x5b): GetAccumulatedSuspendedTickChangedEvent returns persistent KEvent
+        // reused across calls and released on session close.
+        let ev1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 91, &[]),
+        );
+        assert_eq!(ev1.result, ResultCode::SUCCESS);
+        let ev2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 91, &[]),
+        );
+        assert_eq!(ev2.result, ResultCode::SUCCESS);
+        let obj1 = kernel
+            .handle_table()
+            .resolve_without_pseudo(ev1.copy_handles[0])
+            .expect("ev1");
+        let obj2 = kernel
+            .handle_table()
+            .resolve_without_pseudo(ev2.copy_handles[0])
+            .expect("ev2");
+        assert_eq!(obj1, obj2);
+        assert_eq!(kernel.service_ref_count(obj1), 1);
+
+        router.reclaim_session(&mut kernel, sc);
+        assert_eq!(kernel.service_ref_count(obj1), 0);
     }
 }

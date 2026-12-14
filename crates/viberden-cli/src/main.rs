@@ -8,6 +8,7 @@ pub(crate) mod host_sd_fs;
 mod inspect;
 mod replay;
 mod run;
+mod session_log;
 
 use std::env;
 use std::io::{self, Write};

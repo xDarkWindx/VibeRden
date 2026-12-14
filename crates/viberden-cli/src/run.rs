@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
+use std::time::Instant;
 
 use viberden_cpu_interp::InterpA64;
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
@@ -96,6 +97,10 @@ use crate::args::{CpuBackend, RunArgs, RunTarget};
 use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::HostSdFs;
 use crate::replay::format_build_info_line;
+use crate::session_log::{
+    ExitMarker, FrametimeSample, HealthSummary, SessionLogWriter, resolve_log_selection,
+    write_service_gaps_json,
+};
 
 /// Maximum `.nro` file size accepted by `viberden-cli run` (`256 MiB`).
 const MAX_NRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -4126,6 +4131,112 @@ fn run_nro_bytes(
     )
 }
 
+fn compute_run_health_summary(
+    report: &RunReport,
+    gpu_exec_diag: &CliGpuExecDiagnostics,
+    selection: viberden_policy::LogSelection,
+) -> HealthSummary {
+    let clean_exit = matches!(
+        report.stop_reason,
+        StopReason::ProcessExited | StopReason::AllThreadsExited
+    );
+    let unmapped_faults = u64::from(matches!(report.stop_reason, StopReason::MemoryFault { .. }));
+    let gpu_device_errors: u64 = gpu_exec_diag.exec_errors.values().copied().sum();
+    let svc_breaks = u64::try_from(report.break_events.len()).unwrap_or(u64::MAX);
+    let benchmark_valid = clean_exit
+        && svc_breaks == 0
+        && unmapped_faults == 0
+        && gpu_device_errors == 0
+        && selection.benchmark_valid();
+    HealthSummary {
+        svc_breaks,
+        unmapped_faults,
+        oom_alloc_failures: 0,
+        gpu_device_errors,
+        verify_mismatches: 0,
+        benchmark_valid,
+        exit_marker: Some(if clean_exit {
+            ExitMarker::Clean
+        } else {
+            ExitMarker::Unclean
+        }),
+    }
+}
+
+fn emit_run_session_artifacts(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    report: &RunReport,
+    gpu_exec_diag: &CliGpuExecDiagnostics,
+    elapsed_s: f64,
+) -> Result<(), String> {
+    let selection = resolve_log_selection(
+        args.log.stats.as_deref(),
+        args.log.stats_window,
+        viberden_policy::read_env_stats(),
+    )?;
+    if args.log.log_file.is_some() || args.log.frametimes_csv.is_some() {
+        let mut writer = SessionLogWriter::create(
+            selection,
+            args.log.log_file.as_deref(),
+            args.log.frametimes_csv.as_deref(),
+        )?;
+        writer.write_header(
+            &format_build_info_line(),
+            &resolved.policies.format_effective_log(),
+        )?;
+        for ev in &report.break_events {
+            writer.record_critical_error(
+                "svc_break",
+                &format!("reason=0x{:x} addr=0x{:x}", ev.reason, ev.address),
+            )?;
+        }
+        for (detail, &count) in &gpu_exec_diag.exec_errors {
+            for _ in 0..count {
+                writer.record_critical_error("gpu_exec", detail)?;
+            }
+        }
+        let health = compute_run_health_summary(report, gpu_exec_diag, selection);
+        if health.exit_marker != Some(ExitMarker::Clean) {
+            writer.record_critical_error("stop", &stop_reason_label(report.stop_reason))?;
+        }
+        let duration_ms = elapsed_s * 1000.0;
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Perf,
+            viberden_policy::StatsLevel::Basic,
+            false,
+            &format!(
+                "steps={} ticks={} elapsed_ms={duration_ms:.3}",
+                report.total_steps, report.total_ticks
+            ),
+        )?;
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Gpu,
+            viberden_policy::StatsLevel::Medium,
+            false,
+            &format!(
+                "submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={}",
+                gpu_exec_diag.submits_ok,
+                gpu_exec_diag.clears_3d,
+                gpu_exec_diag.draws_3d,
+                gpu_exec_diag.blits_2d,
+                gpu_exec_diag.dma_ops
+            ),
+        )?;
+        let _ = writer.record_frametime(FrametimeSample {
+            timestamp_s: elapsed_s,
+            frametime_ms: duration_ms,
+            draws_3d: gpu_exec_diag.draws_3d,
+            clears_3d: gpu_exec_diag.clears_3d,
+        })?;
+        writer.finish(&health)?;
+    }
+    if let Some(gaps_path) = args.log.service_gaps.as_deref() {
+        write_service_gaps_json(gaps_path, &report.service_gaps)?;
+    }
+    Ok(())
+}
+
 fn run_guest_image(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
@@ -4135,6 +4246,7 @@ fn run_guest_image(
     sd_display: &str,
     dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
+    let run_started = Instant::now();
     let (report, gpu_exec_diag, verify_ok) = match resolved.cpu {
         CpuBackend::Interp => {
             let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
@@ -4223,6 +4335,13 @@ fn run_guest_image(
     };
 
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
+    emit_run_session_artifacts(
+        args,
+        resolved,
+        &report,
+        &gpu_exec_diag,
+        run_started.elapsed().as_secs_f64(),
+    )?;
     let exit_code = stop_reason_exit_code(report.stop_reason);
     let text = if args.json {
         format_run_report_json(
@@ -4292,7 +4411,7 @@ mod tests {
         execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro, run_nro_bytes,
         run_with_dual_hosts, run_with_single_host, teardown_host_memory,
     };
-    use crate::args::{CpuBackend, RunArgs, RunTarget};
+    use crate::args::{CpuBackend, RunArgs, RunLogArgs, RunTarget};
     use crate::host_sd_fs::HostSdFs;
 
     const TEST_DRAM_BYTES: u64 = 16 * 1024 * 1024;
@@ -4622,6 +4741,7 @@ mod tests {
             max_steps: NonZeroU64::new(100_000).unwrap(),
             platform: Some(Platform::Switch1),
             json: false,
+            log: RunLogArgs::default(),
         };
         let out = run_nro(&args, Ok(None)).unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
@@ -4676,6 +4796,7 @@ mod tests {
             max_steps: NonZeroU64::new(100_000).unwrap(),
             platform: Some(Platform::Switch1),
             json: false,
+            log: RunLogArgs::default(),
         };
         let dyn_out = run_nro(&dyn_args, Ok(None)).unwrap();
         assert_eq!(dyn_out.exit_code, ExitCode::SUCCESS);
@@ -4696,6 +4817,7 @@ mod tests {
             max_steps: NonZeroU64::new(100_000).unwrap(),
             platform: Some(Platform::Switch1),
             json: true,
+            log: RunLogArgs::default(),
         };
         let ver_out = run_nro(&ver_args, Ok(None)).unwrap();
         assert_eq!(ver_out.exit_code, ExitCode::SUCCESS);
@@ -5001,6 +5123,7 @@ mod tests {
                 max_steps: NonZeroU64::new(100_000).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+                log: RunLogArgs::default(),
             },
             Ok(None),
         )
@@ -5039,6 +5162,7 @@ mod tests {
                 max_steps: NonZeroU64::new(200_000).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+                log: RunLogArgs::default(),
             },
             Ok(None),
         )
@@ -5069,6 +5193,7 @@ mod tests {
                 max_steps: NonZeroU64::new(200_000).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+                log: RunLogArgs::default(),
             },
             Ok(None),
         )
@@ -5100,6 +5225,7 @@ mod tests {
                     max_steps: NonZeroU64::new(100_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -5133,6 +5259,7 @@ mod tests {
                     max_steps: NonZeroU64::new(200_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -5167,6 +5294,7 @@ mod tests {
                     max_steps: NonZeroU64::new(200_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -6346,6 +6474,7 @@ mod tests {
             max_steps: NonZeroU64::new(100).unwrap(),
             platform: None,
             json: false,
+            log: RunLogArgs::default(),
         };
         assert!(resolve_run_config(&default_args, Ok(None)).is_ok());
         assert!(
@@ -6762,6 +6891,7 @@ mod tests {
                     max_steps: NonZeroU64::new(100_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -6808,6 +6938,7 @@ mod tests {
                 max_steps: NonZeroU64::new(200_000).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: true,
+                log: RunLogArgs::default(),
             };
             let resolved = resolve_run_config(&args, Ok(None)).unwrap();
             let out = run_nro_bytes(
@@ -6860,6 +6991,7 @@ mod tests {
                 max_steps: NonZeroU64::new(max_steps).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: true,
+                log: RunLogArgs::default(),
             },
             Ok(None),
         )
@@ -6937,6 +7069,7 @@ mod tests {
                     max_steps: NonZeroU64::new(100_000).unwrap(),
                     platform: None,
                     json,
+                    log: RunLogArgs::default(),
                 },
                 Ok(env_policy.map(str::to_owned)),
             )
@@ -6963,6 +7096,7 @@ mod tests {
             max_steps: NonZeroU64::new(100_000).unwrap(),
             platform: None,
             json: false,
+            log: RunLogArgs::default(),
         };
 
         // 1. Defaults: Switch1, Interp, Gb4, cpu_backend=interp(default).
@@ -7078,6 +7212,7 @@ mod tests {
             max_steps: NonZeroU64::new(1000).unwrap(),
             platform: None,
             json: false,
+            log: RunLogArgs::default(),
         };
         let preserved =
             resolve_run_config(&args, Ok(Some(String::from("memory_layout=4gb")))).unwrap();
@@ -10463,6 +10598,7 @@ mod tests {
                     max_steps: NonZeroU64::new(200_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -10521,6 +10657,7 @@ mod tests {
                 max_steps: NonZeroU64::new(10_000).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+                log: RunLogArgs::default(),
             },
             Ok(None),
         )
@@ -10757,6 +10894,7 @@ mod tests {
                     max_steps: NonZeroU64::new(50_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -10974,6 +11112,7 @@ mod tests {
                     max_steps: NonZeroU64::new(200_000).unwrap(),
                     platform: Some(Platform::Switch1),
                     json: true,
+                    log: RunLogArgs::default(),
                 },
                 Ok(None),
             )
@@ -10998,5 +11137,159 @@ mod tests {
                 assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
             }
         }
+    }
+
+    #[test]
+    fn e2e_run_writes_session_log_frametimes_csv_and_service_gaps() {
+        let tmp = RunTempDir::new("w16_session_artifacts");
+        let nro_path = tmp.0.join("diag.nro");
+        fs::write(&nro_path, build_full_exercise_nro()).unwrap();
+        let log_path = tmp.0.join("artifacts").join("run.log");
+        let csv_path = tmp.0.join("artifacts").join("run.frametimes.csv");
+        let gaps_path = tmp.0.join("artifacts").join("gaps.json");
+
+        let out = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(100_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    stats: Some(String::from("medium,gpu")),
+                    stats_window: Some(4),
+                    log_file: Some(log_path.clone()),
+                    frametimes_csv: Some(csv_path.clone()),
+                    service_gaps: Some(gaps_path.clone()),
+                    dump_failed_shaders: None,
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS);
+
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("VibeRden build="));
+        assert!(log_text.contains("[Policy] effective:"));
+        assert!(log_text.contains("[Log] selection:"));
+        assert!(log_text.contains("[Stats][perf]"));
+        assert!(log_text.contains("[Stats][gpu]"));
+        assert!(!log_text.contains("[Error][stop]"));
+        assert!(log_text.contains("[Health] svc_breaks=0 "));
+        assert!(log_text.contains("benchmark_valid=true"));
+        assert!(log_text.contains("[Exit] status=clean"));
+
+        let csv_text = fs::read_to_string(&csv_path).unwrap();
+        let csv_lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(csv_lines.len(), 2);
+        assert_eq!(csv_lines[0], "timestamp_s,frametime_ms,draws_3d,clears_3d");
+
+        let gaps_text = fs::read_to_string(&gaps_path).unwrap();
+        assert!(gaps_text.contains("\"overflow\":0"));
+        assert!(gaps_text.contains("\"entries\":[]"));
+
+        // Direct checks on `emit_run_session_artifacts` (log-only, csv-only with exact elapsed_ms,
+        // unclean stop) and all 5 `compute_run_health_summary` benchmark_valid gates.
+        let clean_report = viberden_hos::runner::RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 10,
+            total_ticks: 10,
+            svc_histogram: std::collections::BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
+            gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+        };
+        let clean_diag = super::CliGpuExecDiagnostics::new(false);
+        let ok_sel = viberden_policy::LogSelection::off();
+        assert!(
+            super::compute_run_health_summary(&clean_report, &clean_diag, ok_sel).benchmark_valid
+        );
+
+        let mut break_rep = clean_report.clone();
+        break_rep.break_events.push(viberden_hos::svc::BreakEvent {
+            reason: 1,
+            address: 0,
+            size: 0,
+            payload_u32: None,
+        });
+        assert!(
+            !super::compute_run_health_summary(&break_rep, &clean_diag, ok_sel).benchmark_valid
+        );
+
+        let mut fault_rep = clean_report.clone();
+        fault_rep.stop_reason = StopReason::MemoryFault {
+            pc: GuestVAddr::new(0x1000),
+            fault: viberden_types::CpuMemoryFault {
+                addr: GuestVAddr::new(0x2000),
+                size: ByteLen::new(4),
+                access: viberden_types::MemoryAccessKind::Read,
+                kind: viberden_types::MemoryFaultKind::Unmapped,
+            },
+        };
+        assert!(
+            !super::compute_run_health_summary(&fault_rep, &clean_diag, ok_sel).benchmark_valid
+        );
+
+        let mut err_diag = clean_diag.clone();
+        err_diag.record_err(String::from("vk_fail"));
+        assert!(
+            !super::compute_run_health_summary(&clean_report, &err_diag, ok_sel).benchmark_valid
+        );
+
+        let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
+        assert!(
+            !super::compute_run_health_summary(&clean_report, &clean_diag, full_sel)
+                .benchmark_valid
+        );
+
+        let log_only = tmp.0.join("log_only.log");
+        let csv_only = tmp.0.join("csv_only.csv");
+        let base_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("x.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(10).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                stats: Some(String::from("basic")),
+                stats_window: None,
+                log_file: Some(log_only.clone()),
+                frametimes_csv: None,
+                service_gaps: None,
+                dump_failed_shaders: None,
+            },
+        };
+        let resolved = resolve_run_config(&base_args, Ok(None)).unwrap();
+        super::emit_run_session_artifacts(&base_args, &resolved, &fault_rep, &clean_diag, 1.5)
+            .unwrap();
+        let lo_txt = fs::read_to_string(&log_only).unwrap();
+        assert!(lo_txt.contains("[Error][stop]"));
+        assert!(lo_txt.contains("elapsed_ms=1500.000"));
+        assert!(lo_txt.contains("[Exit] status=unclean"));
+
+        let csv_args = RunArgs {
+            log: RunLogArgs {
+                stats: Some(String::from("basic")),
+                stats_window: None,
+                log_file: None,
+                frametimes_csv: Some(csv_only.clone()),
+                service_gaps: None,
+                dump_failed_shaders: None,
+            },
+            ..base_args
+        };
+        super::emit_run_session_artifacts(&csv_args, &resolved, &clean_report, &clean_diag, 1.5)
+            .unwrap();
+        assert!(
+            fs::read_to_string(&csv_only)
+                .unwrap()
+                .contains("1.500000,1500.000,0,0")
+        );
     }
 }

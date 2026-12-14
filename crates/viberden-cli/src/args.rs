@@ -6,6 +6,7 @@ use std::slice;
 use std::str::FromStr;
 
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
+use viberden_policy::{LogSelection, parse_stats_spec};
 use viberden_types::Platform;
 
 pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
@@ -50,6 +51,17 @@ pub(crate) enum RunTarget {
     },
 }
 
+/// Logging, telemetry, and artifact output flags for `viberden-cli run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunLogArgs {
+    pub(crate) stats: Option<String>,
+    pub(crate) stats_window: Option<u32>,
+    pub(crate) log_file: Option<PathBuf>,
+    pub(crate) frametimes_csv: Option<PathBuf>,
+    pub(crate) service_gaps: Option<PathBuf>,
+    pub(crate) dump_failed_shaders: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunArgs {
     pub(crate) target: RunTarget,
@@ -59,6 +71,7 @@ pub(crate) struct RunArgs {
     pub(crate) max_steps: NonZeroU64,
     pub(crate) platform: Option<Platform>,
     pub(crate) json: bool,
+    pub(crate) log: RunLogArgs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +109,9 @@ pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--argv <str>] \\\n    \
-     [--max-steps <N>] [--platform switch1|switch2] [--json]\n  \
+     [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
+     [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
+     [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>]\n  \
      viberden-cli inspect <file> [--json]\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
@@ -185,6 +200,19 @@ fn parse_argv(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
+fn parse_stats_arg(raw: &str) -> Result<String, String> {
+    let _ = parse_stats_spec(raw).map_err(|err| format!("invalid `--stats` `{raw}`: {err}"))?;
+    Ok(raw.to_owned())
+}
+
+fn parse_stats_window(raw: &str) -> Result<u32, String> {
+    let value: u32 = parse_num(raw, "--stats-window")?;
+    let _ = LogSelection::off()
+        .with_window_s(value)
+        .map_err(|err| format!("invalid `--stats-window`: {err}"))?;
+    Ok(value)
+}
+
 fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     if let [only] = rest
         && matches!(only.as_str(), "-h" | "--help")
@@ -195,6 +223,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let (mut nro_path, mut exefs_dir, mut romfs_dir) = (None, None, None);
     let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
         (None, None, None, None, None);
+    let mut log = RunLogArgs::default();
     let mut json = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -223,6 +252,36 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             )?,
             "--platform" => set_once(&mut platform, parse_platform(next_arg(&mut it, arg)?)?, arg)?,
             "--json" => set_bool(&mut json, arg)?,
+            "--stats" => set_once(
+                &mut log.stats,
+                parse_stats_arg(next_arg(&mut it, arg)?)?,
+                arg,
+            )?,
+            "--stats-window" => set_once(
+                &mut log.stats_window,
+                parse_stats_window(next_arg(&mut it, arg)?)?,
+                arg,
+            )?,
+            "--log-file" => set_once(
+                &mut log.log_file,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--frametimes-csv" => set_once(
+                &mut log.frametimes_csv,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--service-gaps" => set_once(
+                &mut log.service_gaps,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--dump-failed-shaders" => set_once(
+                &mut log.dump_failed_shaders,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             pos => set_once(&mut nro_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
         }
@@ -258,6 +317,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         max_steps: max_steps.unwrap_or(nz64(DEFAULT_RUN_MAX_STEPS)),
         platform,
         json,
+        log,
     }))
 }
 
@@ -394,8 +454,8 @@ mod tests {
     use super::{
         CliCommand, CpuBackend, DEFAULT_RUN_MAX_STEPS, DEFAULT_SYNTHETIC_FRAMES,
         DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH, InspectArgs, MAX_ARGV_BYTES,
-        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, RunTarget, TraceInput, parse_args,
-        usage,
+        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, RunLogArgs, RunTarget, TraceInput,
+        parse_args, usage,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -783,6 +843,7 @@ mod tests {
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
                 platform: None,
                 json: false,
+                log: RunLogArgs::default(),
             })
         );
         assert_eq!(CpuBackend::Interp.as_str(), "interp");
@@ -803,6 +864,18 @@ mod tests {
             "--platform",
             "switch2",
             "--json",
+            "--stats",
+            "medium,shaders,hos",
+            "--stats-window",
+            "10",
+            "--log-file",
+            "out/run.log",
+            "--frametimes-csv",
+            "out/run.frametimes.csv",
+            "--service-gaps",
+            "out/gaps.json",
+            "--dump-failed-shaders",
+            "out/bad_shaders",
         ]))
         .unwrap();
         assert_eq!(
@@ -815,6 +888,14 @@ mod tests {
                 max_steps: NonZeroU64::new(12_345).unwrap(),
                 platform: Some(Platform::Switch2),
                 json: true,
+                log: RunLogArgs {
+                    stats: Some(String::from("medium,shaders,hos")),
+                    stats_window: Some(10),
+                    log_file: Some(PathBuf::from("out/run.log")),
+                    frametimes_csv: Some(PathBuf::from("out/run.frametimes.csv")),
+                    service_gaps: Some(PathBuf::from("out/gaps.json")),
+                    dump_failed_shaders: Some(PathBuf::from("out/bad_shaders")),
+                },
             })
         );
 
@@ -837,6 +918,7 @@ mod tests {
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+                log: RunLogArgs::default(),
             })
         );
 
@@ -854,6 +936,7 @@ mod tests {
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
                 platform: None,
                 json: false,
+                log: RunLogArgs::default(),
             })
         );
 
@@ -881,6 +964,7 @@ mod tests {
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
                 platform: None,
                 json: true,
+                log: RunLogArgs::default(),
             })
         );
 
@@ -949,6 +1033,38 @@ mod tests {
                 "r1",
                 "--romfs-dir",
                 "r2",
+            ],
+            &["run", "a.nro", "--stats"],
+            &["run", "a.nro", "--stats", "bogus"],
+            &["run", "a.nro", "--stats", "off,basic"],
+            &["run", "a.nro", "--stats", "basic", "--stats", "medium"],
+            &["run", "a.nro", "--stats-window"],
+            &["run", "a.nro", "--stats-window", "0"],
+            &["run", "a.nro", "--stats-window", "31"],
+            &["run", "a.nro", "--stats-window", "abc"],
+            &["run", "a.nro", "--stats-window", "2", "--stats-window", "4"],
+            &["run", "a.nro", "--log-file"],
+            &["run", "a.nro", "--log-file", "--json"],
+            &["run", "a.nro", "--log-file", "a", "--log-file", "b"],
+            &["run", "a.nro", "--frametimes-csv"],
+            &[
+                "run",
+                "a.nro",
+                "--frametimes-csv",
+                "a",
+                "--frametimes-csv",
+                "b",
+            ],
+            &["run", "a.nro", "--service-gaps"],
+            &["run", "a.nro", "--service-gaps", "a", "--service-gaps", "b"],
+            &["run", "a.nro", "--dump-failed-shaders"],
+            &[
+                "run",
+                "a.nro",
+                "--dump-failed-shaders",
+                "a",
+                "--dump-failed-shaders",
+                "b",
             ],
         ]);
     }

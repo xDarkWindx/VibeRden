@@ -393,7 +393,6 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFF00, 0xDD00, MaxwellOpcode::TldB),
     (0xFF00, 0xED00, MaxwellOpcode::Atom),
     (0xFF00, 0xEC00, MaxwellOpcode::Atoms),
-    (0xFF00, 0xEE00, MaxwellOpcode::AtomsCas),
     (0xFE00, 0x3000, MaxwellOpcode::FsetImm),
     (0xFE00, 0x1C00, MaxwellOpcode::Iadd32i),
     (0xFE00, 0x0200, MaxwellOpcode::Lop3Cbuf),
@@ -1167,6 +1166,18 @@ mod tests {
             assert!(matches!(
                 decode_texs(bad, 0x20),
                 Err(ShaderError::UnsupportedFeature { offset: 0x20, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_rejects_stp_and_unverified_ee_encodings() {
+        // STP (0xEEA0..=0xEEA7) and unmodeled 0xEE** encodings must fail closed as UnknownOpcode.
+        for top16 in [0xEE00u64, 0xEEA0, 0xEEA4, 0xEEA7] {
+            let raw = (top16 << 48) | (7u64 << 16);
+            assert!(matches!(
+                decode_instruction(0x08, raw),
+                Err(ShaderError::UnknownOpcode { offset: 0x08, word }) if word == raw
             ));
         }
     }

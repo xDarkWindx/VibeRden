@@ -3185,9 +3185,12 @@ fn spirv_val_validates_w22b_amberlith_stencil_red_and_global_mem_atomics() {
         viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0)
     );
 
-    // Predicated RED + LDG + STG + ATOM (all U32/S32 ops) + ATOM.CAS + dynamic offset + sub-align 256.
-    let ldg_r3_r0_8 = (0xEED0u64 << 48) | (4u64 << 48) | PRED_PT | (8u64 << 20) | 3;
-    let stg_r0_12_r3 = (0xEED8u64 << 48) | (4u64 << 48) | PRED_PT | (12u64 << 20) | 3;
+    // Predicated RED + LDG (B32 + sub-32-bit U8/U16) + STG + ATOM (all U32/S32 ops) + ATOM.CAS.
+    let ldg_r3_r0_8 = (0xEED0u64 << 48) | (4u64 << 48) | (1u64 << 45) | PRED_PT | (8u64 << 20) | 3;
+    let ldg_u8_r6 = (0xEED0u64 << 48) | (1u64 << 45) | PRED_PT | (1u64 << 20) | 6;
+    let ldg_u16_r7 = (0xEED0u64 << 48) | (2u64 << 48) | (1u64 << 45) | PRED_PT | (2u64 << 20) | 7;
+    let stg_r0_12_r3 =
+        (0xEED8u64 << 48) | (4u64 << 48) | (1u64 << 45) | PRED_PT | (12u64 << 20) | 3;
     let atom_op = |op_code: u64, size_code: u64, off: u64, dst: u64, val: u64| {
         (0xED00u64 << 48)
             | (1u64 << 48) // .E
@@ -3213,6 +3216,8 @@ fn spirv_val_validates_w22b_amberlith_stencil_red_and_global_mem_atomics() {
         &[
             ldc64_r0_c0_10,
             ldg_r3_r0_8,
+            ldg_u8_r6,
+            ldg_u16_r7,
             stg_r0_12_r3,
             enc_mov32i(4, 7),
             atom_op(0, 0, 0, 5, 4), // ADD U32
@@ -3266,16 +3271,18 @@ fn spirv_val_validates_w22b_amberlith_stencil_red_and_global_mem_atomics() {
 
 #[test]
 fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
-    // 1. Local memory LDL/STL in Fragment stage.
+    // 1. Local memory LDL/STL > 1 KiB (offset 1600 B -> word 400 -> 401+ words) in Fragment stage.
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
-    let stl_r2_off4 = (0xEF50u64 << 48) | (4u64 << 48) | PRED_PT | (4u64 << 20) | (255u64 << 8) | 2;
-    let ldl_r0_off4 = (0xEF40u64 << 48) | (4u64 << 48) | PRED_PT | (4u64 << 20) | (255u64 << 8);
+    let stl_r2_off1600 =
+        (0xEF50u64 << 48) | (4u64 << 48) | PRED_PT | (1600u64 << 20) | (255u64 << 8) | 2;
+    let ldl_r0_off1600 =
+        (0xEF40u64 << 48) | (4u64 << 48) | PRED_PT | (1600u64 << 20) | (255u64 << 8);
     let stream_local = build_stream(
         fs_hdr,
         &[
             enc_mov32i(2, 1.0_f32.to_bits()),
-            stl_r2_off4,
-            ldl_r0_off4,
+            stl_r2_off1600,
+            ldl_r0_off1600,
             enc_mov32i(1, 0.0_f32.to_bits()),
             enc_mov32i(2, 0.0_f32.to_bits()),
             enc_mov32i(3, 1.0_f32.to_bits()),
@@ -3284,22 +3291,18 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
     );
     let cfg = TranslateConfig::default();
     let res_local = translate_maxwell_to_spirv(&stream_local, &cfg).unwrap();
-    assert_spirv_val_ok("w22b_ldl_stl_fragment", &res_local.spirv);
-    assert!(res_local.resources.local_mem_words > 0);
+    assert_spirv_val_ok("w22b_ldl_stl_fragment_gt_1k", &res_local.spirv);
+    assert!(res_local.resources.local_mem_words >= 401);
 
-    // 2. Shared memory LDS/STS/ATOMS/ATOMS.CAS + BAR.SYNC 0 + MEMBAR.CTA/GL in Compute stage.
-    let shared_st = (0xEF58u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8) | 2;
-    let shared_ld = (0xEF48u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8) | 3;
-    // ATOMS.ADD.U32 R4, [RZ+0x4], R2
-    let atoms_add = (0xEC00u64 << 48) | PRED_PT | (1u64 << 30) | (2u64 << 20) | (255u64 << 8) | 4;
-    // ATOMS.CAS.U32 R5, [RZ+0x4], R4, R2
-    let atoms_cas = (0xEE00u64 << 48)
-        | PRED_PT
-        | (1u64 << 30)
-        | (4u64 << 20)
-        | (2u64 << 39)
-        | (255u64 << 8)
-        | 5;
+    // 2. Shared memory LDS/STS > 1 KiB + predicated ATOMS (verifies OpPhi exit-label patching) + BAR + MEMBAR.
+    let shared_st =
+        (0xEF58u64 << 48) | (4u64 << 48) | PRED_PT | (1600u64 << 20) | (255u64 << 8) | 2;
+    let shared_ld =
+        (0xEF48u64 << 48) | (4u64 << 48) | PRED_PT | (1600u64 << 20) | (255u64 << 8) | 3;
+    let isetp_ne_p0 =
+        (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (3u64 << 8) | (7u64 << 3);
+    // @P0 ATOMS.ADD.U32 R4, [RZ+0x4], R2
+    let atoms_add_p0 = (0xEC00u64 << 48) | (1u64 << 30) | (2u64 << 20) | (255u64 << 8) | 4;
     let bar_sync_0 = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | PRED_PT;
     let membar_cta = (0xEF98u64 << 48) | PRED_PT;
     let membar_gl = (0xEF98u64 << 48) | PRED_PT | (1u64 << 8);
@@ -3309,8 +3312,8 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
         bar_sync_0,
         membar_cta,
         shared_ld,
-        atoms_add,
-        atoms_cas,
+        isetp_ne_p0,
+        atoms_add_p0,
         membar_gl,
         enc_exit(),
     ];
@@ -3330,8 +3333,11 @@ fn spirv_val_validates_w22b_local_shared_memory_and_barriers() {
         ..comp_hdr
     };
     let res_comp = viberden_shader::translate_maxwell_parts(&comp_hdr, &comp_bytes, &cfg).unwrap();
-    assert_spirv_val_ok("w22b_compute_shared_atoms_bar_membar", &res_comp.spirv);
-    assert!(res_comp.resources.shared_mem_words > 0);
+    assert_spirv_val_ok(
+        "w22b_compute_shared_gt_1k_atoms_bar_membar",
+        &res_comp.spirv,
+    );
+    assert!(res_comp.resources.shared_mem_words >= 401);
 }
 
 #[test]

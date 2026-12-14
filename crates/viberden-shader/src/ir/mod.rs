@@ -3,8 +3,8 @@
 pub mod pass;
 
 pub use pass::{
-    IrPassBudget, IrPassWatchdog, MemoCache, WatchdogReport, collect_resources, trace_cbuf_origin,
-    trace_unique_cbuf_origin,
+    IrPassBudget, IrPassWatchdog, MAX_LOCAL_MEM_WORDS, MAX_SHARED_MEM_WORDS, MemoCache,
+    WatchdogReport, collect_resources, trace_cbuf_origin, trace_unique_cbuf_origin,
 };
 
 use std::collections::BTreeMap;

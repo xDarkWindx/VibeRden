@@ -786,10 +786,12 @@ impl<'a> SpirvBuilder<'a> {
 
 fn emit_block_inst(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     inst: &Inst,
     block_labels: &BTreeMap<BlockId, u32>,
     local_vars: &BTreeMap<LocalId, (u32, IrType)>,
     val_map: &BTreeMap<ValueId, u32>,
+    phi_pred_patches: &mut Vec<(usize, BlockId)>,
 ) -> Result<Option<u32>, ShaderError> {
     if emit_terminator_inst(b, inst, block_labels, val_map)? {
         return Ok(None);
@@ -820,7 +822,8 @@ fn emit_block_inst(
             let mut ops = Vec::with_capacity(incoming.len().saturating_mul(2).saturating_add(2));
             ops.push(ty_id);
             ops.push(id);
-            for &(pred_blk, val) in incoming {
+            let base_word = b.body.len();
+            for (pair_idx, &(pred_blk, val)) in incoming.iter().enumerate() {
                 let val_id = lookup_val(val, val_map)?;
                 let lbl =
                     block_labels
@@ -832,6 +835,12 @@ fn emit_block_inst(
                         })?;
                 ops.push(val_id);
                 ops.push(lbl);
+                // Patch predecessor label after block loop in case a predecessor split its CFG
+                // (e.g. bounds-guarded local/shared memory access).
+                let patch_idx = base_word
+                    .saturating_add(4)
+                    .saturating_add(pair_idx.saturating_mul(2));
+                phi_pred_patches.push((patch_idx, pred_blk));
             }
             push_op(&mut b.body, OP_PHI, &ops);
             Ok(Some(id))
@@ -919,7 +928,7 @@ fn emit_block_inst(
             val_map,
         )?)),
         &Inst::LoadSysVal(sv) => Ok(Some(emit_sysval_inst(b, sv)?)),
-        _ => match emit_mem_inst(b, inst, val_map)? {
+        _ => match emit_mem_inst(b, cur_label, inst, val_map)? {
             MemEmitOutcome::HandledValue(id) => Ok(Some(id)),
             MemEmitOutcome::HandledVoid => Ok(None),
             MemEmitOutcome::NotMem => {
@@ -1024,36 +1033,18 @@ fn assemble_spirv_module(
     words
 }
 
-/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
-/// options in [`TranslateConfig`] (Fragment `color_output_types`, `invert_point_coord_y`,
-/// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
-pub fn emit_spirv_with_config(
+struct DeclaredResources {
+    fixed_ps_var: Option<u32>,
+    frag_depth_vars: Option<(u32, u32)>,
+    early_fragment_tests: bool,
+}
+
+fn declare_program_resources(
+    b: &mut SpirvBuilder<'_>,
     program: &IrProgram,
-    caps: &DeviceCaps,
-    config: &TranslateConfig,
-) -> Result<Vec<u32>, ShaderError> {
-    let exec_model: u32 = match program.stage {
-        ShaderStage::Vertex => 0,
-        ShaderStage::Fragment => 4,
-        ShaderStage::Compute => 5,
-        other => return Err(ShaderError::UnsupportedStage(other)),
-    };
-
-    let mut b = SpirvBuilder::new(
-        program.stage,
-        &program.resources.input_generic_imap,
-        config,
-        *caps,
-    );
-    let fixed_ps = if b.stage == ShaderStage::Vertex {
-        b.config.fixed_state_point_size
-    } else {
-        None
-    };
-    let quantize_frag_depth =
-        b.stage == ShaderStage::Fragment && b.config.quantize_frag_depth_unorm24;
-    let main_fn_id = b.alloc_id();
-
+    fixed_ps: Option<u32>,
+    quantize_frag_depth: bool,
+) -> Result<DeclaredResources, ShaderError> {
     for &attr in &program.resources.input_attrs {
         let (key, _) = input_var_key(program.stage, attr).ok_or(ShaderError::InvalidSpirv {
             word_offset: 0,
@@ -1108,6 +1099,47 @@ pub fn emit_spirv_with_config(
     }
     b.declare_local_mem(program.resources.local_mem_words);
     b.declare_shared_mem(program.resources.shared_mem_words);
+    Ok(DeclaredResources {
+        fixed_ps_var,
+        frag_depth_vars,
+        early_fragment_tests,
+    })
+}
+
+/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
+/// options in [`TranslateConfig`] (Fragment `color_output_types`, `invert_point_coord_y`,
+/// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
+pub fn emit_spirv_with_config(
+    program: &IrProgram,
+    caps: &DeviceCaps,
+    config: &TranslateConfig,
+) -> Result<Vec<u32>, ShaderError> {
+    let exec_model: u32 = match program.stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => 4,
+        ShaderStage::Compute => 5,
+        other => return Err(ShaderError::UnsupportedStage(other)),
+    };
+
+    let mut b = SpirvBuilder::new(
+        program.stage,
+        &program.resources.input_generic_imap,
+        config,
+        *caps,
+    );
+    let fixed_ps = if b.stage == ShaderStage::Vertex {
+        b.config.fixed_state_point_size
+    } else {
+        None
+    };
+    let quantize_frag_depth =
+        b.stage == ShaderStage::Fragment && b.config.quantize_frag_depth_unorm24;
+    let main_fn_id = b.alloc_id();
+    let DeclaredResources {
+        fixed_ps_var,
+        frag_depth_vars,
+        early_fragment_tests,
+    } = declare_program_resources(&mut b, program, fixed_ps, quantize_frag_depth)?;
 
     if !program.locals.is_empty() && program.blocks.is_empty() {
         return Err(ShaderError::InvalidSpirv {
@@ -1142,6 +1174,8 @@ pub fn emit_spirv_with_config(
         &[b.ty_void, main_fn_id, 0, b.ty_fn],
     );
     let mut val_map: BTreeMap<ValueId, u32> = BTreeMap::new();
+    let mut block_exit_labels: BTreeMap<BlockId, u32> = BTreeMap::new();
+    let mut phi_pred_patches: Vec<(usize, BlockId)> = Vec::new();
 
     for (blk_idx, blk) in program.blocks.iter().enumerate() {
         let label = block_labels
@@ -1151,6 +1185,7 @@ pub fn emit_spirv_with_config(
                 word_offset: 0,
                 reason: "missing block label",
             })?;
+        let mut cur_label = label;
         push_op(&mut b.body, OP_LABEL, &[label]);
         if blk_idx == 0 {
             for &(ptr_ty, var_id) in &local_decls {
@@ -1170,11 +1205,25 @@ pub fn emit_spirv_with_config(
         }
 
         for node in &blk.insts {
-            if let Some(id) =
-                emit_block_inst(&mut b, &node.inst, &block_labels, &local_vars, &val_map)?
-            {
+            if let Some(id) = emit_block_inst(
+                &mut b,
+                &mut cur_label,
+                &node.inst,
+                &block_labels,
+                &local_vars,
+                &val_map,
+                &mut phi_pred_patches,
+            )? {
                 val_map.insert(node.id, id);
             }
+        }
+        block_exit_labels.insert(blk.id, cur_label);
+    }
+    for (word_idx, pred_blk) in phi_pred_patches {
+        if let Some(&exit_lbl) = block_exit_labels.get(&pred_blk)
+            && let Some(slot) = b.body.get_mut(word_idx)
+        {
+            *slot = exit_lbl;
         }
     }
     push_op(&mut b.body, OP_FUNCTION_END, &[]);

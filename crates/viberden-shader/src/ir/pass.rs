@@ -116,6 +116,25 @@ impl IrPassWatchdog {
     }
 }
 
+/// Maximum per-thread local memory words (`64 KiB`, fail-closed cap, `[B5]`).
+pub const MAX_LOCAL_MEM_WORDS: u32 = 16_384;
+/// Maximum workgroup shared memory words (`48 KiB`, Maxwell `SM_53` hardware cap, `[B5]`).
+pub const MAX_SHARED_MEM_WORDS: u32 = 12_288;
+
+fn static_word_index(program: &IrProgram, val: ValueId) -> Option<u32> {
+    match program.get_inst(val).map(|n| &n.inst)? {
+        Inst::ConstU32(w) => Some(*w),
+        Inst::IAdd(a, b) => match (
+            program.get_inst(*a).map(|n| &n.inst),
+            program.get_inst(*b).map(|n| &n.inst),
+        ) {
+            (Some(Inst::ConstU32(x)), Some(Inst::ConstU32(y))) => Some(x.saturating_add(*y)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Walks all IR blocks under `budget` and populates `program.resources` deterministically.
 pub fn collect_resources(
     program: &mut IrProgram,
@@ -127,7 +146,9 @@ pub fn collect_resources(
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
     let mut uses_local_mem = false;
+    let mut max_local_word = 0u32;
     let mut uses_shared_mem = false;
+    let mut max_shared_word = 0u32;
     let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut sys_vals: BTreeSet<SysVal> = BTreeSet::new();
@@ -195,7 +216,7 @@ pub fn collect_resources(
                     byte_offset,
                 } => {
                     let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
-                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset);
+                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset.saturating_add(4));
                     let min_range = static_ssbo_min_range(program, byte_offset);
                     let entry = ssbo_map
                         .entry((cbuf_binding, cbuf_byte_offset))
@@ -221,7 +242,7 @@ pub fn collect_resources(
                     ..
                 } => {
                     let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
-                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset);
+                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset.saturating_add(4));
                     let min_range = static_ssbo_min_range(program, byte_offset);
                     let entry = ssbo_map
                         .entry((cbuf_binding, cbuf_byte_offset))
@@ -229,14 +250,21 @@ pub fn collect_resources(
                     entry.0 = true;
                     entry.1 = entry.1.max(min_range);
                 }
-                Inst::LoadLocalMemU32 { .. } | Inst::StoreLocalMemU32 { .. } => {
+                Inst::LoadLocalMemU32 { word_index }
+                | Inst::StoreLocalMemU32 { word_index, .. } => {
                     uses_local_mem = true;
+                    if let Some(w) = static_word_index(program, word_index) {
+                        max_local_word = max_local_word.max(w);
+                    }
                 }
-                Inst::LoadSharedU32 { .. }
-                | Inst::StoreSharedU32 { .. }
-                | Inst::AtomicSharedU32 { .. }
-                | Inst::AtomicSharedCasU32 { .. } => {
+                Inst::LoadSharedU32 { word_index }
+                | Inst::StoreSharedU32 { word_index, .. }
+                | Inst::AtomicSharedU32 { word_index, .. }
+                | Inst::AtomicSharedCasU32 { word_index, .. } => {
                     uses_shared_mem = true;
+                    if let Some(w) = static_word_index(program, word_index) {
+                        max_shared_word = max_shared_word.max(w);
+                    }
                 }
                 _ => {}
             }
@@ -249,8 +277,8 @@ pub fn collect_resources(
         dynamic_cbuf_mask,
         tex_keys,
         ssbo_map,
-        uses_local_mem,
-        uses_shared_mem,
+        (uses_local_mem, max_local_word),
+        (uses_shared_mem, max_shared_word),
         inputs,
         outputs,
         sys_vals,
@@ -268,8 +296,8 @@ fn finalize_collected_resources(
     dynamic_cbuf_mask: u32,
     tex_keys: BTreeSet<(Option<u32>, u32)>,
     ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
-    uses_local_mem: bool,
-    uses_shared_mem: bool,
+    local_mem: (bool, u32),
+    shared_mem: (bool, u32),
     inputs: BTreeSet<AttrId>,
     outputs: BTreeSet<AttrId>,
     sys_vals: BTreeSet<SysVal>,
@@ -319,11 +347,49 @@ fn finalize_collected_resources(
     }
     program.resources.ssbos = ssbos;
     program.resources.uses_ssbo_writes = uses_ssbo_writes;
-    if uses_local_mem && program.resources.local_mem_words == 0 {
-        program.resources.local_mem_words = 256;
+    let (uses_local_mem, max_local_word) = local_mem;
+    let (uses_shared_mem, max_shared_word) = shared_mem;
+    if uses_local_mem {
+        let base = if program.resources.local_mem_words > 0 {
+            program.resources.local_mem_words
+        } else {
+            256
+        };
+        let needed = max_local_word.saturating_add(1).max(base);
+        if needed > MAX_LOCAL_MEM_WORDS {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "local memory size exceeds MAX_LOCAL_MEM_WORDS",
+            });
+        }
+        program.resources.local_mem_words = needed;
+    } else {
+        program.resources.local_mem_words = 0;
     }
-    if uses_shared_mem && program.resources.shared_mem_words == 0 {
-        program.resources.shared_mem_words = 256;
+    if uses_shared_mem {
+        if program.resources.shared_mem_words > 0
+            && max_shared_word >= program.resources.shared_mem_words
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "static shared memory offset exceeds declared shared_mem_words",
+            });
+        }
+        let base = if program.resources.shared_mem_words > 0 {
+            program.resources.shared_mem_words
+        } else {
+            256
+        };
+        let needed = max_shared_word.saturating_add(1).max(base);
+        if needed > MAX_SHARED_MEM_WORDS {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "shared memory size exceeds MAX_SHARED_MEM_WORDS",
+            });
+        }
+        program.resources.shared_mem_words = needed;
+    } else {
+        program.resources.shared_mem_words = 0;
     }
     program.resources.input_attrs = inputs.into_iter().collect();
     program.resources.output_attrs = outputs.into_iter().collect();
@@ -1040,5 +1106,71 @@ mod tests {
             trace_unique_cbuf_origin(&cyc, p0, &mut b_cyc, &mut m_cyc).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn collect_resources_local_and_shared_mem_caps_and_declared_overflow() {
+        // 1. Declared local_mem_words smaller than 256 is respected when static accesses fit;
+        //    and unused local_mem_words is cleared to 0.
+        let mut p_unused = IrProgram::new(ShaderStage::Fragment);
+        p_unused.resources.local_mem_words = 64;
+        let b0 = p_unused.new_block();
+        p_unused.emit(b0, None, Inst::Return);
+        let mut budget = IrPassBudget::new(1024);
+        collect_resources(&mut p_unused, &mut budget).unwrap();
+        assert_eq!(p_unused.resources.local_mem_words, 0);
+
+        // 2. Explicit shared_mem_words fails closed when static offset >= declared size.
+        let mut p_sh_oob = IrProgram::new(ShaderStage::Compute);
+        p_sh_oob.resources.shared_mem_words = 32;
+        let b1 = p_sh_oob.new_block();
+        let idx = p_sh_oob.emit(b1, Some(IrType::U32), Inst::ConstU32(32));
+        p_sh_oob.emit(
+            b1,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: idx },
+        );
+        p_sh_oob.emit(b1, None, Inst::Return);
+        assert!(matches!(
+            collect_resources(&mut p_sh_oob, &mut budget),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("shared_mem_words")
+        ));
+
+        // 3. Static local / shared offset exceeding MAX_*_MEM_WORDS fails closed.
+        let mut p_loc_max = IrProgram::new(ShaderStage::Fragment);
+        let b2 = p_loc_max.new_block();
+        let big_loc = p_loc_max.emit(b2, Some(IrType::U32), Inst::ConstU32(MAX_LOCAL_MEM_WORDS));
+        p_loc_max.emit(
+            b2,
+            Some(IrType::U32),
+            Inst::LoadLocalMemU32 {
+                word_index: big_loc,
+            },
+        );
+        p_loc_max.emit(b2, None, Inst::Return);
+        assert!(matches!(
+            collect_resources(&mut p_loc_max, &mut budget),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("MAX_LOCAL_MEM_WORDS")
+        ));
+
+        let mut p_sh_max = IrProgram::new(ShaderStage::Compute);
+        let b3 = p_sh_max.new_block();
+        let a = p_sh_max.emit(
+            b3,
+            Some(IrType::U32),
+            Inst::ConstU32(MAX_SHARED_MEM_WORDS - 1),
+        );
+        let one = p_sh_max.emit(b3, Some(IrType::U32), Inst::ConstU32(1));
+        let sum = p_sh_max.emit(b3, Some(IrType::U32), Inst::IAdd(a, one));
+        p_sh_max.emit(
+            b3,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: sum },
+        );
+        p_sh_max.emit(b3, None, Inst::Return);
+        assert!(matches!(
+            collect_resources(&mut p_sh_max, &mut budget),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("MAX_SHARED_MEM_WORDS")
+        ));
     }
 }

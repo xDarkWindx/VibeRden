@@ -7,11 +7,12 @@ use crate::backend::spirv::emit::SpirvBuilder;
 use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET,
-    GLSL_UMIN, OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE,
+    OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE,
     OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN,
-    OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_CONTROL_BARRIER,
-    OP_DECORATE, OP_EXT_INST, OP_IADD, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER,
-    OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_VARIABLE, SCOPE_DEVICE,
+    OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_LABEL, OP_LOAD,
+    OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL,
+    OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_ULESS_THAN, OP_VARIABLE, SCOPE_DEVICE,
     SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE,
     STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_WORKGROUP, push_op,
 };
@@ -273,27 +274,38 @@ fn emit_ssbo_word_index(
     Ok(word_idx)
 }
 
-fn emit_clamped_array_ptr(
+/// Emits a bounds-checked read or atomic on a fixed-size `Private` or `Workgroup` u32 array.
+/// Out-of-bounds indices (`word_index >= word_count`) skip the memory access and return `0`
+/// without touching `arr[word_count - 1]`.
+fn emit_guarded_array_read<F>(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     var_id: u32,
     word_count: u32,
     storage: u32,
     word_index_id: u32,
-) -> u32 {
-    let max_idx = b.const_u32(word_count.saturating_sub(1));
-    let clamped = b.alloc_id();
+    emit_op: F,
+) -> u32
+where
+    F: FnOnce(&mut SpirvBuilder<'_>, u32) -> u32,
+{
+    let pre_lbl = *cur_label;
+    let limit_id = b.const_u32(word_count);
+    let in_bounds = b.alloc_id();
     push_op(
         &mut b.body,
-        OP_EXT_INST,
-        &[
-            b.ty_u32,
-            clamped,
-            b.glsl_ext_id,
-            GLSL_UMIN,
-            word_index_id,
-            max_idx,
-        ],
+        OP_ULESS_THAN,
+        &[b.ty_bool, in_bounds, word_index_id, limit_id],
     );
+    let then_lbl = b.alloc_id();
+    let merge_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[in_bounds, then_lbl, merge_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[then_lbl]);
     let ptr_elem = b.intern_type(SpvTypeKey::Pointer {
         storage,
         pointee: b.ty_u32,
@@ -302,9 +314,63 @@ fn emit_clamped_array_ptr(
     push_op(
         &mut b.body,
         OP_ACCESS_CHAIN,
-        &[ptr_elem, elem_ptr, var_id, clamped],
+        &[ptr_elem, elem_ptr, var_id, word_index_id],
     );
-    elem_ptr
+    let loaded = emit_op(b, elem_ptr);
+    push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
+    let zero_id = b.const_u32(0);
+    let res = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[b.ty_u32, res, loaded, then_lbl, zero_id, pre_lbl],
+    );
+    *cur_label = merge_lbl;
+    res
+}
+
+/// Emits a bounds-checked store on a fixed-size `Private` or `Workgroup` u32 array.
+/// Out-of-bounds indices (`word_index >= word_count`) are dropped without corrupting any element.
+fn emit_guarded_array_write(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    var_id: u32,
+    word_count: u32,
+    storage: u32,
+    word_index_id: u32,
+    store_val: u32,
+) {
+    let limit_id = b.const_u32(word_count);
+    let in_bounds = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ULESS_THAN,
+        &[b.ty_bool, in_bounds, word_index_id, limit_id],
+    );
+    let then_lbl = b.alloc_id();
+    let merge_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[in_bounds, then_lbl, merge_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[then_lbl]);
+    let ptr_elem = b.intern_type(SpvTypeKey::Pointer {
+        storage,
+        pointee: b.ty_u32,
+    });
+    let elem_ptr = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[ptr_elem, elem_ptr, var_id, word_index_id],
+    );
+    push_op(&mut b.body, OP_STORE, &[elem_ptr, store_val]);
+    push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
+    *cur_label = merge_lbl;
 }
 
 fn atomic_u32_opcode(op: AtomicOp) -> Option<u16> {
@@ -507,12 +573,12 @@ fn emit_global_mem_inst(
     }
 }
 
-fn shared_mem_elem_ptr(
-    b: &mut SpirvBuilder<'_>,
+fn shared_mem_info(
+    b: &SpirvBuilder<'_>,
     word_index: ValueId,
     val_map: &BTreeMap<ValueId, u32>,
     stage_err: &'static str,
-) -> Result<u32, ShaderError> {
+) -> Result<(u32, u32, u32), ShaderError> {
     if b.stage != ShaderStage::Compute {
         return Err(ShaderError::UnsupportedFeature {
             offset: 0,
@@ -524,71 +590,22 @@ fn shared_mem_elem_ptr(
         reason: "undeclared shared memory array (run collect_resources first)",
     })?;
     let idx_id = lookup_val(word_index, val_map)?;
-    Ok(emit_clamped_array_ptr(
-        b,
-        arr_var,
-        word_count,
-        STORAGE_WORKGROUP,
-        idx_id,
-    ))
+    Ok((arr_var, word_count, idx_id))
 }
 
-fn emit_local_shared_barrier_inst(
+fn emit_shared_atomic_inst(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
     match *inst {
-        Inst::LoadLocalMemU32 { word_index } => {
-            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared local memory array (run collect_resources first)",
-            })?;
-            let idx_id = lookup_val(word_index, val_map)?;
-            let elem_ptr = emit_clamped_array_ptr(b, arr_var, word_count, STORAGE_PRIVATE, idx_id);
-            let res = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
-            Ok(MemEmitOutcome::HandledValue(res))
-        }
-        Inst::StoreLocalMemU32 { word_index, value } => {
-            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "undeclared local memory array (run collect_resources first)",
-            })?;
-            let idx_id = lookup_val(word_index, val_map)?;
-            let val_id = lookup_val(value, val_map)?;
-            let elem_ptr = emit_clamped_array_ptr(b, arr_var, word_count, STORAGE_PRIVATE, idx_id);
-            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
-            Ok(MemEmitOutcome::HandledVoid)
-        }
-        Inst::LoadSharedU32 { word_index } => {
-            let elem_ptr = shared_mem_elem_ptr(
-                b,
-                word_index,
-                val_map,
-                "shared memory load outside Compute stage",
-            )?;
-            let res = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
-            Ok(MemEmitOutcome::HandledValue(res))
-        }
-        Inst::StoreSharedU32 { word_index, value } => {
-            let elem_ptr = shared_mem_elem_ptr(
-                b,
-                word_index,
-                val_map,
-                "shared memory store outside Compute stage",
-            )?;
-            let val_id = lookup_val(value, val_map)?;
-            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
-            Ok(MemEmitOutcome::HandledVoid)
-        }
         Inst::AtomicSharedU32 {
             word_index,
             op,
             value,
         } => {
-            let elem_ptr = shared_mem_elem_ptr(
+            let (arr_var, word_count, idx_id) = shared_mem_info(
                 b,
                 word_index,
                 val_map,
@@ -603,11 +620,22 @@ fn emit_local_shared_barrier_inst(
             let val_id = lookup_val(value, val_map)?;
             let scope_id = b.const_u32(SCOPE_WORKGROUP);
             let sem_id = b.const_u32(SEMANTICS_NONE);
-            let res = b.alloc_id();
-            push_op(
-                &mut b.body,
-                spv_op,
-                &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
+            let res = emit_guarded_array_read(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_WORKGROUP,
+                idx_id,
+                |b, elem_ptr| {
+                    let v = b.alloc_id();
+                    push_op(
+                        &mut b.body,
+                        spv_op,
+                        &[b.ty_u32, v, elem_ptr, scope_id, sem_id, val_id],
+                    );
+                    v
+                },
             );
             Ok(MemEmitOutcome::HandledValue(res))
         }
@@ -616,7 +644,7 @@ fn emit_local_shared_barrier_inst(
             cmp,
             swap,
         } => {
-            let elem_ptr = shared_mem_elem_ptr(
+            let (arr_var, word_count, idx_id) = shared_mem_info(
                 b,
                 word_index,
                 val_map,
@@ -626,15 +654,117 @@ fn emit_local_shared_barrier_inst(
             let swap_id = lookup_val(swap, val_map)?;
             let scope_id = b.const_u32(SCOPE_WORKGROUP);
             let sem_id = b.const_u32(SEMANTICS_NONE);
-            let res = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ATOMIC_COMPARE_EXCHANGE,
-                &[
-                    b.ty_u32, res, elem_ptr, scope_id, sem_id, sem_id, swap_id, cmp_id,
-                ],
+            let res = emit_guarded_array_read(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_WORKGROUP,
+                idx_id,
+                |b, elem_ptr| {
+                    let v = b.alloc_id();
+                    push_op(
+                        &mut b.body,
+                        OP_ATOMIC_COMPARE_EXCHANGE,
+                        &[
+                            b.ty_u32, v, elem_ptr, scope_id, sem_id, sem_id, swap_id, cmp_id,
+                        ],
+                    );
+                    v
+                },
             );
             Ok(MemEmitOutcome::HandledValue(res))
+        }
+        _ => Ok(MemEmitOutcome::NotMem),
+    }
+}
+
+fn emit_local_shared_barrier_inst(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    match *inst {
+        Inst::LoadLocalMemU32 { word_index } => {
+            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared local memory array (run collect_resources first)",
+            })?;
+            let idx_id = lookup_val(word_index, val_map)?;
+            let res = emit_guarded_array_read(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_PRIVATE,
+                idx_id,
+                |b, elem_ptr| {
+                    let v = b.alloc_id();
+                    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
+                    v
+                },
+            );
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::StoreLocalMemU32 { word_index, value } => {
+            let (arr_var, word_count) = b.local_mem_var.ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared local memory array (run collect_resources first)",
+            })?;
+            let idx_id = lookup_val(word_index, val_map)?;
+            let store_val = lookup_val(value, val_map)?;
+            emit_guarded_array_write(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_PRIVATE,
+                idx_id,
+                store_val,
+            );
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::LoadSharedU32 { word_index } => {
+            let (arr_var, word_count, idx_id) = shared_mem_info(
+                b,
+                word_index,
+                val_map,
+                "shared memory load outside Compute stage",
+            )?;
+            let res = emit_guarded_array_read(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_WORKGROUP,
+                idx_id,
+                |b, elem_ptr| {
+                    let v = b.alloc_id();
+                    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
+                    v
+                },
+            );
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::StoreSharedU32 { word_index, value } => {
+            let (arr_var, word_count, idx_id) = shared_mem_info(
+                b,
+                word_index,
+                val_map,
+                "shared memory store outside Compute stage",
+            )?;
+            let store_val = lookup_val(value, val_map)?;
+            emit_guarded_array_write(
+                b,
+                cur_label,
+                arr_var,
+                word_count,
+                STORAGE_WORKGROUP,
+                idx_id,
+                store_val,
+            );
+            Ok(MemEmitOutcome::HandledVoid)
         }
         Inst::ControlBarrier => {
             if b.stage != ShaderStage::Compute {
@@ -663,18 +793,19 @@ fn emit_local_shared_barrier_inst(
             push_op(&mut b.body, OP_MEMORY_BARRIER, &[scope_id, sem_id]);
             Ok(MemEmitOutcome::HandledVoid)
         }
-        _ => Ok(MemEmitOutcome::NotMem),
+        _ => emit_shared_atomic_inst(b, cur_label, inst, val_map),
     }
 }
 
 /// Emits SPIR-V for global/local/shared memory, atomic, and barrier IR instructions.
 pub(super) fn emit_mem_inst(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
     match emit_global_mem_inst(b, inst, val_map)? {
-        MemEmitOutcome::NotMem => emit_local_shared_barrier_inst(b, inst, val_map),
+        MemEmitOutcome::NotMem => emit_local_shared_barrier_inst(b, cur_label, inst, val_map),
         handled => Ok(handled),
     }
 }
@@ -710,8 +841,8 @@ mod tests {
         let mov_r2_1 = (0x0100u64 << 48) | pred_pt | (0xFu64 << 12) | (1u64 << 20) | 2;
         let red_0 = 0xEBF9_0000_0007_0002u64;
         let red_4 = 0xEBF9_0000_4007_0002u64;
-        let ldg_r3 = (0xEED0u64 << 48) | (4u64 << 48) | pred_pt | (8u64 << 20) | 3;
-        let stg_r3 = (0xEED8u64 << 48) | (4u64 << 48) | pred_pt | (12u64 << 20) | 3;
+        let ldg_r3 = (0xEED0u64 << 48) | (4u64 << 48) | (1u64 << 45) | pred_pt | (8u64 << 20) | 3;
+        let stg_r3 = (0xEED8u64 << 48) | (4u64 << 48) | (1u64 << 45) | pred_pt | (12u64 << 20) | 3;
         let atom_cas =
             (0xEEF0u64 << 48) | (1u64 << 48) | pred_pt | (16u64 << 28) | (2u64 << 20) | 5;
         let exit = (0xE300u64 << 48) | pred_pt | 0x0F;
@@ -818,13 +949,6 @@ mod tests {
         let shared_ld = (0xEF48u64 << 48) | (4u64 << 48) | pred_pt | (255u64 << 8) | 3;
         let atoms_add =
             (0xEC00u64 << 48) | pred_pt | (1u64 << 30) | (2u64 << 20) | (255u64 << 8) | 4;
-        let atoms_cas = (0xEE00u64 << 48)
-            | pred_pt
-            | (1u64 << 30)
-            | (4u64 << 20)
-            | (2u64 << 39)
-            | (255u64 << 8)
-            | 5;
         let bar_sync = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | pred_pt;
         let membar_cta = (0xEF98u64 << 48) | pred_pt;
         let membar_gl = (0xEF98u64 << 48) | pred_pt | (1u64 << 8);
@@ -835,8 +959,8 @@ mod tests {
             ..MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap()
         };
         let comp_code = pack_words(&[
-            mov_r2, stl, ldl, shared_st, bar_sync, membar_cta, shared_ld, atoms_add, atoms_cas,
-            membar_gl, exit,
+            mov_r2, stl, ldl, shared_st, bar_sync, membar_cta, shared_ld, atoms_add, membar_gl,
+            exit,
         ]);
         let cfg = TranslateConfig::default();
         let res = translate_maxwell_parts(&comp_hdr, &comp_code, &cfg).unwrap();
@@ -844,15 +968,16 @@ mod tests {
         assert!(res.resources.shared_mem_words > 0);
         assert!(validate_spirv_structure(&res.spirv).is_ok());
 
-        let (mut stores, mut cas_ops, mut ctrl_bars, mut mem_bars) =
-            (0usize, 0usize, 0usize, 0usize);
+        let (mut stores, mut uless_ops, mut sel_merges, mut ctrl_bars, mut mem_bars) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut idx = 5usize;
         while idx < res.spirv.len() {
             let wc = (res.spirv[idx] >> 16) as usize;
             let op = (res.spirv[idx] & 0xFFFF) as u16;
             match op {
                 OP_STORE => stores += 1,
-                OP_ATOMIC_COMPARE_EXCHANGE => cas_ops += 1,
+                OP_ULESS_THAN => uless_ops += 1,
+                OP_SELECTION_MERGE => sel_merges += 1,
                 OP_CONTROL_BARRIER => ctrl_bars += 1,
                 OP_MEMORY_BARRIER => mem_bars += 1,
                 _ => {}
@@ -860,7 +985,14 @@ mod tests {
             idx += wc.max(1);
         }
         assert!(stores >= 2, "expected STL + STS OpStore");
-        assert_eq!(cas_ops, 1, "expected ATOMS.CAS OpAtomicCompareExchange");
+        assert!(
+            uless_ops >= 5,
+            "expected OOB OpULessThan guards on STL/LDL/STS/LDS/ATOMS"
+        );
+        assert!(
+            sel_merges >= 5,
+            "expected OpSelectionMerge guards (no destructive UMin clamp)"
+        );
         assert_eq!(ctrl_bars, 1, "expected BAR OpControlBarrier");
         assert_eq!(
             mem_bars, 2,

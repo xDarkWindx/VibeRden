@@ -89,6 +89,10 @@ pub(super) struct LowerCtx<'a> {
 impl<'a> LowerCtx<'a> {
     fn new(header: &'a MaxwellHeader, ir_visit_budget: u32, device_caps: DeviceCaps) -> Self {
         let mut program = IrProgram::new(header.stage);
+        if header.local_memory_size > 0 {
+            program.resources.local_mem_words = u32::try_from(header.local_memory_size.div_ceil(4))
+                .unwrap_or(crate::ir::MAX_LOCAL_MEM_WORDS);
+        }
         let entry = program.new_block();
         let zero_u32 = program.emit(entry, Some(IrType::U32), Inst::ConstU32(0));
         let false_u1 = program.emit(entry, Some(IrType::U1), Inst::ConstBool(false));
@@ -119,6 +123,10 @@ impl<'a> LowerCtx<'a> {
         device_caps: DeviceCaps,
     ) -> Self {
         let mut program = IrProgram::new(header.stage);
+        if header.local_memory_size > 0 {
+            program.resources.local_mem_words = u32::try_from(header.local_memory_size.div_ceil(4))
+                .unwrap_or(crate::ir::MAX_LOCAL_MEM_WORDS);
+        }
         let entry = program.new_block();
         Self {
             header,
@@ -847,6 +855,12 @@ pub fn lower_maxwell(
         ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
     ) {
         return Err(ShaderError::UnsupportedStage(header.stage));
+    }
+    if header.local_memory_size.div_ceil(4) > u64::from(crate::ir::MAX_LOCAL_MEM_WORDS) {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "SPH local_memory_size exceeds MAX_LOCAL_MEM_WORDS",
+        });
     }
 
     let words = decode_bundles(code)?;

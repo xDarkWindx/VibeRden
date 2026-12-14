@@ -665,11 +665,30 @@ pub const HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS: &[ServiceCmdMeta] = &[Servi
 
 /// Maximum active vibration device handles tracked per `IActiveVibrationDeviceList` (`100`).
 pub const MAX_ACTIVE_VIBRATION_DEVICES: usize = 100;
+/// Maximum entries accepted by `IHidServer::SetSupportedNpadIdType` (`MaxSupportedNpadIdTypes = 10`).
+pub const HID_MAX_SUPPORTED_NPAD_ID_TYPES: usize = 10;
+/// Default Horizon OS supported `NpadIdType` list (`Player1..Player8`, `Other`, `Handheld`).
+pub const HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES: [u32; HID_MAX_SUPPORTED_NPAD_ID_TYPES] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 0x10, 0x20];
 /// Horizon OS HID `ResultVibrationArraySizeMismatch` (`module = 202, desc = 123`).
 pub const HID_VIBRATION_ARRAY_SIZE_MISMATCH: ResultCode = match ResultCode::from_parts(202, 123) {
     Some(rc) => rc,
     None => ResultCode::KERNEL_INVALID_ARGUMENT,
 };
+/// Horizon OS HID `ResultInvalidNpadId` (`module = 202, desc = 709`).
+pub const HID_INVALID_NPAD_ID: ResultCode = match ResultCode::from_parts(202, 709) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+/// Horizon OS HID `ResultInvalidArraySize` (`module = 202, desc = 715`).
+pub const HID_INVALID_ARRAY_SIZE: ResultCode = match ResultCode::from_parts(202, 715) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+
+const fn is_valid_npad_id_type(npad_id: u32) -> bool {
+    matches!(npad_id, 0..=7 | 0x10 | 0x20)
+}
 
 /// Horizon OS `nn::hid::VibrationValue` (`16` bytes: low/high band amplitude and frequency).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -733,6 +752,9 @@ pub struct HidServer {
     vibration_permitted: bool,
     vibration_values: BTreeMap<u32, VibrationValue>,
     supported_npad_style_set: u32,
+    supported_npad_id_types: [u32; HID_MAX_SUPPORTED_NPAD_ID_TYPES],
+    supported_npad_id_count: usize,
+    npad_revision: u32,
     npad_joy_hold_type: u64,
     handheld_activation_mode: u64,
     active_devices_mask: u8,
@@ -753,11 +775,41 @@ impl HidServer {
             vibration_permitted: true,
             vibration_values: BTreeMap::new(),
             supported_npad_style_set: 0x07, // Fullkey | Handheld | JoyDual
-            npad_joy_hold_type: 0,          // Vertical
-            handheld_activation_mode: 0,    // Dual
+            supported_npad_id_types: HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES,
+            supported_npad_id_count: HID_MAX_SUPPORTED_NPAD_ID_TYPES,
+            npad_revision: 0,
+            npad_joy_hold_type: 0,       // Vertical
+            handheld_activation_mode: 0, // Dual
             active_devices_mask: 0,
             npad_style_update_event: None,
         }
+    }
+
+    /// Returns the currently configured `NpadStyleSet` bitmask (`SetSupportedNpadStyleSet`).
+    #[must_use]
+    pub const fn supported_npad_style_set(&self) -> u32 {
+        self.supported_npad_style_set
+    }
+
+    /// Returns the currently configured supported `NpadIdType` slice (`SetSupportedNpadIdType`).
+    #[must_use]
+    pub fn supported_npad_id_types(&self) -> &[u32] {
+        self.supported_npad_id_types
+            .get(..self.supported_npad_id_count)
+            .unwrap_or(&[])
+    }
+
+    /// Returns the active `NpadRevision` (`ActivateNpad` resets to `0`; `ActivateNpadWithRevision`
+    /// stores the guest-supplied revision).
+    #[must_use]
+    pub const fn npad_revision(&self) -> u32 {
+        self.npad_revision
+    }
+
+    /// Returns `true` if Npad has been activated on this `IHidServer` session.
+    #[must_use]
+    pub const fn is_npad_active(&self) -> bool {
+        (self.active_devices_mask & 0x08) != 0
     }
 
     /// Computes the Horizon OS `LedPattern` (`hid_server.cpp:743-771`) for `npad_id`.
@@ -812,7 +864,12 @@ impl HidServer {
                 self.active_devices_mask |= 0x04;
                 Some(IpcResponse::ok())
             }
-            102 | 103 | 109 | 122 | 123 | 124 => {
+            103 => {
+                self.npad_revision = 0;
+                self.active_devices_mask |= 0x08;
+                Some(IpcResponse::ok())
+            }
+            122..=124 => {
                 self.active_devices_mask |= 0x08;
                 Some(IpcResponse::ok())
             }
@@ -822,6 +879,44 @@ impl HidServer {
             }
             _ => None,
         }
+    }
+
+    fn apply_supported_npad_id_types(
+        &mut self,
+        raw_in: &[u8],
+        list_bytes: &[u8],
+    ) -> Result<(), ResultCode> {
+        if raw_in.len() < 8 {
+            return Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        let (chunks, rem) = list_bytes.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        if chunks.len() > HID_MAX_SUPPORTED_NPAD_ID_TYPES {
+            return Err(HID_INVALID_ARRAY_SIZE);
+        }
+        let mut staged = [0_u32; HID_MAX_SUPPORTED_NPAD_ID_TYPES];
+        for (dst, chunk) in staged.iter_mut().zip(chunks.iter()) {
+            let npad_id = u32::from_le_bytes(*chunk);
+            if !is_valid_npad_id_type(npad_id) {
+                return Err(HID_INVALID_NPAD_ID);
+            }
+            *dst = npad_id;
+        }
+        self.supported_npad_id_types = staged;
+        self.supported_npad_id_count = chunks.len();
+        self.active_devices_mask |= 0x08;
+        Ok(())
+    }
+
+    fn apply_activate_npad_with_revision(&mut self, raw_in: &[u8]) -> Result<(), ResultCode> {
+        let Some(revision) = read_u32_le(raw_in, 0) else {
+            return Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        self.npad_revision = revision;
+        self.active_devices_mask |= 0x08;
+        Ok(())
     }
 
     fn handle_npad_config(
@@ -838,9 +933,28 @@ impl HidServer {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 self.supported_npad_style_set = style_set;
+                if let Some(ev) = self.npad_style_update_event {
+                    let _ = ctx.signal_event(ev);
+                }
                 IpcResponse::ok()
             }
             101 => IpcResponse::ok_raw(self.supported_npad_style_set.to_le_bytes().to_vec()),
+            102 => {
+                let list_bytes = req
+                    .buffers_x
+                    .first()
+                    .or_else(|| req.buffers_a.first())
+                    .map_or(&[][..], Vec::as_slice);
+                match self.apply_supported_npad_id_types(req.raw_in, list_bytes) {
+                    Ok(()) => {
+                        if let Some(ev) = self.npad_style_update_event {
+                            let _ = ctx.signal_event(ev);
+                        }
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
             106 => self.handle_acquire_npad_style_update_event(ctx),
             108 => {
                 let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
@@ -848,6 +962,10 @@ impl HidServer {
                 };
                 IpcResponse::ok_raw(Self::player_led_pattern(npad_id).to_le_bytes().to_vec())
             }
+            109 => match self.apply_activate_npad_with_revision(req.raw_in) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
             120 => {
                 let Some(hold_type) = read_u64_le(req.raw_in, 8) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2566,6 +2684,250 @@ mod tests {
             .result,
             ResultCode::KERNEL_INVALID_ENUM_VALUE
         );
+        router.reclaim_session(&mut kernel, hid_sess);
+    }
+
+    #[test]
+    fn hid_stateful_npad_direct_validation_and_getters() {
+        let mut srv = HidServer::new();
+        assert_eq!(srv.supported_npad_style_set(), 0x07);
+        assert_eq!(
+            srv.supported_npad_id_types(),
+            &HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES
+        );
+        assert_eq!(srv.npad_revision(), 0);
+        assert!(!srv.is_npad_active());
+
+        assert_eq!(
+            srv.apply_supported_npad_id_types(&[0_u8; 7], &[]),
+            Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
+        );
+        assert_eq!(
+            srv.apply_supported_npad_id_types(&[0_u8; 8], &[0, 0, 0]),
+            Err(ResultCode::KERNEL_INVALID_ARGUMENT)
+        );
+        let eleven_ids: Vec<u8> = [0_u32; 11].iter().flat_map(|id| id.to_le_bytes()).collect();
+        assert_eq!(
+            srv.apply_supported_npad_id_types(&[0_u8; 8], &eleven_ids),
+            Err(HID_INVALID_ARRAY_SIZE)
+        );
+        let invalid_ids: Vec<u8> = [0_u32, 8].iter().flat_map(|id| id.to_le_bytes()).collect();
+        assert_eq!(
+            srv.apply_supported_npad_id_types(&[0_u8; 8], &invalid_ids),
+            Err(HID_INVALID_NPAD_ID)
+        );
+        // State remained untouched on atomic rejection.
+        assert_eq!(
+            srv.supported_npad_id_types(),
+            &HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES
+        );
+        assert!(!srv.is_npad_active());
+
+        let valid_ids: Vec<u8> = [0_u32, 0x10, 0x20]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        assert_eq!(
+            srv.apply_supported_npad_id_types(&[0_u8; 8], &valid_ids),
+            Ok(())
+        );
+        assert_eq!(srv.supported_npad_id_types(), &[0, 0x10, 0x20]);
+        assert!(srv.is_npad_active());
+
+        assert_eq!(
+            srv.apply_activate_npad_with_revision(&[0_u8; 3]),
+            Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
+        );
+        assert_eq!(
+            srv.apply_activate_npad_with_revision(&3_u32.to_le_bytes()),
+            Ok(())
+        );
+        assert_eq!(srv.npad_revision(), 3);
+        assert_eq!(
+            srv.handle_activation_cmd(103).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(srv.npad_revision(), 0);
+    }
+
+    fn spawn_running_thread(
+        kernel: &mut crate::svc::KernelState,
+        dummy_caller: viberden_types::KernelObjectHandle,
+    ) -> viberden_types::KernelObjectHandle {
+        use crate::svc::{SvcPayload, SvcRequest};
+        let create_resp = kernel.dispatch_svc(
+            dummy_caller,
+            SvcRequest::CreateThread(crate::scheduler::ThreadCreateParams {
+                entry: viberden_types::GuestVAddr::new(0x8000_0000),
+                arg: 0,
+                stack_top: viberden_types::GuestVAddr::new(0x8001_0000),
+                tls_addr: viberden_types::GuestVAddr::new(0x1000_0000),
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0xF,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(thread_gh) = create_resp.payload else {
+            panic!("expected thread handle");
+        };
+        let caller = kernel
+            .handle_table()
+            .resolve_without_pseudo(thread_gh.raw())
+            .unwrap();
+        assert_eq!(
+            kernel
+                .dispatch_svc(
+                    caller,
+                    SvcRequest::StartThread {
+                        handle: thread_gh.raw()
+                    },
+                    None
+                )
+                .result,
+            ResultCode::SUCCESS
+        );
+        caller
+    }
+
+    #[test]
+    fn hid_stateful_npad_0x64_0x66_0x6d_cmif_events_and_zero_gaps() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorX};
+        use crate::services::test_harness::{BUF_A0_VA, BUF_X0_VA};
+        use crate::svc::SvcRequest;
+
+        let valid_ids: Vec<u8> = [0_u32, 0x10, 0x20]
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        let invalid_ids: Vec<u8> = [0_u32, 8].iter().flat_map(|id| id.to_le_bytes()).collect();
+        let (mut kernel, dummy_caller) = make_kernel(PlatformFacts::SWITCH1);
+        let caller = spawn_running_thread(&mut kernel, dummy_caller);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hid", || Box::new(HidServer::new()))
+            .unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        let f106 = build_cmif_req(true, &[], &[], &[], &[], &[], 106, &[0u8; 16]);
+        let ev_h =
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f106).copy_handles[0];
+        let poll_ev = |k: &mut crate::svc::KernelState| {
+            k.dispatch_svc(
+                caller,
+                SvcRequest::WaitSynchronization {
+                    handles: vec![ev_h],
+                    timeout_ns: 0,
+                },
+                None,
+            )
+            .result
+        };
+        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
+
+        // 0x64 SetSupportedNpadStyleSet signals event and updates 101 query.
+        let f100 = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x23_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f100).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
+        let _ = kernel.dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev_h }, None);
+        let f101 = build_cmif_req(true, &[], &[], &[], &[], &[], 101, &[0u8; 8]);
+        let style_q = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f101);
+        assert_eq!(
+            u32::from_le_bytes(style_q.raw_out[..4].try_into().unwrap()),
+            0x23
+        );
+
+        // 0x66 SetSupportedNpadIdType via Buffer X signals event; Buffer A invalid ID rejects cleanly.
+        mem.write_raw(BUF_X0_VA, &valid_ids);
+        let x_valid = BufferDescriptorX {
+            counter: 0,
+            size: u16::try_from(valid_ids.len()).unwrap(),
+            address: BUF_X0_VA,
+        };
+        let f102_x = build_cmif_req(true, &[], &[x_valid], &[], &[], &[], 102, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f102_x
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(poll_ev(&mut kernel), ResultCode::SUCCESS);
+        let _ = kernel.dispatch_svc(caller, SvcRequest::ResetSignal { handle: ev_h }, None);
+
+        mem.write_raw(BUF_A0_VA, &invalid_ids);
+        let a_invalid = BufferDescriptorABW {
+            size: u64::try_from(invalid_ids.len()).unwrap(),
+            address: BUF_A0_VA,
+            flags: 0,
+        };
+        let f102_a = build_cmif_req(true, &[], &[], &[a_invalid], &[], &[], 102, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f102_a
+            )
+            .result,
+            HID_INVALID_NPAD_ID
+        );
+        assert_eq!(poll_ev(&mut kernel), ResultCode::KERNEL_TIMED_OUT);
+        let f102_empty = build_unpadded_empty_cmif(102);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f102_empty
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+
+        // 0x6d ActivateNpadWithRevision + 0x67 ActivateNpad.
+        let f109_empty = build_unpadded_empty_cmif(109);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f109_empty
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        let mut rev_raw = [0_u8; 16];
+        rev_raw[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        let f109 = build_cmif_req(true, &[], &[], &[], &[], &[], 109, &rev_raw);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f109).result,
+            ResultCode::SUCCESS
+        );
+        let f103 = build_cmif_req(true, &[], &[], &[], &[], &[], 103, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f103).result,
+            ResultCode::SUCCESS
+        );
+
+        assert_eq!(router.gaps().ranked_entries().len(), 0);
+        let _ = kernel.dispatch_svc(caller, SvcRequest::CloseHandle { handle: ev_h }, None);
         router.reclaim_session(&mut kernel, hid_sess);
     }
 }

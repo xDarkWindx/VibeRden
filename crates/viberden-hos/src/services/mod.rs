@@ -78,14 +78,15 @@ pub use fsp_srv::{
 };
 pub use hid::{
     ActiveVibrationDeviceList, AppletResource, HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
+    HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES, HID_INVALID_ARRAY_SIZE, HID_INVALID_NPAD_ID,
     HID_KEYBOARD_ATOMIC_STORAGE_SIZE, HID_KEYBOARD_LIFO_SIZE, HID_KEYBOARD_SHM_OFFSET,
-    HID_LIFO_TOTAL_BUFFER_COUNT, HID_NPAD_ATOMIC_STORAGE_SIZE, HID_NPAD_ENTRY_COUNT,
-    HID_NPAD_ENTRY_STRIDE, HID_NPAD_FIRST_LIFO_OFFSET, HID_NPAD_GENERIC_LIFO_COUNT,
-    HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_HANDHELD_ENTRY_IDX, HID_NPAD_PLAYER1_ENTRY_IDX,
-    HID_NPAD_SHM_OFFSET, HID_NPAD_STICK_AXIS_MAX, HID_NPAD_STICK_DIGITAL_THRESHOLD,
-    HID_SHARED_MEMORY_SIZE, HidInputSample, HidKeyboardSample, HidServer,
-    MAX_ACTIVE_VIBRATION_DEVICES, encode_hid_shared_memory, init_hid_shared_memory, npad_button,
-    push_hid_keyboard_sample, push_hid_npad_sample,
+    HID_LIFO_TOTAL_BUFFER_COUNT, HID_MAX_SUPPORTED_NPAD_ID_TYPES, HID_NPAD_ATOMIC_STORAGE_SIZE,
+    HID_NPAD_ENTRY_COUNT, HID_NPAD_ENTRY_STRIDE, HID_NPAD_FIRST_LIFO_OFFSET,
+    HID_NPAD_GENERIC_LIFO_COUNT, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_HANDHELD_ENTRY_IDX,
+    HID_NPAD_PLAYER1_ENTRY_IDX, HID_NPAD_SHM_OFFSET, HID_NPAD_STICK_AXIS_MAX,
+    HID_NPAD_STICK_DIGITAL_THRESHOLD, HID_SHARED_MEMORY_SIZE, HidInputSample, HidKeyboardSample,
+    HidServer, MAX_ACTIVE_VIBRATION_DEVICES, encode_hid_shared_memory, init_hid_shared_memory,
+    npad_button, push_hid_keyboard_sample, push_hid_npad_sample,
 };
 pub use lm::{
     LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
@@ -305,19 +306,14 @@ impl ServiceSet {
     /// audio instant-release counters owned by this session.
     #[must_use]
     pub fn diagnostics_snapshot(&self) -> ServiceDiagnostics {
-        let (bsd_offline_rejections, bsd_infinite_timeout_immediate_returns) = self
-            .bsd_state
-            .lock()
-            .map_or((0, 0), |g| {
+        let (bsd_offline_rejections, bsd_infinite_timeout_immediate_returns) =
+            self.bsd_state.lock().map_or((0, 0), |g| {
                 (
                     g.offline_rejections(),
                     g.infinite_timeout_immediate_returns(),
                 )
             });
-        let nifm_offline_rejections = self
-            .nifm_state
-            .lock()
-            .map_or(0, |g| g.offline_rejections());
+        let nifm_offline_rejections = self.nifm_state.lock().map_or(0, |g| g.offline_rejections());
         let friend_offline_rejections = self
             .friend_state
             .lock()
@@ -1396,131 +1392,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn service_set_diagnostics_snapshot_aggregates_bsd_nifm_friend_and_audio_counters() {
+    fn trigger_audout_instant_release(
+        router: &mut IpcRouter,
+        kernel: &mut crate::svc::KernelState,
+        caller: viberden_types::KernelObjectHandle,
+        mem: &mut MockGuestMem,
+    ) {
         use crate::ipc::wire::BufferDescriptorABW;
-        use crate::services::test_harness::{
-            BUF_A0_VA, BUF_B0_VA, resolve_move_session,
-        };
+        use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, resolve_move_session};
 
-        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
-        let mut router = IpcRouter::new().unwrap();
-        let set = register_default_services(router.registry_mut()).unwrap();
-        let mut mem = MockGuestMem::new();
-
-        assert_eq!(set.diagnostics_snapshot(), ServiceDiagnostics::default());
-        assert_eq!(
-            set.diagnostics_snapshot()
-                .total_offline_network_rejections(),
-            0
-        );
-
-        // 1. Trigger bsd offline rejection (Connect) + infinite-timeout Select.
-        let (_g, bsd_sess) = open_direct_session(&mut kernel, &mut router, "bsd:u");
-        let mut sock_in = Vec::new();
-        sock_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
-        sock_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
-        sock_in.extend_from_slice(&0_u32.to_le_bytes());
-        let sock_resp = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            bsd_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &sock_in),
-        );
-        let fd = i32::from_le_bytes(sock_resp.raw_out[..4].try_into().unwrap());
-        let _ = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            bsd_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 14, &fd.to_le_bytes()),
-        );
-        let mut sel_inf = vec![0_u8; 25];
-        sel_inf[0..4].copy_from_slice(&1_i32.to_le_bytes());
-        sel_inf[24] = 1;
-        let _ = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            bsd_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &sel_inf),
-        );
-
-        // 2. Trigger nifm offline rejections (GetCurrentIpAddress + IRequest::GetResult).
-        let (_g, nifm_root) = open_direct_session(&mut kernel, &mut router, "nifm:u");
-        let gen_resp = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            nifm_root,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
-        );
-        let gen_sess = resolve_move_session(&kernel, gen_resp.move_handles[0]);
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                gen_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 12, &[]),
-            )
-            .result,
-            NIFM_NO_INTERNET_CONNECTION
-        );
-        let req_obj = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            gen_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
-        );
-        let req_sess = resolve_move_session(&kernel, req_obj.move_handles[0]);
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                req_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
-            )
-            .result,
-            NIFM_NO_INTERNET_CONNECTION
-        );
-
-        // 3. Trigger friend offline rejection (INotificationService::Pop).
-        let (_g, friend_root) = open_direct_session(&mut kernel, &mut router, "friend:u");
-        let notif = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            friend_root,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1_u8; 16]),
-        );
-        let notif_sess = resolve_move_session(&kernel, notif.move_handles[0]);
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                notif_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
-            )
-            .result,
-            FRIEND_NOTIFICATION_QUEUE_EMPTY
-        );
-
-        // 4. Trigger audout instant release.
-        let (_g, aud_mgr) = open_direct_session(&mut kernel, &mut router, "audout:u");
+        let (_g, aud_mgr) = open_direct_session(kernel, router, "audout:u");
         let mut open_raw = Vec::new();
         open_raw.extend_from_slice(&48_000_u32.to_le_bytes());
         open_raw.extend_from_slice(&2_u16.to_le_bytes());
@@ -1530,25 +1411,12 @@ mod tests {
             size: AUDIO_DEVICE_NAME_SIZE as u64,
             flags: 0,
         };
-        let aud_open = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            aud_mgr,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[b_name], &[], 1, &open_raw),
-        );
-        let aud_sess = resolve_move_session(&kernel, aud_open.move_handles[0]);
+        let f_open = build_cmif_req(false, &[], &[], &[], &[b_name], &[], 1, &open_raw);
+        let aud_open = send_cmif(router, kernel, caller, aud_mgr, mem, &f_open);
+        let aud_sess = resolve_move_session(kernel, aud_open.move_handles[0]);
+        let f_start = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
         assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                aud_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
-            )
-            .result,
+            send_cmif(router, kernel, caller, aud_sess, mem, &f_start).result,
             ResultCode::SUCCESS
         );
         let mut desc = vec![0_u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
@@ -1559,27 +1427,135 @@ mod tests {
             size: desc.len() as u64,
             flags: 0,
         };
+        let f_app = build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_desc],
+            &[],
+            &[],
+            3,
+            &0x1234_u64.to_le_bytes(),
+        );
+        assert_eq!(
+            send_cmif(router, kernel, caller, aud_sess, mem, &f_app).result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn service_set_diagnostics_snapshot_aggregates_bsd_nifm_friend_and_audio_counters() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = register_default_services(router.registry_mut()).unwrap();
+        let mut mem = MockGuestMem::new();
+        assert_eq!(set.diagnostics_snapshot(), ServiceDiagnostics::default());
+        assert_eq!(
+            set.diagnostics_snapshot()
+                .total_offline_network_rejections(),
+            0
+        );
+
+        let (_g, bsd_sess) = open_direct_session(&mut kernel, &mut router, "bsd:u");
+        let (_g, nifm_root) = open_direct_session(&mut kernel, &mut router, "nifm:u");
+        let (_g, friend_root) = open_direct_session(&mut kernel, &mut router, "friend:u");
+
+        // 1. Trigger bsd offline rejection (Connect) + infinite-timeout Select.
+        let mut sock_in = Vec::new();
+        sock_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        sock_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        sock_in.extend_from_slice(&0_u32.to_le_bytes());
+        let f_sock = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &sock_in);
+        let fd = i32::from_le_bytes(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                bsd_sess,
+                &mut mem,
+                &f_sock,
+            )
+            .raw_out[..4]
+                .try_into()
+                .unwrap(),
+        );
+        let f_conn = build_cmif_req(false, &[], &[], &[], &[], &[], 14, &fd.to_le_bytes());
+        let _ = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            bsd_sess,
+            &mut mem,
+            &f_conn,
+        );
+        let mut sel_inf = vec![0_u8; 25];
+        sel_inf[0..4].copy_from_slice(&1_i32.to_le_bytes());
+        sel_inf[24] = 1;
+        let f_sel = build_cmif_req(false, &[], &[], &[], &[], &[], 5, &sel_inf);
+        let _ = send_cmif(&mut router, &mut kernel, caller, bsd_sess, &mut mem, &f_sel);
+
+        // 2. Trigger nifm offline rejections (GetCurrentIpAddress + IRequest::GetResult).
+        let f_gen = build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]);
+        let gen_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            nifm_root,
+            &mut mem,
+            &f_gen,
+        );
+        let gen_sess = resolve_move_session(&kernel, gen_resp.move_handles[0]);
+        let f_ip = build_cmif_req(false, &[], &[], &[], &[], &[], 12, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, gen_sess, &mut mem, &f_ip).result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+        let f_req = build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]);
+        let req_obj = send_cmif(&mut router, &mut kernel, caller, gen_sess, &mut mem, &f_req);
+        let req_sess = resolve_move_session(&kernel, req_obj.move_handles[0]);
+        let f_get_result = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
         assert_eq!(
             send_cmif(
                 &mut router,
                 &mut kernel,
                 caller,
-                aud_sess,
+                req_sess,
                 &mut mem,
-                &build_cmif_req(
-                    false,
-                    &[],
-                    &[],
-                    &[a_desc],
-                    &[],
-                    &[],
-                    3,
-                    &0x1234_u64.to_le_bytes(),
-                ),
+                &f_get_result
             )
             .result,
-            ResultCode::SUCCESS
+            NIFM_NO_INTERNET_CONNECTION
         );
+
+        // 3. Trigger friend offline rejection (INotificationService::Pop).
+        let f_notif = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1_u8; 16]);
+        let notif = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            friend_root,
+            &mut mem,
+            &f_notif,
+        );
+        let notif_sess = resolve_move_session(&kernel, notif.move_handles[0]);
+        let f_pop = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &f_pop
+            )
+            .result,
+            FRIEND_NOTIFICATION_QUEUE_EMPTY
+        );
+
+        // 4. Trigger audout instant release.
+        trigger_audout_instant_release(&mut router, &mut kernel, caller, &mut mem);
 
         let snap = set.diagnostics_snapshot();
         assert_eq!(

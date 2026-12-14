@@ -446,6 +446,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "nsd:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "nvdrv",
         status: ServiceSupportStatus::Implemented,
     },
@@ -478,12 +482,20 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "sfdnsres",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "sm:",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "spsm",
         status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "ssl",
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "time:a",
@@ -792,6 +804,12 @@ mod tests {
         assert_eq!(service_status("hid"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("aoc:u"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("pl:u"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("nsd:u"), ServiceSupportStatus::Implemented);
+        assert_eq!(
+            service_status("sfdnsres"),
+            ServiceSupportStatus::Implemented
+        );
+        assert_eq!(service_status("ssl"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("csrng"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("apm"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("sm:"), ServiceSupportStatus::Implemented);

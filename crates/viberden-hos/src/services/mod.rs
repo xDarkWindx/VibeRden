@@ -14,12 +14,15 @@ pub mod fsp_srv;
 pub mod hid;
 pub mod lm;
 pub mod nifm;
+pub mod nsd;
 pub mod nvdrv;
 pub mod pctl;
 pub mod pl;
 pub mod romfs;
 pub mod sd_fs;
 pub mod set;
+pub mod sfdnsres;
+pub mod ssl;
 pub mod stubs;
 pub mod time;
 pub mod vi;
@@ -99,6 +102,10 @@ pub use nifm::{
     NIFM_REQUEST_COMMANDS, NIFM_STATIC_COMMANDS, NifmGeneralService, NifmRequest, NifmRequestState,
     NifmState, NifmStaticService,
 };
+pub use nsd::{
+    NSD_DEFAULT_ENVIRONMENT_ID, NSD_FQDN_MAX_LEN, NSD_MANAGER_COMMANDS, NSD_RESULT_OFFLINE,
+    NSD_RESULT_OVERFLOW, NSD_SERVER_ENV_LP, NsdManager, NsdState,
+};
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
     NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
@@ -122,6 +129,14 @@ pub use set::{
     FirmwareVersion, LANG_EN_US, PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE,
     SET_INVALID_LANGUAGE, SettingsServer, SystemRegionCode, SystemSettingsServer,
     SystemSettingsState,
+};
+pub use sfdnsres::{
+    SFDNSRES_COMMANDS, SFDNSRES_EAI_AGAIN, SFDNSRES_NETDB_TRY_AGAIN, SfdnsresService,
+    SfdnsresState, gai_error_message,
+};
+pub use ssl::{
+    SSL_CONNECTION_COMMANDS, SSL_CONTEXT_COMMANDS, SSL_RESULT_INVALID_SOCKET, SSL_RESULT_NO_SOCKET,
+    SSL_SERVICE_COMMANDS, SslConnection, SslContext, SslService, SslState,
 };
 pub use stubs::{
     APM_SYS_COMMANDS, ApmManager, ApmSession, ApmState, ApmSysManager, DECLARED_SERVICES,
@@ -163,18 +178,27 @@ pub struct ServiceDiagnostics {
     pub nifm_offline_rejections: u64,
     /// Offline `friend` rejections (`FRIEND_NOTIFICATION_QUEUE_EMPTY` on `INotificationService::Pop`).
     pub friend_offline_rejections: u64,
+    /// Offline `sfdnsres` DNS resolution rejections (`EAI_AGAIN` / `NetDbError::TryAgain`).
+    pub sfdnsres_offline_rejections: u64,
+    /// Offline `nsd:u` NAS query rejections (`NSD_RESULT_OFFLINE`).
+    pub nsd_offline_rejections: u64,
+    /// Offline `ssl` socket/handshake/I/O rejections (`SSL_RESULT_NO_SOCKET` / `SSL_RESULT_INVALID_SOCKET`).
+    pub ssl_offline_rejections: u64,
     /// `IAudioOut` buffers released immediately without real-time PCM consumption pacing.
     pub audout_instant_releases: u64,
 }
 
 impl ServiceDiagnostics {
     /// Returns the total number of deterministic offline network rejections across `bsd`, `nifm`,
-    /// and `friend`.
+    /// `friend`, `sfdnsres`, `nsd:u`, and `ssl`.
     #[must_use]
     pub const fn total_offline_network_rejections(&self) -> u64 {
         self.bsd_offline_rejections
             .saturating_add(self.nifm_offline_rejections)
             .saturating_add(self.friend_offline_rejections)
+            .saturating_add(self.sfdnsres_offline_rejections)
+            .saturating_add(self.nsd_offline_rejections)
+            .saturating_add(self.ssl_offline_rejections)
     }
 }
 
@@ -199,6 +223,9 @@ pub struct ServiceSet {
     lm_state: Arc<Mutex<LmState>>,
     nifm_state: Arc<Mutex<NifmState>>,
     friend_state: Arc<Mutex<FriendState>>,
+    sfdnsres_state: Arc<Mutex<SfdnsresState>>,
+    nsd_state: Arc<Mutex<NsdState>>,
+    ssl_state: Arc<Mutex<SslState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     pl_state: Arc<Mutex<PlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
@@ -240,6 +267,9 @@ impl ServiceSet {
             lm_state: Arc::new(Mutex::new(LmState::new())),
             nifm_state: Arc::new(Mutex::new(NifmState::new())),
             friend_state: Arc::new(Mutex::new(FriendState::new())),
+            sfdnsres_state: Arc::new(Mutex::new(SfdnsresState::new())),
+            nsd_state: Arc::new(Mutex::new(NsdState::new())),
+            ssl_state: Arc::new(Mutex::new(SslState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             pl_state: Arc::new(Mutex::new(PlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
@@ -312,6 +342,24 @@ impl ServiceSet {
         Arc::clone(&self.friend_state)
     }
 
+    /// Returns a shared handle to the per-session [`SfdnsresState`].
+    #[must_use]
+    pub fn sfdnsres_state(&self) -> Arc<Mutex<SfdnsresState>> {
+        Arc::clone(&self.sfdnsres_state)
+    }
+
+    /// Returns a shared handle to the per-session [`NsdState`].
+    #[must_use]
+    pub fn nsd_state(&self) -> Arc<Mutex<NsdState>> {
+        Arc::clone(&self.nsd_state)
+    }
+
+    /// Returns a shared handle to the per-session [`SslState`].
+    #[must_use]
+    pub fn ssl_state(&self) -> Arc<Mutex<SslState>> {
+        Arc::clone(&self.ssl_state)
+    }
+
     /// Returns a shared handle to the per-session [`HidSharedState`].
     #[must_use]
     pub fn hid_state(&self) -> Arc<HidSharedState> {
@@ -340,6 +388,12 @@ impl ServiceSet {
             .friend_state
             .lock()
             .map_or(0, |g| g.offline_rejections());
+        let sfdnsres_offline_rejections = self
+            .sfdnsres_state
+            .lock()
+            .map_or(0, |g| g.offline_rejections());
+        let nsd_offline_rejections = self.nsd_state.lock().map_or(0, |g| g.offline_rejections());
+        let ssl_offline_rejections = self.ssl_state.lock().map_or(0, |g| g.offline_rejections());
         let audout_instant_releases = self
             .audio_state
             .lock()
@@ -349,6 +403,9 @@ impl ServiceSet {
             bsd_infinite_timeout_immediate_returns,
             nifm_offline_rejections,
             friend_offline_rejections,
+            sfdnsres_offline_rejections,
+            nsd_offline_rejections,
+            ssl_offline_rejections,
             audout_instant_releases,
         }
     }
@@ -436,28 +493,7 @@ impl ServiceSet {
             Box::new(CsrngService::with_state(Arc::clone(&csrng_state)))
         })?;
 
-        for (name, is_user) in [("bsd:u", true), ("bsd:s", false)] {
-            let bsd_state = Arc::clone(&self.bsd_state);
-            registry.register(name, move || {
-                Box::new(BsdService::new(name, is_user, Arc::clone(&bsd_state)))
-            })?;
-        }
-
-        let lm_state = Arc::clone(&self.lm_state);
-        registry.register("lm", move || {
-            Box::new(LogManager::with_state(Arc::clone(&lm_state)))
-        })?;
-
-        for name in ["nifm:u", "nifm:s"] {
-            let nifm_state = Arc::clone(&self.nifm_state);
-            registry.register(name, move || {
-                Box::new(NifmStaticService::new(name, Arc::clone(&nifm_state)))
-            })?;
-        }
-        let friend_state = Arc::clone(&self.friend_state);
-        registry.register("friend:u", move || {
-            Box::new(FriendServiceCreator::with_state(Arc::clone(&friend_state)))
-        })?;
+        self.register_offline_network_services(registry)?;
 
         for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
             let pctl_state = Arc::clone(&self.pctl_state);
@@ -518,6 +554,45 @@ impl ServiceSet {
             )))
         })?;
 
+        Ok(())
+    }
+
+    fn register_offline_network_services(
+        &self,
+        registry: &mut ServiceRegistry,
+    ) -> Result<(), ResultCode> {
+        for (name, is_user) in [("bsd:u", true), ("bsd:s", false)] {
+            let bsd_state = Arc::clone(&self.bsd_state);
+            registry.register(name, move || {
+                Box::new(BsdService::new(name, is_user, Arc::clone(&bsd_state)))
+            })?;
+        }
+        let lm_state = Arc::clone(&self.lm_state);
+        registry.register("lm", move || {
+            Box::new(LogManager::with_state(Arc::clone(&lm_state)))
+        })?;
+        for name in ["nifm:u", "nifm:s"] {
+            let nifm_state = Arc::clone(&self.nifm_state);
+            registry.register(name, move || {
+                Box::new(NifmStaticService::new(name, Arc::clone(&nifm_state)))
+            })?;
+        }
+        let friend_state = Arc::clone(&self.friend_state);
+        registry.register("friend:u", move || {
+            Box::new(FriendServiceCreator::with_state(Arc::clone(&friend_state)))
+        })?;
+        let sfdnsres_state = Arc::clone(&self.sfdnsres_state);
+        registry.register("sfdnsres", move || {
+            Box::new(SfdnsresService::with_state(Arc::clone(&sfdnsres_state)))
+        })?;
+        let nsd_state = Arc::clone(&self.nsd_state);
+        registry.register("nsd:u", move || {
+            Box::new(NsdManager::with_state(Arc::clone(&nsd_state)))
+        })?;
+        let ssl_state = Arc::clone(&self.ssl_state);
+        registry.register("ssl", move || {
+            Box::new(SslService::with_state(Arc::clone(&ssl_state)))
+        })?;
         Ok(())
     }
 }
@@ -947,7 +1022,8 @@ mod tests {
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
-            "lm", "nifm:s", "nifm:u", "pctl", "pctl:a", "pctl:s", "pctl:r",
+            "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a", "pctl:s", "pctl:r", "sfdnsres",
+            "ssl",
         ];
         assert_eq!(
             reg.len(),
@@ -1599,6 +1675,9 @@ mod tests {
                 bsd_infinite_timeout_immediate_returns: 1,
                 nifm_offline_rejections: 2,
                 friend_offline_rejections: 1,
+                sfdnsres_offline_rejections: 0,
+                nsd_offline_rejections: 0,
+                ssl_offline_rejections: 0,
                 audout_instant_releases: 1,
             }
         );
@@ -1610,5 +1689,89 @@ mod tests {
             set.audio_state().lock().unwrap().audout_instant_releases(),
             1
         );
+    }
+
+    #[test]
+    fn service_diagnostics_tracks_sfdnsres_nsd_and_ssl_offline_rejections() {
+        use test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let set = register_default_services(router.registry_mut()).expect("register");
+        let mut mem = MockGuestMem::new();
+
+        // 1. sfdnsres: GetAddrInfoRequest (6) -> +1 sfdnsres_offline_rejections.
+        let (_g1, dns_sess) = open_direct_session(&mut kernel, &mut router, "sfdnsres");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dns_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[0_u8; 16]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // 2. nsd:u: GetNasApiFqdn (42) -> +1 nsd_offline_rejections.
+        let (_g2, nsd_sess) = open_direct_session(&mut kernel, &mut router, "nsd:u");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                nsd_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 42, &[]),
+            )
+            .result,
+            NSD_RESULT_OFFLINE
+        );
+
+        // 3. ssl: CreateContext -> CreateConnection -> DoHandshake (8) -> +1 ssl_offline_rejections.
+        let (_g3, ssl_sess) = open_direct_session(&mut kernel, &mut router, "ssl");
+        let ctx_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ssl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[0_u8; 16]),
+        );
+        let ctx_sess = resolve_move_session(&kernel, ctx_resp.move_handles[0]);
+        let conn_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ctx_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        let conn_sess = resolve_move_session(&kernel, conn_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                conn_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 8, &[]),
+            )
+            .result,
+            SSL_RESULT_NO_SOCKET
+        );
+
+        let snap = set.diagnostics_snapshot();
+        assert_eq!(snap.sfdnsres_offline_rejections, 1);
+        assert_eq!(snap.nsd_offline_rejections, 1);
+        assert_eq!(snap.ssl_offline_rejections, 1);
+        assert_eq!(snap.total_offline_network_rejections(), 3);
+        assert_eq!(set.sfdnsres_state().lock().unwrap().offline_rejections(), 1);
+        assert_eq!(set.nsd_state().lock().unwrap().offline_rejections(), 1);
+        assert_eq!(set.ssl_state().lock().unwrap().offline_rejections(), 1);
+        assert!(Arc::ptr_eq(&set.pl_state(), &set.pl_state()));
+        assert_eq!(set.pl_state().lock().unwrap().shared_memory_paddr(), None);
     }
 }

@@ -2368,11 +2368,14 @@ fn format_frame_stream_summary_line(diag: &FrameStreamDiagnostics) -> String {
 
 fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
     format!(
-        "service_diag: offline_net_rejects={} bsd_offline={} nifm_offline={} friend_offline={} bsd_inf_timeout_returns={} audout_instant_releases={}\n",
+        "service_diag: offline_net_rejects={} bsd_offline={} nifm_offline={} friend_offline={} sfdnsres_offline={} nsd_offline={} ssl_offline={} bsd_inf_timeout_returns={} audout_instant_releases={}\n",
         diag.total_offline_network_rejections(),
         diag.bsd_offline_rejections,
         diag.nifm_offline_rejections,
         diag.friend_offline_rejections,
+        diag.sfdnsres_offline_rejections,
+        diag.nsd_offline_rejections,
+        diag.ssl_offline_rejections,
         diag.bsd_infinite_timeout_immediate_returns,
         diag.audout_instant_releases
     )
@@ -15724,10 +15727,26 @@ mod tests {
                 );
             }
 
+            // 5. sfdnsres (1), nsd:u (2), ssl (3) offline rejections -> total 1+2+3+1+2+3 = 12.
+            let dns = open_svc(&mut booted.kernel, &mut booted.ipc, "sfdnsres");
+            let _ = dispatch_test_cmif(&mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, dns, 6, &[0_u8; 16], None, None);
+            let nsd = open_svc(&mut booted.kernel, &mut booted.ipc, "nsd:u");
+            for cmd in [30_u32, 42] {
+                let _ = dispatch_test_cmif(&mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, nsd, cmd, &[], None, None);
+            }
+            let ssl = open_svc(&mut booted.kernel, &mut booted.ipc, "ssl");
+            let (_, ctx_mv) = dispatch_test_cmif(&mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, ssl, 0, &[0_u8; 16], None, None);
+            let ssl_ctx = resolve_move(&booted.kernel, ctx_mv[0]);
+            let (_, conn_mv) = dispatch_test_cmif(&mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, ssl_ctx, 2, &[], None, None);
+            let ssl_conn = resolve_move(&booted.kernel, conn_mv[0]);
+            for cmd in [8_u32, 10, 11] {
+                let _ = dispatch_test_cmif(&mut booted.ipc, &mut booted.kernel, caller, &mut mem, tls_va, ssl_conn, cmd, &[], None, None);
+            }
+
             let snap = booted.service_set.diagnostics_snapshot();
             assert_eq!(
                 super::format_service_diag_summary_line(&snap),
-                "service_diag: offline_net_rejects=6 bsd_offline=1 nifm_offline=2 friend_offline=3 bsd_inf_timeout_returns=5 audout_instant_releases=4\n"
+                "service_diag: offline_net_rejects=12 bsd_offline=1 nifm_offline=2 friend_offline=3 sfdnsres_offline=1 nsd_offline=2 ssl_offline=3 bsd_inf_timeout_returns=5 audout_instant_releases=4\n"
             );
             Ok(())
         })
@@ -15765,7 +15784,7 @@ mod tests {
         .unwrap();
         assert!(
             text_out.text.contains(
-                "service_diag: offline_net_rejects=0 bsd_offline=0 nifm_offline=0 friend_offline=0 bsd_inf_timeout_returns=0 audout_instant_releases=0\n"
+                "service_diag: offline_net_rejects=0 bsd_offline=0 nifm_offline=0 friend_offline=0 sfdnsres_offline=0 nsd_offline=0 ssl_offline=0 bsd_inf_timeout_returns=0 audout_instant_releases=0\n"
             ),
             "text={}",
             text_out.text

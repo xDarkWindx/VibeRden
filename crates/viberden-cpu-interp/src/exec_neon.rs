@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use viberden_types::addr::GuestVAddr;
-use viberden_types::cpu::{u128_from_le_u64_pair, u128_to_le_u64_pair};
+use viberden_types::cpu::{Fpsr, u128_from_le_u64_pair, u128_to_le_u64_pair};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
@@ -35,6 +35,15 @@ impl ElemSize {
             Self::H => 2,
             Self::S => 4,
             Self::D => 8,
+        }
+    }
+
+    const fn bits(self) -> u32 {
+        match self {
+            Self::B => 8,
+            Self::H => 16,
+            Self::S => 32,
+            Self::D => 64,
         }
     }
 
@@ -220,6 +229,25 @@ pub(crate) enum NeonInst {
         is_q: bool,
         esize: ElemSize,
         op: PairwiseOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    SatAddSub {
+        is_q: bool,
+        esize: ElemSize,
+        signed: bool,
+        is_sub: bool,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    VarShift {
+        is_q: bool,
+        esize: ElemSize,
+        signed: bool,
+        round: bool,
+        sat: bool,
         rd: u8,
         rn: u8,
         rm: u8,
@@ -703,6 +731,37 @@ const fn decode_three_same(op: u32) -> DecodeOutcome {
         }));
     }
 
+    if opcode == 0b00001 || opcode == 0b00101 {
+        if size == 3 && !is_q {
+            return DecodeOutcome::Undefined;
+        }
+        return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::SatAddSub {
+            is_q,
+            esize: ElemSize::from_bits(size),
+            signed: !u,
+            is_sub: opcode == 0b00101,
+            rd,
+            rn,
+            rm,
+        }));
+    }
+
+    if matches!(opcode, 0b01000..=0b01011) {
+        if size == 3 && !is_q {
+            return DecodeOutcome::Undefined;
+        }
+        return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::VarShift {
+            is_q,
+            esize: ElemSize::from_bits(size),
+            signed: !u,
+            round: (opcode & 0b00010) != 0,
+            sat: (opcode & 0b00001) != 0,
+            rd,
+            rn,
+            rm,
+        }));
+    }
+
     let sz_hi = (size >> 1) & 1;
     let is_f64 = (size & 1) != 0;
     let fp_op = match (u, sz_hi, opcode) {
@@ -815,6 +874,25 @@ pub(crate) fn execute(core: &mut InterpA64, pc: GuestVAddr, inst: NeonInst) -> E
             rn,
             rm,
         } => execute_pairwise(core, is_q, esize, op, rd, rn, rm),
+        NeonInst::SatAddSub {
+            is_q,
+            esize,
+            signed,
+            is_sub,
+            rd,
+            rn,
+            rm,
+        } => execute_sat_add_sub(core, is_q, esize, signed, is_sub, rd, rn, rm),
+        NeonInst::VarShift {
+            is_q,
+            esize,
+            signed,
+            round,
+            sat,
+            rd,
+            rn,
+            rm,
+        } => execute_var_shift(core, is_q, esize, (signed, round, sat), (rd, rn, rm)),
         NeonInst::VecFp {
             is_q,
             is_f64,
@@ -1110,6 +1188,190 @@ fn execute_pairwise(
             half.wrapping_add(i),
             eval_pairwise_lane(hi_a, hi_b, esize, op),
         );
+    }
+    core.write_simd(rd, out);
+}
+
+const fn low_u64_u128(val: u128) -> u64 {
+    u128_to_le_u64_pair(val)[0]
+}
+
+fn sat_add_sub_lane(
+    lhs: u64,
+    rhs: u64,
+    esize: ElemSize,
+    signed: bool,
+    is_sub: bool,
+) -> (u64, bool) {
+    let width = esize.bits();
+    if signed {
+        let half = 1i128 << width.wrapping_sub(1);
+        let min_s = half.wrapping_neg();
+        let max_s = half.wrapping_sub(1);
+        let lhs_i = i128::from(sign_ext_lane(lhs, esize));
+        let rhs_i = i128::from(sign_ext_lane(rhs, esize));
+        let wide = if is_sub {
+            lhs_i.wrapping_sub(rhs_i)
+        } else {
+            lhs_i.wrapping_add(rhs_i)
+        };
+        let clamped = wide.clamp(min_s, max_s);
+        (low_u64_u128(clamped.cast_unsigned()), clamped != wide)
+    } else {
+        let max_u = u128::MAX >> 128u32.wrapping_sub(width);
+        let lhs_u = u128::from(lhs);
+        let rhs_u = u128::from(rhs);
+        if is_sub {
+            if lhs_u < rhs_u {
+                (0, true)
+            } else {
+                (low_u64_u128(lhs_u.wrapping_sub(rhs_u)), false)
+            }
+        } else {
+            let wide = lhs_u.wrapping_add(rhs_u);
+            if wide > max_u {
+                (low_u64_u128(max_u), true)
+            } else {
+                (low_u64_u128(wide), false)
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors decoded SatAddSub fields"
+)]
+fn execute_sat_add_sub(
+    core: &mut InterpA64,
+    is_q: bool,
+    esize: ElemSize,
+    signed: bool,
+    is_sub: bool,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+) {
+    let vn = core.read_simd(rn);
+    let vm = core.read_simd(rm);
+    let count = esize.lane_count(is_q);
+    let mut out = 0u128;
+    let mut any_sat = false;
+    for idx in 0..count {
+        let a = read_lane_u64(vn, esize, idx);
+        let b = read_lane_u64(vm, esize, idx);
+        let (res, sat) = sat_add_sub_lane(a, b, esize, signed, is_sub);
+        any_sat |= sat;
+        out = write_lane_u64(out, esize, idx, res);
+    }
+    if any_sat {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::QC_BIT);
+    }
+    core.write_simd(rd, out);
+}
+
+fn var_shift_left_lane(a: u64, s: u32, esize: ElemSize, signed: bool, sat: bool) -> (u64, bool) {
+    let w = esize.bits();
+    if !sat {
+        let res = if s >= w { 0 } else { a.wrapping_shl(s) };
+        return (res, false);
+    }
+    if signed {
+        let x = i128::from(sign_ext_lane(a, esize));
+        if x == 0 {
+            return (0, false);
+        }
+        let half = 1i128 << w.wrapping_sub(1);
+        let min_s = half.wrapping_neg();
+        let max_s = half.wrapping_sub(1);
+        if s >= w {
+            let bound = if x > 0 { max_s } else { min_s };
+            return (low_u64_u128(bound.cast_unsigned()), true);
+        }
+        let wide = x << s;
+        let clamped = wide.clamp(min_s, max_s);
+        (low_u64_u128(clamped.cast_unsigned()), clamped != wide)
+    } else {
+        let x = u128::from(a);
+        if x == 0 {
+            return (0, false);
+        }
+        let max_u = u128::MAX >> 128u32.wrapping_sub(w);
+        if s >= w {
+            return (low_u64_u128(max_u), true);
+        }
+        let wide = x << s;
+        if wide > max_u {
+            (low_u64_u128(max_u), true)
+        } else {
+            (low_u64_u128(wide), false)
+        }
+    }
+}
+
+fn var_shift_right_lane(a: u64, r: u32, esize: ElemSize, signed: bool, round: bool) -> u64 {
+    let w = esize.bits();
+    if signed {
+        let x = i128::from(sign_ext_lane(a, esize));
+        if round {
+            if r >= w {
+                0
+            } else {
+                let res = x.wrapping_add(1i128 << r.wrapping_sub(1)) >> r;
+                low_u64_u128(res.cast_unsigned())
+            }
+        } else if r >= w {
+            if x < 0 { u64::MAX } else { 0 }
+        } else {
+            low_u64_u128((x >> r).cast_unsigned())
+        }
+    } else if round {
+        if r > w {
+            0
+        } else {
+            let res = u128::from(a).wrapping_add(1u128 << r.wrapping_sub(1)) >> r;
+            low_u64_u128(res)
+        }
+    } else if r >= w {
+        0
+    } else {
+        a.wrapping_shr(r)
+    }
+}
+
+fn execute_var_shift(
+    core: &mut InterpA64,
+    is_q: bool,
+    esize: ElemSize,
+    mode: (bool, bool, bool),
+    regs: (u8, u8, u8),
+) {
+    let (signed, round, sat) = mode;
+    let (rd, rn, rm) = regs;
+    let vn = core.read_simd(rn);
+    let vm = core.read_simd(rm);
+    let count = esize.lane_count(is_q);
+    let mut out = 0u128;
+    let mut any_sat = false;
+    for idx in 0..count {
+        let a = read_lane_u64(vn, esize, idx);
+        let [sb, ..] = read_lane_u64(vm, esize, idx).to_le_bytes();
+        let shift = i8::from_le_bytes([sb]);
+        let (lane_out, did_sat) = if shift >= 0 {
+            var_shift_left_lane(a, u32::from(shift.unsigned_abs()), esize, signed, sat)
+        } else {
+            (
+                var_shift_right_lane(a, u32::from(shift.unsigned_abs()), esize, signed, round),
+                false,
+            )
+        };
+        any_sat |= did_sat;
+        out = write_lane_u64(out, esize, idx, lane_out);
+    }
+    if any_sat {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::QC_BIT);
     }
     core.write_simd(rd, out);
 }
@@ -2322,5 +2584,311 @@ mod tests {
             decode_a64(enc_two_reg(0, 0, 3, 0b01011, 1, 0)),
             DecodeOutcome::Undefined
         );
+    }
+
+    #[test]
+    fn neon_three_same_sat_add_sub_and_qc() {
+        let mut core = InterpA64::new();
+        // Undefined: size=3, Q=0 for SQADD/UQSUB.
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 0b00001, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 1, 3, 2, 0b00101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        // SQADD 8B: non-saturating keeps QC=0, saturating sets QC=1.
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([10, 0xF6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] =
+            u128::from_le_bytes([20, 5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b00001, 1, 0)); // SQADD 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([30, 0xFB, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        // SQADD 8B saturating both +127 and -128.
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([100, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] =
+            u128::from_le_bytes([50, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b00001, 1, 0));
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([127, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQSUB 2D: [-i64::MAX, i64::MAX] - [10, -10] -> [i64::MIN, i64::MAX].
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] =
+            u128_from_le_u64_pair([(-i64::MAX).cast_unsigned(), i64::MAX.cast_unsigned()]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([10, (-10i64).cast_unsigned()]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b00101, 1, 0)); // SQSUB 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([i64::MIN.cast_unsigned(), i64::MAX.cast_unsigned()])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // UQADD 2D: [u64::MAX - 1, 10] + [5, 20] -> [u64::MAX, 30] and QC=1.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([u64::MAX - 1, 10]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([5, 20]);
+        run_one(&mut core, enc_three_same(1, 1, 3, 2, 0b00001, 1, 0)); // UQADD 2D
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([u64::MAX, 30]));
+        assert!(core.ctx().fpsr.qc());
+
+        // UQADD 4H non-saturating keeps QC=0.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from(100u16);
+        core.ctx_mut().v[2] = u128::from(200u16);
+        run_one(&mut core, enc_three_same(0, 1, 1, 2, 0b00001, 1, 0)); // UQADD 4H
+        assert_eq!(core.ctx().v[0], u128::from(300u16));
+        assert!(!core.ctx().fpsr.qc());
+
+        // UQSUB 4S: [10, 5, 0, 100] - [3, 9, 1, 100] -> [7, 0, 0, 0] and QC=1.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] =
+            u128::from(10u32) | (u128::from(5u32) << 32) | (u128::from(100u32) << 96);
+        core.ctx_mut().v[2] = u128::from(3u32)
+            | (u128::from(9u32) << 32)
+            | (u128::from(1u32) << 64)
+            | (u128::from(100u32) << 96);
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b00101, 1, 0)); // UQSUB 4S
+        assert_eq!(core.ctx().v[0], u128::from(7u32));
+        assert!(core.ctx().fpsr.qc());
+    }
+
+    #[test]
+    fn neon_three_same_var_shifts_and_sqrshl_uqrshl() {
+        let mut core = InterpA64::new();
+        // Undefined: size=3, Q=0 for SSHL / SQRSHL.
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 0b01000, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 0b01011, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        // SSHL 8B: shifts [+2, +8 (overshift->0), -1 (arith right), -8 (neg->-1), -8 (pos->0), 0, ...]
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            0x03, 0x05, 0xFC, 0x80, 0x7F, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([
+            2,
+            8,
+            (-1i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b01000, 1, 0)); // SSHL 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([
+                0x0C, 0x00, 0xFE, 0xFF, 0x00, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+        );
+
+        // USHL 8B: shifts [+2, +8->0, -1 (logical right), -8->0]
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([0x03, 0x05, 0xFC, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([
+            2,
+            8,
+            (-1i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        run_one(&mut core, enc_three_same(0, 1, 0, 2, 0b01000, 1, 0)); // USHL 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([0x0C, 0x00, 0x7E, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+
+        // SRSHL 8B: rounding right shift [-1, -2, -8 (r>=w -> 0)]
+        // 5 >> 1 rounded = (5+1)>>1 = 3; -5 >> 1 rounded = (-5+1)>>1 = -2 (0xFE); -128 >> 8 = 0
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            5,
+            (-5i8).cast_unsigned(),
+            (-128i8).cast_unsigned(),
+            7,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([
+            (-1i8).cast_unsigned(),
+            (-1i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            (-2i8).cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b01010, 1, 0)); // SRSHL 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([3, 0xFE, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+
+        // URSHL 8B: r=1 (5->3), r=8 (0x80->1, 0x7F->0), r=9 (0xFF->0)
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([5, 0x80, 0x7F, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([
+            (-1i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            (-8i8).cast_unsigned(),
+            (-9i8).cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        run_one(&mut core, enc_three_same(0, 1, 0, 2, 0b01010, 1, 0)); // URSHL 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn neon_three_same_sat_shifts_sqshl_uqshl_sqrshl_uqrshl() {
+        let mut core = InterpA64::new();
+        // SQSHL 8B: x=0 with s=8 does NOT saturate (QC=0); positive & negative overshift & normal sat.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from_le_bytes([0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b01001, 1, 0)); // SQSHL 8B non-sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            1,
+            (-1i8).cast_unsigned(),
+            64,
+            (-65i8).cast_unsigned(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([8, 8, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 0b01001, 1, 0)); // SQSHL 8B sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([127, 0x80, 127, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // UQSHL 8B: x=0 with s=8 does NOT saturate; x=1 with s=8 -> 255; x=0x90 with s=1 -> 255; x=3 with s=2 -> 12.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from_le_bytes([0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 1, 0, 2, 0b01001, 1, 0)); // UQSHL 8B non-sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([1, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        core.ctx_mut().v[2] = u128::from_le_bytes([8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_three_same(0, 1, 0, 2, 0b01001, 1, 0)); // UQSHL 8B sat
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQRSHL / UQRSHL 2D: right shift rounds without setting QC; left shift saturates with QC.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([5, (-5i64).cast_unsigned()]);
+        core.ctx_mut().v[2] =
+            u128_from_le_u64_pair([(-1i64).cast_unsigned(), (-1i64).cast_unsigned()]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b01011, 1, 0)); // SQRSHL 2D right
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([3, (-2i64).cast_unsigned()])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([i64::MAX.cast_unsigned(), 7]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([1, (-1i64).cast_unsigned()]);
+        run_one(&mut core, enc_three_same(1, 1, 3, 2, 0b01011, 1, 0)); // UQRSHL 2D
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([u64::MAX - 1, 4]));
+        assert!(!core.ctx().fpsr.qc());
+
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([u64::MAX, 7]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([1, (-1i64).cast_unsigned()]);
+        run_one(&mut core, enc_three_same(1, 1, 3, 2, 0b01011, 1, 0)); // UQRSHL 2D sat
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([u64::MAX, 4]));
+        assert!(core.ctx().fpsr.qc());
     }
 }

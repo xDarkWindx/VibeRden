@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use viberden_types::KernelObjectHandle;
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
+    MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
 
@@ -1093,7 +1093,7 @@ impl AudioOut {
         let cap = match slot {
             OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
         };
-        let max_entries = cap / 8;
+        let max_entries = (cap / 8).min(self.released.len());
         let mut payload = Vec::with_capacity(max_entries.saturating_mul(8));
         let mut count = 0_u32;
         for _ in 0..max_entries {
@@ -1380,6 +1380,19 @@ impl AudioRenderer {
         if out_cap < AUDIO_UPDATE_DATA_HEADER_SIZE {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
         }
+        let perf_slot = select_out_buffer(req, 1, auto);
+        let perf_cap = match perf_slot {
+            Some(OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c)) => c,
+            None => 0,
+        };
+        if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
+            || perf_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
+            || out_cap
+                .checked_add(perf_cap)
+                .is_none_or(|total| total > MAX_BUFFER_COPY_BYTES_TOTAL)
+        {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
 
         // Write a valid 64-byte UpdateDataHeader so guest audio update loops advance cleanly.
         let mut out_payload = vec![0u8; out_cap];
@@ -1398,11 +1411,8 @@ impl AudioRenderer {
 
         let mut resp = IpcResponse::ok();
         attach_out_buffer(&mut resp, out_slot, out_payload);
-        if let Some(perf_slot) = select_out_buffer(req, 1, auto) {
-            let perf_cap = match perf_slot {
-                OutBufferSlot::B(_, c) | OutBufferSlot::C(_, c) => c,
-            };
-            attach_out_buffer(&mut resp, perf_slot, vec![0u8; perf_cap]);
+        if let Some(slot) = perf_slot {
+            attach_out_buffer(&mut resp, slot, vec![0u8; perf_cap]);
         }
         resp
     }
@@ -2815,5 +2825,221 @@ mod tests {
         );
         assert_eq!(AudioDevice::device_index("AudioTvOutput"), Some(2));
         assert_eq!(AudioDevice::device_index("UnknownDevice"), None);
+    }
+
+    struct FastBoundGuestMem {
+        inner: MockGuestMem,
+        large_writes: Vec<(u64, usize)>,
+    }
+
+    impl FastBoundGuestMem {
+        fn new() -> Self {
+            Self {
+                inner: MockGuestMem::new(),
+                large_writes: Vec::new(),
+            }
+        }
+    }
+
+    impl viberden_memory_model::GuestMemoryAccess for FastBoundGuestMem {
+        fn read_bytes(
+            &mut self,
+            va: viberden_types::GuestVAddr,
+            dst: &mut [u8],
+        ) -> Result<(), viberden_memory_model::GuestAccessError> {
+            self.inner.read_bytes(va, dst)
+        }
+
+        fn write_bytes(
+            &mut self,
+            va: viberden_types::GuestVAddr,
+            writer: viberden_types::WriterId,
+            src: &[u8],
+        ) -> Result<(), viberden_memory_model::GuestAccessError> {
+            if src.len() > 4096 {
+                self.large_writes.push((va.get(), src.len()));
+                return Ok(());
+            }
+            self.inner.write_bytes(va, writer, src)
+        }
+
+        fn zero_range(
+            &mut self,
+            va: viberden_types::GuestVAddr,
+            len: viberden_types::ByteLen,
+            writer: viberden_types::WriterId,
+        ) -> Result<(), viberden_memory_model::GuestAccessError> {
+            self.inner.zero_range(va, len, writer)
+        }
+
+        fn kernel_zero_range(
+            &mut self,
+            va: viberden_types::GuestVAddr,
+            len: viberden_types::ByteLen,
+            writer: viberden_types::WriterId,
+            kind: viberden_memory_model::KernelZeroKind,
+        ) -> Result<(), viberden_memory_model::GuestAccessError> {
+            self.inner.kernel_zero_range(va, len, writer, kind)
+        }
+    }
+
+    #[test]
+    fn buffer_b_allocation_bounds_defend_against_oversized_guest_descriptors() {
+        let mut env = Env::new();
+        let cap_max = u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).unwrap();
+        let cap_over = cap_max + 1;
+        let cap_huge = 0x8_0000_0000_u64;
+
+        // 1. GetReleasedAudioOutBuffers clamps to self.released.len() before allocating.
+        let out_mgr = env.open("audout:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let out_r = env.call_bufs(out_mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, out_r.move_handles[0]);
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS);
+        let desc = [0u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        env.mem.write_raw(BUF_A0_VA, &desc);
+        let a_out = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            flags: 0,
+        }];
+        for (tag, b_size) in [(0x1111_u64, cap_over), (0x2222_u64, cap_huge)] {
+            assert_eq!(
+                env.call_bufs(out, 3, &tag.to_le_bytes(), &[], &a_out, &[], &[])
+                    .result,
+                ResultCode::SUCCESS
+            );
+            let b_rel = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: b_size,
+                flags: 0,
+            }];
+            let resp = env.call_bufs(out, 5, &[], &[], &[], &b_rel, &[]);
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            assert_eq!(Env::u32_of(&resp), 1);
+            assert_eq!(
+                u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+                tag
+            );
+        }
+        // Empty released queue with huge B[0] still succeeds with 0 entries and no huge alloc.
+        let b_huge = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: cap_huge,
+            flags: 0,
+        }];
+        let empty_r = env.call_bufs(out, 5, &[], &[], &[], &b_huge, &[]);
+        assert_eq!(empty_r.result, ResultCode::SUCCESS);
+        assert_eq!(Env::u32_of(&empty_r), 0);
+
+        // 2. RequestUpdate rejects oversized B[0] / B[1] with KERNEL_OUT_OF_MEMORY before alloc.
+        let ren_mgr = env.open("audren:u");
+        let rev = u32::from_le_bytes(*b"REV8");
+        let ren_r = env.call(ren_mgr, 0, &make_params(0, rev, 0));
+        let ren = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+        let mut upd = [0u8; AUDIO_UPDATE_DATA_HEADER_SIZE];
+        upd[0..4].copy_from_slice(&rev.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &upd);
+        let a_upd = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 0x40,
+            flags: 0,
+        }];
+        let b_ok = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x40,
+            flags: 0,
+        };
+        let bad_cases: &[&[BufferDescriptorABW]] = &[
+            &[BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: cap_over,
+                flags: 0,
+            }],
+            &[BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: cap_huge,
+                flags: 0,
+            }],
+            &[
+                b_ok,
+                BufferDescriptorABW {
+                    address: BUF_B0_VA + 0x100,
+                    size: cap_over,
+                    flags: 0,
+                },
+            ],
+            &[
+                b_ok,
+                BufferDescriptorABW {
+                    address: BUF_B0_VA + 0x100,
+                    size: cap_huge,
+                    flags: 0,
+                },
+            ],
+            &[
+                BufferDescriptorABW {
+                    address: BUF_B0_VA,
+                    size: cap_huge,
+                    flags: 0,
+                },
+                BufferDescriptorABW {
+                    address: BUF_B0_VA + 0x100,
+                    size: cap_huge,
+                    flags: 0,
+                },
+            ],
+        ];
+        for b_descs in bad_cases {
+            assert_eq!(
+                env.call_bufs(ren, 4, &[], &[], &a_upd, b_descs, &[]).result,
+                ResultCode::KERNEL_OUT_OF_MEMORY
+            );
+        }
+
+        // 3. Exact boundary B[0] == MAX_BUFFER_COPY_BYTES_PER_DESC and B[1] == MAX_BUFFER_COPY_BYTES_PER_DESC
+        //    (aggregate == MAX_BUFFER_COPY_BYTES_TOTAL) succeeds cleanly.
+        let mut fast_mem = FastBoundGuestMem::new();
+        fast_mem.inner.write_raw(BUF_A0_VA, &upd);
+        let b_exact = [
+            BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: cap_max,
+                flags: 0,
+            },
+            BufferDescriptorABW {
+                address: BUF_B0_VA + 0x0200_0000,
+                size: cap_max,
+                flags: 0,
+            },
+        ];
+        let frame = build_cmif_req(false, &[], &[], &a_upd, &b_exact, &[], 4, &[]);
+        fast_mem
+            .inner
+            .write_raw(crate::services::test_harness::TLS_VA.get(), &frame);
+        let svc_rc = env.router.execute_sync_request(
+            &mut env.kernel,
+            env.caller,
+            crate::services::test_harness::TLS_VA,
+            ren,
+            &mut fast_mem,
+        );
+        assert_eq!(svc_rc, ResultCode::SUCCESS);
+        let exact_resp = crate::services::test_harness::decode_cmif_resp(&fast_mem.inner.read_raw(
+            crate::services::test_harness::TLS_VA.get(),
+            crate::ipc::wire::IPC_BUFFER_SIZE,
+        ));
+        assert_eq!(exact_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            fast_mem.large_writes,
+            vec![
+                (BUF_B0_VA, MAX_BUFFER_COPY_BYTES_PER_DESC),
+                (BUF_B0_VA + 0x0200_0000, MAX_BUFFER_COPY_BYTES_PER_DESC),
+            ]
+        );
     }
 }

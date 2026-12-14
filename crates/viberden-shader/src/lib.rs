@@ -14,7 +14,8 @@ pub mod header;
 pub mod ir;
 
 pub use backend::spirv::{
-    SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, emit_spirv_with_outputs, validate_spirv_structure,
+    SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, emit_spirv_with_config, emit_spirv_with_outputs,
+    validate_spirv_structure,
 };
 pub use contract::{
     ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, STAGE_BINDING_STRIDE, ShaderCacheKey,
@@ -76,11 +77,7 @@ pub fn translate_maxwell_parts(
     }
 
     let t_emit = Instant::now();
-    let spirv = emit_spirv_with_outputs(
-        &lowered.program,
-        &config.device_caps,
-        &config.color_output_types,
-    )?;
+    let spirv = emit_spirv_with_config(&lowered.program, &config.device_caps, config)?;
     validate_spirv_structure(&spirv)?;
     let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {

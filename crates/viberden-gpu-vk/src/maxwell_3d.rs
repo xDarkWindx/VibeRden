@@ -264,12 +264,14 @@ pub struct Maxwell3dDeviceLimits {
     pub viewport_bounds_range: [f32; 2],
     pub max_color_attachments: u32,
     pub independent_blend: bool,
+    pub large_points: bool,
 }
 
 impl Maxwell3dDeviceLimits {
     pub(crate) const fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         independent_blend: bool,
+        large_points: bool,
     ) -> Self {
         Self {
             max_vertex_input_attributes: limits.max_vertex_input_attributes,
@@ -286,6 +288,7 @@ impl Maxwell3dDeviceLimits {
             viewport_bounds_range: limits.viewport_bounds_range,
             max_color_attachments: limits.max_color_attachments,
             independent_blend,
+            large_points,
         }
     }
 
@@ -296,6 +299,7 @@ impl Maxwell3dDeviceLimits {
         Ok(Self::from_vk_limits(
             &props.limits,
             context.independent_blend_enabled(),
+            context.large_points_enabled(),
         ))
     }
 
@@ -1130,6 +1134,24 @@ fn validate_mrt_blend_attachments(
     Ok(())
 }
 
+fn validate_fixed_point_size(
+    fixed_point_size_bits: Option<u32>,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if let Some(bits) = fixed_point_size_bits {
+        let ps = f32::from_bits(bits);
+        if !ps.is_finite() || ps <= 0.0 {
+            return Err(E::RecorderStateViolation("invalid_point_size"));
+        }
+        if ps > 1.0 && !limits.large_points {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline key builder groups all content-addressed state fields"
@@ -1149,9 +1171,13 @@ pub(crate) fn compute_pipeline_key(
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
+    validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
-    let vs_cache_key =
-        compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, translate_config)?;
+    let vs_cfg = TranslateConfig {
+        fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
+        ..*translate_config
+    };
+    let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
     let fs_cfg = translate_config_for_rts(translate_config, target_formats);
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
@@ -1239,6 +1265,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.blend_states,
         inputs.device_limits,
     )?;
+    validate_fixed_point_size(
+        inputs.rasterizer_state.fixed_point_size_bits,
+        inputs.device_limits,
+    )?;
     let vk_formats: Vec<vk::Format> = inputs
         .target_formats
         .iter()
@@ -1248,8 +1278,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         .vertex_layout
         .validate_against(inputs.device_limits)?;
 
-    let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, inputs.translate_config)
-        .map_err(E::Shader)?;
+    let vs_cfg = TranslateConfig {
+        fixed_state_point_size: inputs.rasterizer_state.fixed_point_size_bits,
+        ..*inputs.translate_config
+    };
+    let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
     if vs_res.stage != ShaderStage::Vertex {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs_res.stage)));
     }
@@ -4545,6 +4578,7 @@ mod tests {
             max_per_stage_descriptor_sampled_images: 16,
             max_color_attachments: 8,
             independent_blend: true,
+            large_points: true,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -6878,6 +6912,7 @@ mod tests {
                 rasterizer_state: RasterizerState {
                     cull_mode: CullMode::Back,
                     front_face: FrontFace::Clockwise,
+                    fixed_point_size_bits: None,
                 },
             }),
             Err(VkBackendError::UnsupportedPacket(
@@ -7704,6 +7739,84 @@ mod tests {
             ))
         );
         let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn validate_fixed_point_size_checks_range_and_large_points_feature() {
+        let mut limits = test_device_limits();
+        limits.large_points = true;
+        assert!(super::validate_fixed_point_size(None, &limits).is_ok());
+        assert!(super::validate_fixed_point_size(Some(1.0_f32.to_bits()), &limits).is_ok());
+        assert!(super::validate_fixed_point_size(Some(8.0_f32.to_bits()), &limits).is_ok());
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                super::validate_fixed_point_size(Some(bad.to_bits()), &limits),
+                Err(VkBackendError::RecorderStateViolation("invalid_point_size"))
+            );
+        }
+        limits.large_points = false;
+        assert!(super::validate_fixed_point_size(Some(1.0_f32.to_bits()), &limits).is_ok());
+        assert_eq!(
+            super::validate_fixed_point_size(Some(3.0_f32.to_bits()), &limits),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_large_points_unsupported"
+            ))
+        );
+        // compute_pipeline_key must propagate fixed_point_size_bits into vs_cache_key.
+        limits.large_points = true;
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let cfg = viberden_shader::TranslateConfig::default();
+        let k_none = compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        let k_ps3 = compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                fixed_point_size_bits: Some(3.0_f32.to_bits()),
+                ..RasterizerState::default()
+            },
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        assert_ne!(k_none.vs_cache_key, k_ps3.vs_cache_key);
+
+        // VkHeadlessContext with large_points disabled reports large_points_enabled() == false.
+        let ctx_no_lp = VkHeadlessContext::new_with_large_points(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!ctx_no_lp.large_points_enabled());
+        let report = ctx_no_lp.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
     }

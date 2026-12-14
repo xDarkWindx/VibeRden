@@ -1328,6 +1328,9 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
             detail: "unaligned attribute byte offset",
         });
     }
+    if byte_offset == 0x6C {
+        return Ok(AttrId::PointSize);
+    }
     if (0x70..=0x7C).contains(&byte_offset) {
         let comp = u8::try_from(byte_offset.saturating_sub(0x70) / 4).unwrap_or(0);
         return Ok(AttrId::Position(comp));
@@ -1337,6 +1340,12 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
         let loc = u8::try_from(rel / 4).unwrap_or(0);
         let comp = u8::try_from(rel % 4).unwrap_or(0);
         return Ok(AttrId::Generic(loc, comp));
+    }
+    if byte_offset == 0x2E0 {
+        return Ok(AttrId::PointCoord(0));
+    }
+    if byte_offset == 0x2E4 {
+        return Ok(AttrId::PointCoord(1));
     }
     Err(ShaderError::UnsupportedFeature {
         offset: insn_offset,
@@ -1587,6 +1596,18 @@ impl LowerCtx<'_> {
                                         detail: "ALD Position not valid in vertex stage",
                                     });
                                 }
+                                (ShaderStage::Vertex, AttrId::PointCoord(_)) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD PointCoord not valid in vertex stage",
+                                    });
+                                }
+                                (_, AttrId::PointSize) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD PointSize not valid as shader input",
+                                    });
+                                }
                                 (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
                                     self.record_fragment_generic_imap(slot, comp, off)?;
                                 }
@@ -1620,6 +1641,12 @@ impl LowerCtx<'_> {
                 for e in 0..elems {
                     let attr =
                         attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
+                    if matches!(attr, AttrId::PointCoord(_)) {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "AST PointCoord not valid as vertex output",
+                        });
+                    }
                     let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
                     let val = self.read_f32(reg);
                     stores.push((attr, val));
@@ -1686,6 +1713,12 @@ impl LowerCtx<'_> {
         }
         let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
         let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
+        if matches!(attr, AttrId::PointSize) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA PointSize not valid in fragment stage",
+            });
+        }
         let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
         if let AttrId::Generic(slot, comp) = attr {
             self.record_fragment_generic_imap(slot, comp, off)?;
@@ -3124,5 +3157,77 @@ mod tests {
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }
+    }
+
+    #[test]
+    fn lowers_point_size_and_point_coord_and_rejects_invalid_stages() {
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // AST.32 [0x6C], R0 in Vertex -> StoreAttr(PointSize)
+        let ast_point_size = (0xEFF0u64 << 48) | (0x6Cu64 << 20) | PT | (255u64 << 8);
+        let vs_out = lower_maxwell(
+            &vs_hdr,
+            &pack_bundles(&[mov32i(0, 4.0_f32.to_bits()), ast_point_size, exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(vs_out.program.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::StoreAttr {
+                attr: AttrId::PointSize,
+                ..
+            }
+        )));
+
+        // IPA.32 R0, a[0x2E0] (word 0xB8) and a[0x2E4] (word 0xB9) in Fragment -> PointCoord(0/1)
+        let ipa_coord_s = (0xE000u64 << 48) | (0xB8u64 << 30) | PT | (255u64 << 8);
+        let ipa_coord_t = (0xE000u64 << 48) | (0xB9u64 << 30) | PT | (255u64 << 8) | 1;
+        let fs_out = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[ipa_coord_s, ipa_coord_t, exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(fs_out.program.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::LoadAttr {
+                attr: AttrId::PointCoord(0)
+            }
+        )));
+        assert!(fs_out.program.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::LoadAttr {
+                attr: AttrId::PointCoord(1)
+            }
+        )));
+
+        // Stage-direction rejections: ALD PointSize, ALD PointCoord in VS, AST PointCoord in VS, IPA PointSize in FS.
+        let ald_point_size = (0xEFD8u64 << 48) | (0x6Cu64 << 20) | PT | (255u64 << 8);
+        let ald_point_coord = (0xEFD8u64 << 48) | (0x2E0u64 << 20) | PT | (255u64 << 8);
+        let ast_point_coord = (0xEFF0u64 << 48) | (0x2E0u64 << 20) | PT | (255u64 << 8);
+        let ipa_point_size = (0xE000u64 << 48) | (0x1Bu64 << 30) | PT | (255u64 << 8);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &pack_bundles(&[ald_point_size, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[ald_point_size, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &pack_bundles(&[ald_point_coord, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &pack_bundles(&[ast_point_coord, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[ipa_point_size, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 }

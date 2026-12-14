@@ -2624,3 +2624,43 @@ fn spirv_val_validates_w16_c4_dynamic_ldc() {
     assert_eq!(res.resources.dynamic_cbuf_mask, 0b11);
     assert_spirv_val_ok("w16_c4_dynamic_ldc", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w18_point_size_and_point_coord() {
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    // VS writing gl_Position + gl_PointSize (AST 0x6C)
+    let ast_pos_x = (0xEFF0u64 << 48) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+    let ast_ps = (0xEFF0u64 << 48) | (0x6Cu64 << 20) | PRED_PT | (255u64 << 8) | 1;
+    let vs_stream = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(0, 0.0_f32.to_bits()),
+            enc_mov32i(1, 5.0_f32.to_bits()),
+            ast_pos_x,
+            ast_ps,
+            enc_exit(),
+        ],
+    );
+    let res_prog = translate_maxwell_to_spirv(&vs_stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w18_vs_program_point_size", &res_prog.spirv);
+
+    let cfg_fixed = TranslateConfig {
+        fixed_state_point_size: Some(8.0_f32.to_bits()),
+        ..TranslateConfig::default()
+    };
+    let res_fixed = translate_maxwell_to_spirv(&vs_stream, &cfg_fixed).unwrap();
+    assert_ne!(res_prog.cache_key, res_fixed.cache_key);
+    assert_spirv_val_ok("w18_vs_fixed_point_size_override", &res_fixed.spirv);
+
+    // FS reading gl_PointCoord.x/y via IPA 0x2E0 (0xB8) and 0x2E4 (0xB9)
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let ipa_s = (0xE000u64 << 48) | (0xB8u64 << 30) | PRED_PT | (255u64 << 8);
+    let ipa_t = (0xE000u64 << 48) | (0xB9u64 << 30) | PRED_PT | (255u64 << 8) | 1;
+    let fs_stream = build_stream(fs_hdr, &[ipa_s, ipa_t, enc_exit()]);
+    let res_fs = translate_maxwell_to_spirv(&fs_stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w18_fs_point_coord", &res_fs.spirv);
+    // Fragment stage ignores fixed_state_point_size (must NOT emit Output BuiltIn PointSize).
+    let res_fs_with_ps = translate_maxwell_to_spirv(&fs_stream, &cfg_fixed).unwrap();
+    assert_eq!(res_fs.spirv, res_fs_with_ps.spirv);
+    assert_spirv_val_ok("w18_fs_ignores_fixed_point_size", &res_fs_with_ps.spirv);
+}

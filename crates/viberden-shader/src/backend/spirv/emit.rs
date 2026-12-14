@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
     ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
-    cbuf_descriptor_binding,
+    TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
@@ -131,7 +131,9 @@ const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_POINT_SIZE: u32 = 1;
 const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_POINT_COORD: u32 = 16;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -189,6 +191,8 @@ fn encode_literal_string(s: &str) -> Vec<u32> {
 enum VarKey {
     InputPosition,
     OutputPosition,
+    OutputPointSize,
+    InputPointCoord,
     InputGeneric(u8),
     OutputGeneric(u8),
     OutputColor(u8),
@@ -203,6 +207,7 @@ struct SpirvBuilder<'a> {
     stage: ShaderStage,
     input_generic_imap: &'a BTreeMap<u8, PixelImap>,
     color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+    fixed_state_point_size: Option<u32>,
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -230,6 +235,7 @@ struct SpirvBuilder<'a> {
     ty_ptr_fn_f32: Option<u32>,
     ty_struct_u32_pair: Option<u32>,
     ty_vec2_f32: Option<u32>,
+    ty_ptr_in_vec2_f32: Option<u32>,
     ty_vec2_u32: Option<u32>,
     ty_vec3_u32: Option<u32>,
     ty_ptr_in_u32: Option<u32>,
@@ -255,11 +261,13 @@ impl<'a> SpirvBuilder<'a> {
         stage: ShaderStage,
         input_generic_imap: &'a BTreeMap<u8, PixelImap>,
         color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+        fixed_state_point_size: Option<u32>,
     ) -> Self {
         let mut b = Self {
             stage,
             input_generic_imap,
             color_output_types,
+            fixed_state_point_size,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -287,6 +295,7 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_fn_f32: None,
             ty_struct_u32_pair: None,
             ty_vec2_f32: None,
+            ty_ptr_in_vec2_f32: None,
             ty_vec2_u32: None,
             ty_vec3_u32: None,
             ty_ptr_in_u32: None,
@@ -463,6 +472,21 @@ impl<'a> SpirvBuilder<'a> {
             &[id, self.ty_f32, 2],
         );
         self.ty_vec2_f32 = Some(id);
+        id
+    }
+
+    fn ty_ptr_in_vec2_f32(&mut self) -> u32 {
+        if let Some(id) = self.ty_ptr_in_vec2_f32 {
+            return id;
+        }
+        let vec2 = self.ty_vec2_f32();
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_INPUT, vec2],
+        );
+        self.ty_ptr_in_vec2_f32 = Some(id);
         id
     }
 
@@ -687,6 +711,22 @@ impl<'a> SpirvBuilder<'a> {
             })
     }
 
+    fn emit_builtin_var(&mut self, id: u32, builtin: u32, ptr_ty: u32, storage: u32, flat: bool) {
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[id, DEC_BUILT_IN, builtin],
+        );
+        if flat {
+            push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
+        }
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_ty, id, storage],
+        );
+    }
+
     fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -694,28 +734,35 @@ impl<'a> SpirvBuilder<'a> {
         let id = self.alloc_id();
         match key {
             VarKey::InputPosition => {
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_BUILT_IN, BUILTIN_FRAG_COORD],
-                );
-                push_op(
-                    &mut self.types_consts_vars,
-                    OP_VARIABLE,
-                    &[self.ty_ptr_in_vec4, id, STORAGE_INPUT],
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_FRAG_COORD,
+                    self.ty_ptr_in_vec4,
+                    STORAGE_INPUT,
+                    false,
                 );
             }
             VarKey::OutputPosition => {
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_BUILT_IN, BUILTIN_POSITION],
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_POSITION,
+                    self.ty_ptr_out_vec4,
+                    STORAGE_OUTPUT,
+                    false,
                 );
-                push_op(
-                    &mut self.types_consts_vars,
-                    OP_VARIABLE,
-                    &[self.ty_ptr_out_vec4, id, STORAGE_OUTPUT],
+            }
+            VarKey::OutputPointSize => {
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_POINT_SIZE,
+                    self.ty_ptr_out_f32,
+                    STORAGE_OUTPUT,
+                    false,
                 );
+            }
+            VarKey::InputPointCoord => {
+                let ptr_ty = self.ty_ptr_in_vec2_f32();
+                self.emit_builtin_var(id, BUILTIN_POINT_COORD, ptr_ty, STORAGE_INPUT, false);
             }
             VarKey::InputGeneric(loc) => {
                 push_op(
@@ -796,18 +843,12 @@ impl<'a> SpirvBuilder<'a> {
                     }
                 };
                 let ptr_ty = self.ty_ptr_in_u32();
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_BUILT_IN, builtin],
-                );
-                if self.stage == ShaderStage::Fragment {
-                    push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
-                }
-                push_op(
-                    &mut self.types_consts_vars,
-                    OP_VARIABLE,
-                    &[ptr_ty, id, STORAGE_INPUT],
+                self.emit_builtin_var(
+                    id,
+                    builtin,
+                    ptr_ty,
+                    STORAGE_INPUT,
+                    self.stage == ShaderStage::Fragment,
                 );
             }
             VarKey::InputLocalInvocationId | VarKey::InputWorkgroupId => {
@@ -817,16 +858,7 @@ impl<'a> SpirvBuilder<'a> {
                     BUILTIN_WORKGROUP_ID
                 };
                 let ptr_ty = self.ty_ptr_in_vec3_u32();
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_BUILT_IN, builtin],
-                );
-                push_op(
-                    &mut self.types_consts_vars,
-                    OP_VARIABLE,
-                    &[ptr_ty, id, STORAGE_INPUT],
-                );
+                self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_INPUT, false);
             }
         }
         self.io_vars.insert(key, id);
@@ -935,6 +967,9 @@ fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
         (ShaderStage::Fragment, AttrId::Position(c)) if c < 4 => {
             Some((VarKey::InputPosition, u32::from(c)))
         }
+        (ShaderStage::Fragment, AttrId::PointCoord(c)) if c < 2 => {
+            Some((VarKey::InputPointCoord, u32::from(c)))
+        }
         (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::Generic(loc, c)) if c < 4 => {
             Some((VarKey::InputGeneric(loc), u32::from(c)))
         }
@@ -947,6 +982,7 @@ fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
         (ShaderStage::Vertex, AttrId::Position(c)) if c < 4 => {
             Some((VarKey::OutputPosition, u32::from(c)))
         }
+        (ShaderStage::Vertex, AttrId::PointSize) => Some((VarKey::OutputPointSize, 0)),
         (ShaderStage::Vertex, AttrId::Generic(loc, c)) if c < 4 => {
             Some((VarKey::OutputGeneric(loc), u32::from(c)))
         }
@@ -1766,6 +1802,56 @@ fn emit_tex_query_or_grad(
     Ok(Some(res))
 }
 
+fn emit_store_attr_inst(
+    b: &mut SpirvBuilder<'_>,
+    attr: AttrId,
+    value: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<(), ShaderError> {
+    let (key, comp) = output_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "invalid output attribute for stage",
+    })?;
+    if key == VarKey::OutputPointSize {
+        if b.fixed_state_point_size.is_some() {
+            return Ok(());
+        }
+        let var_id = b.declare_io_var(key)?;
+        let src_id = lookup_val(value, val_map)?;
+        push_op(&mut b.body, OP_STORE, &[var_id, src_id]);
+        return Ok(());
+    }
+    let var_id = b.declare_io_var(key)?;
+    let src_id = lookup_val(value, val_map)?;
+    let idx_id = b.const_u32(comp);
+    let out_ty = match key {
+        VarKey::OutputColor(rt) => b.color_output_type(rt)?,
+        _ => ColorOutputType::Float,
+    };
+    let (ptr_ty, store_val) = match out_ty {
+        ColorOutputType::Float => (b.ty_ptr_out_f32, src_id),
+        ColorOutputType::Uint => {
+            let bc_id = b.alloc_id();
+            push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc_id, src_id]);
+            (b.ty_ptr_out_u32(), bc_id)
+        }
+        ColorOutputType::Sint => {
+            let ty_i32 = b.ty_i32();
+            let bc_id = b.alloc_id();
+            push_op(&mut b.body, OP_BITCAST, &[ty_i32, bc_id, src_id]);
+            (b.ty_ptr_out_i32(), bc_id)
+        }
+    };
+    let ptr_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[ptr_ty, ptr_id, var_id, idx_id],
+    );
+    push_op(&mut b.body, OP_STORE, &[ptr_id, store_val]);
+    Ok(())
+}
+
 fn emit_block_inst(
     b: &mut SpirvBuilder<'_>,
     inst: &Inst,
@@ -1839,38 +1925,7 @@ fn emit_block_inst(
             Ok(Some(res_id))
         }
         &Inst::StoreAttr { attr, value } => {
-            let (key, comp) = output_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "invalid output attribute for stage",
-            })?;
-            let var_id = b.declare_io_var(key)?;
-            let src_id = lookup_val(value, val_map)?;
-            let idx_id = b.const_u32(comp);
-            let out_ty = match key {
-                VarKey::OutputColor(rt) => b.color_output_type(rt)?,
-                _ => ColorOutputType::Float,
-            };
-            let (ptr_ty, store_val) = match out_ty {
-                ColorOutputType::Float => (b.ty_ptr_out_f32, src_id),
-                ColorOutputType::Uint => {
-                    let bc_id = b.alloc_id();
-                    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc_id, src_id]);
-                    (b.ty_ptr_out_u32(), bc_id)
-                }
-                ColorOutputType::Sint => {
-                    let ty_i32 = b.ty_i32();
-                    let bc_id = b.alloc_id();
-                    push_op(&mut b.body, OP_BITCAST, &[ty_i32, bc_id, src_id]);
-                    (b.ty_ptr_out_i32(), bc_id)
-                }
-            };
-            let ptr_id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_ty, ptr_id, var_id, idx_id],
-            );
-            push_op(&mut b.body, OP_STORE, &[ptr_id, store_val]);
+            emit_store_attr_inst(b, attr, value, val_map)?;
             Ok(None)
         }
         &Inst::LoadCbuf {
@@ -1939,8 +1994,22 @@ pub fn emit_spirv(program: &IrProgram, caps: &DeviceCaps) -> Result<Vec<u32>, Sh
 /// Fragment [`ColorOutputType`] bindings (`location = 0..8`).
 pub fn emit_spirv_with_outputs(
     program: &IrProgram,
-    _caps: &DeviceCaps,
+    caps: &DeviceCaps,
     color_output_types: &[ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+) -> Result<Vec<u32>, ShaderError> {
+    let cfg = TranslateConfig {
+        color_output_types: *color_output_types,
+        ..TranslateConfig::default()
+    };
+    emit_spirv_with_config(program, caps, &cfg)
+}
+
+/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
+/// options in [`TranslateConfig`] (Fragment `color_output_types`, Vertex `fixed_state_point_size`).
+pub fn emit_spirv_with_config(
+    program: &IrProgram,
+    _caps: &DeviceCaps,
+    config: &TranslateConfig,
 ) -> Result<Vec<u32>, ShaderError> {
     let exec_model: u32 = match program.stage {
         ShaderStage::Vertex => 0,
@@ -1949,10 +2018,17 @@ pub fn emit_spirv_with_outputs(
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
+    let fixed_ps = if program.stage == ShaderStage::Vertex {
+        config.fixed_state_point_size
+    } else {
+        None
+    };
+
     let mut b = SpirvBuilder::new(
         program.stage,
         &program.resources.input_generic_imap,
-        color_output_types,
+        &config.color_output_types,
+        fixed_ps,
     );
     let main_fn_id = b.alloc_id();
 
@@ -1970,6 +2046,11 @@ pub fn emit_spirv_with_outputs(
         })?;
         let _ = b.declare_io_var(key)?;
     }
+    let fixed_ps_var = if fixed_ps.is_some() {
+        Some(b.declare_io_var(VarKey::OutputPointSize)?)
+    } else {
+        None
+    };
     for cbuf in &program.resources.cbufs {
         b.declare_cbuf(
             cbuf.binding,
@@ -2031,6 +2112,10 @@ pub fn emit_spirv_with_outputs(
                     OP_VARIABLE,
                     &[ptr_ty, var_id, STORAGE_FUNCTION],
                 );
+            }
+            if let (Some(ps_var), Some(bits)) = (fixed_ps_var, fixed_ps) {
+                let c = b.const_f32(bits);
+                push_op(&mut b.body, OP_STORE, &[ps_var, c]);
             }
         }
 
@@ -3357,6 +3442,14 @@ mod tests {
         let _ = bad_q.emit(b0, None, Inst::Return);
         collect_resources(&mut bad_q, &mut IrPassBudget::new(1024)).unwrap();
         assert!(emit_spirv(&bad_q, &DeviceCaps::default()).is_err());
+        assert_eq!(
+            input_var_key(ShaderStage::Fragment, AttrId::PointCoord(2)),
+            None
+        );
+        assert_eq!(
+            input_var_key(ShaderStage::Fragment, AttrId::PointCoord(3)),
+            None
+        );
     }
 
     #[test]

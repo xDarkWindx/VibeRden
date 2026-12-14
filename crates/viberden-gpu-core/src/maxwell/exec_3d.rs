@@ -231,6 +231,15 @@ pub struct Maxwell3dDrawSnapshot {
     pub surface_clip: Maxwell3dSurfaceClip,
     /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
     pub framebuffer_srgb: bool,
+    /// Fixed-function point diameter IEEE-754 `f32` bits (`POINT_SIZE`, `0x0546`, default `1.0`).
+    pub point_size_bits: u32,
+    /// Whether vertex shader `gl_PointSize` output overrides fixed-function `POINT_SIZE`
+    /// (`POINT_SIZE_ATTRIBUTE`, `0x0644`, bit 0).
+    pub point_size_program_enable: bool,
+    /// Whether point sprite coordinate replacement is enabled (`POINT_SPRITE_ENABLE`, `0x0548`).
+    pub point_sprite_enable: bool,
+    /// Point sprite coordinate origin (`POINT_SPRITE`, `0x0581`, bit 2: `true = Top`, `false = Bottom`).
+    pub point_sprite_origin_top: bool,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -400,6 +409,10 @@ fn build_draw_snapshot_common(
         window_origin: state.window_origin,
         surface_clip: state.surface_clip,
         framebuffer_srgb: state.framebuffer_srgb,
+        point_size_bits: state.point_size_bits,
+        point_size_program_enable: state.point_size_program_enable,
+        point_sprite_enable: state.point_sprite_enable,
+        point_sprite_origin_top: state.point_sprite_origin_top,
     })
 }
 

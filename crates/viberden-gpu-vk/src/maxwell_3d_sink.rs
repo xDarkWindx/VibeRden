@@ -175,6 +175,7 @@ fn map_draw_rasterizer_state(
     Ok(RasterizerState {
         cull_mode,
         front_face,
+        fixed_point_size_bits: None,
     })
 }
 
@@ -2527,6 +2528,39 @@ fn prepare_zeta_clear_raw(
     Ok(raw)
 }
 
+fn map_draw_depth_state(
+    depth: viberden_gpu_core::Maxwell3dDepthState,
+) -> Result<DepthState, GpuExecError> {
+    Ok(DepthState {
+        test_enable: depth.test_enable,
+        write_enable: depth.write_enable,
+        compare_op: if depth.test_enable {
+            map_maxwell_compare_op(depth.compare_func)?
+        } else {
+            CompareOp::Less
+        },
+    })
+}
+
+fn resolve_fixed_point_size_bits(
+    topology: Maxwell3dTopology,
+    cmd: &Maxwell3dDrawSnapshot,
+    vs_output_attrs: &[AttrId],
+) -> Result<Option<u32>, GpuExecError> {
+    let vs_writes_point_size = vs_output_attrs.contains(&AttrId::PointSize);
+    if topology == Maxwell3dTopology::PointList
+        && !(cmd.point_size_program_enable && vs_writes_point_size)
+    {
+        let pt_size = f32::from_bits(cmd.point_size_bits);
+        if !pt_size.is_finite() || pt_size <= 0.0 {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"));
+        }
+        Ok(Some(cmd.point_size_bits))
+    } else {
+        Ok(None)
+    }
+}
+
 fn validate_fs_window_origin(
     window_origin: Maxwell3dWindowOrigin,
     input_attrs: &[AttrId],
@@ -2886,15 +2920,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.pixel_width,
             ctx.height,
         )?;
-        let depth_state = DepthState {
-            test_enable: cmd.depth_state.test_enable,
-            write_enable: cmd.depth_state.write_enable,
-            compare_op: if cmd.depth_state.test_enable {
-                map_maxwell_compare_op(cmd.depth_state.compare_func)?
-            } else {
-                CompareOp::Less
-            },
-        };
+        let depth_state = map_draw_depth_state(cmd.depth_state)?;
         let blend_states = map_draw_blend_states(cmd, ctx.rts.len())?;
 
         let vs_bytecode =
@@ -2909,6 +2935,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fs_tr =
             self.translate_stage_shader(&fs_bytecode, &fs_cfg, "maxwell3d_fs_translate_failed")?;
         validate_fs_window_origin(cmd.window_origin, &fs_tr.resources.input_attrs)?;
+        let fixed_point_size_bits =
+            resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs)?;
 
         let mut cbufs = Vec::new();
         fetch_stage_cbufs(
@@ -2999,7 +3027,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             stencil_state: ctx.stencil_state,
             blend_states,
             blend_constants: cmd.blend_color_bits.map(f32::from_bits),
-            rasterizer_state: ctx.rasterizer_state,
+            rasterizer_state: RasterizerState {
+                fixed_point_size_bits,
+                ..ctx.rasterizer_state
+            },
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
             kind,
@@ -4098,6 +4129,10 @@ mod tests {
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
             framebuffer_srgb: true,
+            point_size_bits: 1.0_f32.to_bits(),
+            point_size_program_enable: false,
+            point_sprite_enable: false,
+            point_sprite_origin_top: false,
         }
     }
 
@@ -8763,6 +8798,7 @@ mod tests {
             Ok(RasterizerState {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::Clockwise,
+                fixed_point_size_bits: None,
             })
         );
         assert_eq!(
@@ -8770,6 +8806,7 @@ mod tests {
             Ok(RasterizerState {
                 cull_mode: CullMode::Front,
                 front_face: FrontFace::CounterClockwise,
+                fixed_point_size_bits: None,
             })
         );
     }
@@ -11396,5 +11433,205 @@ mod tests {
         let report = h.sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w18_fixed_point_size_3_4_8_and_point_coord() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0020_0000u32,
+            0x0030_0000u32,
+            0x0050_0000u64,
+        );
+        let (w, h) = (16u32, 16u32);
+        let pitch = w * 4;
+        bus.map_zero(u64::from(rt_va), (pitch * h) as usize);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let ipa_s = (0xE000u64 << 48) | (0xB8u64 << 30) | PRED_PT | (255u64 << 8);
+        let ipa_t = (0xE000u64 << 48) | (0xB9u64 << 30) | PRED_PT | (255u64 << 8) | 1;
+        let fs = build_shader_stream(
+            fs_hdr,
+            &[
+                ipa_s,
+                ipa_t,
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va) + 0x1000, &fs);
+
+        let vb: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        bus.write_bytes(u64::from(vb_va), &vb);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 15).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        for (seq, (pt_size, expected_count)) in [(3.0f32, 9usize), (4.0, 16), (8.0, 64)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0x0000, 0xB197);
+            push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+            push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::RT_BASE,
+                &[0, rt_va, pitch, h, 0xD5, 1 << 12, 1, 0, 0],
+            );
+            push_inc(&mut pb, maxwell3d_reg::CLEAR_COLOR_BASE, &[0, 0, 0, 0]);
+            push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+                &[
+                    8.0_f32.to_bits(),
+                    8.0_f32.to_bits(),
+                    0.5_f32.to_bits(),
+                    8.0_f32.to_bits(),
+                    8.0_f32.to_bits(),
+                    0.5_f32.to_bits(),
+                ],
+            );
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::VIEWPORT_BASE,
+                &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+            );
+            push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+            push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+            push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+            push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::VERTEX_STREAMS_BASE,
+                &[(1 << 12) | 16, 0, vb_va],
+            );
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+                &[0, vb_va + 15],
+            );
+            push_one(
+                &mut pb,
+                maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+                (7 << 27) | (0x01 << 21),
+            );
+            push_one(&mut pb, maxwell3d_reg::POINT_SIZE_ATTRIBUTE, 0x1B1);
+            push_one(&mut pb, maxwell3d_reg::POINT_SIZE, pt_size.to_bits());
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+            let pb_va = cmd_va + (seq as u64) * 0x1000;
+            bus.write_words(pb_va, &pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new((seq as u64) + 1),
+                &[make_gpfifo_entry(pb_va, pb.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+
+            let fb = bus.read_bytes(u64::from(rt_va), (pitch * h) as usize);
+            let drawn = fb
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] == 255)
+                .count();
+            assert_eq!(drawn, expected_count, "point size {pt_size}");
+            if expected_count == 64 {
+                let tl_off = ((4 * w + 4) * 4) as usize;
+                let br_off = ((11 * w + 11) * 4) as usize;
+                assert!(fb[tl_off].abs_diff(16) <= 1, "tl.r={}", fb[tl_off]);
+                assert!(fb[tl_off + 1].abs_diff(16) <= 1, "tl.g={}", fb[tl_off + 1]);
+                assert!(fb[br_off].abs_diff(239) <= 1, "br.r={}", fb[br_off]);
+                assert!(fb[br_off + 1].abs_diff(239) <= 1, "br.g={}", fb[br_off + 1]);
+            }
+        }
+
+        let mut bad_pb = Vec::new();
+        push_one(&mut bad_pb, maxwell3d_reg::POINT_SIZE, 0.0_f32.to_bits());
+        push_one(&mut bad_pb, maxwell3d_reg::DRAW_BEGIN, 0);
+        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
+        push_one(&mut bad_pb, maxwell3d_reg::DRAW_END, 0);
+        let bad_va = cmd_va + 0x4000;
+        bus.write_words(bad_va, &bad_pb);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(4),
+                &[make_gpfifo_entry(bad_va, bad_pb.len())],
+                &mut bus,
+                &mut sink,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"))
+        );
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn resolve_fixed_point_size_bits_covers_topology_and_program_override() {
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(64)).unwrap(),
+        };
+        let mut cmd = sample_draw_snapshot(rt);
+        cmd.point_size_bits = 4.0_f32.to_bits();
+        cmd.point_size_program_enable = false;
+        assert_eq!(
+            super::resolve_fixed_point_size_bits(Maxwell3dTopology::TriangleList, &cmd, &[]),
+            Ok(None)
+        );
+        assert_eq!(
+            super::resolve_fixed_point_size_bits(
+                Maxwell3dTopology::PointList,
+                &cmd,
+                &[viberden_shader::AttrId::PointSize]
+            ),
+            Ok(Some(4.0_f32.to_bits()))
+        );
+        cmd.point_size_program_enable = true;
+        assert_eq!(
+            super::resolve_fixed_point_size_bits(
+                Maxwell3dTopology::PointList,
+                &cmd,
+                &[viberden_shader::AttrId::PointSize]
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            super::resolve_fixed_point_size_bits(Maxwell3dTopology::PointList, &cmd, &[]),
+            Ok(Some(4.0_f32.to_bits()))
+        );
     }
 }

@@ -46,6 +46,10 @@ pub struct LocalVar {
 pub enum AttrId {
     /// Built-in clip-space position (`gl_Position` / `gl_FragCoord`), component `0..4`.
     Position(u8),
+    /// Built-in vertex point diameter (`gl_PointSize`, Maxwell offset `0x06C`).
+    PointSize,
+    /// Built-in fragment point sprite coordinate (`gl_PointCoord`, `0 = S/x`, `1 = T/y`, `0x2E0`/`0x2E4`).
+    PointCoord(u8),
     /// Generic vertex/varying attribute `(location: 0..32, component: 0..4)`.
     Generic(u8, u8),
     /// Fragment color attachment `(render_target: 0..8, component: 0..4)`.

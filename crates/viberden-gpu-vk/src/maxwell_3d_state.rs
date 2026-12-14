@@ -100,6 +100,8 @@ impl FrontFace {
 pub struct RasterizerState {
     pub cull_mode: CullMode,
     pub front_face: FrontFace,
+    /// Optional fixed-function Vertex `BuiltIn PointSize` override (IEEE-754 `f32` bits).
+    pub fixed_point_size_bits: Option<u32>,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1378,6 +1380,7 @@ mod tests {
             RasterizerState {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::CounterClockwise,
+                fixed_point_size_bits: None,
             }
         );
     }

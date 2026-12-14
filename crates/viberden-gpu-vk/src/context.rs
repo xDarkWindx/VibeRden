@@ -372,7 +372,8 @@ fn init_logical_device(
     dev_exts: &[String],
     enable_maint1: bool,
     allow_independent_blend: bool,
-) -> Res<bool> {
+    allow_large_points: bool,
+) -> Res<(bool, bool)> {
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
@@ -386,9 +387,13 @@ fn init_logical_device(
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
     let independent_blend = allow_independent_blend && supported_10.independent_blend == vk::TRUE;
+    let large_points = allow_large_points && supported_10.large_points == vk::TRUE;
     let mut en10 = vk::PhysicalDeviceFeatures::default();
     if independent_blend {
         en10 = en10.independent_blend(true);
+    }
+    if large_points {
+        en10 = en10.large_points(true);
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
@@ -439,7 +444,7 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok(independent_blend)
+    Ok((independent_blend, large_points))
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
@@ -451,6 +456,7 @@ pub struct VkHeadlessContext {
     surface_kind: HeadlessSurfaceKind,
     swapchain_maintenance1: bool,
     independent_blend: bool,
+    large_points: bool,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -458,7 +464,7 @@ impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
     /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
-        Self::new_internal(config, true, true)
+        Self::new_internal(config, true, true, true)
     }
 
     #[cfg(test)]
@@ -466,7 +472,7 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, allow_maintenance1, true)
+        Self::new_internal(config, allow_maintenance1, true, true)
     }
 
     #[cfg(test)]
@@ -474,13 +480,22 @@ impl VkHeadlessContext {
         config: &VkHeadlessConfig,
         allow_independent_blend: bool,
     ) -> Res<Self> {
-        Self::new_internal(config, true, allow_independent_blend)
+        Self::new_internal(config, true, allow_independent_blend, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_large_points(
+        config: &VkHeadlessConfig,
+        allow_large_points: bool,
+    ) -> Res<Self> {
+        Self::new_internal(config, true, true, allow_large_points)
     }
 
     fn new_internal(
         config: &VkHeadlessConfig,
         allow_maintenance1: bool,
         allow_independent_blend: bool,
+        allow_large_points: bool,
     ) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
@@ -568,13 +583,14 @@ impl VkHeadlessContext {
             &reqs.device_extensions,
             config.require_validation,
         )?;
-        let independent_blend = init_logical_device(
+        let (independent_blend, large_points) = init_logical_device(
             guard.0.as_mut().ok_or_else(destroyed_err)?,
             pdev,
             qfi,
             &reqs.device_extensions,
             swapchain_maintenance1,
             allow_independent_blend,
+            allow_large_points,
         )?;
         Ok(Self {
             handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
@@ -584,6 +600,7 @@ impl VkHeadlessContext {
             surface_kind,
             swapchain_maintenance1,
             independent_blend,
+            large_points,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -602,6 +619,12 @@ impl VkHeadlessContext {
     #[must_use]
     pub const fn independent_blend_enabled(&self) -> bool {
         self.independent_blend
+    }
+
+    /// Returns whether Vulkan 1.0 `largePoints` was enabled on the logical device.
+    #[must_use]
+    pub const fn large_points_enabled(&self) -> bool {
+        self.large_points
     }
 
     #[must_use]

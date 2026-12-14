@@ -114,6 +114,10 @@ pub mod maxwell3d_reg {
     pub const GLOBAL_BASE_VERTEX_INDEX: u16 = 0x050D;
     /// `GLOBAL_BASE_INSTANCE_INDEX` (`0x1438 / 4`).
     pub const GLOBAL_BASE_INSTANCE_INDEX: u16 = 0x050E;
+    /// `POINT_SIZE` (`0x1518 / 4`, IEEE-754 `f32`, power-on default `1.0`).
+    pub const POINT_SIZE: u16 = 0x0546;
+    /// `POINT_SPRITE_ENABLE` (`0x1520 / 4`).
+    pub const POINT_SPRITE_ENABLE: u16 = 0x0548;
     /// `ZETA_ENABLE` (`0x1538 / 4`).
     pub const ZETA_ENABLE: u16 = 0x054E;
     /// `TEX_SAMPLER` (TSC pool) base (`0x155C / 4`: `addr_hi`, `addr_lo`, `limit`).
@@ -132,6 +136,8 @@ pub mod maxwell3d_reg {
     pub const STENCIL_BACK_OP_FUNC: u16 = 0x0569;
     /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
+    /// `POINT_SPRITE` (`0x1604 / 4`: bit 2 = `origin`, `0 = Bottom`, `1 = Top`).
+    pub const POINT_SPRITE: u16 = 0x0581;
     /// `PROGRAM_REGION` base (`0x1608 / 4`: `addr_hi`, `addr_lo`).
     pub const PROGRAM_REGION_BASE: u16 = 0x0582;
     /// `DRAW_END` (`0x1614 / 4`).
@@ -144,6 +150,8 @@ pub mod maxwell3d_reg {
     pub const INDEX_BUFFER_COUNT: u16 = 0x05F8;
     /// `VERTEX_STREAM_INSTANCES[0]` base (`0x1880 / 4`), `32` streams.
     pub const VERTEX_STREAM_INSTANCES_BASE: u16 = 0x0620;
+    /// `POINT_SIZE_ATTRIBUTE` (`0x1910 / 4`: bit 0 = program point-size enable).
+    pub const POINT_SIZE_ATTRIBUTE: u16 = 0x0644;
     /// `GL_CULL_TEST_ENABLED` (`0x1918 / 4`).
     pub const GL_CULL_TEST_ENABLED: u16 = 0x0646;
     /// `GL_FRONT_FACE` (`0x191C / 4`).
@@ -531,6 +539,15 @@ pub struct Maxwell3dDrawState {
     pub surface_clip: Maxwell3dSurfaceClip,
     /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
     pub framebuffer_srgb: bool,
+    /// Fixed-function point diameter IEEE-754 `f32` bits (`POINT_SIZE`, `0x0546`, default `1.0`).
+    pub point_size_bits: u32,
+    /// Whether vertex shader `gl_PointSize` output overrides fixed-function `POINT_SIZE`
+    /// (`POINT_SIZE_ATTRIBUTE`, `0x0644`, bit 0).
+    pub point_size_program_enable: bool,
+    /// Whether point sprite coordinate replacement is enabled (`POINT_SPRITE_ENABLE`, `0x0548`).
+    pub point_sprite_enable: bool,
+    /// Point sprite coordinate origin (`POINT_SPRITE`, `0x0581`, bit 2: `true = Top`, `false = Bottom`).
+    pub point_sprite_origin_top: bool,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -728,6 +745,7 @@ impl Maxwell3dEngine {
         }
         let mut regs = RegisterBank::new();
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
+        regs.set_reset_default(maxwell3d_reg::POINT_SIZE, 1.0_f32.to_bits());
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
         regs.set_reset_default(maxwell3d_reg::GL_CULL_FACE, 0x0405);
         // Stencil power-on defaults (`Vibeden maxwell_3d.cpp:243-255`).
@@ -1532,15 +1550,7 @@ impl Maxwell3dEngine {
             "maxwell3d_program_region",
         )?;
 
-        let mut shader_offsets = [None; NUM_SHADER_STAGES];
-        for (stage, slot) in shader_offsets.iter_mut().enumerate() {
-            let p_base = maxwell3d_reg::PIPELINES_BASE
-                .wrapping_add(u16::try_from(stage).unwrap_or(0).wrapping_mul(0x10));
-            let enabled = (self.regs.read(p_base) & 1) != 0 || stage == 1;
-            if enabled {
-                *slot = Some(self.regs.read(p_base.wrapping_add(1)));
-            }
-        }
+        let shader_offsets = self.decode_shader_offsets();
 
         let base_vertex = self
             .regs
@@ -1597,6 +1607,11 @@ impl Maxwell3dEngine {
             window_origin: self.decode_window_origin(),
             surface_clip: self.decode_surface_clip(),
             framebuffer_srgb: self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0,
+            point_size_bits: self.regs.read(maxwell3d_reg::POINT_SIZE),
+            point_size_program_enable: (self.regs.read(maxwell3d_reg::POINT_SIZE_ATTRIBUTE) & 1)
+                != 0,
+            point_sprite_enable: self.regs.read(maxwell3d_reg::POINT_SPRITE_ENABLE) != 0,
+            point_sprite_origin_top: ((self.regs.read(maxwell3d_reg::POINT_SPRITE) >> 2) & 1) != 0,
         })
     }
 
@@ -1653,6 +1668,19 @@ impl Maxwell3dEngine {
             y: low_u16(vert),
             height: high_u16(vert),
         }
+    }
+
+    fn decode_shader_offsets(&self) -> [Option<u32>; NUM_SHADER_STAGES] {
+        let mut shader_offsets = [None; NUM_SHADER_STAGES];
+        for (stage, slot) in shader_offsets.iter_mut().enumerate() {
+            let p_base = maxwell3d_reg::PIPELINES_BASE
+                .wrapping_add(u16::try_from(stage).unwrap_or(0).wrapping_mul(0x10));
+            let enabled = (self.regs.read(p_base) & 1) != 0 || stage == 1;
+            if enabled {
+                *slot = Some(self.regs.read(p_base.wrapping_add(1)));
+            }
+        }
+        shader_offsets
     }
 
     fn decode_scissor0(&self) -> Maxwell3dScissor {
@@ -4240,6 +4268,61 @@ mod tests {
         assert_eq!(state.blend_states[0].alpha_op, 0x8006);
         assert_eq!(state.blend_states[0].src_alpha_factor, 0xC001);
         assert_eq!(state.blend_states[0].dst_alpha_factor, 0x4000);
+        Ok(())
+    }
+
+    #[test]
+    fn draw_decodes_point_size_and_point_sprite_registers() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for point defaults".into());
+        };
+        assert_eq!(state.point_size_bits, 1.0_f32.to_bits());
+        assert!(!state.point_size_program_enable);
+        assert!(!state.point_sprite_enable);
+        assert!(!state.point_sprite_origin_top);
+
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POINT_SIZE,
+            8.0_f32.to_bits(),
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::POINT_SIZE_ATTRIBUTE,
+            0x1B1,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::POINT_SPRITE_ENABLE, 1, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::POINT_SPRITE, 1 << 2, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for point state".into());
+        };
+        assert_eq!(state.point_size_bits, 8.0_f32.to_bits());
+        assert!(state.point_size_program_enable);
+        assert!(state.point_sprite_enable);
+        assert!(state.point_sprite_origin_top);
         Ok(())
     }
 

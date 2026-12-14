@@ -189,6 +189,10 @@ pub struct TranslateConfig {
     pub ir_visit_budget: u32,
     pub watchdog_threshold_ms: u64,
     pub color_output_types: [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+    /// Optional fixed-function Vertex `BuiltIn PointSize` override (IEEE-754 `f32` bits).
+    /// When `Some(bits)` on a Vertex shader, `gl_PointSize` is emitted with this constant value
+    /// and any shader `AST 0x06C` store is ignored (matching Maxwell `POINT_SIZE_ATTRIBUTE == 0`).
+    pub fixed_state_point_size: Option<u32>,
 }
 
 impl Default for TranslateConfig {
@@ -200,6 +204,7 @@ impl Default for TranslateConfig {
             ir_visit_budget: 65_536,
             watchdog_threshold_ms: 200,
             color_output_types: [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
+            fixed_state_point_size: None,
         }
     }
 }
@@ -346,12 +351,19 @@ impl ShaderCacheKey {
             TRANSLATOR_REVISION,
             &config.device_caps,
         );
-        let output_bits = if stage == ShaderStage::Fragment {
-            pack_color_output_types(&config.color_output_types)
-        } else {
-            0
-        };
-        hasher.write_u64(output_bits);
+        match stage {
+            ShaderStage::Fragment => {
+                hasher.write_u64(pack_color_output_types(&config.color_output_types));
+            }
+            ShaderStage::Vertex => match config.fixed_state_point_size {
+                Some(bits) => {
+                    hasher.write_u64(1);
+                    hasher.write_u64(u64::from(bits));
+                }
+                None => hasher.write_u64(0),
+            },
+            _ => hasher.write_u64(0),
+        }
         Self(hasher.finish())
     }
 }
@@ -812,5 +824,26 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_signed);
         assert_eq!(vert_float, vert_unsigned);
         assert_eq!(vert_float, vert_signed);
+
+        // Vertex stage keys MUST differ across fixed_state_point_size values; Fragment invariant.
+        let mut cfg_ps0 = cfg_float;
+        cfg_ps0.fixed_state_point_size = Some(0);
+        let mut cfg_ps1 = cfg_float;
+        cfg_ps1.fixed_state_point_size = Some(1.0_f32.to_bits());
+        let mut cfg_ps8 = cfg_float;
+        cfg_ps8.fixed_state_point_size = Some(8.0_f32.to_bits());
+        let vert_ps0 =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ps0);
+        let vert_ps1 =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ps1);
+        let vert_ps8 =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ps8);
+        assert_ne!(vert_float, vert_ps0);
+        assert_ne!(vert_float, vert_ps1);
+        assert_ne!(vert_float, vert_ps8);
+        assert_ne!(vert_ps1, vert_ps8);
+        let frag_ps8 =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ps8);
+        assert_eq!(frag_float, frag_ps8);
     }
 }

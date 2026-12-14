@@ -510,6 +510,30 @@ impl LowerCtx<'_> {
         if neg_ab {
             let zero = self.const_u32(0);
             prod = self.emit(Some(IrType::U32), Inst::ISub(zero, prod));
+            if hi {
+                // 64-bit product negation borrow: hi32(-(a * b)) = -hi32(a * b) - (lo32(a * b) != 0 ? 1 : 0).
+                let lo = self.emit(Some(IrType::U32), Inst::IMul(op_a, op_b));
+                let lo_nz = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Ne,
+                        signed: false,
+                        lhs: lo,
+                        rhs: zero,
+                    },
+                );
+                let one = self.const_u32(1);
+                let borrow = self.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond: lo_nz,
+                        if_true: one,
+                        if_false: zero,
+                        ty: IrType::U32,
+                    },
+                );
+                prod = self.emit(Some(IrType::U32), Inst::ISub(prod, borrow));
+            }
         }
         if neg_c {
             let zero = self.const_u32(0);
@@ -901,7 +925,18 @@ mod tests {
         assert!(r.iter().any(|(_, i)| matches!(i, Inst::IAdd(_, _))));
         assert!(!r.iter().any(|(_, i)| matches!(i, Inst::ISub(_, _))));
 
-        // IMAD_cr hi S32.S32 + neg_ab -> LoadCbuf + SMulHi + 1 ISub + IAdd.
+        // IMAD_reg lo + neg_ab -> IMul + 1 ISub + IAdd (no 64-bit borrow CmpU32/Select).
+        let imad_reg_neg = imad_reg | (1u64 << 52);
+        let rn = lower_fs(&[imad_reg_neg, EXIT]).unwrap();
+        assert_eq!(
+            rn.iter()
+                .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
+                .count(),
+            1
+        );
+        assert!(!rn.iter().any(|(_, i)| matches!(i, Inst::CmpU32 { .. })));
+
+        // IMAD_cr hi S32.S32 + neg_ab -> LoadCbuf + SMulHi + 64-bit negation borrow (IMul + CmpU32 Ne + Select(1,0) + 2 ISub) + IAdd.
         let imad_cr = (0x4A00u64 << 48)
             | (1u64 << 54) // hi
             | (1u64 << 53) // signed_b
@@ -919,15 +954,57 @@ mod tests {
                 byte_offset: 8
             }
         )));
-        assert!(cr.iter().any(|(_, i)| matches!(i, Inst::SMulHi(_, _))));
-        assert_eq!(
-            cr.iter()
-                .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
-                .count(),
-            1
-        );
+        let hi_id = cr
+            .iter()
+            .find_map(|(id, i)| matches!(i, Inst::SMulHi(_, _)).then_some(*id))
+            .expect("SMulHi");
+        let lo_id = cr
+            .iter()
+            .find_map(|(id, i)| matches!(i, Inst::IMul(_, _)).then_some(*id))
+            .expect("IMul for 64-bit borrow");
+        let cmp_id = cr
+            .iter()
+            .find_map(|(id, i)| {
+                matches!(
+                    i,
+                    Inst::CmpU32 {
+                        op: CmpOp::Ne,
+                        signed: false,
+                        lhs,
+                        ..
+                    } if *lhs == lo_id
+                )
+                .then_some(*id)
+            })
+            .expect("CmpU32 Ne on lo32");
+        let borrow_id = cr
+            .iter()
+            .find_map(|(id, i)| {
+                matches!(
+                    i,
+                    Inst::Select {
+                        cond,
+                        ty: IrType::U32,
+                        ..
+                    } if *cond == cmp_id
+                )
+                .then_some(*id)
+            })
+            .expect("Select borrow");
+        let isubs: Vec<(ValueId, ValueId, ValueId)> = cr
+            .iter()
+            .filter_map(|(id, i)| match *i {
+                Inst::ISub(lhs, rhs) => Some((*id, lhs, rhs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(isubs.len(), 2);
+        assert_eq!(isubs[0].2, hi_id);
+        assert_eq!(isubs[1].1, isubs[0].0);
+        assert_eq!(isubs[1].2, borrow_id);
+        assert!(cr.iter().any(|(_, i)| *i == Inst::ConstU32(1)));
 
-        // IMAD_rc hi U32.U32 + neg_c -> LoadCbuf (src_c) + UMulHi + 1 ISub + IAdd.
+        // IMAD_rc hi U32.U32 + neg_c -> LoadCbuf (src_c) + UMulHi + 1 ISub + IAdd (no IMul borrow).
         let imad_rc = (0x5200u64 << 48)
             | (1u64 << 54) // hi
             | (1u64 << 51) // neg_c
@@ -944,6 +1021,7 @@ mod tests {
             }
         )));
         assert!(rc.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert!(!rc.iter().any(|(_, i)| matches!(i, Inst::IMul(_, _))));
         assert_eq!(
             rc.iter()
                 .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
@@ -951,7 +1029,7 @@ mod tests {
             1
         );
 
-        // IMAD_imm hi S32.U32 + neg_ab + neg_c -> ConstU32 + UMulHi + 3 ISub + IAdd.
+        // IMAD_imm hi S32.U32 + neg_ab + neg_c -> ConstU32 + UMulHi + 4 ISub (mixed + neg_hi + borrow + neg_c) + IAdd.
         let imad_imm = (0x3400u64 << 48)
             | (1u64 << 54) // hi
             | (1u64 << 52) // neg_ab
@@ -968,7 +1046,7 @@ mod tests {
             im.iter()
                 .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
                 .count(),
-            3
+            4
         );
 
         // IMAD CC (47), X (49), SAT (50) fail closed.

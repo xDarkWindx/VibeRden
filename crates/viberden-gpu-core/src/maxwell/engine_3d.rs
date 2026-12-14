@@ -357,7 +357,9 @@ pub struct Maxwell3dVertexStream {
     pub limit: GpuVAddr,
     /// Per-element stride in bytes (`bits [0..12)`).
     pub stride: u16,
-    /// Instance divisor (`frequency` when `VERTEX_STREAM_INSTANCES[i] != 0`, else `0`).
+    /// Whether `VERTEX_STREAM_INSTANCES[i] != 0` (per-instance stream rate).
+    pub instanced: bool,
+    /// Instance divisor (`frequency` when `instanced`, else `0`).
     pub divisor: u32,
     /// Validated GPU virtual address footprint.
     pub range: GpuVAddrRange,
@@ -1754,6 +1756,7 @@ impl Maxwell3dEngine {
                 gpu_va: start,
                 limit: end,
                 stride: low_u16(ctl & 0x0FFF),
+                instanced,
                 divisor,
                 range,
             });
@@ -3829,6 +3832,101 @@ mod tests {
         };
         assert!(!state.stencil_state.two_side_enable);
         assert_eq!(state.stencil_state.back, state.stencil_state.front);
+        Ok(())
+    }
+
+    #[test]
+    fn vertex_stream_instanced_flag_is_distinct_from_divisor_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // Stream 0: not instanced, non-zero frequency reg ignored -> instanced=false, divisor=0.
+        let s0 = maxwell3d_reg::VERTEX_STREAMS_BASE;
+        write_reg(&mut eng, s0, (1 << 12) | 16, &mut ops)?;
+        write_reg(&mut eng, s0 + 1, 0, &mut ops)?;
+        write_reg(&mut eng, s0 + 2, 0x1000, &mut ops)?;
+        write_reg(&mut eng, s0 + 3, 5, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            0,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 1,
+            0x10FF,
+            &mut ops,
+        )?;
+        // Stream 1: instanced=true with frequency=0 -> instanced=true, divisor=0.
+        let s1 = maxwell3d_reg::VERTEX_STREAMS_BASE + 4;
+        write_reg(&mut eng, s1, (1 << 12) | 4, &mut ops)?;
+        write_reg(&mut eng, s1 + 1, 0, &mut ops)?;
+        write_reg(&mut eng, s1 + 2, 0x2000, &mut ops)?;
+        write_reg(&mut eng, s1 + 3, 0, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 2,
+            0,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 3,
+            0x203F,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_INSTANCES_BASE + 1,
+            1,
+            &mut ops,
+        )?;
+        // Stream 2: instanced=true with frequency=1 -> instanced=true, divisor=1.
+        let s2 = maxwell3d_reg::VERTEX_STREAMS_BASE + 8;
+        write_reg(&mut eng, s2, (1 << 12) | 4, &mut ops)?;
+        write_reg(&mut eng, s2 + 1, 0, &mut ops)?;
+        write_reg(&mut eng, s2 + 2, 0x3000, &mut ops)?;
+        write_reg(&mut eng, s2 + 3, 1, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 4,
+            0,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 5,
+            0x303F,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_STREAM_INSTANCES_BASE + 2,
+            1,
+            &mut ops,
+        )?;
+
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert_eq!(state.vertex_streams.len(), 3);
+        assert!(!state.vertex_streams[0].instanced);
+        assert_eq!(state.vertex_streams[0].divisor, 0);
+        assert!(state.vertex_streams[1].instanced);
+        assert_eq!(state.vertex_streams[1].divisor, 0);
+        assert!(state.vertex_streams[2].instanced);
+        assert_eq!(state.vertex_streams[2].divisor, 1);
         Ok(())
     }
 

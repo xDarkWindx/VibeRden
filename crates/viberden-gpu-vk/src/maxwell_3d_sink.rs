@@ -310,14 +310,14 @@ pub fn map_maxwell_vertex_layout(
             .ok_or(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vertex_stream",
             })?;
-        let input_rate = match stream.divisor {
-            0 => Maxwell3dVertexInputRate::Vertex,
-            1 => Maxwell3dVertexInputRate::Instance,
-            _ => {
-                return Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell3d_vertex_divisor",
-                });
-            }
+        let input_rate = if !stream.instanced {
+            Maxwell3dVertexInputRate::Vertex
+        } else if stream.divisor == 1 {
+            Maxwell3dVertexInputRate::Instance
+        } else {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_vertex_divisor",
+            });
         };
         let format = map_maxwell_vertex_format(attr.format, attr.size, attr.bgra)?;
         let binding = u32::from(stream.index);
@@ -3240,6 +3240,7 @@ mod tests {
             gpu_va: GpuVAddr::new(0x1000),
             limit: GpuVAddr::new(0x1FFF),
             stride: 40,
+            instanced: false,
             divisor: 0,
             range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(0x1000)).unwrap(),
         };
@@ -3347,24 +3348,28 @@ mod tests {
             }]
         );
 
-        // Missing stream, divisor > 1, bgra on float, unsupported format/size all fail closed;
-        // divisor == 1 maps cleanly to per-instance input rate.
+        // Missing stream, instanced with divisor != 1 (including 0 and 2), bgra on float, and
+        // unsupported format/size all fail closed; instanced + divisor == 1 maps to Instance.
         assert!(map_maxwell_vertex_layout(&[], &attribs).is_err());
         let mut inst_stream = stream0;
+        inst_stream.instanced = true;
         inst_stream.divisor = 1;
         let inst_layout = map_maxwell_vertex_layout(&[inst_stream], &attribs[..1]).unwrap();
         assert_eq!(
             inst_layout.streams,
             vec![Maxwell3dVertexStreamLayout::instance(0, 40)]
         );
-        let mut bad_stream = stream0;
-        bad_stream.divisor = 2;
-        assert_eq!(
-            map_maxwell_vertex_layout(&[bad_stream], &attribs),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_vertex_divisor"
-            })
-        );
+        for bad_div in [0u32, 2] {
+            let mut bad_stream = stream0;
+            bad_stream.instanced = true;
+            bad_stream.divisor = bad_div;
+            assert_eq!(
+                map_maxwell_vertex_layout(&[bad_stream], &attribs),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_divisor"
+                })
+            );
+        }
         let mut bad = attribs[0];
         bad.stream = 1;
         assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
@@ -8619,6 +8624,7 @@ mod tests {
             gpu_va: GpuVAddr::new(vb_va),
             limit: GpuVAddr::new(vb_va + u64::try_from(verts.len()).unwrap() - 1),
             stride: 16,
+            instanced: false,
             divisor: 0,
             range: GpuVAddrRange::new(
                 GpuVAddr::new(vb_va),

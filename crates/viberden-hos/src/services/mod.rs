@@ -9,6 +9,7 @@ pub mod applet;
 pub mod csrng;
 pub mod fsp_srv;
 pub mod hid;
+pub mod lm;
 pub mod nvdrv;
 pub mod romfs;
 pub mod sd_fs;
@@ -50,6 +51,10 @@ pub use hid::{
     HID_NPAD_ENTRY_COUNT, HID_NPAD_ENTRY_STRIDE, HID_NPAD_FIRST_LIFO_OFFSET,
     HID_NPAD_GENERIC_LIFO_COUNT, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_SHM_OFFSET,
     HID_SHARED_MEMORY_SIZE, HidServer, encode_hid_shared_memory, init_hid_shared_memory,
+};
+pub use lm::{
+    LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
+    LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState, LogManager, Logger, extract_text_log,
 };
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
@@ -111,6 +116,7 @@ pub struct ServiceSet {
     apm_state: Arc<Mutex<ApmState>>,
     account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
+    lm_state: Arc<Mutex<LmState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
     serial_number: String,
@@ -144,6 +150,7 @@ impl ServiceSet {
             apm_state,
             account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
+            lm_state: Arc::new(Mutex::new(LmState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
             ))),
@@ -268,6 +275,11 @@ impl ServiceSet {
         let csrng_state = Arc::clone(&self.csrng_state);
         registry.register("csrng", move || {
             Box::new(CsrngService::with_state(Arc::clone(&csrng_state)))
+        })?;
+
+        let lm_state = Arc::clone(&self.lm_state);
+        registry.register("lm", move || {
+            Box::new(LogManager::with_state(Arc::clone(&lm_state)))
         })?;
 
         registry.register("aoc:u", || Box::new(AddOnContentManager::new()))?;
@@ -715,7 +727,7 @@ mod tests {
             "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
             "nvdrv:s", "nvdrv:t",
         ];
-        let extra_commercial_services = ["acc:u0", "acc:u1"];
+        let extra_commercial_services = ["acc:u0", "acc:u1", "lm"];
         assert_eq!(
             reg.len(),
             registered_names.len() + extra_commercial_services.len()

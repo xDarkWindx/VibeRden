@@ -92,9 +92,11 @@ pub use runner::{
 };
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use services::{
-    FSP_STORAGE_COMMANDS, MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET,
-    ROMFS_HEADER_SIZE, RomFsEntry, RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView,
-    StorageHandle, VirtualStorage, build_romfs_image, build_romfs_layout, romfs_hash_name,
+    FSP_STORAGE_COMMANDS, LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES,
+    LM_PACKET_HEADER_SIZE, LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState, LogManager, Logger,
+    MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
+    RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView, StorageHandle, VirtualStorage,
+    build_romfs_image, build_romfs_layout, extract_text_log, romfs_hash_name,
 };
 pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,

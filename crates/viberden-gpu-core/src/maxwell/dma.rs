@@ -194,15 +194,12 @@ impl MaxwellI2mState {
     }
 
     fn launch_exec(&mut self, arg: u32, max_upload_bytes: usize) -> Result<(), MaxwellFrontError> {
-        if self.active.is_some() {
-            return Err(MaxwellFrontError::InvalidDmaConfig(
-                "I2M launch while upload active",
-            ));
-        }
+        // Hardware Upload::State::ProcessExec resets write_offset/active state and treats a
+        // zero-sized launch (line_length_in == 0 || line_count == 0) as a valid no-op/reset
+        // (e.g. NVN queue initialization zeroing upload registers 0x0060..=0x006C).
+        self.active = None;
         if self.line_length_in == 0 || self.line_count == 0 {
-            return Err(MaxwellFrontError::InvalidDmaConfig(
-                "I2M line_length_in and line_count must be non-zero",
-            ));
+            return Ok(());
         }
         let expected_u64 = u64::from(self.line_length_in)
             .checked_mul(u64::from(self.line_count))
@@ -617,7 +614,7 @@ impl MaxwellDmaState {
         let transfer = if launch.transfer_type == DmaTransferType::None {
             None
         } else {
-            Some(self.decode_transfer(launch)?)
+            self.decode_transfer(launch)?
         };
 
         let query = match launch.semaphore_type {
@@ -638,11 +635,14 @@ impl MaxwellDmaState {
         })
     }
 
-    fn decode_transfer(&self, launch: LaunchDma) -> Result<DmaTransferOutcome, MaxwellFrontError> {
-        if self.line_length_in == 0 {
-            return Err(MaxwellFrontError::InvalidDmaConfig(
-                "DMA line_length_in must be non-zero",
-            ));
+    fn decode_transfer(
+        &self,
+        launch: LaunchDma,
+    ) -> Result<Option<DmaTransferOutcome>, MaxwellFrontError> {
+        // Hardware MaxwellDMA treats zero-length transfers as a no-op while still running
+        // any attached semaphore release in `launch_dma`.
+        if self.line_length_in == 0 || (launch.multi_line_enable && self.line_count == 0) {
+            return Ok(None);
         }
         let remap = if launch.remap_enable {
             Some(DmaRemapControl::decode(self.remap_components)?)
@@ -657,9 +657,9 @@ impl MaxwellDmaState {
         if let Some(ctrl) = remap
             && is_constant_clear(ctrl)
         {
-            return self.decode_clear(launch, ctrl, dst_bpp);
+            return self.decode_clear(launch, ctrl, dst_bpp).map(Some);
         }
-        self.decode_copy(launch, remap, src_bpp, dst_bpp)
+        self.decode_copy(launch, remap, src_bpp, dst_bpp).map(Some)
     }
 
     fn decode_clear(
@@ -1122,11 +1122,15 @@ mod tests {
             assert_eq!(i2m.call_method(reg, val, 48), Ok(None));
         }
         assert_eq!(i2m.active_progress(), Some((0, 48)));
-        // Launching again while active fails closed.
-        assert!(matches!(
-            i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024),
-            Err(MaxwellFrontError::InvalidDmaConfig(_))
-        ));
+        // Launching again while partially active resets the previous upload cleanly
+        // (hardware Upload::State::ProcessExec resets write_offset = 0).
+        assert_eq!(
+            i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0xDEAD_BEEF, 1024),
+            Ok(None)
+        );
+        assert_eq!(i2m.active_progress(), Some((4, 48)));
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024), Ok(None));
+        assert_eq!(i2m.active_progress(), Some((0, 48)));
 
         let mut completed = None;
         for w in 0_u32..12 {
@@ -1198,18 +1202,24 @@ mod tests {
             })
         ));
 
-        // Zero line_length / line_count and unsupported method fail closed.
-        let _ = i2m.call_method(i2m_reg::LINE_LENGTH_IN, 0, 1024);
-        assert!(matches!(
-            i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024),
-            Err(MaxwellFrontError::InvalidDmaConfig(_))
-        ));
+        // Zero line_length / line_count is a valid hardware no-op/reset (clears active upload),
+        // while unsupported method still fails closed.
         let _ = i2m.call_method(i2m_reg::LINE_LENGTH_IN, 4, 1024);
+        let _ = i2m.call_method(i2m_reg::LINE_COUNT, 1, 1024);
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024), Ok(None));
+        assert_eq!(i2m.active_progress(), Some((0, 4)));
+        let _ = i2m.call_method(i2m_reg::LINE_LENGTH_IN, 0, 1024);
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024), Ok(None));
+        assert_eq!(i2m.active_progress(), None);
+
+        let _ = i2m.call_method(i2m_reg::LINE_LENGTH_IN, 4, 1024);
+        let _ = i2m.call_method(i2m_reg::LINE_COUNT, 1, 1024);
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024), Ok(None));
+        assert_eq!(i2m.active_progress(), Some((0, 4)));
         let _ = i2m.call_method(i2m_reg::LINE_COUNT, 0, 1024);
-        assert!(matches!(
-            i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024),
-            Err(MaxwellFrontError::InvalidDmaConfig(_))
-        ));
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, 1024), Ok(None));
+        assert_eq!(i2m.active_progress(), None);
+
         assert_eq!(
             i2m.call_method(0x007F, 0, 1024),
             Err(MaxwellFrontError::UnsupportedMethod {
@@ -1217,6 +1227,40 @@ mod tests {
                 method: 0x007F,
             })
         );
+    }
+
+    #[test]
+    fn dma_zero_length_transfer_is_noop_and_preserves_semaphore_release() {
+        let mut dma = MaxwellDmaState::default();
+        assert!(dma.call_method(dma_reg::SEMAPHORE_ADDR_HIGH, 0x00).is_ok());
+        assert!(dma.call_method(dma_reg::SEMAPHORE_ADDR_LOW, 0x1000).is_ok());
+        assert!(
+            dma.call_method(dma_reg::SEMAPHORE_PAYLOAD, 0xCAFE_BABE)
+                .is_ok()
+        );
+        assert!(dma.call_method(dma_reg::OFFSET_IN_LOW, 0x2000).is_ok());
+        assert!(dma.call_method(dma_reg::OFFSET_OUT_LOW, 0x3000).is_ok());
+
+        // 1D transfer with line_length_in == 0 and ReleaseOneWord semaphore (bits [4:3] = 1).
+        assert!(dma.call_method(dma_reg::LINE_LENGTH_IN, 0).is_ok());
+        let launch_1d = 2 | (1 << 3); // transfer_type=NonPipelined(2), semaphore=ReleaseOneWord(1)
+        let out_1d = dma.call_method(dma_reg::LAUNCH_DMA, launch_1d).unwrap();
+        assert_eq!(out_1d.transfer, None);
+        assert!(matches!(
+            out_1d.query,
+            Some((report, _)) if report.payload == 0xCAFE_BABE && report.byte_len == ByteLen::new(4)
+        ));
+
+        // Multi-line transfer with line_length_in > 0 but line_count == 0 and ReleaseFourWord.
+        assert!(dma.call_method(dma_reg::LINE_LENGTH_IN, 16).is_ok());
+        assert!(dma.call_method(dma_reg::LINE_COUNT, 0).is_ok());
+        let launch_2d = 2 | (2 << 3) | (1 << 9); // transfer_type=2, semaphore=ReleaseFourWord(2), multi_line=1
+        let out_2d = dma.call_method(dma_reg::LAUNCH_DMA, launch_2d).unwrap();
+        assert_eq!(out_2d.transfer, None);
+        assert!(matches!(
+            out_2d.query,
+            Some((report, _)) if report.payload == 0xCAFE_BABE && report.byte_len == ByteLen::new(16)
+        ));
     }
 
     #[test]

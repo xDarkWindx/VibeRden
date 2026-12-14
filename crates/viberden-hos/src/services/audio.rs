@@ -79,8 +79,8 @@ pub const AUDIO_UPDATE_DATA_HEADER_SIZE: usize = 0x40;
 pub const AUDIO_CTL_VOLUME_MIN: i32 = 0;
 /// Maximum `audctl` target volume (`15`).
 pub const AUDIO_CTL_VOLUME_MAX: i32 = 15;
-/// Number of `audctl` output targets (`0..4`).
-pub const AUDIO_CTL_TARGET_COUNT: usize = 4;
+/// Number of `audctl` output targets (`0..6`: None, Hdmi, Speaker, Headphone, Type3, Type4).
+pub const AUDIO_CTL_TARGET_COUNT: usize = 6;
 
 const DEFAULT_DEVICE_OUT_NAME: &str = "DeviceOut";
 const AUDIO_DEVICE_NAMES: [&str; 3] = [
@@ -383,18 +383,18 @@ pub const AUDCTL_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
-        cmd_id: 17,
+        cmd_id: 9,
         name: "GetAudioOutputMode",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
-        cmd_id: 18,
+        cmd_id: 10,
         name: "SetAudioOutputMode",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
-        cmd_id: 22,
-        name: "GetAudioOutputTarget",
+        cmd_id: 32,
+        name: "GetActiveOutputTarget",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -443,7 +443,8 @@ impl AudioState {
             ctl_volumes: [AUDIO_CTL_VOLUME_MAX; AUDIO_CTL_TARGET_COUNT],
             ctl_muted: [false; AUDIO_CTL_TARGET_COUNT],
             ctl_output_modes: [1; AUDIO_CTL_TARGET_COUNT],
-            ctl_active_target: 0,
+            // Horizon OS default active output target: AudioOutputModeTarget::Speaker (2).
+            ctl_active_target: 2,
             pcm_sink: None,
         }
     }
@@ -1799,7 +1800,7 @@ impl ServiceHandler for AudioControllerService {
                 let muted = guard.ctl_muted.get(idx).copied().unwrap_or(false);
                 IpcResponse::ok_raw(vec![u8::from(muted)])
             }
-            17 => {
+            9 => {
                 let idx = match Self::parse_target_idx(req.raw_in) {
                     Ok(i) => i,
                     Err(rc) => return IpcResponse::err(rc),
@@ -1810,7 +1811,7 @@ impl ServiceHandler for AudioControllerService {
                 let mode = guard.ctl_output_modes.get(idx).copied().unwrap_or(1);
                 IpcResponse::ok_raw(mode.to_le_bytes().to_vec())
             }
-            18 => {
+            10 => {
                 let idx = match Self::parse_target_idx(req.raw_in) {
                     Ok(i) => i,
                     Err(rc) => return IpcResponse::err(rc),
@@ -1829,7 +1830,7 @@ impl ServiceHandler for AudioControllerService {
                 }
                 IpcResponse::ok()
             }
-            22 => {
+            32 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
@@ -2508,42 +2509,58 @@ mod tests {
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
 
-        // audctl (0, 1, 2, 3, 4, 17, 18, 22).
+        // audctl (0, 1, 2, 3, 4, 9, 10, 32) across all 6 targets (0..6) with Speaker (2) default.
         let ctl = env.open("audctl");
-        let min_r = env.call(ctl, 2, &[]);
-        assert_eq!(min_r.result, ResultCode::SUCCESS);
-        assert_eq!(Env::i32_of(&min_r), 0);
+        assert_eq!(Env::i32_of(&env.call(ctl, 2, &[])), 0);
         assert_eq!(Env::i32_of(&env.call(ctl, 3, &[])), 15);
-        let tgt_r = env.call(ctl, 22, &[]);
+        let tgt_r = env.call(ctl, 32, &[]);
         assert_eq!(tgt_r.result, ResultCode::SUCCESS);
-        assert_eq!(Env::u32_of(&tgt_r), 0);
-        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 15);
+        assert_eq!(Env::u32_of(&tgt_r), 2);
+        for target in 0_u32..6 {
+            let t_bytes = target.to_le_bytes();
+            assert_eq!(Env::i32_of(&env.call(ctl, 0, &t_bytes)), 15);
+            assert_eq!(env.call(ctl, 4, &t_bytes).raw_out[0], 0);
+            assert_eq!(Env::u32_of(&env.call(ctl, 9, &t_bytes)), 1);
+            let mut sm = [0u8; 8];
+            sm[0..4].copy_from_slice(&t_bytes);
+            sm[4..8].copy_from_slice(&(target % 4).to_le_bytes());
+            assert_eq!(env.call(ctl, 10, &sm).result, ResultCode::SUCCESS);
+            assert_eq!(Env::u32_of(&env.call(ctl, 9, &t_bytes)), target % 4);
+        }
 
         let mut sv = [0u8; 8];
-        sv[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        sv[0..4].copy_from_slice(&5_u32.to_le_bytes());
         sv[4..8].copy_from_slice(&99_i32.to_le_bytes());
         assert_eq!(env.call(ctl, 1, &sv).result, ResultCode::SUCCESS);
-        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 15);
+        assert_eq!(Env::i32_of(&env.call(ctl, 0, &5_u32.to_le_bytes())), 15);
         sv[4..8].copy_from_slice(&(-5_i32).to_le_bytes());
         assert_eq!(env.call(ctl, 1, &sv).result, ResultCode::SUCCESS);
-        assert_eq!(Env::i32_of(&env.call(ctl, 0, &1_u32.to_le_bytes())), 0);
-        assert_eq!(env.call(ctl, 4, &1_u32.to_le_bytes()).raw_out[0], 0);
+        assert_eq!(Env::i32_of(&env.call(ctl, 0, &5_u32.to_le_bytes())), 0);
+        for cmd in [0_u32, 4, 9] {
+            assert_eq!(
+                env.call(ctl, cmd, &6_u32.to_le_bytes()).result,
+                AUDIO_RESULT_INVALID_ARGUMENT
+            );
+        }
+        let mut sm_bad = [0u8; 8];
+        sm_bad[0..4].copy_from_slice(&6_u32.to_le_bytes());
         assert_eq!(
-            env.call(ctl, 4, &9_u32.to_le_bytes()).result,
+            env.call(ctl, 10, &sm_bad).result,
             AUDIO_RESULT_INVALID_ARGUMENT
         );
-
-        let mut sm = [0u8; 8];
-        sm[0..4].copy_from_slice(&2_u32.to_le_bytes());
-        sm[4..8].copy_from_slice(&3_u32.to_le_bytes());
-        assert_eq!(env.call(ctl, 18, &sm).result, ResultCode::SUCCESS);
-        assert_eq!(Env::u32_of(&env.call(ctl, 17, &2_u32.to_le_bytes())), 3);
-        sm[4..8].copy_from_slice(&4_u32.to_le_bytes());
-        assert_eq!(env.call(ctl, 18, &sm).result, AUDIO_RESULT_INVALID_ARGUMENT);
+        sm_bad[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        sm_bad[4..8].copy_from_slice(&4_u32.to_le_bytes());
         assert_eq!(
-            env.call(ctl, 99, &[]).result,
-            ResultCode::KERNEL_NOT_IMPLEMENTED
+            env.call(ctl, 10, &sm_bad).result,
+            AUDIO_RESULT_INVALID_ARGUMENT
         );
+        // Verify old misrouted IDs (17, 18, 22) and unknown ID (99) are not routed here.
+        for unimpl_cmd in [17_u32, 18, 22, 99] {
+            assert_eq!(
+                env.call(ctl, unimpl_cmd, &0_u32.to_le_bytes()).result,
+                ResultCode::KERNEL_NOT_IMPLEMENTED
+            );
+        }
     }
 
     #[test]
@@ -2583,6 +2600,26 @@ mod tests {
         assert_eq!(h_ctl.service_name(), "audctl");
         assert_eq!(h_ctl.interface_name(), "audctl::IAudioController");
         assert_eq!(h_ctl.command_table(), AUDCTL_COMMANDS);
+        assert!(
+            AUDCTL_COMMANDS
+                .iter()
+                .any(|c| c.cmd_id == 9 && c.name == "GetAudioOutputMode")
+        );
+        assert!(
+            AUDCTL_COMMANDS
+                .iter()
+                .any(|c| c.cmd_id == 10 && c.name == "SetAudioOutputMode")
+        );
+        assert!(
+            AUDCTL_COMMANDS
+                .iter()
+                .any(|c| c.cmd_id == 32 && c.name == "GetActiveOutputTarget")
+        );
+        assert!(
+            AUDCTL_COMMANDS
+                .iter()
+                .all(|c| !matches!(c.cmd_id, 17 | 18 | 22))
+        );
 
         // Verify exact error module + description packing.
         assert_eq!(AUDIO_RESULT_NOT_FOUND.raw(), 153 + (1 << 9));

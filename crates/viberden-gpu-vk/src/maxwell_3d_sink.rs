@@ -1650,6 +1650,10 @@ type WorkerDrawReply = Result<
 >;
 
 enum WorkerMsg {
+    QueryDeviceCaps {
+        target: ActiveSessionKey,
+        reply: SyncSender<Result<ShaderDeviceCaps, VkBackendError>>,
+    },
     Clear {
         target: ActiveSessionKey,
         clear_color: Maxwell3dClearColor,
@@ -1677,6 +1681,7 @@ struct WorkerState {
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
+    synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
 }
 
 impl WorkerState {
@@ -1708,6 +1713,11 @@ impl WorkerState {
                 .depth_format
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
             let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            *self
+                .synced_device_caps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                Some(session.device_limits().to_shader_device_caps());
             self.session = Some(session);
         }
         let session = self
@@ -1884,6 +1894,12 @@ impl WorkerState {
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
+                WorkerMsg::QueryDeviceCaps { target, reply } => {
+                    let res = self
+                        .ensure_session(&target)
+                        .map(|s| s.device_limits().to_shader_device_caps());
+                    let _ = reply.send(res);
+                }
                 WorkerMsg::Clear {
                     target,
                     clear_color,
@@ -1933,6 +1949,8 @@ pub struct VkMaxwell3dSink {
     #[cfg(test)]
     allow_d24_unorm_s8: bool,
     translate_config: TranslateConfig,
+    device_caps_synced: bool,
+    synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
@@ -1984,6 +2002,8 @@ impl VkMaxwell3dSink {
             #[cfg(test)]
             allow_d24_unorm_s8: true,
             translate_config,
+            device_caps_synced: false,
+            synced_device_caps: Arc::new(Mutex::new(None)),
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
             ssbo_conservative_dirty_bytes: Arc::new(AtomicU64::new(0)),
@@ -2223,6 +2243,7 @@ impl VkMaxwell3dSink {
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
+            let worker_synced_caps = Arc::clone(&self.synced_device_caps);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -2237,6 +2258,7 @@ impl VkMaxwell3dSink {
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
                         ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
+                        synced_device_caps: worker_synced_caps,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -2253,6 +2275,123 @@ impl VkMaxwell3dSink {
             .as_ref()
             .map(|w| &w.tx)
             .ok_or(GpuExecError::InvalidSurface("vk_worker_unavailable"))
+    }
+
+    fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
+        self.translate_config.device_caps = caps;
+        self.device_caps_synced = true;
+    }
+
+    fn try_pull_cached_device_caps(&mut self) {
+        if self.device_caps_synced {
+            return;
+        }
+        let cached = *self
+            .synced_device_caps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(caps) = cached {
+            self.apply_device_caps(caps);
+        }
+    }
+
+    fn sync_device_caps(&mut self, target: &ActiveSessionKey) -> Result<(), GpuExecError> {
+        self.try_pull_cached_device_caps();
+        if self.device_caps_synced {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self.ensure_worker()?.send(WorkerMsg::QueryDeviceCaps {
+            target: target.clone(),
+            reply: reply_tx,
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let caps = self.finish_worker_reply(reply_rx.recv())?;
+        self.apply_device_caps(caps);
+        Ok(())
+    }
+
+    fn translate_stage_with_device_caps_sync<F>(
+        &mut self,
+        bytecode: &[u8],
+        target_key: &ActiveSessionKey,
+        err_tag: &'static str,
+        build_cfg: F,
+    ) -> Result<viberden_shader::TranslateResult, GpuExecError>
+    where
+        F: Fn(&TranslateConfig) -> TranslateConfig,
+    {
+        match self.translate_stage_shader(bytecode, &build_cfg(&self.translate_config), err_tag) {
+            Ok(tr) => Ok(tr),
+            Err(_)
+                if !self.device_caps_synced
+                    && self
+                        .last_vk_error
+                        .as_deref()
+                        .is_some_and(|m| m.contains("shaderBufferFloat32AtomicAdd")) =>
+            {
+                self.sync_device_caps(target_key)?;
+                self.translate_stage_shader(bytecode, &build_cfg(&self.translate_config), err_tag)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn translate_draw_shaders(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        ctx: &ValidatedDrawContext,
+        vs_bytecode: &[u8],
+        fs_bytecode: &[u8],
+        alpha_test: Option<viberden_shader::AlphaTestConfig>,
+    ) -> Result<
+        (
+            viberden_shader::TranslateResult,
+            viberden_shader::TranslateResult,
+        ),
+        GpuExecError,
+    > {
+        let invert_point_coord_y = !cmd.point_sprite_origin_top;
+        self.try_pull_cached_device_caps();
+        let target_key = ActiveSessionKey {
+            width: ctx.pixel_width,
+            height: ctx.height,
+            formats: ctx.formats.clone(),
+            depth_format: None,
+        };
+        let vs_tr = self.translate_stage_with_device_caps_sync(
+            vs_bytecode,
+            &target_key,
+            "maxwell3d_vs_translate_failed",
+            |base| {
+                let mut c = *base;
+                c.viewport_swizzle =
+                    viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
+                c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
+                c
+            },
+        )?;
+        let fs_tr = self.translate_stage_with_device_caps_sync(
+            fs_bytecode,
+            &target_key,
+            "maxwell3d_fs_translate_failed",
+            |base| {
+                let mut c = translate_config_for_rts(base, &ctx.formats);
+                c.invert_point_coord_y = invert_point_coord_y;
+                c.alpha_test = alpha_test;
+                c.mandated_early_z = cmd.mandated_early_z;
+                c
+            },
+        )?;
+        if (!vs_tr.resources.ssbos.is_empty() || !fs_tr.resources.ssbos.is_empty())
+            && !self.device_caps_synced
+        {
+            self.sync_device_caps(&target_key)?;
+        }
+        Ok((vs_tr, fs_tr))
     }
 
     fn send_clear(
@@ -3523,18 +3662,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
-        let mut vs_cfg = self.translate_config;
-        vs_cfg.viewport_swizzle =
-            viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
-        vs_cfg.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
-        let mut fs_cfg = translate_config_for_rts(&self.translate_config, &ctx.formats);
-        fs_cfg.invert_point_coord_y = invert_point_coord_y;
-        fs_cfg.alpha_test = alpha_test;
-        fs_cfg.mandated_early_z = cmd.mandated_early_z;
-        let vs_tr =
-            self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
-        let fs_tr =
-            self.translate_stage_shader(&fs_bytecode, &fs_cfg, "maxwell3d_fs_translate_failed")?;
+        let (vs_tr, fs_tr) =
+            self.translate_draw_shaders(cmd, &ctx, &vs_bytecode, &fs_bytecode, alpha_test)?;
         let lower_left_frag_coord_height_bits = resolve_lower_left_frag_coord_height_bits(
             cmd,
             ctx.height,
@@ -14810,5 +14939,59 @@ mod tests {
         )
         .unwrap();
         assert!(rast.mandated_early_z);
+
+        // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
+        // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert!(!sink.device_caps_synced);
+        let custom_caps = viberden_shader::DeviceCaps {
+            min_storage_buffer_offset_align: 32,
+            supports_buffer_f32_atomic_add: true,
+            supports_robust_buffer_access2: true,
+            ..viberden_shader::DeviceCaps::default()
+        };
+        sink.apply_device_caps(custom_caps);
+        assert!(sink.device_caps_synced);
+        assert_eq!(
+            sink.translate_config
+                .device_caps
+                .effective_ssbo_offset_align(),
+            32
+        );
+        assert!(
+            sink.translate_config
+                .device_caps
+                .supports_buffer_f32_atomic_add
+        );
+
+        let mut bus32 = SparseBus::default();
+        let mut page12k = vec![0u8; 12_288];
+        page12k[16..20].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        page12k[12_284..12_288].copy_from_slice(&0x99AA_BBCCu32.to_le_bytes());
+        bus32.write_bytes(0x1_0000, &page12k);
+        // [B7] probe_contiguous_mapped_ssbo exponential expansion > 4096 B discovers full 12 KiB span.
+        let probed_12k = probe_contiguous_mapped_ssbo(0x1_0000, 16, &mut bus32).unwrap();
+        assert_eq!(probed_12k.len(), 12_288);
+        assert_eq!(&probed_12k[12_284..12_288], &0x99AA_BBCCu32.to_le_bytes());
+
+        let mut cbuf32 = vec![0u8; 32];
+        cbuf32[16..24].copy_from_slice(&0x1_0010u64.to_le_bytes());
+        let (s32, wb32) = fetch_all_draw_ssbos(
+            &[],
+            &[ssbo],
+            &[(ShaderStage::Fragment, 0, cbuf32)],
+            sink.translate_config
+                .device_caps
+                .effective_ssbo_offset_align(),
+            &mut bus32,
+        )
+        .unwrap();
+        assert_eq!(wb32, vec![(ssbo.binding, GpuVAddr::new(0x1_0000))]);
+        assert_eq!(s32[0].2.len(), 12_288);
+        assert_eq!(
+            &s32[0].2[16..20],
+            &0x5566_7788u32.to_le_bytes(),
+            "sub_offset = 16 inside 32B-aligned SSBO base 0x10000"
+        );
     }
 }

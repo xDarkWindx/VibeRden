@@ -286,6 +286,10 @@ pub struct Maxwell3dDeviceLimits {
     pub shader_buffer_f32_atomic_add: bool,
     /// Vulkan 1.2 `shaderBufferInt64Atomics`.
     pub shader_buffer_i64_atomics: bool,
+    /// Vulkan 1.0 `fragmentStoresAndAtomics` (required for writable FS SSBOs, `[B4]`).
+    pub fragment_stores_and_atomics: bool,
+    /// Vulkan 1.0 `vertexPipelineStoresAndAtomics` (required for writable VS SSBOs, `[B4]`).
+    pub vertex_pipeline_stores_and_atomics: bool,
     /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`).
     pub extra_features: u8,
 }
@@ -363,6 +367,8 @@ impl Maxwell3dDeviceLimits {
             robust_buffer_access2: true,
             shader_buffer_f32_atomic_add: false,
             shader_buffer_i64_atomics: false,
+            fragment_stores_and_atomics: true,
+            vertex_pipeline_stores_and_atomics: true,
             extra_features,
         }
     }
@@ -428,6 +434,9 @@ impl Maxwell3dDeviceLimits {
         out.robust_buffer_access2 = context.robust_buffer_access2_enabled();
         out.shader_buffer_f32_atomic_add = context.shader_buffer_f32_atomic_add_enabled();
         out.shader_buffer_i64_atomics = context.shader_buffer_i64_atomics_enabled();
+        out.fragment_stores_and_atomics = context.fragment_stores_and_atomics_enabled();
+        out.vertex_pipeline_stores_and_atomics =
+            context.vertex_pipeline_stores_and_atomics_enabled();
         Ok(out)
     }
 
@@ -1784,11 +1793,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
 
     let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
     let ssbo_bindings = merge_ssbo_bindings(&vs_res.resources.ssbos, &fs_res.resources.ssbos)?;
-    if !ssbo_bindings.is_empty() && !inputs.device_limits.robust_buffer_access2 {
-        return Err(E::MissingBaselineFeature(
-            "VK_EXT_robustness2::robustBufferAccess2 required for SSBO bindings",
-        ));
-    }
+    validate_ssbo_feature_gates(&ssbo_bindings, inputs.device_limits)?;
     let tex2d_bindings = merge_tex2d_bindings(
         &vs_res.resources.textures_2d,
         &fs_res.resources.textures_2d,
@@ -2374,16 +2379,8 @@ fn prepare_descriptors(
 
     let mut ssbo_infos = Vec::with_capacity(pipe.ssbo_bindings.len());
     for spec in &pipe.ssbo_bindings {
-        let data = ssbos
-            .iter()
-            .find(|(st, bnd, _)| *st == spec.stage && *bnd == spec.descriptor_binding)
-            .map(|(_, _, bytes)| *bytes)
-            .ok_or(E::RecorderStateViolation("missing_ssbo_binding"))?;
-        let len_u64 = u64::try_from(data.len())
-            .map_err(|_| E::RecorderStateViolation("ssbo_buffer_size_overflow"))?;
-        if len_u64 == 0 || len_u64 > MAX_SSBO_BIND_RANGE {
-            return Err(E::RecorderStateViolation("ssbo_buffer_range_invalid"));
-        }
+        let (data, len_u64) =
+            validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
         let sb = VkBufferEntry::create(ctx, len_u64, BufUse::STORAGE_BUFFER, host_flags, false)?;
         if let Err(e) = sb.write_host(ctx, data) {
             sb.destroy(ctx);
@@ -2534,6 +2531,69 @@ fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemo
         .size(size)
 }
 
+fn validate_ssbo_feature_gates(
+    ssbo_bindings: &[SsboBindingSpec],
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if ssbo_bindings.is_empty() {
+        return Ok(());
+    }
+    if !limits.robust_buffer_access2 {
+        return Err(E::MissingBaselineFeature(
+            "VK_EXT_robustness2::robustBufferAccess2 required for SSBO bindings",
+        ));
+    }
+    if ssbo_bindings
+        .iter()
+        .any(|s| s.writable && s.stage == ShaderStage::Fragment)
+        && !limits.fragment_stores_and_atomics
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 fragmentStoresAndAtomics required for writable FS SSBO",
+        ));
+    }
+    if ssbo_bindings
+        .iter()
+        .any(|s| s.writable && s.stage == ShaderStage::Vertex)
+        && !limits.vertex_pipeline_stores_and_atomics
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS SSBO",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ssbo_upload_slice<'a>(
+    ssbos: &'a [(ShaderStage, u32, &'a [u8])],
+    stage: ShaderStage,
+    descriptor_binding: u32,
+) -> Res<(&'a [u8], u64)> {
+    let data = ssbos
+        .iter()
+        .find(|(st, bnd, _)| *st == stage && *bnd == descriptor_binding)
+        .map(|(_, _, bytes)| *bytes)
+        .ok_or(E::RecorderStateViolation("missing_ssbo_binding"))?;
+    let len_u64 = u64::try_from(data.len())
+        .map_err(|_| E::RecorderStateViolation("ssbo_buffer_size_overflow"))?;
+    if len_u64 == 0 || len_u64 > MAX_SSBO_BIND_RANGE {
+        return Err(E::RecorderStateViolation("ssbo_buffer_range_invalid"));
+    }
+    Ok((data, len_u64))
+}
+
+fn ssbo_write_memory_barrier() -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::HOST_READ,
+        )
+}
+
 fn cmd_ssbo_write_barrier_if_needed(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -2542,15 +2602,7 @@ fn cmd_ssbo_write_barrier_if_needed(
     if !ssbos.iter().any(|(_, writable, _, _)| *writable) {
         return;
     }
-    let mem_barrier = [vk::MemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)
-        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::HOST)
-        .dst_access_mask(
-            vk::AccessFlags2::SHADER_STORAGE_READ
-                | vk::AccessFlags2::SHADER_STORAGE_WRITE
-                | vk::AccessFlags2::HOST_READ,
-        )];
+    let mem_barrier = [ssbo_write_memory_barrier()];
     let dep_info = vk::DependencyInfo::default().memory_barriers(&mem_barrier);
     // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
     unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
@@ -5482,6 +5534,8 @@ mod tests {
             robust_buffer_access2: true,
             shader_buffer_f32_atomic_add: false,
             shader_buffer_i64_atomics: false,
+            fragment_stores_and_atomics: true,
+            vertex_pipeline_stores_and_atomics: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -10227,7 +10281,8 @@ mod tests {
             .unwrap();
 
         let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
-        let stg_off8_r4 = (0xEED8u64 << 48) | (4u64 << 48) | PRED_PT | (8u64 << 20) | 4;
+        let stg_off8_r4 =
+            (0xEED8u64 << 48) | (4u64 << 48) | (1u64 << 45) | PRED_PT | (8u64 << 20) | 4;
         // Predicated RED under @!PT (pred = 15 = !PT -> always false) at offset 0xC.
         let pred_false_red =
             (0xEBF9_0000_0007_0002u64 & !(0xFu64 << 16)) | (0xFu64 << 16) | (0xCu64 << 28);
@@ -10298,11 +10353,21 @@ mod tests {
         // Draw 2: GPU LDG coherence + OOB robustness2 (offset 0x200 > 64B -> reads 0, OOB STG dropped).
         let ldc64_r6 =
             (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8) | 6;
-        let ldg_r0_r6_8 = (0xEED0u64 << 48) | (4u64 << 48) | PRED_PT | (8u64 << 20) | (6u64 << 8);
-        let ldg_r1_r6_oob =
-            (0xEED0u64 << 48) | (4u64 << 48) | PRED_PT | (0x200u64 << 20) | (6u64 << 8) | 1;
-        let stg_r6_oob_r0 =
-            (0xEED8u64 << 48) | (4u64 << 48) | PRED_PT | (0x200u64 << 20) | (6u64 << 8);
+        let ldg_r0_r6_8 =
+            (0xEED0u64 << 48) | (4u64 << 48) | (1u64 << 45) | PRED_PT | (8u64 << 20) | (6u64 << 8);
+        let ldg_r1_r6_oob = (0xEED0u64 << 48)
+            | (4u64 << 48)
+            | (1u64 << 45)
+            | PRED_PT
+            | (0x200u64 << 20)
+            | (6u64 << 8)
+            | 1;
+        let stg_r6_oob_r0 = (0xEED8u64 << 48)
+            | (4u64 << 48)
+            | (1u64 << 45)
+            | PRED_PT
+            | (0x200u64 << 20)
+            | (6u64 << 8);
         let fs_read = build_stream(
             MaxwellHeader::synthetic_fragment(&[], 0xF, false),
             &[
@@ -10439,6 +10504,199 @@ mod tests {
             count_pass, 16,
             "early-Z depth pass must execute RED for all 16 fragments"
         );
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn w22b_ssbo_feature_gates_upload_validation_and_barrier_masks() {
+        use super::{
+            DepthFormatSupport, E, SsboBindingSpec, ssbo_write_memory_barrier,
+            validate_ssbo_feature_gates, validate_ssbo_upload_slice,
+        };
+        let base_limits = Maxwell3dDeviceLimits::from_vk_limits(
+            &vk::PhysicalDeviceLimits::default(),
+            true,
+            true,
+            true,
+            DepthFormatSupport {
+                d24_unorm_s8: true,
+                d32_sfloat_s8: true,
+            },
+            Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
+        );
+        let frag_rw = SsboBindingSpec {
+            stage: ShaderStage::Fragment,
+            slot: 0,
+            descriptor_binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+            writable: true,
+            min_bytes: 16,
+        };
+        let vert_rw = SsboBindingSpec {
+            stage: ShaderStage::Vertex,
+            slot: 0,
+            descriptor_binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Vertex, 0),
+            writable: true,
+            min_bytes: 16,
+        };
+        let frag_readonly = SsboBindingSpec {
+            writable: false,
+            ..frag_rw
+        };
+        assert!(validate_ssbo_feature_gates(&[], &base_limits).is_ok());
+        assert!(validate_ssbo_feature_gates(&[frag_rw, vert_rw], &base_limits).is_ok());
+
+        let mut no_r2 = base_limits;
+        no_r2.robust_buffer_access2 = false;
+        assert!(matches!(
+            validate_ssbo_feature_gates(&[frag_readonly], &no_r2),
+            Err(E::MissingBaselineFeature(msg)) if msg.contains("robustBufferAccess2")
+        ));
+
+        let mut no_frag_atom = base_limits;
+        no_frag_atom.fragment_stores_and_atomics = false;
+        assert!(validate_ssbo_feature_gates(&[frag_readonly], &no_frag_atom).is_ok());
+        assert!(matches!(
+            validate_ssbo_feature_gates(&[frag_rw], &no_frag_atom),
+            Err(E::MissingBaselineFeature(msg)) if msg.contains("fragmentStoresAndAtomics")
+        ));
+
+        let mut no_vert_atom = base_limits;
+        no_vert_atom.vertex_pipeline_stores_and_atomics = false;
+        assert!(validate_ssbo_feature_gates(&[frag_rw], &no_vert_atom).is_ok());
+        assert!(matches!(
+            validate_ssbo_feature_gates(&[vert_rw], &no_vert_atom),
+            Err(E::MissingBaselineFeature(msg)) if msg.contains("vertexPipelineStoresAndAtomics")
+        ));
+
+        // validate_ssbo_upload_slice error and happy paths.
+        let valid_bytes = [0xAAu8; 16];
+        let empty_bytes: [u8; 0] = [];
+        assert!(matches!(
+            validate_ssbo_upload_slice(&[], ShaderStage::Fragment, frag_rw.descriptor_binding),
+            Err(E::RecorderStateViolation("missing_ssbo_binding"))
+        ));
+        assert!(matches!(
+            validate_ssbo_upload_slice(
+                &[(
+                    ShaderStage::Fragment,
+                    frag_rw.descriptor_binding,
+                    &empty_bytes
+                )],
+                ShaderStage::Fragment,
+                frag_rw.descriptor_binding
+            ),
+            Err(E::RecorderStateViolation("ssbo_buffer_range_invalid"))
+        ));
+        assert_eq!(
+            validate_ssbo_upload_slice(
+                &[(
+                    ShaderStage::Fragment,
+                    frag_rw.descriptor_binding,
+                    &valid_bytes
+                )],
+                ShaderStage::Fragment,
+                frag_rw.descriptor_binding
+            )
+            .unwrap(),
+            (&valid_bytes[..], 16)
+        );
+
+        // Verify exact VkMemoryBarrier2 stage and access masks.
+        let bar = ssbo_write_memory_barrier();
+        assert_eq!(bar.src_stage_mask, vk::PipelineStageFlags2::ALL_GRAPHICS);
+        assert_eq!(bar.src_access_mask, vk::AccessFlags2::SHADER_STORAGE_WRITE);
+        assert_eq!(
+            bar.dst_stage_mask,
+            vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::HOST
+        );
+        assert_eq!(
+            bar.dst_access_mask,
+            vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::HOST_READ
+        );
+    }
+
+    #[test]
+    fn rtx_w22b_subword_ldg_unaligned_guest_va() {
+        use super::Maxwell3dClearColor;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            4,
+            4,
+            MaxwellRtFormat::R32G32B32A32Uint,
+            &policies,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        session
+            .clear_target_typed(Some(Maxwell3dClearColor::Uint([0; 4])), None)
+            .unwrap();
+
+        let ldc64_r6 =
+            (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8) | 6;
+        // LDG.E.U16 R0, [R6 + 0] (guest_va = 0x10002 -> bytes [2..4] = 0xBEEF)
+        let ldg_u16_0 = (0xEED0u64 << 48) | (2u64 << 48) | (1u64 << 45) | PRED_PT | (6u64 << 8);
+        // LDG.E.U8 R1, [R6 + 1] (guest_va = 0x10003 -> byte [3] = 0xBE)
+        let ldg_u8_1 = (0xEED0u64 << 48) | (1u64 << 45) | PRED_PT | (1u64 << 20) | (6u64 << 8) | 1;
+        // LDG.E.U8 R2, [R6 + 2] (guest_va = 0x10004 -> byte [4] = 0x5A)
+        let ldg_u8_2 = (0xEED0u64 << 48) | (1u64 << 45) | PRED_PT | (2u64 << 20) | (6u64 << 8) | 2;
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                ldc64_r6,
+                ldg_u16_0,
+                ldg_u8_1,
+                ldg_u8_2,
+                enc_mov32i(3, 0),
+                enc_exit(),
+            ],
+        );
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let mut cbuf0 = vec![0u8; 32];
+        cbuf0[16..24].copy_from_slice(&0x10002u64.to_le_bytes());
+        let ssbo_binding = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0);
+        let mut ssbo_bytes = vec![0u8; 32];
+        ssbo_bytes[0..4].copy_from_slice(&0xBEEF_CAFEu32.to_le_bytes());
+        ssbo_bytes[4..8].copy_from_slice(&0x1234_565Au32.to_le_bytes());
+
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cbuf0)],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let _ = session
+            .draw_arrays_instanced_mrt_with_ssbos(
+                &desc,
+                &[],
+                &[(ShaderStage::Fragment, ssbo_binding, &ssbo_bytes)],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        let raw = session.readback_color_raw().unwrap();
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 0xBEEF);
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 0xBE);
+        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0x5A);
         session.finish().unwrap();
     }
 }

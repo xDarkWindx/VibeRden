@@ -379,7 +379,9 @@ impl LogicalDeviceFeatureFlags {
     const ROBUST_BUFFER_ACCESS2: u32 = 0x80;
     const SHADER_BUFFER_F32_ATOMIC_ADD: u32 = 0x100;
     const SHADER_BUFFER_I64_ATOMICS: u32 = 0x200;
-    const ALL: Self = Self(0x3FF);
+    const FRAGMENT_STORES_AND_ATOMICS: u32 = 0x400;
+    const VERTEX_PIPELINE_STORES_AND_ATOMICS: u32 = 0x800;
+    const ALL: Self = Self(0xFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -443,15 +445,49 @@ fn select_enabled_10_features(
         enabled_bits |= LogicalDeviceFeatureFlags::DEPTH_CLAMP;
         en10 = en10.depth_clamp(true);
     }
+    if allow_features.contains(LogicalDeviceFeatureFlags::FRAGMENT_STORES_AND_ATOMICS)
+        && supported_10.fragment_stores_and_atomics == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::FRAGMENT_STORES_AND_ATOMICS;
+        en10 = en10.fragment_stores_and_atomics(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS)
+        && supported_10.vertex_pipeline_stores_and_atomics == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS;
+        en10 = en10.vertex_pipeline_stores_and_atomics(true);
+    }
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
 
 const EXT_ROBUSTNESS2: &str = "VK_EXT_robustness2";
 const EXT_SHADER_ATOMIC_FLOAT: &str = "VK_EXT_shader_atomic_float";
 
+const fn select_optional_ssbo_atomic_features(
+    has_robust2_ext: bool,
+    robust2_feat: vk::Bool32,
+    robust_10: vk::Bool32,
+    has_f32_atomic_ext: bool,
+    f32_atomic_feat: vk::Bool32,
+    i64_atomic_feat: vk::Bool32,
+    allow_features: LogicalDeviceFeatureFlags,
+) -> (bool, bool, bool) {
+    let en_robust2 = has_robust2_ext
+        && robust2_feat == vk::TRUE
+        && robust_10 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2);
+    let f32_add_ok = has_f32_atomic_ext
+        && f32_atomic_feat == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD);
+    let i64_atom_ok = i64_atomic_feat == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS);
+    (en_robust2, f32_add_ok, i64_atom_ok)
+}
+
 fn probe_optional_ssbo_atomic_features(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
+    robust_10: vk::Bool32,
     allow_features: LogicalDeviceFeatureFlags,
 ) -> Res<(bool, bool, bool)> {
     // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
@@ -477,15 +513,15 @@ fn probe_optional_ssbo_atomic_features(
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
 
-    let en_robust2 = has_robust2_ext
-        && robust2.robust_buffer_access2 == vk::TRUE
-        && allow_features.contains(LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2);
-    let f32_add_ok = has_f32_atomic_ext
-        && f32_atomic.shader_buffer_float32_atomic_add == vk::TRUE
-        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD);
-    let i64_atom_ok = vk12.shader_buffer_int64_atomics == vk::TRUE
-        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS);
-    Ok((en_robust2, f32_add_ok, i64_atom_ok))
+    Ok(select_optional_ssbo_atomic_features(
+        has_robust2_ext,
+        robust2.robust_buffer_access2,
+        robust_10,
+        has_f32_atomic_ext,
+        f32_atomic.shader_buffer_float32_atomic_add,
+        vk12.shader_buffer_int64_atomics,
+        allow_features,
+    ))
 }
 
 fn init_logical_device(
@@ -496,8 +532,14 @@ fn init_logical_device(
     enable_maint1: bool,
     allow_features: LogicalDeviceFeatureFlags,
 ) -> Res<LogicalDeviceFeatureFlags> {
-    let (en_robust2, f32_add_ok, i64_atom_ok) =
-        probe_optional_ssbo_atomic_features(&h.instance, pdev, allow_features)?;
+    // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
+    let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
+    let (en_robust2, f32_add_ok, i64_atom_ok) = probe_optional_ssbo_atomic_features(
+        &h.instance,
+        pdev,
+        supported_10.robust_buffer_access,
+        allow_features,
+    )?;
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
@@ -514,19 +556,10 @@ fn init_logical_device(
     let q_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(qfi)
         .queue_priorities(&prio);
-    // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
-    let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let en_robust2 = en_robust2 && supported_10.robust_buffer_access == vk::TRUE;
     let (mut enabled_flags, mut en10) = select_enabled_10_features(allow_features, &supported_10);
     if en_robust2 {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2;
         en10 = en10.robust_buffer_access(true);
-    }
-    if supported_10.fragment_stores_and_atomics == vk::TRUE {
-        en10 = en10.fragment_stores_and_atomics(true);
-    }
-    if supported_10.vertex_pipeline_stores_and_atomics == vk::TRUE {
-        en10 = en10.vertex_pipeline_stores_and_atomics(true);
     }
     if f32_add_ok {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD;
@@ -921,6 +954,20 @@ impl VkHeadlessContext {
     pub const fn shader_buffer_i64_atomics_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS)
+    }
+
+    /// Returns whether Vulkan 1.0 `fragmentStoresAndAtomics` was enabled on the logical device.
+    #[must_use]
+    pub const fn fragment_stores_and_atomics_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::FRAGMENT_STORES_AND_ATOMICS)
+    }
+
+    /// Returns whether Vulkan 1.0 `vertexPipelineStoresAndAtomics` was enabled on the logical device.
+    #[must_use]
+    pub const fn vertex_pipeline_stores_and_atomics_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1594,6 +1641,9 @@ mod tests {
         assert_eq!(en10.depth_clamp, vk::TRUE);
 
         // Each bit independently gated by both `allow` and `supported`.
+        let all_sup_10 = all_sup
+            .fragment_stores_and_atomics(true)
+            .vertex_pipeline_stores_and_atomics(true);
         for bit in [
             F::INDEPENDENT_BLEND,
             F::LARGE_POINTS,
@@ -1602,29 +1652,82 @@ mod tests {
             F::DEPTH_BIAS_CLAMP,
             F::LOGIC_OP,
             F::DEPTH_CLAMP,
+            F::FRAGMENT_STORES_AND_ATOMICS,
+            F::VERTEX_PIPELINE_STORES_AND_ATOMICS,
         ] {
-            let (only, _) = select_enabled_10_features(F(bit), &all_sup);
+            let (only, _) = select_enabled_10_features(F(bit), &all_sup_10);
             assert_eq!(only, F(bit));
             assert!(only.contains(bit));
-            let (without, _) = select_enabled_10_features(F::ALL.with(bit, false), &all_sup);
+            let (without, _) = select_enabled_10_features(F::ALL.with(bit, false), &all_sup_10);
             assert!(!without.contains(bit));
         }
 
-        // Verify optional SSBO/atomic getters on real headless context (and opt-out of robustBufferAccess2).
-        let cfg = VkHeadlessConfig {
-            require_validation: true,
-            extra_instance_extensions: Vec::new(),
-            extra_device_extensions: Vec::new(),
-        };
-        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
-        assert!(ctx_on.robust_buffer_access2_enabled());
-        let _ = ctx_on.shader_buffer_f32_atomic_add_enabled();
-        let _ = ctx_on.shader_buffer_i64_atomics_enabled();
-        ctx_on.finish().unwrap();
-
-        let ctx_off = VkHeadlessContext::new_with_robust_buffer_access2(&cfg, false).unwrap();
-        assert!(!ctx_off.robust_buffer_access2_enabled());
-        ctx_off.finish().unwrap();
+        // Pure helper matrix for select_optional_ssbo_atomic_features ([D2], [B7]).
+        let sel_opt = super::select_optional_ssbo_atomic_features;
+        assert_eq!(
+            sel_opt(true, vk::TRUE, vk::TRUE, true, vk::TRUE, vk::TRUE, F::ALL),
+            (true, true, true)
+        );
+        assert_eq!(
+            sel_opt(false, vk::TRUE, vk::TRUE, true, vk::TRUE, vk::TRUE, F::ALL),
+            (false, true, true)
+        );
+        assert_eq!(
+            sel_opt(true, vk::FALSE, vk::TRUE, true, vk::TRUE, vk::TRUE, F::ALL),
+            (false, true, true)
+        );
+        assert_eq!(
+            sel_opt(true, vk::TRUE, vk::FALSE, true, vk::TRUE, vk::TRUE, F::ALL),
+            (false, true, true)
+        );
+        assert_eq!(
+            sel_opt(true, vk::TRUE, vk::TRUE, false, vk::TRUE, vk::TRUE, F::ALL),
+            (true, false, true)
+        );
+        assert_eq!(
+            sel_opt(true, vk::TRUE, vk::TRUE, true, vk::FALSE, vk::TRUE, F::ALL),
+            (true, false, true)
+        );
+        assert_eq!(
+            sel_opt(true, vk::TRUE, vk::TRUE, true, vk::TRUE, vk::FALSE, F::ALL),
+            (true, true, false)
+        );
+        assert_eq!(
+            sel_opt(
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                F::ALL.with(F::ROBUST_BUFFER_ACCESS2, false)
+            ),
+            (false, true, true)
+        );
+        assert_eq!(
+            sel_opt(
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                F::ALL.with(F::SHADER_BUFFER_F32_ATOMIC_ADD, false)
+            ),
+            (true, false, true)
+        );
+        assert_eq!(
+            sel_opt(
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                true,
+                vk::TRUE,
+                vk::TRUE,
+                F::ALL.with(F::SHADER_BUFFER_I64_ATOMICS, false)
+            ),
+            (true, true, false)
+        );
 
         // Live context getters reflect both enabled (ALL) and disabled (F(0)) states.
         let cfg = base_config(true);
@@ -1636,7 +1739,16 @@ mod tests {
         assert!(ctx_on.depth_bias_clamp_enabled());
         assert!(ctx_on.logic_op_enabled());
         assert!(ctx_on.depth_clamp_enabled());
+        assert!(ctx_on.robust_buffer_access2_enabled());
+        assert!(ctx_on.fragment_stores_and_atomics_enabled());
+        assert!(ctx_on.vertex_pipeline_stores_and_atomics_enabled());
+        assert!(ctx_on.shader_buffer_f32_atomic_add_enabled());
+        assert!(ctx_on.shader_buffer_i64_atomics_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
+
+        let ctx_off = VkHeadlessContext::new_with_robust_buffer_access2(&cfg, false).unwrap();
+        assert!(!ctx_off.robust_buffer_access2_enabled());
+        assert_eq!(ctx_off.finish().unwrap().error_count, 0);
 
         let ctx_none = VkHeadlessContext::new_internal(&cfg, true, F(0), true).unwrap();
         assert!(!ctx_none.independent_blend_enabled());
@@ -1646,6 +1758,11 @@ mod tests {
         assert!(!ctx_none.depth_bias_clamp_enabled());
         assert!(!ctx_none.logic_op_enabled());
         assert!(!ctx_none.depth_clamp_enabled());
+        assert!(!ctx_none.robust_buffer_access2_enabled());
+        assert!(!ctx_none.fragment_stores_and_atomics_enabled());
+        assert!(!ctx_none.vertex_pipeline_stores_and_atomics_enabled());
+        assert!(!ctx_none.shader_buffer_f32_atomic_add_enabled());
+        assert!(!ctx_none.shader_buffer_i64_atomics_enabled());
         assert_eq!(ctx_none.finish().unwrap().error_count, 0);
     }
 }

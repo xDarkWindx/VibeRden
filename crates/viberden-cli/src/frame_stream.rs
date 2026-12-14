@@ -97,19 +97,13 @@ fn validate_crop_rect(width: u32, height: u32, crop: [i32; 4]) -> Option<(usize,
         return Some((0, 0, width, height));
     }
     let [left, top, right, bottom] = crop;
-    let width_i32 = i32::try_from(width).ok()?;
-    let height_i32 = i32::try_from(height).ok()?;
-    if left < 0
-        || top < 0
-        || right <= left
-        || bottom <= top
-        || right > width_i32
-        || bottom > height_i32
-    {
-        return None;
-    }
     let crop_x = usize::try_from(left).ok()?;
     let crop_y = usize::try_from(top).ok()?;
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
+    if right <= left || bottom <= top || right > width_i32 || bottom > height_i32 {
+        return None;
+    }
     let out_w = u32::try_from(right.checked_sub(left)?).ok()?;
     let out_h = u32::try_from(bottom.checked_sub(top)?).ok()?;
     Some((crop_x, crop_y, out_w, out_h))
@@ -143,7 +137,7 @@ pub(crate) fn presented_frame_tiled_size(info: PresentedFrameInfo) -> Option<usi
     )
     .ok()?;
     let tiled_size = usize::try_from(footprint.get()).ok()?;
-    (tiled_size > 0 && tiled_size <= MAX_TILED_FRAME_BYTES).then_some(tiled_size)
+    (tiled_size <= MAX_TILED_FRAME_BYTES).then_some(tiled_size)
 }
 
 /// Normalizes a tightly-packed linear `width x height` 32-bpp framebuffer into RGBA8888 while
@@ -325,6 +319,81 @@ pub(crate) fn decode_vrkb_packet(bytes: &[u8]) -> Option<HidKeyboardSample> {
     Some(HidKeyboardSample { modifier, keys })
 }
 
+fn write_frame_nonblocking<W: Write>(
+    writer: &mut W,
+    header_bytes: &[u8; VRFR_HEADER_SIZE],
+    rgba: &[u8],
+    budget: Duration,
+) -> Result<FrameSendOutcome, (io::Error, String)> {
+    let total_len = header_bytes.len().saturating_add(rgba.len());
+    let started = Instant::now();
+    let mut total_written = 0_usize;
+    while total_written < total_len {
+        let slice = if total_written < header_bytes.len() {
+            header_bytes.get(total_written..).unwrap_or(&[])
+        } else {
+            let off = total_written.saturating_sub(header_bytes.len());
+            rgba.get(off..).unwrap_or(&[])
+        };
+        match writer.write(slice) {
+            Ok(0) => {
+                return Err((
+                    io::Error::new(io::ErrorKind::WriteZero, "VRFR write returned 0 bytes"),
+                    String::from("peer closed during VRFR write"),
+                ));
+            }
+            Ok(n) => {
+                total_written = total_written.saturating_add(n);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if started.elapsed() >= budget {
+                    return Err((err, String::from("VRFR write interrupted past budget")));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() >= budget {
+                    if total_written == 0 {
+                        return Ok(FrameSendOutcome::DroppedBackpressure);
+                    }
+                    return Err((
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "VRFR partial frame write exceeded budget",
+                        ),
+                        String::from("VRFR partial frame write timed out"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => {
+                let reason = format!("VRFR write error: {err}");
+                return Err((err, reason));
+            }
+        }
+    }
+    Ok(FrameSendOutcome::Sent)
+}
+
+fn drain_rx_nonblocking<R: Read>(
+    reader: &mut R,
+    mut on_bytes: impl FnMut(&[u8]),
+) -> Option<String> {
+    let mut tmp = [0_u8; 512];
+    loop {
+        match reader.read(&mut tmp) {
+            Ok(0) => return Some(String::from("peer closed connection (EOF)")),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return None,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Some(format!("poll_inputs read error: {err}")),
+            Ok(n) => {
+                if let Some(chunk) = tmp.get(..n) {
+                    on_bytes(chunk);
+                }
+            }
+        }
+    }
+}
+
 /// Non-blocking loopback TCP client for streaming `VRFR` frames and receiving `VRIN`/`VRKB`.
 pub(crate) struct FrameStreamClient {
     stream: TcpStream,
@@ -376,6 +445,28 @@ impl FrameStreamClient {
         self.rx_buf.clear();
     }
 
+    fn record_send_result(
+        &mut self,
+        res: Result<FrameSendOutcome, (io::Error, String)>,
+    ) -> Result<FrameSendOutcome, io::Error> {
+        match res {
+            Ok(FrameSendOutcome::Sent) => {
+                self.frames_sent = self.frames_sent.saturating_add(1);
+                Ok(FrameSendOutcome::Sent)
+            }
+            Ok(FrameSendOutcome::DroppedBackpressure) => {
+                self.frames_dropped = self.frames_dropped.saturating_add(1);
+                Ok(FrameSendOutcome::DroppedBackpressure)
+            }
+            Err((err, reason)) => {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                self.mark_disconnected(reason);
+                self.send_errors = self.send_errors.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
     /// Sends a `VRFR` header + RGBA payload using strictly non-blocking writes bounded by
     /// [`FRAME_WRITE_BUDGET`]. Drops the frame cleanly if the peer is backpressured before any
     /// byte is written; disconnects if a partial write times out or a transport error occurs.
@@ -402,56 +493,9 @@ impl FrameStreamClient {
             ));
         }
         let header_bytes = encode_vrfr_header(hdr);
-        let total_len = header_bytes.len().saturating_add(rgba.len());
-        let started = Instant::now();
-        let mut total_written = 0_usize;
-        while total_written < total_len {
-            let slice = if total_written < header_bytes.len() {
-                header_bytes.get(total_written..).unwrap_or(&[])
-            } else {
-                let off = total_written.saturating_sub(header_bytes.len());
-                rgba.get(off..).unwrap_or(&[])
-            };
-            match self.stream.write(slice) {
-                Ok(0) => {
-                    let _ = self.stream.shutdown(Shutdown::Both);
-                    self.mark_disconnected("peer closed during VRFR write");
-                    self.send_errors = self.send_errors.saturating_add(1);
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "VRFR write returned 0 bytes",
-                    ));
-                }
-                Ok(n) => {
-                    total_written = total_written.saturating_add(n);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if started.elapsed() >= FRAME_WRITE_BUDGET {
-                        if total_written == 0 {
-                            self.frames_dropped = self.frames_dropped.saturating_add(1);
-                            return Ok(FrameSendOutcome::DroppedBackpressure);
-                        }
-                        let _ = self.stream.shutdown(Shutdown::Both);
-                        self.mark_disconnected("VRFR partial frame write timed out");
-                        self.send_errors = self.send_errors.saturating_add(1);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "VRFR partial frame write exceeded budget",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => {
-                    let _ = self.stream.shutdown(Shutdown::Both);
-                    self.mark_disconnected(format!("VRFR write error: {err}"));
-                    self.send_errors = self.send_errors.saturating_add(1);
-                    return Err(err);
-                }
-            }
-        }
-        self.frames_sent = self.frames_sent.saturating_add(1);
-        Ok(FrameSendOutcome::Sent)
+        let res =
+            write_frame_nonblocking(&mut self.stream, &header_bytes, rgba, FRAME_WRITE_BUDGET);
+        self.record_send_result(res)
     }
 
     fn append_rx_bytes(&mut self, chunk: &[u8]) {
@@ -465,25 +509,15 @@ impl FrameStreamClient {
         if self.disconnected {
             return Vec::new();
         }
-        let mut tmp = [0_u8; 512];
-        loop {
-            match self.stream.read(&mut tmp) {
-                Ok(0) => {
-                    self.mark_disconnected("peer closed connection (EOF)");
-                    return Vec::new();
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    self.mark_disconnected(format!("poll_inputs read error: {err}"));
-                    return Vec::new();
-                }
-                Ok(n) => {
-                    if let Some(chunk) = tmp.get(..n) {
-                        self.append_rx_bytes(chunk);
-                    }
-                }
-            }
+        let mut drained = Vec::new();
+        if let Some(reason) = drain_rx_nonblocking(&mut self.stream, |chunk| {
+            drained.extend_from_slice(chunk);
+        }) {
+            self.mark_disconnected(reason);
+            return Vec::new();
+        }
+        if !drained.is_empty() {
+            self.append_rx_bytes(&drained);
         }
         let mut out = Vec::new();
         while self.rx_buf.len() >= 4 {
@@ -759,6 +793,13 @@ mod tests {
         assert_eq!(rx_px, rgba);
         assert_eq!(client.frames_sent(), 1);
         assert_eq!(client.frames_dropped(), 0);
+        assert_eq!(
+            client
+                .record_send_result(Ok(FrameSendOutcome::DroppedBackpressure))
+                .unwrap(),
+            FrameSendOutcome::DroppedBackpressure
+        );
+        assert_eq!(client.frames_dropped(), 1);
         assert_eq!(client.send_errors(), 0);
     }
 
@@ -856,6 +897,51 @@ mod tests {
         assert!(normalize_linear_to_rgba8(&linear, 4, 0, 1, 0, [0; 4]).is_none());
         assert!(normalize_linear_to_rgba8(&linear, 4, 2, 3, 0, [0; 4]).is_none());
         assert!(normalize_linear_to_rgba8(&linear, 4, 2, 1, 0x04, [0; 4]).is_none());
+        assert!(normalize_linear_to_rgba8(&linear, MAX_FRAME_WIDTH + 1, 1, 1, 0, [0; 4]).is_none());
+        assert!(
+            normalize_linear_to_rgba8(&linear, 1, MAX_FRAME_HEIGHT + 1, 1, 0, [0; 4]).is_none()
+        );
+        // Exact boundary checks (valid max dims, stride == width, crop at exact edges, oversized linear).
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                width: MAX_FRAME_WIDTH,
+                height: 1,
+                stride: MAX_FRAME_WIDTH,
+                ..base_info
+            })
+            .is_some()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                width: 1,
+                height: MAX_FRAME_HEIGHT,
+                stride: 1,
+                ..base_info
+            })
+            .is_some()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                width: MAX_FRAME_WIDTH,
+                height: MAX_FRAME_HEIGHT,
+                stride: 4096,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                crop: [-2, 1, 3, 2],
+                ..base_info
+            })
+            .is_none()
+        );
+        assert_eq!(validate_crop_rect(4, 2, [0, 0, 4, 2]), Some((0, 0, 4, 2)));
+        assert_eq!(validate_crop_rect(4, 2, [1, 1, 4, 2]), Some((1, 1, 3, 1)));
+        let max_w_row = vec![0_u8; (MAX_FRAME_WIDTH as usize) * 4 + 4];
+        assert!(normalize_linear_to_rgba8(&max_w_row, MAX_FRAME_WIDTH, 1, 1, 0, [0; 4]).is_some());
+        let max_h_col = vec![0_u8; (MAX_FRAME_HEIGHT as usize) * 4];
+        assert!(normalize_linear_to_rgba8(&max_h_col, 1, MAX_FRAME_HEIGHT, 1, 0, [0; 4]).is_some());
     }
 
     #[test]
@@ -908,8 +994,11 @@ mod tests {
         )
         .unwrap();
 
-        // Truncated tiled buffer fails closed.
+        // Truncated tiled buffer fails closed; oversized tiled buffer succeeds.
         assert!(decode_presented_rgba8(stride_info, &tiled[..tiled_size - 1]).is_none());
+        let mut oversized_tiled = tiled.clone();
+        oversized_tiled.extend_from_slice(&[0_u8; 16]);
+        assert!(decode_presented_rgba8(stride_info, &oversized_tiled).is_some());
 
         // RGBA8888 identity.
         let (w, h, rgba_out) = decode_presented_rgba8(stride_info, &tiled).unwrap();
@@ -1003,6 +1092,8 @@ mod tests {
         assert_eq!(client.poll_inputs().len(), 0);
         assert!(!client.is_disconnected());
         assert_eq!(client.disconnect_events(), 0);
+        assert_eq!(client.disconnect_reason(), None);
+        assert_eq!(client.frames_sent(), 0);
         assert!(client.latest_npad().is_some());
         assert!(client.latest_keyboard().is_some());
 
@@ -1099,5 +1190,137 @@ mod tests {
         }
         let _ = done_tx.send(());
         stall_srv.join().unwrap();
+    }
+
+    #[test]
+    fn nonblocking_io_helpers_cover_interrupted_wouldblock_budget_and_errors() {
+        use std::collections::VecDeque;
+
+        struct ScriptedWriter {
+            steps: VecDeque<io::Result<usize>>,
+            written: Vec<u8>,
+        }
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(n)) => {
+                        let take = n.min(buf.len());
+                        self.written.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(io::Error::new(io::ErrorKind::WouldBlock, "blocked")),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct ScriptedReader {
+            steps: VecDeque<io::Result<Vec<u8>>>,
+        }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(io::Error::new(io::ErrorKind::WouldBlock, "wb")),
+                }
+            }
+        }
+        struct AlwaysInterrupted;
+        impl Write for AlwaysInterrupted {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let hdr = [0xAB_u8; VRFR_HEADER_SIZE];
+        let rgba = [0xCD_u8; 4];
+
+        // 1. Interrupted followed by partial + full write succeeds.
+        let mut w_ok = ScriptedWriter {
+            steps: VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(10),
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "wait")),
+                Ok(VRFR_HEADER_SIZE - 10),
+                Ok(4),
+            ]),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            write_frame_nonblocking(&mut w_ok, &hdr, &rgba, Duration::from_millis(50)).unwrap(),
+            FrameSendOutcome::Sent
+        );
+        assert_eq!(w_ok.written.len(), VRFR_HEADER_SIZE + 4);
+
+        // 2. WouldBlock with 0 bytes written -> DroppedBackpressure cleanly.
+        let mut w_drop = ScriptedWriter {
+            steps: VecDeque::new(),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            write_frame_nonblocking(&mut w_drop, &hdr, &rgba, Duration::from_millis(5)).unwrap(),
+            FrameSendOutcome::DroppedBackpressure
+        );
+
+        // 3. Partial write then WouldBlock past budget -> TimedOut error.
+        let mut w_partial = ScriptedWriter {
+            steps: VecDeque::from([Ok(4)]),
+            written: Vec::new(),
+        };
+        let (err, _) =
+            write_frame_nonblocking(&mut w_partial, &hdr, &rgba, Duration::from_millis(5))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 4. Transport error fails immediately without waiting for budget.
+        let mut w_err = ScriptedWriter {
+            steps: VecDeque::from([Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))]),
+            written: Vec::new(),
+        };
+        let started = Instant::now();
+        let (err, _) = write_frame_nonblocking(&mut w_err, &hdr, &rgba, Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // 4b. Repeated Interrupted past budget fails closed instead of spinning forever.
+        let (eintr_err, _) = write_frame_nonblocking(
+            &mut AlwaysInterrupted,
+            &hdr,
+            &rgba,
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert_eq!(eintr_err.kind(), io::ErrorKind::Interrupted);
+
+        // 5. drain_rx_nonblocking: Interrupted retries, WouldBlock returns None, error returns Some.
+        let mut r_ok = ScriptedReader {
+            steps: VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Ok(b"VRIN".to_vec()),
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "wb")),
+            ]),
+        };
+        let mut got = Vec::new();
+        assert_eq!(
+            drain_rx_nonblocking(&mut r_ok, |b| got.extend_from_slice(b)),
+            None
+        );
+        assert_eq!(got, b"VRIN");
+
+        let mut r_err = ScriptedReader {
+            steps: VecDeque::from([Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))]),
+        };
+        assert!(drain_rx_nonblocking(&mut r_err, |_| {}).is_some());
     }
 }

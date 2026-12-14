@@ -1433,9 +1433,7 @@ impl ViState {
         let before = binder.queued_frames();
         let (reply, status) = binder.transact_with_status(code, parcel_data);
         let delta = binder.queued_frames().saturating_sub(before);
-        let presented_info = (delta > 0)
-            .then(|| binder.last_presented_frame_info())
-            .flatten();
+        let presented_info = binder.last_presented_frame_info();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
         if delta > 0 {
             if let Some(hook) = &self.frame_present_hook {

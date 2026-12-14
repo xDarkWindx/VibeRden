@@ -4889,6 +4889,23 @@ impl PeriodicStatsState {
     }
 }
 
+fn resolve_nvmap_framebuffer_va(
+    handle: &viberden_hos::services::nvdrv::NvMapHandle,
+    offset: u32,
+    tiled_size: usize,
+) -> Option<GuestVAddr> {
+    if !handle.allocated || handle.guest_va == 0 {
+        return None;
+    }
+    let offset_u64 = u64::from(offset);
+    let tiled_u64 = u64::try_from(tiled_size).ok()?;
+    let end_offset = offset_u64.checked_add(tiled_u64)?;
+    if end_offset > handle.size {
+        return None;
+    }
+    handle.guest_va.checked_add(offset_u64).map(GuestVAddr::new)
+}
+
 fn read_and_decode_presented_frame(
     host: &CliHostMemory,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
@@ -4898,22 +4915,11 @@ fn read_and_decode_presented_frame(
     let guest_va = {
         let nv_guard = nvdrv_state.lock().ok()?;
         let handle = nv_guard.nvmap().get(info.buffer_handle)?;
-        if !handle.allocated || handle.guest_va == 0 {
-            return None;
-        }
-        let offset_u64 = u64::from(info.offset);
-        let tiled_u64 = u64::try_from(tiled_size).ok()?;
-        let end_offset = offset_u64.checked_add(tiled_u64)?;
-        if handle.size > 0 && end_offset > handle.size {
-            return None;
-        }
-        handle.guest_va.checked_add(offset_u64)?
+        resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)?
     };
     let mut tiled = vec![0_u8; tiled_size];
     let mut guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
-    guard
-        .read_bytes(GuestVAddr::new(guest_va), &mut tiled)
-        .ok()?;
+    guard.read_bytes(guest_va, &mut tiled).ok()?;
     drop(guard);
     crate::frame_stream::decode_presented_rgba8(info, &tiled)
 }
@@ -13517,6 +13523,7 @@ mod tests {
             ..crate::args::RunLogArgs::default()
         };
         let auto_hub = super::LiveInputHub::open(&auto_pad_args).unwrap().unwrap();
+        assert!(!auto_hub.has_frame_client());
         #[cfg(windows)]
         assert!(auto_hub.xinput.is_some());
         drop(auto_hub);
@@ -13858,7 +13865,7 @@ mod tests {
         publisher: &mut super::HostMappingPublisher<'_>,
         linear1: &[u8],
         linear2: &[u8],
-    ) -> (u32, u32) {
+    ) -> (u32, u32, u32) {
         use viberden_gpu_core::maxwell::{
             BlockLinearSubrect, BlockLinearSurfaceDesc, swizzle_subrect,
         };
@@ -13984,7 +13991,95 @@ mod tests {
         };
         let handle1 = alloc_nvmap(booted, surface_one_va.get());
         let handle2 = alloc_nvmap(booted, surface_two_va.get());
-        (handle1, handle2)
+        let handle_zero_va = alloc_nvmap(booted, 0);
+        (handle1, handle2, handle_zero_va)
+    }
+
+    fn assert_read_and_decode_frame_bounds(
+        host: &super::CliHostMemory,
+        nvdrv_state: &std::sync::Arc<std::sync::Mutex<viberden_hos::services::nvdrv::NvDrvState>>,
+        valid_handle: u32,
+        zero_va_handle: u32,
+    ) {
+        let probe_info = |buffer_handle: u32, offset: u32| viberden_hos::PresentedFrameInfo {
+            frame_number: 1,
+            width: 4,
+            height: 2,
+            stride: 4,
+            format: crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            buffer_handle,
+            offset,
+            transform: 0,
+            crop: [0; 4],
+        };
+        let tiled_u32 = u32::try_from(
+            crate::frame_stream::presented_frame_tiled_size(probe_info(valid_handle, 0)).unwrap(),
+        )
+        .unwrap();
+        let exact_off = 0x1_0000_u32 - tiled_u32;
+        assert!(
+            super::read_and_decode_presented_frame(
+                host,
+                nvdrv_state,
+                probe_info(valid_handle, exact_off),
+            )
+            .is_some()
+        );
+        assert!(
+            super::read_and_decode_presented_frame(
+                host,
+                nvdrv_state,
+                probe_info(valid_handle, exact_off + 1),
+            )
+            .is_none()
+        );
+        assert!(
+            super::read_and_decode_presented_frame(
+                host,
+                nvdrv_state,
+                probe_info(zero_va_handle, 0),
+            )
+            .is_none()
+        );
+        let base_h = viberden_hos::services::nvdrv::NvMapHandle {
+            id: 1,
+            size: 0x1_0000,
+            orig_size: 0x1_0000,
+            align: 0x1000,
+            flags: 0,
+            kind: 0,
+            guest_va: 0x4000_0000,
+            allocated: true,
+            dups: 1,
+            pins: 0,
+        };
+        assert_eq!(
+            super::resolve_nvmap_framebuffer_va(&base_h, 0x100, 0x200),
+            Some(GuestVAddr::new(0x4000_0100))
+        );
+        assert_eq!(
+            super::resolve_nvmap_framebuffer_va(
+                &viberden_hos::services::nvdrv::NvMapHandle {
+                    allocated: false,
+                    ..base_h.clone()
+                },
+                0,
+                0x200
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_nvmap_framebuffer_va(
+                &viberden_hos::services::nvdrv::NvMapHandle {
+                    guest_va: 0,
+                    ..base_h
+                },
+                0,
+                0x200
+            ),
+            None
+        );
     }
 
     #[test]
@@ -14033,12 +14128,18 @@ mod tests {
         expected2_flipv.extend_from_slice(&linear2_rgba[16..32]);
         expected2_flipv.extend_from_slice(&linear2_rgba[0..16]);
 
-        let (handle1, handle2) = test_setup_swizzled_nvmap_surfaces(
+        let (handle1, handle2, handle_zero_va) = test_setup_swizzled_nvmap_surfaces(
             host.as_ref(),
             &mut booted,
             &mut publisher,
             &linear1_bgra,
             &linear2_rgba,
+        );
+        assert_read_and_decode_frame_bounds(
+            host.as_ref(),
+            &booted.nvdrv_state,
+            handle1,
+            handle_zero_va,
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -3187,8 +3187,7 @@ mod tests {
         );
         assert!(!core.ctx().fpsr.qc());
 
-        // SQSHLU 8B, #2: [-1, 64] -> [0 (sat), 255 (sat)] and QC sticky when already set.
-        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
+        // SQSHLU 8B, #2: [-1, 64] -> [0 (sat), 255 (sat)] sets QC from 0 and stays sticky when already set.
         core.ctx_mut().v[1] = u128::from_le_bytes([
             (-1i8).cast_unsigned(),
             64,
@@ -3207,12 +3206,15 @@ mod tests {
             0,
             0,
         ]);
-        run_one(&mut core, enc_shift_imm(0, 1, 0b0001, 2, 0b01100, 1, 0));
-        assert_eq!(
-            core.ctx().v[0],
-            u128::from_le_bytes([0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-        );
-        assert!(core.ctx().fpsr.qc());
+        for init_fpsr in [0u32, Fpsr::QC_BIT] {
+            core.ctx_mut().fpsr = Fpsr::new(init_fpsr);
+            run_one(&mut core, enc_shift_imm(0, 1, 0b0001, 2, 0b01100, 1, 0));
+            assert_eq!(
+                core.ctx().v[0],
+                u128::from_le_bytes([0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            );
+            assert!(core.ctx().fpsr.qc());
+        }
 
         // SQRSHRN 8B, 8H, #1 (immh=0001, immb=7 -> shift=8-7=1):
         // [5, -5, 300, -300] -> rounded [3, -2, 150->127(sat), -150->-128(sat)].
@@ -3277,6 +3279,20 @@ mod tests {
                 0,
             ])
         );
+        assert!(!core.ctx().fpsr.qc());
+
+        // SQRSHRN 8B, 8H, #2 (immh=0001, immb=6 -> shift=2): (6 + 2) >> 2 = 2 (verifies 1 << (amount - 1)).
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from(6u16);
+        run_one(&mut core, enc_shift_imm(0, 0, 0b0001, 6, 0b10011, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(2u8));
+        assert!(!core.ctx().fpsr.qc());
+
+        // UQRSHRN 4H, 4S, #2 (immh=0011, immb=6 -> shift=2): (6 + 2) >> 2 = 2, non-sat keeps QC=0.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] = u128::from(6u32);
+        run_one(&mut core, enc_shift_imm(0, 1, 0b0011, 6, 0b10011, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(2u16));
         assert!(!core.ctx().fpsr.qc());
 
         // UQRSHRN 4H, 4S, #1 (immh=0011, immb=7 -> shift=16-15=1) and UQRSHRN2 4S, 2D, #1 (immh=0111, immb=7 -> shift=1).
@@ -3350,6 +3366,15 @@ mod tests {
         core.ctx_mut().fpsr = Fpsr::new(0);
         run_one(&mut core, enc_three_diff(1, 0, 1, 2, 0b1101, 1, 0)); // SQDMULL2 4S, 8H, 8H
         assert_eq!(core.ctx().v[0], pack_4s([24, 42, 64, 90]));
+        assert!(!core.ctx().fpsr.qc());
+
+        // SQDMLAL 2D, 2S, 2S non-saturating: 10 + 2*3*4 = 34, QC stays 0.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[0] = u128_from_le_u64_pair([10, 20]);
+        core.ctx_mut().v[1] = pack_4s([3, 5, 0, 0]);
+        core.ctx_mut().v[2] = pack_4s([4, 6, 0, 0]);
+        run_one(&mut core, enc_three_diff(0, 0, 2, 2, 0b1001, 1, 0));
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([34, 80]));
         assert!(!core.ctx().fpsr.qc());
 
         // SQDMLAL 2D, 2S, 2S: saturate 2*a*b BEFORE accumulate!

@@ -642,6 +642,29 @@ impl<'a> LowerCtx<'a> {
                 reg_idx = reg_idx.saturating_add(1);
             }
         }
+        // Maxwell fragment exit register assignment (per hardware / Vibeden exit_program.cpp):
+        // sample_mask occupies `reg_idx` (u32), and depth always occupies `reg_idx + 1` (f32),
+        // reserving the sample_mask slot even when `ps_omap_sample_mask` is disabled.
+        if self.header.ps_omap_sample_mask {
+            let val = self.read_u32(reg_idx);
+            self.emit(
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::SampleMask,
+                    value: val,
+                },
+            );
+        }
+        if self.header.ps_omap_depth {
+            let val = self.read_f32(reg_idx.saturating_add(1));
+            self.emit(
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::FragDepth,
+                    value: val,
+                },
+            );
+        }
     }
 
     fn record_fragment_generic_imap(
@@ -2114,13 +2137,6 @@ pub fn lower_maxwell(
     ) {
         return Err(ShaderError::UnsupportedStage(header.stage));
     }
-    if header.stage == ShaderStage::Fragment && (header.ps_omap_sample_mask || header.ps_omap_depth)
-    {
-        return Err(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "fragment omap_sample_mask or omap_depth not supported",
-        });
-    }
 
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words) {
@@ -2633,20 +2649,99 @@ mod tests {
     }
 
     #[test]
-    fn fragment_omap_sample_mask_and_depth_fail_closed() {
+    fn fragment_omap_sample_mask_and_depth_emit_expected_attrs() {
         let cfg = TranslateConfig::default();
-        for bits in [0x01u32, 0x02u32, 0x03u32] {
+        // With RT0 mask 0xF (R0..R3), sample_mask reads R4 and depth reads R5.
+        let code = pack_bundles(&[
+            mov32i(4, 0x0000_0001),
+            mov32i(5, 0.25_f32.to_bits()),
+            exit_pt(),
+        ]);
+        for (bits, expect_mask, expect_depth) in [
+            (0x01u32, true, false),
+            (0x02u32, false, true),
+            (0x03u32, true, true),
+        ] {
             let mut raw = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
             raw[76..80].copy_from_slice(&bits.to_le_bytes());
             let hdr = MaxwellHeader::parse(&raw).unwrap();
-            assert!(
-                matches!(
-                    lower_maxwell(&hdr, &pack_bundles(&[exit_pt()]), &cfg),
-                    Err(ShaderError::UnsupportedFeature { .. })
-                ),
-                "expected fail-closed for byte 76 bits=0x{bits:x}"
-            );
+            let out = lower_maxwell(&hdr, &code, &cfg).unwrap();
+            let mut mask_val = None;
+            let mut depth_val = None;
+            for node in &out.program.blocks[0].insts {
+                match node.inst {
+                    Inst::StoreAttr {
+                        attr: AttrId::SampleMask,
+                        value,
+                    } => mask_val = Some(value),
+                    Inst::StoreAttr {
+                        attr: AttrId::FragDepth,
+                        value,
+                    } => depth_val = Some(value),
+                    _ => {}
+                }
+            }
+            assert_eq!(mask_val.is_some(), expect_mask);
+            assert_eq!(depth_val.is_some(), expect_depth);
+            if let Some(v) = mask_val {
+                assert_eq!(
+                    out.program.get_inst(v).map(|n| &n.inst),
+                    Some(&Inst::ConstU32(1))
+                );
+            }
+            if let Some(v) = depth_val {
+                let Some(Inst::BitcastU32ToF32(inner)) = out.program.get_inst(v).map(|n| &n.inst)
+                else {
+                    panic!("expected BitcastU32ToF32 for FragDepth");
+                };
+                assert_eq!(
+                    out.program.get_inst(*inner).map(|n| &n.inst),
+                    Some(&Inst::ConstU32(0.25_f32.to_bits()))
+                );
+            }
         }
+        // With no active color targets (RT0 mask = 0), sample_mask reads R0 and depth reads R1.
+        let no_rt_code = pack_bundles(&[
+            mov32i(0, 0x0000_0003),
+            mov32i(1, 0.75_f32.to_bits()),
+            exit_pt(),
+        ]);
+        let mut raw_no_rt = MaxwellHeader::synthetic_fragment(&[], 0x0, false);
+        raw_no_rt[76..80].copy_from_slice(&0x03u32.to_le_bytes());
+        let hdr_no_rt = MaxwellHeader::parse(&raw_no_rt).unwrap();
+        let out_no_rt = lower_maxwell(&hdr_no_rt, &no_rt_code, &cfg).unwrap();
+        let mut saw_mask = false;
+        let mut saw_depth = false;
+        for node in &out_no_rt.program.blocks[0].insts {
+            if let Inst::StoreAttr {
+                attr: AttrId::SampleMask,
+                value,
+            } = node.inst
+            {
+                assert_eq!(
+                    out_no_rt.program.get_inst(value).map(|n| &n.inst),
+                    Some(&Inst::ConstU32(3))
+                );
+                saw_mask = true;
+            }
+            if let Inst::StoreAttr {
+                attr: AttrId::FragDepth,
+                value,
+            } = node.inst
+            {
+                let Some(Inst::BitcastU32ToF32(inner)) =
+                    out_no_rt.program.get_inst(value).map(|n| &n.inst)
+                else {
+                    panic!("expected BitcastU32ToF32 for FragDepth");
+                };
+                assert_eq!(
+                    out_no_rt.program.get_inst(*inner).map(|n| &n.inst),
+                    Some(&Inst::ConstU32(0.75_f32.to_bits()))
+                );
+                saw_depth = true;
+            }
+        }
+        assert!(saw_mask && saw_depth);
     }
 
     #[test]

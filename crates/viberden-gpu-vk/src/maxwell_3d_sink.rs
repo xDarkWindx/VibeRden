@@ -12275,4 +12275,184 @@ mod tests {
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
     }
+
+    fn build_omap_fs(omap_bits: u32, rgb: [f32; 3], extra_reg: u8, extra_val: u32) -> Vec<u8> {
+        let mut hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        hdr[76..80].copy_from_slice(&omap_bits.to_le_bytes());
+        build_shader_stream(
+            hdr,
+            &[
+                enc_mov32i(0, rgb[0].to_bits()),
+                enc_mov32i(1, rgb[1].to_bits()),
+                enc_mov32i(2, rgb[2].to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_mov32i(extra_reg, extra_val),
+                enc_exit(),
+            ],
+        )
+    }
+
+    #[test]
+    fn rtx_w19_frag_depth_and_sample_mask() {
+        let (w, h) = (8u32, 8u32);
+        let (rt_va, zeta_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0012_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        bus.map_zero(u64::from(zeta_va), (w * h * 4) as usize);
+
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.2, 1.0, 3.0, -1.0, 0.2, 1.0, -1.0, 3.0, 0.2, 1.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        for &(off, bits, rgb, reg, val) in &[
+            (0x1000u32, 0x02u32, [1.0, 0.0, 0.0], 5u8, 0.8_f32.to_bits()),
+            (0x2000, 0x02, [0.0, 1.0, 0.0], 5, 0.25_f32.to_bits()),
+            (0x3000, 0x01, [1.0, 1.0, 0.0], 4, 0),
+            (0x4000, 0x01, [1.0, 1.0, 0.0], 4, 1),
+        ] {
+            bus.write_bytes(
+                u64::from(prog_va + off),
+                &build_omap_fs(bits, rgb, reg, val),
+            );
+        }
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 19).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(&mut pb, maxwell3d_reg::RT_CONTROL, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[0, rt_va, w * 4, h, 0xD5, 1 << 12, 1, 0, 0],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, zeta_va, 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 0.5_f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                4.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+                0.5_f32.to_bits(),
+                0x6420,
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_inc(&mut pb, maxwell3d_reg::PROGRAM_REGION_BASE, &[0, prog_va]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, 0]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, 0x1000]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 16, 0, vb_va],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[0, vb_va + 47],
+        );
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x201);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let cases: &[(u64, u32, bool, [u8; 4])] = &[
+            (2, 0x1000, true, [0, 0, 255, 255]),
+            (3, 0x2000, true, [0, 255, 0, 255]),
+            (4, 0x3000, false, [0, 255, 0, 255]),
+            (5, 0x4000, false, [255, 255, 0, 255]),
+        ];
+        for &(seq, fs_off, depth_on, expected_rgba) in cases {
+            let mut pb_n = Vec::new();
+            push_one(
+                &mut pb_n,
+                maxwell3d_reg::DEPTH_TEST_ENABLE,
+                u32::from(depth_on),
+            );
+            push_one(
+                &mut pb_n,
+                maxwell3d_reg::DEPTH_WRITE_ENABLE,
+                u32::from(depth_on),
+            );
+            push_one(&mut pb_n, maxwell3d_reg::PIPELINES_BASE + 0x51, fs_off);
+            push_one(&mut pb_n, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb_n, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb_n, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb_n, maxwell3d_reg::DRAW_END, 0);
+            let va = cmd_va + seq * 0x1000;
+            bus.write_words(va, &pb_n);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(va, pb_n.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(bus.read_bytes(u64::from(rt_va), 4), expected_rgba);
+            if seq == 3 {
+                let zb = bus.read_bytes(u64::from(zeta_va), 4);
+                let z = f32::from_le_bytes([zb[0], zb[1], zb[2], zb[3]]);
+                assert!((z - 0.25).abs() < 1e-4, "expected FragDepth 0.25, got {z}");
+            }
+        }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
 }

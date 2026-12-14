@@ -1096,14 +1096,12 @@ fn spirv_val_validates_exit_kil_flow_test_and_stage_io_rules() {
         Err(ShaderError::UnsupportedFeature { .. })
     ));
 
-    // [B3] Fragment omap_depth, omap_sample_mask, and both fail closed.
+    // Fragment omap_depth, omap_sample_mask, and both translate and validate cleanly.
     for bits in [0x01u32, 0x02u32, 0x03u32] {
         let mut hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
         hdr[76..80].copy_from_slice(&bits.to_le_bytes());
-        assert!(matches!(
-            translate_maxwell_to_spirv(&build_stream(hdr, &[enc_exit()]), &cfg),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        let res = translate_maxwell_to_spirv(&build_stream(hdr, &[enc_exit()]), &cfg).unwrap();
+        assert_spirv_val_ok(&format!("exit_omap_bits_{bits:x}"), &res.spirv);
     }
 }
 
@@ -2772,4 +2770,38 @@ fn spirv_val_validates_w19_viewport_swizzle_and_depth_mode() {
     let res_swap = translate_maxwell_to_spirv(&vs_stream, &cfg_swap_xy).unwrap();
     assert_ne!(res_negy.spirv, res_swap.spirv);
     assert_spirv_val_ok("w19_vs_swizzle_swap_xy_and_depth_mode", &res_swap.spirv);
+}
+
+#[test]
+fn spirv_val_validates_w19_fragment_omap_depth_and_sample_mask() {
+    let cfg = TranslateConfig::default();
+    let body = [
+        enc_mov32i(0, 1.0_f32.to_bits()),
+        enc_mov32i(1, 0.0_f32.to_bits()),
+        enc_mov32i(2, 0.0_f32.to_bits()),
+        enc_mov32i(3, 1.0_f32.to_bits()),
+        enc_mov32i(4, 0x0000_0001),
+        enc_mov32i(5, 0.25_f32.to_bits()),
+        enc_exit(),
+    ];
+    for (label, rt0_mask, bits) in [
+        ("w19_omap_sample_mask_only", 0xF_u32, 0x01u32),
+        ("w19_omap_depth_only", 0xF_u32, 0x02u32),
+        ("w19_omap_depth_and_sample_mask", 0xF_u32, 0x03u32),
+        ("w19_omap_depth_and_mask_no_color", 0x0_u32, 0x03u32),
+    ] {
+        let mut fs_hdr = MaxwellHeader::synthetic_fragment(&[], rt0_mask, false);
+        fs_hdr[76..80].copy_from_slice(&bits.to_le_bytes());
+        let stream = build_stream(fs_hdr, &body);
+        let res = translate_maxwell_to_spirv(&stream, &cfg).unwrap();
+        assert_spirv_val_ok(label, &res.spirv);
+        assert_eq!(
+            res.resources.output_attrs.contains(&AttrId::SampleMask),
+            (bits & 1) != 0
+        );
+        assert_eq!(
+            res.resources.output_attrs.contains(&AttrId::FragDepth),
+            (bits & 2) != 0
+        );
+    }
 }

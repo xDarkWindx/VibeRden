@@ -377,9 +377,8 @@ impl BsdService {
         let Some(raw_addr) = addr_buf.get(..BSD_SOCKADDR_IN_SIZE) else {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         };
-        let Ok(addr_arr) = <[u8; BSD_SOCKADDR_IN_SIZE]>::try_from(raw_addr) else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
-        };
+        let mut addr_arr = [0_u8; BSD_SOCKADDR_IN_SIZE];
+        addr_arr.copy_from_slice(raw_addr);
         let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
@@ -410,7 +409,7 @@ impl BsdService {
         let write_len = out_cap.min(addr.len());
         let mut resp =
             bsd_ret_errno_len(0, BsdErrno::Success, u32::try_from(write_len).unwrap_or(0));
-        if write_len > 0
+        if write_len != 0
             && let Some(slice) = addr.get(..write_len)
         {
             let mut out = slice.to_vec();
@@ -440,7 +439,7 @@ impl BsdService {
         let write_len = out_cap.min(4);
         let mut resp =
             bsd_ret_errno_len(0, BsdErrno::Success, u32::try_from(write_len).unwrap_or(0));
-        if write_len > 0 {
+        if write_len != 0 {
             resp.out_buffers_b.push((0, vec![0_u8; write_len]));
         }
         resp
@@ -1073,6 +1072,193 @@ mod tests {
         assert_eq!(
             call(&mut bsd_u, 999, &[], &[], &[]).result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn bsd_boundary_ret_codes_and_setopt_coverage() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        assert_eq!(state.lock().unwrap().open_count(), 0);
+        let mut bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+
+        let mut tcp_in = Vec::new();
+        tcp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        tcp_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        tcp_in.extend_from_slice(&6_u32.to_le_bytes());
+        let (fd0, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        let (_fd1, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        assert_eq!(state.lock().unwrap().open_count(), 2);
+
+        // Select: nfds == 0, sec == 0, sec == 1, and timeout_is_null == 1 with negative sec/usec.
+        let mut sel = vec![0_u8; 25];
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 5, &sel, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        sel[8..16].copy_from_slice(&1_i64.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 5, &sel, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        sel[8..16].copy_from_slice(&(-1_i64).to_le_bytes());
+        sel[16..24].copy_from_slice(&(-1_i64).to_le_bytes());
+        sel[24] = 1;
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 5, &sel, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+
+        // Poll: nfds == 0 succeeds.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &[0_u8; 8], &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+
+        // Bind error return codes: missing addr, short addr, bad fd.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 13, &fd0.to_le_bytes(), &[], &[]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 13, &fd0.to_le_bytes(), &[&[0_u8; 4]], &[]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(
+                &call(&mut bsd_u, 13, &99_i32.to_le_bytes(), &[&[0_u8; 16]], &[]).raw_out
+            ),
+            (-1, BsdErrno::Badf as u32)
+        );
+
+        // GetSockName & GetSockOpt: bad fd returns -1, zero out_cap pushes no B buffer.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 16, &99_i32.to_le_bytes(), &[], &[16]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        let gsn_empty = call(&mut bsd_u, 16, &fd0.to_le_bytes(), &[], &[]);
+        assert_eq!(
+            parse_ret_errno(&gsn_empty.raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(gsn_empty.out_buffers_b.len(), 0);
+
+        let mut opt_bad = Vec::new();
+        opt_bad.extend_from_slice(&99_i32.to_le_bytes());
+        opt_bad.extend_from_slice(&0_u32.to_le_bytes());
+        opt_bad.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 17, &opt_bad, &[], &[4]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        let mut opt_ok = Vec::new();
+        opt_ok.extend_from_slice(&fd0.to_le_bytes());
+        opt_ok.extend_from_slice(&0_u32.to_le_bytes());
+        opt_ok.extend_from_slice(&0_u32.to_le_bytes());
+        let sockopt_empty = call(&mut bsd_u, 17, &opt_ok, &[], &[]);
+        assert_eq!(
+            parse_ret_errno(&sockopt_empty.raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(sockopt_empty.out_buffers_b.len(), 0);
+
+        // SetSockOpt (21): valid fd, bad fd, truncated raw_in.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &opt_ok, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &opt_bad, &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        assert_eq!(
+            call(&mut bsd_u, 21, &[], &[], &[]).result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+    }
+
+    #[test]
+    fn bsd_boundary_ret_codes_fcntl_shutdown_and_recv() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let mut bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+        let mut bsd_s = BsdService::new("bsd:s", false, Arc::clone(&state));
+        let mut tcp_in = Vec::new();
+        tcp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        tcp_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        tcp_in.extend_from_slice(&6_u32.to_le_bytes());
+        let (fd0, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        let (fd1, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+
+        // Fcntl: clear non_blocking with arg=0, bad fd, unsupported cmd.
+        let mut fcntl = Vec::new();
+        fcntl.extend_from_slice(&fd0.to_le_bytes());
+        fcntl.extend_from_slice(&BSD_F_SETFL.to_le_bytes());
+        fcntl.extend_from_slice(&BSD_O_NONBLOCK.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 20, &fcntl, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        fcntl[8..12].copy_from_slice(&0_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 20, &fcntl, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        fcntl[4..8].copy_from_slice(&BSD_F_GETFL.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 20, &fcntl, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        fcntl[4..8].copy_from_slice(&99_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 20, &fcntl, &[], &[]).raw_out),
+            (-1, BsdErrno::OpNotSupp as u32)
+        );
+        fcntl[0..4].copy_from_slice(&99_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 20, &fcntl, &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+
+        // Shutdown: invalid how, bad fd, and exact shutdown_mask for how=0 vs how=1.
+        let mut shut = [0_u8; 8];
+        shut[0..4].copy_from_slice(&fd0.to_le_bytes());
+        shut[4..8].copy_from_slice(&3_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 22, &shut, &[], &[]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        shut[4..8].copy_from_slice(&0_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 22, &shut, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(state.lock().unwrap().get(fd0).unwrap().shutdown_mask, 1);
+        shut[0..4].copy_from_slice(&fd1.to_le_bytes());
+        shut[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 22, &shut, &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(state.lock().unwrap().get(fd1).unwrap().shutdown_mask, 2);
+        shut[0..4].copy_from_slice(&99_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 22, &shut, &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+
+        // Listen on bad fd, DuplicateSocket on bad fd, and Recv with exact min_raw_in (8 bytes).
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 18, &[99, 0, 0, 0, 1, 0, 0, 0], &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_s, 27, &99_i32.to_le_bytes(), &[], &[]).raw_out),
+            (-1, BsdErrno::Badf as u32)
+        );
+        // Recv (cmd 8, min_raw_in = 8) with empty payload gets exact 8-byte CMIF raw_in (fd = 0).
+        assert_eq!(fd0, 0);
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 8, &[], &[], &[]).raw_out),
+            (-1, BsdErrno::NotConn as u32)
         );
     }
 }

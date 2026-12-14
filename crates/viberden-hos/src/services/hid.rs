@@ -675,6 +675,22 @@ mod tests {
             .result,
             ResultCode::CMIF_INVALID_IN_RAW_SIZE
         );
+        // Exact 4-byte raw_in (no trailing CMIF padding) also succeeds.
+        let mut exact4 = build_unpadded_empty_cmif(200);
+        exact4[4..8].copy_from_slice(&7_u32.to_le_bytes());
+        exact4[32..36].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &exact4
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         let info = send_cmif(
             &mut router,
             &mut kernel,
@@ -860,16 +876,16 @@ mod tests {
             ResultCode::KERNEL_OUT_OF_RESOURCE
         );
 
-        let empty_list = super::ActiveVibrationDeviceList::default();
-        assert!(empty_list.is_empty());
-        assert_eq!(empty_list.len(), 0);
-        assert_eq!(empty_list.service_name(), "hid");
+        let mut list = super::ActiveVibrationDeviceList::default();
+        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
+        list.handles.push(7);
+        assert!(!list.is_empty());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.service_name(), "hid");
+        assert_eq!(list.interface_name(), "hid::IActiveVibrationDeviceList");
         assert_eq!(
-            empty_list.interface_name(),
-            "hid::IActiveVibrationDeviceList"
-        );
-        assert_eq!(
-            empty_list.command_table().len(),
+            list.command_table().len(),
             super::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS.len()
         );
     }

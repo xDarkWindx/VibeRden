@@ -79,6 +79,14 @@ pub(crate) enum FrameSendOutcome {
     DroppedBackpressure,
 }
 
+/// Reusable scratch buffers for zero-steady-state-allocation VI framebuffer decoding.
+#[derive(Debug, Default)]
+pub(crate) struct FrameDecodeScratch {
+    pub(crate) tiled: Vec<u8>,
+    pub(crate) linear: Vec<u8>,
+    pub(crate) rgba: Vec<u8>,
+}
+
 #[must_use]
 const fn effective_pixel_format(info: PresentedFrameInfo) -> Option<u32> {
     let raw = if info.external_format != 0 {
@@ -141,18 +149,19 @@ pub(crate) fn presented_frame_tiled_size(info: PresentedFrameInfo) -> Option<usi
     (tiled_size <= MAX_TILED_FRAME_BYTES).then_some(tiled_size)
 }
 
-/// Normalizes a tightly-packed linear `width x height` 32-bpp framebuffer into RGBA8888 while
-/// applying `crop`, `FlipH` (`0x01`), `FlipV` (`0x02`), and channel conversion.
-/// Returns `None` (fail closed) on unsupported formats, transforms, or out-of-bounds geometry.
+/// Normalizes a tightly-packed linear `width x height` 32-bpp framebuffer into RGBA8888 inside
+/// `out` (reusing its capacity), applying `crop`, `FlipH` (`0x01`), `FlipV` (`0x02`), and channel
+/// conversion. Returns `None` (fail closed) on unsupported formats, transforms, or bad geometry.
 #[must_use]
-pub(crate) fn normalize_linear_to_rgba8(
+pub(crate) fn normalize_linear_to_rgba8_into(
     linear: &[u8],
     width: u32,
     height: u32,
     pixel_format: u32,
     transform: u32,
     crop: [i32; 4],
-) -> Option<(u32, u32, Vec<u8>)> {
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     if width == 0
         || width > MAX_FRAME_WIDTH
         || height == 0
@@ -177,7 +186,7 @@ pub(crate) fn normalize_linear_to_rgba8(
     let out_width = usize::try_from(out_w).ok()?;
     let out_height = usize::try_from(out_h).ok()?;
     let out_len = out_width.checked_mul(out_height)?.checked_mul(4)?;
-    let mut out = vec![0_u8; out_len];
+    out.resize(out_len, 0);
 
     let flip_h = (transform & TRANSFORM_FLIP_H) != 0;
     let flip_v = (transform & TRANSFORM_FLIP_V) != 0;
@@ -214,16 +223,43 @@ pub(crate) fn normalize_linear_to_rgba8(
             dst_bytes.copy_from_slice(&converted);
         }
     }
+    Some((out_w, out_h))
+}
+
+/// Normalizes a tightly-packed linear `width x height` 32-bpp framebuffer into a newly allocated
+/// RGBA8888 `Vec<u8>`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn normalize_linear_to_rgba8(
+    linear: &[u8],
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    transform: u32,
+    crop: [i32; 4],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let (out_w, out_h) = normalize_linear_to_rgba8_into(
+        linear,
+        width,
+        height,
+        pixel_format,
+        transform,
+        crop,
+        &mut out,
+    )?;
     Some((out_w, out_h, out))
 }
 
-/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) and
-/// normalizes it to tightly-packed RGBA8888 with crop and `FlipH`/`FlipV` applied.
+/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) into
+/// reusable `linear` and `rgba` scratch buffers with crop and `FlipH`/`FlipV` applied.
 #[must_use]
-pub(crate) fn decode_presented_rgba8(
+pub(crate) fn decode_presented_rgba8_into(
     info: PresentedFrameInfo,
     tiled_bytes: &[u8],
-) -> Option<(u32, u32, Vec<u8>)> {
+    linear: &mut Vec<u8>,
+    rgba: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let tiled_size = presented_frame_tiled_size(info)?;
     if tiled_bytes.len() < tiled_size {
         return None;
@@ -234,7 +270,7 @@ pub(crate) fn decode_presented_rgba8(
     let linear_len = usize::try_from(width_bytes)
         .ok()?
         .checked_mul(usize::try_from(info.height).ok()?)?;
-    let mut linear = vec![0_u8; linear_len];
+    linear.resize(linear_len, 0);
     let rect = BlockLinearSubrect {
         surface: BlockLinearSurfaceDesc {
             width_bytes: stride_bytes,
@@ -251,15 +287,30 @@ pub(crate) fn decode_presented_rgba8(
         pitch_linear: width_bytes,
         reverse_linear_rows: false,
     };
-    unswizzle_subrect(&mut linear, tiled_bytes.get(..tiled_size)?, rect).ok()?;
-    normalize_linear_to_rgba8(
-        &linear,
+    unswizzle_subrect(linear, tiled_bytes.get(..tiled_size)?, rect).ok()?;
+    normalize_linear_to_rgba8_into(
+        linear,
         info.width,
         info.height,
         pixel_format,
         info.transform,
         info.crop,
+        rgba,
     )
+}
+
+/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) into
+/// a freshly allocated RGBA8888 `Vec<u8>`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn decode_presented_rgba8(
+    info: PresentedFrameInfo,
+    tiled_bytes: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut linear = Vec::new();
+    let mut rgba = Vec::new();
+    let (out_w, out_h) = decode_presented_rgba8_into(info, tiled_bytes, &mut linear, &mut rgba)?;
+    Some((out_w, out_h, rgba))
 }
 
 /// Validates that `raw` parses as a loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`).
@@ -1068,6 +1119,27 @@ mod tests {
         assert_eq!(&cropped[4..8], &[11, 52, 33, 0x80]); // (1, 1)
         assert_eq!(&cropped[8..12], &[21, 2, 63, 0x80]); // (2, 0)
         assert_eq!(&cropped[12..16], &[11, 2, 33, 0x80]); // (1, 0)
+
+        // Scratch-buffer reuse keeps identical heap allocations across repeated decodes.
+        let mut scratch = FrameDecodeScratch::default();
+        assert_eq!(
+            decode_presented_rgba8_into(
+                stride_info,
+                &tiled,
+                &mut scratch.linear,
+                &mut scratch.rgba
+            ),
+            Some((4, 2))
+        );
+        let lin_ptr = scratch.linear.as_ptr();
+        let rgba_ptr = scratch.rgba.as_ptr();
+        assert_eq!(
+            decode_presented_rgba8_into(bgra_info, &tiled, &mut scratch.linear, &mut scratch.rgba),
+            Some((4, 2))
+        );
+        assert_eq!(scratch.linear.as_ptr(), lin_ptr);
+        assert_eq!(scratch.rgba.as_ptr(), rgba_ptr);
+        assert_eq!(&scratch.rgba[0..4], &[3, 2, 1, 0x80]);
     }
 
     #[test]

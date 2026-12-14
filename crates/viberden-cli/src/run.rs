@@ -2233,6 +2233,7 @@ struct LiveInputHub {
     layout: crate::gamepad::GamepadLayout,
     xinput: Option<crate::gamepad::XInputPoller>,
     frame_client: Option<crate::frame_stream::FrameStreamClient>,
+    decode_scratch: crate::frame_stream::FrameDecodeScratch,
     hid_mirror: Vec<u8>,
     hid_staging: Vec<u8>,
     last_npad: Option<viberden_hos::HidInputSample>,
@@ -2263,6 +2264,7 @@ impl LiveInputHub {
             layout: log_args.gamepad_layout,
             xinput,
             frame_client,
+            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
             hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
             last_npad: None,
@@ -2283,6 +2285,14 @@ impl LiveInputHub {
             Some(client) => client.is_disconnected(),
             None => true,
         }
+    }
+
+    fn take_decode_scratch(&mut self) -> crate::frame_stream::FrameDecodeScratch {
+        std::mem::take(&mut self.decode_scratch)
+    }
+
+    fn restore_decode_scratch(&mut self, scratch: crate::frame_stream::FrameDecodeScratch) {
+        self.decode_scratch = scratch;
     }
 
     fn record_frame_decode_error(&mut self) {
@@ -4914,22 +4924,41 @@ fn resolve_nvmap_framebuffer_va(
     handle.guest_va.checked_add(offset_u64).map(GuestVAddr::new)
 }
 
-fn read_and_decode_presented_frame(
+fn read_and_decode_presented_frame_into(
     host: &CliHostMemory,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     info: viberden_hos::PresentedFrameInfo,
-) -> Option<(u32, u32, Vec<u8>)> {
+    scratch: &mut crate::frame_stream::FrameDecodeScratch,
+) -> Option<(u32, u32)> {
     let tiled_size = crate::frame_stream::presented_frame_tiled_size(info)?;
     let guest_va = {
         let nv_guard = nvdrv_state.lock().ok()?;
         let handle = nv_guard.nvmap().get(info.buffer_handle)?;
         resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)?
     };
-    let mut tiled = vec![0_u8; tiled_size];
+    scratch.tiled.resize(tiled_size, 0);
     let mut guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
-    guard.read_bytes(guest_va, &mut tiled).ok()?;
+    guard
+        .read_bytes(guest_va, scratch.tiled.get_mut(..tiled_size)?)
+        .ok()?;
     drop(guard);
-    crate::frame_stream::decode_presented_rgba8(info, &tiled)
+    crate::frame_stream::decode_presented_rgba8_into(
+        info,
+        scratch.tiled.get(..tiled_size)?,
+        &mut scratch.linear,
+        &mut scratch.rgba,
+    )
+}
+
+#[cfg(test)]
+fn read_and_decode_presented_frame(
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut scratch = crate::frame_stream::FrameDecodeScratch::default();
+    let (w, h) = read_and_decode_presented_frame_into(host, nvdrv_state, info, &mut scratch)?;
+    Some((w, h, scratch.rgba))
 }
 
 fn install_vi_present_hook(
@@ -4965,21 +4994,29 @@ fn install_vi_present_hook(
                 diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
             let mut disconnect_warning: Option<String> = None;
             if stream_frames {
-                let disconnected = input_cb
-                    .as_ref()
-                    .is_none_or(|arc| arc.lock().is_ok_and(|h| h.is_frame_stream_disconnected()));
-                if !disconnected {
+                let maybe_scratch = input_cb.as_ref().and_then(|arc| {
+                    let mut hub = arc.lock().ok()?;
+                    if hub.is_frame_stream_disconnected() {
+                        return None;
+                    }
+                    Some(hub.take_decode_scratch())
+                });
+                if let Some(mut scratch) = maybe_scratch {
                     // Read & unswizzle guest framebuffer BEFORE locking `input_cb`!
-                    let decoded =
-                        read_and_decode_presented_frame(host_cb.as_ref(), &nvdrv_cb, info);
+                    let decoded = read_and_decode_presented_frame_into(
+                        host_cb.as_ref(),
+                        &nvdrv_cb,
+                        info,
+                        &mut scratch,
+                    );
                     if let Some(input_arc) = &input_cb
                         && let Ok(mut hub) = input_arc.lock()
                     {
-                        if let Some((out_w, out_h, rgba)) = decoded {
+                        if let Some((out_w, out_h)) = decoded {
                             hub.send_present_frame(
                                 out_w,
                                 out_h,
-                                &rgba,
+                                &scratch.rgba,
                                 info.frame_number,
                                 steps,
                                 total_draws,
@@ -4988,6 +5025,7 @@ fn install_vi_present_hook(
                         } else {
                             hub.record_frame_decode_error();
                         }
+                        hub.restore_decode_scratch(scratch);
                         disconnect_warning = hub.take_unlogged_disconnect_reason();
                     }
                 }
@@ -5060,6 +5098,12 @@ struct RunArtifactSummary<'a> {
     build_benchmark_clean: bool,
 }
 
+const fn apply_frame_stream_benchmark_gate(health: &mut HealthSummary, frame_tcp_active: bool) {
+    if frame_tcp_active {
+        health.benchmark_valid = false;
+    }
+}
+
 fn finish_run_session_artifacts(
     args: &RunArgs,
     session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
@@ -5087,12 +5131,13 @@ fn finish_run_session_artifacts(
                 .unwrap_or("failed_shader_dump_io_error"),
             summary.gpu_exec_diag.failed_shader_dump_errors,
         )?;
-        let health = compute_run_health_summary(
+        let mut health = compute_run_health_summary(
             summary.report,
             summary.gpu_exec_diag,
             summary.selection,
             summary.build_benchmark_clean,
         );
+        apply_frame_stream_benchmark_gate(&mut health, args.log.frame_tcp.is_some());
         if health.exit_marker != Some(ExitMarker::Clean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
         }
@@ -5154,6 +5199,14 @@ fn open_run_session_log(
         build_info.is_benchmark_clean(),
         vk_validation,
     )?;
+    if args.log.frame_tcp.is_some() {
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Gpu,
+            viberden_policy::StatsLevel::Basic,
+            true,
+            "frame_stream_active=true non_benchmark=true",
+        )?;
+    }
     Ok(Some(Arc::new(Mutex::new(writer))))
 }
 
@@ -5178,7 +5231,10 @@ fn spawn_run_control_server(
     let live = Arc::new(LiveControlMetrics::default());
     live.dirty.store(build_info.git_dirty, Ordering::Release);
     live.benchmark_valid.store(
-        build_info.is_benchmark_clean() && !vk_validation && selection.benchmark_valid(),
+        build_info.is_benchmark_clean()
+            && !vk_validation
+            && selection.benchmark_valid()
+            && args.log.frame_tcp.is_none(),
         Ordering::Release,
     );
     live.log_tail_attached
@@ -14273,6 +14329,12 @@ mod tests {
         assert_eq!(diag.frame_decode_errors, 1);
         assert_eq!(diag.frames_dropped, 0);
         assert_eq!(diag.send_errors, 0);
+        {
+            let h = hub.lock().unwrap();
+            assert!(h.decode_scratch.tiled.capacity() > 0);
+            assert!(h.decode_scratch.linear.capacity() > 0);
+            assert!(h.decode_scratch.rgba.capacity() > 0);
+        }
         assert_eq!(
             super::format_frame_stream_summary_line(&diag),
             "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
@@ -14288,6 +14350,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
             hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
             last_npad: None,
@@ -14565,6 +14628,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
             hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
             last_npad: None,
@@ -14707,5 +14771,123 @@ mod tests {
                 read_npad_lifo_snapshot(&published, entry, lifo);
             assert_eq!((tail, count, buttons, sticks), (3, 4, 0, [0; 4]));
         }
+    }
+
+    #[test]
+    fn frame_tcp_marks_session_log_non_benchmark_and_gates_benchmark_valid() {
+        let tmp = RunTempDir::new("w20b_frame_tcp_non_benchmark");
+        let log_on = tmp.0.join("stream_on.log");
+        let log_off = tmp.0.join("stream_off.log");
+        let args_with_stream = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: crate::args::RunLogArgs {
+                log_file: Some(log_on.clone()),
+                frame_tcp: Some("127.0.0.1:19876".parse().unwrap()),
+                ..crate::args::RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&args_with_stream, Ok(None)).unwrap();
+        let clean_build = viberden_build_info::BuildIdentity {
+            git_sha: "0123456789abcdef",
+            git_dirty: false,
+            rustc_version: "rustc 1.100.0",
+            profile: "release",
+            opt_level: "3",
+            debug_assertions: false,
+            binary_build_confirmed: true,
+            observed_rustc_argv: None,
+            ..*crate::replay::build_identity()
+        };
+        assert!(clean_build.is_benchmark_clean());
+        let sel = viberden_policy::LogSelection::off();
+        assert!(sel.benchmark_valid());
+
+        let clean_report = viberden_hos::runner::RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 10,
+            total_ticks: 100,
+            svc_histogram: std::collections::BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
+            gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+        };
+        let clean_diag = super::CliGpuExecDiagnostics::new(false);
+        let summary = super::RunArtifactSummary {
+            selection: sel,
+            report: &clean_report,
+            gpu_exec_diag: &clean_diag,
+            elapsed_s: 0.05,
+            build_benchmark_clean: true,
+        };
+
+        // 1. With `--frame-tcp`: session log contains explicit non-benchmark marker and benchmark_valid=false.
+        let log_arc =
+            super::open_run_session_log(&args_with_stream, &resolved, sel, &clean_build, false)
+                .unwrap();
+        super::finish_run_session_artifacts(&args_with_stream, log_arc.as_ref(), &summary).unwrap();
+        let on_txt = fs::read_to_string(&log_on).unwrap();
+        assert!(
+            on_txt.contains("frame_stream_active=true non_benchmark=true"),
+            "log={on_txt}"
+        );
+        assert!(on_txt.contains("benchmark_valid=false"), "log={on_txt}");
+
+        // 2. Without `--frame-tcp`: no non-benchmark stream marker and benchmark_valid=true.
+        let args_no_stream = RunArgs {
+            log: crate::args::RunLogArgs {
+                log_file: Some(log_off.clone()),
+                frame_tcp: None,
+                ..crate::args::RunLogArgs::default()
+            },
+            ..args_with_stream
+        };
+        let log_arc_off =
+            super::open_run_session_log(&args_no_stream, &resolved, sel, &clean_build, false)
+                .unwrap();
+        super::finish_run_session_artifacts(&args_no_stream, log_arc_off.as_ref(), &summary)
+            .unwrap();
+        let off_txt = fs::read_to_string(&log_off).unwrap();
+        assert!(
+            !off_txt.contains("frame_stream_active=true"),
+            "log={off_txt}"
+        );
+        assert!(off_txt.contains("benchmark_valid=true"), "log={off_txt}");
+
+        // 3. Control server live.benchmark_valid also reflects frame_tcp gate.
+        let pipe_path = if cfg!(windows) {
+            PathBuf::from(format!(
+                r"\\.\pipe\viberden-w20b-stream-{}",
+                std::process::id()
+            ))
+        } else {
+            tmp.0.join("ctrl.sock")
+        };
+        let args_ctrl_stream = RunArgs {
+            log: crate::args::RunLogArgs {
+                control_pipe: Some(pipe_path),
+                frame_tcp: Some("127.0.0.1:19876".parse().unwrap()),
+                ..crate::args::RunLogArgs::default()
+            },
+            ..args_no_stream
+        };
+        let mut active = super::spawn_run_control_server(
+            &args_ctrl_stream,
+            &resolved,
+            sel,
+            &clean_build,
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!active.live.benchmark_valid.load(Ordering::Acquire));
+        active.server.shutdown();
     }
 }

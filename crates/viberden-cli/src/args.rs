@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
 use viberden_policy::{LogSelection, parse_stats_spec};
+use viberden_shader::ShaderStage;
 use viberden_types::Platform;
 
 pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
@@ -24,6 +25,46 @@ pub(crate) enum CliCommand {
     Run(Box<RunArgs>),
     Inspect(InspectArgs),
     ControlSchema,
+    ShaderCompile(ShaderCompileArgs),
+    ShaderSweep(ShaderSweepArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShaderStageArg {
+    Vertex,
+    Fragment,
+}
+
+impl ShaderStageArg {
+    pub(crate) const fn to_shader_stage(self) -> ShaderStage {
+        match self {
+            Self::Vertex => ShaderStage::Vertex,
+            Self::Fragment => ShaderStage::Fragment,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex",
+            Self::Fragment => "fragment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShaderCompileArgs {
+    pub(crate) path: PathBuf,
+    pub(crate) stage: Option<ShaderStageArg>,
+    pub(crate) dump_ir: bool,
+    pub(crate) dump_spirv: bool,
+    pub(crate) validate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShaderSweepArgs {
+    pub(crate) input_dir: PathBuf,
+    pub(crate) out_dir: PathBuf,
+    pub(crate) compare: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +164,8 @@ pub(crate) const fn usage() -> &'static str {
      [--control-pipe <path>] [--allow-read-mem]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
      viberden-cli control --schema\n  \
+     viberden-cli shader compile <file> [--stage vertex|fragment] [--dump-ir] [--dump-spirv] [--validate]\n  \
+     viberden-cli shader sweep <dir> --out <dir> [--compare <prev.json>]\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
      [--record <out.vrtrace>] [--record-from K]\n  \
@@ -417,6 +460,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         "run" => return parse_run_args(rest),
         "inspect" => return parse_inspect_args(rest),
         "control" => return parse_control_args(rest),
+        "shader" => return parse_shader_args(rest),
         "replay" => {}
         other => return Err(format!("unknown subcommand `{other}`")),
     }
@@ -496,6 +540,98 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         frame_limit,
         validation,
         record,
+    }))
+}
+
+fn parse_shader_args(rest: &[String]) -> Result<CliCommand, String> {
+    let Some((sub, tail)) = rest.split_first() else {
+        return Err(String::from(
+            "`shader` requires a subcommand (`compile` or `sweep`)",
+        ));
+    };
+    match sub.as_str() {
+        "-h" | "--help" => tail
+            .is_empty()
+            .then_some(CliCommand::Help)
+            .ok_or_else(|| format!("unexpected arguments after `shader {sub}`")),
+        "compile" => parse_shader_compile_args(tail),
+        "sweep" => parse_shader_sweep_args(tail),
+        other => Err(format!(
+            "unknown `shader` subcommand `{other}` (expected compile | sweep)"
+        )),
+    }
+}
+
+fn parse_shader_compile_args(rest: &[String]) -> Result<CliCommand, String> {
+    if let [only] = rest
+        && matches!(only.as_str(), "-h" | "--help")
+    {
+        return Ok(CliCommand::Help);
+    }
+    let mut path = None;
+    let mut stage = None;
+    let mut dump_ir = false;
+    let mut dump_spirv = false;
+    let mut validate = false;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--stage" => {
+                let raw = next_arg(&mut it, arg)?;
+                let parsed = match raw {
+                    "vertex" => ShaderStageArg::Vertex,
+                    "fragment" => ShaderStageArg::Fragment,
+                    other => {
+                        return Err(format!(
+                            "invalid `--stage` `{other}` (expected vertex | fragment)"
+                        ));
+                    }
+                };
+                set_once(&mut stage, parsed, arg)?;
+            }
+            "--dump-ir" => set_bool(&mut dump_ir, arg)?,
+            "--dump-spirv" => set_bool(&mut dump_spirv, arg)?,
+            "--validate" => set_bool(&mut validate, arg)?,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+            pos => set_once(&mut path, parse_path(pos, "<file>")?, "<file>")?,
+        }
+    }
+    let path =
+        path.ok_or_else(|| String::from("missing required `<file>` for `shader compile`"))?;
+    Ok(CliCommand::ShaderCompile(ShaderCompileArgs {
+        path,
+        stage,
+        dump_ir,
+        dump_spirv,
+        validate,
+    }))
+}
+
+fn parse_shader_sweep_args(rest: &[String]) -> Result<CliCommand, String> {
+    if let [only] = rest
+        && matches!(only.as_str(), "-h" | "--help")
+    {
+        return Ok(CliCommand::Help);
+    }
+    let mut input_dir = None;
+    let mut out_dir = None;
+    let mut compare = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--out" => set_once(&mut out_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            "--compare" => set_once(&mut compare, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+            pos => set_once(&mut input_dir, parse_path(pos, "<dir>")?, "<dir>")?,
+        }
+    }
+    let input_dir =
+        input_dir.ok_or_else(|| String::from("missing required `<dir>` for `shader sweep`"))?;
+    let out_dir = out_dir.ok_or_else(|| String::from("missing required `--out <dir>`"))?;
+    Ok(CliCommand::ShaderSweep(ShaderSweepArgs {
+        input_dir,
+        out_dir,
+        compare,
     }))
 }
 
@@ -1217,6 +1353,107 @@ mod tests {
             &["control"],
             &["control", "--bogus"],
             &["control", "--schema", "extra"],
+        ]);
+    }
+
+    #[test]
+    fn shader_compile_and_sweep_args_and_fail_closed_rejections() {
+        assert_eq!(
+            parse_args(&args(&["shader", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&args(&["shader", "compile", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&args(&["shader", "sweep", "-h"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "shader",
+                "compile",
+                "a.vrshader",
+                "--stage",
+                "vertex",
+                "--dump-ir",
+                "--dump-spirv",
+                "--validate",
+            ])),
+            Ok(CliCommand::ShaderCompile(super::ShaderCompileArgs {
+                path: PathBuf::from("a.vrshader"),
+                stage: Some(super::ShaderStageArg::Vertex),
+                dump_ir: true,
+                dump_spirv: true,
+                validate: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "shader",
+                "compile",
+                "b.vrshader",
+                "--stage",
+                "fragment",
+            ])),
+            Ok(CliCommand::ShaderCompile(super::ShaderCompileArgs {
+                path: PathBuf::from("b.vrshader"),
+                stage: Some(super::ShaderStageArg::Fragment),
+                dump_ir: false,
+                dump_spirv: false,
+                validate: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "shader",
+                "sweep",
+                "in_dir",
+                "--out",
+                "out_dir",
+                "--compare",
+                "prev.json",
+            ])),
+            Ok(CliCommand::ShaderSweep(super::ShaderSweepArgs {
+                input_dir: PathBuf::from("in_dir"),
+                out_dir: PathBuf::from("out_dir"),
+                compare: Some(PathBuf::from("prev.json")),
+            }))
+        );
+        assert_eq!(super::ShaderStageArg::Vertex.as_str(), "vertex");
+        assert_eq!(super::ShaderStageArg::Fragment.as_str(), "fragment");
+        assert!(
+            parse_args(&args(&["shader", "compile", "a.vrshader", "--unknown"]))
+                .unwrap_err()
+                .contains("unknown flag")
+        );
+        assert!(
+            parse_args(&args(&[
+                "shader",
+                "sweep",
+                "in_dir",
+                "--out",
+                "o1",
+                "--unknown"
+            ]))
+            .unwrap_err()
+            .contains("unknown flag")
+        );
+        assert_bad_cases(&[
+            &["shader"],
+            &["shader", "--help", "extra"],
+            &["shader", "bogus"],
+            &["shader", "compile"],
+            &["shader", "compile", "a.vrshader", "b.vrshader"],
+            &["shader", "compile", "a.vrshader", "--stage", "geometry"],
+            &["shader", "compile", "a.vrshader", "--dump-ir", "--dump-ir"],
+            &["shader", "compile", "a.vrshader", "--unknown"],
+            &["shader", "sweep"],
+            &["shader", "sweep", "in_dir"],
+            &["shader", "sweep", "--out", "out_dir"],
+            &["shader", "sweep", "in_dir", "--out", "o1", "--out", "o2"],
+            &["shader", "sweep", "in_dir", "--out", "o1", "--unknown"],
         ]);
     }
 }

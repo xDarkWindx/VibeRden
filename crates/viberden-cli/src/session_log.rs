@@ -325,7 +325,7 @@ const fn gap_kind_str(kind: ServiceGapKind) -> &'static str {
     }
 }
 
-fn escape_json(raw: &str) -> String {
+pub(crate) fn escape_json(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

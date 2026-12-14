@@ -11,6 +11,7 @@ mod inspect;
 mod replay;
 mod run;
 mod session_log;
+mod shader_cmd;
 
 use std::env;
 use std::io::{self, Write};
@@ -44,6 +45,12 @@ pub(crate) fn run_cli(
             s.push('\n');
             Ok((s, ExitCode::SUCCESS))
         }
+        Ok(CliCommand::ShaderCompile(shader_args)) => {
+            shader_cmd::run_shader_compile(&shader_args, out)
+                .map(|()| (String::new(), ExitCode::SUCCESS))
+        }
+        Ok(CliCommand::ShaderSweep(sweep_args)) => shader_cmd::run_shader_sweep(&sweep_args, out)
+            .map(|()| (String::new(), ExitCode::SUCCESS)),
         Err(msg) => Err(msg),
     };
     let wrote = outcome.and_then(|(s, code)| {

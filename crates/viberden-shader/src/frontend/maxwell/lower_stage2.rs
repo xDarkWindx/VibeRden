@@ -3,12 +3,11 @@
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::{ShaderError, ShaderStage};
-use crate::frontend::maxwell::decode::MaxwellOpcode;
+use crate::frontend::maxwell::decode::{
+    MaxwellOpcode, TEXS_RG_LUT, TEXS_RGBA_LUT, TexsLodMode, TexsPrecision, TexsTarget, decode_texs,
+};
 use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, SysVal, ValueId};
-
-const TEXS_RG_LUT: [u8; 8] = [0x1, 0x2, 0x4, 0x8, 0x3, 0x9, 0xA, 0xC];
-const TEXS_RGBA_LUT: [u8; 5] = [0x7, 0xB, 0xD, 0xE, 0xF];
 
 impl LowerCtx<'_> {
     pub(super) fn lower_mufu(
@@ -1300,47 +1299,42 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if self.header.stage != ShaderStage::Fragment {
+        let desc = decode_texs(raw, offset)?;
+        if desc.lod_mode == TexsLodMode::Implicit && self.header.stage != ShaderStage::Fragment {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "implicit-LOD TEXS only valid in fragment stage",
             });
         }
-        let precision_f32 = ((raw >> 59) & 1) != 0;
-        let encoding = (raw >> 53) & 0x0F;
-        if !precision_f32 || encoding != 1 {
+        if desc.precision != TexsPrecision::F32
+            || desc.target != TexsTarget::Color2D
+            || desc.lod_mode != TexsLodMode::Implicit
+            || desc.depth_compare
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "TEXS only supports 2D F32 implicit-LOD sampling",
             });
         }
-        let dest_a = reg_field(raw, 0);
-        let dest_b = reg_field(raw, 28);
-        let swizzle = usize::try_from((raw >> 50) & 7).unwrap_or(0);
-        let mask = if dest_b == 255 {
-            TEXS_RG_LUT.get(swizzle).copied()
-        } else {
-            TEXS_RGBA_LUT.get(swizzle).copied()
-        }
-        .ok_or(ShaderError::UnsupportedFeature {
-            offset,
-            detail: "invalid TEXS swizzle encoding",
-        })?;
-        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
-            .unwrap_or(0)
-            .saturating_mul(4);
-        let coord_u = self.read_f32(reg_field(raw, 8));
-        let coord_v = self.read_f32(reg_field(raw, 20));
+        let coord_u = self.read_f32(desc.src_reg_a);
+        let coord_v = self.read_f32(desc.src_reg_b);
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::SampleTex2d {
                 cbuf_binding: None,
-                cbuf_byte_offset,
+                cbuf_byte_offset: desc.cbuf_byte_offset,
                 coord_u,
                 coord_v,
             },
         );
-        self.store_swizzled_vec4(sample, dest_a, dest_b, mask, guard, offset)
+        self.store_swizzled_vec4(
+            sample,
+            desc.dest_reg_a,
+            desc.dest_reg_b,
+            desc.component_mask,
+            guard,
+            offset,
+        )
     }
 
     pub(super) fn lower_tlds(

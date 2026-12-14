@@ -200,6 +200,11 @@ pub enum MaxwellOpcode {
     TxdB,
     Txq,
     TxqB,
+    Ldg,
+    Stg,
+    Atom,
+    AtomCas,
+    Red,
 }
 
 impl MaxwellOpcode {
@@ -283,7 +288,11 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFFF8, 0xF0F8, MaxwellOpcode::Sync),
     (0xFFF8, 0xDF48, MaxwellOpcode::Txq),
     (0xFFF8, 0xDF50, MaxwellOpcode::TxqB),
+    (0xFFF8, 0xEED0, MaxwellOpcode::Ldg),
+    (0xFFF8, 0xEED8, MaxwellOpcode::Stg),
+    (0xFFF8, 0xEBF8, MaxwellOpcode::Red),
     // 12-bit prefix masks (bits 63..52)
+    (0xFFF0, 0xEEF0, MaxwellOpcode::AtomCas),
     (0xFFF0, 0xE240, MaxwellOpcode::Bra),
     (0xFFF0, 0xE270, MaxwellOpcode::Pret),
     (0xFFF0, 0xE290, MaxwellOpcode::Ssy),
@@ -368,6 +377,7 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFF00, 0xE000, MaxwellOpcode::Ipa),
     (0xFF00, 0xDC00, MaxwellOpcode::Tld),
     (0xFF00, 0xDD00, MaxwellOpcode::TldB),
+    (0xFF00, 0xED00, MaxwellOpcode::Atom),
     (0xFE00, 0x3000, MaxwellOpcode::FsetImm),
     (0xFE00, 0x1C00, MaxwellOpcode::Iadd32i),
     (0xFE00, 0x0200, MaxwellOpcode::Lop3Cbuf),
@@ -403,6 +413,381 @@ pub fn decode_instruction(offset: u32, raw: u64) -> Result<MaxwellInsn, ShaderEr
         }
     }
     Err(ShaderError::UnknownOpcode { offset, word: raw })
+}
+
+/// Maxwell `SM_53` global memory load/store element width (`LDG`/`STG` bits `[50:48]`).
+///
+/// Verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/load_store_memory.cpp:11-30`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalMemSize {
+    U8,
+    S8,
+    U16,
+    S16,
+    B32,
+    B64,
+    B128,
+    U128,
+}
+
+/// Maxwell `SM_53` global memory load cache operator (`LDG` bits `[47:46]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalLoadCache {
+    Ca,
+    Cg,
+    Ci,
+    Cv,
+}
+
+/// Maxwell `SM_53` global memory store cache operator (`STG` bits `[47:46]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalStoreCache {
+    Wb,
+    Cg,
+    Cs,
+    Wt,
+}
+
+/// Decoded Maxwell `SM_53` global memory address operand (`LDG`/`STG`/`ATOM`/`RED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalMemAddr {
+    /// Base address register (`0..=255`; `255` = `RZ`, meaning absolute unsigned offset).
+    pub addr_reg: u8,
+    /// Byte offset (signed when `addr_reg != 255`, unsigned absolute when `addr_reg == 255`).
+    pub offset: i64,
+    /// True when `.E` is set (64-bit address from aligned register pair `[addr_reg:addr_reg+1]`).
+    pub extended_64: bool,
+}
+
+/// Decoded Maxwell `LDG` instruction fields (`load_store_memory.cpp:48-134`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LdgDesc {
+    pub dest_reg: u8,
+    pub addr: GlobalMemAddr,
+    pub cache: GlobalLoadCache,
+    pub size: GlobalMemSize,
+}
+
+/// Decoded Maxwell `STG` instruction fields (`load_store_memory.cpp:48-181`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StgDesc {
+    pub data_reg: u8,
+    pub addr: GlobalMemAddr,
+    pub cache: GlobalStoreCache,
+    pub size: GlobalMemSize,
+}
+
+/// Maxwell `SM_53` global atomic operation (`ATOM`/`ATOM.CAS`/`RED`).
+///
+/// Verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_global_memory.cpp:13-24`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalAtomOp {
+    Add,
+    Min,
+    Max,
+    Inc,
+    Dec,
+    And,
+    Or,
+    Xor,
+    Exch,
+    SafeAdd,
+    Cas,
+}
+
+/// Maxwell `SM_53` global atomic data type/size (`atomic_operations_global_memory.cpp:26-33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalAtomSize {
+    U32,
+    S32,
+    U64,
+    F32,
+    F16x2,
+    S64,
+}
+
+/// Decoded Maxwell `ATOM` / `ATOM.CAS` / `RED` instruction fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalAtomDesc {
+    /// Destination register (`255` / `RZ` for `RED`).
+    pub dest_reg: u8,
+    /// Operand register (`[27:20]` for `ATOM`/`ATOM.CAS`; `[7:0]` for `RED`).
+    pub operand_reg: u8,
+    pub addr: GlobalMemAddr,
+    pub size: GlobalAtomSize,
+    pub op: GlobalAtomOp,
+    /// True for `ATOM`/`ATOM.CAS` (writes previous value to `dest_reg`), false for `RED`.
+    pub writes_dest: bool,
+}
+
+/// Maxwell `SM_53` `TEXS` result precision (bit 59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TexsPrecision {
+    F16,
+    F32,
+}
+
+/// Maxwell `SM_53` `TEXS` texture target (`texture_fetch_swizzled.cpp:78-155`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TexsTarget {
+    Color1D,
+    Color2D,
+    ColorArray2D,
+    Color3D,
+    ColorCube,
+}
+
+/// Maxwell `SM_53` `TEXS` LOD selection mode (`texture_fetch_swizzled.cpp:78-155`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TexsLodMode {
+    Implicit,
+    Zero,
+    Explicit,
+}
+
+/// Decoded Maxwell `TEXS` instruction fields (`texture_fetch_swizzled.cpp:11-172`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TexsDesc {
+    pub precision: TexsPrecision,
+    pub target: TexsTarget,
+    pub lod_mode: TexsLodMode,
+    pub depth_compare: bool,
+    pub nodep: bool,
+    pub dest_reg_a: u8,
+    pub dest_reg_b: u8,
+    pub src_reg_a: u8,
+    pub src_reg_b: u8,
+    pub cbuf_byte_offset: u32,
+    pub component_mask: u8,
+}
+
+pub(crate) const TEXS_RG_LUT: [u8; 8] = [0x1, 0x2, 0x4, 0x8, 0x3, 0x9, 0xA, 0xC];
+pub(crate) const TEXS_RGBA_LUT: [u8; 5] = [0x7, 0xB, 0xD, 0xE, 0xF];
+
+fn reg_u8(raw: u64, shift: u32) -> u8 {
+    u8::try_from((raw >> shift) & 0xFF).unwrap_or(0)
+}
+
+fn decode_ldst_addr(raw: u64) -> GlobalMemAddr {
+    let addr_reg = reg_u8(raw, 8);
+    let raw_off = u32::try_from((raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
+    let offset = if addr_reg == 255 {
+        i64::from(raw_off)
+    } else {
+        i64::from((raw_off << 8).cast_signed() >> 8)
+    };
+    GlobalMemAddr {
+        addr_reg,
+        offset,
+        extended_64: ((raw >> 45) & 1) != 0,
+    }
+}
+
+fn decode_atom_addr(raw: u64) -> GlobalMemAddr {
+    let addr_reg = reg_u8(raw, 8);
+    let raw_off = u32::try_from((raw >> 28) & 0x000F_FFFF).unwrap_or(0);
+    let offset = if addr_reg == 255 {
+        i64::from(raw_off)
+    } else {
+        i64::from((raw_off << 12).cast_signed() >> 12)
+    };
+    GlobalMemAddr {
+        addr_reg,
+        offset,
+        extended_64: ((raw >> 48) & 1) != 0,
+    }
+}
+
+/// Decodes a Maxwell `SM_53` `LDG` instruction word into typed fields.
+#[must_use]
+pub fn decode_ldg(raw: u64) -> LdgDesc {
+    let cache = match (raw >> 46) & 3 {
+        0 => GlobalLoadCache::Ca,
+        1 => GlobalLoadCache::Cg,
+        2 => GlobalLoadCache::Ci,
+        _ => GlobalLoadCache::Cv,
+    };
+    let size = match (raw >> 48) & 7 {
+        0 => GlobalMemSize::U8,
+        1 => GlobalMemSize::S8,
+        2 => GlobalMemSize::U16,
+        3 => GlobalMemSize::S16,
+        4 => GlobalMemSize::B32,
+        5 => GlobalMemSize::B64,
+        6 => GlobalMemSize::B128,
+        _ => GlobalMemSize::U128,
+    };
+    LdgDesc {
+        dest_reg: reg_u8(raw, 0),
+        addr: decode_ldst_addr(raw),
+        cache,
+        size,
+    }
+}
+
+/// Decodes a Maxwell `SM_53` `STG` instruction word into typed fields.
+///
+/// Fails closed on reserved store size encoding `7`.
+pub fn decode_stg(raw: u64, offset: u32) -> Result<StgDesc, ShaderError> {
+    let cache = match (raw >> 46) & 3 {
+        0 => GlobalStoreCache::Wb,
+        1 => GlobalStoreCache::Cg,
+        2 => GlobalStoreCache::Cs,
+        _ => GlobalStoreCache::Wt,
+    };
+    let size = match (raw >> 48) & 7 {
+        0 => GlobalMemSize::U8,
+        1 => GlobalMemSize::S8,
+        2 => GlobalMemSize::U16,
+        3 => GlobalMemSize::S16,
+        4 => GlobalMemSize::B32,
+        5 => GlobalMemSize::B64,
+        6 => GlobalMemSize::B128,
+        _ => {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "invalid STG store size encoding",
+            });
+        }
+    };
+    Ok(StgDesc {
+        data_reg: reg_u8(raw, 0),
+        addr: decode_ldst_addr(raw),
+        cache,
+        size,
+    })
+}
+
+fn decode_atom_size(bits: u64, offset: u32) -> Result<GlobalAtomSize, ShaderError> {
+    match bits & 7 {
+        0 => Ok(GlobalAtomSize::U32),
+        1 => Ok(GlobalAtomSize::S32),
+        2 => Ok(GlobalAtomSize::U64),
+        3 => Ok(GlobalAtomSize::F32),
+        4 => Ok(GlobalAtomSize::F16x2),
+        5 => Ok(GlobalAtomSize::S64),
+        _ => Err(ShaderError::UnsupportedFeature {
+            offset,
+            detail: "invalid global atomic size encoding",
+        }),
+    }
+}
+
+fn decode_atom_op(bits: u64, offset: u32) -> Result<GlobalAtomOp, ShaderError> {
+    match bits {
+        0 => Ok(GlobalAtomOp::Add),
+        1 => Ok(GlobalAtomOp::Min),
+        2 => Ok(GlobalAtomOp::Max),
+        3 => Ok(GlobalAtomOp::Inc),
+        4 => Ok(GlobalAtomOp::Dec),
+        5 => Ok(GlobalAtomOp::And),
+        6 => Ok(GlobalAtomOp::Or),
+        7 => Ok(GlobalAtomOp::Xor),
+        8 => Ok(GlobalAtomOp::Exch),
+        9 => Ok(GlobalAtomOp::SafeAdd),
+        _ => Err(ShaderError::UnsupportedFeature {
+            offset,
+            detail: "invalid global atomic operation encoding",
+        }),
+    }
+}
+
+/// Decodes a Maxwell `SM_53` `ATOM`, `ATOM.CAS`, or `RED` instruction word into typed fields.
+pub fn decode_global_atom(
+    opcode: MaxwellOpcode,
+    raw: u64,
+    offset: u32,
+) -> Result<GlobalAtomDesc, ShaderError> {
+    let addr = decode_atom_addr(raw);
+    match opcode {
+        MaxwellOpcode::Atom => Ok(GlobalAtomDesc {
+            dest_reg: reg_u8(raw, 0),
+            operand_reg: reg_u8(raw, 20),
+            addr,
+            size: decode_atom_size((raw >> 49) & 7, offset)?,
+            op: decode_atom_op((raw >> 52) & 0x0F, offset)?,
+            writes_dest: true,
+        }),
+        MaxwellOpcode::AtomCas => Ok(GlobalAtomDesc {
+            dest_reg: reg_u8(raw, 0),
+            operand_reg: reg_u8(raw, 20),
+            addr,
+            size: decode_atom_size((raw >> 49) & 7, offset)?,
+            op: GlobalAtomOp::Cas,
+            writes_dest: true,
+        }),
+        MaxwellOpcode::Red => Ok(GlobalAtomDesc {
+            dest_reg: 255,
+            operand_reg: reg_u8(raw, 0),
+            addr,
+            size: decode_atom_size((raw >> 20) & 7, offset)?,
+            op: decode_atom_op((raw >> 23) & 7, offset)?,
+            writes_dest: false,
+        }),
+        _ => Err(ShaderError::UnsupportedFeature {
+            offset,
+            detail: "opcode is not a global atomic instruction",
+        }),
+    }
+}
+
+/// Decodes a Maxwell `SM_53` `TEXS` instruction word into strongly typed target/LOD/precision fields.
+pub fn decode_texs(raw: u64, offset: u32) -> Result<TexsDesc, ShaderError> {
+    let precision = if ((raw >> 59) & 1) != 0 {
+        TexsPrecision::F32
+    } else {
+        TexsPrecision::F16
+    };
+    let (target, lod_mode, depth_compare) = match (raw >> 53) & 0x0F {
+        0 => (TexsTarget::Color1D, TexsLodMode::Zero, false),
+        1 => (TexsTarget::Color2D, TexsLodMode::Implicit, false),
+        2 => (TexsTarget::Color2D, TexsLodMode::Zero, false),
+        3 => (TexsTarget::Color2D, TexsLodMode::Explicit, false),
+        4 => (TexsTarget::Color2D, TexsLodMode::Implicit, true),
+        5 => (TexsTarget::Color2D, TexsLodMode::Explicit, true),
+        6 => (TexsTarget::Color2D, TexsLodMode::Zero, true),
+        7 => (TexsTarget::ColorArray2D, TexsLodMode::Implicit, false),
+        8 => (TexsTarget::ColorArray2D, TexsLodMode::Zero, false),
+        9 => (TexsTarget::ColorArray2D, TexsLodMode::Zero, true),
+        10 => (TexsTarget::Color3D, TexsLodMode::Implicit, false),
+        11 => (TexsTarget::Color3D, TexsLodMode::Zero, false),
+        12 => (TexsTarget::ColorCube, TexsLodMode::Implicit, false),
+        13 => (TexsTarget::ColorCube, TexsLodMode::Explicit, false),
+        _ => {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "invalid TEXS target/LOD encoding",
+            });
+        }
+    };
+    let dest_reg_a = reg_u8(raw, 0);
+    let dest_reg_b = reg_u8(raw, 28);
+    let swizzle = usize::try_from((raw >> 50) & 7).unwrap_or(0);
+    let component_mask = if dest_reg_b == 255 {
+        TEXS_RG_LUT.get(swizzle).copied()
+    } else {
+        TEXS_RGBA_LUT.get(swizzle).copied()
+    }
+    .ok_or(ShaderError::UnsupportedFeature {
+        offset,
+        detail: "invalid TEXS swizzle encoding",
+    })?;
+    let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
+        .unwrap_or(0)
+        .saturating_mul(4);
+    Ok(TexsDesc {
+        precision,
+        target,
+        lod_mode,
+        depth_compare,
+        nodep: ((raw >> 49) & 1) != 0,
+        dest_reg_a,
+        dest_reg_b,
+        src_reg_a: reg_u8(raw, 8),
+        src_reg_b: reg_u8(raw, 20),
+        cbuf_byte_offset,
+        component_mask,
+    })
 }
 
 #[cfg(test)]
@@ -462,5 +847,311 @@ mod tests {
                 word: bad,
             })
         );
+    }
+
+    #[test]
+    fn decode_amberlith_stencil_red_opcodes() {
+        // Exact amberlith stencil opcodes:
+        // 0xebf9000000070002 -> @PT RED.E.ADD.U32 [R0], R2
+        // 0xebf9000040070002 -> @PT RED.E.ADD.U32 [R0 + 0x4], R2
+        let w0 = 0xebf9_0000_0007_0002u64;
+        let i0 = decode_instruction(0x08, w0).unwrap();
+        assert_eq!(i0.opcode, MaxwellOpcode::Red);
+        assert_eq!(i0.pred, MaxwellPredicate::PT);
+        let d0 = decode_global_atom(i0.opcode, w0, 0x08).unwrap();
+        assert_eq!(
+            d0,
+            GlobalAtomDesc {
+                dest_reg: 255,
+                operand_reg: 2,
+                addr: GlobalMemAddr {
+                    addr_reg: 0,
+                    offset: 0,
+                    extended_64: true,
+                },
+                size: GlobalAtomSize::U32,
+                op: GlobalAtomOp::Add,
+                writes_dest: false,
+            }
+        );
+
+        let w1 = 0xebf9_0000_4007_0002u64;
+        let i1 = decode_instruction(0x10, w1).unwrap();
+        assert_eq!(i1.opcode, MaxwellOpcode::Red);
+        assert_eq!(i1.pred, MaxwellPredicate::PT);
+        let d1 = decode_global_atom(i1.opcode, w1, 0x10).unwrap();
+        assert_eq!(
+            d1,
+            GlobalAtomDesc {
+                dest_reg: 255,
+                operand_reg: 2,
+                addr: GlobalMemAddr {
+                    addr_reg: 0,
+                    offset: 4,
+                    extended_64: true,
+                },
+                size: GlobalAtomSize::U32,
+                op: GlobalAtomOp::Add,
+                writes_dest: false,
+            }
+        );
+    }
+
+    #[test]
+    fn decode_ldg_and_stg_fields_and_fail_closed() {
+        let sizes = [
+            GlobalMemSize::U8,
+            GlobalMemSize::S8,
+            GlobalMemSize::U16,
+            GlobalMemSize::S16,
+            GlobalMemSize::B32,
+            GlobalMemSize::B64,
+            GlobalMemSize::B128,
+            GlobalMemSize::U128,
+        ];
+        let load_caches = [
+            GlobalLoadCache::Ca,
+            GlobalLoadCache::Cg,
+            GlobalLoadCache::Ci,
+            GlobalLoadCache::Cv,
+        ];
+        let store_caches = [
+            GlobalStoreCache::Wb,
+            GlobalStoreCache::Cg,
+            GlobalStoreCache::Cs,
+            GlobalStoreCache::Wt,
+        ];
+        for (sz_idx, &expected_sz) in sizes.iter().enumerate() {
+            let cache_idx = sz_idx & 3;
+            let raw_ldg = (0xEED0u64 << 48)
+                | ((sz_idx as u64) << 48)
+                | ((cache_idx as u64) << 46)
+                | (1u64 << 45) // .E
+                | (0xFF_FFF0u64 << 20) // -16 signed 24-bit
+                | (7u64 << 16)
+                | (4u64 << 8) // addr_reg = R4
+                | 9u64; // dest_reg = R9
+            let insn = decode_instruction(0x08, raw_ldg).unwrap();
+            assert_eq!(insn.opcode, MaxwellOpcode::Ldg);
+            let d = decode_ldg(raw_ldg);
+            assert_eq!(d.dest_reg, 9);
+            assert_eq!(d.addr.addr_reg, 4);
+            assert_eq!(d.addr.offset, -16);
+            assert!(d.addr.extended_64);
+            assert_eq!(d.cache, load_caches[cache_idx]);
+            assert_eq!(d.size, expected_sz);
+        }
+
+        // LDG with addr_reg = RZ (255) and .E = 0 uses unsigned 24-bit absolute offset.
+        let ldg_rz = (0xEED4u64 << 48) | (0x80_0004u64 << 20) | (7u64 << 16) | (255u64 << 8) | 3;
+        let d_rz = decode_ldg(ldg_rz);
+        assert_eq!(d_rz.addr.addr_reg, 255);
+        assert_eq!(d_rz.addr.offset, 0x80_0004);
+        assert!(!d_rz.addr.extended_64);
+
+        // STG valid sizes 0..=6 and caches 0..=3, plus invalid size 7 fail-closed.
+        for (sz_idx, &expected_sz) in sizes[..7].iter().enumerate() {
+            let cache_idx = sz_idx & 3;
+            let raw_stg = (0xEED8u64 << 48)
+                | ((sz_idx as u64) << 48)
+                | ((cache_idx as u64) << 46)
+                | (0x10u64 << 20)
+                | (7u64 << 16)
+                | (6u64 << 8)
+                | 5u64;
+            let insn = decode_instruction(0x08, raw_stg).unwrap();
+            assert_eq!(insn.opcode, MaxwellOpcode::Stg);
+            let d = decode_stg(raw_stg, 0x08).unwrap();
+            assert_eq!(d.data_reg, 5);
+            assert_eq!(d.addr.addr_reg, 6);
+            assert_eq!(d.addr.offset, 0x10);
+            assert!(!d.addr.extended_64);
+            assert_eq!(d.cache, store_caches[cache_idx]);
+            assert_eq!(d.size, expected_sz);
+        }
+        let bad_stg = (0xEEDFu64 << 48) | (7u64 << 16);
+        assert!(matches!(
+            decode_stg(bad_stg, 0x18),
+            Err(ShaderError::UnsupportedFeature { offset: 0x18, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_global_atom_variants_and_fail_closed() {
+        let atom_ops = [
+            GlobalAtomOp::Add,
+            GlobalAtomOp::Min,
+            GlobalAtomOp::Max,
+            GlobalAtomOp::Inc,
+            GlobalAtomOp::Dec,
+            GlobalAtomOp::And,
+            GlobalAtomOp::Or,
+            GlobalAtomOp::Xor,
+            GlobalAtomOp::Exch,
+            GlobalAtomOp::SafeAdd,
+        ];
+        let atom_sizes = [
+            GlobalAtomSize::U32,
+            GlobalAtomSize::S32,
+            GlobalAtomSize::U64,
+            GlobalAtomSize::F32,
+            GlobalAtomSize::F16x2,
+            GlobalAtomSize::S64,
+        ];
+        for (op_idx, &expected_op) in atom_ops.iter().enumerate() {
+            let sz_idx = op_idx % atom_sizes.len();
+            let raw = (0xED00u64 << 48)
+                | ((op_idx as u64) << 52)
+                | ((sz_idx as u64) << 49)
+                | (0xF_FFFCu64 << 28) // -4 signed 20-bit
+                | (11u64 << 20) // operand_reg = R11
+                | (7u64 << 16)
+                | (8u64 << 8) // addr_reg = R8
+                | 3u64; // dest_reg = R3
+            let insn = decode_instruction(0x08, raw).unwrap();
+            assert_eq!(insn.opcode, MaxwellOpcode::Atom);
+            let d = decode_global_atom(insn.opcode, raw, 0x08).unwrap();
+            assert_eq!(d.dest_reg, 3);
+            assert_eq!(d.operand_reg, 11);
+            assert_eq!(d.addr.addr_reg, 8);
+            assert_eq!(d.addr.offset, -4);
+            assert!(!d.addr.extended_64);
+            assert_eq!(d.size, atom_sizes[sz_idx]);
+            assert_eq!(d.op, expected_op);
+            assert!(d.writes_dest);
+        }
+
+        // ATOM.CAS with RZ (255) uses unsigned 20-bit absolute offset and .E=1.
+        let raw_cas = (0xEEF1u64 << 48)
+            | (1u64 << 49) // S32
+            | (0x8_000Cu64 << 28)
+            | (6u64 << 20)
+            | (7u64 << 16)
+            | (255u64 << 8)
+            | 4u64;
+        let cas_insn = decode_instruction(0x10, raw_cas).unwrap();
+        assert_eq!(cas_insn.opcode, MaxwellOpcode::AtomCas);
+        let cas_d = decode_global_atom(cas_insn.opcode, raw_cas, 0x10).unwrap();
+        assert_eq!(cas_d.dest_reg, 4);
+        assert_eq!(cas_d.operand_reg, 6);
+        assert_eq!(cas_d.addr.addr_reg, 255);
+        assert_eq!(cas_d.addr.offset, 0x8_000C);
+        assert!(cas_d.addr.extended_64);
+        assert_eq!(cas_d.size, GlobalAtomSize::S32);
+        assert_eq!(cas_d.op, GlobalAtomOp::Cas);
+        assert!(cas_d.writes_dest);
+
+        // RED ops 0..=7 and sizes 0..=5.
+        for (op_idx, &expected_op) in atom_ops[..8].iter().enumerate() {
+            let sz_idx = op_idx % atom_sizes.len();
+            let raw_red = (0xEBF8u64 << 48)
+                | ((op_idx as u64) << 23)
+                | ((sz_idx as u64) << 20)
+                | (7u64 << 16)
+                | (2u64 << 8)
+                | 5u64;
+            let d = decode_global_atom(MaxwellOpcode::Red, raw_red, 0x18).unwrap();
+            assert_eq!(d.dest_reg, 255);
+            assert_eq!(d.operand_reg, 5);
+            assert_eq!(d.size, atom_sizes[sz_idx]);
+            assert_eq!(d.op, expected_op);
+            assert!(!d.writes_dest);
+        }
+
+        // Fail-closed: invalid ATOM op (10), invalid size (6, 7), and non-atomic opcode.
+        assert!(matches!(
+            decode_global_atom(MaxwellOpcode::Atom, (0xEDA0u64 << 48) | (7u64 << 16), 0x20),
+            Err(ShaderError::UnsupportedFeature { offset: 0x20, .. })
+        ));
+        assert!(matches!(
+            decode_global_atom(MaxwellOpcode::Atom, (0xED0Cu64 << 48) | (7u64 << 16), 0x28),
+            Err(ShaderError::UnsupportedFeature { offset: 0x28, .. })
+        ));
+        assert!(matches!(
+            decode_global_atom(MaxwellOpcode::Red, (0xEBF8u64 << 48) | (7u64 << 20), 0x30),
+            Err(ShaderError::UnsupportedFeature { offset: 0x30, .. })
+        ));
+        assert!(matches!(
+            decode_global_atom(MaxwellOpcode::Nop, 0x50B0u64 << 48, 0x38),
+            Err(ShaderError::UnsupportedFeature { offset: 0x38, .. })
+        ));
+    }
+
+    #[test]
+    fn decode_texs_all_modes_swizzles_and_fail_closed() {
+        let expected_modes = [
+            (TexsTarget::Color1D, TexsLodMode::Zero, false),
+            (TexsTarget::Color2D, TexsLodMode::Implicit, false),
+            (TexsTarget::Color2D, TexsLodMode::Zero, false),
+            (TexsTarget::Color2D, TexsLodMode::Explicit, false),
+            (TexsTarget::Color2D, TexsLodMode::Implicit, true),
+            (TexsTarget::Color2D, TexsLodMode::Explicit, true),
+            (TexsTarget::Color2D, TexsLodMode::Zero, true),
+            (TexsTarget::ColorArray2D, TexsLodMode::Implicit, false),
+            (TexsTarget::ColorArray2D, TexsLodMode::Zero, false),
+            (TexsTarget::ColorArray2D, TexsLodMode::Zero, true),
+            (TexsTarget::Color3D, TexsLodMode::Implicit, false),
+            (TexsTarget::Color3D, TexsLodMode::Zero, false),
+            (TexsTarget::ColorCube, TexsLodMode::Implicit, false),
+            (TexsTarget::ColorCube, TexsLodMode::Explicit, false),
+        ];
+        for (enc, &(target, lod_mode, dc)) in expected_modes.iter().enumerate() {
+            let f32_bit = (enc & 1) as u64;
+            let nodep_bit = ((enc >> 1) & 1) as u64;
+            let swiz = (enc % 8) as u64;
+            let raw = (0xD000u64 << 48)
+                | (f32_bit << 59)
+                | ((enc as u64) << 53)
+                | (swiz << 50)
+                | (nodep_bit << 49)
+                | (10u64 << 36) // cbuf_byte_offset = 40
+                | (255u64 << 28) // dest_reg_b = RZ -> RG LUT
+                | (4u64 << 20) // src_reg_b = R4
+                | (7u64 << 16)
+                | (2u64 << 8) // src_reg_a = R2
+                | 6u64; // dest_reg_a = R6
+            let insn = decode_instruction(0x08, raw).unwrap();
+            assert_eq!(insn.opcode, MaxwellOpcode::Texs);
+            let d = decode_texs(raw, 0x08).unwrap();
+            assert_eq!(
+                d.precision,
+                if f32_bit != 0 {
+                    TexsPrecision::F32
+                } else {
+                    TexsPrecision::F16
+                }
+            );
+            assert_eq!(d.target, target);
+            assert_eq!(d.lod_mode, lod_mode);
+            assert_eq!(d.depth_compare, dc);
+            assert_eq!(d.nodep, nodep_bit != 0);
+            assert_eq!(d.dest_reg_a, 6);
+            assert_eq!(d.dest_reg_b, 255);
+            assert_eq!(d.src_reg_a, 2);
+            assert_eq!(d.src_reg_b, 4);
+            assert_eq!(d.cbuf_byte_offset, 40);
+            assert_eq!(d.component_mask, TEXS_RG_LUT[enc % 8]);
+        }
+
+        // RGBA LUT (dest_reg_b != 255): swizzle 4 -> 0xF; swizzle 5 -> fail closed.
+        let rgba_ok = (0xD800u64 << 48) | (1u64 << 53) | (4u64 << 50) | (8u64 << 28) | (7u64 << 16);
+        let d_rgba = decode_texs(rgba_ok, 0x10).unwrap();
+        assert_eq!(d_rgba.dest_reg_b, 8);
+        assert_eq!(d_rgba.component_mask, 0xF);
+        let rgba_bad =
+            (0xD800u64 << 48) | (1u64 << 53) | (5u64 << 50) | (8u64 << 28) | (7u64 << 16);
+        assert!(matches!(
+            decode_texs(rgba_bad, 0x18),
+            Err(ShaderError::UnsupportedFeature { offset: 0x18, .. })
+        ));
+
+        // Illegal TEXS encodings 14 and 15 fail closed.
+        for bad_enc in [14u64, 15u64] {
+            let bad = (0xD800u64 << 48) | (bad_enc << 53) | (255u64 << 28) | (7u64 << 16);
+            assert!(matches!(
+                decode_texs(bad, 0x20),
+                Err(ShaderError::UnsupportedFeature { offset: 0x20, .. })
+            ));
+        }
     }
 }

@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
-use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
+use crate::frontend::maxwell::decode::{
+    MaxwellOpcode, MaxwellPredicate, decode_global_atom, decode_instruction, decode_ldg, decode_stg,
+};
 use crate::header::{MaxwellHeader, PixelImap};
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{
@@ -2042,6 +2044,27 @@ impl LowerCtx<'_> {
             MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
             MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
             MaxwellOpcode::TxqB => self.lower_txq(raw, true, guard, off),
+            MaxwellOpcode::Ldg => {
+                let _ = decode_ldg(raw);
+                Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "LDG global memory load not supported yet",
+                })
+            }
+            MaxwellOpcode::Stg => {
+                let _ = decode_stg(raw, off)?;
+                Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "STG global memory store not supported yet",
+                })
+            }
+            MaxwellOpcode::Atom | MaxwellOpcode::AtomCas | MaxwellOpcode::Red => {
+                let _ = decode_global_atom(opcode, raw, off)?;
+                Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "global atomic (ATOM/RED) not supported yet",
+                })
+            }
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm
@@ -3324,5 +3347,54 @@ mod tests {
             lower_maxwell(&fs_hdr, &pack_bundles(&[ipa_point_size, exit_pt()]), &cfg),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn lower_global_mem_atomics_and_extended_texs_fail_closed() {
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false))
+                .unwrap();
+        let cfg = TranslateConfig::default();
+
+        // LDG, STG (valid + invalid size 7), ATOM, ATOM.CAS, and exact amberlith stencil RED opcodes fail closed.
+        let ldg = (0xEED4u64 << 48) | PT | (2u64 << 8) | 1;
+        let stg_ok = (0xEEDCu64 << 48) | PT | (2u64 << 8) | 1;
+        let stg_bad_sz = (0xEEDFu64 << 48) | PT | (2u64 << 8) | 1;
+        let atom = (0xED00u64 << 48) | PT | (2u64 << 8) | 1;
+        let atom_cas = (0xEEF0u64 << 48) | PT | (2u64 << 8) | 1;
+        let red_stencil_0 = 0xebf9_0000_0007_0002u64;
+        let red_stencil_4 = 0xebf9_0000_4007_0002u64;
+
+        for word in [
+            ldg,
+            stg_ok,
+            stg_bad_sz,
+            atom,
+            atom_cas,
+            red_stencil_0,
+            red_stencil_4,
+        ] {
+            assert!(
+                matches!(
+                    lower_maxwell(&fs_hdr, &pack_bundles(&[word, exit_pt()]), &cfg),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "word 0x{word:016x} must fail closed with UnsupportedFeature"
+            );
+        }
+
+        // Extended TEXS modes (2D.LZ, 2D.DC, 3D, CUBE, F16) fail closed with UnsupportedFeature.
+        for bad_texs in [
+            (0xD800u64 << 48) | (2u64 << 53) | (255u64 << 28) | PT, // 2D.LZ
+            (0xD800u64 << 48) | (4u64 << 53) | (255u64 << 28) | PT, // 2D.DC
+            (0xD800u64 << 48) | (10u64 << 53) | (255u64 << 28) | PT, // 3D
+            (0xD800u64 << 48) | (12u64 << 53) | (255u64 << 28) | PT, // CUBE
+            (0xD000u64 << 48) | (1u64 << 53) | (255u64 << 28) | PT, // F16 2D
+        ] {
+            assert!(matches!(
+                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_texs, exit_pt()]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
     }
 }

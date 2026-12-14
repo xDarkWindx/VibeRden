@@ -9,5 +9,10 @@ mod lower_int_ext;
 mod lower_stage2;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};
-pub use decode::{MaxwellInsn, MaxwellOpcode, MaxwellPredicate, decode_instruction};
+pub use decode::{
+    GlobalAtomDesc, GlobalAtomOp, GlobalAtomSize, GlobalLoadCache, GlobalMemAddr, GlobalMemSize,
+    GlobalStoreCache, LdgDesc, MaxwellInsn, MaxwellOpcode, MaxwellPredicate, StgDesc, TexsDesc,
+    TexsLodMode, TexsPrecision, TexsTarget, decode_global_atom, decode_instruction, decode_ldg,
+    decode_stg, decode_texs,
+};
 pub use lower::{MaxwellLowerOutput, lower_maxwell};

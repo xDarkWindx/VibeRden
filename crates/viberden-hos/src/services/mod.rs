@@ -6,6 +6,7 @@
 pub mod acc;
 pub mod aoc;
 pub mod applet;
+pub mod bsd;
 pub mod csrng;
 pub mod fsp_srv;
 pub mod hid;
@@ -39,6 +40,11 @@ pub use applet::{
     LibraryAppletCreator, LockAccessor, MAX_ALLOWED_VOLUME, MAX_APPLET_CHANNEL_ITEMS,
     MAX_APPLET_STORAGE_BYTES, MIN_ALLOWED_VOLUME, OperationMode, PLATFORM_REGION_GLOBAL,
     STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController, StorageAccessor, WindowController,
+};
+pub use bsd::{
+    BSD_AF_INET, BSD_CLIENT_COMMANDS, BSD_F_GETFL, BSD_F_SETFL, BSD_O_NONBLOCK, BSD_SOCK_DGRAM,
+    BSD_SOCK_STREAM, BSD_SOCKADDR_IN_SIZE, BsdErrno, BsdService, BsdState, MAX_BSD_FDS,
+    OfflineSocket,
 };
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use fsp_srv::{
@@ -121,6 +127,7 @@ pub struct ServiceSet {
     apm_state: Arc<Mutex<ApmState>>,
     account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
+    bsd_state: Arc<Mutex<BsdState>>,
     lm_state: Arc<Mutex<LmState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
@@ -156,6 +163,7 @@ impl ServiceSet {
             apm_state,
             account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
+            bsd_state: Arc::new(Mutex::new(BsdState::new())),
             lm_state: Arc::new(Mutex::new(LmState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
@@ -283,6 +291,13 @@ impl ServiceSet {
         registry.register("csrng", move || {
             Box::new(CsrngService::with_state(Arc::clone(&csrng_state)))
         })?;
+
+        for (name, is_user) in [("bsd:u", true), ("bsd:s", false)] {
+            let bsd_state = Arc::clone(&self.bsd_state);
+            registry.register(name, move || {
+                Box::new(BsdService::new(name, is_user, Arc::clone(&bsd_state)))
+            })?;
+        }
 
         let lm_state = Arc::clone(&self.lm_state);
         registry.register("lm", move || {
@@ -745,7 +760,7 @@ mod tests {
             "nvdrv:s", "nvdrv:t",
         ];
         let extra_commercial_services = [
-            "acc:u0", "acc:u1", "lm", "pctl", "pctl:a", "pctl:s", "pctl:r",
+            "acc:u0", "acc:u1", "bsd:s", "bsd:u", "lm", "pctl", "pctl:a", "pctl:s", "pctl:r",
         ];
         assert_eq!(
             reg.len(),

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod container;
 pub mod handle_table;
 pub mod homebrew;
 pub mod ipc;
@@ -20,6 +21,10 @@ pub mod svc;
 pub mod svc_abi;
 pub mod user_mutex;
 
+pub use container::{
+    AES_BLOCK_SIZE, Aes128, CryptoError, KeyParseError, KeySet, MAX_KEY_GENERATIONS,
+    NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply, generate_kek, sha256,
+};
 pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,
     MAX_HANDLE_TABLE_SIZE, PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD,

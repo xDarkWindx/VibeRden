@@ -1,5 +1,6 @@
 //! Zero-bloat `GuiSettings` model, platform/RAM compatibility validation, and `key=value` codec.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use viberden_policy::MemoryLayoutMode;
@@ -15,6 +16,251 @@ pub const MAX_LOG_WINDOW_SECS: u8 = 30;
 pub const DEFAULT_LOG_WINDOW_SECS: u8 = 4;
 /// Default Windows named pipe path for the local Debug Server.
 pub const DEFAULT_DEBUG_SERVER_PIPE: &str = r"\\.\pipe\viberden-debug";
+/// Minimum analog stick radial deadzone percentage (`5%`).
+pub const MIN_GAMEPAD_DEADZONE_PCT: u8 = 5;
+/// Maximum analog stick radial deadzone percentage (`40%`).
+pub const MAX_GAMEPAD_DEADZONE_PCT: u8 = 40;
+/// Default analog stick radial deadzone percentage (`15%`).
+pub const DEFAULT_GAMEPAD_DEADZONE_PCT: u8 = 15;
+
+/// Selected `XInput` gamepad slot mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GamepadSlot {
+    /// Automatically pick the first connected Xbox controller (`0..=3`).
+    #[default]
+    Auto,
+    /// Fixed Xbox controller slot #1 (`XInput` index `0`).
+    Slot1,
+    /// Fixed Xbox controller slot #2 (`XInput` index `1`).
+    Slot2,
+    /// Fixed Xbox controller slot #3 (`XInput` index `2`).
+    Slot3,
+    /// Fixed Xbox controller slot #4 (`XInput` index `3`).
+    Slot4,
+    /// Disable `XInput` gamepad polling (keyboard only).
+    Disabled,
+}
+
+impl GamepadSlot {
+    /// Canonical lowercase config token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Slot1 => "1",
+            Self::Slot2 => "2",
+            Self::Slot3 => "3",
+            Self::Slot4 => "4",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Parses a gamepad slot config token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auto" => Some(Self::Auto),
+            "1" => Some(Self::Slot1),
+            "2" => Some(Self::Slot2),
+            "3" => Some(Self::Slot3),
+            "4" => Some(Self::Slot4),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// Face-button mapping layout when translating an Xbox controller to a Switch Pro Controller.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GamepadLayout {
+    /// Physical Switch Pro Controller positions (`B->A`, `A->B`, `Y->X`, `X->Y`).
+    #[default]
+    Switch,
+    /// Direct 1:1 Xbox labels (`A->A`, `B->B`, `X->X`, `Y->Y`).
+    Xbox,
+}
+
+impl GamepadLayout {
+    /// Canonical lowercase config token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Switch => "switch",
+            Self::Xbox => "xbox",
+        }
+    }
+
+    /// Parses a gamepad layout config token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "switch" => Some(Self::Switch),
+            "xbox" => Some(Self::Xbox),
+            _ => None,
+        }
+    }
+}
+
+/// Logical Switch Pro Controller action bindable to a keyboard key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyAction {
+    /// Left analog stick up.
+    LStickUp,
+    /// Left analog stick down.
+    LStickDown,
+    /// Left analog stick left.
+    LStickLeft,
+    /// Left analog stick right.
+    LStickRight,
+    /// Right analog stick up.
+    RStickUp,
+    /// Right analog stick down.
+    RStickDown,
+    /// Right analog stick left.
+    RStickLeft,
+    /// Right analog stick right.
+    RStickRight,
+    /// D-Pad up.
+    DpadUp,
+    /// D-Pad down.
+    DpadDown,
+    /// D-Pad left.
+    DpadLeft,
+    /// D-Pad right.
+    DpadRight,
+    /// Switch `A` button.
+    ButtonA,
+    /// Switch `B` button.
+    ButtonB,
+    /// Switch `X` button.
+    ButtonX,
+    /// Switch `Y` button.
+    ButtonY,
+    /// Switch `L` shoulder button.
+    ButtonL,
+    /// Switch `R` shoulder button.
+    ButtonR,
+    /// Switch `ZL` trigger button.
+    ButtonZL,
+    /// Switch `ZR` trigger button.
+    ButtonZR,
+    /// Switch `L3` (left stick click).
+    ButtonL3,
+    /// Switch `R3` (right stick click).
+    ButtonR3,
+    /// Switch `+` (`Plus`) button.
+    ButtonPlus,
+    /// Switch `-` (`Minus`) button.
+    ButtonMinus,
+}
+
+impl KeyAction {
+    /// Every remappable action in deterministic UI order.
+    pub const ALL: &'static [Self] = &[
+        Self::ButtonA,
+        Self::ButtonB,
+        Self::ButtonX,
+        Self::ButtonY,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::LStickUp,
+        Self::LStickDown,
+        Self::LStickLeft,
+        Self::LStickRight,
+        Self::RStickUp,
+        Self::RStickDown,
+        Self::RStickLeft,
+        Self::RStickRight,
+        Self::ButtonL,
+        Self::ButtonR,
+        Self::ButtonZL,
+        Self::ButtonZR,
+        Self::ButtonL3,
+        Self::ButtonR3,
+        Self::ButtonPlus,
+        Self::ButtonMinus,
+    ];
+
+    /// Canonical config suffix used in `key_<name>=<Key>`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LStickUp => "lstick_up",
+            Self::LStickDown => "lstick_down",
+            Self::LStickLeft => "lstick_left",
+            Self::LStickRight => "lstick_right",
+            Self::RStickUp => "rstick_up",
+            Self::RStickDown => "rstick_down",
+            Self::RStickLeft => "rstick_left",
+            Self::RStickRight => "rstick_right",
+            Self::DpadUp => "dpad_up",
+            Self::DpadDown => "dpad_down",
+            Self::DpadLeft => "dpad_left",
+            Self::DpadRight => "dpad_right",
+            Self::ButtonA => "a",
+            Self::ButtonB => "b",
+            Self::ButtonX => "x",
+            Self::ButtonY => "y",
+            Self::ButtonL => "l",
+            Self::ButtonR => "r",
+            Self::ButtonZL => "zl",
+            Self::ButtonZR => "zr",
+            Self::ButtonL3 => "l3",
+            Self::ButtonR3 => "r3",
+            Self::ButtonPlus => "plus",
+            Self::ButtonMinus => "minus",
+        }
+    }
+
+    /// Parses a config suffix into a [`KeyAction`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|a| a.as_str() == raw)
+    }
+
+    /// Conflict-free default keyboard key token for this action.
+    #[must_use]
+    pub const fn default_key(self) -> &'static str {
+        match self {
+            Self::LStickUp => "W",
+            Self::LStickDown => "S",
+            Self::LStickLeft => "A",
+            Self::LStickRight => "D",
+            Self::RStickUp => "I",
+            Self::RStickDown => "K",
+            Self::RStickLeft => "J",
+            Self::RStickRight => "L",
+            Self::DpadUp => "ArrowUp",
+            Self::DpadDown => "ArrowDown",
+            Self::DpadLeft => "ArrowLeft",
+            Self::DpadRight => "ArrowRight",
+            Self::ButtonA => "Z",
+            Self::ButtonB => "X",
+            Self::ButtonX => "C",
+            Self::ButtonY => "V",
+            Self::ButtonL => "Q",
+            Self::ButtonR => "E",
+            Self::ButtonZL => "Num1",
+            Self::ButtonZR => "Num3",
+            Self::ButtonL3 => "F",
+            Self::ButtonR3 => "G",
+            Self::ButtonPlus => "Space",
+            Self::ButtonMinus => "Tab",
+        }
+    }
+}
+
+/// Returns the conflict-free default keyboard binding map for all 24 Pro Controller actions.
+#[must_use]
+pub fn default_key_bindings() -> BTreeMap<KeyAction, String> {
+    KeyAction::ALL
+        .iter()
+        .copied()
+        .map(|a| (a, String::from(a.default_key())))
+        .collect()
+}
 
 /// Three-level diagnostic logging verbosity (+ `Off`).
 ///
@@ -240,6 +486,14 @@ pub struct GuiSettings {
     pub debug_server_pipe: String,
     /// Optional path to `prod.keys` (path only; contents are never read or displayed by the GUI).
     pub prod_keys_path: Option<String>,
+    /// Selected `XInput` Xbox controller slot (`auto`, `1..=4`, or `disabled`).
+    pub gamepad_slot: GamepadSlot,
+    /// Face-button mapping layout (`switch` physical Pro Controller or `xbox` 1:1).
+    pub gamepad_layout: GamepadLayout,
+    /// Radial analog stick deadzone percentage (`5..=40`, default `15`).
+    pub gamepad_deadzone_pct: u8,
+    /// Custom keyboard bindings for Pro Controller actions.
+    pub key_bindings: BTreeMap<KeyAction, String>,
 }
 
 impl Default for GuiSettings {
@@ -268,6 +522,10 @@ impl Default for GuiSettings {
             debug_server_enabled: false,
             debug_server_pipe: String::from(DEFAULT_DEBUG_SERVER_PIPE),
             prod_keys_path: None,
+            gamepad_slot: GamepadSlot::Auto,
+            gamepad_layout: GamepadLayout::Switch,
+            gamepad_deadzone_pct: DEFAULT_GAMEPAD_DEADZONE_PCT,
+            key_bindings: default_key_bindings(),
         }
     }
 }
@@ -322,6 +580,17 @@ impl GuiSettings {
                 message: format!(
                     "log_window_secs `{}` out of range ({MIN_LOG_WINDOW_SECS}..={MAX_LOG_WINDOW_SECS})",
                     self.log_window_secs
+                ),
+            });
+        }
+        if self.gamepad_deadzone_pct < MIN_GAMEPAD_DEADZONE_PCT
+            || self.gamepad_deadzone_pct > MAX_GAMEPAD_DEADZONE_PCT
+        {
+            return Err(SettingsError {
+                line: 0,
+                message: format!(
+                    "gamepad_deadzone_pct `{}` out of range ({MIN_GAMEPAD_DEADZONE_PCT}..={MAX_GAMEPAD_DEADZONE_PCT})",
+                    self.gamepad_deadzone_pct
                 ),
             });
         }
@@ -475,6 +744,12 @@ impl GuiSettings {
         if let Some(ref keys) = self.prod_keys_path {
             let _ = writeln!(out, "prod_keys_path={keys}");
         }
+        let _ = writeln!(out, "gamepad_slot={}", self.gamepad_slot.as_str());
+        let _ = writeln!(out, "gamepad_layout={}", self.gamepad_layout.as_str());
+        let _ = writeln!(out, "gamepad_deadzone_pct={}", self.gamepad_deadzone_pct);
+        for (action, key_name) in &self.key_bindings {
+            let _ = writeln!(out, "key_{}={key_name}", action.as_str());
+        }
         out
     }
 
@@ -579,7 +854,32 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "debug_server_enabled" => cfg.debug_server_enabled = parse_bool(val, key, line)?,
         "debug_server_pipe" => cfg.debug_server_pipe = require_nonempty(val, key, line)?,
         "prod_keys_path" => cfg.prod_keys_path = opt_nonempty(val),
+        "gamepad_slot" => {
+            cfg.gamepad_slot = GamepadSlot::parse(val).ok_or_else(|| SettingsError {
+                line,
+                message: format!("invalid gamepad_slot `{val}`"),
+            })?;
+        }
+        "gamepad_layout" => {
+            cfg.gamepad_layout = GamepadLayout::parse(val).ok_or_else(|| SettingsError {
+                line,
+                message: format!("invalid gamepad_layout `{val}`"),
+            })?;
+        }
+        "gamepad_deadzone_pct" => {
+            cfg.gamepad_deadzone_pct = val.parse::<u8>().map_err(|_| SettingsError {
+                line,
+                message: format!("invalid gamepad_deadzone_pct `{val}`"),
+            })?;
+        }
         _ => {
+            if let Some(suffix) = key.strip_prefix("key_")
+                && let Some(action) = KeyAction::parse(suffix)
+            {
+                let key_name = require_nonempty(val, key, line)?;
+                cfg.key_bindings.insert(action, key_name);
+                return Ok(());
+            }
             return Err(SettingsError {
                 line,
                 message: format!("unknown setting `{key}`"),
@@ -681,5 +981,32 @@ mod tests {
         assert!(bad_window.is_err());
         let bad_level = GuiSettings::from_kv_str("log_level=verbose\n");
         assert!(bad_level.is_err());
+    }
+
+    #[test]
+    fn gamepad_and_keyboard_bindings_roundtrip_and_bounds() {
+        let mut cfg = GuiSettings::default();
+        assert_eq!(cfg.gamepad_slot, GamepadSlot::Auto);
+        assert_eq!(cfg.gamepad_layout, GamepadLayout::Switch);
+        assert_eq!(cfg.gamepad_deadzone_pct, DEFAULT_GAMEPAD_DEADZONE_PCT);
+        assert_eq!(cfg.key_bindings.len(), KeyAction::ALL.len());
+
+        cfg.gamepad_slot = GamepadSlot::Slot2;
+        cfg.gamepad_layout = GamepadLayout::Xbox;
+        cfg.gamepad_deadzone_pct = 25;
+        cfg.key_bindings
+            .insert(KeyAction::ButtonA, String::from("J"));
+        cfg.key_bindings
+            .insert(KeyAction::ButtonPlus, String::from("Enter"));
+
+        let kv = cfg.to_kv_string();
+        let parsed = GuiSettings::from_kv_str(&kv).unwrap();
+        assert_eq!(parsed, cfg);
+
+        assert!(GuiSettings::from_kv_str("gamepad_deadzone_pct=4\n").is_err());
+        assert!(GuiSettings::from_kv_str("gamepad_deadzone_pct=41\n").is_err());
+        assert!(GuiSettings::from_kv_str("gamepad_slot=9\n").is_err());
+        assert!(GuiSettings::from_kv_str("gamepad_layout=ps5\n").is_err());
+        assert!(GuiSettings::from_kv_str("key_unknown=Z\n").is_err());
     }
 }

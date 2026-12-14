@@ -168,8 +168,10 @@ viberden-cli cpu-oracle --backend dynarmic-fast --programs 2000 [--seed 42] [--m
 
 ## 6. Servidor de depuração ao vivo e inspeção "zero-recompile" (`viberden-control`)
 
-Ativado sob demanda (`--control-socket <path|pipe>` — socket Unix `0600` com conferência do par no
-Linux ou named pipe com recusa de cliente remoto no Windows, nunca TCP; desativado por padrão).
+Ativado sob demanda (`--control-pipe <path|pipe>` — socket Unix `0600` no Linux ou named pipe com
+recusa de cliente remoto no Windows, nunca TCP; desativado por padrão). No Unix, o `bind` recusa
+qualquer caminho já ocupado (fail-closed, sem apagar socket ativo); após crash ou queda de energia,
+remova manualmente o arquivo de socket órfão antes de relançar.
 Objetivo: **nunca precisar recompilar com logs `[Diag...]` temporários** para inspecionar um draw,
 buffer, descritor ou shader.
 

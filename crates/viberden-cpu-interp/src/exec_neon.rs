@@ -525,6 +525,14 @@ const fn decode_shift_imm(op: u32) -> DecodeOutcome {
     let rn = low_u8((op >> 5) & 0x1F);
     let rd = low_u8(op & 0x1F);
 
+    if imm_hi == 0 {
+        return if !u && opcode == 0b11111 {
+            DecodeOutcome::Unsupported
+        } else {
+            DecodeOutcome::Undefined
+        };
+    }
+
     let (esize, shift_left, width_bits) = if (imm_hi & 0b1000) != 0 {
         if !is_q {
             return DecodeOutcome::Undefined;
@@ -3161,6 +3169,26 @@ mod tests {
             | (opcode << 12)
             | (rn << 5)
             | rd
+    }
+
+    #[test]
+    fn neon_shift_imm_immh_zero_rejects_unallocated_and_keeps_fmov3_unsupported() {
+        for q in [0u32, 1] {
+            for u in [0u32, 1] {
+                assert_eq!(
+                    decode_a64(enc_shift_imm(q, u, 0b0000, 3, 0b10011, 1, 0)),
+                    DecodeOutcome::Undefined
+                );
+            }
+            assert_eq!(
+                decode_a64(enc_shift_imm(q, 0, 0b0000, 0, 0b11111, 1, 0)),
+                DecodeOutcome::Unsupported
+            );
+            assert_eq!(
+                decode_a64(enc_shift_imm(q, 1, 0b0000, 0, 0b11111, 1, 0)),
+                DecodeOutcome::Undefined
+            );
+        }
     }
 
     #[test]

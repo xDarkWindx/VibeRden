@@ -1392,13 +1392,15 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     if b.config.color_output_types[0] != ColorOutputType::Float {
         return Ok(false);
     }
-    let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
-        return Ok(false);
-    };
-    if at.func == AlphaTestFunc::Never {
+    // `Never` and NaN `ref` always fail ordered comparisons (including `OpFOrdNotEqual` and
+    // depth-only shaders without RT0); emit unconditional `OpKill` without materializing NaN.
+    if at.func == AlphaTestFunc::Never || f32::from_bits(at.ref_bits).is_nan() {
         push_op(&mut b.body, OP_KILL, &[]);
         return Ok(true);
     }
+    let Some(&color0_var) = b.io_vars.get(&VarKey::OutputColor(0)) else {
+        return Ok(false);
+    };
     let cmp_op = match at.func {
         AlphaTestFunc::Less => OP_FORD_LESS_THAN,
         AlphaTestFunc::Equal => OP_FORD_EQUAL,
@@ -1410,7 +1412,16 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
     };
     let color_val = b.alloc_id();
     let alpha_val = b.alloc_id();
-    let cond_id = b.alloc_id();
+    let alpha_bits = b.alloc_id();
+    let abs_mask = b.const_u32(F32_ABS_MASK);
+    let abs_bits = b.alloc_id();
+    let inf_bits = b.const_u32(F32_INF_EXP_BITS);
+    let is_nan = b.alloc_id();
+    let zero_f32 = b.const_f32(0.0_f32.to_bits());
+    let safe_alpha = b.alloc_id();
+    let ord_pass = b.alloc_id();
+    let not_nan = b.alloc_id();
+    let pass = b.alloc_id();
     let ref_id = b.const_f32(at.ref_bits);
     let keep_lbl = b.alloc_id();
     let kill_lbl = b.alloc_id();
@@ -1424,16 +1435,40 @@ fn emit_return_epilogue(b: &mut SpirvBuilder<'_>) -> Result<bool, ShaderError> {
         OP_COMPOSITE_EXTRACT,
         &[b.ty_f32, alpha_val, color_val, 3],
     );
+    // IEEE-754 bitwise NaN guard keeps `OpFOrd*` immune to backend `nnan` fast-math (AMD LLPC):
+    // NaN never enters the FP compare and always evaluates to discard.
+    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, alpha_bits, alpha_val]);
+    push_op(
+        &mut b.body,
+        OP_BITWISE_AND,
+        &[b.ty_u32, abs_bits, alpha_bits, abs_mask],
+    );
+    push_op(
+        &mut b.body,
+        OP_UGREATER_THAN,
+        &[b.ty_bool, is_nan, abs_bits, inf_bits],
+    );
+    push_op(
+        &mut b.body,
+        OP_SELECT,
+        &[b.ty_f32, safe_alpha, is_nan, zero_f32, alpha_val],
+    );
     push_op(
         &mut b.body,
         cmp_op,
-        &[b.ty_bool, cond_id, alpha_val, ref_id],
+        &[b.ty_bool, ord_pass, safe_alpha, ref_id],
+    );
+    push_op(&mut b.body, OP_LOGICAL_NOT, &[b.ty_bool, not_nan, is_nan]);
+    push_op(
+        &mut b.body,
+        OP_LOGICAL_AND,
+        &[b.ty_bool, pass, not_nan, ord_pass],
     );
     push_op(&mut b.body, OP_SELECTION_MERGE, &[keep_lbl, 0]);
     push_op(
         &mut b.body,
         OP_BRANCH_CONDITIONAL,
-        &[cond_id, keep_lbl, kill_lbl],
+        &[pass, keep_lbl, kill_lbl],
     );
     push_op(&mut b.body, OP_LABEL, &[kill_lbl]);
     push_op(&mut b.body, OP_KILL, &[]);

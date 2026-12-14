@@ -2933,3 +2933,87 @@ fn spirv_val_validates_w19_fragment_omap_depth_and_sample_mask() {
         );
     }
 }
+
+fn count_spirv_op(spirv: &[u32], opcode: u16) -> usize {
+    let mut idx = 5usize;
+    let mut count = 0usize;
+    while idx < spirv.len() {
+        let wc = (spirv[idx] >> 16) as usize;
+        if (spirv[idx] & 0xFFFF) as u16 == opcode {
+            count += 1;
+        }
+        idx += wc.max(1);
+    }
+    count
+}
+
+#[test]
+fn spirv_val_validates_w19_alpha_test_nan_guard_and_never_without_rt0() {
+    let op_kill: u16 = 252;
+    let op_bitcast: u16 = 124;
+    let op_bitwise_and: u16 = 199;
+    let op_ugreater_than: u16 = 172;
+    let op_select: u16 = 169;
+    let op_logical_not: u16 = 168;
+    let op_logical_and: u16 = 167;
+    let op_ford_not_equal: u16 = 182;
+
+    // 1) Finite ref emits IEEE-754 bitwise NaN guard around OpFOrd* and passes spirv-val.
+    let fs_color_stream = build_stream(
+        MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, f32::NAN.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg_ne = TranslateConfig {
+        alpha_test: Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::NotEqual,
+            ref_bits: 0.5_f32.to_bits(),
+        }),
+        ..TranslateConfig::default()
+    };
+    let res_ne = translate_maxwell_to_spirv(&fs_color_stream, &cfg_ne).unwrap();
+    assert_spirv_val_ok("w19_alpha_test_nan_alpha_bit_guard", &res_ne.spirv);
+    assert!(count_spirv_op(&res_ne.spirv, op_bitcast) >= 1);
+    assert!(count_spirv_op(&res_ne.spirv, op_bitwise_and) >= 1);
+    assert!(count_spirv_op(&res_ne.spirv, op_ugreater_than) >= 1);
+    assert!(count_spirv_op(&res_ne.spirv, op_select) >= 1);
+    assert!(count_spirv_op(&res_ne.spirv, op_logical_not) >= 1);
+    assert!(count_spirv_op(&res_ne.spirv, op_logical_and) >= 1);
+    assert_eq!(count_spirv_op(&res_ne.spirv, op_ford_not_equal), 1);
+
+    // 2) NaN ref statically emits unconditional OpKill and NEVER emits OpFOrd*.
+    let cfg_nan_ref = TranslateConfig {
+        alpha_test: Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::NotEqual,
+            ref_bits: f32::NAN.to_bits(),
+        }),
+        ..TranslateConfig::default()
+    };
+    let res_nan_ref = translate_maxwell_to_spirv(&fs_color_stream, &cfg_nan_ref).unwrap();
+    assert_spirv_val_ok("w19_alpha_test_nan_ref_unconditional_kill", &res_nan_ref.spirv);
+    assert_eq!(count_spirv_op(&res_nan_ref.spirv, op_kill), 1);
+    assert_eq!(count_spirv_op(&res_nan_ref.spirv, op_ford_not_equal), 0);
+
+    // 3) Depth-only FS (rt0_mask = 0, omap_depth = 1) with AlphaTestFunc::Never emits OpKill.
+    let mut fs_depth_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0, false);
+    fs_depth_hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes());
+    let fs_depth_stream = build_stream(
+        fs_depth_hdr,
+        &[enc_mov32i(0, 0.25_f32.to_bits()), enc_exit()],
+    );
+    let cfg_never = TranslateConfig {
+        alpha_test: Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Never,
+            ref_bits: 0.5_f32.to_bits(),
+        }),
+        ..TranslateConfig::default()
+    };
+    let res_never = translate_maxwell_to_spirv(&fs_depth_stream, &cfg_never).unwrap();
+    assert_spirv_val_ok("w19_alpha_test_never_depth_only_no_rt0", &res_never.spirv);
+    assert_eq!(count_spirv_op(&res_never.spirv, op_kill), 1);
+}

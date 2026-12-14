@@ -1008,7 +1008,7 @@ impl AudioOut {
             }
             self.released.push_back(buf.client_ptr);
         }
-        if instant_count > 0
+        if instant_count != 0
             && let Ok(mut guard) = self.state.lock()
         {
             guard.audout_instant_releases =

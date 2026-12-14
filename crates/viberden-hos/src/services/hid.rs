@@ -2734,20 +2734,39 @@ mod tests {
         assert_eq!(srv.supported_npad_id_types(), &[0, 0x10, 0x20]);
         assert!(srv.is_npad_active());
 
+        // Exact max capacity (10 valid IDs) succeeds (boundary against > vs >=).
+        let ten_ids: Vec<u8> = HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
         assert_eq!(
-            srv.apply_activate_npad_with_revision(&[0_u8; 3]),
-            Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
-        );
-        assert_eq!(
-            srv.apply_activate_npad_with_revision(&3_u32.to_le_bytes()),
+            srv.apply_supported_npad_id_types(&[0_u8; 8], &ten_ids),
             Ok(())
         );
-        assert_eq!(srv.npad_revision(), 3);
         assert_eq!(
-            srv.handle_activation_cmd(103).unwrap().result,
+            srv.supported_npad_id_types(),
+            &HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES
+        );
+
+        // Fresh HidServer: ActivateNpadWithRevision activates Npad from inactive state.
+        let mut rev_srv = HidServer::new();
+        assert!(!rev_srv.is_npad_active());
+        assert_eq!(
+            rev_srv.apply_activate_npad_with_revision(&[0_u8; 3]),
+            Err(ResultCode::CMIF_INVALID_IN_RAW_SIZE)
+        );
+        assert!(!rev_srv.is_npad_active());
+        assert_eq!(
+            rev_srv.apply_activate_npad_with_revision(&3_u32.to_le_bytes()),
+            Ok(())
+        );
+        assert!(rev_srv.is_npad_active());
+        assert_eq!(rev_srv.npad_revision(), 3);
+        assert_eq!(
+            rev_srv.handle_activation_cmd(103).unwrap().result,
             ResultCode::SUCCESS
         );
-        assert_eq!(srv.npad_revision(), 0);
+        assert_eq!(rev_srv.npad_revision(), 0);
     }
 
     fn spawn_running_thread(

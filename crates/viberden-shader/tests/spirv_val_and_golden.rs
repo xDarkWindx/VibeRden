@@ -2863,6 +2863,27 @@ fn spirv_val_validates_w19_viewport_swizzle_and_depth_mode() {
     let res_negy = translate_maxwell_to_spirv(&vs_stream, &cfg_negy).unwrap();
     assert_ne!(base.spirv, res_negy.spirv);
     assert_spirv_val_ok("w19_vs_swizzle_negy", &res_negy.spirv);
+    // NegativeY (0x6430 = lanes [0, 3, 4, 6]) extracts [0, 1, 2, 3] and emits exactly 1 OpFNegate.
+    let extract_indices_and_negates = |spirv: &[u32]| -> (Vec<u32>, usize) {
+        let mut idx = 5usize;
+        let mut indices = Vec::new();
+        let mut negates = 0usize;
+        while idx < spirv.len() {
+            let wc = (spirv[idx] >> 16) as usize;
+            let op = (spirv[idx] & 0xFFFF) as u16;
+            if op == 81 && wc == 5 {
+                indices.push(spirv[idx + 4]);
+            } else if op == 127 {
+                negates += 1;
+            }
+            idx += wc.max(1);
+        }
+        (indices, negates)
+    };
+    assert_eq!(
+        extract_indices_and_negates(&res_negy.spirv),
+        (vec![0, 1, 2, 3], 1)
+    );
 
     let cfg_swap_xy = TranslateConfig {
         viewport_swizzle: viberden_shader::ViewportSwizzle::from_maxwell_raw(0x6402),
@@ -2872,6 +2893,11 @@ fn spirv_val_validates_w19_viewport_swizzle_and_depth_mode() {
     let res_swap = translate_maxwell_to_spirv(&vs_stream, &cfg_swap_xy).unwrap();
     assert_ne!(res_negy.spirv, res_swap.spirv);
     assert_spirv_val_ok("w19_vs_swizzle_swap_xy_and_depth_mode", &res_swap.spirv);
+    // SwapXY (0x6402 = lanes [2, 0, 4, 6]) extracts [1, 0, 2, 3] + [2, 3] for depth_mode, 0 negates.
+    assert_eq!(
+        extract_indices_and_negates(&res_swap.spirv),
+        (vec![1, 0, 2, 3, 2, 3], 0)
+    );
 }
 
 #[test]

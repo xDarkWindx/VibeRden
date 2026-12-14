@@ -12887,13 +12887,10 @@ mod tests {
     #[test]
     fn w19_polygon_mode_logic_op_depth_bias_and_restart_mappers() {
         use super::{
-            DepthBiasMode, PolygonMode, PrimitiveRestartMode, map_maxwell_logic_op,
-            resolve_draw_depth_bias, resolve_draw_polygon_mode, resolve_draw_primitive_restart,
+            DepthBiasMode, PolygonMode, map_maxwell_logic_op, resolve_draw_depth_bias,
+            resolve_draw_polygon_mode,
         };
-        use viberden_gpu_core::maxwell::{
-            Maxwell3dIndexBufferSnapshot, Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState,
-            Maxwell3dPrimitiveRestartState,
-        };
+        use viberden_gpu_core::maxwell::{Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState};
         assert_eq!(
             resolve_draw_polygon_mode(0x1B02, 0x1B02, CullMode::None),
             Ok(PolygonMode::Fill)
@@ -12969,16 +12966,36 @@ mod tests {
                 .0,
             DepthBiasMode::Disabled
         );
-        let nan_off = Maxwell3dPolygonOffsetState {
-            point_enable: true,
-            depth_bias_bits: f32::NAN.to_bits(),
-            ..Maxwell3dPolygonOffsetState::default()
-        };
-        assert_eq!(
-            resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
-            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"))
-        );
+        for nan_off in [
+            Maxwell3dPolygonOffsetState {
+                point_enable: true,
+                depth_bias_bits: f32::NAN.to_bits(),
+                ..Maxwell3dPolygonOffsetState::default()
+            },
+            Maxwell3dPolygonOffsetState {
+                point_enable: true,
+                clamp_bits: f32::NAN.to_bits(),
+                ..Maxwell3dPolygonOffsetState::default()
+            },
+            Maxwell3dPolygonOffsetState {
+                point_enable: true,
+                slope_factor_bits: f32::NAN.to_bits(),
+                ..Maxwell3dPolygonOffsetState::default()
+            },
+        ] {
+            assert_eq!(
+                resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
+                Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"))
+            );
+        }
+    }
 
+    #[test]
+    fn w19_primitive_restart_and_rasterizer_bias_resolver() {
+        use super::{PolygonMode, PrimitiveRestartMode, resolve_draw_primitive_restart};
+        use viberden_gpu_core::maxwell::{
+            Maxwell3dIndexBufferSnapshot, Maxwell3dPrimitiveRestartState,
+        };
         // Primitive restart: non-indexed is no-op, U16/U32 strip accepted, bad index/topology rejected.
         let ib16 = Maxwell3dIndexBufferSnapshot {
             range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
@@ -12992,6 +13009,10 @@ mod tests {
             first: 0,
             count: 7,
         };
+        let ib32 = Maxwell3dIndexBufferSnapshot {
+            format_bytes: 4,
+            ..ib16
+        };
         let rs_u16 = Maxwell3dPrimitiveRestartState {
             enable: true,
             index: 0xFFFF,
@@ -13002,6 +13023,17 @@ mod tests {
         );
         assert_eq!(
             resolve_draw_primitive_restart(Maxwell3dTopology::TriangleStrip, Some(&ib16), rs_u16),
+            Ok(PrimitiveRestartMode::Enabled)
+        );
+        assert_eq!(
+            resolve_draw_primitive_restart(
+                Maxwell3dTopology::LineStrip,
+                Some(&ib32),
+                Maxwell3dPrimitiveRestartState {
+                    enable: true,
+                    index: u32::MAX
+                }
+            ),
             Ok(PrimitiveRestartMode::Enabled)
         );
         assert!(matches!(
@@ -13023,6 +13055,38 @@ mod tests {
                 op: "maxwell3d_primitive_restart_index"
             })
         ));
+
+        // Verify resolve_draw_rasterizer_and_bias propagates all fields cleanly.
+        let mut snap = sample_draw_snapshot(Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x1000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: viberden_gpu_core::pipeline::GpuVAddrRange::new(
+                GpuVAddr::new(0x1000),
+                ByteLen::new(64),
+            )
+            .unwrap(),
+        });
+        snap.rasterize_enable = false;
+        snap.polygon_mode_front = 0x1B01;
+        snap.polygon_mode_back = 0x1B01;
+        let (rs_out, _) = super::resolve_draw_rasterizer_and_bias(
+            &snap,
+            Maxwell3dTopology::TriangleList,
+            RasterizerState::default(),
+            Some(3.0_f32.to_bits()),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rs_out.fixed_point_size_bits, Some(3.0_f32.to_bits()));
+        assert!(rs_out.rasterizer_discard_enable);
+        assert!(rs_out.invert_point_coord_y);
+        assert_eq!(rs_out.polygon_mode, PolygonMode::Line);
     }
 
     #[test]

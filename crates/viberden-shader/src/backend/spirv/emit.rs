@@ -1302,7 +1302,7 @@ fn emit_vertex_return_epilogue(b: &mut SpirvBuilder<'_>) {
         push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, loaded_pos, pos_var]);
         let mut comps = [0u32; 4];
         for (dst, &lane) in comps.iter_mut().zip(lanes.iter()) {
-            let src_idx = u32::from((lane >> 1) & 3);
+            let src_idx = u32::from(lane >> 1);
             let extracted = b.alloc_id();
             push_op(
                 &mut b.body,
@@ -1992,13 +1992,16 @@ fn emit_store_attr_inst(
         word_offset: 0,
         reason: "invalid output attribute for stage",
     })?;
-    if key == VarKey::OutputPointSize || key == VarKey::OutputFragDepth {
-        if key == VarKey::OutputPointSize
-            && b.stage == ShaderStage::Vertex
-            && b.config.fixed_state_point_size.is_some()
-        {
+    if key == VarKey::OutputPointSize {
+        if b.config.fixed_state_point_size.is_some() {
             return Ok(());
         }
+        let var_id = b.declare_io_var(key)?;
+        let src_id = lookup_val(value, val_map)?;
+        push_op(&mut b.body, OP_STORE, &[var_id, src_id]);
+        return Ok(());
+    }
+    if key == VarKey::OutputFragDepth {
         let var_id = b.declare_io_var(key)?;
         let src_id = lookup_val(value, val_map)?;
         push_op(&mut b.body, OP_STORE, &[var_id, src_id]);

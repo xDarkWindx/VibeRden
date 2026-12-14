@@ -984,6 +984,34 @@ impl AudioOut {
         self.queued.len().saturating_add(self.released.len())
     }
 
+    fn poll_paced_sink(&mut self, ctx: &mut IpcContext<'_>) {
+        if !self.started || self.queued.is_empty() {
+            return;
+        }
+        let paced = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.pcm_sink.as_ref().map(|s| s.paces_buffer_release()))
+            .unwrap_or(false);
+        if paced {
+            let _ = self.drain_queued_to_released(ctx, true);
+        }
+    }
+
+    fn discard_paced_sink_releases(&self) {
+        let sink = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.pcm_sink.clone());
+        if let Some(s) = sink
+            && s.paces_buffer_release()
+        {
+            let _ = s.take_released_buffer_count();
+        }
+    }
+
     fn drain_queued_to_released(
         &mut self,
         ctx: &mut IpcContext<'_>,
@@ -1120,9 +1148,7 @@ impl AudioOut {
         req: &IpcRequest<'_>,
         auto: bool,
     ) -> IpcResponse {
-        if self.started {
-            let _ = self.drain_queued_to_released(ctx, true);
-        }
+        self.poll_paced_sink(ctx);
         let Some(slot) = select_out_buffer(req, 0, auto) else {
             return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
         };
@@ -1180,6 +1206,7 @@ impl ServiceHandler for AudioOut {
             }
             2 => {
                 self.started = false;
+                self.discard_paced_sink_releases();
                 let _ = self.drain_queued_to_released(ctx, false);
                 IpcResponse::ok()
             }
@@ -1198,16 +1225,21 @@ impl ServiceHandler for AudioOut {
             8 => self.handle_get_released_buffers(ctx, req, true),
             9 => {
                 // GetAudioOutBufferCount returns queued buffers only (excluding released).
+                self.poll_paced_sink(ctx);
                 let count = u32::try_from(self.queued.len()).unwrap_or(u32::MAX);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
-            10 => IpcResponse::ok_raw(self.played_samples.to_le_bytes().to_vec()),
+            10 => {
+                self.poll_paced_sink(ctx);
+                IpcResponse::ok_raw(self.played_samples.to_le_bytes().to_vec())
+            }
             11 => {
                 // FlushAudioOutBuffers returns false without draining when Stopped; when Started,
                 // drains queued -> released (signaling event if any moved) and returns true.
                 if !self.started {
                     return IpcResponse::ok_raw(vec![0]);
                 }
+                self.discard_paced_sink_releases();
                 let _ = self.drain_queued_to_released(ctx, false);
                 IpcResponse::ok_raw(vec![1])
             }
@@ -3489,6 +3521,217 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
             120
+        );
+    }
+
+    fn setup_paced_audout() -> (
+        Env,
+        KernelObjectHandle,
+        Arc<PacedMockSink>,
+        BufferDescriptorABW,
+        BufferDescriptorABW,
+    ) {
+        let mut env = Env::new();
+        let mgr = env.open("audout:u");
+        let mut open_raw = Vec::new();
+        open_raw.extend_from_slice(&48_000_u32.to_le_bytes());
+        open_raw.extend_from_slice(&2_u16.to_le_bytes());
+        open_raw.extend_from_slice(&0_u16.to_le_bytes());
+        let b_name = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x100,
+            flags: 0,
+        };
+        let open_r = env.call_bufs(mgr, 1, &open_raw, &[], &[], &[b_name], &[]);
+        let out_sess = resolve_move_session(&env.kernel, open_r.move_handles[0]);
+        let mut pcm_desc = [0_u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        pcm_desc[0x18..0x20].copy_from_slice(&480_u64.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &pcm_desc);
+        let a_desc = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            flags: 0,
+        };
+        let b_rel = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 64,
+            flags: 0,
+        };
+        let pacing = Arc::new(PacedMockSink::default());
+        env.state
+            .lock()
+            .unwrap()
+            .set_pcm_sink(Arc::clone(&pacing) as Arc<dyn AudioPcmSink>);
+        assert_eq!(env.call(out_sess, 1, &[]).result, ResultCode::SUCCESS);
+        (env, out_sess, pacing, a_desc, b_rel)
+    }
+
+    #[test]
+    fn audout_paced_sink_polls_on_count_and_played_before_get_released() {
+        let (mut env, out_sess, pacing, a_desc, b_rel) = setup_paced_audout();
+
+        // (a1) cmd 9 observes release BEFORE cmd 5.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x1001_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            0
+        );
+        let r1 = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(u32::from_le_bytes(r1.raw_out[..4].try_into().unwrap()), 1);
+
+        // (a2) cmd 10 observes release BEFORE cmd 5.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x1002_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
+            240
+        );
+        let r2 = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(u32::from_le_bytes(r2.raw_out[..4].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn audout_paced_sink_discards_stale_tokens_on_stop_and_flush() {
+        let (mut env, out_sess, pacing, a_desc, b_rel) = setup_paced_audout();
+
+        // (b1) Stop discards stale release token so next Start + Append stays queued.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x2001_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(env.call(out_sess, 2, &[]).result, ResultCode::SUCCESS);
+        let drain_stop = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(
+            u32::from_le_bytes(drain_stop.raw_out[..4].try_into().unwrap()),
+            1
+        );
+        // Also verify Stop while queued is empty discards stale token; cmd 9/10 while Stopped do not drain.
+        assert_eq!(env.call(out_sess, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x2002_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
+            0
+        );
+        let r_none = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(
+            u32::from_le_bytes(r_none.raw_out[..4].try_into().unwrap()),
+            0
+        );
+
+        // (b2) Flush discards stale release token (even when queued is empty!) so next Append stays queued.
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(env.call(out_sess, 11, &[]).raw_out[0], 1);
+        let drain_flush = env.call_bufs(out_sess, 5, &[], &[], &[], &[b_rel], &[]);
+        assert_eq!(
+            u32::from_le_bytes(drain_flush.raw_out[..4].try_into().unwrap()),
+            1
+        );
+        // Queued is now empty; inject another stale token and Flush again.
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(env.call(out_sess, 11, &[]).raw_out[0], 1);
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x2003_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            1
+        );
+        // While Stopped, cmd 9 and cmd 10 must NOT drain a newly appended buffer even if token is present.
+        assert_eq!(env.call(out_sess, 2, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x2004_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[]
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        pacing
+            .ready_to_release
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            u32::from_le_bytes(env.call(out_sess, 9, &[]).raw_out[..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(env.call(out_sess, 10, &[]).raw_out[..8].try_into().unwrap()),
+            0
         );
     }
 }

@@ -4,15 +4,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
 use viberden_policy::MemoryLayoutMode;
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
-    DIAG_VERIFY, GuiCpuBackend, GuiLogLevel, GuiSettings, LOG_GROUP_CPU, LOG_GROUP_FS,
-    LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode,
-    MAX_LOG_WINDOW_SECS, MIN_LOG_WINDOW_SECS, ThemeCatalog, is_memory_layout_compatible,
+    DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction,
+    LOG_GROUP_CPU, LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS,
+    LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT,
+    MIN_LOG_WINDOW_SECS, ThemeCatalog, default_key_bindings, is_memory_layout_compatible,
 };
 use viberden_types::Platform;
+
+use crate::gamepad::{capture_pressed_key, friendly_key_label};
+use crate::runner::{ControllerInputState, format_active_buttons};
 
 /// Active tab inside the Settings window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +24,16 @@ pub(crate) enum SettingsTab {
     #[default]
     Appearance,
     Library,
+    Controls,
     Emulation,
     LogsAndDiagnostics,
+}
+
+/// Live controller status passed into the Settings `Controles` tab.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ControlsPreviewState {
+    pub(crate) connected_slot: Option<u8>,
+    pub(crate) live_input: ControllerInputState,
 }
 
 /// Actions returned by the Settings drawer to be executed by the app owner.
@@ -36,6 +48,10 @@ pub(crate) struct SettingsActions {
 }
 
 /// Renders the modal/floating Settings window when `open` is true.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settings window renders tabs including live controller preview and key remapping state"
+)]
 pub(crate) fn show_settings_window(
     ctx: &egui::Context,
     open: &mut bool,
@@ -43,25 +59,32 @@ pub(crate) fn show_settings_window(
     settings: &mut GuiSettings,
     catalog: &ThemeCatalog,
     diagnostics: &[String],
+    controls_preview: ControlsPreviewState,
+    remapping_action: &mut Option<KeyAction>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     if !*open {
+        *remapping_action = None;
         return actions;
     }
 
     egui::Window::new("⚙ Ajustes do VibeRden")
         .open(open)
         .resizable(true)
-        .default_width(560.0)
-        .default_height(460.0)
+        .default_width(580.0)
+        .default_height(490.0)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(tab, SettingsTab::Appearance, "Aparência");
                 ui.selectable_value(tab, SettingsTab::Library, "Biblioteca");
+                ui.selectable_value(tab, SettingsTab::Controls, "Controles");
                 ui.selectable_value(tab, SettingsTab::Emulation, "Emulação");
                 ui.selectable_value(tab, SettingsTab::LogsAndDiagnostics, "Logs & Diagnósticos");
             });
             ui.separator();
+            if *tab != SettingsTab::Controls {
+                *remapping_action = None;
+            }
             egui::ScrollArea::vertical().show(ui, |ui| match *tab {
                 SettingsTab::Appearance => {
                     ui.heading("Aparência e Temas");
@@ -72,6 +95,17 @@ pub(crate) fn show_settings_window(
                     ui.heading("Biblioteca de Jogos");
                     ui.add_space(4.0);
                     render_library_section(ui, settings, &mut actions);
+                }
+                SettingsTab::Controls => {
+                    ui.heading("Controles — Switch Pro Controller (Xbox + Teclado)");
+                    ui.add_space(4.0);
+                    render_controls_section(
+                        ui,
+                        settings,
+                        controls_preview,
+                        remapping_action,
+                        &mut actions,
+                    );
                 }
                 SettingsTab::Emulation => {
                     ui.heading("Emulação, Chaves e Debug Server");
@@ -290,6 +324,281 @@ fn render_library_section(
             actions.rescan_library = true;
         }
     });
+}
+
+fn render_controls_section(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    preview: ControlsPreviewState,
+    remapping_action: &mut Option<KeyAction>,
+    actions: &mut SettingsActions,
+) {
+    if let Some(target_action) = *remapping_action {
+        match capture_pressed_key(ui.ctx()) {
+            crate::gamepad::KeyCapture::Captured(key_token) => {
+                settings
+                    .key_bindings
+                    .insert(target_action, String::from(key_token));
+                actions.save_settings = true;
+                *remapping_action = None;
+            }
+            crate::gamepad::KeyCapture::Cancelled => {
+                *remapping_action = None;
+            }
+            crate::gamepad::KeyCapture::None => {}
+        }
+    }
+
+    // Live detection badge
+    ui.horizontal(|ui| {
+        if let Some(slot) = preview.connected_slot {
+            ui.label(
+                RichText::new(format!("● Pro Controller (Xbox #{slot}) conectado"))
+                    .strong()
+                    .color(Color32::from_rgb(80, 230, 120)),
+            );
+        } else {
+            ui.label(
+                RichText::new("○ Nenhum controle Xbox detectado — usando Teclado")
+                    .color(Color32::from_rgb(170, 178, 190)),
+            );
+        }
+    });
+    ui.add_space(6.0);
+
+    egui::Grid::new("cfg_controls_gamepad_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Controle Xbox (XInput):");
+            egui::ComboBox::from_id_salt("cfg_gp_slot")
+                .selected_text(gamepad_slot_label(settings.gamepad_slot))
+                .show_ui(ui, |ui| {
+                    for slot in [
+                        GamepadSlot::Auto,
+                        GamepadSlot::Slot1,
+                        GamepadSlot::Slot2,
+                        GamepadSlot::Slot3,
+                        GamepadSlot::Slot4,
+                        GamepadSlot::Disabled,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut settings.gamepad_slot,
+                                slot,
+                                gamepad_slot_label(slot),
+                            )
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Layout dos Botões:");
+            egui::ComboBox::from_id_salt("cfg_gp_layout")
+                .selected_text(gamepad_layout_label(settings.gamepad_layout))
+                .show_ui(ui, |ui| {
+                    for layout in [GamepadLayout::Switch, GamepadLayout::Xbox] {
+                        if ui
+                            .selectable_value(
+                                &mut settings.gamepad_layout,
+                                layout,
+                                gamepad_layout_label(layout),
+                            )
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Deadzone dos Analógicos:");
+            let mut dz = settings.gamepad_deadzone_pct;
+            if ui
+                .add(
+                    egui::Slider::new(&mut dz, MIN_GAMEPAD_DEADZONE_PCT..=MAX_GAMEPAD_DEADZONE_PCT)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                settings.gamepad_deadzone_pct = dz;
+                actions.save_settings = true;
+            }
+            ui.end_row();
+        });
+
+    ui.add_space(8.0);
+    render_live_input_test_bar(ui, preview.live_input);
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Mapeamento de Teclado (clique para remapear):").strong());
+        if ui.button("Restaurar padrão").clicked() {
+            settings.key_bindings = default_key_bindings();
+            *remapping_action = None;
+            actions.save_settings = true;
+        }
+    });
+    if remapping_action.is_some() {
+        ui.label(
+            RichText::new("Pressione a nova tecla desejada (Esc cancela)...")
+                .small()
+                .color(Color32::from_rgb(245, 200, 80)),
+        );
+    }
+    ui.add_space(4.0);
+    render_key_bindings_table(ui, settings, remapping_action);
+}
+
+fn render_live_input_test_bar(ui: &mut egui::Ui, state: ControllerInputState) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(16, 20, 26, 200))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 66, 82)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                paint_mini_stick(ui, "L", state.left_x, state.left_y);
+                ui.add_space(8.0);
+                paint_mini_stick(ui, "R", state.right_x, state.right_y);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    let btns = format_active_buttons(state.buttons);
+                    let btn_text = if btns.is_empty() {
+                        String::from("Teste ao vivo: pressione botões no Xbox ou Teclado")
+                    } else {
+                        format!("Botões ativos: {btns}")
+                    };
+                    ui.label(RichText::new(btn_text).strong().size(12.0));
+                    ui.small(format!(
+                        "Analógico E: ({:+6}, {:+6})   |   Analógico D: ({:+6}, {:+6})",
+                        state.left_x, state.left_y, state.right_x, state.right_y
+                    ));
+                });
+            });
+        });
+}
+
+fn paint_mini_stick(ui: &mut egui::Ui, label: &str, x: i32, y: i32) {
+    let size = Vec2::splat(38.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter();
+    let center = rect.center();
+    let radius = 16.0_f32;
+    p.circle_filled(center, radius, Color32::from_rgb(10, 14, 18));
+    p.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.0_f32, Color32::from_rgb(80, 96, 118)),
+    );
+    let nx = f32::from(i16::try_from(x.clamp(-32_767, 32_767)).unwrap_or(0)) / 32_767.0;
+    let ny = f32::from(i16::try_from(y.clamp(-32_767, 32_767)).unwrap_or(0)) / 32_767.0;
+    let dot = pos2(
+        center.x + nx * (radius - 3.0),
+        center.y - ny * (radius - 3.0),
+    );
+    let active = x != 0 || y != 0;
+    p.circle_filled(
+        dot,
+        3.5,
+        if active {
+            Color32::from_rgb(80, 235, 130)
+        } else {
+            Color32::from_rgb(140, 155, 175)
+        },
+    );
+    p.text(
+        pos2(rect.min.x + 2.0, rect.min.y),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::monospace(9.0),
+        Color32::from_rgb(140, 155, 175),
+    );
+}
+
+fn render_key_bindings_table(
+    ui: &mut egui::Ui,
+    settings: &GuiSettings,
+    remapping_action: &mut Option<KeyAction>,
+) {
+    egui::Grid::new("cfg_key_bindings_grid")
+        .num_columns(4)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for pair in KeyAction::ALL.chunks(2) {
+                for &action in pair {
+                    ui.label(key_action_label(action));
+                    let is_capturing = *remapping_action == Some(action);
+                    let token = settings
+                        .key_bindings
+                        .get(&action)
+                        .map_or(action.default_key(), String::as_str);
+                    let btn_text = if is_capturing {
+                        String::from("[ ... ]")
+                    } else {
+                        friendly_key_label(token).to_owned()
+                    };
+                    if ui
+                        .add_sized([92.0, 22.0], egui::Button::new(btn_text))
+                        .clicked()
+                    {
+                        *remapping_action = if is_capturing { None } else { Some(action) };
+                    }
+                }
+                ui.end_row();
+            }
+        });
+}
+
+const fn gamepad_slot_label(slot: GamepadSlot) -> &'static str {
+    match slot {
+        GamepadSlot::Auto => "Automático (1º conectado)",
+        GamepadSlot::Slot1 => "Xbox #1",
+        GamepadSlot::Slot2 => "Xbox #2",
+        GamepadSlot::Slot3 => "Xbox #3",
+        GamepadSlot::Slot4 => "Xbox #4",
+        GamepadSlot::Disabled => "Desligado (só Teclado)",
+    }
+}
+
+const fn gamepad_layout_label(layout: GamepadLayout) -> &'static str {
+    match layout {
+        GamepadLayout::Switch => "Switch Pro Controller (A↔B, X↔Y)",
+        GamepadLayout::Xbox => "Xbox (direto 1:1)",
+    }
+}
+
+const fn key_action_label(action: KeyAction) -> &'static str {
+    match action {
+        KeyAction::ButtonA => "Botão A:",
+        KeyAction::ButtonB => "Botão B:",
+        KeyAction::ButtonX => "Botão X:",
+        KeyAction::ButtonY => "Botão Y:",
+        KeyAction::DpadUp => "D-Pad ↑:",
+        KeyAction::DpadDown => "D-Pad ↓:",
+        KeyAction::DpadLeft => "D-Pad ←:",
+        KeyAction::DpadRight => "D-Pad →:",
+        KeyAction::LStickUp => "Analógico E ↑:",
+        KeyAction::LStickDown => "Analógico E ↓:",
+        KeyAction::LStickLeft => "Analógico E ←:",
+        KeyAction::LStickRight => "Analógico E →:",
+        KeyAction::RStickUp => "Analógico D ↑:",
+        KeyAction::RStickDown => "Analógico D ↓:",
+        KeyAction::RStickLeft => "Analógico D ←:",
+        KeyAction::RStickRight => "Analógico D →:",
+        KeyAction::ButtonL => "Botão L:",
+        KeyAction::ButtonR => "Botão R:",
+        KeyAction::ButtonZL => "Gatilho ZL:",
+        KeyAction::ButtonZR => "Gatilho ZR:",
+        KeyAction::ButtonL3 => "Clique L3:",
+        KeyAction::ButtonR3 => "Clique R3:",
+        KeyAction::ButtonPlus => "Botão + (Plus):",
+        KeyAction::ButtonMinus => "Botão - (Minus):",
+    }
 }
 
 fn render_emulation_section(

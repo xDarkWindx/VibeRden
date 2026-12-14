@@ -1,10 +1,11 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Minimal, friendly, zero-bloat native Windows GUI for VibeRden powered by Vibeden v1 themes.
 
 mod app;
 mod assets;
 mod emuamp_view;
+mod gamepad;
 mod library;
 mod metadata;
 mod nine_slice;

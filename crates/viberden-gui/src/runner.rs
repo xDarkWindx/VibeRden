@@ -32,6 +32,8 @@ pub(crate) const BTN_A: u64 = 1 << 0;
 pub(crate) const BTN_B: u64 = 1 << 1;
 pub(crate) const BTN_X: u64 = 1 << 2;
 pub(crate) const BTN_Y: u64 = 1 << 3;
+pub(crate) const BTN_STICK_L: u64 = 1 << 4;
+pub(crate) const BTN_STICK_R: u64 = 1 << 5;
 pub(crate) const BTN_L: u64 = 1 << 6;
 pub(crate) const BTN_R: u64 = 1 << 7;
 pub(crate) const BTN_ZL: u64 = 1 << 8;
@@ -105,6 +107,8 @@ pub(crate) fn format_active_buttons(buttons: u64) -> String {
         (BTN_R, "R"),
         (BTN_ZL, "ZL"),
         (BTN_ZR, "ZR"),
+        (BTN_STICK_L, "L3"),
+        (BTN_STICK_R, "R3"),
         (BTN_PLUS, "+"),
         (BTN_MINUS, "-"),
     ];
@@ -282,12 +286,6 @@ impl CliRunner {
         {
             *guard = None;
         }
-    }
-
-    /// Returns the currently active HID button bitmask sent to the running guest.
-    #[must_use]
-    pub(crate) const fn active_input_buttons(&self) -> u64 {
-        self.last_input.buttons
     }
 
     /// Polls queued output lines and exit events without blocking the UI thread.

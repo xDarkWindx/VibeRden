@@ -15,6 +15,9 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.15"
 
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+
 [lints]
 workspace = true
 

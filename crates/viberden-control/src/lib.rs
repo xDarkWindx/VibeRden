@@ -15,6 +15,7 @@ pub mod profile;
 pub mod protocol;
 pub mod source;
 pub mod surface;
+pub mod wire;
 
 pub use input::{
     ButtonMask, InputCommand, InputDuration, InputValidationError, MAX_HOLD_FRAMES, MAX_HOLD_MS,
@@ -32,4 +33,8 @@ pub use source::{
 pub use surface::{
     Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController,
     SurfaceError, SurfacePlan,
+};
+pub use wire::{
+    MAX_JSON_DEPTH, WIRE_METHODS, WireCommand, WireMethodSpec, WireRequest, WireResponse,
+    decode_request_line, encode_response_line, schema_json,
 };

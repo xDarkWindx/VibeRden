@@ -2196,6 +2196,29 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     }
 }
 
+/// Observable counters for `--frame-tcp` streaming and live HID SHM updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrameStreamDiagnostics {
+    frames_sent: u64,
+    frames_dropped: u64,
+    frame_decode_errors: u64,
+    send_errors: u64,
+    disconnect_events: u64,
+    shm_write_errors: u64,
+}
+
+fn format_frame_stream_summary_line(diag: &FrameStreamDiagnostics) -> String {
+    format!(
+        "frame_stream: frames_sent={} frames_dropped={} frame_decode_errors={} send_errors={} disconnect_events={} shm_write_errors={}\n",
+        diag.frames_sent,
+        diag.frames_dropped,
+        diag.frame_decode_errors,
+        diag.send_errors,
+        diag.disconnect_events,
+        diag.shm_write_errors
+    )
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 struct LiveInputHub {
@@ -2206,6 +2229,9 @@ struct LiveInputHub {
     hid_mirror: Vec<u8>,
     last_npad: Option<viberden_hos::HidInputSample>,
     last_keyboard: Option<viberden_hos::HidKeyboardSample>,
+    frame_decode_errors: u64,
+    shm_write_errors: u64,
+    disconnect_logged: bool,
 }
 
 impl LiveInputHub {
@@ -2231,7 +2257,52 @@ impl LiveInputHub {
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
             last_npad: None,
             last_keyboard: None,
+            frame_decode_errors: 0,
+            shm_write_errors: 0,
+            disconnect_logged: false,
         }))
+    }
+
+    const fn has_frame_client(&self) -> bool {
+        self.frame_client.is_some()
+    }
+
+    fn record_frame_decode_error(&mut self) {
+        self.frame_decode_errors = self.frame_decode_errors.saturating_add(1);
+    }
+
+    fn take_unlogged_disconnect_reason(&mut self) -> Option<String> {
+        let client = self.frame_client.as_ref()?;
+        if !client.is_disconnected() || self.disconnect_logged {
+            return None;
+        }
+        self.disconnect_logged = true;
+        Some(
+            client
+                .disconnect_reason()
+                .unwrap_or("disconnected")
+                .to_owned(),
+        )
+    }
+
+    fn frame_stream_diagnostics(&self) -> FrameStreamDiagnostics {
+        let (frames_sent, frames_dropped, send_errors, disconnect_events) =
+            self.frame_client.as_ref().map_or((0, 0, 0, 0), |c| {
+                (
+                    c.frames_sent(),
+                    c.frames_dropped(),
+                    c.send_errors(),
+                    c.disconnect_events(),
+                )
+            });
+        FrameStreamDiagnostics {
+            frames_sent,
+            frames_dropped,
+            frame_decode_errors: self.frame_decode_errors,
+            send_errors,
+            disconnect_events,
+            shm_write_errors: self.shm_write_errors,
+        }
     }
 
     fn poll_and_apply(&mut self, host: &CliHostMemory, hid_paddr: GuestPAddr) {
@@ -2276,19 +2347,32 @@ impl LiveInputHub {
         }
     }
 
-    fn send_present_frame(&mut self, frame_index: u64, steps: u64, draws_3d: u64, clears_3d: u64) {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sends decoded RGBA8 framebuffer and frame telemetry in one VRFR packet"
+    )]
+    fn send_present_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        frame_index: u64,
+        steps: u64,
+        draws_3d: u64,
+        clears_3d: u64,
+    ) {
         let Some(client) = self.frame_client.as_mut() else {
             return;
         };
         let hdr = crate::frame_stream::FrameStreamHeader {
-            width: 1,
-            height: 1,
+            width,
+            height,
             frame_index,
             steps,
             draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
             clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
         };
-        let _ = client.send_frame(hdr, &[0, 0, 0, 0xFF]);
+        let _ = client.send_frame(hdr, rgba);
     }
 }
 
@@ -2391,7 +2475,13 @@ where
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
     )?;
-    install_vi_present_hook(&booted.vi_state, &gpu_diag, &opts);
+    install_vi_present_hook(
+        &booted.vi_state,
+        &booted.nvdrv_state,
+        host,
+        &gpu_diag,
+        &opts,
+    );
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
@@ -2433,6 +2523,18 @@ where
                         && let Ok(mut hub) = input_arc.lock()
                     {
                         hub.poll_and_apply(host.as_ref(), hid_shmem_paddr);
+                        if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                            && let Some(log_arc) = opts.session_log.as_ref()
+                            && let Ok(mut writer) = log_arc.lock()
+                            && let Err(err) = writer.emit_stats_line(
+                                viberden_policy::LogGroup::Gpu,
+                                viberden_policy::StatsLevel::Basic,
+                                false,
+                                &format!("frame_stream_warning: disconnected ({reason})"),
+                            )
+                        {
+                            writer.record_deferred_error(err);
+                        }
                     }
                     if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
                     {
@@ -3524,7 +3626,13 @@ where
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
     )?;
-    install_vi_present_hook(&booted.vi_state, &gpu_diag, &opts);
+    install_vi_present_hook(
+        &booted.vi_state,
+        &booted.nvdrv_state,
+        host_a,
+        &gpu_diag,
+        &opts,
+    );
     let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
     let cpu_a = HostCpuMemoryAdapter::new(host_a.as_ref(), 0, 0, platform_facts.cntfrq_hz)
@@ -4741,8 +4849,39 @@ impl PeriodicStatsState {
     }
 }
 
+fn read_and_decode_presented_frame(
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let tiled_size = crate::frame_stream::presented_frame_tiled_size(info)?;
+    let guest_va = {
+        let nv_guard = nvdrv_state.lock().ok()?;
+        let handle = nv_guard.nvmap().get(info.buffer_handle)?;
+        if !handle.allocated || handle.guest_va == 0 {
+            return None;
+        }
+        let offset_u64 = u64::from(info.offset);
+        let tiled_u64 = u64::try_from(tiled_size).ok()?;
+        let end_offset = offset_u64.checked_add(tiled_u64)?;
+        if handle.size > 0 && end_offset > handle.size {
+            return None;
+        }
+        handle.guest_va.checked_add(offset_u64)?
+    };
+    let mut tiled = vec![0_u8; tiled_size];
+    let mut guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
+    guard
+        .read_bytes(GuestVAddr::new(guest_va), &mut tiled)
+        .ok()?;
+    drop(guard);
+    crate::frame_stream::decode_presented_rgba8(info, &tiled)
+}
+
 fn install_vi_present_hook(
     vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    host: &Arc<CliHostMemory>,
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
 ) {
@@ -4753,21 +4892,45 @@ fn install_vi_present_hook(
     let log_cb = opts.session_log.clone();
     let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
     let input_cb = opts.live_input.clone();
+    let stream_frames = input_cb
+        .as_ref()
+        .is_some_and(|arc| arc.lock().is_ok_and(|h| h.has_frame_client()));
+    let host_cb = Arc::clone(host);
+    let nvdrv_cb = Arc::clone(nvdrv_state);
     let started = opts.run_started;
     let tracker = Mutex::new(ViPresentTracker::default());
     if let Ok(mut vi_guard) = vi_state.lock() {
-        vi_guard.set_frame_present_callback(Some(Arc::new(move |frame_num| {
+        vi_guard.set_frame_present_info_callback(Some(Arc::new(move |info| {
             let steps = live_cb.as_ref().map_or(0, |live| {
-                live.frames_presented.store(frame_num, Ordering::Relaxed);
+                live.frames_presented
+                    .store(info.frame_number, Ordering::Relaxed);
                 live.steps.load(Ordering::Relaxed)
             });
-            // Snapshot `gpu_diag` and drop its lock BEFORE locking `input_cb`, `tracker`, or `session_log`.
+            // Snapshot `gpu_diag` and drop its lock BEFORE reading guest memory or locking `input_cb`.
             let (total_draws, total_clears) =
                 diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
-            if let Some(input_arc) = &input_cb
-                && let Ok(mut hub) = input_arc.lock()
-            {
-                hub.send_present_frame(frame_num, steps, total_draws, total_clears);
+            let mut disconnect_warning: Option<String> = None;
+            if stream_frames {
+                // Read & unswizzle guest framebuffer BEFORE locking `input_cb`!
+                let decoded = read_and_decode_presented_frame(host_cb.as_ref(), &nvdrv_cb, info);
+                if let Some(input_arc) = &input_cb
+                    && let Ok(mut hub) = input_arc.lock()
+                {
+                    if let Some((out_w, out_h, rgba)) = decoded {
+                        hub.send_present_frame(
+                            out_w,
+                            out_h,
+                            &rgba,
+                            info.frame_number,
+                            steps,
+                            total_draws,
+                            total_clears,
+                        );
+                    } else {
+                        hub.record_frame_decode_error();
+                    }
+                    disconnect_warning = hub.take_unlogged_disconnect_reason();
+                }
             }
             if let Some(log_arc) = &log_cb {
                 let now = Instant::now();
@@ -4775,22 +4938,34 @@ fn install_vi_present_hook(
                     .lock()
                     .ok()
                     .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
-                if let (Some(ev), Ok(mut writer)) = (event, log_arc.lock()) {
-                    let res = match ev {
-                        ViPresentEvent::FirstFrame { latency_ms } => writer
-                            .emit_stats_line(
-                                viberden_policy::LogGroup::Perf,
-                                viberden_policy::StatsLevel::Basic,
-                                false,
-                                &format!("first_frame_latency_ms={latency_ms:.3} frame=1"),
-                            )
-                            .map(|_| ()),
-                        ViPresentEvent::Interval(sample) => {
-                            writer.record_frametime(sample).map(|_| ())
-                        }
-                    };
-                    if let Err(err) = res {
+                if let Ok(mut writer) = log_arc.lock() {
+                    if let Some(reason) = disconnect_warning
+                        && let Err(err) = writer.emit_stats_line(
+                            viberden_policy::LogGroup::Gpu,
+                            viberden_policy::StatsLevel::Basic,
+                            false,
+                            &format!("frame_stream_warning: disconnected ({reason})"),
+                        )
+                    {
                         writer.record_deferred_error(err);
+                    }
+                    if let Some(ev) = event {
+                        let res = match ev {
+                            ViPresentEvent::FirstFrame { latency_ms } => writer
+                                .emit_stats_line(
+                                    viberden_policy::LogGroup::Perf,
+                                    viberden_policy::StatsLevel::Basic,
+                                    false,
+                                    &format!("first_frame_latency_ms={latency_ms:.3} frame=1"),
+                                )
+                                .map(|_| ()),
+                            ViPresentEvent::Interval(sample) => {
+                                writer.record_frametime(sample).map(|_| ())
+                            }
+                        };
+                        if let Err(err) = res {
+                            writer.record_deferred_error(err);
+                        }
                     }
                 }
             }
@@ -5131,6 +5306,7 @@ fn run_guest_image(
             return Err(err);
         }
     };
+    let live_input_summary = live_input.clone();
 
     let exec_result = execute_run_guest_backend(
         GuestBackendExecParams {
@@ -5180,7 +5356,7 @@ fn run_guest_image(
         },
     )?;
     let exit_code = stop_reason_exit_code(report.stop_reason);
-    let text = if args.json {
+    let mut text = if args.json {
         format_run_report_json(
             resolved,
             sd_display,
@@ -5199,6 +5375,14 @@ fn run_guest_image(
             romfs_diag.as_ref(),
         )
     };
+    if !args.json
+        && args.log.frame_tcp.is_some()
+        && let Some(input_arc) = live_input_summary.as_ref()
+        && let Ok(hub) = input_arc.lock()
+    {
+        let diag = hub.frame_stream_diagnostics();
+        text.push_str(&format_frame_stream_summary_line(&diag));
+    }
     Ok(RunCommandOutput { text, exit_code })
 }
 
@@ -12452,19 +12636,21 @@ mod tests {
         let started = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(5))
             .unwrap_or_else(std::time::Instant::now);
-        super::install_vi_present_hook(
-            &vi,
-            &gpu_diag_arc,
-            &super::SingleCpuRuntimeOptions {
-                vk_validation: false,
-                failed_shader_dump_dir: None,
-                control: None,
-                session_log: Some(std::sync::Arc::clone(&writer)),
-                selection: sel,
-                run_started: started,
-                live_input: None,
-            },
-        );
+        let nvdrv_arc = std::sync::Arc::new(std::sync::Mutex::new(
+            viberden_hos::services::nvdrv::NvDrvState::new(),
+        ));
+        let host_arc =
+            std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let opts_log = super::SingleCpuRuntimeOptions {
+            vk_validation: false,
+            failed_shader_dump_dir: None,
+            control: None,
+            session_log: Some(std::sync::Arc::clone(&writer)),
+            selection: sel,
+            run_started: started,
+            live_input: None,
+        };
+        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log);
         let binder_id = {
             let mut g = vi.lock().unwrap();
             let d = g.open_display("Default").unwrap();
@@ -12487,23 +12673,20 @@ mod tests {
         let queue_one_frame =
             |vi: &std::sync::Arc<std::sync::Mutex<viberden_hos::services::vi::ViState>>| {
                 let mut g = vi.lock().unwrap();
-                let mut dq_in = Vec::new();
-                dq_in.extend_from_slice(&0_u32.to_le_bytes());
-                dq_in.extend_from_slice(&1280_u32.to_le_bytes());
-                dq_in.extend_from_slice(&720_u32.to_le_bytes());
-                dq_in.extend_from_slice(&1_u32.to_le_bytes());
-                dq_in.extend_from_slice(&0_u32.to_le_bytes());
+                let dq_in: Vec<u8> = [0_u32, 1280, 720, 1, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
                 let (dq_reply, _) = g
                     .transact_binder(binder_id, 3, &make_binder_parcel(&dq_in))
                     .unwrap();
                 let slot = i32::from_le_bytes(dq_reply[16..20].try_into().unwrap());
                 let _ = g.transact_binder(binder_id, 1, &make_binder_parcel(&slot.to_le_bytes()));
                 let q_sz = viberden_hos::services::vi::QUEUE_BUFFER_INPUT_SIZE;
-                let mut qb = Vec::new();
+                let mut qb = Vec::with_capacity(12 + q_sz);
                 qb.extend_from_slice(&slot.to_le_bytes());
                 qb.extend_from_slice(&u32::try_from(q_sz).unwrap().to_le_bytes());
-                qb.extend_from_slice(&0_u32.to_le_bytes());
-                qb.extend_from_slice(&vec![0u8; q_sz]);
+                qb.resize(12 + q_sz, 0);
                 let _ = g.transact_binder(binder_id, 7, &make_binder_parcel(&qb));
             };
         {
@@ -12556,9 +12739,10 @@ mod tests {
             &opts_ctrl.live_control().unwrap(),
             &live
         ));
-        super::install_vi_present_hook(&vi, &gpu_diag_arc, &opts_ctrl);
+        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_ctrl);
         queue_one_frame(&vi);
         assert_eq!(live.frames_presented.load(Ordering::Relaxed), 3);
+        teardown_host_memory(&host_arc).unwrap();
     }
 
     #[test]
@@ -13299,6 +13483,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             use std::io::Read as _;
             let (mut sock, _) = listener.accept().unwrap();
@@ -13316,6 +13501,7 @@ mod tests {
             sock.write_all(&vrkb).unwrap();
             let mut vrfr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE + 4];
             sock.read_exact(&mut vrfr).unwrap();
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
             vrfr
         });
 
@@ -13326,10 +13512,7 @@ mod tests {
         };
         let mut hub = super::LiveInputHub::open(&log_args).unwrap().unwrap();
         assert!(hub.xinput.is_none());
-        hub.send_present_frame(7, 1234, 5, 2);
-        let vrfr = srv.join().unwrap();
-        assert_eq!(&vrfr[0..4], b"VRFR");
-        assert_eq!(u64::from_le_bytes(vrfr[12..20].try_into().unwrap()), 7);
+        hub.send_present_frame(1, 1, &[0x11, 0x22, 0x33, 0xFF], 7, 1234, 5, 2);
 
         let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
         let hid_paddr = viberden_types::GuestPAddr::new(0x10_0000);
@@ -13350,6 +13533,14 @@ mod tests {
         }
         assert!(hub.last_npad.is_some());
         assert!(hub.last_keyboard.is_some());
+        let _ = done_tx.send(());
+        let vrfr = srv.join().unwrap();
+        assert_eq!(&vrfr[0..4], b"VRFR");
+        assert_eq!(u64::from_le_bytes(vrfr[12..20].try_into().unwrap()), 7);
+        assert_eq!(
+            &vrfr[crate::frame_stream::VRFR_HEADER_SIZE..crate::frame_stream::VRFR_HEADER_SIZE + 4],
+            &[0x11, 0x22, 0x33, 0xFF]
+        );
 
         let mut readback = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
         host.read_physical_bytes(hid_paddr, &mut readback).unwrap();
@@ -13380,6 +13571,8 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
@@ -13387,6 +13580,8 @@ mod tests {
             vrin[4..12].copy_from_slice(&viberden_hos::npad_button::B.to_le_bytes());
             sock.write_all(&vrin).unwrap();
             sock.flush().unwrap();
+            let _ = sent_tx.send(());
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
         });
         let log_args = crate::args::RunLogArgs {
             gamepad: Some(crate::gamepad::GamepadSelection::Off),
@@ -13396,7 +13591,9 @@ mod tests {
         let hub = std::sync::Arc::new(std::sync::Mutex::new(
             super::LiveInputHub::open(&log_args).unwrap().unwrap(),
         ));
-        srv.join().unwrap();
+        sent_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));
 
         let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
@@ -13441,5 +13638,458 @@ mod tests {
                 ..viberden_hos::HidInputSample::default()
             })
         );
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "unit test IPC helper")]
+    fn test_send_nv_cmif(
+        host: &super::CliHostMemory,
+        booted: &mut super::BootedProcess,
+        nv_obj: viberden_types::KernelObjectHandle,
+        scratch_va: u64,
+        cmd_id: u32,
+        copy_handles: &[u32],
+        raw_in: &[u8],
+        a_bytes: &[u8],
+        b_len: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use viberden_hos::ipc::IpcBridge;
+
+        let a_va = scratch_va;
+        let b_va = scratch_va + 0x400;
+        let mut hle = host.open_producer_view(WriterId::HleService(0)).unwrap();
+        if !a_bytes.is_empty() {
+            hle.write_bytes(GuestVAddr::new(a_va), WriterId::HleService(0), a_bytes)
+                .unwrap();
+        }
+        let mut words = vec![0_u32, 0_u32];
+        let has_hd = !copy_handles.is_empty();
+        if has_hd {
+            let copy_n = u32::try_from(copy_handles.len()).unwrap();
+            words.push(copy_n << 1);
+            words.extend_from_slice(copy_handles);
+        }
+        let mut a_cnt = 0_u8;
+        let mut b_cnt = 0_u8;
+        if !a_bytes.is_empty() {
+            let d = BufferDescriptorABW {
+                address: a_va,
+                size: u64::try_from(a_bytes.len()).unwrap(),
+                flags: 0,
+            };
+            words.extend_from_slice(&d.encode());
+            a_cnt = 1;
+        }
+        if b_len > 0 {
+            let d = BufferDescriptorABW {
+                address: b_va,
+                size: u64::try_from(b_len).unwrap(),
+                flags: 0,
+            };
+            words.extend_from_slice(&d.encode());
+            b_cnt = 1;
+        }
+        let raw_start = words.len();
+        let pad =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        for chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        words.extend(std::iter::repeat_n(
+            0,
+            CMIF_ALIGNMENT_WORDS.saturating_sub(pad),
+        ));
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: a_cnt,
+            num_buf_b: b_cnt,
+            num_buf_w: 0,
+            data_words: u16::try_from(words.len() - raw_start).unwrap(),
+            c_descriptor_flags: viberden_hos::ipc::wire::BufferCFlags::Disabled,
+            enable_handle_descriptor: has_hd,
+        };
+        let [w0, w1] = hdr.encode();
+        words[0] = w0;
+        words[1] = w1;
+        let mut frame = [0_u8; IPC_BUFFER_SIZE];
+        for (i, w) in words.iter().enumerate() {
+            frame[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        hle.write_bytes(booted.tls_va, WriterId::HleService(0), &frame)
+            .unwrap();
+        let rc = booted.ipc.execute_sync_request(
+            &mut booted.kernel,
+            booted.main_thread,
+            booted.tls_va,
+            nv_obj,
+            &mut hle,
+        );
+        assert_eq!(rc, viberden_hos::result::ResultCode::SUCCESS);
+        let mut resp_buf = [0_u8; IPC_BUFFER_SIZE];
+        hle.read_bytes(booted.tls_va, &mut resp_buf).unwrap();
+        let mut out_b = vec![0_u8; b_len];
+        if b_len > 0 {
+            hle.read_bytes(GuestVAddr::new(b_va), &mut out_b).unwrap();
+        }
+        (resp_buf[32..64].to_vec(), out_b)
+    }
+
+    fn test_prealloc_and_queue_4x2(
+        vi: &std::sync::Arc<std::sync::Mutex<viberden_hos::services::vi::ViState>>,
+        binder_id: i32,
+        fmt: u32,
+        handle_id: u32,
+        transform: u32,
+    ) {
+        use viberden_hos::services::vi::{
+            NV_GRAPHIC_BUFFER_SIZE, OutputParcel, PARCEL_HEADER_SIZE, QUEUE_BUFFER_INPUT_SIZE,
+        };
+
+        let make_parcel = |body: &[u8]| -> Vec<u8> {
+            let token = "android.gui.IGraphicBufferProducer";
+            let mut p = OutputParcel::new();
+            p.write_u32(0x100);
+            p.write_u32(u32::try_from(token.len()).unwrap());
+            let mut utf16 = Vec::with_capacity((token.len() + 1) * 2);
+            for ch in token.encode_utf16() {
+                utf16.extend_from_slice(&ch.to_le_bytes());
+            }
+            utf16.extend_from_slice(&0_u16.to_le_bytes());
+            p.write_bytes_aligned(&utf16);
+            p.write_bytes_aligned(body);
+            p.serialize()
+        };
+        let mut gbuf = vec![0_u8; NV_GRAPHIC_BUFFER_SIZE];
+        gbuf[0x04..0x08].copy_from_slice(&4_u32.to_le_bytes());
+        gbuf[0x08..0x0C].copy_from_slice(&2_u32.to_le_bytes());
+        gbuf[0x0C..0x10].copy_from_slice(&4_u32.to_le_bytes());
+        gbuf[0x10..0x14].copy_from_slice(&fmt.to_le_bytes());
+        gbuf[0x2C..0x30].copy_from_slice(&handle_id.to_le_bytes());
+        let mut pa_body = Vec::new();
+        pa_body.extend_from_slice(&0_i32.to_le_bytes());
+        pa_body.extend_from_slice(&1_u32.to_le_bytes());
+        pa_body.extend_from_slice(&u32::try_from(gbuf.len()).unwrap().to_le_bytes());
+        pa_body.extend_from_slice(&0_u32.to_le_bytes());
+        pa_body.extend_from_slice(&gbuf);
+        let mut g = vi.lock().unwrap();
+        let _ = g.transact_binder(binder_id, 14, &make_parcel(&pa_body));
+        let dq_in: Vec<u8> = [0_u32, 4, 2, fmt, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let (dq_reply, _) = g
+            .transact_binder(binder_id, 3, &make_parcel(&dq_in))
+            .unwrap();
+        let dq_slot = i32::from_le_bytes(
+            dq_reply[PARCEL_HEADER_SIZE..PARCEL_HEADER_SIZE + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let _ = g.transact_binder(binder_id, 1, &make_parcel(&dq_slot.to_le_bytes()));
+        let mut q_input = [0_u8; QUEUE_BUFFER_INPUT_SIZE];
+        q_input[0x20..0x24].copy_from_slice(&transform.to_le_bytes());
+        let mut qb = Vec::new();
+        qb.extend_from_slice(&dq_slot.to_le_bytes());
+        qb.extend_from_slice(
+            &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        qb.extend_from_slice(&0_u32.to_le_bytes());
+        qb.extend_from_slice(&q_input);
+        let _ = g.transact_binder(binder_id, 7, &make_parcel(&qb));
+    }
+
+    fn test_setup_swizzled_nvmap_surfaces(
+        host: &super::CliHostMemory,
+        booted: &mut super::BootedProcess,
+        publisher: &mut super::HostMappingPublisher<'_>,
+        linear1: &[u8],
+        linear2: &[u8],
+    ) -> (u32, u32) {
+        use viberden_gpu_core::maxwell::{
+            BlockLinearSubrect, BlockLinearSurfaceDesc, swizzle_subrect,
+        };
+        use viberden_hos::ipc::IpcBridge;
+
+        let map_base = booted.kernel.page_table().alias_region().start.get();
+        let surface_one_va = GuestVAddr::new(map_base);
+        let surface_two_va = GuestVAddr::new(map_base + 0x1_0000);
+        let scratch_va = map_base + 0x2_0000;
+        super::map_fresh_region(
+            &mut booted.kernel,
+            publisher,
+            surface_one_va,
+            ByteLen::new(0x2_1000),
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+            None,
+        )
+        .unwrap();
+
+        let rect_4x2 = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes: 16,
+                height: 2,
+                depth: 1,
+                block_height_log2: crate::frame_stream::SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: 16,
+            num_lines: 2,
+            pitch_linear: 16,
+            reverse_linear_rows: false,
+        };
+        let tiled_size = usize::try_from(
+            viberden_gpu_core::maxwell::block_linear_footprint_bytes(
+                16,
+                2,
+                1,
+                crate::frame_stream::SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+                0,
+            )
+            .unwrap()
+            .get(),
+        )
+        .unwrap();
+        let mut tiled1 = vec![0_u8; tiled_size];
+        let mut tiled2 = vec![0_u8; tiled_size];
+        swizzle_subrect(&mut tiled1, linear1, rect_4x2).unwrap();
+        swizzle_subrect(&mut tiled2, linear2, rect_4x2).unwrap();
+        {
+            let mut hle = host.open_producer_view(WriterId::HleService(0)).unwrap();
+            hle.write_bytes(surface_one_va, WriterId::HleService(0), &tiled1)
+                .unwrap();
+            hle.write_bytes(surface_two_va, WriterId::HleService(0), &tiled2)
+                .unwrap();
+        }
+
+        let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+        booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+        let ev_obj = booted.kernel.create_event_object(false).unwrap();
+        let ev_gh = booted.kernel.insert_ipc_handle(ev_obj).unwrap().raw();
+        let _ = test_send_nv_cmif(
+            host,
+            booted,
+            nv_obj,
+            scratch_va,
+            3, // Initialize
+            &[ev_gh, ev_gh],
+            &0x1000_u32.to_le_bytes(),
+            &[],
+            0,
+        );
+        let (open_raw, _) = test_send_nv_cmif(
+            host,
+            booted,
+            nv_obj,
+            scratch_va,
+            0,
+            &[],
+            &[],
+            b"/dev/nvmap",
+            0,
+        );
+        let nvmap_fd = i32::from_le_bytes(open_raw[0..4].try_into().unwrap());
+        let alloc_nvmap = |booted: &mut super::BootedProcess, va: u64| -> u32 {
+            let mut create_in = [0_u8; 8];
+            create_in[0..4].copy_from_slice(&0x1_0000_u32.to_le_bytes());
+            let mut raw = [0_u8; 8];
+            raw[0..4].copy_from_slice(&nvmap_fd.to_le_bytes());
+            raw[4..8].copy_from_slice(&0xC008_0101_u32.to_le_bytes());
+            let (_, c_out) = test_send_nv_cmif(
+                host,
+                booted,
+                nv_obj,
+                scratch_va,
+                1,
+                &[],
+                &raw,
+                &create_in,
+                8,
+            );
+            let handle_id = u32::from_le_bytes(c_out[4..8].try_into().unwrap());
+            let mut alloc_in = [0_u8; 32];
+            alloc_in[0..4].copy_from_slice(&handle_id.to_le_bytes());
+            alloc_in[12..16].copy_from_slice(&0x1000_u32.to_le_bytes());
+            alloc_in[24..32].copy_from_slice(&va.to_le_bytes());
+            raw[4..8].copy_from_slice(&0xC020_0104_u32.to_le_bytes());
+            let _ = test_send_nv_cmif(
+                host,
+                booted,
+                nv_obj,
+                scratch_va,
+                1,
+                &[],
+                &raw,
+                &alloc_in,
+                32,
+            );
+            handle_id
+        };
+        let handle1 = alloc_nvmap(booted, surface_one_va.get());
+        let handle2 = alloc_nvmap(booted, surface_two_va.get());
+        (handle1, handle2)
+    }
+
+    #[test]
+    fn install_vi_present_hook_streams_real_unswizzled_bgra_and_flipv_frames_over_tcp() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x7B; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let mut publisher = super::HostMappingPublisher::new(host.as_ref());
+        let mut booted = super::boot_guest_image(
+            &GuestImage::Nro(&ret_nro),
+            Platform::Switch1,
+            DramLayout::Gb4,
+            super::DEFAULT_CLI_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+
+        let mut linear1_bgra = Vec::with_capacity(32);
+        let mut expected1_rgba = Vec::with_capacity(32);
+        for y in 0_u8..2 {
+            for x in 0_u8..4 {
+                let (r, g, b, a) = (x * 40 + 10, y * 100 + 20, x * 20 + 5, 0xFF);
+                linear1_bgra.extend_from_slice(&[b, g, r, a]);
+                expected1_rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let mut linear2_rgba = Vec::with_capacity(32);
+        for y in 0_u8..2 {
+            for x in 0_u8..4 {
+                linear2_rgba.extend_from_slice(&[y * 120 + 3, x * 50 + 7, 0xCC, 0xEE]);
+            }
+        }
+        let mut expected2_flipv = Vec::with_capacity(32);
+        expected2_flipv.extend_from_slice(&linear2_rgba[16..32]);
+        expected2_flipv.extend_from_slice(&linear2_rgba[0..16]);
+
+        let (handle1, handle2) = test_setup_swizzled_nvmap_surfaces(
+            host.as_ref(),
+            &mut booted,
+            &mut publisher,
+            &linear1_bgra,
+            &linear2_rgba,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rx_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                let mut hdr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
+                sock.read_exact(&mut hdr).unwrap();
+                let w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let fidx = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+                let mut px = vec![0_u8; (w as usize) * (h as usize) * 4];
+                sock.read_exact(&mut px).unwrap();
+                frames.push((w, h, fidx, px));
+            }
+            frames
+        });
+
+        let log_args = crate::args::RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Off),
+            frame_tcp: Some(addr),
+            ..crate::args::RunLogArgs::default()
+        };
+        let hub = std::sync::Arc::new(std::sync::Mutex::new(
+            super::LiveInputHub::open(&log_args).unwrap().unwrap(),
+        ));
+        let gpu_diag_arc = std::sync::Arc::new(std::sync::Mutex::new(
+            super::CliGpuExecDiagnostics::new(false),
+        ));
+        super::install_vi_present_hook(
+            &booted.vi_state,
+            &booted.nvdrv_state,
+            &host,
+            &gpu_diag_arc,
+            &super::SingleCpuRuntimeOptions {
+                vk_validation: false,
+                failed_shader_dump_dir: None,
+                control: None,
+                session_log: None,
+                selection: viberden_policy::LogSelection::off(),
+                run_started: std::time::Instant::now(),
+                live_input: Some(std::sync::Arc::clone(&hub)),
+            },
+        );
+
+        let binder_id = {
+            let mut g = booted.vi_state.lock().unwrap();
+            let d = g.open_display("Default").unwrap();
+            g.create_stray_layer(d).unwrap().1
+        };
+        test_prealloc_and_queue_4x2(
+            &booted.vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_BGRA8888,
+            handle1,
+            0,
+        );
+        test_prealloc_and_queue_4x2(
+            &booted.vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            handle2,
+            crate::frame_stream::TRANSFORM_FLIP_V,
+        );
+        // Unknown nvmap handle: must NOT send a 1x1 black placeholder, increments frame_decode_errors.
+        test_prealloc_and_queue_4x2(
+            &booted.vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            0x9999,
+            0,
+        );
+
+        let frames = rx_thread.join().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], (4, 2, 1, expected1_rgba));
+        assert_eq!(frames[1], (4, 2, 2, expected2_flipv));
+
+        let diag = hub.lock().unwrap().frame_stream_diagnostics();
+        assert_eq!(diag.frames_sent, 2);
+        assert_eq!(diag.frame_decode_errors, 1);
+        assert_eq!(diag.frames_dropped, 0);
+        assert_eq!(diag.send_errors, 0);
+        assert_eq!(
+            super::format_frame_stream_summary_line(&diag),
+            "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
+        );
+        teardown_host_memory(&host).unwrap();
     }
 }

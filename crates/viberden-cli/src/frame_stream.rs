@@ -10,10 +10,13 @@
 //!   `magic[4] = b"VRKB"`, `modifier: u64`, `keys: [u64; 4]`.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
-use viberden_hos::{HidInputSample, HidKeyboardSample};
+use viberden_gpu_core::maxwell::{
+    BlockLinearSubrect, BlockLinearSurfaceDesc, block_linear_footprint_bytes, unswizzle_subrect,
+};
+use viberden_hos::{HidInputSample, HidKeyboardSample, PresentedFrameInfo};
 
 /// Byte size of an outbound `VRFR` frame header (`36` bytes).
 pub(crate) const VRFR_HEADER_SIZE: usize = 36;
@@ -21,6 +24,30 @@ pub(crate) const VRFR_HEADER_SIZE: usize = 36;
 pub(crate) const VRIN_PACKET_SIZE: usize = 28;
 /// Byte size of an inbound `VRKB` keyboard packet (`44` bytes).
 pub(crate) const VRKB_PACKET_SIZE: usize = 44;
+
+/// Tegra X1 block-linear log2 block height used by Switch VI display layers (`16` GOBs = `128` rows).
+pub(crate) const SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2: u8 = 4;
+/// Maximum accepted presented framebuffer width in pixels (`3840`).
+pub(crate) const MAX_FRAME_WIDTH: u32 = 3840;
+/// Maximum accepted presented framebuffer height in pixels (`2160`).
+pub(crate) const MAX_FRAME_HEIGHT: u32 = 2160;
+/// Maximum accepted tiled framebuffer byte size (`32 MiB`).
+pub(crate) const MAX_TILED_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Bounded wall-clock budget for a single non-blocking `VRFR` frame write (`25 ms`).
+pub(crate) const FRAME_WRITE_BUDGET: Duration = Duration::from_millis(25);
+
+/// Android/HOS pixel format: `RGBA_8888` (`1`).
+pub(crate) const PIXEL_FORMAT_RGBA8888: u32 = 1;
+/// Android/HOS pixel format: `RGBX_8888` (`2`).
+pub(crate) const PIXEL_FORMAT_RGBX8888: u32 = 2;
+/// Android/HOS pixel format: `BGRA_8888` (`5`).
+pub(crate) const PIXEL_FORMAT_BGRA8888: u32 = 5;
+
+/// Android `BufferTransformFlags`: horizontal flip (`0x01`).
+pub(crate) const TRANSFORM_FLIP_H: u32 = 0x01;
+/// Android `BufferTransformFlags`: vertical flip (`0x02`).
+pub(crate) const TRANSFORM_FLIP_V: u32 = 0x02;
+const TRANSFORM_SUPPORTED_MASK: u32 = TRANSFORM_FLIP_H | TRANSFORM_FLIP_V;
 
 const MAX_INBOUND_RING_BYTES: usize = 4096;
 
@@ -40,6 +67,204 @@ pub(crate) struct FrameStreamHeader {
 pub(crate) enum InboundInputPacket {
     Npad(HidInputSample),
     Keyboard(HidKeyboardSample),
+}
+
+/// Outcome of a bounded non-blocking `VRFR` frame write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameSendOutcome {
+    /// Complete header and RGBA payload were written to the socket.
+    Sent,
+    /// Socket stayed backpressured (`WouldBlock`) before writing any byte; frame dropped cleanly.
+    DroppedBackpressure,
+}
+
+#[must_use]
+const fn effective_pixel_format(info: PresentedFrameInfo) -> Option<u32> {
+    let raw = if info.external_format != 0 {
+        info.external_format
+    } else {
+        info.format
+    };
+    match raw {
+        PIXEL_FORMAT_RGBA8888 | PIXEL_FORMAT_RGBX8888 | PIXEL_FORMAT_BGRA8888 => Some(raw),
+        _ => None,
+    }
+}
+
+#[must_use]
+fn validate_crop_rect(width: u32, height: u32, crop: [i32; 4]) -> Option<(usize, usize, u32, u32)> {
+    if crop == [0, 0, 0, 0] {
+        return Some((0, 0, width, height));
+    }
+    let [left, top, right, bottom] = crop;
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
+    if left < 0
+        || top < 0
+        || right <= left
+        || bottom <= top
+        || right > width_i32
+        || bottom > height_i32
+    {
+        return None;
+    }
+    let crop_x = usize::try_from(left).ok()?;
+    let crop_y = usize::try_from(top).ok()?;
+    let out_w = u32::try_from(right.checked_sub(left)?).ok()?;
+    let out_h = u32::try_from(bottom.checked_sub(top)?).ok()?;
+    Some((crop_x, crop_y, out_w, out_h))
+}
+
+/// Validates [`PresentedFrameInfo`] bounds/format/transform/crop and computes the Tegra X1
+/// block-linear tiled framebuffer footprint in bytes. Returns `None` (fail closed) on any invalid
+/// or unsupported descriptor.
+#[must_use]
+pub(crate) fn presented_frame_tiled_size(info: PresentedFrameInfo) -> Option<usize> {
+    if info.width == 0
+        || info.width > MAX_FRAME_WIDTH
+        || info.height == 0
+        || info.height > MAX_FRAME_HEIGHT
+        || info.stride < info.width
+    {
+        return None;
+    }
+    let _ = effective_pixel_format(info)?;
+    if (info.transform & !TRANSFORM_SUPPORTED_MASK) != 0 {
+        return None;
+    }
+    let _ = validate_crop_rect(info.width, info.height, info.crop)?;
+    let stride_bytes = info.stride.checked_mul(4)?;
+    let footprint = block_linear_footprint_bytes(
+        stride_bytes,
+        info.height,
+        1,
+        SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+        0,
+    )
+    .ok()?;
+    let tiled_size = usize::try_from(footprint.get()).ok()?;
+    (tiled_size > 0 && tiled_size <= MAX_TILED_FRAME_BYTES).then_some(tiled_size)
+}
+
+/// Normalizes a tightly-packed linear `width x height` 32-bpp framebuffer into RGBA8888 while
+/// applying `crop`, `FlipH` (`0x01`), `FlipV` (`0x02`), and channel conversion.
+/// Returns `None` (fail closed) on unsupported formats, transforms, or out-of-bounds geometry.
+#[must_use]
+pub(crate) fn normalize_linear_to_rgba8(
+    linear: &[u8],
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    transform: u32,
+    crop: [i32; 4],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0
+        || width > MAX_FRAME_WIDTH
+        || height == 0
+        || height > MAX_FRAME_HEIGHT
+        || (transform & !TRANSFORM_SUPPORTED_MASK) != 0
+    {
+        return None;
+    }
+    if !matches!(
+        pixel_format,
+        PIXEL_FORMAT_RGBA8888 | PIXEL_FORMAT_RGBX8888 | PIXEL_FORMAT_BGRA8888
+    ) {
+        return None;
+    }
+    let width_usize = usize::try_from(width).ok()?;
+    let height_usize = usize::try_from(height).ok()?;
+    let expected_in = width_usize.checked_mul(height_usize)?.checked_mul(4)?;
+    if linear.len() < expected_in {
+        return None;
+    }
+    let (crop_x, crop_y, out_w, out_h) = validate_crop_rect(width, height, crop)?;
+    let out_width = usize::try_from(out_w).ok()?;
+    let out_height = usize::try_from(out_h).ok()?;
+    let out_len = out_width.checked_mul(out_height)?.checked_mul(4)?;
+    let mut out = vec![0_u8; out_len];
+
+    let flip_h = (transform & TRANSFORM_FLIP_H) != 0;
+    let flip_v = (transform & TRANSFORM_FLIP_V) != 0;
+    for dst_y in 0..out_height {
+        let rel_y = if flip_v {
+            out_height.checked_sub(1)?.checked_sub(dst_y)?
+        } else {
+            dst_y
+        };
+        let src_y = crop_y.checked_add(rel_y)?;
+        let src_row_base = src_y.checked_mul(width_usize)?;
+        let dst_row_base = dst_y.checked_mul(out_width)?;
+        for dst_x in 0..out_width {
+            let rel_x = if flip_h {
+                out_width.checked_sub(1)?.checked_sub(dst_x)?
+            } else {
+                dst_x
+            };
+            let src_x = crop_x.checked_add(rel_x)?;
+            let src_off = src_row_base.checked_add(src_x)?.checked_mul(4)?;
+            let dst_off = dst_row_base.checked_add(dst_x)?.checked_mul(4)?;
+            let src_bytes: [u8; 4] = linear
+                .get(src_off..src_off.checked_add(4)?)?
+                .try_into()
+                .ok()?;
+            let dst_bytes = out.get_mut(dst_off..dst_off.checked_add(4)?)?;
+            let [b0, b1, b2, b3] = src_bytes;
+            let converted = match pixel_format {
+                PIXEL_FORMAT_RGBA8888 => [b0, b1, b2, b3],
+                PIXEL_FORMAT_RGBX8888 => [b0, b1, b2, 0xFF],
+                PIXEL_FORMAT_BGRA8888 => [b2, b1, b0, b3],
+                _ => return None,
+            };
+            dst_bytes.copy_from_slice(&converted);
+        }
+    }
+    Some((out_w, out_h, out))
+}
+
+/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) and
+/// normalizes it to tightly-packed RGBA8888 with crop and `FlipH`/`FlipV` applied.
+#[must_use]
+pub(crate) fn decode_presented_rgba8(
+    info: PresentedFrameInfo,
+    tiled_bytes: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let tiled_size = presented_frame_tiled_size(info)?;
+    if tiled_bytes.len() < tiled_size {
+        return None;
+    }
+    let pixel_format = effective_pixel_format(info)?;
+    let width_bytes = info.width.checked_mul(4)?;
+    let stride_bytes = info.stride.checked_mul(4)?;
+    let linear_len = usize::try_from(width_bytes)
+        .ok()?
+        .checked_mul(usize::try_from(info.height).ok()?)?;
+    let mut linear = vec![0_u8; linear_len];
+    let rect = BlockLinearSubrect {
+        surface: BlockLinearSurfaceDesc {
+            width_bytes: stride_bytes,
+            height: info.height,
+            depth: 1,
+            block_height_log2: SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+            block_depth_log2: 0,
+        },
+        origin_x_bytes: 0,
+        origin_y: 0,
+        origin_z: 0,
+        extent_x_bytes: width_bytes,
+        num_lines: info.height,
+        pitch_linear: width_bytes,
+        reverse_linear_rows: false,
+    };
+    unswizzle_subrect(&mut linear, tiled_bytes.get(..tiled_size)?, rect).ok()?;
+    normalize_linear_to_rgba8(
+        &linear,
+        info.width,
+        info.height,
+        pixel_format,
+        info.transform,
+        info.crop,
+    )
 }
 
 /// Validates that `raw` parses as a loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`).
@@ -106,6 +331,12 @@ pub(crate) struct FrameStreamClient {
     rx_buf: Vec<u8>,
     latest_npad: Option<HidInputSample>,
     latest_keyboard: Option<HidKeyboardSample>,
+    disconnected: bool,
+    disconnect_events: u64,
+    disconnect_reason: Option<String>,
+    frames_sent: u64,
+    frames_dropped: u64,
+    send_errors: u64,
 }
 
 impl FrameStreamClient {
@@ -125,15 +356,40 @@ impl FrameStreamClient {
             rx_buf: Vec::with_capacity(256),
             latest_npad: None,
             latest_keyboard: None,
+            disconnected: false,
+            disconnect_events: 0,
+            disconnect_reason: None,
+            frames_sent: 0,
+            frames_dropped: 0,
+            send_errors: 0,
         })
     }
 
-    /// Sends a `VRFR` header + RGBA payload (temporarily blocking for reliable full-frame write).
+    fn mark_disconnected(&mut self, reason: impl Into<String>) {
+        if !self.disconnected {
+            self.disconnected = true;
+            self.disconnect_events = self.disconnect_events.saturating_add(1);
+            self.disconnect_reason = Some(reason.into());
+        }
+        self.latest_npad = None;
+        self.latest_keyboard = None;
+        self.rx_buf.clear();
+    }
+
+    /// Sends a `VRFR` header + RGBA payload using strictly non-blocking writes bounded by
+    /// [`FRAME_WRITE_BUDGET`]. Drops the frame cleanly if the peer is backpressured before any
+    /// byte is written; disconnects if a partial write times out or a transport error occurs.
     pub(crate) fn send_frame(
         &mut self,
         hdr: FrameStreamHeader,
         rgba: &[u8],
-    ) -> Result<(), io::Error> {
+    ) -> Result<FrameSendOutcome, io::Error> {
+        if self.disconnected {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "frame-tcp disconnected",
+            ));
+        }
         let expected = usize::try_from(hdr.width)
             .ok()
             .and_then(|w| w.checked_mul(usize::try_from(hdr.height).ok()?))
@@ -146,13 +402,56 @@ impl FrameStreamClient {
             ));
         }
         let header_bytes = encode_vrfr_header(hdr);
-        let _ = self.stream.set_nonblocking(false);
-        let res = self
-            .stream
-            .write_all(&header_bytes)
-            .and_then(|()| self.stream.write_all(rgba));
-        let _ = self.stream.set_nonblocking(true);
-        res
+        let total_len = header_bytes.len().saturating_add(rgba.len());
+        let started = Instant::now();
+        let mut total_written = 0_usize;
+        while total_written < total_len {
+            let slice = if total_written < header_bytes.len() {
+                header_bytes.get(total_written..).unwrap_or(&[])
+            } else {
+                let off = total_written.saturating_sub(header_bytes.len());
+                rgba.get(off..).unwrap_or(&[])
+            };
+            match self.stream.write(slice) {
+                Ok(0) => {
+                    let _ = self.stream.shutdown(Shutdown::Both);
+                    self.mark_disconnected("peer closed during VRFR write");
+                    self.send_errors = self.send_errors.saturating_add(1);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VRFR write returned 0 bytes",
+                    ));
+                }
+                Ok(n) => {
+                    total_written = total_written.saturating_add(n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if started.elapsed() >= FRAME_WRITE_BUDGET {
+                        if total_written == 0 {
+                            self.frames_dropped = self.frames_dropped.saturating_add(1);
+                            return Ok(FrameSendOutcome::DroppedBackpressure);
+                        }
+                        let _ = self.stream.shutdown(Shutdown::Both);
+                        self.mark_disconnected("VRFR partial frame write timed out");
+                        self.send_errors = self.send_errors.saturating_add(1);
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "VRFR partial frame write exceeded budget",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => {
+                    let _ = self.stream.shutdown(Shutdown::Both);
+                    self.mark_disconnected(format!("VRFR write error: {err}"));
+                    self.send_errors = self.send_errors.saturating_add(1);
+                    return Err(err);
+                }
+            }
+        }
+        self.frames_sent = self.frames_sent.saturating_add(1);
+        Ok(FrameSendOutcome::Sent)
     }
 
     fn append_rx_bytes(&mut self, chunk: &[u8]) {
@@ -163,10 +462,22 @@ impl FrameStreamClient {
 
     /// Drains any available `VRIN` / `VRKB` packets without blocking and returns decoded updates.
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
+        if self.disconnected {
+            return Vec::new();
+        }
         let mut tmp = [0_u8; 512];
         loop {
             match self.stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    self.mark_disconnected("peer closed connection (EOF)");
+                    return Vec::new();
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    self.mark_disconnected(format!("poll_inputs read error: {err}"));
+                    return Vec::new();
+                }
                 Ok(n) => {
                     if let Some(chunk) = tmp.get(..n) {
                         self.append_rx_bytes(chunk);
@@ -213,6 +524,42 @@ impl FrameStreamClient {
     #[must_use]
     pub(crate) const fn latest_keyboard(&self) -> Option<HidKeyboardSample> {
         self.latest_keyboard
+    }
+
+    /// Returns `true` if the TCP stream has been marked disconnected.
+    #[must_use]
+    pub(crate) const fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// Returns the number of disconnect transitions recorded (`0` or `1`).
+    #[must_use]
+    pub(crate) const fn disconnect_events(&self) -> u64 {
+        self.disconnect_events
+    }
+
+    /// Returns the recorded disconnect reason, if disconnected.
+    #[must_use]
+    pub(crate) fn disconnect_reason(&self) -> Option<&str> {
+        self.disconnect_reason.as_deref()
+    }
+
+    /// Returns the number of complete `VRFR` frames sent.
+    #[must_use]
+    pub(crate) const fn frames_sent(&self) -> u64 {
+        self.frames_sent
+    }
+
+    /// Returns the number of `VRFR` frames dropped due to pre-write backpressure.
+    #[must_use]
+    pub(crate) const fn frames_dropped(&self) -> u64 {
+        self.frames_dropped
+    }
+
+    /// Returns the number of `VRFR` send errors (partial-write timeout or transport error).
+    #[must_use]
+    pub(crate) const fn send_errors(&self) -> u64 {
+        self.send_errors
     }
 }
 
@@ -327,8 +674,9 @@ mod tests {
             sock.write_all(&combined).unwrap();
             step_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-            // Phase 3: standalone exact-length VRKB (44 B).
+            // Phase 3: standalone exact-length VRKB (44 B); keep socket open until client polls it.
             sock.write_all(&vrkb2).unwrap();
+            let _ = step_rx.recv_timeout(Duration::from_secs(2));
             (hdr, px)
         });
 
@@ -395,6 +743,7 @@ mod tests {
                 keys: [0x40, 0, 0, 0],
             })
         );
+        let _ = step_tx.send(());
 
         // Deterministic ring-buffer cap boundary check (exact cap keeps prefix; +1 byte evicts).
         client.append_rx_bytes(b"VRIN");
@@ -408,5 +757,347 @@ mod tests {
         let (rx_hdr, rx_px) = server.join().unwrap();
         assert_eq!(rx_hdr, encode_vrfr_header(hdr));
         assert_eq!(rx_px, rgba);
+        assert_eq!(client.frames_sent(), 1);
+        assert_eq!(client.frames_dropped(), 0);
+        assert_eq!(client.send_errors(), 0);
+    }
+
+    #[test]
+    fn presented_frame_decoder_rejects_invalid_descriptors_fail_closed() {
+        let base_info = PresentedFrameInfo {
+            frame_number: 1,
+            width: 4,
+            height: 2,
+            stride: 4,
+            format: PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            buffer_handle: 1,
+            offset: 0,
+            transform: 0,
+            crop: [0, 0, 0, 0],
+        };
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                width: 0,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                width: MAX_FRAME_WIDTH + 1,
+                stride: MAX_FRAME_WIDTH + 1,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                height: 0,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                height: MAX_FRAME_HEIGHT + 1,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                stride: 3,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                format: 99,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                transform: 0x04,
+                ..base_info
+            })
+            .is_none()
+        );
+        assert!(
+            presented_frame_tiled_size(PresentedFrameInfo {
+                transform: 0x08,
+                ..base_info
+            })
+            .is_none()
+        );
+        for bad_crop in [
+            [-1, 0, 2, 2],
+            [0, -1, 2, 2],
+            [2, 0, 2, 2],
+            [0, 2, 2, 2],
+            [0, 0, 5, 2],
+            [0, 0, 4, 3],
+        ] {
+            assert!(
+                presented_frame_tiled_size(PresentedFrameInfo {
+                    crop: bad_crop,
+                    ..base_info
+                })
+                .is_none(),
+                "bad crop {bad_crop:?} must fail closed"
+            );
+        }
+        let linear = vec![0_u8; 32];
+        assert!(normalize_linear_to_rgba8(&linear[..31], 4, 2, 1, 0, [0; 4]).is_none());
+        assert!(normalize_linear_to_rgba8(&linear, 0, 2, 1, 0, [0; 4]).is_none());
+        assert!(normalize_linear_to_rgba8(&linear, 4, 0, 1, 0, [0; 4]).is_none());
+        assert!(normalize_linear_to_rgba8(&linear, 4, 2, 3, 0, [0; 4]).is_none());
+        assert!(normalize_linear_to_rgba8(&linear, 4, 2, 1, 0x04, [0; 4]).is_none());
+    }
+
+    #[test]
+    fn decode_presented_rgba8_handles_formats_transforms_crop_and_stride() {
+        use viberden_gpu_core::maxwell::swizzle_subrect;
+
+        let stride_info = PresentedFrameInfo {
+            frame_number: 1,
+            width: 4,
+            height: 2,
+            stride: 16,
+            format: PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            buffer_handle: 1,
+            offset: 0,
+            transform: 0,
+            crop: [0, 0, 0, 0],
+        };
+        let mut linear_4x2 = Vec::with_capacity(32);
+        for y in 0_u8..2 {
+            for x in 0_u8..4 {
+                linear_4x2.extend_from_slice(&[x * 10 + 1, y * 50 + 2, x * 30 + 3, 0x80]);
+            }
+        }
+        let tiled_size = presented_frame_tiled_size(stride_info).unwrap();
+        let mut tiled = vec![0xEE_u8; tiled_size];
+        let mut linear_strided = vec![0xDD_u8; 16 * 2 * 4];
+        for y in 0..2 {
+            linear_strided[y * 64..y * 64 + 16].copy_from_slice(&linear_4x2[y * 16..(y + 1) * 16]);
+        }
+        swizzle_subrect(
+            &mut tiled,
+            &linear_strided,
+            BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: 64,
+                    height: 2,
+                    depth: 1,
+                    block_height_log2: SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+                    block_depth_log2: 0,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: 64,
+                num_lines: 2,
+                pitch_linear: 64,
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+
+        // Truncated tiled buffer fails closed.
+        assert!(decode_presented_rgba8(stride_info, &tiled[..tiled_size - 1]).is_none());
+
+        // RGBA8888 identity.
+        let (w, h, rgba_out) = decode_presented_rgba8(stride_info, &tiled).unwrap();
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(rgba_out, linear_4x2);
+
+        // RGBX8888 forces alpha = 0xFF (and external_format overrides format when non-zero).
+        let rgbx_info = PresentedFrameInfo {
+            format: PIXEL_FORMAT_RGBA8888,
+            external_format: PIXEL_FORMAT_RGBX8888,
+            ..stride_info
+        };
+        let (_, _, opaque_out) = decode_presented_rgba8(rgbx_info, &tiled).unwrap();
+        assert_eq!(&opaque_out[0..4], &[1, 2, 3, 0xFF]);
+        assert_eq!(&opaque_out[4..8], &[11, 2, 33, 0xFF]);
+
+        // BGRA8888 swaps R and B channels.
+        let bgra_info = PresentedFrameInfo {
+            format: PIXEL_FORMAT_BGRA8888,
+            external_format: 0,
+            ..stride_info
+        };
+        let (_, _, bgra_out) = decode_presented_rgba8(bgra_info, &tiled).unwrap();
+        assert_eq!(&bgra_out[0..4], &[3, 2, 1, 0x80]);
+        assert_eq!(&bgra_out[16..20], &[3, 52, 1, 0x80]);
+
+        // FlipH reverses X in each row.
+        let horiz_flip_info = PresentedFrameInfo {
+            transform: TRANSFORM_FLIP_H,
+            ..stride_info
+        };
+        let (_, _, fh) = decode_presented_rgba8(horiz_flip_info, &tiled).unwrap();
+        assert_eq!(&fh[0..4], &[31, 2, 93, 0x80]); // (3, 0)
+        assert_eq!(&fh[12..16], &[1, 2, 3, 0x80]); // (0, 0)
+
+        // FlipV reverses Y rows.
+        let vert_flip_info = PresentedFrameInfo {
+            transform: TRANSFORM_FLIP_V,
+            ..stride_info
+        };
+        let (_, _, fv) = decode_presented_rgba8(vert_flip_info, &tiled).unwrap();
+        assert_eq!(&fv[0..4], &[1, 52, 3, 0x80]); // (0, 1)
+        assert_eq!(&fv[16..20], &[1, 2, 3, 0x80]); // (0, 0)
+
+        // Rotate180 = FlipH | FlipV with crop [1, 0, 3, 2] -> 2x2 subrect reversed in both axes.
+        let crop_rot180 = PresentedFrameInfo {
+            transform: TRANSFORM_FLIP_H | TRANSFORM_FLIP_V,
+            crop: [1, 0, 3, 2],
+            ..stride_info
+        };
+        let (cw, ch, cropped) = decode_presented_rgba8(crop_rot180, &tiled).unwrap();
+        assert_eq!((cw, ch), (2, 2));
+        // Cropped pixels before flip: row 0 = (1,0),(2,0); row 1 = (1,1),(2,1).
+        // After FlipH|FlipV: row 0 = (2,1),(1,1); row 1 = (2,0),(1,0).
+        assert_eq!(&cropped[0..4], &[21, 52, 63, 0x80]); // (2, 1)
+        assert_eq!(&cropped[4..8], &[11, 52, 33, 0x80]); // (1, 1)
+        assert_eq!(&cropped[8..12], &[21, 2, 63, 0x80]); // (2, 0)
+        assert_eq!(&cropped[12..16], &[11, 2, 33, 0x80]); // (1, 0)
+    }
+
+    #[test]
+    fn frame_stream_client_handles_eof_vs_wouldblock_and_unresponsive_peer_without_stalling() {
+        // Part 1: WouldBlock preserves latest_npad/latest_keyboard; EOF disconnects and clears both.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut vrin = [0_u8; VRIN_PACKET_SIZE];
+            vrin[0..4].copy_from_slice(b"VRIN");
+            vrin[4..12].copy_from_slice(&0x5_u64.to_le_bytes());
+            let mut vrkb = [0_u8; VRKB_PACKET_SIZE];
+            vrkb[0..4].copy_from_slice(b"VRKB");
+            vrkb[4..12].copy_from_slice(&0x7_u64.to_le_bytes());
+            sock.write_all(&vrin).unwrap();
+            sock.write_all(&vrkb).unwrap();
+            eof_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(sock);
+        });
+        let mut client = FrameStreamClient::connect(addr).unwrap();
+        for _ in 0..100 {
+            let _ = client.poll_inputs();
+            if client.latest_npad().is_some() && client.latest_keyboard().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.latest_npad().is_some());
+        assert!(client.latest_keyboard().is_some());
+        // Polling again hits WouldBlock: must stay connected and preserve active inputs.
+        assert_eq!(client.poll_inputs().len(), 0);
+        assert!(!client.is_disconnected());
+        assert_eq!(client.disconnect_events(), 0);
+        assert!(client.latest_npad().is_some());
+        assert!(client.latest_keyboard().is_some());
+
+        // Trigger peer EOF.
+        eof_tx.send(()).unwrap();
+        srv.join().unwrap();
+        for _ in 0..100 {
+            let _ = client.poll_inputs();
+            if client.is_disconnected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.is_disconnected());
+        assert_eq!(client.disconnect_events(), 1);
+        assert!(client.disconnect_reason().is_some());
+        assert!(client.latest_npad().is_none());
+        assert!(client.latest_keyboard().is_none());
+        // Once disconnected, send_frame fails closed immediately with BrokenPipe.
+        let dummy_hdr = FrameStreamHeader {
+            width: 1,
+            height: 1,
+            frame_index: 1,
+            steps: 0,
+            draws_3d: 0,
+            clears_3d: 0,
+        };
+        assert_eq!(
+            client
+                .send_frame(dummy_hdr, &[0, 0, 0, 255])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Part 2: Unresponsive peer (accepts and NEVER reads) must NOT stall send_frame.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stall_srv = thread::spawn(move || {
+            let (mut sock, _) = stall_listener.accept().unwrap();
+            let mut vrin = [0_u8; VRIN_PACKET_SIZE];
+            vrin[0..4].copy_from_slice(b"VRIN");
+            vrin[4..12].copy_from_slice(&0x9_u64.to_le_bytes());
+            let _ = sock.write_all(&vrin);
+            // Hold socket open without ever reading from it!
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(sock);
+        });
+        let mut stall_client = FrameStreamClient::connect(stall_addr).unwrap();
+        for _ in 0..100 {
+            let _ = stall_client.poll_inputs();
+            if stall_client.latest_npad().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stall_client.latest_npad().is_some());
+
+        let big_hdr = FrameStreamHeader {
+            width: 512,
+            height: 512,
+            frame_index: 1,
+            steps: 10,
+            draws_3d: 1,
+            clears_3d: 1,
+        };
+        let big_rgba = vec![0x42_u8; 512 * 512 * 4]; // 1 MiB per frame
+        let started = Instant::now();
+        let mut hit_backpressure_or_disconnect = false;
+        for idx in 1..=64_u64 {
+            let hdr = FrameStreamHeader {
+                frame_index: idx,
+                ..big_hdr
+            };
+            match stall_client.send_frame(hdr, &big_rgba) {
+                Ok(FrameSendOutcome::Sent) => {}
+                Ok(FrameSendOutcome::DroppedBackpressure) | Err(_) => {
+                    hit_backpressure_or_disconnect = true;
+                    break;
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-blocking send_frame stalled for {elapsed:?}"
+        );
+        assert!(hit_backpressure_or_disconnect);
+        assert!(stall_client.frames_dropped() > 0 || stall_client.send_errors() > 0);
+        if stall_client.is_disconnected() {
+            assert_eq!(stall_client.disconnect_events(), 1);
+            assert!(stall_client.latest_npad().is_none());
+        }
+        let _ = done_tx.send(());
+        stall_srv.join().unwrap();
     }
 }

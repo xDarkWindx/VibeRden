@@ -2278,6 +2278,13 @@ impl LiveInputHub {
         self.frame_client.is_some()
     }
 
+    const fn is_frame_stream_disconnected(&self) -> bool {
+        match self.frame_client.as_ref() {
+            Some(client) => client.is_disconnected(),
+            None => true,
+        }
+    }
+
     fn record_frame_decode_error(&mut self) {
         self.frame_decode_errors = self.frame_decode_errors.saturating_add(1);
     }
@@ -4958,25 +4965,31 @@ fn install_vi_present_hook(
                 diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
             let mut disconnect_warning: Option<String> = None;
             if stream_frames {
-                // Read & unswizzle guest framebuffer BEFORE locking `input_cb`!
-                let decoded = read_and_decode_presented_frame(host_cb.as_ref(), &nvdrv_cb, info);
-                if let Some(input_arc) = &input_cb
-                    && let Ok(mut hub) = input_arc.lock()
-                {
-                    if let Some((out_w, out_h, rgba)) = decoded {
-                        hub.send_present_frame(
-                            out_w,
-                            out_h,
-                            &rgba,
-                            info.frame_number,
-                            steps,
-                            total_draws,
-                            total_clears,
-                        );
-                    } else {
-                        hub.record_frame_decode_error();
+                let disconnected = input_cb
+                    .as_ref()
+                    .is_none_or(|arc| arc.lock().is_ok_and(|h| h.is_frame_stream_disconnected()));
+                if !disconnected {
+                    // Read & unswizzle guest framebuffer BEFORE locking `input_cb`!
+                    let decoded =
+                        read_and_decode_presented_frame(host_cb.as_ref(), &nvdrv_cb, info);
+                    if let Some(input_arc) = &input_cb
+                        && let Ok(mut hub) = input_arc.lock()
+                    {
+                        if let Some((out_w, out_h, rgba)) = decoded {
+                            hub.send_present_frame(
+                                out_w,
+                                out_h,
+                                &rgba,
+                                info.frame_number,
+                                steps,
+                                total_draws,
+                                total_clears,
+                            );
+                        } else {
+                            hub.record_frame_decode_error();
+                        }
+                        disconnect_warning = hub.take_unlogged_disconnect_reason();
                     }
-                    disconnect_warning = hub.take_unlogged_disconnect_reason();
                 }
             }
             if let Some(log_arc) = &log_cb {
@@ -14083,6 +14096,38 @@ mod tests {
         );
     }
 
+    fn assert_disconnect_skips_decode(
+        hub: &std::sync::Arc<std::sync::Mutex<super::LiveInputHub>>,
+        vi_state: &std::sync::Arc<std::sync::Mutex<viberden_hos::services::vi::ViState>>,
+        binder_id: i32,
+        expected_decode_errors: u64,
+    ) {
+        for _ in 0..50 {
+            let mut g = hub.lock().unwrap();
+            let _ = g.frame_client.as_mut().unwrap().poll_inputs();
+            if g.is_frame_stream_disconnected() {
+                break;
+            }
+            drop(g);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(hub.lock().unwrap().is_frame_stream_disconnected());
+        test_prealloc_and_queue_4x2(
+            vi_state,
+            binder_id,
+            crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            0x9999,
+            0,
+        );
+        assert_eq!(
+            hub.lock()
+                .unwrap()
+                .frame_stream_diagnostics()
+                .frame_decode_errors,
+            expected_decode_errors
+        );
+    }
+
     #[test]
     fn install_vi_present_hook_streams_real_unswizzled_bgra_and_flipv_frames_over_tcp() {
         use std::io::Read as _;
@@ -14232,6 +14277,7 @@ mod tests {
             super::format_frame_stream_summary_line(&diag),
             "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
         );
+        assert_disconnect_skips_decode(&hub, &booted.vi_state, binder_id, 1);
         teardown_host_memory(&host).unwrap();
     }
 

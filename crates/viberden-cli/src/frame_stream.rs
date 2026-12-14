@@ -50,6 +50,7 @@ pub(crate) const TRANSFORM_FLIP_V: u32 = 0x02;
 const TRANSFORM_SUPPORTED_MASK: u32 = TRANSFORM_FLIP_H | TRANSFORM_FLIP_V;
 
 const MAX_INBOUND_RING_BYTES: usize = 4096;
+const MAX_INBOUND_BYTES_PER_POLL: usize = MAX_INBOUND_RING_BYTES;
 
 /// Outbound `VRFR` frame metadata header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,22 +377,28 @@ fn write_frame_nonblocking<W: Write>(
 
 fn drain_rx_nonblocking<R: Read>(
     reader: &mut R,
+    max_bytes: usize,
     mut on_bytes: impl FnMut(&[u8]),
 ) -> Option<String> {
     let mut tmp = [0_u8; 512];
-    loop {
-        match reader.read(&mut tmp) {
+    let mut total_read = 0_usize;
+    while total_read < max_bytes {
+        let cap = max_bytes.saturating_sub(total_read).min(tmp.len());
+        let buf = tmp.get_mut(..cap)?;
+        match reader.read(buf) {
             Ok(0) => return Some(String::from("peer closed connection (EOF)")),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return None,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Some(format!("poll_inputs read error: {err}")),
             Ok(n) => {
+                total_read = total_read.saturating_add(n);
                 if let Some(chunk) = tmp.get(..n) {
                     on_bytes(chunk);
                 }
             }
         }
     }
+    None
 }
 
 /// Non-blocking loopback TCP client for streaming `VRFR` frames and receiving `VRIN`/`VRKB`.
@@ -498,26 +505,30 @@ impl FrameStreamClient {
         self.record_send_result(res)
     }
 
-    fn append_rx_bytes(&mut self, chunk: &[u8]) {
-        self.rx_buf.extend_from_slice(chunk);
-        let drop_n = self.rx_buf.len().saturating_sub(MAX_INBOUND_RING_BYTES);
-        self.rx_buf.drain(..drop_n);
+    fn append_rx_bytes_to(rx_buf: &mut Vec<u8>, chunk: &[u8]) {
+        rx_buf.extend_from_slice(chunk);
+        let drop_n = rx_buf.len().saturating_sub(MAX_INBOUND_RING_BYTES);
+        rx_buf.drain(..drop_n);
     }
 
-    /// Drains any available `VRIN` / `VRKB` packets without blocking and returns decoded updates.
+    #[cfg(test)]
+    fn append_rx_bytes(&mut self, chunk: &[u8]) {
+        Self::append_rx_bytes_to(&mut self.rx_buf, chunk);
+    }
+
+    /// Drains any available `VRIN` / `VRKB` packets without blocking (bounded per poll by
+    /// [`MAX_INBOUND_BYTES_PER_POLL`]) and returns decoded updates.
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
         if self.disconnected {
             return Vec::new();
         }
-        let mut drained = Vec::new();
-        if let Some(reason) = drain_rx_nonblocking(&mut self.stream, |chunk| {
-            drained.extend_from_slice(chunk);
-        }) {
+        if let Some(reason) =
+            drain_rx_nonblocking(&mut self.stream, MAX_INBOUND_BYTES_PER_POLL, |chunk| {
+                Self::append_rx_bytes_to(&mut self.rx_buf, chunk);
+            })
+        {
             self.mark_disconnected(reason);
             return Vec::new();
-        }
-        if !drained.is_empty() {
-            self.append_rx_bytes(&drained);
         }
         let mut out = Vec::new();
         while self.rx_buf.len() >= 4 {
@@ -1323,7 +1334,9 @@ mod tests {
         };
         let mut got = Vec::new();
         assert_eq!(
-            drain_rx_nonblocking(&mut r_ok, |b| got.extend_from_slice(b)),
+            drain_rx_nonblocking(&mut r_ok, MAX_INBOUND_BYTES_PER_POLL, |b| {
+                got.extend_from_slice(b);
+            }),
             None
         );
         assert_eq!(got, b"VRIN");
@@ -1331,6 +1344,27 @@ mod tests {
         let mut r_err = ScriptedReader {
             steps: VecDeque::from([Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))]),
         };
-        assert!(drain_rx_nonblocking(&mut r_err, |_| {}).is_some());
+        assert!(drain_rx_nonblocking(&mut r_err, MAX_INBOUND_BYTES_PER_POLL, |_| {}).is_some());
+
+        // 6. Per-poll byte cap stops reading at exact `max_bytes` and keeps ring continuously bounded.
+        let mut r_flood = ScriptedReader {
+            steps: VecDeque::from([vec![0xAA_u8; 400], vec![0xBB_u8; 400], vec![0xCC_u8; 400]])
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        };
+        let mut ring = Vec::new();
+        let mut seen_bytes = 0_usize;
+        assert_eq!(
+            drain_rx_nonblocking(&mut r_flood, 600, |chunk| {
+                seen_bytes += chunk.len();
+                FrameStreamClient::append_rx_bytes_to(&mut ring, chunk);
+                assert!(ring.len() <= MAX_INBOUND_RING_BYTES);
+            }),
+            None
+        );
+        assert_eq!(seen_bytes, 600);
+        assert_eq!(ring.len(), 600);
+        assert_eq!(r_flood.steps.len(), 1);
     }
 }

@@ -128,6 +128,11 @@ pub const TIME_STATIC_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 300,
+        name: "CalculateMonotonicSystemClockBaseTimePoint",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 400,
         name: "GetClockSnapshot",
         status: ServiceCmdStatus::Implemented,
@@ -558,6 +563,30 @@ impl TimeStaticService {
         }
     }
 
+    fn handle_calc_monotonic_base_time_point(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        // SystemClockContext layout (0x20 bytes):
+        //   0x00..0x08: offset (i64)
+        //   0x08..0x10: steady_time_point.time_point (i64)
+        //   0x10..0x20: steady_time_point.source_id ([u8; 16])
+        let (Some(offset), Some(source_id)) =
+            (read_i64_le(req.raw_in, 0), req.raw_in.get(0x10..0x20))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let state = match self.clock.snapshot() {
+            Ok(s) => s,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        if source_id != state.clock_source_id.as_slice() {
+            return IpcResponse::err(ResultCode::TIME_CLOCK_MISMATCH);
+        }
+        // In Horizon `StaticService::CalculateMonotonicSystemClockBaseTimePoint`,
+        // `out = (context.offset + steady_tp) - (current_time_ns / 1e9)`. Since `SessionClock`
+        // uses a zero steady-clock internal offset (`steady_tp == elapsed_secs`), this reduces
+        // directly to `context.offset`.
+        IpcResponse::ok_raw(offset.to_le_bytes().to_vec())
+    }
+
     fn handle_get_clock_snapshot(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         let Some(&time_type) = req.raw_in.first() else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -758,6 +787,7 @@ impl ServiceHandler for TimeStaticService {
                 }
                 IpcResponse::ok()
             }
+            300 => self.handle_calc_monotonic_base_time_point(req),
             400 => self.handle_get_clock_snapshot(ctx, req),
             500 => Self::handle_calc_user_clock_diff(req),
             501 => Self::handle_calc_span_between(req),
@@ -3404,5 +3434,31 @@ mod tests {
         let rc2 = router.execute_sync_request(&mut kernel, caller, TLS_VA, sys_a, &mut mem);
         assert_eq!(rc2, ResultCode::KERNEL_INVALID_STATE);
         assert_eq!(services.clock().snapshot().expect("snapshot"), before);
+    }
+
+    #[test]
+    fn static_service_calc_monotonic_base_time_point_validates_source_id_and_offset() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let _services = crate::services::register_default_services(router.registry_mut())
+            .expect("register_default_services");
+        let (_gh, time_u) = open_direct_session(&mut kernel, &mut router, "time:u");
+        let mut mem = MockGuestMem::new();
+
+        // Matching clock_source_id returns context.offset.
+        let valid_ctx = encode_system_clock_context(1_735_689_600, 0, SESSION_CLOCK_SOURCE_ID);
+        let ok_req = build_cmif_req(false, &[], &[], &[], &[], &[], 300, &valid_ctx);
+        let ok_resp = send_cmif(&mut router, &mut kernel, caller, time_u, &mut mem, &ok_req);
+        assert_eq!(ok_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(ok_resp.raw_out[..8].try_into().expect("i64")),
+            1_735_689_600
+        );
+
+        // Mismatched clock_source_id fails closed with TIME_CLOCK_MISMATCH.
+        let bad_ctx = encode_system_clock_context(1_735_689_600, 0, [0xEE; 16]);
+        let bad_req = build_cmif_req(false, &[], &[], &[], &[], &[], 300, &bad_ctx);
+        let bad_resp = send_cmif(&mut router, &mut kernel, caller, time_u, &mut mem, &bad_req);
+        assert_eq!(bad_resp.result, ResultCode::TIME_CLOCK_MISMATCH);
     }
 }

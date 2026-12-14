@@ -36,6 +36,8 @@ pub const MIN_ALLOWED_VOLUME: f32 = 0.0;
 pub const MAX_ALLOWED_VOLUME: f32 = 1.0;
 /// Default main applet expected master volume (`0.25`, matching Horizon OS `IAudioController`).
 pub const DEFAULT_MAIN_APPLET_VOLUME: f32 = 0.25;
+/// Horizon OS `AppletMessage::FocusStateChanged` (`15`, `am_types.h`).
+pub const APPLET_MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
 /// Horizon OS `Set::PlatformRegion::Global` (`1`, `i32` wire value).
 pub const PLATFORM_REGION_GLOBAL: i32 = 1;
 /// Maximum byte capacity of a single `am::IStorage` created via `CreateStorage` (`16 MiB`).
@@ -112,6 +114,14 @@ pub struct AppletPowerFlags {
     pub auto_sleep_disabled: bool,
 }
 
+/// Lifecycle system-event tracking shared between `ICommonStateGetter` and `ISelfController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppletSystemEventState {
+    focus_state_changed_pending: bool,
+    handle: Option<KernelObjectHandle>,
+    holders: usize,
+}
+
 /// Per-session mutable applet state shared across `appletOE`/`appletAE` sub-interfaces.
 #[derive(Debug, Clone)]
 pub struct AppletState {
@@ -134,8 +144,12 @@ pub struct AppletState {
     pub foreground_rights_acquired: bool,
     /// Set to `true` by `IApplicationFunctions::NotifyRunning`.
     pub running_notified: bool,
+    /// Last termination result recorded by `IApplicationFunctions::SetTerminateResult` (cmd `22`).
+    pub terminate_result: u32,
     /// Pending applet messages returned by `ICommonStateGetter::ReceiveMessage`.
     pub message_queue: VecDeque<u32>,
+    /// Lifecycle system-event state (`ICommonStateGetter::GetEventHandle` / `ReceiveMessage`).
+    system_event: AppletSystemEventState,
     /// Power and VR mode flags (`vr_mode_enabled`, `auto_sleep_disabled`).
     pub power_flags: AppletPowerFlags,
     /// Idle-time detection extension (`0` = Disabled, `1` = Extended, `2` = `ExtendedUnsafe`).
@@ -206,14 +220,20 @@ impl AppletState {
                 restart_message_enabled: false,
             },
             focus_handling: FocusHandlingMode {
-                notify: false,
+                notify: true,
                 background: false,
                 suspend: false,
             },
             out_of_focus_suspending_enabled: false,
             foreground_rights_acquired: false,
             running_notified: false,
+            terminate_result: 0,
             message_queue: VecDeque::new(),
+            system_event: AppletSystemEventState {
+                focus_state_changed_pending: true,
+                handle: None,
+                holders: 0,
+            },
             power_flags: AppletPowerFlags {
                 vr_mode_enabled: false,
                 auto_sleep_disabled: false,
@@ -231,6 +251,24 @@ impl AppletState {
             notification_channel: Vec::new(),
             vi_state,
             apm_state,
+        }
+    }
+
+    /// Returns `true` when the applet system event should be signaled
+    /// (`LifecycleManager::ShouldSignalSystemEvent`).
+    #[must_use]
+    pub fn should_signal_system_event(&self) -> bool {
+        !self.message_queue.is_empty()
+            || (self.focus_handling.notify && self.system_event.focus_state_changed_pending)
+    }
+
+    fn sync_system_event(&self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.system_event.handle {
+            if self.should_signal_system_event() {
+                let _ = ctx.signal_event(ev);
+            } else {
+                let _ = ctx.clear_event(ev);
+            }
         }
     }
 
@@ -549,6 +587,11 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 21,
         name: "GetDesiredLanguage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22,
+        name: "SetTerminateResult",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -978,12 +1021,54 @@ impl ServiceHandler for CommonStateGetter {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => Self::get_or_create_event(&mut self.event_handle, ctx),
+            0 => {
+                let obj_h = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    if let Some(existing) = self.event_handle {
+                        existing
+                    } else if let Some(shared) = guard.system_event.handle {
+                        guard.system_event.holders = guard.system_event.holders.saturating_add(1);
+                        self.event_handle = Some(shared);
+                        shared
+                    } else {
+                        let initial_signal = guard.should_signal_system_event();
+                        match ctx.create_owned_event(initial_signal) {
+                            Ok(h) => {
+                                guard.system_event.handle = Some(h);
+                                guard.system_event.holders =
+                                    guard.system_event.holders.saturating_add(1);
+                                self.event_handle = Some(h);
+                                h
+                            }
+                            Err(rc) => return IpcResponse::err(rc),
+                        }
+                    }
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(obj_h)],
+                    always_move_handles: false,
+                }
+            }
             1 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                match guard.message_queue.pop_front() {
+                let popped = if guard.focus_handling.notify
+                    && guard.system_event.focus_state_changed_pending
+                {
+                    guard.system_event.focus_state_changed_pending = false;
+                    Some(APPLET_MESSAGE_FOCUS_STATE_CHANGED)
+                } else {
+                    guard.message_queue.pop_front()
+                };
+                guard.sync_system_event(ctx);
+                match popped {
                     Some(msg) => IpcResponse::ok_raw(msg.to_le_bytes().to_vec()),
                     None => IpcResponse::err(ResultCode::AM_NO_MESSAGES),
                 }
@@ -1043,7 +1128,20 @@ impl ServiceHandler for CommonStateGetter {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(obj_h) = self.event_handle.take() {
-            let _ = ctx.release_service_ref(obj_h);
+            let release = if let Ok(mut guard) = self.state.lock() {
+                guard.system_event.holders = guard.system_event.holders.saturating_sub(1);
+                if guard.system_event.holders == 0 {
+                    guard.system_event.handle = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if release {
+                let _ = ctx.release_service_ref(obj_h);
+            }
         }
         if let Some(obj_h) = self.resolution_change_event.take() {
             let _ = ctx.release_service_ref(obj_h);
@@ -1347,6 +1445,7 @@ impl ServiceHandler for SelfController {
                     background: background != 0,
                     suspend: suspend != 0,
                 };
+                guard.sync_system_event(ctx);
                 IpcResponse::ok()
             }
             14 => {
@@ -1592,6 +1691,16 @@ impl ServiceHandler for ApplicationFunctions {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 IpcResponse::ok_raw(guard.desired_language.to_le_bytes().to_vec())
+            }
+            22 => {
+                let Some(rc_raw) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.terminate_result = rc_raw;
+                IpcResponse::ok()
             }
             40 => {
                 let Ok(mut guard) = self.state.lock() else {
@@ -2335,7 +2444,8 @@ mod tests {
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
 
-        // 8. ICommonStateGetter::GetEventHandle (0) -> persistent owned KEvent (signaled=false).
+        // 8. ICommonStateGetter::GetEventHandle (0) -> persistent owned KEvent (signaled=true due
+        //    to initial FocusStateChanged message).
         let ev_req = build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 0, &[]);
         let ev1 = send_domain(&mut router, &mut kernel, caller, oe_sess, &mut mem, &ev_req);
         assert_eq!(ev1.result, ResultCode::SUCCESS);
@@ -2347,7 +2457,7 @@ mod tests {
         };
         assert!(matches!(
             kernel.objects().get(ev_obj1).expect("obj"),
-            KObject::Event(ev) if !ev.signaled
+            KObject::Event(ev) if ev.signaled
         ));
 
         // Closing guest copy does NOT destroy KEvent; redelivery returns same object.
@@ -2501,6 +2611,24 @@ mod tests {
             i32::from_le_bytes(perf.raw_out[..4].try_into().expect("i32")),
             AppletPerformanceMode::Normal as i32
         );
+        // First ReceiveMessage (1) pops initial FocusStateChanged (15) and clears the system event.
+        let first_msg = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 1, &[]),
+        );
+        assert_eq!(first_msg.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(first_msg.raw_out[..4].try_into().expect("u32")),
+            APPLET_MESSAGE_FOCUS_STATE_CHANGED
+        );
+        assert!(matches!(
+            kernel.objects().get(ev_obj1).expect("obj"),
+            KObject::Event(ev) if !ev.signaled
+        ));
         assert_eq!(
             send_domain(
                 &mut router,
@@ -2513,6 +2641,27 @@ mod tests {
             .result,
             ResultCode::AM_NO_MESSAGES
         );
+        // SetTerminateResult (22) persists termination result cleanly.
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    af_id,
+                    22,
+                    &0x0000_029A_u32.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(state.lock().expect("lock").terminate_result, 0x0000_029A);
 
         // 14. ISelfController cmds 11 & 12 persist notification flags.
         assert_eq!(

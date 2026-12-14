@@ -1,6 +1,7 @@
 //! Non-blocking `viberden-cli` runner thread and `viberden-gui.cfg` persistence.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -154,7 +155,7 @@ impl CliRunner {
         }
     }
 
-    /// Launches `viberden-cli run <target>` with the active [`GuiSettings`].
+    /// Launches `viberden-cli run ...` with the active [`GuiSettings`].
     pub(crate) fn launch(&mut self, title: String, target: &Path, settings: &GuiSettings) {
         self.stop();
         self.log_lines.clear();
@@ -166,21 +167,9 @@ impl CliRunner {
         };
 
         let cli_bin = locate_cli_binary();
+        let args = build_cli_run_args(target, settings);
         let mut cmd = Command::new(&cli_bin);
-        cmd.arg("run")
-            .arg(target)
-            .arg("--cpu")
-            .arg(settings.cpu_backend.as_str())
-            .arg("--platform")
-            .arg(match settings.platform {
-                Platform::Switch1 => "switch1",
-                Platform::Switch2 => "switch2",
-            });
-        if let Some(ref sd) = settings.sd_dir
-            && !sd.trim().is_empty()
-        {
-            cmd.arg("--sd-dir").arg(sd);
-        }
+        cmd.args(&args);
         if settings.memory_layout != MemoryLayoutMode::Auto {
             cmd.env(
                 ENV_POLICY_VAR,
@@ -189,10 +178,14 @@ impl CliRunner {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+        let args_display: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         self.push_line(format!(
-            "[VibeRden] Executando {} ({})",
-            target.display(),
-            cli_bin.display()
+            "[VibeRden] Executando {} {}",
+            cli_bin.display(),
+            args_display.join(" ")
         ));
 
         let (tx, rx) = mpsc::channel();
@@ -272,6 +265,52 @@ impl CliRunner {
     }
 }
 
+/// Builds the `viberden-cli run ...` argument list for `.nro`, `ExeFS`, or game-root folders.
+#[must_use]
+pub(crate) fn build_cli_run_args(target: &Path, settings: &GuiSettings) -> Vec<OsString> {
+    let mut args = vec![OsString::from("run")];
+    if target.is_dir() {
+        let nested_exefs = target.join("exefs");
+        if nested_exefs.is_dir() {
+            args.push(OsString::from("--exefs-dir"));
+            args.push(nested_exefs.into_os_string());
+            let nested_romfs = target.join("romfs");
+            if nested_romfs.is_dir() {
+                args.push(OsString::from("--romfs-dir"));
+                args.push(nested_romfs.into_os_string());
+            }
+        } else {
+            args.push(OsString::from("--exefs-dir"));
+            args.push(target.as_os_str().to_os_string());
+            if let Some(sibling_romfs) = target
+                .parent()
+                .map(|p| p.join("romfs"))
+                .filter(|p| p.is_dir())
+            {
+                args.push(OsString::from("--romfs-dir"));
+                args.push(sibling_romfs.into_os_string());
+            }
+        }
+    } else {
+        args.push(target.as_os_str().to_os_string());
+    }
+
+    args.push(OsString::from("--cpu"));
+    args.push(OsString::from(settings.cpu_backend.as_str()));
+    args.push(OsString::from("--platform"));
+    args.push(OsString::from(match settings.platform {
+        Platform::Switch1 => "switch1",
+        Platform::Switch2 => "switch2",
+    }));
+    if let Some(ref sd) = settings.sd_dir
+        && !sd.trim().is_empty()
+    {
+        args.push(OsString::from("--sd-dir"));
+        args.push(OsString::from(sd));
+    }
+    args
+}
+
 /// Locates sibling `viberden-cli.exe` next to `viberden-gui.exe`.
 #[must_use]
 pub(crate) fn locate_cli_binary() -> PathBuf {
@@ -332,4 +371,128 @@ pub(crate) fn save_settings_to(path: &Path, settings: &GuiSettings) -> Result<()
     settings.validate().map_err(|e| e.to_string())?;
     fs::write(path, settings.to_kv_string())
         .map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viberden_theme::GuiCpuBackend;
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("viberden-gui-runner-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_cli_run_args_for_nro_file() {
+        let dir = make_test_dir("nro");
+        let nro = dir.join("demo.nro");
+        fs::write(&nro, b"NRO0").unwrap();
+        let settings = GuiSettings {
+            cpu_backend: GuiCpuBackend::Interp,
+            platform: Platform::Switch1,
+            sd_dir: Some(String::from("D:/SD")),
+            ..GuiSettings::default()
+        };
+
+        let args = build_cli_run_args(&nro, &settings);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("run"),
+                nro.into_os_string(),
+                OsString::from("--cpu"),
+                OsString::from("interp"),
+                OsString::from("--platform"),
+                OsString::from("switch1"),
+                OsString::from("--sd-dir"),
+                OsString::from("D:/SD"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cli_run_args_for_exefs_only() {
+        let dir = make_test_dir("exefs-only");
+        let exefs = dir.join("exefs");
+        fs::create_dir_all(&exefs).unwrap();
+        let settings = GuiSettings {
+            cpu_backend: GuiCpuBackend::Dynarmic,
+            platform: Platform::Switch2,
+            ..GuiSettings::default()
+        };
+
+        let args = build_cli_run_args(&exefs, &settings);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("run"),
+                OsString::from("--exefs-dir"),
+                exefs.into_os_string(),
+                OsString::from("--cpu"),
+                OsString::from("dynarmic"),
+                OsString::from("--platform"),
+                OsString::from("switch2"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cli_run_args_for_exefs_with_sibling_romfs() {
+        let dir = make_test_dir("exefs-sibling-romfs");
+        let exefs = dir.join("exefs");
+        let romfs = dir.join("romfs");
+        fs::create_dir_all(&exefs).unwrap();
+        fs::create_dir_all(&romfs).unwrap();
+        let settings = GuiSettings::default();
+
+        let args = build_cli_run_args(&exefs, &settings);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("run"),
+                OsString::from("--exefs-dir"),
+                exefs.into_os_string(),
+                OsString::from("--romfs-dir"),
+                romfs.into_os_string(),
+                OsString::from("--cpu"),
+                OsString::from("dynarmic"),
+                OsString::from("--platform"),
+                OsString::from("switch1"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_cli_run_args_for_game_root_with_nested_exefs_and_romfs() {
+        let dir = make_test_dir("game-root");
+        let exefs = dir.join("exefs");
+        let romfs = dir.join("romfs");
+        fs::create_dir_all(&exefs).unwrap();
+        fs::create_dir_all(&romfs).unwrap();
+        let settings = GuiSettings::default();
+
+        let args = build_cli_run_args(&dir, &settings);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("run"),
+                OsString::from("--exefs-dir"),
+                exefs.into_os_string(),
+                OsString::from("--romfs-dir"),
+                romfs.into_os_string(),
+                OsString::from("--cpu"),
+                OsString::from("dynarmic"),
+                OsString::from("--platform"),
+                OsString::from("switch1"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

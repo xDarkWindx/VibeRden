@@ -409,6 +409,13 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
         volume: f32,
         sample_count: u64,
     );
+
+    /// Returns `true` when this sink paces PCM buffer release in real time (e.g. a real Layer 2
+    /// WASAPI backend), or `false` when `IAudioOut` releases buffers immediately without real-time
+    /// PCM consumption pacing (the default for headless/observing sinks).
+    fn paces_buffer_release(&self) -> bool {
+        false
+    }
 }
 
 /// Shared per-session state for `audout:u`, `audren:u`, and `audctl`.
@@ -416,6 +423,7 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
 pub struct AudioState {
     audout_open_sessions: usize,
     audren_open_sessions: usize,
+    audout_instant_releases: u64,
     device_volumes: [f32; 3],
     active_channel_count: u32,
     ctl_volumes: [i32; AUDIO_CTL_TARGET_COUNT],
@@ -438,6 +446,7 @@ impl AudioState {
         Self {
             audout_open_sessions: 0,
             audren_open_sessions: 0,
+            audout_instant_releases: 0,
             device_volumes: [1.0; 3],
             active_channel_count: AUDIO_OUT_DEFAULT_CHANNELS,
             ctl_volumes: [AUDIO_CTL_VOLUME_MAX; AUDIO_CTL_TARGET_COUNT],
@@ -464,6 +473,13 @@ impl AudioState {
     #[must_use]
     pub const fn audren_open_sessions(&self) -> usize {
         self.audren_open_sessions
+    }
+
+    /// Returns the number of `IAudioOut` buffers released immediately without real-time PCM
+    /// consumption pacing.
+    #[must_use]
+    pub const fn audout_instant_releases(&self) -> u64 {
+        self.audout_instant_releases
     }
 }
 
@@ -973,6 +989,8 @@ impl AudioOut {
             .lock()
             .ok()
             .and_then(|guard| guard.pcm_sink.clone());
+        let paced = sink.as_ref().is_some_and(|s| s.paces_buffer_release());
+        let mut instant_count = 0_u64;
         while let Some(buf) = self.queued.pop_front() {
             if count_as_played {
                 self.played_samples = self.played_samples.saturating_add(buf.sample_count);
@@ -984,8 +1002,17 @@ impl AudioOut {
                         buf.sample_count,
                     );
                 }
+                if !paced {
+                    instant_count = instant_count.saturating_add(1);
+                }
             }
             self.released.push_back(buf.client_ptr);
+        }
+        if instant_count > 0
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.audout_instant_releases =
+                guard.audout_instant_releases.saturating_add(instant_count);
         }
         if let Some(ev) = self.buffer_event {
             let _ = ctx.signal_event(ev);
@@ -3180,5 +3207,171 @@ mod tests {
         assert_eq!(s3, s2);
         assert_eq!(s9.saturating_sub(s8), 0x4000);
         assert_eq!(s10, s9);
+    }
+
+    #[derive(Debug, Default)]
+    struct DefaultObservingSink {
+        submitted: Mutex<Vec<u64>>,
+    }
+
+    impl AudioPcmSink for DefaultObservingSink {
+        fn submit_pcm_metadata(
+            &self,
+            _sample_rate: u32,
+            _channel_count: u32,
+            _volume: f32,
+            sample_count: u64,
+        ) {
+            self.submitted.lock().unwrap().push(sample_count);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct PacedMockSink {
+        submitted: Mutex<Vec<u64>>,
+    }
+
+    impl AudioPcmSink for PacedMockSink {
+        fn submit_pcm_metadata(
+            &self,
+            _sample_rate: u32,
+            _channel_count: u32,
+            _volume: f32,
+            sample_count: u64,
+        ) {
+            self.submitted.lock().unwrap().push(sample_count);
+        }
+
+        fn paces_buffer_release(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn audout_counts_instant_releases_and_respects_pacing_sink_hook() {
+        let mut env = Env::new();
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 0);
+        let mgr = env.open("audout:u");
+        let mut open_raw = Vec::new();
+        open_raw.extend_from_slice(&48_000_u32.to_le_bytes());
+        open_raw.extend_from_slice(&2_u16.to_le_bytes());
+        open_raw.extend_from_slice(&0_u16.to_le_bytes());
+        let b_name = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: AUDIO_DEVICE_NAME_SIZE as u64,
+            flags: 0,
+        };
+        let open_resp = env.call_bufs(mgr, 1, &open_raw, &[], &[], &[b_name], &[]);
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        let out_sess = resolve_move_session(&env.kernel, open_resp.move_handles[0]);
+
+        let mut desc = vec![0_u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        desc[0x18..0x20].copy_from_slice(&480_u64.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &desc);
+        let a_desc = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: desc.len() as u64,
+            flags: 0,
+        };
+
+        // Append while Stopped queues without instant release.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x1111_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[],
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 0);
+
+        // Stop drains queued buffer with count_as_played = false -> NOT an instant release.
+        assert_eq!(env.call(out_sess, 2, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 0);
+
+        // Append while Stopped then Start -> drains queued buffer as 1 instant release.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x2222_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[],
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 0);
+        assert_eq!(env.call(out_sess, 1, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 1);
+
+        // Append while Started -> immediate release increments counter to 2.
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x3333_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[],
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 2);
+
+        // Default AudioPcmSink (paces_buffer_release() == false) still increments instant releases.
+        let non_pacing = Arc::new(DefaultObservingSink::default());
+        assert!(!non_pacing.paces_buffer_release());
+        env.state
+            .lock()
+            .unwrap()
+            .set_pcm_sink(Arc::clone(&non_pacing) as Arc<dyn AudioPcmSink>);
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x4444_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[],
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 3);
+        assert_eq!(non_pacing.submitted.lock().unwrap().as_slice(), &[120]);
+
+        // Paced sink (paces_buffer_release() == true) suppresses instant release increment while
+        // still receiving PCM metadata.
+        let pacing = Arc::new(PacedMockSink::default());
+        env.state
+            .lock()
+            .unwrap()
+            .set_pcm_sink(Arc::clone(&pacing) as Arc<dyn AudioPcmSink>);
+        assert_eq!(
+            env.call_bufs(
+                out_sess,
+                3,
+                &0x5555_u64.to_le_bytes(),
+                &[],
+                &[a_desc],
+                &[],
+                &[],
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.state.lock().unwrap().audout_instant_releases(), 3);
+        assert_eq!(pacing.submitted.lock().unwrap().as_slice(), &[120]);
     }
 }

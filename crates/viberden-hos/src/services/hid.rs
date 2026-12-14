@@ -939,6 +939,8 @@ struct HidNpadConfigInner {
     handheld_activation_mode: u64,
     active_devices_mask: u8,
     npad_deactivated: bool,
+    player1_disconnected: bool,
+    handheld_disconnected: bool,
 }
 
 impl Default for HidNpadConfigInner {
@@ -952,6 +954,8 @@ impl Default for HidNpadConfigInner {
             handheld_activation_mode: 0, // Dual
             active_devices_mask: 0,
             npad_deactivated: false,
+            player1_disconnected: false,
+            handheld_disconnected: false,
         }
     }
 }
@@ -1002,9 +1006,11 @@ impl HidSharedState {
             .get(..guard.supported_npad_id_count)
             .unwrap_or(&[]);
         let player1_fullkey_enabled = !guard.npad_deactivated
+            && !guard.player1_disconnected
             && (guard.supported_npad_style_set & 0x01) != 0
             && ids.contains(&0);
         let handheld_enabled = !guard.npad_deactivated
+            && !guard.handheld_disconnected
             && (guard.supported_npad_style_set & 0x02) != 0
             && ids.contains(&0x20);
         HidNpadPublicationConfig {
@@ -1164,16 +1170,13 @@ impl HidServer {
                 guard.npad_revision = 0;
                 guard.active_devices_mask |= 0x08;
                 guard.npad_deactivated = false;
+                guard.player1_disconnected = false;
+                guard.handheld_disconnected = false;
                 self.shared.bump_generation();
                 Some(IpcResponse::ok())
             }
-            122..=124 => {
-                guard.active_devices_mask |= 0x08;
-                guard.npad_deactivated = false;
-                self.shared.bump_generation();
-                Some(IpcResponse::ok())
-            }
-            104 | 107 => {
+            122..=124 => Some(IpcResponse::ok()),
+            104 => {
                 guard.active_devices_mask &= !0x08;
                 guard.npad_deactivated = true;
                 self.shared.bump_generation();
@@ -1225,8 +1228,37 @@ impl HidServer {
         guard.npad_revision = revision;
         guard.active_devices_mask |= 0x08;
         guard.npad_deactivated = false;
+        guard.player1_disconnected = false;
+        guard.handheld_disconnected = false;
         self.shared.bump_generation();
         Ok(())
+    }
+
+    fn handle_disconnect_npad(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !is_valid_npad_id_type(npad_id) {
+            return IpcResponse::err(HID_INVALID_NPAD_ID);
+        }
+        match npad_id {
+            0 => {
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.player1_disconnected = true;
+                self.shared.bump_generation();
+            }
+            0x20 => {
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.handheld_disconnected = true;
+                self.shared.bump_generation();
+            }
+            _ => {}
+        }
+        IpcResponse::ok()
     }
 
     fn handle_npad_config(
@@ -1272,6 +1304,7 @@ impl HidServer {
                 }
             }
             106 => self.handle_acquire_npad_style_update_event(ctx),
+            107 => self.handle_disconnect_npad(req),
             108 => {
                 let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -3615,17 +3648,19 @@ mod tests {
             (2, 0x0C, 4, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
         );
 
-        // 2. HidSharedState::generation starts at 0 and 122 activates from inactive state.
+        // 2. HidSharedState::generation starts at 0 and 122..=124 do not activate Npad (#220 D-W21D1-1).
         let mut srv = HidServer::new();
         let shared = srv.shared_state();
         assert_eq!(shared.generation(), 0);
         assert!(!srv.is_npad_active());
-        assert_eq!(
-            srv.handle_activation_cmd(122).unwrap().result,
-            ResultCode::SUCCESS
-        );
-        assert!(srv.is_npad_active());
-        assert_eq!(shared.generation(), 1);
+        for cmd in 122..=124_u32 {
+            assert_eq!(
+                srv.handle_activation_cmd(cmd).unwrap().result,
+                ResultCode::SUCCESS
+            );
+            assert!(!srv.is_npad_active());
+            assert_eq!(shared.generation(), 0);
+        }
 
         // 3. Style bitmask filtering independent of supported ID list (both 0 and 0x20 present).
         {
@@ -3640,5 +3675,301 @@ mod tests {
         }
         let cfg_hh = shared.publication_config();
         assert!(!cfg_hh.player1_fullkey_enabled && cfg_hh.handheld_enabled);
+    }
+
+    #[test]
+    fn hid_disconnect_npad_107_p2_noop_and_p1_reconnect_103() {
+        use crate::services::ServiceSet;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        let mut shm = encode_hid_shared_memory();
+        let mut applied_cfg = shared.publication_config();
+        let a_pressed = HidInputSample {
+            buttons: npad_button::A,
+            ..HidInputSample::default()
+        };
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            applied_cfg,
+            Some(a_pressed),
+            true
+        ));
+
+        // 1. 107(npad_id = 1) keeps Player 1 + Handheld connected and does NOT bump generation.
+        let gen0 = shared.generation();
+        let f107_p2 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_p2
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(shared.generation(), gen0);
+        let cfg_p2 = shared.publication_config();
+        assert!(cfg_p2.player1_fullkey_enabled && cfg_p2.handheld_enabled);
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+            (
+                1,
+                1,
+                12,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+
+        // 2. 107(npad_id = 0) disconnects ONLY Player 1; Handheld stays connected with A.
+        let f107_p1 = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_p1
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg_no_p1 = shared.publication_config();
+        assert!(!cfg_no_p1.player1_fullkey_enabled && cfg_no_p1.handheld_enabled);
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            cfg_no_p1,
+            Some(a_pressed),
+            true
+        ));
+        applied_cfg = cfg_no_p1;
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+            (0, 0, 0, 0, 0, false)
+        );
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
+            (
+                2,
+                0x0C,
+                4,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+
+        // 3. 103 reconnects previously 107-disconnected Player 1.
+        let f103 = build_cmif_req(true, &[], &[], &[], &[], &[], 103, &[0_u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f103).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_re103 = shared.publication_config();
+        assert!(cfg_re103.player1_fullkey_enabled && cfg_re103.handheld_enabled);
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            cfg_re103,
+            Some(a_pressed),
+            false
+        ));
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+            (
+                1,
+                1,
+                12,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn hid_disconnect_npad_107_handheld_and_reconnect_109() {
+        use crate::services::ServiceSet;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        let mut shm = encode_hid_shared_memory();
+        let mut applied_cfg = shared.publication_config();
+        let a_pressed = HidInputSample {
+            buttons: npad_button::A,
+            ..HidInputSample::default()
+        };
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            applied_cfg,
+            Some(a_pressed),
+            true
+        ));
+
+        // 1. 107(npad_id = 0x20) disconnects ONLY Handheld; Player 1 stays connected with A.
+        let f107_hh = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0x20_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_hh
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg_no_hh = shared.publication_config();
+        assert!(cfg_no_hh.player1_fullkey_enabled && !cfg_no_hh.handheld_enabled);
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            cfg_no_hh,
+            Some(a_pressed),
+            true
+        ));
+        applied_cfg = cfg_no_hh;
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+            (
+                1,
+                1,
+                12,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
+            (0, 0, 0, 0, 0, false)
+        );
+
+        // 2. 109 reconnects previously 107-disconnected Handheld.
+        let mut rev3 = [0_u8; 16];
+        rev3[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        let f109 = build_cmif_req(true, &[], &[], &[], &[], &[], 109, &rev3);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f109).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_re109 = shared.publication_config();
+        assert!(cfg_re109.player1_fullkey_enabled && cfg_re109.handheld_enabled);
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            applied_cfg,
+            cfg_re109,
+            Some(a_pressed),
+            false
+        ));
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
+            (
+                2,
+                0x0C,
+                4,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn hid_disconnect_npad_107_invalid_and_122_124_no_reactivate() {
+        use crate::services::ServiceSet;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_g, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        let applied_cfg = shared.publication_config();
+
+        // Invalid 107 (0x99) & short raw_in reject cleanly without bumping generation or mutating config.
+        let gen_before_err = shared.generation();
+        let f107_bad = build_cmif_req(true, &[], &[], &[], &[], &[], 107, &0x99_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_bad
+            )
+            .result,
+            HID_INVALID_NPAD_ID
+        );
+        let f107_short = build_unpadded_empty_cmif(107);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f107_short
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(shared.generation(), gen_before_err);
+        assert_eq!(shared.publication_config(), applied_cfg);
+
+        // 104 followed by 122/123/124 stays deactivated until 103/109.
+        let f104 = build_cmif_req(true, &[], &[], &[], &[], &[], 104, &[0_u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f104).result,
+            ResultCode::SUCCESS
+        );
+        let gen_after_104 = shared.generation();
+        for cmd in 122..=124_u32 {
+            let f_mode = build_cmif_req(true, &[], &[], &[], &[], &[], cmd, &[0_u8; 16]);
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    hid_sess,
+                    &mut mem,
+                    &f_mode
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(shared.generation(), gen_after_104);
+        let cfg_still_off = shared.publication_config();
+        assert!(!cfg_still_off.player1_fullkey_enabled && !cfg_still_off.handheld_enabled);
+        let f103 = build_cmif_req(true, &[], &[], &[], &[], &[], 103, &[0_u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f103).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_back_on = shared.publication_config();
+        assert!(cfg_back_on.player1_fullkey_enabled && cfg_back_on.handheld_enabled);
     }
 }

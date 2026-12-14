@@ -18,6 +18,7 @@
       check   run `cargo xtask check` (optional -Gpu, -WindowsOnly, -Mutants)
       build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
       replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
+      run     run `viberden-cli` with composable profiles (`viberden.profiles.psd1`) and external log capture
       gate    full Phase 0 Windows GPU validation (doctor + xtask check + release build + bilinear/nearest
               replays with validation & round-trip), generating a copy-pasteable report.txt
       runs    list recent run directories (or open the runs folder with -Open)
@@ -32,12 +33,13 @@
     .\tools\windows\viberden.ps1 gate -Gpu both
     .\tools\windows\viberden.ps1 replay -Filter nearest -Frames 3
     .\tools\windows\viberden.ps1 replay -Trace C:\traces\sample.vrtrace
+    .\tools\windows\viberden.ps1 run -Profile base,guestdbg -Game C:\games\demo.nro
     .\tools\windows\viberden.ps1 build -DebugBuild
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'replay', 'gate', 'runs')]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'replay', 'run', 'gate', 'runs')]
     [string]$Action = 'menu',
 
     [string]$Gpu = 'default',
@@ -52,6 +54,10 @@ param(
 
     [string]$Trace = '',
     [string]$Policy = '',
+    [string]$Profile = 'play',
+    [string]$Game = '',
+    [string]$SdDir = '',
+    [string]$DebugServer = '',
     [string]$CliExe = '',
     [string]$Branch = 'dev',
     [string]$OutDir = '',
@@ -701,6 +707,195 @@ function Invoke-ReplaySingle {
     }
 }
 
+function Resolve-RunProfiles {
+    param(
+        [string]$ProfileSpec,
+        [string]$ExtraPolicy = ''
+    )
+    $profilesPath = Join-Path $PSScriptRoot 'viberden.profiles.psd1'
+    if (-not (Test-Path -LiteralPath $profilesPath -PathType Leaf)) {
+        throw ("Profile definition file not found: {0}" -f $profilesPath)
+    }
+    $catalog = Import-PowerShellDataFile -LiteralPath $profilesPath
+    $validNames = @($catalog.Keys | Sort-Object)
+
+    $rawNames = @()
+    if ($ProfileSpec) {
+        $rawNames = @($ProfileSpec.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    }
+    if ($rawNames.Count -eq 0) {
+        throw ("-Profile cannot be empty. Valid profiles: {0}" -f ($validNames -join ', '))
+    }
+
+    $statsTokens = New-Object System.Collections.Generic.List[string]
+    $policyTokens = New-Object System.Collections.Generic.List[string]
+    $envOverrides = @{}
+
+    foreach ($name in $rawNames) {
+        if (-not $catalog.ContainsKey($name)) {
+            throw ("Unknown run profile '{0}'. Valid profiles: {1}" -f $name, ($validNames -join ', '))
+        }
+        $entry = $catalog[$name]
+        if ($entry.ContainsKey('StatsTokens')) {
+            foreach ($tok in @($entry['StatsTokens'])) {
+                if ($tok -and -not $statsTokens.Contains($tok)) {
+                    $statsTokens.Add([string]$tok)
+                }
+            }
+        }
+        if ($entry.ContainsKey('PolicyTokens')) {
+            foreach ($tok in @($entry['PolicyTokens'])) {
+                if ($tok -and -not $policyTokens.Contains($tok)) {
+                    $policyTokens.Add([string]$tok)
+                }
+            }
+        }
+        if ($entry.ContainsKey('Env')) {
+            foreach ($k in $entry['Env'].Keys) {
+                $envOverrides[[string]$k] = [string]$entry['Env'][$k]
+            }
+        }
+    }
+
+    if ($ExtraPolicy) {
+        foreach ($tok in @($ExtraPolicy.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })) {
+            if (-not $policyTokens.Contains($tok)) {
+                $policyTokens.Add($tok)
+            }
+        }
+    }
+
+    $hasOff = ($statsTokens.Contains('off') -or $statsTokens.Contains('0'))
+    $hasLevel = ($statsTokens.Contains('basic') -or $statsTokens.Contains('1') -or
+        $statsTokens.Contains('medium') -or $statsTokens.Contains('2') -or
+        $statsTokens.Contains('full') -or $statsTokens.Contains('3'))
+    if ($hasOff -and $hasLevel) {
+        throw ("Conflicting profiles '{0}': cannot combine 'play' (off) with a periodic stats level (base/medio/full)." -f $ProfileSpec)
+    }
+
+    return [PSCustomObject]@{
+        Names        = @($rawNames)
+        StatsSpec    = ($statsTokens -join ',')
+        StatsEnabled = $hasLevel
+        PolicySpec   = ($policyTokens -join ',')
+        EnvOverrides = $envOverrides
+    }
+}
+
+function Invoke-Run {
+    param(
+        [string]$RepoRoot,
+        [string]$ProfileSpec,
+        [string]$GpuSpec
+    )
+    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $Policy
+    $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
+    if ($targets.Count -ne 1) {
+        throw ("Action 'run' requires a single GPU target (got '{0}')." -f $GpuSpec)
+    }
+    $target = $targets[0]
+
+    $runDir = New-RunDir -Prefix 'run' -RepoRoot $RepoRoot
+    $activeMarker = Join-Path $runDir '.active'
+    $logPath = Join-Path $runDir 'viberden.log'
+    $csvPath = Join-Path $runDir 'viberden.frametimes.csv'
+    $infoPath = Join-Path $runDir 'viberden.info'
+
+    Write-Utf8NoBom -Path $activeMarker -Lines @("pid=$PID")
+    try {
+        $git = Get-GitState -RepoRoot $RepoRoot
+        $exePath = Resolve-CliExeForReplay -RepoRoot $RepoRoot -RunDir $runDir
+
+        Write-Section ("Run (profile={0}, gpu={1})" -f ($resolved.Names -join ','), $target.Label)
+
+        # Clear every inherited VIBERDEN_* variable before applying composed profiles.
+        $envMap = @{}
+        $procEnv = [System.Environment]::GetEnvironmentVariables('Process')
+        foreach ($entry in $procEnv.GetEnumerator()) {
+            $key = [string]$entry.Key
+            if ($key.StartsWith('VIBERDEN_', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $envMap[$key] = $null
+            }
+        }
+        if ($resolved.StatsSpec) {
+            $envMap['VIBERDEN_STATS'] = $resolved.StatsSpec
+        }
+        if ($resolved.PolicySpec) {
+            $envMap['VIBERDEN_POLICY'] = $resolved.PolicySpec
+        }
+        $envMap['VIBERDEN_FRAMETIMES_CSV'] = $csvPath
+        foreach ($k in $resolved.EnvOverrides.Keys) {
+            $envMap[$k] = $resolved.EnvOverrides[$k]
+        }
+        if ($null -ne $target.Pattern) {
+            $envMap['VK_LOADER_DRIVERS_SELECT'] = $target.Pattern
+        }
+
+        $cliArgs = New-Object System.Collections.Generic.List[string]
+        $cliArgs.Add('run')
+        if ($script:ResolvedGame) {
+            $cliArgs.Add('--game')
+            $cliArgs.Add($script:ResolvedGame)
+        }
+        if ($script:ResolvedSdDir) {
+            $cliArgs.Add('--sd-dir')
+            $cliArgs.Add($script:ResolvedSdDir)
+        }
+        if ($DebugServer) {
+            $cliArgs.Add('--debug-server')
+            $cliArgs.Add($DebugServer)
+        }
+        $cliArgs.Add('--frametimes-csv')
+        $cliArgs.Add($csvPath)
+
+        # Ensure the frametimes CSV file exists as a run artifact even if the run exits early.
+        if (-not (Test-Path -LiteralPath $csvPath -PathType Leaf)) {
+            Write-Utf8NoBom -Path $csvPath -Lines @('timestamp_s,frametime_ms')
+        }
+
+        $res = Invoke-WithScopedEnv -Overrides $envMap -Body {
+            Invoke-Captured -Exe $exePath -CmdArgs @($cliArgs) -WorkingDir $RepoRoot -LogFile $logPath
+        }
+
+        $infoLines = @(
+            ("Timestamp       : {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')),
+            ("Repo            : {0}" -f $RepoRoot),
+            ("Git             : branch={0} sha={1} dirty={2}" -f $git.Branch, $git.Sha, $git.Dirty),
+            ("Profile         : {0}" -f ($resolved.Names -join ',')),
+            ("VIBERDEN_STATS  : {0}" -f $resolved.StatsSpec),
+            ("VIBERDEN_POLICY : {0}" -f $resolved.PolicySpec),
+            ("GPU             : {0}" -f $target.Label),
+            ("Game            : {0}" -f $script:ResolvedGame),
+            ("SdDir           : {0}" -f $script:ResolvedSdDir),
+            ("DebugServer     : {0}" -f $DebugServer),
+            ("CliExe          : {0}" -f $exePath),
+            ("LogFile         : {0}" -f $logPath),
+            ("FrametimesCsv   : {0}" -f $csvPath),
+            ("ExitCode        : {0}" -f $res.ExitCode)
+        )
+        Write-Utf8NoBom -Path $infoPath -Lines $infoLines
+
+        if ($resolved.StatsEnabled) {
+            $perfScript = Join-Path $RepoRoot 'tools\perf-report\perf_report.py'
+            if ((Test-Path -LiteralPath $perfScript -PathType Leaf) -and (Test-CommandExists 'python')) {
+                $perfArgs = @($perfScript, '--summary', '--csv', $csvPath, $logPath)
+                [void](Invoke-Captured -Exe 'python' -CmdArgs $perfArgs -WorkingDir $RepoRoot)
+            } else {
+                Write-Warn 'Skipping perf_report.py --summary (python or script not found).'
+            }
+        }
+
+        if ($res.ExitCode -ne 0) {
+            throw ("Run failed (exit={0}). Artifacts: {1}" -f $res.ExitCode, $runDir)
+        }
+        Write-Ok ("Run completed. Artifacts: {0}" -f $runDir)
+    } finally {
+        if (Test-Path -LiteralPath $activeMarker -PathType Leaf) {
+            Remove-Item -LiteralPath $activeMarker -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Invoke-Gate {
     param(
         [string]$RepoRoot,
@@ -894,6 +1089,8 @@ function Show-Menu {
 $script:ResolvedOutDir = Resolve-UserPath -RawPath $OutDir
 $script:ResolvedTrace = Resolve-UserPath -RawPath $Trace
 $script:ResolvedCliExe = Resolve-UserPath -RawPath $CliExe
+$script:ResolvedGame = Resolve-UserPath -RawPath $Game
+$script:ResolvedSdDir = Resolve-UserPath -RawPath $SdDir
 
 $repoRoot = Get-RepoRoot
 try {
@@ -925,6 +1122,7 @@ try {
             }
             if ($failed) { throw ("Replay failed. Logs: {0}" -f $runDir) }
         }
+        'run'    { Invoke-Run -RepoRoot $repoRoot -ProfileSpec $Profile -GpuSpec $Gpu }
         'gate'   { Invoke-Gate -RepoRoot $repoRoot -GpuSpec $Gpu }
         'runs'   { Invoke-Runs -RepoRoot $repoRoot }
     }

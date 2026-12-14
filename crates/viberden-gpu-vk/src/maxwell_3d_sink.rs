@@ -11464,6 +11464,72 @@ mod tests {
         assert_eq!(report.warning_count, 0);
     }
 
+    fn assert_w18_point_coord_corners(fb: &[u8], w: u32, expect_tl_g: u8, expect_br_g: u8) {
+        let tl_off = (4u32.saturating_mul(w).saturating_add(4).saturating_mul(4)) as usize;
+        let br_off = (11u32.saturating_mul(w).saturating_add(11).saturating_mul(4)) as usize;
+        assert!(fb[tl_off].abs_diff(16) <= 1, "tl.r={}", fb[tl_off]);
+        assert!(
+            fb[tl_off.saturating_add(1)].abs_diff(expect_tl_g) <= 1,
+            "tl.g={} expected={expect_tl_g}",
+            fb[tl_off.saturating_add(1)]
+        );
+        assert!(fb[br_off].abs_diff(239) <= 1, "br.r={}", fb[br_off]);
+        assert!(
+            fb[br_off.saturating_add(1)].abs_diff(expect_br_g) <= 1,
+            "br.g={} expected={expect_br_g}",
+            fb[br_off.saturating_add(1)]
+        );
+    }
+
+    fn run_w18_point_bottom_and_bad_size_checks(
+        exec: &mut MaxwellChannelExecutor,
+        bus: &mut SparseBus,
+        sink: &mut VkMaxwell3dSink,
+        rt_va: u32,
+        cmd_va: u64,
+        dims: (u32, u32, u32),
+    ) {
+        let (w, h, pitch) = dims;
+        let fb_len = pitch.saturating_mul(h) as usize;
+        bus.write_bytes(u64::from(rt_va), &vec![0u8; fb_len]);
+        let mut bottom_pb = Vec::new();
+        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SPRITE, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SIZE, 8.0_f32.to_bits());
+        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_BEGIN, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
+        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_END, 0);
+        let bottom_va = cmd_va.saturating_add(0x3000);
+        bus.write_words(bottom_va, &bottom_pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(4),
+            &[make_gpfifo_entry(bottom_va, bottom_pb.len())],
+            bus,
+            sink,
+        )
+        .unwrap();
+        let fb_bottom = bus.read_bytes(u64::from(rt_va), fb_len);
+        assert_w18_point_coord_corners(&fb_bottom, w, 239, 16);
+
+        let mut bad_pb = Vec::new();
+        push_one(&mut bad_pb, maxwell3d_reg::POINT_SIZE, 0.0_f32.to_bits());
+        push_one(&mut bad_pb, maxwell3d_reg::DRAW_BEGIN, 0);
+        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
+        push_one(&mut bad_pb, maxwell3d_reg::DRAW_END, 0);
+        let bad_va = cmd_va.saturating_add(0x4000);
+        bus.write_words(bad_va, &bad_pb);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(5),
+                &[make_gpfifo_entry(bad_va, bad_pb.len())],
+                bus,
+                sink,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"))
+        );
+    }
+
     #[test]
     fn rtx_w18_fixed_point_size_3_4_8_and_point_coord() {
         let mut bus = SparseBus::default();
@@ -11591,73 +11657,17 @@ mod tests {
                 .count();
             assert_eq!(drawn, expected_count, "point size {pt_size}");
             if expected_count == 64 {
-                let tl_off = ((4 * w + 4) * 4) as usize;
-                let br_off = ((11 * w + 11) * 4) as usize;
-                assert!(fb[tl_off].abs_diff(16) <= 1, "tl.r={}", fb[tl_off]);
-                assert!(fb[tl_off + 1].abs_diff(16) <= 1, "tl.g={}", fb[tl_off + 1]);
-                assert!(fb[br_off].abs_diff(239) <= 1, "br.r={}", fb[br_off]);
-                assert!(fb[br_off + 1].abs_diff(239) <= 1, "br.g={}", fb[br_off + 1]);
+                assert_w18_point_coord_corners(&fb, w, 16, 239);
             }
         }
 
-        // Verify POINT_SPRITE.origin == Bottom (0) inverts PointCoord.y (tl.g ≈ 239, br.g ≈ 16).
-        bus.write_bytes(u64::from(rt_va), &vec![0u8; (pitch * h) as usize]);
-        let mut bottom_pb = Vec::new();
-        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SPRITE, 0);
-        push_one(&mut bottom_pb, maxwell3d_reg::POINT_SIZE, 8.0_f32.to_bits());
-        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_BEGIN, 0);
-        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
-        push_one(&mut bottom_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
-        push_one(&mut bottom_pb, maxwell3d_reg::DRAW_END, 0);
-        let bottom_va = cmd_va + 0x3000;
-        bus.write_words(bottom_va, &bottom_pb);
-        exec.submit_gpfifo_with_3d_sink(
-            WorkSeq::new(4),
-            &[make_gpfifo_entry(bottom_va, bottom_pb.len())],
+        run_w18_point_bottom_and_bad_size_checks(
+            &mut exec,
             &mut bus,
             &mut sink,
-        )
-        .unwrap();
-        let fb_bottom = bus.read_bytes(u64::from(rt_va), (pitch * h) as usize);
-        let tl_off = ((4 * w + 4) * 4) as usize;
-        let br_off = ((11 * w + 11) * 4) as usize;
-        assert!(
-            fb_bottom[tl_off].abs_diff(16) <= 1,
-            "bottom tl.r={}",
-            fb_bottom[tl_off]
-        );
-        assert!(
-            fb_bottom[tl_off + 1].abs_diff(239) <= 1,
-            "bottom tl.g={}",
-            fb_bottom[tl_off + 1]
-        );
-        assert!(
-            fb_bottom[br_off].abs_diff(239) <= 1,
-            "bottom br.r={}",
-            fb_bottom[br_off]
-        );
-        assert!(
-            fb_bottom[br_off + 1].abs_diff(16) <= 1,
-            "bottom br.g={}",
-            fb_bottom[br_off + 1]
-        );
-
-        let mut bad_pb = Vec::new();
-        push_one(&mut bad_pb, maxwell3d_reg::POINT_SIZE, 0.0_f32.to_bits());
-        push_one(&mut bad_pb, maxwell3d_reg::DRAW_BEGIN, 0);
-        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
-        push_one(&mut bad_pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 1);
-        push_one(&mut bad_pb, maxwell3d_reg::DRAW_END, 0);
-        let bad_va = cmd_va + 0x4000;
-        bus.write_words(bad_va, &bad_pb);
-        assert_eq!(
-            exec.submit_gpfifo_with_3d_sink(
-                WorkSeq::new(5),
-                &[make_gpfifo_entry(bad_va, bad_pb.len())],
-                &mut bus,
-                &mut sink,
-            ),
-            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"))
+            rt_va,
+            cmd_va,
+            (w, h, pitch),
         );
 
         let report = sink.finish().unwrap();

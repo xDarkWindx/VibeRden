@@ -133,6 +133,17 @@ pub(crate) enum ShiftImmOp {
     Shl,
     Ushr,
     Sshr,
+    Sqshlu,
+    Sqrshrn,
+    Uqrshrn,
+}
+
+/// Vector 3-different widening doubling multiply operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreeDiffOp {
+    Sqdmull,
+    Sqdmlal,
+    Sqdmlsl,
 }
 
 /// Vector permute operation.
@@ -281,6 +292,14 @@ pub(crate) enum NeonInst {
         rd: u8,
         rn: u8,
     },
+    ThreeDiff {
+        is_q: bool,
+        src_esize: ElemSize,
+        op: ThreeDiffOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
     Ext {
         is_q: bool,
         pos: u8,
@@ -336,6 +355,9 @@ pub(crate) fn decode_neon(op: u32) -> DecodeOutcome {
     }
     if (op & 0x9F20_0400) == 0x0E20_0400 {
         return decode_three_same(op);
+    }
+    if (op & 0x9F20_0C00) == 0x0E20_0000 {
+        return decode_three_diff(op);
     }
     DecodeOutcome::Unsupported
 }
@@ -520,6 +542,19 @@ const fn decode_shift_imm(op: u32) -> DecodeOutcome {
         (false, 0b01010) => (ShiftImmOp::Shl, shift_left),
         (true, 0b00000) => (ShiftImmOp::Ushr, width_bits.wrapping_sub(shift_left)),
         (false, 0b00000) => (ShiftImmOp::Sshr, width_bits.wrapping_sub(shift_left)),
+        (true, 0b01100) => (ShiftImmOp::Sqshlu, shift_left),
+        (false, 0b10011) => {
+            if matches!(esize, ElemSize::D) {
+                return DecodeOutcome::Undefined;
+            }
+            (ShiftImmOp::Sqrshrn, width_bits.wrapping_sub(shift_left))
+        }
+        (true, 0b10011) => {
+            if matches!(esize, ElemSize::D) {
+                return DecodeOutcome::Undefined;
+            }
+            (ShiftImmOp::Uqrshrn, width_bits.wrapping_sub(shift_left))
+        }
         _ => return DecodeOutcome::Unsupported,
     };
     DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::ShiftImm {
@@ -530,6 +565,39 @@ const fn decode_shift_imm(op: u32) -> DecodeOutcome {
         rd,
         rn,
     }))
+}
+
+const fn decode_three_diff(op: u32) -> DecodeOutcome {
+    let is_q = ((op >> 30) & 1) != 0;
+    let u = ((op >> 29) & 1) != 0;
+    let size = (op >> 22) & 0x3;
+    let opcode = (op >> 12) & 0xF;
+    let rd = low_u8(op & 0x1F);
+    let rn = low_u8((op >> 5) & 0x1F);
+    let rm = low_u8((op >> 16) & 0x1F);
+
+    if !u {
+        let diff_op = match opcode {
+            0b1001 => ThreeDiffOp::Sqdmlal,
+            0b1011 => ThreeDiffOp::Sqdmlsl,
+            0b1101 => ThreeDiffOp::Sqdmull,
+            _ => return DecodeOutcome::Unsupported,
+        };
+        let src_esize = match size {
+            1 => ElemSize::H,
+            2 => ElemSize::S,
+            _ => return DecodeOutcome::Undefined,
+        };
+        return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::ThreeDiff {
+            is_q,
+            src_esize,
+            op: diff_op,
+            rd,
+            rn,
+            rm,
+        }));
+    }
+    DecodeOutcome::Unsupported
 }
 
 const fn decode_ext(op: u32) -> DecodeOutcome {
@@ -922,6 +990,14 @@ pub(crate) fn execute(core: &mut InterpA64, pc: GuestVAddr, inst: NeonInst) -> E
             rd,
             rn,
         } => execute_shift_imm(core, is_q, esize, op, amount, rd, rn),
+        NeonInst::ThreeDiff {
+            is_q,
+            src_esize,
+            op,
+            rd,
+            rn,
+            rm,
+        } => execute_three_diff(core, is_q, src_esize, op, rd, rn, rm),
         NeonInst::Ext {
             is_q,
             pos,
@@ -1573,6 +1649,74 @@ fn execute_addv(core: &mut InterpA64, is_q: bool, esize: ElemSize, rd: u8, rn: u
     core.write_simd(rd, out);
 }
 
+fn sqshlu_lane(raw: u64, esize: ElemSize, amount: u32) -> (u64, bool) {
+    let signed_val = sign_ext_lane(raw, esize);
+    if signed_val < 0 {
+        return (0, true);
+    }
+    let max_u = u128::MAX >> 128u32.wrapping_sub(esize.bits());
+    let wide = u128::from(signed_val.cast_unsigned()) << amount;
+    let clamped = wide.min(max_u);
+    (low_u64_u128(clamped), clamped != wide)
+}
+
+fn qrshrn_lane(
+    raw: u64,
+    src_esize: ElemSize,
+    dst_esize: ElemSize,
+    amount: u32,
+    signed: bool,
+) -> (u64, bool) {
+    if signed {
+        let src_i = i128::from(sign_ext_lane(raw, src_esize));
+        let rounded = src_i.wrapping_add(1i128 << amount.wrapping_sub(1)) >> amount;
+        let half = 1i128 << dst_esize.bits().wrapping_sub(1);
+        let clamped = rounded.clamp(half.wrapping_neg(), half.wrapping_sub(1));
+        (low_u64_u128(clamped.cast_unsigned()), clamped != rounded)
+    } else {
+        let rounded = u128::from(raw).wrapping_add(1u128 << amount.wrapping_sub(1)) >> amount;
+        let max_u = u128::MAX >> 128u32.wrapping_sub(dst_esize.bits());
+        let clamped = rounded.min(max_u);
+        (low_u64_u128(clamped), clamped != rounded)
+    }
+}
+
+fn execute_narrow_shift_imm(
+    core: &mut InterpA64,
+    is_q: bool,
+    dst_esize: ElemSize,
+    signed: bool,
+    amount: u32,
+    rd: u8,
+    rn: u8,
+) {
+    let src_esize = match dst_esize {
+        ElemSize::B => ElemSize::H,
+        ElemSize::H => ElemSize::S,
+        _ => ElemSize::D,
+    };
+    let vn = core.read_simd(rn);
+    let count = dst_esize.lane_count(false);
+    let mut out = if is_q {
+        core.read_simd(rd) & u128::from(u64::MAX)
+    } else {
+        0u128
+    };
+    let dst_base = if is_q { count } else { 0 };
+    let mut any_sat = false;
+    for idx in 0..count {
+        let raw = read_lane_u64(vn, src_esize, idx);
+        let (lane_out, did_sat) = qrshrn_lane(raw, src_esize, dst_esize, amount, signed);
+        any_sat |= did_sat;
+        out = write_lane_u64(out, dst_esize, dst_base.wrapping_add(idx), lane_out);
+    }
+    if any_sat {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::QC_BIT);
+    }
+    core.write_simd(rd, out);
+}
+
 fn execute_shift_imm(
     core: &mut InterpA64,
     is_q: bool,
@@ -1582,10 +1726,23 @@ fn execute_shift_imm(
     rd: u8,
     rn: u8,
 ) {
+    if matches!(op, ShiftImmOp::Sqrshrn | ShiftImmOp::Uqrshrn) {
+        execute_narrow_shift_imm(
+            core,
+            is_q,
+            esize,
+            matches!(op, ShiftImmOp::Sqrshrn),
+            amount,
+            rd,
+            rn,
+        );
+        return;
+    }
     let vn = core.read_simd(rn);
-    let width_bits = u32::try_from(esize.bytes().wrapping_mul(8)).unwrap_or(64);
+    let width_bits = esize.bits();
     let count = esize.lane_count(is_q);
     let mut out = 0u128;
+    let mut any_sat = false;
     for idx in 0..count {
         let raw = read_lane_u64(vn, esize, idx);
         let res = match op {
@@ -1605,8 +1762,77 @@ fn execute_shift_imm(
                     s.wrapping_shr(amount).cast_unsigned()
                 }
             }
+            ShiftImmOp::Sqshlu | ShiftImmOp::Sqrshrn | ShiftImmOp::Uqrshrn => {
+                let (lane_out, did_sat) = sqshlu_lane(raw, esize, amount);
+                any_sat |= did_sat;
+                lane_out
+            }
         };
         out = write_lane_u64(out, esize, idx, res);
+    }
+    if any_sat {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::QC_BIT);
+    }
+    core.write_simd(rd, out);
+}
+
+fn execute_three_diff(
+    core: &mut InterpA64,
+    is_q: bool,
+    src_esize: ElemSize,
+    op: ThreeDiffOp,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+) {
+    let dst_esize = match src_esize {
+        ElemSize::H => ElemSize::S,
+        _ => ElemSize::D,
+    };
+    let count = dst_esize.lane_count(true);
+    let part_off = if is_q { count } else { 0 };
+    let half = 1i128 << dst_esize.bits().wrapping_sub(1);
+    let min_d = half.wrapping_neg();
+    let max_d = half.wrapping_sub(1);
+    let vn = core.read_simd(rn);
+    let vm = core.read_simd(rm);
+    let vd = core.read_simd(rd);
+    let mut out = 0u128;
+    let mut any_sat = false;
+    for idx in 0..count {
+        let src_idx = part_off.wrapping_add(idx);
+        let lhs = i128::from(sign_ext_lane(
+            read_lane_u64(vn, src_esize, src_idx),
+            src_esize,
+        ));
+        let rhs = i128::from(sign_ext_lane(
+            read_lane_u64(vm, src_esize, src_idx),
+            src_esize,
+        ));
+        let prod_wide = lhs.wrapping_mul(rhs).wrapping_mul(2);
+        let prod = prod_wide.clamp(min_d, max_d);
+        let mut sat = prod != prod_wide;
+        let final_val = match op {
+            ThreeDiffOp::Sqdmull => prod,
+            ThreeDiffOp::Sqdmlal | ThreeDiffOp::Sqdmlsl => {
+                let acc = i128::from(sign_ext_lane(read_lane_u64(vd, dst_esize, idx), dst_esize));
+                let sum_wide = if matches!(op, ThreeDiffOp::Sqdmlsl) {
+                    acc.wrapping_sub(prod)
+                } else {
+                    acc.wrapping_add(prod)
+                };
+                let clamped = sum_wide.clamp(min_d, max_d);
+                sat |= clamped != sum_wide;
+                clamped
+            }
+        };
+        any_sat |= sat;
+        out = write_lane_u64(out, dst_esize, idx, low_u64_u128(final_val.cast_unsigned()));
+    }
+    if any_sat {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::QC_BIT);
     }
     core.write_simd(rd, out);
 }
@@ -2915,6 +3141,243 @@ mod tests {
         core.ctx_mut().v[2] = u128_from_le_u64_pair([1, (-1i64).cast_unsigned()]);
         run_one(&mut core, enc_three_same(1, 1, 3, 2, 0b01011, 1, 0)); // UQRSHL 2D sat
         assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([u64::MAX, 4]));
+        assert!(core.ctx().fpsr.qc());
+    }
+
+    const fn enc_three_diff(
+        q: u32,
+        u: u32,
+        size: u32,
+        rm: u32,
+        opcode: u32,
+        rn: u32,
+        rd: u32,
+    ) -> u32 {
+        0x0E20_0000
+            | (q << 30)
+            | (u << 29)
+            | (size << 22)
+            | (rm << 16)
+            | (opcode << 12)
+            | (rn << 5)
+            | rd
+    }
+
+    #[test]
+    fn neon_shift_imm_sqshlu_sqrshrn_uqrshrn_and_qc() {
+        let mut core = InterpA64::new();
+        // Undefined: immh=1xxx (ElemSize::D) for SQRSHRN / UQRSHRN.
+        assert_eq!(
+            decode_a64(enc_shift_imm(1, 0, 0b1000, 0, 0b10011, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_shift_imm(1, 1, 0b1000, 0, 0b10011, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        // SQSHLU 8B, #2: [0, 3, 63] -> [0, 12, 252] (no sat, QC=0).
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[1] =
+            u128::from_le_bytes([0, 3, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        run_one(&mut core, enc_shift_imm(0, 1, 0b0001, 2, 0b01100, 1, 0)); // SQSHLU 8B, #2
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([0, 12, 252, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        // SQSHLU 8B, #2: [-1, 64] -> [0 (sat), 255 (sat)] and QC sticky when already set.
+        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            (-1i8).cast_unsigned(),
+            64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        run_one(&mut core, enc_shift_imm(0, 1, 0b0001, 2, 0b01100, 1, 0));
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQRSHRN 8B, 8H, #1 (immh=0001, immb=7 -> shift=8-7=1):
+        // [5, -5, 300, -300] -> rounded [3, -2, 150->127(sat), -150->-128(sat)].
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        let mut h_bytes = [0u8; 16];
+        for (i, val) in [5i16, -5, 300, -300, 0, 0, 0, 0].iter().enumerate() {
+            h_bytes[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        core.ctx_mut().v[1] = u128::from_le_bytes(h_bytes);
+        core.ctx_mut().v[0] = u128::MAX;
+        run_one(&mut core, enc_shift_imm(0, 0, 0b0001, 7, 0b10011, 1, 0)); // SQRSHRN 8B, 8H, #1
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([
+                3,
+                (-2i8).cast_unsigned(),
+                127,
+                (-128i8).cast_unsigned(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQRSHRN2 16B, 8H, #1 preserves low 64 bits and writes upper 64 bits without setting QC when in-range.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        let mut h_ok = [0u8; 16];
+        for (i, val) in [5i16, -5, 20, -20, 0, 0, 0, 0].iter().enumerate() {
+            h_ok[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        core.ctx_mut().v[1] = u128::from_le_bytes(h_ok);
+        core.ctx_mut().v[0] = u128::from(0x0102_0304_0506_0708u64);
+        run_one(&mut core, enc_shift_imm(1, 0, 0b0001, 7, 0b10011, 1, 0)); // SQRSHRN2 16B, 8H, #1
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([
+                0x08,
+                0x07,
+                0x06,
+                0x05,
+                0x04,
+                0x03,
+                0x02,
+                0x01,
+                3,
+                (-2i8).cast_unsigned(),
+                10,
+                (-10i8).cast_unsigned(),
+                0,
+                0,
+                0,
+                0,
+            ])
+        );
+        assert!(!core.ctx().fpsr.qc());
+
+        // UQRSHRN 4H, 4S, #1 (immh=0011, immb=7 -> shift=16-15=1) and UQRSHRN2 4S, 2D, #1 (immh=0111, immb=7 -> shift=1).
+        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
+        core.ctx_mut().v[1] = u128::from(5u32) | (u128::from(0x0003_0000u32) << 32);
+        run_one(&mut core, enc_shift_imm(0, 1, 0b0011, 7, 0b10011, 1, 0)); // UQRSHRN 4H, 4S, #1
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(3u16) | (u128::from(u16::MAX) << 16)
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[0] = u128::from(0xDEAD_BEEF_CAFE_BABEu64);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([5, 0x0000_0003_0000_0000]);
+        run_one(&mut core, enc_shift_imm(1, 1, 0b0111, 7, 0b10011, 1, 0)); // UQRSHRN2 4S, 2D, #1
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([
+                0xDEAD_BEEF_CAFE_BABE,
+                u64::from(3u32) | (u64::from(u32::MAX) << 32),
+            ])
+        );
+        assert!(core.ctx().fpsr.qc());
+    }
+
+    #[test]
+    fn neon_three_diff_sqdmull_sqdmlal_sqdmlsl_and_qc() {
+        let mut core = InterpA64::new();
+        // Undefined: size=0 or size=3 on SQDMULL/SQDMLAL/SQDMLSL; unsupported: u=1 or other opcodes.
+        assert_eq!(
+            decode_a64(enc_three_diff(0, 0, 0, 2, 0b1101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_diff(0, 0, 3, 2, 0b1001, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_diff(0, 1, 1, 2, 0b1101, 1, 0)),
+            DecodeOutcome::Unsupported
+        );
+        assert_eq!(
+            decode_a64(enc_three_diff(0, 0, 1, 2, 0b0000, 1, 0)),
+            DecodeOutcome::Unsupported
+        );
+
+        // SQDMULL 4S, 4H, 4H: [3, -4, i16::MIN, 10] * [5, 7, i16::MIN, -2] * 2 -> [30, -56, i32::MAX(sat), -40].
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        let pack_i16 = |lanes: [i16; 8]| -> u128 {
+            let mut b = [0u8; 16];
+            for (i, v) in lanes.iter().enumerate() {
+                b[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            u128::from_le_bytes(b)
+        };
+        let pack_4s = |lanes: [i32; 4]| -> u128 {
+            let mut b = [0u8; 16];
+            for (i, v) in lanes.iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            u128::from_le_bytes(b)
+        };
+        core.ctx_mut().v[1] = pack_i16([3, -4, i16::MIN, 10, 2, 3, 4, 5]);
+        core.ctx_mut().v[2] = pack_i16([5, 7, i16::MIN, -2, 6, 7, 8, 9]);
+        run_one(&mut core, enc_three_diff(0, 0, 1, 2, 0b1101, 1, 0)); // SQDMULL 4S, 4H, 4H
+        assert_eq!(core.ctx().v[0], pack_4s([30, -56, i32::MAX, -40]));
+        assert!(core.ctx().fpsr.qc());
+
+        // SQDMULL2 4S, 8H, 8H (Q=1 reads upper 4 lanes): no sat, QC stays 0.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        run_one(&mut core, enc_three_diff(1, 0, 1, 2, 0b1101, 1, 0)); // SQDMULL2 4S, 8H, 8H
+        assert_eq!(core.ctx().v[0], pack_4s([24, 42, 64, 90]));
+        assert!(!core.ctx().fpsr.qc());
+
+        // SQDMLAL 2D, 2S, 2S: saturate 2*a*b BEFORE accumulate!
+        // Lane 0: a=i32::MIN, b=i32::MIN -> 2*a*b = 2^63 saturates to i64::MAX (QC=1);
+        //         acc = -10 -> (-10) + i64::MAX = i64::MAX - 10 (differs from (-10) + 2^63 = i64::MAX - 9!).
+        // Lane 1: a=10, b=20 -> 2*a*b = 400; acc = i64::MAX - 100 -> saturates to i64::MAX.
+        core.ctx_mut().fpsr = Fpsr::new(0);
+        core.ctx_mut().v[0] =
+            u128_from_le_u64_pair([(-10i64).cast_unsigned(), (i64::MAX - 100).cast_unsigned()]);
+        core.ctx_mut().v[1] = pack_4s([i32::MIN, 10, 0, 0]);
+        core.ctx_mut().v[2] = pack_4s([i32::MIN, 20, 0, 0]);
+        run_one(&mut core, enc_three_diff(0, 0, 2, 2, 0b1001, 1, 0)); // SQDMLAL 2D, 2S, 2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([(i64::MAX - 10).cast_unsigned(), i64::MAX.cast_unsigned(),])
+        );
+        assert!(core.ctx().fpsr.qc());
+
+        // SQDMLSL 2D, 2S, 2S: lane 0 = 100 - 2*3*5 = 70; lane 1 = (i64::MIN + 10) - 2*10*20 -> i64::MIN (sat, sticky QC).
+        core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
+        core.ctx_mut().v[0] = u128_from_le_u64_pair([100, (i64::MIN + 10).cast_unsigned()]);
+        core.ctx_mut().v[1] = pack_4s([3, 10, 0, 0]);
+        core.ctx_mut().v[2] = pack_4s([5, 20, 0, 0]);
+        run_one(&mut core, enc_three_diff(0, 0, 2, 2, 0b1011, 1, 0)); // SQDMLSL 2D, 2S, 2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([70, i64::MIN.cast_unsigned()])
+        );
         assert!(core.ctx().fpsr.qc());
     }
 }

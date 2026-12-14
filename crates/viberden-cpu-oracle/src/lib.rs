@@ -1374,4 +1374,155 @@ mod tests {
         );
         assert!(final_ctx.fpsr.qc());
     }
+
+    #[test]
+    fn oracle_wave22_neon_sqdmull_sqdmlal_sqdmlsl_qrshrn_sqshlu_and_scalar_edges() {
+        // 0xD53B_E040: MRS X0, CNTVCT_EL0
+        // 0x1AC2_0C21: SDIV W1, W1, W2 (32-bit div by 0 -> 0 without trap)
+        // 0x1E24_4020: FRINTN S0, S1   (1.5 -> 2.0, must NOT set FPSR.IXC)
+        // 0x2F0A_6462: SQSHLU V2.8B, V3.8B, #2
+        // 0x0F0F_9C84: SQRSHRN V4.8B, V4.8H, #1
+        // 0x2F1F_9CA5: UQRSHRN V5.4H, V5.4S, #1
+        // 0x0E67_D0C6: SQDMULL V6.4S, V6.4H, V7.4H
+        // 0x0EA9_9108: SQDMLAL V8.2D, V8.2S, V9.2S
+        // 0x0EA9_B14A: SQDMLSL V10.2D, V10.2S, V9.2S
+        // SVC #0x21
+        let insns = [
+            0xD53B_E040,
+            0x1AC2_0C21,
+            0x1E24_4020,
+            0x2F0A_6462,
+            0x0F0F_9C84,
+            0x2F1F_9CA5,
+            0x0E67_D0C6,
+            0x0EA9_9108,
+            0x0EA9_B14A,
+            OP_SVC_21,
+        ];
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = 0x1234_5678;
+        ctx.x[2] = 0; // divisor = 0
+        ctx.v[1] = u128::from(1.5f32.to_bits());
+        ctx.v[3] = u128::from_le_bytes([
+            0,
+            3,
+            (-1i8).cast_unsigned(),
+            64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        // V4.8H = [5, -5, 300, -300, ...]
+        let mut v4_b = [0u8; 16];
+        for (i, val) in [5i16, -5, 300, -300, 0, 0, 0, 0].iter().enumerate() {
+            v4_b[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        ctx.v[4] = u128::from_le_bytes(v4_b);
+        ctx.v[5] = u128::from(5u32) | (u128::from(0x0003_0000u32) << 32);
+        // V6.4H = [3, i16::MIN, 0, 0], V7.4H = [5, i16::MIN, 0, 0]
+        let mut v6_b = [0u8; 16];
+        v6_b[0..2].copy_from_slice(&3i16.to_le_bytes());
+        v6_b[2..4].copy_from_slice(&i16::MIN.to_le_bytes());
+        ctx.v[6] = u128::from_le_bytes(v6_b);
+        let mut v7_b = [0u8; 16];
+        v7_b[0..2].copy_from_slice(&5i16.to_le_bytes());
+        v7_b[2..4].copy_from_slice(&i16::MIN.to_le_bytes());
+        ctx.v[7] = u128::from_le_bytes(v7_b);
+        // V8.2S = [i32::MIN, 10] (also acc V8.2D = [0x0000_000A_8000_0000, 0])
+        ctx.v[8] = u128::from(i32::MIN.cast_unsigned()) | (u128::from(10u32) << 32);
+        ctx.v[9] = u128::from(i32::MIN.cast_unsigned()) | (u128::from(20u32) << 32);
+        ctx.v[10] = u128::from(3u32) | (u128::from(10u32) << 32);
+
+        let mut h_step = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        h_step.ref_env_mut().set_cntpct_el0(0xBEEF_1234);
+        h_step.cand_env_mut().set_cntpct_el0(0xBEEF_1234);
+
+        let mut h_budget = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        h_budget.ref_env_mut().set_cntpct_el0(0xBEEF_1234);
+        h_budget.cand_env_mut().set_cntpct_el0(0xBEEF_1234);
+
+        let (step_sum, budget_sum) =
+            verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 32, 100, |halt| {
+                matches!(halt, HaltReason::Svc { .. })
+            })
+            .unwrap();
+        assert_eq!(step_sum.compared_steps, 10);
+        assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x21 });
+
+        let final_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h_step.reference()).unwrap();
+        assert_eq!(final_ctx.x[0], 0xBEEF_1234);
+        assert_eq!(final_ctx.x[1], 0);
+        assert_eq!(final_ctx.v[0], u128::from(2.0f32.to_bits()));
+        assert!(!final_ctx.fpsr.ixc());
+        assert!(final_ctx.fpsr.qc());
+        assert_eq!(
+            final_ctx.v[2],
+            u128::from_le_bytes([0, 12, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            final_ctx.v[4],
+            u128::from_le_bytes([
+                3,
+                (-2i8).cast_unsigned(),
+                127,
+                (-128i8).cast_unsigned(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ])
+        );
+        assert_eq!(
+            final_ctx.v[5],
+            u128::from(3u16) | (u128::from(u16::MAX) << 16)
+        );
+        assert_eq!(
+            final_ctx.v[6],
+            u128::from(30u32) | (u128::from(i32::MAX.cast_unsigned()) << 32)
+        );
+        // V8.2D lane 0 = sat(0x0000_000A_8000_0000 + i64::MAX) = i64::MAX; lane 1 = 0 + 400 = 400.
+        assert_eq!(
+            final_ctx.v[8],
+            u128::from(i64::MAX.cast_unsigned()) | (u128::from(400u64) << 64)
+        );
+        // V10.2D lane 0 = 0x0000_000A_0000_0003 - 2*3*i32::MIN = 0x0000_000D_0000_0003; lane 1 = 0 - 400 = -400.
+        assert_eq!(
+            final_ctx.v[10],
+            u128::from(0x0000_000D_0000_0003u64) | (u128::from((-400i64).cast_unsigned()) << 64)
+        );
+    }
 }

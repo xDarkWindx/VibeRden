@@ -199,6 +199,8 @@ pub struct OfflineSocket {
     pub bound_addr: Option<[u8; BSD_SOCKADDR_IN_SIZE]>,
     /// Whether `Listen` was called on this stream socket.
     pub listening: bool,
+    /// Whether this socket was created via `SocketExempt` (cmd 3).
+    pub exempt: bool,
     /// Shutdown bitmask (`bit 0 = read`, `bit 1 = write`).
     pub shutdown_mask: u8,
 }
@@ -321,7 +323,8 @@ impl BsdService {
             non_blocking: false,
             bound_addr: None,
             listening: false,
-            shutdown_mask: u8::from(exempt),
+            exempt,
+            shutdown_mask: 0,
         };
         match guard.alloc_slot(sock) {
             Ok(fd) => bsd_ret_errno(fd, BsdErrno::Success),
@@ -846,6 +849,8 @@ mod tests {
         let (fd0, e0) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
         assert_eq!((fd0, e0), (0, BsdErrno::Success as u32));
         assert_eq!(state.lock().unwrap().open_count(), 1);
+        assert!(!state.lock().unwrap().get(fd0).unwrap().exempt);
+        assert_eq!(state.lock().unwrap().get(fd0).unwrap().shutdown_mask, 0);
 
         let mut udp_in = Vec::new();
         udp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
@@ -853,7 +858,8 @@ mod tests {
         udp_in.extend_from_slice(&17_u32.to_le_bytes());
         let (fd1, e1) = parse_ret_errno(&call(&mut bsd_u, 3, &udp_in, &[], &[]).raw_out);
         assert_eq!((fd1, e1), (1, BsdErrno::Success as u32));
-        assert_eq!(state.lock().unwrap().get(fd1).unwrap().shutdown_mask, 1);
+        assert!(state.lock().unwrap().get(fd1).unwrap().exempt);
+        assert_eq!(state.lock().unwrap().get(fd1).unwrap().shutdown_mask, 0);
 
         // Bind, GetSockName, GetPeerName, Connect (ENETDOWN), Listen, SetSockOpt, GetSockOpt.
         let mut addr = [0_u8; BSD_SOCKADDR_IN_SIZE];

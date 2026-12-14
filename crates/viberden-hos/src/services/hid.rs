@@ -153,6 +153,41 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "SetNpadJoyAssignmentModeSingleByDefault",
         status: ServiceCmdStatus::StubOk,
     },
+    ServiceCmdMeta {
+        cmd_id: 200,
+        name: "GetVibrationDeviceInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 201,
+        name: "SendVibrationValue",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 202,
+        name: "GetActualVibrationValue",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 203,
+        name: "CreateActiveVibrationDeviceList",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 204,
+        name: "PermitVibration",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 205,
+        name: "IsVibrationPermitted",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 206,
+        name: "SendVibrationValues",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `hid::IAppletResource`.
@@ -888,5 +923,13 @@ mod tests {
             list.command_table().len(),
             super::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS.len()
         );
+        for cmd_id in 200..=206_u32 {
+            assert!(
+                super::HID_SERVER_COMMANDS
+                    .iter()
+                    .any(|m| m.cmd_id == cmd_id && m.status == ServiceCmdStatus::Implemented),
+                "HID_SERVER_COMMANDS missing implemented cmd_id {cmd_id}"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, reg_field};
 use crate::ir::{Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -16,10 +16,8 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dest = reg_field(raw, 0);
         let src = self.read_f32(reg_field(raw, 8));
-        let abs = ((raw >> 46) & 1) != 0;
-        let neg = ((raw >> 48) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
-        let op_a = self.apply_fp_mods(src, abs, neg);
+        let op_a = self.apply_fp_mods(src, FpMods::from_bits(raw, 46, 48));
         let mut res = match (raw >> 20) & 0x0F {
             0 => self.emit(Some(IrType::F32), Inst::FCos(op_a)),
             1 => self.emit(Some(IrType::F32), Inst::FSin(op_a)),
@@ -60,8 +58,8 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let mut op_a = self.apply_fp_mods(src_a, ((raw >> 46) & 1) != 0, ((raw >> 48) & 1) != 0);
-        let mut op_b = self.apply_fp_mods(src_b, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
+        let mut op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 46, 48));
+        let mut op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 49, 45));
         if ((raw >> 44) & 1) != 0 {
             op_a = self.flush_subnormal_f32(op_a);
             op_b = self.flush_subnormal_f32(op_b);

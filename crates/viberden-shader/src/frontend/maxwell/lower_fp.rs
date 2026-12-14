@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -45,8 +45,8 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let op_a = self.apply_fp_mods(src_a, ((raw >> 46) & 1) != 0, ((raw >> 48) & 1) != 0);
-        let op_b = self.apply_fp_mods(src_b, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
+        let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 46, 48));
+        let op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 49, 45));
         let ftz = ((raw >> 44) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
         self.lower_fadd_core(dest, (op_a, op_b), ftz, sat, guard);
@@ -155,7 +155,7 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
-        let op_b = self.apply_fp_mods(src_b, false, ((raw >> 48) & 1) != 0);
+        let op_b = self.apply_fp_mods(src_b, FpMods::neg_only(raw, 48));
         let scale = (raw >> 41) & 7;
         let fmz = (raw >> 44) & 3;
         let sat = ((raw >> 50) & 1) != 0;
@@ -240,8 +240,8 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
-        let op_b = self.apply_fp_mods(src_b, false, ((raw >> 48) & 1) != 0);
-        let op_c = self.apply_fp_mods(src_c, false, ((raw >> 49) & 1) != 0);
+        let op_b = self.apply_fp_mods(src_b, FpMods::neg_only(raw, 48));
+        let op_c = self.apply_fp_mods(src_c, FpMods::neg_only(raw, 49));
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 50) & 1) != 0;
         self.lower_ffma_core(dest, (op_a, op_b, op_c), fmz, sat, guard, offset)
@@ -332,8 +332,8 @@ impl LowerCtx<'_> {
         let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
         let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let op_a = self.apply_fp_mods(src_a, ((raw >> 7) & 1) != 0, ((raw >> 43) & 1) != 0);
-        let op_b = self.apply_fp_mods(src_b, ((raw >> 44) & 1) != 0, ((raw >> 6) & 1) != 0);
+        let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 7, 43));
+        let op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 44, 6));
         let cmp_val = self.eval_fp_cmp(op_a, op_b, (raw >> 48) & 0x0F, offset)?;
 
         let bop_pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
@@ -356,93 +356,74 @@ impl LowerCtx<'_> {
         off: u32,
     ) -> Result<(), ShaderError> {
         match opcode {
-            MaxwellOpcode::FaddReg => {
-                let b = self.read_f32(reg_field(raw, 20));
+            MaxwellOpcode::FaddReg | MaxwellOpcode::FaddCbuf | MaxwellOpcode::FaddImm => {
+                let form = match opcode {
+                    MaxwellOpcode::FaddReg => SrcForm::Reg,
+                    MaxwellOpcode::FaddCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_f32(form, raw, off)?;
                 self.lower_fadd(raw, b, guard, off)?;
             }
-            MaxwellOpcode::FaddCbuf => {
-                let b = self.read_cbuf_f32(raw, off)?;
-                self.lower_fadd(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FaddImm => {
-                let b = self.read_imm20_f32(raw);
-                self.lower_fadd(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FmulReg => {
-                let b = self.read_f32(reg_field(raw, 20));
+            MaxwellOpcode::FmulReg | MaxwellOpcode::FmulCbuf | MaxwellOpcode::FmulImm => {
+                let form = match opcode {
+                    MaxwellOpcode::FmulReg => SrcForm::Reg,
+                    MaxwellOpcode::FmulCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_f32(form, raw, off)?;
                 self.lower_fmul(raw, b, guard, off)?;
             }
-            MaxwellOpcode::FmulCbuf => {
-                let b = self.read_cbuf_f32(raw, off)?;
-                self.lower_fmul(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FmulImm => {
-                let b = self.read_imm20_f32(raw);
-                self.lower_fmul(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FfmaReg => {
-                let b = self.read_f32(reg_field(raw, 20));
-                let c = self.read_f32(reg_field(raw, 39));
-                self.lower_ffma(raw, b, c, guard, off)?;
-            }
-            MaxwellOpcode::FfmaCr => {
-                let b = self.read_cbuf_f32(raw, off)?;
+            MaxwellOpcode::FfmaReg | MaxwellOpcode::FfmaCr | MaxwellOpcode::FfmaImm => {
+                let form = match opcode {
+                    MaxwellOpcode::FfmaReg => SrcForm::Reg,
+                    MaxwellOpcode::FfmaCr => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_f32(form, raw, off)?;
                 let c = self.read_f32(reg_field(raw, 39));
                 self.lower_ffma(raw, b, c, guard, off)?;
             }
             MaxwellOpcode::FfmaRc => {
                 let b = self.read_f32(reg_field(raw, 39));
-                let c = self.read_cbuf_f32(raw, off)?;
+                let c = self.read_src_f32(SrcForm::Cbuf, raw, off)?;
                 self.lower_ffma(raw, b, c, guard, off)?;
             }
-            MaxwellOpcode::FfmaImm => {
-                let b = self.read_imm20_f32(raw);
-                let c = self.read_f32(reg_field(raw, 39));
-                self.lower_ffma(raw, b, c, guard, off)?;
-            }
-            MaxwellOpcode::FsetpReg => {
-                let b = self.read_f32(reg_field(raw, 20));
-                self.lower_fsetp(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FsetpCbuf => {
-                let b = self.read_cbuf_f32(raw, off)?;
-                self.lower_fsetp(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FsetpImm => {
-                let b = self.read_imm20_f32(raw);
+            MaxwellOpcode::FsetpReg | MaxwellOpcode::FsetpCbuf | MaxwellOpcode::FsetpImm => {
+                let form = match opcode {
+                    MaxwellOpcode::FsetpReg => SrcForm::Reg,
+                    MaxwellOpcode::FsetpCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_f32(form, raw, off)?;
                 self.lower_fsetp(raw, b, guard, off)?;
             }
             MaxwellOpcode::Mufu => self.lower_mufu(raw, guard, off)?,
-            MaxwellOpcode::FmnmxReg => {
-                let b = self.read_f32(reg_field(raw, 20));
+            MaxwellOpcode::FmnmxReg | MaxwellOpcode::FmnmxCbuf | MaxwellOpcode::FmnmxImm => {
+                let form = match opcode {
+                    MaxwellOpcode::FmnmxReg => SrcForm::Reg,
+                    MaxwellOpcode::FmnmxCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_f32(form, raw, off)?;
                 self.lower_fmnmx(raw, b, guard, off)?;
             }
-            MaxwellOpcode::FmnmxCbuf => {
-                let b = self.read_cbuf_f32(raw, off)?;
-                self.lower_fmnmx(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::FmnmxImm => {
-                let b = self.read_imm20_f32(raw);
-                self.lower_fmnmx(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::I2fReg => {
-                let src = self.read_u32(reg_field(raw, 20));
+            MaxwellOpcode::I2fReg | MaxwellOpcode::I2fCbuf | MaxwellOpcode::I2fImm => {
+                let form = match opcode {
+                    MaxwellOpcode::I2fReg => SrcForm::Reg,
+                    MaxwellOpcode::I2fCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let src = self.read_src_u32(form, raw, off)?;
                 self.lower_i2f(raw, src, guard, off)?;
             }
-            MaxwellOpcode::I2fCbuf => {
-                let src = self.read_cbuf_u32(raw, off)?;
-                self.lower_i2f(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::I2fImm => {
-                let src = self.read_imm20_u32(raw);
-                self.lower_i2f(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::F2iReg => {
-                let src = self.read_f32(reg_field(raw, 20));
-                self.lower_f2i(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::F2iCbuf => {
-                let src = self.read_cbuf_f32(raw, off)?;
+            MaxwellOpcode::F2iReg | MaxwellOpcode::F2iCbuf => {
+                let form = if opcode == MaxwellOpcode::F2iReg {
+                    SrcForm::Reg
+                } else {
+                    SrcForm::Cbuf
+                };
+                let src = self.read_src_f32(form, raw, off)?;
                 self.lower_f2i(raw, src, guard, off)?;
             }
             MaxwellOpcode::F2iImm => {

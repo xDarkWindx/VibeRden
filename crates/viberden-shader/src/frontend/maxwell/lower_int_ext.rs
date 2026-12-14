@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -477,7 +477,7 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));
-        let op_b = self.read_imm32_u32(raw);
+        let op_b = self.read_src_u32(SrcForm::Imm32, raw, offset)?;
         let hi = ((raw >> 53) & 1) != 0;
         let signed_a = ((raw >> 54) & 1) != 0;
         let signed_b = ((raw >> 55) & 1) != 0;

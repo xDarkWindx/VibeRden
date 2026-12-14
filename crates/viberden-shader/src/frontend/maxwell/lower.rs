@@ -26,6 +26,40 @@ pub struct MaxwellLowerOutput {
 pub(super) const REG_RZ: usize = 255;
 pub(super) const PRED_PT: u8 = 7;
 
+/// Unified Maxwell `SM_53` operand source form for `Reg`/`Cbuf`/`Imm20`/`Imm32` instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SrcForm {
+    Reg,
+    Cbuf,
+    Imm20,
+    Imm32,
+}
+
+/// Floating-point input modifier flags (`abs` applied before `neg`, matching Maxwell SASS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FpMods {
+    pub(super) abs: bool,
+    pub(super) neg: bool,
+}
+
+impl FpMods {
+    #[must_use]
+    pub(super) const fn from_bits(raw: u64, abs_bit: u32, neg_bit: u32) -> Self {
+        Self {
+            abs: ((raw >> abs_bit) & 1) != 0,
+            neg: ((raw >> neg_bit) & 1) != 0,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn neg_only(raw: u64, neg_bit: u32) -> Self {
+        Self {
+            abs: false,
+            neg: ((raw >> neg_bit) & 1) != 0,
+        }
+    }
+}
+
 struct PendingJoin {
     branch_blk: BlockId,
     saved_regs: [Option<ValueId>; 256],
@@ -438,14 +472,42 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn apply_fp_mods(&mut self, mut val: ValueId, abs: bool, neg: bool) -> ValueId {
-        if abs {
+    pub(super) fn apply_fp_mods(&mut self, mut val: ValueId, mods: FpMods) -> ValueId {
+        if mods.abs {
             val = self.emit(Some(IrType::F32), Inst::FAbs(val));
         }
-        if neg {
+        if mods.neg {
             val = self.emit(Some(IrType::F32), Inst::FNeg(val));
         }
         val
+    }
+
+    pub(super) fn read_src_u32(
+        &mut self,
+        form: SrcForm,
+        raw: u64,
+        offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        match form {
+            SrcForm::Reg => Ok(self.read_u32(reg_field(raw, 20))),
+            SrcForm::Cbuf => self.read_cbuf_u32(raw, offset),
+            SrcForm::Imm20 => Ok(self.read_imm20_u32(raw)),
+            SrcForm::Imm32 => Ok(self.read_imm32_u32(raw)),
+        }
+    }
+
+    pub(super) fn read_src_f32(
+        &mut self,
+        form: SrcForm,
+        raw: u64,
+        offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        match form {
+            SrcForm::Reg => Ok(self.read_f32(reg_field(raw, 20))),
+            SrcForm::Cbuf => self.read_cbuf_f32(raw, offset),
+            SrcForm::Imm20 => Ok(self.read_imm20_f32(raw)),
+            SrcForm::Imm32 => Ok(self.read_imm32_f32(raw)),
+        }
     }
 
     pub(super) fn apply_fp_sat(&mut self, val: ValueId) -> ValueId {
@@ -2020,6 +2082,99 @@ mod tests {
                 lower_maxwell(&fs_hdr, &pack_bundles(&[bad_texs, exit_pt()]), &cfg),
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn src_form_reg_cbuf_imm20_disambiguation_across_fp_and_int_ops() {
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false))
+                .unwrap();
+        let cfg = TranslateConfig::default();
+        let lower_insts = |insns: &[u64]| -> Vec<Inst> {
+            lower_maxwell(&fs_hdr, &pack_bundles(insns), &cfg)
+                .unwrap()
+                .program
+                .blocks
+                .into_iter()
+                .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+                .collect()
+        };
+        let has_cbuf = |insts: &[Inst]| insts.iter().any(|i| matches!(i, Inst::LoadCbuf { .. }));
+        let has_imm_f = |insts: &[Inst]| {
+            insts
+                .iter()
+                .any(|i| matches!(i, Inst::ConstF32(b) if (*b & 0x7FFF_FFFF) == (1u32 << 12)))
+        };
+        let has_imm_u = |insts: &[Inst]| {
+            insts
+                .iter()
+                .any(|i| matches!(i, Inst::ConstU32(1 | 0xFFF8_0001)))
+        };
+
+        // FP ops: Reg (no cbuf, no imm20), Cbuf (LoadCbuf), Imm20 (ConstF32)
+        for (reg_op, cbuf_op, imm_op, extra) in [
+            (0x5C58u64, 0x4C58u64, 0x3858u64, 0u64),       // FADD
+            (0x5C68u64, 0x4C68u64, 0x3868u64, 0u64),       // FMUL
+            (0x5980u64, 0x4980u64, 0x3280u64, 2u64 << 39), // FFMA
+            (0x5BB0u64, 0x4BB0u64, 0x36B0u64, (2u64 << 48) | (7u64 << 39)), // FSETP (Eq)
+            (0x5C60u64, 0x4C60u64, 0x3860u64, 7u64 << 39), // FMNMX
+        ] {
+            let r = lower_insts(&[
+                mov32i(1, 2.0f32.to_bits()),
+                (reg_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(!has_cbuf(&r) && !has_imm_f(&r), "reg 0x{reg_op:04x}");
+            let c = lower_insts(&[
+                (cbuf_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(has_cbuf(&c), "cbuf 0x{cbuf_op:04x}");
+            let im = lower_insts(&[
+                (imm_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(has_imm_f(&im) && !has_cbuf(&im), "imm 0x{imm_op:04x}");
+        }
+
+        // I2F Reg vs Cbuf vs Imm20 (dst=32, src=32 -> (2<<10)|(2<<8))
+        let i2f_bits = (2u64 << 10) | (2u64 << 8);
+        let i2f_r = lower_insts(&[
+            mov32i(1, 9),
+            (0x5CB8u64 << 48) | (1u64 << 20) | PT | i2f_bits,
+            exit_pt(),
+        ]);
+        assert!(!has_cbuf(&i2f_r) && !has_imm_u(&i2f_r));
+        let i2f_c = lower_insts(&[(0x4CB8u64 << 48) | (1u64 << 20) | PT | i2f_bits, exit_pt()]);
+        assert!(has_cbuf(&i2f_c));
+        let i2f_i = lower_insts(&[(0x38B8u64 << 48) | (1u64 << 20) | PT | i2f_bits, exit_pt()]);
+        assert!(has_imm_u(&i2f_i));
+
+        // Int ops: IADD, IADD3, LOP, SEL, ISETP (Reg vs Cbuf vs Imm20)
+        for (reg_op, cbuf_op, imm_op, extra) in [
+            (0x5C10u64, 0x4C10u64, 0x3810u64, 0u64),       // IADD
+            (0x5CC0u64, 0x4CC0u64, 0x38C0u64, 2u64 << 39), // IADD3
+            (0x5C40u64, 0x4C40u64, 0x3840u64, 7u64 << 48), // LOP (dest_pred=PT)
+            (0x5CA0u64, 0x4CA0u64, 0x38A0u64, 7u64 << 39), // SEL
+            (0x5B60u64, 0x4B60u64, 0x3660u64, (2u64 << 49) | (7u64 << 39)), // ISETP (Eq)
+        ] {
+            let r = lower_insts(&[
+                mov32i(1, 9),
+                (reg_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(!has_cbuf(&r) && !has_imm_u(&r), "reg 0x{reg_op:04x}");
+            let c = lower_insts(&[
+                (cbuf_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(has_cbuf(&c), "cbuf 0x{cbuf_op:04x}");
+            let im = lower_insts(&[
+                (imm_op << 48) | extra | (1u64 << 20) | PT | (1u64 << 8),
+                exit_pt(),
+            ]);
+            assert!(has_imm_u(&im) && !has_cbuf(&im), "imm 0x{imm_op:04x}");
         }
     }
 }

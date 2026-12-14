@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, reg_field};
+use crate::frontend::maxwell::lower::{FpMods, LowerCtx, SrcForm, reg_field};
 use crate::ir::{Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -80,8 +80,8 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let mut op_a = self.apply_fp_mods(src_a, ((raw >> 54) & 1) != 0, ((raw >> 43) & 1) != 0);
-        let mut op_b = self.apply_fp_mods(src_b, ((raw >> 44) & 1) != 0, ((raw >> 53) & 1) != 0);
+        let mut op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 54, 43));
+        let mut op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 44, 53));
         if ((raw >> 55) & 1) != 0 {
             op_a = self.flush_subnormal_f32(op_a);
             op_b = self.flush_subnormal_f32(op_b);
@@ -152,9 +152,9 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let src_b = self.read_imm32_f32(raw);
-        let op_a = self.apply_fp_mods(src_a, ((raw >> 54) & 1) != 0, ((raw >> 56) & 1) != 0);
-        let op_b = self.apply_fp_mods(src_b, ((raw >> 57) & 1) != 0, ((raw >> 53) & 1) != 0);
+        let src_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
+        let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 54, 56));
+        let op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 57, 53));
         let ftz = ((raw >> 55) & 1) != 0;
         self.lower_fadd_core(dest, (op_a, op_b), ftz, false, guard);
         Ok(())
@@ -174,7 +174,7 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
-        let op_b = self.read_imm32_f32(raw);
+        let op_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 55) & 1) != 0;
         self.lower_fmul_core(dest, (op_a, op_b), (fmz, 0, sat), guard, offset)
@@ -194,10 +194,10 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
-        let src_b = self.read_imm32_f32(raw);
+        let src_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
         let src_c = self.read_f32(dest);
-        let op_a = self.apply_fp_mods(src_a, false, ((raw >> 56) & 1) != 0);
-        let op_c = self.apply_fp_mods(src_c, false, ((raw >> 57) & 1) != 0);
+        let op_a = self.apply_fp_mods(src_a, FpMods::neg_only(raw, 56));
+        let op_c = self.apply_fp_mods(src_c, FpMods::neg_only(raw, 57));
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 55) & 1) != 0;
         self.lower_ffma_core(dest, (op_a, src_b, op_c), fmz, sat, guard, offset)
@@ -205,7 +205,7 @@ impl LowerCtx<'_> {
 
     fn lower_rro(&mut self, raw: u64, src: ValueId, guard: Option<ValueId>) {
         let dest = reg_field(raw, 0);
-        let res = self.apply_fp_mods(src, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
+        let res = self.apply_fp_mods(src, FpMods::from_bits(raw, 49, 45));
         self.write_f32(dest, res, guard);
     }
 }

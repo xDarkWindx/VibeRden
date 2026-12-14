@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, reg_field};
+use crate::frontend::maxwell::lower::{FpMods, LowerCtx, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -311,7 +311,7 @@ impl LowerCtx<'_> {
                 ty: IrType::F32,
             },
         );
-        let op_a = self.apply_fp_mods(non_nan, abs, neg);
+        let op_a = self.apply_fp_mods(non_nan, FpMods { abs, neg });
         let op_a = if ftz {
             self.flush_subnormal_f32(op_a)
         } else {
@@ -427,10 +427,8 @@ impl LowerCtx<'_> {
         };
         let dest = reg_field(raw, 0);
         let ftz = ((raw >> 44) & 1) != 0;
-        let abs = ((raw >> 49) & 1) != 0;
-        let neg = ((raw >> 45) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
-        let mut input = self.apply_fp_mods(src, abs, neg);
+        let mut input = self.apply_fp_mods(src, FpMods::from_bits(raw, 49, 45));
         if ftz {
             input = self.flush_subnormal_f32(input);
         }

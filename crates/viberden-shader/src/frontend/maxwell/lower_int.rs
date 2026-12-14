@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -267,46 +267,37 @@ impl LowerCtx<'_> {
         off: u32,
     ) -> Result<(), ShaderError> {
         match opcode {
-            MaxwellOpcode::IaddReg => {
-                let b = self.read_u32(reg_field(raw, 20));
+            MaxwellOpcode::IaddReg | MaxwellOpcode::IaddCbuf | MaxwellOpcode::IaddImm => {
+                let form = match opcode {
+                    MaxwellOpcode::IaddReg => SrcForm::Reg,
+                    MaxwellOpcode::IaddCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_u32(form, raw, off)?;
                 self.lower_iadd(raw, b, guard, off)?;
             }
-            MaxwellOpcode::IaddCbuf => {
-                let b = self.read_cbuf_u32(raw, off)?;
-                self.lower_iadd(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::IaddImm => {
-                let b = self.read_imm20_u32(raw);
-                self.lower_iadd(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::Iadd3Reg => {
-                if ((raw >> 31) & 0xFF) != 0 {
+            MaxwellOpcode::Iadd3Reg | MaxwellOpcode::Iadd3Cbuf | MaxwellOpcode::Iadd3Imm => {
+                if opcode == MaxwellOpcode::Iadd3Reg && ((raw >> 31) & 0xFF) != 0 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
                         detail: "IADD3_reg shift or half-operand modifiers not supported",
                     });
                 }
-                let b = self.read_u32(reg_field(raw, 20));
+                let form = match opcode {
+                    MaxwellOpcode::Iadd3Reg => SrcForm::Reg,
+                    MaxwellOpcode::Iadd3Cbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_u32(form, raw, off)?;
                 self.lower_iadd3(raw, b, guard, off)?;
             }
-            MaxwellOpcode::Iadd3Cbuf => {
-                let b = self.read_cbuf_u32(raw, off)?;
-                self.lower_iadd3(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::Iadd3Imm => {
-                let b = self.read_imm20_u32(raw);
-                self.lower_iadd3(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::LopReg => {
-                let b = self.read_u32(reg_field(raw, 20));
-                self.lower_lop(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::LopCbuf => {
-                let b = self.read_cbuf_u32(raw, off)?;
-                self.lower_lop(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::LopImm => {
-                let b = self.read_imm20_u32(raw);
+            MaxwellOpcode::LopReg | MaxwellOpcode::LopCbuf | MaxwellOpcode::LopImm => {
+                let form = match opcode {
+                    MaxwellOpcode::LopReg => SrcForm::Reg,
+                    MaxwellOpcode::LopCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_u32(form, raw, off)?;
                 self.lower_lop(raw, b, guard, off)?;
             }
             MaxwellOpcode::Lop3Reg | MaxwellOpcode::Lop3Cbuf | MaxwellOpcode::Lop3Imm => {
@@ -314,11 +305,12 @@ impl LowerCtx<'_> {
             }
             MaxwellOpcode::SelReg | MaxwellOpcode::SelCbuf | MaxwellOpcode::SelImm => {
                 let op_a = self.read_u32(reg_field(raw, 8));
-                let op_b = match opcode {
-                    MaxwellOpcode::SelReg => self.read_u32(reg_field(raw, 20)),
-                    MaxwellOpcode::SelCbuf => self.read_cbuf_u32(raw, off)?,
-                    _ => self.read_imm20_u32(raw),
+                let form = match opcode {
+                    MaxwellOpcode::SelReg => SrcForm::Reg,
+                    MaxwellOpcode::SelCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
                 };
+                let op_b = self.read_src_u32(form, raw, off)?;
                 let pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
                 let neg_pred = ((raw >> 42) & 1) != 0;
                 let cond = self.read_pred(pred_idx, neg_pred);
@@ -333,16 +325,13 @@ impl LowerCtx<'_> {
                 );
                 self.write_u32(reg_field(raw, 0), res, guard);
             }
-            MaxwellOpcode::IsetpReg => {
-                let b = self.read_u32(reg_field(raw, 20));
-                self.lower_isetp(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::IsetpCbuf => {
-                let b = self.read_cbuf_u32(raw, off)?;
-                self.lower_isetp(raw, b, guard, off)?;
-            }
-            MaxwellOpcode::IsetpImm => {
-                let b = self.read_imm20_u32(raw);
+            MaxwellOpcode::IsetpReg | MaxwellOpcode::IsetpCbuf | MaxwellOpcode::IsetpImm => {
+                let form = match opcode {
+                    MaxwellOpcode::IsetpReg => SrcForm::Reg,
+                    MaxwellOpcode::IsetpCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
+                };
+                let b = self.read_src_u32(form, raw, off)?;
                 self.lower_isetp(raw, b, guard, off)?;
             }
             other => self.lower_stage2_int_op(other, raw, guard, off)?,

@@ -1033,6 +1033,19 @@ mod tests {
                 ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg)
             );
         }
+    }
+
+    #[test]
+    fn fragment_flags_and_alpha_test_cache_key_collision_free() {
+        let code = [0xAAu8; 32];
+        let hdr = [0x11u8; 80];
+        let cfg_float = TranslateConfig::default();
+        let frag_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_float);
+        let vert_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_float);
+        let comp_default =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg_float);
 
         // Fragment stage keys MUST differ across alpha_test funcs & refs (Always == None); Vertex invariant.
         let mut cfg_at_always = cfg_float;
@@ -1087,8 +1100,12 @@ mod tests {
                         alpha_test: at,
                         ..cfg_float
                     };
-                    let k =
-                        ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg);
+                    let k = ShaderCacheKey::compute_for_config(
+                        &code,
+                        ShaderStage::Fragment,
+                        &hdr,
+                        &cfg,
+                    );
                     assert!(
                         !all_frag_keys.contains(&k),
                         "collision for inv={inv} q24={q24} at={at:?}"

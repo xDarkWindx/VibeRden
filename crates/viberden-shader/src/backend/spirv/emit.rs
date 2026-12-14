@@ -2046,7 +2046,12 @@ fn emit_store_attr_inst(
     if key == VarKey::OutputFragDepth {
         let var_id = b.declare_io_var(key)?;
         let src_id = lookup_val(value, val_map)?;
-        push_op(&mut b.body, OP_STORE, &[var_id, src_id]);
+        let out_id = if b.stage == ShaderStage::Fragment && b.config.quantize_frag_depth_unorm24 {
+            emit_quantize_unorm24_value(b, src_id)
+        } else {
+            src_id
+        };
+        push_op(&mut b.body, OP_STORE, &[var_id, out_id]);
         return Ok(());
     }
     if key == VarKey::OutputSampleMask {
@@ -2264,23 +2269,26 @@ const F32_INF_EXP_BITS: u32 = 0x7F80_0000;
 /// with exact 24-bit UNORM spacing for host devices emulating `D24_UNORM_S8_UINT` via
 /// `D32_SFLOAT_S8_UINT`.
 ///
-/// Must run strictly after all `StorageClass Function` `OpVariable` declarations in `blk_idx == 0`
-/// per SPIR-V §2.16.1.
-fn emit_frag_depth_unorm24_prologue(
-    b: &mut SpirvBuilder<'_>,
-    frag_coord_var: u32,
-    frag_depth_var: u32,
-) {
-    let idx_z = b.const_u32(2);
-    let ptr_z = b.alloc_id();
-    let raw_z = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_ACCESS_CHAIN,
-        &[b.ty_ptr_in_f32, ptr_z, frag_coord_var, idx_z],
-    );
-    push_op(&mut b.body, OP_LOAD, &[b.ty_f32, raw_z, ptr_z]);
+/// Returns `true` when the IR explicitly stores `AttrId::FragDepth` (either in collected resources
+/// or directly in block instructions when `emit_spirv_with_config` is invoked without `collect_resources`).
+fn ir_writes_frag_depth(program: &IrProgram) -> bool {
+    program.resources.output_attrs.contains(&AttrId::FragDepth)
+        || program.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttr {
+                        attr: AttrId::FragDepth,
+                        ..
+                    }
+                )
+            })
+        })
+}
 
+/// Emits exact 24-bit UNORM quantization of an `f32` depth value `raw_z` (`D-Δ14-1` §2/§3.1),
+/// guarding non-finite values bitwise and decorating all 4 FP ops with `NoContraction`.
+fn emit_quantize_unorm24_value(b: &mut SpirvBuilder<'_>, raw_z: u32) -> u32 {
     // Bitwise non-finite guard ((bits & 0x7FFF_FFFF) >= 0x7F80_0000 -> 0.0) stays immune to
     // fast-math/nnan assumptions and aligns NaN / +/-Inf handling with CPU UNORM24 conversion.
     let abs_mask = b.const_u32(F32_ABS_MASK);
@@ -2374,7 +2382,26 @@ fn emit_frag_depth_unorm24_prologue(
         &[quantized, DEC_NO_CONTRACTION],
     );
     push_op(&mut b.body, OP_FADD, &[b.ty_f32, quantized, t, t2]);
+    quantized
+}
 
+/// Must run strictly after all `StorageClass Function` `OpVariable` declarations in `blk_idx == 0`
+/// per SPIR-V §2.16.1.
+fn emit_frag_depth_unorm24_prologue(
+    b: &mut SpirvBuilder<'_>,
+    frag_coord_var: u32,
+    frag_depth_var: u32,
+) {
+    let idx_z = b.const_u32(2);
+    let ptr_z = b.alloc_id();
+    let raw_z = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[b.ty_ptr_in_f32, ptr_z, frag_coord_var, idx_z],
+    );
+    push_op(&mut b.body, OP_LOAD, &[b.ty_f32, raw_z, ptr_z]);
+    let quantized = emit_quantize_unorm24_value(b, raw_z);
     push_op(&mut b.body, OP_STORE, &[frag_depth_var, quantized]);
 }
 
@@ -2478,7 +2505,8 @@ pub fn emit_spirv_with_config(
     } else {
         None
     };
-    let frag_depth_vars = if quantize_frag_depth {
+    let writes_frag_depth = ir_writes_frag_depth(program);
+    let frag_depth_vars = if quantize_frag_depth && !writes_frag_depth {
         let frag_coord_var = b.declare_io_var(VarKey::InputPosition)?;
         let frag_depth_var = b.declare_io_var(VarKey::OutputFragDepth)?;
         Some((frag_coord_var, frag_depth_var))

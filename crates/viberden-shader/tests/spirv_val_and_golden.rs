@@ -2937,12 +2937,12 @@ fn spirv_val_validates_w19_fragment_omap_depth_and_sample_mask() {
 fn count_spirv_op(spirv: &[u32], opcode: u16) -> usize {
     let mut idx = 5usize;
     let mut count = 0usize;
-    while idx < spirv.len() {
-        let wc = (spirv[idx] >> 16) as usize;
-        if (spirv[idx] & 0xFFFF) as u16 == opcode {
-            count += 1;
+    while let Some(&word) = spirv.get(idx) {
+        let wc = (word >> 16) as usize;
+        if (word & 0xFFFF) as u16 == opcode {
+            count = count.saturating_add(1);
         }
-        idx += wc.max(1);
+        idx = idx.saturating_add(wc.max(1));
     }
     count
 }
@@ -2995,7 +2995,10 @@ fn spirv_val_validates_w19_alpha_test_nan_guard_and_never_without_rt0() {
         ..TranslateConfig::default()
     };
     let res_nan_ref = translate_maxwell_to_spirv(&fs_color_stream, &cfg_nan_ref).unwrap();
-    assert_spirv_val_ok("w19_alpha_test_nan_ref_unconditional_kill", &res_nan_ref.spirv);
+    assert_spirv_val_ok(
+        "w19_alpha_test_nan_ref_unconditional_kill",
+        &res_nan_ref.spirv,
+    );
     assert_eq!(count_spirv_op(&res_nan_ref.spirv, op_kill), 1);
     assert_eq!(count_spirv_op(&res_nan_ref.spirv, op_ford_not_equal), 0);
 
@@ -3016,4 +3019,68 @@ fn spirv_val_validates_w19_alpha_test_nan_guard_and_never_without_rt0() {
     let res_never = translate_maxwell_to_spirv(&fs_depth_stream, &cfg_never).unwrap();
     assert_spirv_val_ok("w19_alpha_test_never_depth_only_no_rt0", &res_never.spirv);
     assert_eq!(count_spirv_op(&res_never.spirv, op_kill), 1);
+}
+
+#[test]
+fn spirv_val_validates_d14_1_omap_depth_with_quantize_frag_depth_unorm24() {
+    let op_decorate: u16 = 71;
+    let op_ext_inst: u16 = 12;
+    let dec_built_in: u32 = 11;
+    let dec_no_contraction: u32 = 42;
+    let builtin_frag_coord: u32 = 15;
+    let builtin_frag_depth: u32 = 22;
+    let glsl_round_even: u32 = 2;
+
+    let mut fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    fs_hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes()); // omap_depth = 1
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.0_f32.to_bits()),
+            enc_mov32i(2, 0.0_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_mov32i(4, 0.3_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let cfg_q24 = TranslateConfig {
+        quantize_frag_depth_unorm24: true,
+        ..TranslateConfig::default()
+    };
+    let res_off = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+    let res_on = translate_maxwell_to_spirv(&stream, &cfg_q24).unwrap();
+    assert_ne!(res_off.spirv, res_on.spirv);
+    assert_spirv_val_ok("d14_1_omap_depth_quantize_unorm24", &res_on.spirv);
+
+    // Must NOT declare BuiltIn FragCoord (prologue omitted when IR writes FragDepth),
+    // MUST declare BuiltIn FragDepth, 4 NoContraction decorations, and RoundEven.
+    let mut frag_coord_decs = 0usize;
+    let mut frag_depth_decs = 0usize;
+    let mut no_contraction_decs = 0usize;
+    let mut round_even_ops = 0usize;
+    let mut idx = 5usize;
+    while idx < res_on.spirv.len() {
+        let wc = (res_on.spirv[idx] >> 16) as usize;
+        let op = (res_on.spirv[idx] & 0xFFFF) as u16;
+        if op == op_decorate && wc >= 3 {
+            let dec = res_on.spirv[idx + 2];
+            if dec == dec_built_in && wc >= 4 {
+                if res_on.spirv[idx + 3] == builtin_frag_coord {
+                    frag_coord_decs += 1;
+                } else if res_on.spirv[idx + 3] == builtin_frag_depth {
+                    frag_depth_decs += 1;
+                }
+            } else if dec == dec_no_contraction {
+                no_contraction_decs += 1;
+            }
+        } else if op == op_ext_inst && wc >= 5 && res_on.spirv[idx + 4] == glsl_round_even {
+            round_even_ops += 1;
+        }
+        idx += wc.max(1);
+    }
+    assert_eq!(frag_coord_decs, 0, "FragCoord prologue must be omitted");
+    assert_eq!(frag_depth_decs, 1);
+    assert_eq!(no_contraction_decs, 4);
+    assert_eq!(round_even_ops, 1);
 }

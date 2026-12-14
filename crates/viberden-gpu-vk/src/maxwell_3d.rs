@@ -1263,6 +1263,11 @@ pub(crate) fn resolve_pipeline_depth_contract(
         limits.d24_unorm_s8_supported,
         limits.d32_sfloat_s8_supported,
     )?;
+    if depth_emulated_via_d32 && rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bias_unsupported_on_emulated_d24",
+        ));
+    }
     let quantize_frag_depth_unorm24 = depth_emulated_via_d32
         && (depth_state.test_enable || depth_state.write_enable)
         && !rasterizer_state.rasterizer_discard_enable;
@@ -9027,6 +9032,42 @@ mod tests {
         assert_eq!(
             super::validate_depth_bias_params(DepthBiasMode::Disabled, bias, &limits),
             Ok((0.0, 0.0, 0.0))
+        );
+        // D-Δ14-1 [D3]: depth bias fails closed on emulated D24, allowed on native D24 and D32.
+        let bias_rs = RasterizerState {
+            depth_bias_mode: DepthBiasMode::Enabled,
+            ..RasterizerState::default()
+        };
+        let mut emu_limits = test_device_limits();
+        emu_limits.d24_unorm_s8_supported = false;
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &emu_limits,
+                DepthState::default(),
+                bias_rs,
+            ),
+            Err(VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_bias_unsupported_on_emulated_d24"
+            ))
+        );
+        assert!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                &emu_limits,
+                DepthState::default(),
+                bias_rs,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &test_device_limits(),
+                DepthState::default(),
+                bias_rs,
+            )
+            .is_ok()
         );
 
         // Live Maxwell3dDeviceLimits::from_context enables all 3 extra features on RTX.

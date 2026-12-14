@@ -546,21 +546,20 @@ fn map_maxwell_unscaled_viewport(
     target_width: u32,
     target_height: u32,
 ) -> Result<Maxwell3dViewport, GpuExecError> {
-    let (raw_x, raw_y, width, raw_height) =
-        if surface_clip.width == 0 || surface_clip.height == 0 {
-            let w = u16::try_from(target_width)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
-            let h = u16::try_from(target_height)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
-            (0.0_f32, 0.0_f32, f32::from(w), f32::from(h))
-        } else {
-            (
-                f32::from(surface_clip.x),
-                f32::from(surface_clip.y),
-                f32::from(surface_clip.width),
-                f32::from(surface_clip.height),
-            )
-        };
+    let (raw_x, raw_y, width, raw_height) = if surface_clip.width == 0 || surface_clip.height == 0 {
+        let w = u16::try_from(target_width)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+        let h = u16::try_from(target_height)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"))?;
+        (0.0_f32, 0.0_f32, f32::from(w), f32::from(h))
+    } else {
+        (
+            f32::from(surface_clip.x),
+            f32::from(surface_clip.y),
+            f32::from(surface_clip.width),
+            f32::from(surface_clip.height),
+        )
+    };
     if width <= 0.0 || raw_height <= 0.0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
     }
@@ -576,6 +575,23 @@ fn map_maxwell_unscaled_viewport(
         min_depth: 0.0,
         max_depth: 1.0,
     })
+}
+
+fn resolve_draw_viewport(
+    cmd: &Maxwell3dDrawSnapshot,
+    target_width: u32,
+    target_height: u32,
+) -> Result<Maxwell3dViewport, GpuExecError> {
+    if cmd.viewport_scale_offset_enable {
+        map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)
+    } else {
+        map_maxwell_unscaled_viewport(
+            cmd.window_origin,
+            cmd.surface_clip,
+            target_width,
+            target_height,
+        )
+    }
 }
 
 fn forward_branch_target(word_offset: u32, raw: u64) -> Option<u32> {
@@ -2287,6 +2303,11 @@ fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
                 op: "maxwell3d_zeta_d24_unsupported_on_device",
             }
         }
+        VkBackendError::UnsupportedDeviceFeature(
+            "maxwell3d_depth_bias_unsupported_on_emulated_d24",
+        ) => GpuExecError::UnsupportedOp {
+            op: "maxwell3d_depth_bias_unsupported_on_emulated_d24",
+        },
         VkBackendError::UnsupportedDeviceFeature(_) => GpuExecError::UnsupportedOp {
             op: "maxwell3d_vk_unsupported",
         },
@@ -3264,16 +3285,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
-        let viewport = if cmd.viewport_scale_offset_enable {
-            map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)?
-        } else {
-            map_maxwell_unscaled_viewport(
-                cmd.window_origin,
-                cmd.surface_clip,
-                ctx.pixel_width,
-                ctx.height,
-            )?
-        };
+        let viewport = resolve_draw_viewport(cmd, ctx.pixel_width, ctx.height)?;
         let scissor = map_draw_scissor(
             cmd.scissor,
             cmd.window_origin,
@@ -10075,6 +10087,14 @@ mod tests {
             }
         );
         assert_eq!(
+            vk_err_to_exec_err(&VkBackendError::UnsupportedDeviceFeature(
+                "maxwell3d_depth_bias_unsupported_on_emulated_d24"
+            )),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_depth_bias_unsupported_on_emulated_d24"
+            }
+        );
+        assert_eq!(
             vk_err_to_exec_err(&VkBackendError::UnsupportedDeviceFeature("other")),
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vk_unsupported"
@@ -12200,7 +12220,7 @@ mod tests {
 
         let setup = build_w18_depth_bounds_setup_pb(prog_va, vb_va, rt_va, z_va, w, h);
         let mut submit = |seq: u64, pb: &[u32], bus: &mut SparseBus| {
-            let va = cmd_va + seq * 0x1000;
+            let va = cmd_va.saturating_add(seq.saturating_mul(0x1000));
             bus.write_words(va, pb);
             exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(seq),
@@ -12915,7 +12935,7 @@ mod tests {
             push_one(&mut pb_n, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
             push_one(&mut pb_n, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
             push_one(&mut pb_n, maxwell3d_reg::DRAW_END, 0);
-            let va = cmd_va + seq * 0x1000;
+            let va = cmd_va.saturating_add(seq.saturating_mul(0x1000));
             bus.write_words(va, &pb_n);
             exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(seq),
@@ -13360,9 +13380,15 @@ mod tests {
             height: 3,
         };
         let vp_u = map_maxwell_unscaled_viewport(upper, clip_sub, 8, 8).unwrap();
-        assert_eq!((vp_u.x, vp_u.y, vp_u.width, vp_u.height), (2.0, 1.0, 4.0, 3.0));
+        assert_eq!(
+            (vp_u.x, vp_u.y, vp_u.width, vp_u.height),
+            (2.0, 1.0, 4.0, 3.0)
+        );
         let vp_l = map_maxwell_unscaled_viewport(lower, clip_sub, 8, 8).unwrap();
-        assert_eq!((vp_l.x, vp_l.y, vp_l.width, vp_l.height), (2.0, 4.0, 4.0, -3.0));
+        assert_eq!(
+            (vp_l.x, vp_l.y, vp_l.width, vp_l.height),
+            (2.0, 4.0, 4.0, -3.0)
+        );
         // Zero clip falls back to target dimensions and still applies LowerLeft Y-flip.
         let clip_zero = Maxwell3dSurfaceClip {
             x: 0,
@@ -13379,11 +13405,45 @@ mod tests {
         assert!(map_maxwell_unscaled_viewport(upper, clip_zero, 0, 6).is_err());
     }
 
+    fn submit_alpha_nan_pass(
+        exec: &mut MaxwellChannelExecutor,
+        sink: &mut VkMaxwell3dSink,
+        bus: &mut SparseBus,
+        cmd_va: u64,
+        seq: u64,
+        fs_off: u32,
+        ref_bits: u32,
+    ) {
+        let mut pb = Vec::new();
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, fs_off]);
+        push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_ENABLED, 1);
+        push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_FUNC, 0x205); // NotEqual
+        push_one(&mut pb, maxwell3d_reg::ALPHA_TEST_REF, ref_bits);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        let va = cmd_va.saturating_add(seq.saturating_mul(0x1000));
+        bus.write_words(va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(seq),
+            &[make_gpfifo_entry(va, pb.len())],
+            bus,
+            sink,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn rtx_w19_unscaled_viewport_lower_left_subrect_and_alpha_test_nan_discard() {
         let (w, h) = (8u32, 8u32);
-        let (rt_va, vb_va, prog_va, cmd_va) =
-            (0x0010_0000u32, 0x0014_0000u32, 0x0018_0000u32, 0x0020_0000u64);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
         let mut bus = SparseBus::default();
         bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
 
@@ -13496,9 +13556,21 @@ mod tests {
             let off = ((y * w + x) * 4) as usize;
             [fb[off], fb[off + 1], fb[off + 2], fb[off + 3]]
         };
-        assert_eq!(px(2, 2)[0], 255, "LowerLeft top-left of sub-rect must be red");
-        assert_eq!(px(2, 5), [0, 0, 255, 255], "LowerLeft bottom of sub-rect must stay blue");
-        assert_eq!(px(0, 0), [0, 0, 255, 255], "outside sub-rect must stay blue");
+        assert_eq!(
+            px(2, 2)[0],
+            255,
+            "LowerLeft top-left of sub-rect must be red"
+        );
+        assert_eq!(
+            px(2, 5),
+            [0, 0, 255, 255],
+            "LowerLeft bottom of sub-rect must stay blue"
+        );
+        assert_eq!(
+            px(0, 0),
+            [0, 0, 255, 255],
+            "outside sub-rect must stay blue"
+        );
 
         // Pass 2 & 3 (B2 on physical AMD RX 9070 XT): both alpha=NaN and ref=NaN under NotEqual
         // must discard all fragments despite LLPC nnan fast-math.
@@ -13506,25 +13578,9 @@ mod tests {
             (2u64, 0x2000u32, 0.5_f32.to_bits()),
             (3u64, 0x1000u32, f32::NAN.to_bits()),
         ] {
-            let mut pb_nan = Vec::new();
-            push_one(&mut pb_nan, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
-            push_inc(&mut pb_nan, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, fs_off]);
-            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_ENABLED, 1);
-            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_FUNC, 0x205); // NotEqual
-            push_one(&mut pb_nan, maxwell3d_reg::ALPHA_TEST_REF, ref_bits);
-            push_one(&mut pb_nan, maxwell3d_reg::DRAW_BEGIN, 4);
-            push_one(&mut pb_nan, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
-            push_one(&mut pb_nan, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
-            push_one(&mut pb_nan, maxwell3d_reg::DRAW_END, 0);
-            let va = cmd_va + seq * 0x1000;
-            bus.write_words(va, &pb_nan);
-            exec.submit_gpfifo_with_3d_sink(
-                WorkSeq::new(seq),
-                &[make_gpfifo_entry(va, pb_nan.len())],
-                &mut bus,
-                &mut sink,
-            )
-            .unwrap();
+            submit_alpha_nan_pass(
+                &mut exec, &mut sink, &mut bus, cmd_va, seq, fs_off, ref_bits,
+            );
             let fb_nan = bus.read_bytes(u64::from(rt_va), (w * h * 4) as usize);
             let off = ((2 * w + 2) * 4) as usize;
             assert_eq!(
@@ -13533,6 +13589,148 @@ mod tests {
                 "NaN alpha-test must discard on GPU (seq={seq})"
             );
         }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_d14_1_omap_depth_quantizes_on_emulated_d24_and_depth_bias_fails_closed() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, zeta_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0012_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        bus.map_zero(u64::from(zeta_va), (w * h * 4) as usize);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.9, 1.0, //
+            3.0, -1.0, 0.9, 1.0, //
+            -1.0, 3.0, 0.9, 1.0, //
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        // FS writes explicit non-pow2 FragDepth = 0.3 (vertex Z is 0.9, proving FragCoord.z prologue was omitted!).
+        let mut fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        fs_hdr[76..80].copy_from_slice(&0x02u32.to_le_bytes()); // omap_depth = 1
+        let fs_omap_depth = build_shader_stream(
+            fs_hdr,
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_mov32i(5, 0.3_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_omap_depth);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 22).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new_with_d24_unorm_s8(
+            VkMaxwell3dSinkConfig {
+                validation: true,
+                ..VkMaxwell3dSinkConfig::default()
+            },
+            false,
+        );
+
+        // Pass 1: Clear D24 (0x14) to 0.3 + draw explicit omap_depth=0.3 with EQUAL -> must pass all 16 px.
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, u64::from(rt_va), w * 4, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, zeta_va, 0x14, 1 << 12],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, w, h);
+        push_programs_and_vb(
+            &mut pb,
+            u64::from(prog_va),
+            0,
+            0x1000,
+            u64::from(vb_va),
+            verts.len(),
+            16,
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 0, 1.0_f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 0.3_f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_WRITE_ENABLE, 1);
+        push_one(&mut pb, maxwell3d_reg::DEPTH_TEST_FUNC, 0x202); // Equal
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(sink.is_d24_emulated_via_d32());
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [255, 0, 0, 255]);
+        let z_word = u32::from_le_bytes(bus.read_bytes(u64::from(zeta_va), 4).try_into().unwrap());
+        // 0x14 is S8Z24 (z24 in high 24 bits [31:8]).
+        assert_eq!(z_word >> 8, super::f32_to_z24(0.3_f32));
+
+        // Pass 2: Enabling POLYGON_OFFSET_FILL on emulated D24 MUST fail closed.
+        let mut pb_bias = Vec::new();
+        push_one(&mut pb_bias, maxwell3d_reg::POLYGON_OFFSET_FILL_ENABLE, 1);
+        push_one(&mut pb_bias, maxwell3d_reg::DEPTH_BIAS, 2.0_f32.to_bits());
+        push_one(&mut pb_bias, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_bias, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_bias, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb_bias, maxwell3d_reg::DRAW_END, 0);
+        let bias_pb_va = cmd_va + 0x1000;
+        bus.write_words(bias_pb_va, &pb_bias);
+        let err = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(bias_pb_va, pb_bias.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_depth_bias_unsupported_on_emulated_d24"
+            }
+        );
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

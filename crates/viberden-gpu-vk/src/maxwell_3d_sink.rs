@@ -233,7 +233,7 @@ pub const fn map_maxwell_blend_op(raw: u32) -> Result<BlendOp, GpuExecError> {
     }
 }
 
-/// Maps a raw Maxwell `Blend::Factor` code (D3D `0x1..=0xA` or GL `0x4000..=0x4307`, `maxwell_3d.h:1030-1065`).
+/// Maps a raw Maxwell `Blend::Factor` code (D3D `0x1..=0xF` or GL `0x4000..=0xC004`, `maxwell_3d.h:1030-1070`).
 pub const fn map_maxwell_blend_factor(raw: u32) -> Result<BlendFactor, GpuExecError> {
     match raw {
         0x1 | 0x4000 => Ok(BlendFactor::Zero),
@@ -246,6 +246,11 @@ pub const fn map_maxwell_blend_factor(raw: u32) -> Result<BlendFactor, GpuExecEr
         0x8 | 0x4305 => Ok(BlendFactor::OneMinusDstAlpha),
         0x9 | 0x4306 => Ok(BlendFactor::DstColor),
         0xA | 0x4307 => Ok(BlendFactor::OneMinusDstColor),
+        0xB | 0x4308 => Ok(BlendFactor::SrcAlphaSaturate),
+        0xC | 0xC003 => Ok(BlendFactor::ConstantAlpha),
+        0xD | 0xC004 => Ok(BlendFactor::OneMinusConstantAlpha),
+        0xE | 0xC001 => Ok(BlendFactor::ConstantColor),
+        0xF | 0xC002 => Ok(BlendFactor::OneMinusConstantColor),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_blend_factor",
         }),
@@ -1437,6 +1442,7 @@ struct WorkerDrawReq {
     depth_state: DepthState,
     stencil_state: StencilState,
     blend_states: Vec<BlendState>,
+    blend_constants: [f32; 4],
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
@@ -1589,6 +1595,7 @@ impl WorkerState {
             blend_state: blend0,
             rasterizer_state: req.rasterizer_state,
         };
+        session.set_blend_constants(req.blend_constants);
         match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
@@ -2986,6 +2993,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             depth_state,
             stencil_state: ctx.stencil_state,
             blend_states,
+            blend_constants: cmd.blend_color_bits.map(f32::from_bits),
             rasterizer_state: ctx.rasterizer_state,
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
@@ -3472,7 +3480,7 @@ mod tests {
             assert_eq!(map_maxwell_blend_factor(gl), Ok(expected));
         }
         assert!(map_maxwell_blend_factor(0).is_err());
-        assert!(map_maxwell_blend_factor(0x4308).is_err());
+        assert!(map_maxwell_blend_factor(0x4309).is_err());
     }
 
     #[test]
@@ -4046,6 +4054,7 @@ mod tests {
                 dst_alpha_factor: 1,
                 color_write_mask: 0x0F,
             }; 8],
+            blend_color_bits: [0; 4],
             vertex_program: Maxwell3dShaderProgramSnapshot {
                 enabled: true,
                 gpu_va: GpuVAddr::new(0x9000),
@@ -10943,5 +10952,169 @@ mod tests {
         assert_eq!(dyn_cbufs[0].2.len(), 0x4000);
         assert_eq!(&dyn_cbufs[0].2[0..4], &0x1234_5678u32.to_le_bytes());
         assert!(dyn_cbufs[0].2[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn blend_factor_mapping_covers_constant_and_saturate_encodings() {
+        for (d3d, gl, expected) in [
+            (0x0B, 0x4308, BlendFactor::SrcAlphaSaturate),
+            (0x0C, 0xC003, BlendFactor::ConstantAlpha),
+            (0x0D, 0xC004, BlendFactor::OneMinusConstantAlpha),
+            (0x0E, 0xC001, BlendFactor::ConstantColor),
+            (0x0F, 0xC002, BlendFactor::OneMinusConstantColor),
+        ] {
+            assert_eq!(map_maxwell_blend_factor(d3d), Ok(expected));
+            assert_eq!(map_maxwell_blend_factor(gl), Ok(expected));
+        }
+        // Dual-source (0x10 / 0xC900) and unknown codes remain fail-closed.
+        for bad in [0x00, 0x10, 0xC900, 0xFFFF] {
+            assert_eq!(
+                map_maxwell_blend_factor(bad),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_blend_factor"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rtx_w17_blend_constants_src_alpha_saturate_and_separate_alpha() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 14).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        let rt_va = 0x0010_0000u64;
+        let prog_va = 0x0030_0000u64;
+        let vb_va = 0x0040_0000u64;
+        // Pre-seed RT0 (4x4 RGBA8) with dst = [0x40, 0x80, 0x20, 0xC0] (~[0.25, 0.5, 0.125, 0.75]).
+        let mut rt_init = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rt_init.extend_from_slice(&[0x40, 0x80, 0x20, 0xC0]);
+        }
+        bus.write_bytes(rt_va, &rt_init);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        // src = [1.0, 0.5, 0.0, 0.5]
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0f32.to_bits()),
+                enc_mov32i(1, 0.5f32.to_bits()),
+                enc_mov32i(2, 0.0f32.to_bits()),
+                enc_mov32i(3, 0.5f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, //
+            3.0, -1.0, 0.5, 1.0, //
+            -1.0, 3.0, 0.5, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        bus.write_bytes(vb_va, &verts);
+
+        // Pass 1: ConstantColor (0xC001) + Zero for RGB, OneMinusConstantAlpha (0xC004) + One (ReverseSubtract) for Alpha,
+        // WITHOUT writing BLEND_PER_TARGET[0].separate_alpha (proves boot default separate_alpha = 1 works!).
+        // blend_color = [0.5, 0.5, 1.0, 0.25]:
+        //   R = 1.0 * 0.5 = 0.5 (~128)
+        //   G = 0.5 * 0.5 = 0.25 (~64)
+        //   B = 0.0 * 1.0 = 0.0 (0)
+        //   A = dst_a * 1.0 - src_a * (1 - 0.25) = (192/255) - 0.5 * 0.75 = 0.75294 - 0.375 = 0.37794 (~96)
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb, 4, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::BLEND_COLOR_BASE,
+            &[
+                0.5f32.to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits(),
+                0.25f32.to_bits(),
+            ],
+        );
+        push_one(&mut pb, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 1);
+        push_one(&mut pb, maxwell3d_reg::BLEND_ENABLE_BASE, 1);
+        // Write BLEND_PER_TARGET[0] offsets +1..=+6 (deliberately skipping +0 separate_alpha).
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 1,
+            &[
+                0x8006, // Add_GL (color_op)
+                0xC001, // ConstantColor_GL (color_source)
+                0x4000, // Zero_GL (color_dest)
+                0x800B, // ReverseSubtract_GL (alpha_op)
+                0xC004, // OneMinusConstantAlpha_GL (alpha_source)
+                0x4001, // One_GL (alpha_dest)
+            ],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let px = bus.read_bytes(rt_va, 4);
+        assert!(px[0].abs_diff(128) <= 1, "R={}", px[0]);
+        assert!(px[1].abs_diff(64) <= 1, "G={}", px[1]);
+        assert_eq!(px[2], 0, "B={}", px[2]);
+        assert!(px[3].abs_diff(96) <= 1, "A={}", px[3]);
+
+        // Pass 2: SrcAlphaSaturate (0x4308): f = min(src_a=0.5, 1 - dst_a=(1 - 96/255)=0.6235) = 0.5 -> R = 1.0 * 0.5 = 0.5 (~128).
+        let mut pb2 = Vec::new();
+        push_inc(
+            &mut pb2,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 1,
+            &[0x8006, 0x4308, 0x4000, 0x8006, 0x4001, 0x4000],
+        );
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0051_0000, &pb2);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(0x0051_0000, pb2.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let px2 = bus.read_bytes(rt_va, 4);
+        assert!(px2[0].abs_diff(128) <= 1, "Pass2 R={}", px2[0]);
+        assert!(px2[3].abs_diff(128) <= 1, "Pass2 A={}", px2[3]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

@@ -845,7 +845,7 @@ const fn validate_rt_blend_support(
 const fn is_dst_alpha_factor(factor: BlendFactor) -> bool {
     matches!(
         factor,
-        BlendFactor::DstAlpha | BlendFactor::OneMinusDstAlpha
+        BlendFactor::DstAlpha | BlendFactor::OneMinusDstAlpha | BlendFactor::SrcAlphaSaturate
     )
 }
 
@@ -1440,7 +1440,11 @@ fn build_graphics_pipeline(
         .map(|&b| canonical_blend_state(b).to_vk_attachment())
         .collect();
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
-    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dyn_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::BLEND_CONSTANTS,
+    ];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let depth_vk_format = depth_format.to_vk();
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -1923,6 +1927,7 @@ pub struct Maxwell3dVkSession {
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
+    blend_constants: [f32; 4],
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -1990,6 +1995,7 @@ impl Maxwell3dVkSession {
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
+            blend_constants: [0.0; 4],
             _not_send_or_sync: PhantomData,
         })
     }
@@ -2013,6 +2019,11 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub const fn depth_reconfigure_count(&self) -> u64 {
         self.depth_reconfigure_count
+    }
+
+    /// Sets the dynamic Vulkan blend constant color (`vkCmdSetBlendConstants`) for subsequent draws.
+    pub const fn set_blend_constants(&mut self, rgba: [f32; 4]) {
+        self.blend_constants = rgba;
     }
 
     #[must_use]
@@ -3325,6 +3336,8 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_set_viewport(cb, 0, &[vk_vp]) };
             // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
             unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
+            // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
+            unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
             if let Some(set) = desc_set {
                 // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
                 unsafe {
@@ -6360,6 +6373,11 @@ mod tests {
             BlendState {
                 enable: true,
                 src_color: BlendFactor::DstAlpha,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                src_color: BlendFactor::SrcAlphaSaturate,
                 ..BlendState::default()
             },
             BlendState {

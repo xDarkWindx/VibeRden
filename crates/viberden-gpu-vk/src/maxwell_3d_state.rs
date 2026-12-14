@@ -285,6 +285,11 @@ pub enum BlendFactor {
     OneMinusSrcAlpha,
     DstAlpha,
     OneMinusDstAlpha,
+    SrcAlphaSaturate,
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
 }
 
 impl BlendFactor {
@@ -300,6 +305,11 @@ impl BlendFactor {
             Self::OneMinusSrcAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
             Self::DstAlpha => vk::BlendFactor::DST_ALPHA,
             Self::OneMinusDstAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+            Self::SrcAlphaSaturate => vk::BlendFactor::SRC_ALPHA_SATURATE,
+            Self::ConstantColor => vk::BlendFactor::CONSTANT_COLOR,
+            Self::OneMinusConstantColor => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+            Self::ConstantAlpha => vk::BlendFactor::CONSTANT_ALPHA,
+            Self::OneMinusConstantAlpha => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
         }
     }
 }
@@ -911,6 +921,27 @@ mod tests {
         assert_eq!(
             BlendFactor::OneMinusDstAlpha.to_vk(),
             vk::BlendFactor::ONE_MINUS_DST_ALPHA
+        );
+
+        assert_eq!(
+            BlendFactor::SrcAlphaSaturate.to_vk(),
+            vk::BlendFactor::SRC_ALPHA_SATURATE
+        );
+        assert_eq!(
+            BlendFactor::ConstantColor.to_vk(),
+            vk::BlendFactor::CONSTANT_COLOR
+        );
+        assert_eq!(
+            BlendFactor::OneMinusConstantColor.to_vk(),
+            vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR
+        );
+        assert_eq!(
+            BlendFactor::ConstantAlpha.to_vk(),
+            vk::BlendFactor::CONSTANT_ALPHA
+        );
+        assert_eq!(
+            BlendFactor::OneMinusConstantAlpha.to_vk(),
+            vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
         );
 
         assert_eq!(BlendOp::Add.to_vk(), vk::BlendOp::ADD);

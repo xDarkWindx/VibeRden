@@ -86,6 +86,8 @@ pub mod maxwell3d_reg {
     pub const DEPTH_WRITE_ENABLE: u16 = 0x04BA;
     /// `DEPTH_TEST_FUNC` (`0x130C / 4`).
     pub const DEPTH_TEST_FUNC: u16 = 0x04C3;
+    /// `BLEND_COLOR` base (`0x131C / 4`: `r`, `g`, `b`, `a` IEEE-754 `f32` words).
+    pub const BLEND_COLOR_BASE: u16 = 0x04C7;
     /// `BLEND` common state base (`0x133C / 4`).
     pub const BLEND_BASE: u16 = 0x04CF;
     /// `BLEND.enable[0]` base (`0x1360 / 4`, `8` render targets).
@@ -484,6 +486,8 @@ pub struct Maxwell3dDrawState {
     pub blend_state: Maxwell3dBlendState,
     /// Per-attachment blend and color write-mask states (`RT[0..8]`).
     pub blend_states: [Maxwell3dBlendState; NUM_RENDER_TARGETS],
+    /// Constant blend color IEEE-754 `f32` bits (`BLEND_COLOR.{r,g,b,a}`, `0x131C`).
+    pub blend_color_bits: [u32; 4],
     /// Enabled vertex buffer ranges (`VERTEX_STREAMS[0..32]`).
     pub vertex_buffers: Vec<GpuVAddrRange>,
     /// Detailed enabled vertex stream descriptors (`VERTEX_STREAMS[0..32]`).
@@ -744,6 +748,25 @@ impl Maxwell3dEngine {
         regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_FUNC_MASK, 0xFFFF_FFFF);
         regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_MASK, 0xFFFF_FFFF);
         regs.set_reset_default(maxwell3d_reg::STENCIL_TWO_SIDE_ENABLE, 1);
+        // Blend power-on defaults (`Vibeden maxwell_3d.cpp:229-241`), with separate_alpha = 1
+        // so guests writing per-RT alpha equations/factors without rewriting separate_alpha work.
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE, 1);
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(1), 1); // Add_D3D
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(2), 2); // One_D3D
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(3), 1); // Zero_D3D
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(4), 1); // Add_D3D
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(5), 2); // One_D3D
+        regs.set_reset_default(maxwell3d_reg::BLEND_BASE.wrapping_add(7), 1); // Zero_D3D
+        for rt in 0u16..8 {
+            let b = maxwell3d_reg::BLEND_PER_TARGET_BASE.wrapping_add(rt.wrapping_mul(8));
+            regs.set_reset_default(b, 1);
+            regs.set_reset_default(b.wrapping_add(1), 1);
+            regs.set_reset_default(b.wrapping_add(2), 2);
+            regs.set_reset_default(b.wrapping_add(3), 1);
+            regs.set_reset_default(b.wrapping_add(4), 1);
+            regs.set_reset_default(b.wrapping_add(5), 2);
+            regs.set_reset_default(b.wrapping_add(6), 1);
+        }
         Ok(Self {
             regs,
             mme: MaxwellMmeState::new(mme_limits)?,
@@ -1476,6 +1499,7 @@ impl Maxwell3dEngine {
         let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
         let blend_states = self.decode_blend_states(color_mask_common);
         let blend_state = blend_states[0];
+        let blend_color_bits = self.decode_blend_color_bits();
         let vertex_streams = self.decode_vertex_streams()?;
         let vertex_buffers = vertex_streams.iter().map(|s| s.range).collect();
         let vertex_attribs = self.decode_vertex_attribs();
@@ -1551,6 +1575,7 @@ impl Maxwell3dEngine {
             depth_state,
             blend_state,
             blend_states,
+            blend_color_bits,
             vertex_buffers,
             vertex_streams,
             vertex_attribs,
@@ -1740,6 +1765,18 @@ impl Maxwell3dEngine {
         color_mask_common: bool,
     ) -> [Maxwell3dBlendState; NUM_RENDER_TARGETS] {
         std::array::from_fn(|i| self.decode_blend_state_for_rt(i, color_mask_common))
+    }
+
+    fn decode_blend_color_bits(&self) -> [u32; 4] {
+        [
+            self.regs.read(maxwell3d_reg::BLEND_COLOR_BASE),
+            self.regs
+                .read(maxwell3d_reg::BLEND_COLOR_BASE.wrapping_add(1)),
+            self.regs
+                .read(maxwell3d_reg::BLEND_COLOR_BASE.wrapping_add(2)),
+            self.regs
+                .read(maxwell3d_reg::BLEND_COLOR_BASE.wrapping_add(3)),
+        ]
     }
 
     fn decode_vertex_streams(&self) -> Result<Vec<Maxwell3dVertexStream>, MaxwellFrontError> {
@@ -4091,6 +4128,118 @@ mod tests {
                 "rt_control duplicate slot"
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn blend_color_and_separate_alpha_boot_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 1, 0x10_0000, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 2, 16, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 3, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 4, 0xD5, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 5, 1 << 12, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 1, &mut ops)?;
+        let bc = [
+            0.25f32.to_bits(),
+            0.5f32.to_bits(),
+            0.75f32.to_bits(),
+            1.0f32.to_bits(),
+        ];
+        for (i, &w) in bc.iter().enumerate() {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::BLEND_COLOR_BASE + u16::try_from(i).unwrap(),
+                w,
+                &mut ops,
+            )?;
+        }
+        // Write alpha_op/factors WITHOUT writing separate_alpha -> boot default separate_alpha = 1 preserves them.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_ENABLED,
+            1,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 1,
+            0x8006,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 2,
+            0xC001,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 3,
+            0x4000,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 4,
+            0x800B,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 5,
+            0xC004,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::BLEND_PER_TARGET_BASE + 6,
+            0x4001,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for blend_color".into());
+        };
+        assert_eq!(state.blend_color_bits, bc);
+        assert_eq!(state.blend_states[0].color_op, 0x8006);
+        assert_eq!(state.blend_states[0].alpha_op, 0x800B);
+        assert_eq!(state.blend_states[0].src_alpha_factor, 0xC004);
+        assert_eq!(state.blend_states[0].dst_alpha_factor, 0x4001);
+        // Boot defaults on untouched RT1 (separate_alpha = 1, Add_D3D, One_D3D, Zero_D3D).
+        assert_eq!(state.blend_states[1].color_op, 1);
+        assert_eq!(state.blend_states[1].src_color_factor, 2);
+        assert_eq!(state.blend_states[1].dst_color_factor, 1);
+        assert_eq!(state.blend_states[1].alpha_op, 1);
+        assert_eq!(state.blend_states[1].src_alpha_factor, 2);
+        assert_eq!(state.blend_states[1].dst_alpha_factor, 1);
+
+        // Explicitly setting separate_alpha = 0 mirrors color fields into alpha fields.
+        write_reg(&mut eng, maxwell3d_reg::BLEND_PER_TARGET_BASE, 0, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays for separate_alpha=0".into());
+        };
+        assert_eq!(state.blend_states[0].alpha_op, 0x8006);
+        assert_eq!(state.blend_states[0].src_alpha_factor, 0xC001);
+        assert_eq!(state.blend_states[0].dst_alpha_factor, 0x4000);
         Ok(())
     }
 

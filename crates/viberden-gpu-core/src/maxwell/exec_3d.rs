@@ -178,6 +178,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub blend_state: Maxwell3dBlendState,
     /// Per-attachment blend and color write-mask states (`RT[0..8]`).
     pub blend_states: [Maxwell3dBlendState; NUM_RENDER_TARGETS],
+    /// Constant blend color IEEE-754 `f32` bits (`BLEND_COLOR.{r,g,b,a}`, `0x131C`).
+    pub blend_color_bits: [u32; 4],
     /// `VertexB` (`SP[1]`) shader program binding.
     pub vertex_program: Maxwell3dShaderProgramSnapshot,
     /// Fragment/Pixel (`SP[5]`) shader program binding.
@@ -372,6 +374,7 @@ fn build_draw_snapshot_common(
         depth_state: state.depth_state,
         blend_state: state.blend_state,
         blend_states: state.blend_states,
+        blend_color_bits: state.blend_color_bits,
         vertex_program,
         fragment_program,
         const_buffers: state.const_buffers,

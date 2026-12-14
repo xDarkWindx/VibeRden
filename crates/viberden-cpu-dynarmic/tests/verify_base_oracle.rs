@@ -1896,3 +1896,151 @@ fn verify_base_trap_tick_debit_d64() {
         assert_trap_tick_case(c);
     }
 }
+
+#[test]
+fn verify_base_wave21b_crc32_mrs_daif_sdiv32_and_neon_three_same() {
+    let pack_4s = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+        u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+    };
+    #[rustfmt::skip]
+    let insns: [u32; 22] = [
+        0xD53B_4220, // MRS X0, DAIF
+        0xD53B_E049, // MRS X9, CNTVCT_EL0
+        0x1AC2_0C21, // SDIV W1, W1, W2 (32-bit div by 0 -> 0)
+        0x9AC3_4C84, // CRC32X W4, W4, X3
+        0x1AC5_4084, // CRC32B W4, W4, W5
+        0x9AC3_5CC6, // CRC32CX W6, W6, X3
+        0x1AC5_50C6, // CRC32CB W6, W6, W5
+        0x1AC7_48E7, // CRC32W W7, W7, W7
+        0x1AC8_5508, // CRC32CH W8, W8, W8
+        0x6EBE_A7DE, // UMAXP V30.4S, V30.4S, V30.4S (exact nxdiag opcode)
+        0x4EA2_A420, // SMAXP V0.4S, V1.4S, V2.4S
+        0x4EA2_BC23, // ADDP  V3.4S, V1.4S, V2.4S
+        0x6EA2_3424, // CMHI  V4.4S, V1.4S, V2.4S
+        0x4EA2_9C25, // MUL   V5.4S, V1.4S, V2.4S
+        0x6EA0_4826, // CLZ   V6.4S, V1.4S
+        0x4EA0_4827, // CLS   V7.4S, V1.4S
+        0x4EA0_B828, // ABS   V8.4S, V1.4S
+        0x4EA2_0C29, // SQADD V9.4S, V1.4S, V2.4S (saturates -> FPSR.QC)
+        0x6EA2_2C2A, // UQSUB V10.4S, V1.4S, V2.4S
+        0x4EA2_4C2B, // SQSHL V11.4S, V1.4S, V2.4S
+        0x4EA2_5C2C, // SQRSHL V12.4S, V1.4S, V2.4S
+        0xD400_0421, // SVC #0x21
+    ];
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 0xDEAD_BEEF_CAFE_BABE;
+    ctx.x[1] = 0x1234_5678;
+    ctx.x[2] = 0;
+    ctx.x[3] = u64::from_le_bytes(*b"12345678");
+    ctx.x[4] = 0xFFFF_FFFF;
+    ctx.x[5] = u64::from(b'9');
+    ctx.x[6] = 0xFFFF_FFFF;
+    ctx.x[7] = 0x1122_3344;
+    ctx.x[8] = 0x5566_7788;
+    ctx.v[30] = pack_4s(10, 0xFFFF_FFF0, 7, 42);
+    ctx.v[1] = pack_4s(
+        i32::MAX.cast_unsigned(),
+        (-5i32).cast_unsigned(),
+        5,
+        0x0010_0000,
+    );
+    ctx.v[2] = pack_4s(1, 2, (-1i32).cast_unsigned(), 3);
+
+    let (_mon, mut h) = make_harness(&insns, &ctx);
+    h.ref_env_mut().set_cntpct_el0(0x0000_0001_2345_6789);
+    h.cand_env_mut().set_cntpct_el0(0x0000_0001_2345_6789);
+    let summary = h
+        .run_until_halt(64, |halt| matches!(halt, HaltReason::Svc { .. }))
+        .expect("Wave 21B differential oracle must match DynarmicA64 bit-for-bit");
+    assert_eq!(
+        summary.compared_steps,
+        u64::try_from(insns.len()).expect("len")
+    );
+    assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
+
+    let ref_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h.reference()).expect("ref ctx");
+    assert_eq!(ref_ctx.x[0], 0);
+    assert_eq!(ref_ctx.x[1], 0);
+    assert_eq!(ref_ctx.x[4] ^ 0xFFFF_FFFF, 0xCBF4_3926);
+    assert_eq!(ref_ctx.x[6] ^ 0xFFFF_FFFF, 0xE306_9283);
+    assert!(ref_ctx.fpsr.qc());
+}
+
+#[test]
+fn verify_base_wave22_neon_widening_mul_narrow_shift_and_sqshlu() {
+    #[rustfmt::skip]
+    let insns: [u32; 10] = [
+        0x2F0A_6462, // SQSHLU V2.8B, V3.8B, #2
+        0x0F0F_9C84, // SQRSHRN V4.8B, V4.8H, #1
+        0x4F0F_9C84, // SQRSHRN2 V4.16B, V4.8H, #1
+        0x2F1F_9CA5, // UQRSHRN V5.4H, V5.4S, #1
+        0x6F1F_9CA5, // UQRSHRN2 V5.8H, V5.4S, #1
+        0x0E67_D0C6, // SQDMULL V6.4S, V6.4H, V7.4H
+        0x4E67_D0CB, // SQDMULL2 V11.4S, V6.8H, V7.8H
+        0x0EA9_9108, // SQDMLAL V8.2D, V8.2S, V9.2S (saturates 2*MIN*MIN before accumulate)
+        0x0EA9_B14A, // SQDMLSL V10.2D, V10.2S, V9.2S
+        0xD400_0421, // SVC #0x21
+    ];
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.v[3] = u128::from_le_bytes([
+        0,
+        3,
+        (-1i8).cast_unsigned(),
+        64,
+        127,
+        (-128i8).cast_unsigned(),
+        1,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let mut v4_b = [0u8; 16];
+    for (i, val) in [5i16, -5, 300, -300, 10, -10, 0, i16::MIN]
+        .iter()
+        .enumerate()
+    {
+        v4_b[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+    }
+    ctx.v[4] = u128::from_le_bytes(v4_b);
+    ctx.v[5] = u128::from(5u32) | (u128::from(0x0003_0000u32) << 32);
+    let mut v6_b = [0u8; 16];
+    for (i, val) in [3i16, i16::MIN, -4, 10, 2, 3, 4, 5].iter().enumerate() {
+        v6_b[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+    }
+    ctx.v[6] = u128::from_le_bytes(v6_b);
+    let mut v7_b = [0u8; 16];
+    for (i, val) in [5i16, i16::MIN, 7, -2, 6, 7, 8, 9].iter().enumerate() {
+        v7_b[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+    }
+    ctx.v[7] = u128::from_le_bytes(v7_b);
+    ctx.v[8] = u128::from(i32::MIN.cast_unsigned()) | (u128::from(10u32) << 32);
+    ctx.v[9] = u128::from(i32::MIN.cast_unsigned()) | (u128::from(20u32) << 32);
+    ctx.v[10] = u128::from(3u32) | (u128::from(10u32) << 32);
+
+    let (_mon, mut h) = make_harness(&insns, &ctx);
+    let summary = h
+        .run_until_halt(64, |halt| matches!(halt, HaltReason::Svc { .. }))
+        .expect("Wave 22 NEON widening/narrowing differential oracle must match DynarmicA64 bit-for-bit");
+    assert_eq!(
+        summary.compared_steps,
+        u64::try_from(insns.len()).expect("len")
+    );
+    assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
+
+    let ref_ctx = <InterpA64 as CpuCore<OracleEnv>>::context(h.reference()).expect("ref ctx");
+    assert!(ref_ctx.fpsr.qc());
+}

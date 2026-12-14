@@ -3600,4 +3600,45 @@ mod tests {
             (2, 0x0C, 4, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
         );
     }
+
+    #[test]
+    fn hid_publication_mutant_killers_init_generation_style_mask_and_122() {
+        // 1. init_hid_shared_memory populates Player 1 and Handheld headers in place.
+        let mut buf = vec![0_u8; HID_SHARED_MEMORY_SIZE];
+        init_hid_shared_memory(&mut buf);
+        assert_eq!(
+            read_entry_header_and_lifos(&buf, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
+            (1, 1, 12, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
+        );
+        assert_eq!(
+            read_entry_header_and_lifos(&buf, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
+            (2, 0x0C, 4, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
+        );
+
+        // 2. HidSharedState::generation starts at 0 and 122 activates from inactive state.
+        let mut srv = HidServer::new();
+        let shared = srv.shared_state();
+        assert_eq!(shared.generation(), 0);
+        assert!(!srv.is_npad_active());
+        assert_eq!(
+            srv.handle_activation_cmd(122).unwrap().result,
+            ResultCode::SUCCESS
+        );
+        assert!(srv.is_npad_active());
+        assert_eq!(shared.generation(), 1);
+
+        // 3. Style bitmask filtering independent of supported ID list (both 0 and 0x20 present).
+        {
+            let mut guard = shared.inner.lock().unwrap();
+            guard.supported_npad_style_set = 0x01; // Fullkey only, while ids still include 0x20.
+        }
+        let cfg_fk = shared.publication_config();
+        assert!(cfg_fk.player1_fullkey_enabled && !cfg_fk.handheld_enabled);
+        {
+            let mut guard = shared.inner.lock().unwrap();
+            guard.supported_npad_style_set = 0x02; // Handheld only, while ids still include 0.
+        }
+        let cfg_hh = shared.publication_config();
+        assert!(!cfg_hh.player1_fullkey_enabled && cfg_hh.handheld_enabled);
+    }
 }

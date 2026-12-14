@@ -2338,9 +2338,7 @@ impl HidShmPublisher {
         self.applied_cfg = next_cfg;
         if let Some(sample) = target_npad {
             self.current_live_npad = Some(sample);
-            if npad_mutated || (!next_cfg.player1_fullkey_enabled && !next_cfg.handheld_enabled) {
-                self.last_published_npad = Some(sample);
-            }
+            self.last_published_npad = Some(sample);
         }
         if let Some(kb) = kb_pushed {
             self.last_keyboard = Some(kb);

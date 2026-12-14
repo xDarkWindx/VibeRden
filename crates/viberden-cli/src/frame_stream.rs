@@ -351,10 +351,10 @@ fn write_frame_nonblocking<W: Write>(
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if total_written == 0 {
+                    return Ok(FrameSendOutcome::DroppedBackpressure);
+                }
                 if started.elapsed() >= budget {
-                    if total_written == 0 {
-                        return Ok(FrameSendOutcome::DroppedBackpressure);
-                    }
                     return Err((
                         io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -1262,25 +1262,35 @@ mod tests {
         );
         assert_eq!(w_ok.written.len(), VRFR_HEADER_SIZE + 4);
 
-        // 2. WouldBlock with 0 bytes written -> DroppedBackpressure cleanly.
+        // 2. WouldBlock with 0 bytes written -> DroppedBackpressure IMMEDIATELY without waiting for budget.
         let mut w_drop = ScriptedWriter {
             steps: VecDeque::new(),
             written: Vec::new(),
         };
+        let drop_started = Instant::now();
         assert_eq!(
-            write_frame_nonblocking(&mut w_drop, &hdr, &rgba, Duration::from_millis(5)).unwrap(),
+            write_frame_nonblocking(&mut w_drop, &hdr, &rgba, Duration::from_millis(200)).unwrap(),
             FrameSendOutcome::DroppedBackpressure
         );
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(50),
+            "byte-0 WouldBlock must drop immediately without sleeping for budget"
+        );
 
-        // 3. Partial write then WouldBlock past budget -> TimedOut error.
+        // 3. Partial write then WouldBlock past budget -> respects budget, then returns TimedOut error.
         let mut w_partial = ScriptedWriter {
             steps: VecDeque::from([Ok(4)]),
             written: Vec::new(),
         };
+        let partial_started = Instant::now();
         let (err, _) =
-            write_frame_nonblocking(&mut w_partial, &hdr, &rgba, Duration::from_millis(5))
+            write_frame_nonblocking(&mut w_partial, &hdr, &rgba, Duration::from_millis(15))
                 .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            partial_started.elapsed() >= Duration::from_millis(10),
+            "partial write must wait for budget before timing out"
+        );
 
         // 4. Transport error fails immediately without waiting for budget.
         let mut w_err = ScriptedWriter {

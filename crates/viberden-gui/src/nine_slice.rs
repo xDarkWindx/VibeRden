@@ -200,6 +200,21 @@ pub(crate) fn paint_contained_art(
     }
 }
 
+/// Paints a live game framebuffer centered and aspect-preserved over a pure black letterbox canvas.
+pub(crate) fn paint_live_video(ui: &mut egui::Ui, texture: &TextureHandle, size: [usize; 2]) {
+    let avail = ui.available_size();
+    let (rect, _) = ui.allocate_exact_size(avail.max(Vec2::splat(1.0)), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, Color32::BLACK);
+    let tw = u16::try_from(size[0]).map_or(1280.0, f32::from).max(1.0);
+    let th = u16::try_from(size[1]).map_or(720.0, f32::from).max(1.0);
+    let scale = (rect.width() / tw).min(rect.height() / th);
+    let draw_size = Vec2::new((tw * scale).max(1.0), (th * scale).max(1.0));
+    let draw_rect = Rect::from_center_size(rect.center(), draw_size);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(texture.id(), draw_rect, uv, Color32::WHITE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

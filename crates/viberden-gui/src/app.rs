@@ -28,6 +28,8 @@ pub(crate) struct VibeRdenApp {
     selected_idx: Option<usize>,
     search: String,
     runner: CliRunner,
+    live_texture: Option<(egui::TextureHandle, [usize; 2])>,
+    show_console_log: bool,
     emuamp_panels: EmuAmpPanelState,
     playlist_sort: PlaylistSort,
     settings_open: bool,
@@ -86,6 +88,8 @@ impl VibeRdenApp {
             selected_idx: None,
             search: String::new(),
             runner: CliRunner::default(),
+            live_texture: None,
+            show_console_log: false,
             emuamp_panels: EmuAmpPanelState::default(),
             playlist_sort: PlaylistSort::Name,
             settings_open: false,
@@ -125,7 +129,7 @@ impl VibeRdenApp {
         self.diagnostics.extend(diags);
     }
 
-    fn launch_game_at(&mut self, idx: usize) {
+    fn launch_game_at(&mut self, idx: usize, ctx: &egui::Context) {
         let Some(game) = self.games.get(idx).cloned() else {
             return;
         };
@@ -136,10 +140,13 @@ impl VibeRdenApp {
             return;
         }
         self.status_banner = None;
-        self.runner.launch(game.title, &game.path, &self.settings);
+        self.live_texture = None;
+        self.show_console_log = false;
+        self.runner
+            .launch(game.title, &game.path, &self.settings, ctx);
     }
 
-    fn open_file_and_run(&mut self) {
+    fn open_file_and_run(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Switch Homebrew (.nro)", &["nro"])
             .pick_file()
@@ -151,7 +158,9 @@ impl VibeRdenApp {
                 .to_owned();
             self.settings.last_file = Some(path.to_string_lossy().into_owned());
             self.persist_settings();
-            self.runner.launch(title, &path, &self.settings);
+            self.live_texture = None;
+            self.show_console_log = false;
+            self.runner.launch(title, &path, &self.settings, ctx);
         }
     }
 
@@ -314,9 +323,22 @@ impl VibeRdenApp {
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.runner.poll();
-        if self.runner.is_running() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if let Some(frame) = self.runner.take_latest_frame() {
+            let size = [frame.width, frame.height];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+            if let Some((handle, cur_size)) = &mut self.live_texture {
+                handle.set(image, egui::TextureOptions::LINEAR);
+                *cur_size = size;
+            } else {
+                let handle =
+                    ctx.load_texture("viberden_live_video", image, egui::TextureOptions::LINEAR);
+                self.live_texture = Some((handle, size));
+            }
         }
+        if self.runner.is_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let telemetry = self.runner.telemetry();
 
         let screen = ctx.screen_rect();
         let vw = f32_to_u16_clamped(screen.width());
@@ -341,23 +363,32 @@ impl eframe::App for VibeRdenApp {
                 &mut self.selected_idx,
                 &mut self.search,
                 &self.runner,
+                &telemetry,
+                self.live_texture.as_ref(),
+                &mut self.show_console_log,
                 self.status_banner.as_deref(),
             );
             for cmd in commands {
                 match cmd {
-                    EmuAmpCommand::OpenFile => self.open_file_and_run(),
+                    EmuAmpCommand::OpenFile => self.open_file_and_run(ctx),
                     EmuAmpCommand::ToggleFullscreen => {
                         self.fullscreen = !self.fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
                     }
-                    EmuAmpCommand::RestartGame => self.runner.restart(&self.settings),
-                    EmuAmpCommand::StopGame => self.runner.stop(),
+                    EmuAmpCommand::RestartGame => {
+                        self.live_texture = None;
+                        self.runner.restart(&self.settings, ctx);
+                    }
+                    EmuAmpCommand::StopGame => {
+                        self.live_texture = None;
+                        self.runner.stop();
+                    }
                     EmuAmpCommand::OpenSettings => self.settings_open = true,
                     EmuAmpCommand::CycleTheme => self.cycle_ui_theme(),
                     EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
                     EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
                     EmuAmpCommand::AddFolder => self.add_folder_dialog(),
-                    EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx),
+                    EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx),
                 }
             }
         } else {
@@ -373,22 +404,38 @@ impl eframe::App for VibeRdenApp {
                 &mut self.selected_idx,
                 &mut self.search,
                 &self.runner,
+                &telemetry,
+                self.live_texture.as_ref(),
+                &mut self.show_console_log,
                 self.status_banner.as_deref(),
             );
             for cmd in commands {
                 match cmd {
                     StandardCommand::SaveSettings => self.persist_settings(),
-                    StandardCommand::OpenFile => self.open_file_and_run(),
+                    StandardCommand::OpenFile => self.open_file_and_run(ctx),
                     StandardCommand::AddFolder => self.add_folder_dialog(),
                     StandardCommand::OpenSettings => self.settings_open = true,
-                    StandardCommand::StopGame => self.runner.stop(),
-                    StandardCommand::RestartGame => self.runner.restart(&self.settings),
-                    StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx),
+                    StandardCommand::StopGame => {
+                        self.live_texture = None;
+                        self.runner.stop();
+                    }
+                    StandardCommand::RestartGame => {
+                        self.live_texture = None;
+                        self.runner.restart(&self.settings, ctx);
+                    }
+                    StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx),
                 }
             }
             // Float overlay ONLY while a game is actively running; when idle it docks in Details.
             if self.settings.show_overlay && self.runner.is_running() {
-                show_floating_overlay(ctx, &ov_res, &self.assets, self.runner.elapsed_secs(), true);
+                show_floating_overlay(
+                    ctx,
+                    &ov_res,
+                    &self.assets,
+                    self.runner.elapsed_secs(),
+                    true,
+                    &telemetry,
+                );
             }
         }
 

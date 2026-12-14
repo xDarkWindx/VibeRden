@@ -1,23 +1,62 @@
-//! Non-blocking `viberden-cli` runner thread and `viberden-gui.cfg` persistence.
+//! Non-blocking `viberden-cli` runner thread, loopback `VRFR` video receiver, and `viberden-gui.cfg` persistence.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use eframe::egui;
 use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode};
 use viberden_theme::GuiSettings;
 use viberden_types::Platform;
 
 const MAX_LOG_LINES: usize = 500;
+const INTERACTIVE_MAX_STEPS: u64 = 500_000_000_000;
+const VRFR_MAGIC: &[u8; 4] = b"VRFR";
+const VRFR_HEADER_SIZE: usize = 36;
+const MAX_VIDEO_WIDTH: usize = 3840;
+const MAX_VIDEO_HEIGHT: usize = 2160;
+const FPS_HISTORY_CAP: usize = 60;
 
-/// Events streamed from the background `viberden-cli` process thread.
+/// Latest decoded `RGBA8` framebuffer streamed from `viberden-cli`.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveVideoFrame {
+    /// Frame width in pixels.
+    pub(crate) width: usize,
+    /// Frame height in pixels.
+    pub(crate) height: usize,
+    /// Raw `width * height * 4` `RGBA8` pixels.
+    pub(crate) rgba: Vec<u8>,
+}
+
+/// Real-time telemetry snapshot populated from incoming `VRFR` frame headers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveTelemetry {
+    /// Monotonic presented frame number (`0` before first frame).
+    pub(crate) frame_num: u64,
+    /// Last presented frame width.
+    pub(crate) width: u32,
+    /// Last presented frame height.
+    pub(crate) height: u32,
+    /// Instantaneous FPS (`fps_x10 / 10.0`).
+    pub(crate) fps: f32,
+    /// Instantaneous frametime in milliseconds (`ft_us / 1000.0`).
+    pub(crate) frametime_ms: f32,
+    /// Cumulative 3D draw count reported by `viberden-cli`.
+    pub(crate) draws_3d: u32,
+    /// Cumulative 3D clear count reported by `viberden-cli`.
+    pub(crate) clears_3d: u32,
+    /// Bounded 60-sample FPS ring buffer for the overlay sparkline.
+    pub(crate) fps_history: Vec<f32>,
+}
+
 #[derive(Debug)]
 enum RunnerEvent {
     Line(String),
@@ -46,18 +85,18 @@ pub(crate) enum RunStatus {
     },
 }
 
-/// Manages a single non-blocking `viberden-cli` child process and its console tail.
+/// Manages a single non-blocking `viberden-cli` child process, console tail, and live `VRFR` stream.
 pub(crate) struct CliRunner {
     /// Current run status.
     pub(crate) status: RunStatus,
     /// Rolling stdout/stderr tail lines.
     pub(crate) log_lines: VecDeque<String>,
-    /// Start instant for active timer display.
     started_at: Option<Instant>,
-    /// Last launched `(title, path)` for one-click restart.
     last_target: Option<(String, PathBuf)>,
     rx: Option<Receiver<RunnerEvent>>,
     child: Arc<Mutex<Option<Child>>>,
+    latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
+    telemetry: Arc<Mutex<LiveTelemetry>>,
 }
 
 impl std::fmt::Debug for CliRunner {
@@ -78,6 +117,8 @@ impl Default for CliRunner {
             last_target: None,
             rx: None,
             child: Arc::new(Mutex::new(None)),
+            latest_frame: Arc::new(Mutex::new(None)),
+            telemetry: Arc::new(Mutex::new(LiveTelemetry::default())),
         }
     }
 }
@@ -114,6 +155,20 @@ impl CliRunner {
             RunStatus::Running { title, .. } | RunStatus::Finished { title, .. } => title.as_str(),
             RunStatus::Idle => "NENHUM JOGO CARREGADO",
         }
+    }
+
+    /// Takes the latest decoded `VRFR` frame if a new one arrived since the last UI frame.
+    #[must_use]
+    pub(crate) fn take_latest_frame(&self) -> Option<LiveVideoFrame> {
+        self.latest_frame.lock().ok()?.take()
+    }
+
+    /// Returns a snapshot of the live telemetry counters and FPS sparkline history.
+    #[must_use]
+    pub(crate) fn telemetry(&self) -> LiveTelemetry {
+        self.telemetry
+            .lock()
+            .map_or_else(|_| LiveTelemetry::default(), |t| t.clone())
     }
 
     /// Polls queued output lines and exit events without blocking the UI thread.
@@ -155,10 +210,22 @@ impl CliRunner {
         }
     }
 
-    /// Launches `viberden-cli run ...` with the active [`GuiSettings`].
-    pub(crate) fn launch(&mut self, title: String, target: &Path, settings: &GuiSettings) {
+    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming enabled.
+    pub(crate) fn launch(
+        &mut self,
+        title: String,
+        target: &Path,
+        settings: &GuiSettings,
+        egui_ctx: &egui::Context,
+    ) {
         self.stop();
         self.log_lines.clear();
+        if let Ok(mut f) = self.latest_frame.lock() {
+            *f = None;
+        }
+        if let Ok(mut t) = self.telemetry.lock() {
+            *t = LiveTelemetry::default();
+        }
         self.last_target = Some((title.clone(), target.to_path_buf()));
         self.started_at = Some(Instant::now());
         self.status = RunStatus::Running {
@@ -166,8 +233,31 @@ impl CliRunner {
             path: target.to_path_buf(),
         };
 
+        let frame_tcp = match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => match listener.local_addr() {
+                Ok(addr) => {
+                    spawn_frame_receiver(
+                        listener,
+                        Arc::clone(&self.latest_frame),
+                        Arc::clone(&self.telemetry),
+                        egui_ctx.clone(),
+                    );
+                    Some(addr)
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+
+        let default_sd = ensure_default_sd_dir(settings);
         let cli_bin = locate_cli_binary();
-        let args = build_cli_run_args(target, settings);
+        let args = build_cli_run_args(
+            target,
+            settings,
+            frame_tcp,
+            default_sd.as_deref(),
+            Some(INTERACTIVE_MAX_STEPS),
+        );
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
         if settings.memory_layout != MemoryLayoutMode::Auto {
@@ -251,9 +341,9 @@ impl CliRunner {
     }
 
     /// Restarts the most recently launched target.
-    pub(crate) fn restart(&mut self, settings: &GuiSettings) {
+    pub(crate) fn restart(&mut self, settings: &GuiSettings, egui_ctx: &egui::Context) {
         if let Some((title, path)) = self.last_target.clone() {
-            self.launch(title, &path, settings);
+            self.launch(title, &path, settings, egui_ctx);
         }
     }
 
@@ -265,9 +355,121 @@ impl CliRunner {
     }
 }
 
+fn spawn_frame_receiver(
+    listener: TcpListener,
+    latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
+    telemetry: Arc<Mutex<LiveTelemetry>>,
+    egui_ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut hdr_buf = [0u8; VRFR_HEADER_SIZE];
+        loop {
+            if stream.read_exact(&mut hdr_buf).is_err() {
+                break;
+            }
+            let Some((width, height, frame_num, fps_x10, ft_us, draws_3d, clears_3d)) =
+                decode_vrfr_header(&hdr_buf)
+            else {
+                break;
+            };
+            let Some(payload_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4))
+            else {
+                break;
+            };
+            let mut rgba = vec![0u8; payload_len];
+            if stream.read_exact(&mut rgba).is_err() {
+                break;
+            }
+            let fps =
+                f32::from(u16::try_from(fps_x10.min(u32::from(u16::MAX))).unwrap_or(0)) / 10.0;
+            let frametime_ms =
+                f32::from(u16::try_from((ft_us / 100).min(u32::from(u16::MAX))).unwrap_or(0))
+                    / 10.0;
+            if let Ok(mut slot) = latest_frame.lock() {
+                *slot = Some(LiveVideoFrame {
+                    width,
+                    height,
+                    rgba,
+                });
+            }
+            if let Ok(mut t) = telemetry.lock() {
+                t.frame_num = frame_num;
+                t.width = u32::try_from(width).unwrap_or(0);
+                t.height = u32::try_from(height).unwrap_or(0);
+                t.fps = fps;
+                t.frametime_ms = frametime_ms;
+                t.draws_3d = draws_3d;
+                t.clears_3d = clears_3d;
+                if fps > 0.0 {
+                    if t.fps_history.len() >= FPS_HISTORY_CAP {
+                        let _ = t.fps_history.remove(0);
+                    }
+                    t.fps_history.push(fps);
+                }
+            }
+            egui_ctx.request_repaint();
+        }
+    });
+}
+
+fn decode_vrfr_header(
+    bytes: &[u8; VRFR_HEADER_SIZE],
+) -> Option<(usize, usize, u64, u32, u32, u32, u32)> {
+    if bytes.get(0..4) != Some(VRFR_MAGIC.as_slice()) {
+        return None;
+    }
+    let width = usize::try_from(read_le_u32(bytes, 4)?).ok()?;
+    let height = usize::try_from(read_le_u32(bytes, 8)?).ok()?;
+    if width == 0 || width > MAX_VIDEO_WIDTH || height == 0 || height > MAX_VIDEO_HEIGHT {
+        return None;
+    }
+    let frame_num = read_le_u64(bytes, 12)?;
+    let fps_x10 = read_le_u32(bytes, 20)?;
+    let ft_us = read_le_u32(bytes, 24)?;
+    let draws_3d = read_le_u32(bytes, 28)?;
+    let clears_3d = read_le_u32(bytes, 32)?;
+    Some((
+        width, height, frame_num, fps_x10, ft_us, draws_3d, clears_3d,
+    ))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let arr: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_le_u64(bytes: &[u8], off: usize) -> Option<u64> {
+    let arr: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn ensure_default_sd_dir(settings: &GuiSettings) -> Option<PathBuf> {
+    if settings
+        .sd_dir
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let sdmc = exe.parent()?.join("sdmc");
+    let _ = fs::create_dir_all(&sdmc);
+    Some(sdmc)
+}
+
 /// Builds the `viberden-cli run ...` argument list for `.nro`, `ExeFS`, or game-root folders.
 #[must_use]
-pub(crate) fn build_cli_run_args(target: &Path, settings: &GuiSettings) -> Vec<OsString> {
+pub(crate) fn build_cli_run_args(
+    target: &Path,
+    settings: &GuiSettings,
+    frame_tcp: Option<SocketAddr>,
+    default_sd_dir: Option<&Path>,
+    max_steps: Option<u64>,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("run")];
     if target.is_dir() {
         let nested_exefs = target.join("exefs");
@@ -307,6 +509,17 @@ pub(crate) fn build_cli_run_args(target: &Path, settings: &GuiSettings) -> Vec<O
     {
         args.push(OsString::from("--sd-dir"));
         args.push(OsString::from(sd));
+    } else if let Some(sd) = default_sd_dir {
+        args.push(OsString::from("--sd-dir"));
+        args.push(sd.as_os_str().to_os_string());
+    }
+    if let Some(steps) = max_steps {
+        args.push(OsString::from("--max-steps"));
+        args.push(OsString::from(steps.to_string()));
+    }
+    if let Some(addr) = frame_tcp {
+        args.push(OsString::from("--frame-tcp"));
+        args.push(OsString::from(addr.to_string()));
     }
     args
 }
@@ -398,7 +611,8 @@ mod tests {
             ..GuiSettings::default()
         };
 
-        let args = build_cli_run_args(&nro, &settings);
+        let addr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let args = build_cli_run_args(&nro, &settings, Some(addr), None, Some(500_000));
         assert_eq!(
             args,
             vec![
@@ -410,6 +624,10 @@ mod tests {
                 OsString::from("switch1"),
                 OsString::from("--sd-dir"),
                 OsString::from("D:/SD"),
+                OsString::from("--max-steps"),
+                OsString::from("500000"),
+                OsString::from("--frame-tcp"),
+                OsString::from("127.0.0.1:45678"),
             ]
         );
         let _ = fs::remove_dir_all(&dir);
@@ -426,7 +644,7 @@ mod tests {
             ..GuiSettings::default()
         };
 
-        let args = build_cli_run_args(&exefs, &settings);
+        let args = build_cli_run_args(&exefs, &settings, None, None, None);
         assert_eq!(
             args,
             vec![
@@ -451,7 +669,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&exefs, &settings);
+        let args = build_cli_run_args(&exefs, &settings, None, None, None);
         assert_eq!(
             args,
             vec![
@@ -478,7 +696,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&dir, &settings);
+        let args = build_cli_run_args(&dir, &settings, None, None, None);
         assert_eq!(
             args,
             vec![

@@ -3,8 +3,9 @@
 
 Executes ordered route steps (`wait_condition`, `input_sequence`, `screenshot`,
 `expect`) over the local debug-server transport (`ctl.py`) and aborts
-immediately if guest health reports `svc_breaks > 0`, `unmapped_faults > 0`,
-or a fatal `last_error`.
+immediately (including BEFORE the first step / any input) if guest health
+reports missing required fields, non-zero error counters, dirty/invalid
+benchmark state (unless `allow_invalid: true`), or a fatal `last_error`.
 """
 
 from __future__ import annotations
@@ -33,18 +34,54 @@ from ctl import (  # noqa: E402
 )
 
 
+REQUIRED_HEALTH_COUNTERS = (
+    "svc_breaks",
+    "unmapped_faults",
+    "oom_alloc_failures",
+    "gpu_device_errors",
+    "verify_mismatches",
+)
+
+
 class RouteAbortError(RuntimeError):
     """Raised when a route fails a health guard, timeout, or expectation."""
 
 
-def check_guest_health(status_result: dict[str, Any]) -> None:
-    """Abort immediately on svc_breaks > 0, unmapped_faults > 0, or fatal last_error."""
-    svc_breaks = extract_health_field(status_result, "svc_breaks")
-    if isinstance(svc_breaks, int) and svc_breaks > 0:
-        raise RouteAbortError(f"guest health abort: svc_breaks={svc_breaks}")
-    unmapped = extract_health_field(status_result, "unmapped_faults")
-    if isinstance(unmapped, int) and unmapped > 0:
-        raise RouteAbortError(f"guest health abort: unmapped_faults={unmapped}")
+def check_guest_health(
+    status_result: dict[str, Any],
+    *,
+    allow_invalid: bool = False,
+) -> None:
+    """Validate required health fields and abort immediately on any fault or invalid state."""
+    if not isinstance(status_result, dict):
+        raise RouteAbortError("guest health abort: status result is not an object")
+
+    for field in REQUIRED_HEALTH_COUNTERS:
+        val = extract_health_field(status_result, field)
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise RouteAbortError(
+                f"guest health abort: missing required health field `{field}`"
+            )
+        if val > 0:
+            raise RouteAbortError(f"guest health abort: {field}={val}")
+
+    bench_valid = extract_health_field(status_result, "benchmark_valid")
+    if not isinstance(bench_valid, bool):
+        raise RouteAbortError(
+            "guest health abort: missing required health field `benchmark_valid`"
+        )
+    if not bench_valid and not allow_invalid:
+        raise RouteAbortError("guest health abort: benchmark_valid=false")
+
+    dirty = extract_health_field(status_result, "dirty")
+    git_dirty = extract_health_field(status_result, "git_dirty")
+    bench_clean = extract_health_field(status_result, "benchmark_clean")
+    if not allow_invalid:
+        if dirty is True or git_dirty is True:
+            raise RouteAbortError("guest health abort: dirty=true")
+        if bench_clean is False:
+            raise RouteAbortError("guest health abort: benchmark_clean=false")
+
     last_error = status_result.get("last_error")
     if isinstance(last_error, str) and last_error.strip():
         raise RouteAbortError(f"guest fatal error: {last_error}")
@@ -73,6 +110,11 @@ def run_route(
     steps = route.get("steps")
     if not isinstance(steps, list) or not steps:
         raise RouteAbortError("route requires non-empty `steps` list")
+    allow_invalid = bool(route.get("allow_invalid", False))
+
+    # Validate guest health BEFORE executing the very first step or sending any input.
+    check_guest_health(client.call("status"), allow_invalid=allow_invalid)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     screenshots: list[str] = []
 
@@ -85,7 +127,7 @@ def run_route(
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             while True:
                 st = client.call("status")
-                check_guest_health(st)
+                check_guest_health(st, allow_invalid=allow_invalid)
                 if evaluate_condition(st, step):
                     break
                 if time.monotonic() >= deadline:
@@ -98,7 +140,7 @@ def run_route(
             if not isinstance(seq_steps, list) or not seq_steps:
                 raise RouteAbortError(f"step {idx} input_sequence requires non-empty `steps`")
             client.call("input_sequence", {"steps": seq_steps})
-            check_guest_health(client.call("status"))
+            check_guest_health(client.call("status"), allow_invalid=allow_invalid)
         elif kind == "screenshot":
             name = str(step.get("name", f"step_{idx}"))
             res = client.call("screenshot")
@@ -106,10 +148,10 @@ def run_route(
                 target = out_dir / f"{name}.png"
                 target.write_bytes(base64.b64decode(res["png_base64"]))
                 screenshots.append(str(target))
-            check_guest_health(client.call("status"))
+            check_guest_health(client.call("status"), allow_invalid=allow_invalid)
         elif kind == "expect":
             st = client.call("status")
-            check_guest_health(st)
+            check_guest_health(st, allow_invalid=allow_invalid)
             if not evaluate_condition(st, step):
                 raise RouteAbortError(
                     f"step {idx} expectation failed for field {step.get('field')!r}"
@@ -183,23 +225,42 @@ def run_cli(argv: list[str]) -> int:
 def run_self_test() -> int:
     fake_png = b"\x89PNG\r\n\x1a\nROUTESELF"
     fake_b64 = base64.b64encode(fake_png).decode("ascii")
-    state = {"draws": 0, "svc_breaks": 0, "unmapped_faults": 0, "inputs": 0}
+    state: dict[str, Any] = {
+        "draws": 0,
+        "svc_breaks": 0,
+        "unmapped_faults": 0,
+        "oom_alloc_failures": 0,
+        "gpu_device_errors": 0,
+        "verify_mismatches": 0,
+        "benchmark_valid": True,
+        "dirty": False,
+        "omit_field": None,
+        "inputs": 0,
+    }
 
     def handler(req: dict[str, Any]) -> dict[str, Any]:
         req_id = req.get("id")
         method = req.get("method")
         if method == "status":
             state["draws"] += 1
+            health: dict[str, Any] = {
+                "svc_breaks": state["svc_breaks"],
+                "unmapped_faults": state["unmapped_faults"],
+                "oom_alloc_failures": state["oom_alloc_failures"],
+                "gpu_device_errors": state["gpu_device_errors"],
+                "verify_mismatches": state["verify_mismatches"],
+                "benchmark_valid": state["benchmark_valid"],
+                "dirty": state["dirty"],
+            }
+            if state["omit_field"] is not None:
+                health.pop(state["omit_field"], None)
             return {
                 "id": req_id,
                 "ok": True,
                 "result": {
                     "state": "Running",
                     "draws_last_frame": state["draws"],
-                    "health": {
-                        "svc_breaks": state["svc_breaks"],
-                        "unmapped_faults": state["unmapped_faults"],
-                    },
+                    "health": health,
                     "last_error": None,
                 },
             }
@@ -223,6 +284,12 @@ def run_self_test() -> int:
             {"type": "expect", "field": "state", "equals": "Running"},
         ],
     }
+    route_input_first = {
+        "name": "selftest-input-first",
+        "steps": [
+            {"type": "input_sequence", "steps": [{"buttons": ["A"], "frames": 2}]},
+        ],
+    }
 
     with MockControlServer(handler) as srv, tempfile.TemporaryDirectory() as tmp:
         client = ControlClient(srv.endpoint)
@@ -231,22 +298,64 @@ def run_self_test() -> int:
         assert summary["steps_executed"] == 4
         assert (Path(tmp) / "title.png").read_bytes() == fake_png
 
-        # Immediate abort on svc_breaks > 0
+        # (a) Missing required health field aborts BEFORE any input is sent.
+        for missing in (*REQUIRED_HEALTH_COUNTERS, "benchmark_valid"):
+            state["inputs"] = 0
+            state["omit_field"] = missing
+            try:
+                run_route(client, route_input_first, Path(tmp), poll_ms=5)
+                raise AssertionError(f"expected RouteAbortError for missing {missing}")
+            except RouteAbortError as exc:
+                assert missing in str(exc)
+                assert state["inputs"] == 0, f"input sent despite missing {missing}"
+        state["omit_field"] = None
+
+        # (b) dirty=true and benchmark_valid=false abort BEFORE any input is sent.
+        state["inputs"] = 0
+        state["dirty"] = True
+        try:
+            run_route(client, route_input_first, Path(tmp), poll_ms=5)
+            raise AssertionError("expected RouteAbortError on dirty=true")
+        except RouteAbortError as exc:
+            assert "dirty=true" in str(exc)
+            assert state["inputs"] == 0
+        state["dirty"] = False
+
+        state["inputs"] = 0
+        state["benchmark_valid"] = False
+        try:
+            run_route(client, route_input_first, Path(tmp), poll_ms=5)
+            raise AssertionError("expected RouteAbortError on benchmark_valid=false")
+        except RouteAbortError as exc:
+            assert "benchmark_valid=false" in str(exc)
+            assert state["inputs"] == 0
+
+        # Explicit allow_invalid=true permits benchmark_valid=false.
+        route_allow = dict(route_input_first, allow_invalid=True)
+        res_allow = run_route(client, route_allow, Path(tmp), poll_ms=5)
+        assert res_allow["ok"] is True and state["inputs"] == 1
+        state["benchmark_valid"] = True
+
+        # (c) Immediate abort on svc_breaks > 0 before any input is sent.
+        state["inputs"] = 0
         state["svc_breaks"] = 1
         try:
-            run_route(client, route_ok, Path(tmp), poll_ms=5)
+            run_route(client, route_input_first, Path(tmp), poll_ms=5)
             raise AssertionError("expected RouteAbortError on svc_breaks > 0")
         except RouteAbortError as exc:
             assert "svc_breaks=1" in str(exc)
+            assert state["inputs"] == 0
+        state["svc_breaks"] = 0
 
         # Immediate abort on unmapped_faults > 0
-        state["svc_breaks"] = 0
+        state["inputs"] = 0
         state["unmapped_faults"] = 2
         try:
-            run_route(client, route_ok, Path(tmp), poll_ms=5)
+            run_route(client, route_input_first, Path(tmp), poll_ms=5)
             raise AssertionError("expected RouteAbortError on unmapped_faults > 0")
         except RouteAbortError as exc:
             assert "unmapped_faults=2" in str(exc)
+            assert state["inputs"] == 0
 
     print("run_route.py self-test: OK")
     return 0

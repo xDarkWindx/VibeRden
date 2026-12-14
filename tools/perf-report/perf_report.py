@@ -9,13 +9,12 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import os
 import re
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 
 TIMESTAMP_RE = re.compile(r"^\s*\[?\s*(?:t=)?(\d+(?:\.\d+)?)s?\s*\]?")
@@ -47,6 +46,7 @@ class ReportData:
     )
     shaders: Dict[str, float] = field(default_factory=dict)
     benchmark_valid: Optional[bool] = None
+    benchmark_clean: Optional[bool] = None
     dirty_tree: bool = False
     stats_spec: Optional[str] = None
     commit_sha: Optional[str] = None
@@ -115,7 +115,6 @@ def parse_frametimes_csv(
 
             lower = [c.strip().lower() for c in row]
             if ts_idx is None and ft_idx is None:
-                # Detect header row if non-numeric.
                 if _parse_float(lower[0]) is None:
                     for idx, col in enumerate(lower):
                         if col in ("timestamp_s", "time_s", "t_s", "elapsed_s"):
@@ -125,7 +124,6 @@ def parse_frametimes_csv(
                     if ft_idx is None:
                         ft_idx = 1 if len(lower) > 1 else 0
                     continue
-                # Headerless CSV: 2+ cols => (timestamp_s, frametime_ms), 1 col => (frametime_ms)
                 if len(lower) >= 2:
                     ts_idx, ft_idx = 0, 1
                 else:
@@ -174,7 +172,8 @@ def parse_log_file(
 
             kvs = dict(KV_RE.findall(line))
 
-            # Header / build identity checks (always parsed regardless of time window).
+            # Disqualifiers and build identity are ALWAYS scanned across the entire log,
+            # even outside --from/--to, so windowing can never hide faults or dirty builds.
             if "benchmark_valid" in kvs:
                 parsed_b = _parse_bool(kvs["benchmark_valid"])
                 if parsed_b is not None:
@@ -185,8 +184,12 @@ def parse_log_file(
                     )
             if "benchmark_clean" in kvs:
                 parsed_c = _parse_bool(kvs["benchmark_clean"])
-                if parsed_c is False:
-                    data.dirty_tree = True
+                if parsed_c is not None:
+                    data.benchmark_clean = (
+                        parsed_c
+                        if data.benchmark_clean is None
+                        else (data.benchmark_clean and parsed_c)
+                    )
             if "git_dirty" in kvs and _parse_bool(kvs["git_dirty"]) is True:
                 data.dirty_tree = True
             if "dirty" in kvs and _parse_bool(kvs["dirty"]) is True:
@@ -200,22 +203,14 @@ def parse_log_file(
             elif "sha" in kvs and data.commit_sha is None:
                 data.commit_sha = kvs["sha"]
 
+            for key in HEALTH_KEYS:
+                if key in kvs:
+                    iv = _parse_int(kvs[key])
+                    if iv is not None:
+                        data.health[key] = max(data.health[key], iv)
+
             if not _in_window(ts_val, t_from, t_to):
                 continue
-
-            if "[Health]" in line:
-                for key in HEALTH_KEYS:
-                    if key in kvs:
-                        iv = _parse_int(kvs[key])
-                        if iv is not None:
-                            data.health[key] = max(data.health[key], iv)
-            else:
-                # Also catch standalone health counters if emitted on non-[Health] lines.
-                for key in HEALTH_KEYS:
-                    if key in kvs:
-                        iv = _parse_int(kvs[key])
-                        if iv is not None:
-                            data.health[key] = max(data.health[key], iv)
 
             if "[Perf]" in line:
                 if "fps" in kvs:
@@ -279,7 +274,9 @@ class PerfMetrics:
     health: Dict[str, int]
     shaders: Dict[str, float]
     benchmark_valid: bool
+    benchmark_clean: bool
     dirty_tree: bool
+    disqualifiers: List[str]
 
 
 def compute_metrics(data: ReportData) -> PerfMetrics:
@@ -352,7 +349,21 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         for k, vals in sorted(data.stages_ms.items())
         if vals
     }
-    bench_ok = (data.benchmark_valid is not False) and (not data.dirty_tree)
+
+    disqualifiers: List[str] = []
+    if data.dirty_tree:
+        disqualifiers.append("dirty=true")
+    if data.benchmark_clean is False:
+        disqualifiers.append("benchmark_clean=false")
+    if data.benchmark_valid is False:
+        disqualifiers.append("benchmark_valid=false")
+    for key in HEALTH_KEYS:
+        val = data.health.get(key, 0)
+        if val > 0:
+            disqualifiers.append(f"{key}={val}")
+
+    bench_clean = (data.benchmark_clean is not False) and (not data.dirty_tree)
+    bench_ok = (data.benchmark_valid is not False) and bench_clean
 
     return PerfMetrics(
         frame_count=frame_count,
@@ -369,7 +380,9 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         health=dict(data.health),
         shaders=dict(sorted(data.shaders.items())),
         benchmark_valid=bench_ok,
+        benchmark_clean=bench_clean,
         dirty_tree=data.dirty_tree,
+        disqualifiers=disqualifiers,
     )
 
 
@@ -377,6 +390,7 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
     health_str = " ".join(f"{k}={metrics.health[k]}" for k in HEALTH_KEYS)
     valid_str = "true" if metrics.benchmark_valid else "false"
     dirty_str = "true" if metrics.dirty_tree else "false"
+    disq_str = ",".join(metrics.disqualifiers) if metrics.disqualifiers else "none"
 
     if summary_only:
         draws_part = (
@@ -397,7 +411,8 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
             f">100={metrics.gt100_per_min:.2f}/m"
             f"{draws_part}{clears_part} "
             f"benchmark_valid={valid_str} dirty={dirty_str} "
-            f"svc_breaks={metrics.health['svc_breaks']}"
+            f"svc_breaks={metrics.health['svc_breaks']} "
+            f"disqualifiers={disq_str}"
         )
 
     lines = [
@@ -409,7 +424,7 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
             f"Spikes (/min)   : >40ms={metrics.gt40_per_min:.2f}  "
             f">50ms={metrics.gt50_per_min:.2f}  >100ms={metrics.gt100_per_min:.2f}"
         ),
-        f"Benchmark Valid : {valid_str} (dirty={dirty_str})",
+        f"Benchmark Valid : {valid_str} (clean={str(metrics.benchmark_clean).lower()}, dirty={dirty_str})",
     ]
     if metrics.mean_draws is not None or metrics.mean_clears is not None:
         d_txt = f"{metrics.mean_draws:.2f}" if metrics.mean_draws is not None else "n/a"
@@ -422,6 +437,8 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
     if metrics.shaders:
         shader_txt = "  ".join(f"{k}={v:g}" for k, v in metrics.shaders.items())
         lines.append(f"[Shaders]       : {shader_txt}")
+    if metrics.disqualifiers:
+        lines.append(f"Disqualifiers   : {', '.join(metrics.disqualifiers)}")
     return "\n".join(lines)
 
 
@@ -449,7 +466,6 @@ def run_self_test() -> int:
         log_file = root / "sample.log"
         csv_file = root / "sample.frametimes.csv"
 
-        # Write 100 frames over 2.0s (first 99 at 16.0ms, 1 spike at 120.0ms -> >40, >50, >100).
         rows = ["timestamp_s,frametime_ms"]
         t = 0.0
         for i in range(100):
@@ -458,33 +474,35 @@ def run_self_test() -> int:
             rows.append(f"{t:.3f},{ft:.2f}")
         csv_file.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-        log_lines = [
+        healthy_lines = [
             "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true stats=medium",
             "[0.50s] [Perf] fps=60.0 frametime_ms=16.67 draws_per_frame=120 clears_per_frame=4",
             "[1.50s] [Perf] fps=58.0 frametime_ms=17.24 draws_per_frame=140 clears_per_frame=6",
             "[1.50s] [Stages] cpu=3.0ms gpu_front=1.5ms gpu_back=4.5ms present=0.5ms",
-            "[1.50s] [Health] svc_breaks=0 unmapped_faults=1 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=2",
+            "[1.50s] [Health] svc_breaks=0 unmapped_faults=0 oom_alloc_failures=0 gpu_device_errors=0 verify_mismatches=0",
             "[1.50s] [Shaders] compiled=42 cache_hits=38 cache_misses=4 slow_builds=1",
         ]
-        log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        log_file.write_text("\n".join(healthy_lines) + "\n", encoding="utf-8")
 
         m = analyze_run(log_file)
         assert m.frame_count == 100, f"expected 100 frames, got {m.frame_count}"
-        assert m.benchmark_valid is True, "expected benchmark_valid=True"
-        assert m.dirty_tree is False, "expected dirty_tree=False"
-        assert abs(m.one_pct_low_fps - (1000.0 / 120.0)) < 0.05, f"unexpected 1% low: {m.one_pct_low_fps}"
+        assert m.benchmark_valid is True
+        assert m.dirty_tree is False
+        assert m.disqualifiers == [], f"unexpected disqualifiers: {m.disqualifiers}"
+        assert abs(m.one_pct_low_fps - (1000.0 / 120.0)) < 0.05
         assert m.gt40_per_min > 0.0 and m.gt50_per_min > 0.0 and m.gt100_per_min > 0.0
         assert m.mean_draws is not None and abs(m.mean_draws - 130.0) < 0.01
         assert m.mean_clears is not None and abs(m.mean_clears - 5.0) < 0.01
         assert abs(m.stage_means_ms["gpu_back"] - 4.5) < 0.01
-        assert m.health["unmapped_faults"] == 1
-        assert m.health["verify_mismatches"] == 2
         assert m.shaders["compiled"] == 42.0
+
+        # Healthy run exits 0 by default.
+        assert main([str(log_file), "--summary"]) == 0
 
         # Window filtering excludes the spike at i=50 (t=1.02s).
         m_win = analyze_run(log_file, t_from=0.0, t_to=0.90)
-        assert m_win.frame_count == 45, f"expected 45 windowed frames, got {m_win.frame_count}"
-        assert m_win.gt40_per_min == 0.0, f"expected 0 spikes in window, got {m_win.gt40_per_min}"
+        assert m_win.frame_count == 45
+        assert m_win.gt40_per_min == 0.0
         assert abs(m_win.one_pct_low_fps - 62.5) < 0.1
 
         # Summary and full formatting smoke tests.
@@ -493,23 +511,45 @@ def run_self_test() -> int:
         full_txt = format_report(m, summary_only=False)
         assert "[Health]" in full_txt and "[Shaders]" in full_txt
 
-        # Dirty tree & svc_breaks health failure check.
-        dirty_log = root / "dirty.log"
-        dirty_log.write_text(
-            "[0.00s] build commit=abc1234-dirty benchmark_valid=true\n"
-            "[1.00s] [Health] svc_breaks=3 unmapped_faults=0\n",
+        # Verify EACH disqualifier fails by default and passes only with --allow-invalid.
+        disqualifier_cases = [
+            ("dirty_tag", "[0.00s] build commit=abc1234-dirty benchmark_valid=true benchmark_clean=true\n", "dirty=true"),
+            ("dirty_kv", "[0.00s] build commit=abc1234 dirty=true benchmark_valid=true benchmark_clean=true\n", "dirty=true"),
+            ("bench_clean", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=false\n", "benchmark_clean=false"),
+            ("bench_valid", "[0.00s] build commit=abc1234 benchmark_valid=false benchmark_clean=true\n", "benchmark_valid=false"),
+            ("svc_breaks", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] svc_breaks=1\n", "svc_breaks=1"),
+            ("unmapped", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] unmapped_faults=1\n", "unmapped_faults=1"),
+            ("oom", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] oom_alloc_failures=1\n", "oom_alloc_failures=1"),
+            ("gpu_err", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] gpu_device_errors=1\n", "gpu_device_errors=1"),
+            ("verify_mm", "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n[1.00s] [Health] verify_mismatches=1\n", "verify_mismatches=1"),
+        ]
+        for label, content, expected_token in disqualifier_cases:
+            case_log = root / f"{label}.log"
+            case_log.write_text(content, encoding="utf-8")
+            cm = analyze_run(case_log)
+            assert expected_token in cm.disqualifiers, (
+                f"{label}: expected {expected_token!r} in {cm.disqualifiers}"
+            )
+            assert main([str(case_log), "--summary"]) != 0, (
+                f"{label}: expected non-zero default exit"
+            )
+            assert main([str(case_log), "--summary", "--allow-invalid"]) == 0, (
+                f"{label}: expected exit 0 with --allow-invalid"
+            )
+
+        # Disqualifier occurring OUTSIDE --from/--to window must still fail by default!
+        outside_log = root / "outside_window.log"
+        outside_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            "[0.50s] [Perf] fps=60.0 frametime_ms=16.67\n"
+            "[5.00s] [Health] svc_breaks=1 unmapped_faults=2\n",
             encoding="utf-8",
         )
-        m_dirty = analyze_run(dirty_log)
-        assert m_dirty.dirty_tree is True
-        assert m_dirty.benchmark_valid is False
-        assert m_dirty.health["svc_breaks"] == 3
-
-        rc_strict = main([str(dirty_log), "--strict-health", "--summary"])
-        assert rc_strict != 0, "expected non-zero exit with --strict-health and svc_breaks > 0"
-
-        rc_ok = main([str(log_file), "--strict-health", "--summary"])
-        assert rc_ok == 0, f"expected exit 0 for healthy log, got {rc_ok}"
+        m_out = analyze_run(outside_log, t_from=0.0, t_to=1.0)
+        assert "svc_breaks=1" in m_out.disqualifiers
+        assert "unmapped_faults=2" in m_out.disqualifiers
+        assert main([str(outside_log), "--from", "0.0", "--to", "1.0", "--summary"]) != 0
+        assert main([str(outside_log), "--from", "0.0", "--to", "1.0", "--summary", "--allow-invalid"]) == 0
 
     print("perf_report.py --self-test: OK (all assertions passed)")
     return 0
@@ -527,7 +567,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--strict-health",
         action="store_true",
-        help="Exit non-zero if svc_breaks > 0",
+        help="Enforce health disqualifier exit failure (enabled by default; retained for compatibility)",
+    )
+    parser.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="Exit 0 even when benchmark/health disqualifiers are present",
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-tests")
 
@@ -551,9 +596,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     metrics = analyze_run(log_path, csv_path=csv_path, t_from=args.t_from, t_to=args.t_to)
     print(format_report(metrics, summary_only=args.summary))
 
-    if args.strict_health and metrics.health.get("svc_breaks", 0) > 0:
+    if metrics.disqualifiers and not args.allow_invalid:
         print(
-            f"error: strict-health failed (svc_breaks={metrics.health['svc_breaks']})",
+            f"error: run disqualified ({', '.join(metrics.disqualifiers)}); "
+            "pass --allow-invalid to ignore",
             file=sys.stderr,
         )
         return 1

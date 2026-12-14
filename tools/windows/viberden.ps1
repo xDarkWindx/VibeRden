@@ -788,6 +788,9 @@ function Invoke-Run {
         [string]$ProfileSpec,
         [string]$GpuSpec
     )
+    if (-not $script:ResolvedGame) {
+        throw "Action 'run' requires -Game <path>."
+    }
     $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $Policy
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
@@ -796,10 +799,26 @@ function Invoke-Run {
     $target = $targets[0]
 
     $runDir = New-RunDir -Prefix 'run' -RepoRoot $RepoRoot
+    $runId = Split-Path -Leaf $runDir
     $activeMarker = Join-Path $runDir '.active'
-    $logPath = Join-Path $runDir 'viberden.log'
+    $sessionLogPath = Join-Path $runDir 'viberden.log'
+    $stdoutLogPath = Join-Path $runDir 'viberden-stdout.log'
     $csvPath = Join-Path $runDir 'viberden.frametimes.csv'
-    $infoPath = Join-Path $runDir 'viberden.info'
+    $infoPath = Join-Path $runDir 'run.info'
+
+    $statsActive = [bool](
+        $resolved.StatsSpec -and
+        ($resolved.StatsSpec -ne 'off') -and
+        ($resolved.StatsSpec -ne '0')
+    )
+    $controlPipePath = ''
+    if ($DebugServer) {
+        if ($DebugServer.StartsWith('\\.\pipe\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $controlPipePath = $DebugServer
+        } else {
+            $controlPipePath = ("\\.\pipe\viberden-debug-{0}" -f $runId)
+        }
+    }
 
     Write-Utf8NoBom -Path $activeMarker -Lines @("pid=$PID")
     try {
@@ -823,7 +842,6 @@ function Invoke-Run {
         if ($resolved.PolicySpec) {
             $envMap['VIBERDEN_POLICY'] = $resolved.PolicySpec
         }
-        $envMap['VIBERDEN_FRAMETIMES_CSV'] = $csvPath
         foreach ($k in $resolved.EnvOverrides.Keys) {
             $envMap[$k] = $resolved.EnvOverrides[$k]
         }
@@ -833,31 +851,28 @@ function Invoke-Run {
 
         $cliArgs = New-Object System.Collections.Generic.List[string]
         $cliArgs.Add('run')
-        if ($script:ResolvedGame) {
-            $cliArgs.Add('--game')
-            $cliArgs.Add($script:ResolvedGame)
-        }
+        $cliArgs.Add($script:ResolvedGame)
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
             $cliArgs.Add($script:ResolvedSdDir)
         }
-        if ($DebugServer) {
-            $cliArgs.Add('--debug-server')
-            $cliArgs.Add($DebugServer)
+        if ($controlPipePath) {
+            $cliArgs.Add('--control-pipe')
+            $cliArgs.Add($controlPipePath)
         }
-        $cliArgs.Add('--frametimes-csv')
-        $cliArgs.Add($csvPath)
-
-        # Ensure the frametimes CSV file exists as a run artifact even if the run exits early.
-        if (-not (Test-Path -LiteralPath $csvPath -PathType Leaf)) {
-            Write-Utf8NoBom -Path $csvPath -Lines @('timestamp_s,frametime_ms')
+        $cliArgs.Add('--log-file')
+        $cliArgs.Add($sessionLogPath)
+        if ($statsActive) {
+            $cliArgs.Add('--frametimes-csv')
+            $cliArgs.Add($csvPath)
         }
 
         $res = Invoke-WithScopedEnv -Overrides $envMap -Body {
-            Invoke-Captured -Exe $exePath -CmdArgs @($cliArgs) -WorkingDir $RepoRoot -LogFile $logPath
+            Invoke-Captured -Exe $exePath -CmdArgs @($cliArgs) -WorkingDir $RepoRoot -LogFile $stdoutLogPath
         }
 
         $infoLines = @(
+            'VibeRden Run Info',
             ("Timestamp       : {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')),
             ("Repo            : {0}" -f $RepoRoot),
             ("Git             : branch={0} sha={1} dirty={2}" -f $git.Branch, $git.Sha, $git.Dirty),
@@ -867,19 +882,29 @@ function Invoke-Run {
             ("GPU             : {0}" -f $target.Label),
             ("Game            : {0}" -f $script:ResolvedGame),
             ("SdDir           : {0}" -f $script:ResolvedSdDir),
-            ("DebugServer     : {0}" -f $DebugServer),
+            ("ControlPipe     : {0}" -f $controlPipePath),
             ("CliExe          : {0}" -f $exePath),
-            ("LogFile         : {0}" -f $logPath),
-            ("FrametimesCsv   : {0}" -f $csvPath),
+            ("CliArgs         : {0}" -f ($cliArgs -join ' ')),
+            ("SessionLog      : {0}" -f $sessionLogPath),
+            ("StdoutLog       : {0}" -f $stdoutLogPath),
+            ("FrametimesCsv   : {0}" -f $(if ($statsActive) { $csvPath } else { '' })),
             ("ExitCode        : {0}" -f $res.ExitCode)
         )
         Write-Utf8NoBom -Path $infoPath -Lines $infoLines
 
-        if ($resolved.StatsEnabled) {
+        if ($statsActive) {
             $perfScript = Join-Path $RepoRoot 'tools\perf-report\perf_report.py'
+            $targetLog = if (Test-Path -LiteralPath $sessionLogPath -PathType Leaf) { $sessionLogPath } else { $stdoutLogPath }
             if ((Test-Path -LiteralPath $perfScript -PathType Leaf) -and (Test-CommandExists 'python')) {
-                $perfArgs = @($perfScript, '--summary', '--csv', $csvPath, $logPath)
-                [void](Invoke-Captured -Exe 'python' -CmdArgs $perfArgs -WorkingDir $RepoRoot)
+                $perfArgs = New-Object System.Collections.Generic.List[string]
+                $perfArgs.Add($perfScript)
+                $perfArgs.Add('--summary')
+                if (Test-Path -LiteralPath $csvPath -PathType Leaf) {
+                    $perfArgs.Add('--csv')
+                    $perfArgs.Add($csvPath)
+                }
+                $perfArgs.Add($targetLog)
+                [void](Invoke-Captured -Exe 'python' -CmdArgs @($perfArgs) -WorkingDir $RepoRoot)
             } else {
                 Write-Warn 'Skipping perf_report.py --summary (python or script not found).'
             }

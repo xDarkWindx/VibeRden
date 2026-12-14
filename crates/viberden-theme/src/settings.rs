@@ -139,6 +139,8 @@ pub struct GuiSettings {
     pub show_overlay: bool,
     /// Optional user custom themes folder.
     pub custom_themes_dir: Option<String>,
+    /// Optional Vibeden-compatible metadata & artwork root folder (`user/config`).
+    pub metadata_dir: Option<String>,
     /// Game search directories scanned for `.nro` and `ExeFS` folders.
     pub game_dirs: Vec<String>,
     /// Last opened `.nro` file or `ExeFS` folder.
@@ -166,6 +168,7 @@ impl Default for GuiSettings {
             overlay_palette: String::from("phosphor"),
             show_overlay: true,
             custom_themes_dir: None,
+            metadata_dir: None,
             game_dirs: Vec::new(),
             last_file: None,
             cpu_backend: GuiCpuBackend::Dynarmic,
@@ -206,6 +209,9 @@ impl GuiSettings {
         let _ = writeln!(out, "show_overlay={}", self.show_overlay);
         if let Some(ref dir) = self.custom_themes_dir {
             let _ = writeln!(out, "custom_themes_dir={dir}");
+        }
+        if let Some(ref dir) = self.metadata_dir {
+            let _ = writeln!(out, "metadata_dir={dir}");
         }
         for dir in &self.game_dirs {
             let _ = writeln!(out, "game_dir={dir}");
@@ -271,6 +277,7 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "overlay_palette" => cfg.overlay_palette = require_nonempty(val, key, line)?,
         "show_overlay" => cfg.show_overlay = parse_bool(val, key, line)?,
         "custom_themes_dir" => cfg.custom_themes_dir = opt_nonempty(val),
+        "metadata_dir" => cfg.metadata_dir = opt_nonempty(val),
         "game_dir" => {
             if !val.is_empty() {
                 cfg.game_dirs.push(val.to_owned());

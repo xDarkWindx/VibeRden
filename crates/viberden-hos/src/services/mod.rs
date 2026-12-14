@@ -85,8 +85,9 @@ pub use hid::{
     HID_NPAD_GENERIC_LIFO_COUNT, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_HANDHELD_ENTRY_IDX,
     HID_NPAD_PLAYER1_ENTRY_IDX, HID_NPAD_SHM_OFFSET, HID_NPAD_STICK_AXIS_MAX,
     HID_NPAD_STICK_DIGITAL_THRESHOLD, HID_SHARED_MEMORY_SIZE, HidInputSample, HidKeyboardSample,
-    HidServer, MAX_ACTIVE_VIBRATION_DEVICES, encode_hid_shared_memory, init_hid_shared_memory,
-    npad_button, push_hid_keyboard_sample, push_hid_npad_sample,
+    HidNpadPublicationConfig, HidServer, HidSharedState, MAX_ACTIVE_VIBRATION_DEVICES,
+    apply_hid_npad_publication, encode_hid_shared_memory, encode_hid_shared_memory_for_config,
+    init_hid_shared_memory, npad_button, push_hid_keyboard_sample, push_hid_npad_sample,
 };
 pub use lm::{
     LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
@@ -189,6 +190,7 @@ pub struct ServiceSet {
     account_state: Arc<Mutex<AccountState>>,
     csrng_state: Arc<Mutex<CsrngState>>,
     bsd_state: Arc<Mutex<BsdState>>,
+    hid_state: Arc<HidSharedState>,
     lm_state: Arc<Mutex<LmState>>,
     nifm_state: Arc<Mutex<NifmState>>,
     friend_state: Arc<Mutex<FriendState>>,
@@ -228,6 +230,7 @@ impl ServiceSet {
             account_state: Arc::new(Mutex::new(AccountState::new())),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
+            hid_state: Arc::new(HidSharedState::new()),
             lm_state: Arc::new(Mutex::new(LmState::new())),
             nifm_state: Arc::new(Mutex::new(NifmState::new())),
             friend_state: Arc::new(Mutex::new(FriendState::new())),
@@ -300,6 +303,12 @@ impl ServiceSet {
     #[must_use]
     pub fn friend_state(&self) -> Arc<Mutex<FriendState>> {
         Arc::clone(&self.friend_state)
+    }
+
+    /// Returns a shared handle to the per-session [`HidSharedState`].
+    #[must_use]
+    pub fn hid_state(&self) -> Arc<HidSharedState> {
+        Arc::clone(&self.hid_state)
     }
 
     /// Captures a point-in-time [`ServiceDiagnostics`] snapshot of offline network rejection and
@@ -395,7 +404,10 @@ impl ServiceSet {
             )))
         })?;
 
-        registry.register("hid", || Box::new(HidServer::new()))?;
+        let hid_state = Arc::clone(&self.hid_state);
+        registry.register("hid", move || {
+            Box::new(HidServer::with_state(Arc::clone(&hid_state)))
+        })?;
 
         let apm_state = Arc::clone(&self.apm_state);
         registry.register("apm", move || {

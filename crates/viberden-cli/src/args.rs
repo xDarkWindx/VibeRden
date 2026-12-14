@@ -1565,6 +1565,13 @@ mod tests {
         assert_eq!(explicit.log.effective_gamepad(), GamepadSelection::Slot(2));
         assert_eq!(explicit.log.gamepad_layout, GamepadLayout::Xbox);
 
+        let CliCommand::Run(explicit_nin) =
+            parse_args(&args(&["run", "app.nro", "--gamepad-layout", "nintendo"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(explicit_nin.log.gamepad_layout, GamepadLayout::Nintendo);
+
         for (raw, expected) in [
             ("off", GamepadSelection::Off),
             ("auto", GamepadSelection::Auto),

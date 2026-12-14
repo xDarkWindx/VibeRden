@@ -160,7 +160,7 @@ impl FrameStreamClient {
         let mut tmp = [0_u8; 512];
         loop {
             match self.stream.read(&mut tmp) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Some(chunk) = tmp.get(..n) {
                         self.rx_buf.extend_from_slice(chunk);
@@ -170,8 +170,6 @@ impl FrameStreamClient {
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
             }
         }
         let mut out = Vec::new();
@@ -270,7 +268,7 @@ mod tests {
 
         assert!(decode_vrkb_packet(&[0_u8; 43]).is_none());
         assert!(decode_vrkb_packet(&[0_u8; 44]).is_none());
-        let mut vrkb = [0_u8; VRKB_PACKET_SIZE];
+        let mut vrkb = [0_u8; VRKB_PACKET_SIZE + 4];
         vrkb[0..4].copy_from_slice(b"VRKB");
         vrkb[4..12].copy_from_slice(&0x03_u64.to_le_bytes());
         vrkb[12..20].copy_from_slice(&0x10_u64.to_le_bytes());
@@ -302,8 +300,12 @@ mod tests {
             vrkb[0..4].copy_from_slice(b"VRKB");
             vrkb[4..12].copy_from_slice(&2_u64.to_le_bytes());
             vrkb[12..20].copy_from_slice(&0x20_u64.to_le_bytes());
-            sock.write_all(&[0xFF]).unwrap(); // garbage byte to test resync
-            sock.write_all(&vrin).unwrap();
+            sock.write_all(&vec![0xFF_u8; MAX_INBOUND_RING_BYTES + 16])
+                .unwrap(); // overflow + resync
+            sock.write_all(&vrin[..10]).unwrap();
+            thread::sleep(Duration::from_millis(10));
+            sock.write_all(&vrin[10..]).unwrap();
+            thread::sleep(Duration::from_millis(10));
             sock.write_all(&vrkb).unwrap();
             (hdr, px)
         });

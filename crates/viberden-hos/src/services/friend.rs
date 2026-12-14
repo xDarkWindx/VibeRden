@@ -12,7 +12,7 @@ use crate::ipc::{
 use crate::result::ResultCode;
 
 /// Horizon OS `friend` result code: notification queue empty (`module = 121, desc = 15`).
-pub const FRIEND_NOTIFICATION_QUEUE_EMPTY: ResultCode = ResultCode::from_raw((0x0F << 9) | 0x0079);
+pub const FRIEND_NOTIFICATION_QUEUE_EMPTY: ResultCode = ResultCode::from_raw(0x0000_1E79);
 
 /// Static command table for `friend::IServiceCreator` (`friend:u`).
 pub const FRIEND_CREATOR_COMMANDS: &[ServiceCmdMeta] = &[
@@ -336,6 +336,24 @@ mod tests {
         let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "friend:u");
         let mut mem = MockGuestMem::new();
 
+        assert_eq!(FRIEND_NOTIFICATION_QUEUE_EMPTY.module(), 121);
+        assert_eq!(FRIEND_NOTIFICATION_QUEUE_EMPTY.description(), 15);
+        let creator = FriendServiceCreator::new();
+        assert_eq!(creator.service_name(), "friend:u");
+        assert_eq!(creator.interface_name(), "friend::IServiceCreator");
+        assert_eq!(creator.command_table().len(), FRIEND_CREATOR_COMMANDS.len());
+        let f_srv = FriendService::new();
+        assert_eq!(f_srv.service_name(), "friend:u");
+        assert_eq!(f_srv.interface_name(), "friend::IFriendService");
+        assert_eq!(f_srv.command_table().len(), FRIEND_SERVICE_COMMANDS.len());
+        let n_srv = FriendNotificationService::new();
+        assert_eq!(n_srv.service_name(), "friend:u");
+        assert_eq!(n_srv.interface_name(), "friend::INotificationService");
+        assert_eq!(
+            n_srv.command_table().len(),
+            FRIEND_NOTIFICATION_COMMANDS.len()
+        );
+
         // Unknown root cmd fails closed.
         assert_eq!(
             send_cmif(
@@ -434,7 +452,20 @@ mod tests {
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
+        let crate::handle_table::ResolvedHandle::Object(ev_obj) =
+            kernel.handle_table().resolve(ev1.copy_handles[0]).unwrap()
+        else {
+            panic!("expected completion event");
+        };
+        for h in [ev1.copy_handles[0], ev2.copy_handles[0]] {
+            let _ = kernel.dispatch_svc(
+                caller,
+                crate::svc::SvcRequest::CloseHandle { handle: h },
+                None,
+            );
+        }
         router.reclaim_session(&mut kernel, fs_sess);
+        assert!(kernel.objects().get(ev_obj).is_err());
     }
 
     #[test]
@@ -448,7 +479,25 @@ mod tests {
         let (_gh, root_sess) = open_direct_session(&mut kernel, &mut router, "friend:u");
         let mut mem = MockGuestMem::new();
 
-        // CreateNotificationService (1) requires 16-byte UserId.
+        // CreateNotificationService (1) requires >= 16-byte UserId; exact 16-byte raw_in succeeds.
+        let mut exact16 = [0_u8; 256];
+        exact16[0..4].copy_from_slice(&4_u32.to_le_bytes());
+        exact16[4..8].copy_from_slice(&10_u32.to_le_bytes());
+        exact16[16..20].copy_from_slice(b"SFCI");
+        exact16[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        exact16[32..48].copy_from_slice(&[2_u8; 16]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                root_sess,
+                &mut mem,
+                &exact16
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -527,6 +576,19 @@ mod tests {
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
+        let crate::handle_table::ResolvedHandle::Object(ne_obj) =
+            kernel.handle_table().resolve(ne1.copy_handles[0]).unwrap()
+        else {
+            panic!("expected notification event");
+        };
+        for h in [ne1.copy_handles[0], ne2.copy_handles[0]] {
+            let _ = kernel.dispatch_svc(
+                caller,
+                crate::svc::SvcRequest::CloseHandle { handle: h },
+                None,
+            );
+        }
         router.reclaim_session(&mut kernel, notif_sess);
+        assert!(kernel.objects().get(ne_obj).is_err());
     }
 }

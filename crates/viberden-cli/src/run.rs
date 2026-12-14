@@ -13288,10 +13288,16 @@ mod tests {
 
         let default_args = crate::args::RunLogArgs::default();
         assert!(super::LiveInputHub::open(&default_args).unwrap().is_none());
+        let auto_pad_args = crate::args::RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Auto),
+            ..crate::args::RunLogArgs::default()
+        };
+        assert!(super::LiveInputHub::open(&auto_pad_args).unwrap().is_some());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
+            use std::io::Read as _;
             let (mut sock, _) = listener.accept().unwrap();
             let mut vrin = [0_u8; crate::frame_stream::VRIN_PACKET_SIZE];
             vrin[0..4].copy_from_slice(b"VRIN");
@@ -13303,6 +13309,9 @@ mod tests {
             vrkb[12..20].copy_from_slice(&(1_u64 << 4).to_le_bytes());
             sock.write_all(&vrin).unwrap();
             sock.write_all(&vrkb).unwrap();
+            let mut vrfr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE + 4];
+            sock.read_exact(&mut vrfr).unwrap();
+            vrfr
         });
 
         let log_args = crate::args::RunLogArgs {
@@ -13311,7 +13320,10 @@ mod tests {
             ..crate::args::RunLogArgs::default()
         };
         let mut hub = super::LiveInputHub::open(&log_args).unwrap().unwrap();
-        srv.join().unwrap();
+        hub.send_present_frame(7, 1234, 5, 2);
+        let vrfr = srv.join().unwrap();
+        assert_eq!(&vrfr[0..4], b"VRFR");
+        assert_eq!(u64::from_le_bytes(vrfr[12..20].try_into().unwrap()), 7);
 
         let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
         let hid_paddr = viberden_types::GuestPAddr::new(0x10_0000);

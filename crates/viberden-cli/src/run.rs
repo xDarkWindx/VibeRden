@@ -2234,6 +2234,7 @@ struct LiveInputHub {
     xinput: Option<crate::gamepad::XInputPoller>,
     frame_client: Option<crate::frame_stream::FrameStreamClient>,
     hid_mirror: Vec<u8>,
+    hid_staging: Vec<u8>,
     last_npad: Option<viberden_hos::HidInputSample>,
     last_keyboard: Option<viberden_hos::HidKeyboardSample>,
     active_sources: ActiveHidSources,
@@ -2263,6 +2264,7 @@ impl LiveInputHub {
             xinput,
             frame_client,
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
+            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
             last_npad: None,
             last_keyboard: None,
             active_sources: ActiveHidSources::default(),
@@ -2335,30 +2337,29 @@ impl LiveInputHub {
                 .remote_kb
                 .then(viberden_hos::HidKeyboardSample::default),
         };
-        let mut npad_pushed = None;
-        if let Some(sample) = target_npad
-            && self.last_npad != Some(sample)
-            && viberden_hos::push_hid_npad_sample(&mut self.hid_mirror, 0, sample, true)
-        {
-            npad_pushed = Some(sample);
-        }
-        let mut kb_pushed = None;
-        if let Some(kb) = target_kb
-            && self.last_keyboard != Some(kb)
-            && viberden_hos::push_hid_keyboard_sample(&mut self.hid_mirror, kb)
-        {
-            kb_pushed = Some(kb);
-        }
-        if npad_pushed.is_some() || kb_pushed.is_some() {
-            if write_shm(&self.hid_mirror).is_err() {
-                self.shm_write_errors = self.shm_write_errors.saturating_add(1);
-                return;
-            }
-            if let Some(sample) = npad_pushed {
-                self.last_npad = Some(sample);
-            }
-            if let Some(kb) = kb_pushed {
-                self.last_keyboard = Some(kb);
+        let pending_npad = target_npad.filter(|&sample| self.last_npad != Some(sample));
+        let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
+        if pending_npad.is_some() || pending_kb.is_some() {
+            // Stage into a scratch copy so failed SHM writes never poison hid_mirror
+            // (push_hid_npad_sample mutates both Player 1 and Handheld LIFO rings).
+            self.hid_staging.clone_from(&self.hid_mirror);
+            let npad_pushed = pending_npad.filter(|&sample| {
+                viberden_hos::push_hid_npad_sample(&mut self.hid_staging, 0, sample, true)
+            });
+            let kb_pushed = pending_kb
+                .filter(|&kb| viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb));
+            if npad_pushed.is_some() || kb_pushed.is_some() {
+                if write_shm(&self.hid_staging).is_err() {
+                    self.shm_write_errors = self.shm_write_errors.saturating_add(1);
+                    return;
+                }
+                std::mem::swap(&mut self.hid_mirror, &mut self.hid_staging);
+                if let Some(sample) = npad_pushed {
+                    self.last_npad = Some(sample);
+                }
+                if let Some(kb) = kb_pushed {
+                    self.last_keyboard = Some(kb);
+                }
             }
         }
         self.active_sources.xinput = xinput_sample.is_some();
@@ -14242,6 +14243,7 @@ mod tests {
             xinput: None,
             frame_client: None,
             hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
+            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
             last_npad: None,
             last_keyboard: None,
             active_sources: super::ActiveHidSources::default(),
@@ -14423,5 +14425,241 @@ mod tests {
         assert_eq!(tcp_hub.take_unlogged_disconnect_reason(), None);
         assert_eq!(tcp_hub.frame_stream_diagnostics().disconnect_events, 1);
         teardown_host_memory(&host).unwrap();
+    }
+
+    fn read_npad_lifo_snapshot(
+        buf: &[u8],
+        entry_idx: usize,
+        lifo_idx: usize,
+    ) -> (i64, i64, u64, [i32; 4], Vec<u64>) {
+        use viberden_hos::services::{
+            HID_LIFO_TOTAL_BUFFER_COUNT, HID_NPAD_ATOMIC_STORAGE_SIZE, HID_NPAD_ENTRY_STRIDE,
+            HID_NPAD_FIRST_LIFO_OFFSET, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_SHM_OFFSET,
+        };
+        let lifo_base = HID_NPAD_SHM_OFFSET
+            + entry_idx * HID_NPAD_ENTRY_STRIDE
+            + HID_NPAD_FIRST_LIFO_OFFSET
+            + lifo_idx * HID_NPAD_GENERIC_LIFO_SIZE;
+        let tail = i64::from_le_bytes(buf[lifo_base + 0x10..lifo_base + 0x18].try_into().unwrap());
+        let count = i64::from_le_bytes(buf[lifo_base + 0x18..lifo_base + 0x20].try_into().unwrap());
+        let total = usize::try_from(HID_LIFO_TOTAL_BUFFER_COUNT).unwrap();
+        let mut all_slot_buttons = Vec::with_capacity(total);
+        for slot in 0..total {
+            let slot_base = lifo_base + 0x20 + slot * HID_NPAD_ATOMIC_STORAGE_SIZE;
+            let buttons =
+                u64::from_le_bytes(buf[slot_base + 0x10..slot_base + 0x18].try_into().unwrap());
+            all_slot_buttons.push(buttons);
+        }
+        let latest_idx = usize::try_from(tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap();
+        let latest_base = lifo_base + 0x20 + latest_idx * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        let latest_buttons = u64::from_le_bytes(
+            buf[latest_base + 0x10..latest_base + 0x18]
+                .try_into()
+                .unwrap(),
+        );
+        let latest_sticks = [
+            i32::from_le_bytes(
+                buf[latest_base + 0x18..latest_base + 0x1C]
+                    .try_into()
+                    .unwrap(),
+            ),
+            i32::from_le_bytes(
+                buf[latest_base + 0x1C..latest_base + 0x20]
+                    .try_into()
+                    .unwrap(),
+            ),
+            i32::from_le_bytes(
+                buf[latest_base + 0x20..latest_base + 0x24]
+                    .try_into()
+                    .unwrap(),
+            ),
+            i32::from_le_bytes(
+                buf[latest_base + 0x24..latest_base + 0x28]
+                    .try_into()
+                    .unwrap(),
+            ),
+        ];
+        (tail, count, latest_buttons, latest_sticks, all_slot_buttons)
+    }
+
+    fn read_keyboard_lifo_snapshot(buf: &[u8]) -> (i64, i64, u32, [u64; 4], Vec<[u64; 4]>) {
+        use viberden_hos::services::{
+            HID_KEYBOARD_ATOMIC_STORAGE_SIZE, HID_KEYBOARD_SHM_OFFSET, HID_LIFO_TOTAL_BUFFER_COUNT,
+        };
+        let lifo_base = HID_KEYBOARD_SHM_OFFSET;
+        let tail = i64::from_le_bytes(buf[lifo_base + 0x10..lifo_base + 0x18].try_into().unwrap());
+        let count = i64::from_le_bytes(buf[lifo_base + 0x18..lifo_base + 0x20].try_into().unwrap());
+        let total = usize::try_from(HID_LIFO_TOTAL_BUFFER_COUNT).unwrap();
+        let mut all_slot_keys = Vec::with_capacity(total);
+        for slot in 0..total {
+            let slot_base = lifo_base + 0x20 + slot * HID_KEYBOARD_ATOMIC_STORAGE_SIZE;
+            let keys = [
+                u64::from_le_bytes(buf[slot_base + 0x18..slot_base + 0x20].try_into().unwrap()),
+                u64::from_le_bytes(buf[slot_base + 0x20..slot_base + 0x28].try_into().unwrap()),
+                u64::from_le_bytes(buf[slot_base + 0x28..slot_base + 0x30].try_into().unwrap()),
+                u64::from_le_bytes(buf[slot_base + 0x30..slot_base + 0x38].try_into().unwrap()),
+            ];
+            all_slot_keys.push(keys);
+        }
+        let latest_idx = usize::try_from(tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap();
+        let latest_base = lifo_base + 0x20 + latest_idx * HID_KEYBOARD_ATOMIC_STORAGE_SIZE;
+        let latest_modifier = u32::from_le_bytes(
+            buf[latest_base + 0x10..latest_base + 0x14]
+                .try_into()
+                .unwrap(),
+        );
+        let latest_keys = all_slot_keys[latest_idx];
+        (tail, count, latest_modifier, latest_keys, all_slot_keys)
+    }
+
+    #[test]
+    fn live_input_hub_reverts_hid_mirror_on_shm_write_error_for_npad_and_keyboard() {
+        let make_hub = || super::LiveInputHub {
+            gamepad: crate::gamepad::GamepadSelection::Off,
+            layout: crate::gamepad::GamepadLayout::Nintendo,
+            xinput: None,
+            frame_client: None,
+            hid_mirror: viberden_hos::services::encode_hid_shared_memory(),
+            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
+            last_npad: None,
+            last_keyboard: None,
+            active_sources: super::ActiveHidSources::default(),
+            frame_decode_errors: 0,
+            shm_write_errors: 0,
+            disconnect_logged: false,
+        };
+        let neutral_npad = viberden_hos::HidInputSample::default();
+        let local_a = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::A,
+            left_x: 10_000,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let neutral_kb = viberden_hos::HidKeyboardSample::default();
+        let kb_sample = viberden_hos::HidKeyboardSample {
+            modifier: 0x02,
+            keys: [1 << 4, 0, 0, 0],
+        };
+        let hh_idx = viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX;
+
+        // 1. NPad neutral Ok -> press A Err -> release A + keyboard-only Ok must not leak A.
+        let mut hub = make_hub();
+        let mut published = Vec::new();
+        hub.apply_polled_samples_with_writer(Some(neutral_npad), None, None, |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
+            let (tail, count, buttons, sticks, all_buttons) =
+                read_npad_lifo_snapshot(&published, entry, lifo);
+            assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
+            assert!(all_buttons.iter().all(|&b| b == 0));
+        }
+        let neutral_snapshot = published.clone();
+
+        hub.apply_polled_samples_with_writer(Some(local_a), None, None, |_| Err::<(), ()>(()));
+        assert_eq!(hub.shm_write_errors, 1);
+        assert_eq!(hub.last_npad, Some(neutral_npad));
+        assert!(hub.active_sources.xinput);
+        assert_eq!(hub.hid_mirror, neutral_snapshot);
+
+        hub.apply_polled_samples_with_writer(Some(neutral_npad), None, Some(kb_sample), |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        let (kb_tail, kb_count, kb_mod, kb_keys, _) = read_keyboard_lifo_snapshot(&published);
+        assert_eq!(
+            (kb_tail, kb_count, kb_mod, kb_keys),
+            (2, 3, 0x02, kb_sample.keys)
+        );
+        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
+            let (tail, count, buttons, sticks, all_buttons) =
+                read_npad_lifo_snapshot(&published, entry, lifo);
+            assert_eq!((tail, count, buttons, sticks), (2, 3, 0, [0; 4]));
+            assert!(all_buttons.iter().all(|&b| b == 0));
+        }
+        let mut extra_writes = 0_u32;
+        hub.apply_polled_samples_with_writer(Some(neutral_npad), None, Some(kb_sample), |_| {
+            extra_writes += 1;
+            Ok::<(), ()>(())
+        });
+        assert_eq!(extra_writes, 0);
+
+        // 2a. Active neutral KB -> keypress Err -> remote EOF + local NPad Ok must not leak key.
+        let mut kb_hub = make_hub();
+        kb_hub.apply_polled_samples_with_writer(None, None, Some(neutral_kb), |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        let kb_neutral_snapshot = published.clone();
+        kb_hub.apply_polled_samples_with_writer(None, None, Some(kb_sample), |_| Err::<(), ()>(()));
+        assert_eq!(kb_hub.shm_write_errors, 1);
+        assert_eq!(kb_hub.last_keyboard, Some(neutral_kb));
+        assert!(kb_hub.active_sources.remote_kb);
+        assert_eq!(kb_hub.hid_mirror, kb_neutral_snapshot);
+
+        kb_hub.apply_polled_samples_with_writer(Some(local_a), None, None, |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        let (kb_tail, kb_count, kb_mod, kb_keys, all_kb_keys) =
+            read_keyboard_lifo_snapshot(&published);
+        assert_eq!((kb_tail, kb_count, kb_mod, kb_keys), (2, 3, 0, [0; 4]));
+        assert!(all_kb_keys.iter().all(|&k| k == [0; 4]));
+        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
+            let (tail, count, buttons, sticks, _) =
+                read_npad_lifo_snapshot(&published, entry, lifo);
+            assert_eq!(
+                (tail, count, buttons, sticks),
+                (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
+            );
+        }
+        assert!(!kb_hub.active_sources.remote_kb && kb_hub.active_sources.xinput);
+
+        // 2b. Initial clean KB -> first keypress Err -> remote EOF + local NPad Ok stays initial.
+        let mut fresh_kb_hub = make_hub();
+        fresh_kb_hub
+            .apply_polled_samples_with_writer(None, None, Some(kb_sample), |_| Err::<(), ()>(()));
+        assert_eq!(fresh_kb_hub.shm_write_errors, 1);
+        assert_eq!(fresh_kb_hub.last_keyboard, None);
+        assert!(!fresh_kb_hub.active_sources.remote_kb);
+        fresh_kb_hub.apply_polled_samples_with_writer(Some(local_a), None, None, |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        let (kb_tail, kb_count, kb_mod, kb_keys, all_kb_keys) =
+            read_keyboard_lifo_snapshot(&published);
+        assert_eq!((kb_tail, kb_count, kb_mod, kb_keys), (1, 2, 0, [0; 4]));
+        assert!(all_kb_keys.iter().all(|&k| k == [0; 4]));
+        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
+            let (tail, count, buttons, sticks, _) =
+                read_npad_lifo_snapshot(&published, entry, lifo);
+            assert_eq!(
+                (tail, count, buttons, sticks),
+                (2, 3, viberden_hos::npad_button::A, [10_000, 0, 0, 0])
+            );
+        }
+
+        // 3. Disconnect neutralization Err then Ok advances LIFO cleanly by exactly one slot.
+        let mut disc_hub = make_hub();
+        disc_hub.apply_polled_samples_with_writer(Some(local_a), None, None, |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        let pressed_snapshot = published.clone();
+        disc_hub.apply_polled_samples_with_writer(None, None, None, |_| Err::<(), ()>(()));
+        assert!(disc_hub.active_sources.xinput);
+        assert_eq!(disc_hub.last_npad, Some(local_a));
+        assert_eq!(disc_hub.hid_mirror, pressed_snapshot);
+        disc_hub.apply_polled_samples_with_writer(None, None, None, |buf| {
+            published = buf.to_vec();
+            Ok::<(), ()>(())
+        });
+        assert!(!disc_hub.active_sources.xinput);
+        assert_eq!(disc_hub.last_npad, Some(neutral_npad));
+        for (entry, lifo) in [(0, 0), (hh_idx, 1)] {
+            let (tail, count, buttons, sticks, _) =
+                read_npad_lifo_snapshot(&published, entry, lifo);
+            assert_eq!((tail, count, buttons, sticks), (3, 4, 0, [0; 4]));
+        }
     }
 }

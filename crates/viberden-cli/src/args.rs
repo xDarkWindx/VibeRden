@@ -115,6 +115,7 @@ pub(crate) struct RunLogArgs {
     pub(crate) gamepad: Option<GamepadSelection>,
     pub(crate) gamepad_layout: GamepadLayout,
     pub(crate) frame_tcp: Option<SocketAddr>,
+    pub(crate) record_trace: Option<RecordArgs>,
 }
 
 impl RunLogArgs {
@@ -182,7 +183,8 @@ pub(crate) const fn usage() -> &'static str {
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
-     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--frame-tcp <ip:port>]\n  \
+     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--frame-tcp <ip:port>] \\\n    \
+     [--record-trace <path.vrtrace>] [--record-from <frame>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
      viberden-cli control --schema\n  \
      viberden-cli shader compile <file> [--stage vertex|fragment] [--dump-ir] [--dump-spirv] [--validate]\n  \
@@ -322,6 +324,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
         (None, None, None, None, None);
     let mut gamepad_layout = None;
+    let mut record_trace_path = None;
+    let mut record_from: Option<NonZeroU64> = None;
     let mut log = RunLogArgs::default();
     let mut json = false;
     let mut it = rest.iter();
@@ -411,11 +415,28 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 parse_loopback_frame_addr(next_arg(&mut it, arg)?)?,
                 arg,
             )?,
+            "--record-trace" => set_once(
+                &mut record_trace_path,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--record-from" => set_once(
+                &mut record_from,
+                parse_num(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             pos => set_once(&mut pos_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
         }
     }
 
+    if record_from.is_some() && record_trace_path.is_none() {
+        return Err(String::from("`--record-from` requires `--record-trace`"));
+    }
+    log.record_trace = record_trace_path.map(|out_trace| RecordArgs {
+        out_trace,
+        from_frame: record_from.unwrap_or(NonZeroU64::MIN),
+    });
     let target = resolve_run_target(pos_path, exefs_dir, romfs_dir, keys_path)?;
     log.gamepad_layout = gamepad_layout.unwrap_or_default();
     Ok(CliCommand::Run(Box::new(RunArgs {
@@ -1601,6 +1622,73 @@ mod tests {
             ],
             &["run", "app.nro", "--frame-tcp", "10.0.0.1:19876"],
             &["run", "app.nro", "--frame-tcp", "bad-addr"],
+        ]);
+    }
+
+    #[test]
+    fn run_parses_record_trace_and_record_from_and_rejects_invalid_combinations() {
+        let CliCommand::Run(default_from) =
+            parse_args(&args(&["run", "app.nro", "--record-trace", "cap.vrtrace"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            default_from.log.record_trace,
+            Some(RecordArgs {
+                out_trace: PathBuf::from("cap.vrtrace"),
+                from_frame: NonZeroU64::new(1).unwrap(),
+            })
+        );
+
+        let CliCommand::Run(custom_from) = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--record-trace",
+            "cap2.vrtrace",
+            "--record-from",
+            "3",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            custom_from.log.record_trace,
+            Some(RecordArgs {
+                out_trace: PathBuf::from("cap2.vrtrace"),
+                from_frame: NonZeroU64::new(3).unwrap(),
+            })
+        );
+
+        assert_bad_cases(&[
+            &["run", "app.nro", "--record-from", "2"],
+            &["run", "app.nro", "--record-trace"],
+            &["run", "app.nro", "--record-trace", "--json"],
+            &[
+                "run",
+                "app.nro",
+                "--record-trace",
+                "a.vrtrace",
+                "--record-from",
+                "0",
+            ],
+            &[
+                "run",
+                "app.nro",
+                "--record-trace",
+                "a.vrtrace",
+                "--record-trace",
+                "b.vrtrace",
+            ],
+            &[
+                "run",
+                "app.nro",
+                "--record-trace",
+                "a.vrtrace",
+                "--record-from",
+                "1",
+                "--record-from",
+                "2",
+            ],
         ]);
     }
 }

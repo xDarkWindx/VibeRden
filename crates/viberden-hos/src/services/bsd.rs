@@ -30,6 +30,38 @@ pub const BSD_F_SETFL: i32 = 4;
 pub const BSD_O_NONBLOCK: i32 = 0x0800;
 /// Size of IPv4 `sockaddr_in` (`16` bytes).
 pub const BSD_SOCKADDR_IN_SIZE: usize = 16;
+/// Size of one Horizon `PollFD` entry (`fd: i32`, `events: u16`, `revents: u16` = `8` bytes).
+pub const BSD_POLLFD_SIZE: usize = 8;
+/// `POLLNVAL` bit (`1 << 5 = 0x0020`, invalid/closed descriptor).
+pub const BSD_POLLNVAL: u16 = 1 << 5;
+/// `SOL_SOCKET` socket option level (`0xFFFF`).
+pub const BSD_SOL_SOCKET: u32 = 0xFFFF;
+/// `IPPROTO_TCP` socket option level (`6`).
+pub const BSD_IPPROTO_TCP: u32 = 6;
+/// `SO_REUSEADDR` (`0x0004`).
+pub const BSD_SO_REUSEADDR: u32 = 0x0004;
+/// `SO_KEEPALIVE` (`0x0008`).
+pub const BSD_SO_KEEPALIVE: u32 = 0x0008;
+/// `SO_BROADCAST` (`0x0020`).
+pub const BSD_SO_BROADCAST: u32 = 0x0020;
+/// `SO_LINGER` (`0x0080`).
+pub const BSD_SO_LINGER: u32 = 0x0080;
+/// `SO_NOSIGPIPE` (`0x0800`).
+pub const BSD_SO_NOSIGPIPE: u32 = 0x0800;
+/// `SO_SNDBUF` (`0x1001`).
+pub const BSD_SO_SNDBUF: u32 = 0x1001;
+/// `SO_RCVBUF` (`0x1002`).
+pub const BSD_SO_RCVBUF: u32 = 0x1002;
+/// `SO_SNDTIMEO` (`0x1005`).
+pub const BSD_SO_SNDTIMEO: u32 = 0x1005;
+/// `SO_RCVTIMEO` (`0x1006`).
+pub const BSD_SO_RCVTIMEO: u32 = 0x1006;
+/// `SO_ERROR` (`0x1007`, read-only).
+pub const BSD_SO_ERROR: u32 = 0x1007;
+/// `SO_TYPE` (`0x1008`, read-only).
+pub const BSD_SO_TYPE: u32 = 0x1008;
+/// `TCP_NODELAY` (`0x0001` at `IPPROTO_TCP`).
+pub const BSD_TCP_NODELAY: u32 = 0x0001;
 
 /// Deterministic Switch Horizon BSD errno values (`Vibeden/src/core/hle/service/sockets/sockets.h`).
 #[repr(u32)]
@@ -47,6 +79,8 @@ pub enum BsdErrno {
     Mfile = 24,
     /// Network is down (`50`).
     NetDown = 50,
+    /// Protocol option not available (`92`).
+    NoProtoOpt = 92,
     /// Operation not supported (`95`).
     OpNotSupp = 95,
     /// Address family not supported (`97`).
@@ -184,6 +218,42 @@ pub const BSD_CLIENT_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
+/// Local socket options persisted per offline socket for `SetSockOpt` / `GetSockOpt`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent POSIX/Horizon boolean socket options"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineSockOpts {
+    pub reuse_addr: bool,
+    pub keep_alive: bool,
+    pub broadcast: bool,
+    pub no_sigpipe: bool,
+    pub tcp_nodelay: bool,
+    pub linger: (u32, u32),
+    pub snd_buf: u32,
+    pub rcv_buf: u32,
+    pub snd_timeo: ([u8; 16], usize),
+    pub rcv_timeo: ([u8; 16], usize),
+}
+
+impl Default for OfflineSockOpts {
+    fn default() -> Self {
+        Self {
+            reuse_addr: false,
+            keep_alive: false,
+            broadcast: false,
+            no_sigpipe: false,
+            tcp_nodelay: false,
+            linger: (0, 0),
+            snd_buf: 65_536,
+            rcv_buf: 65_536,
+            snd_timeo: ([0_u8; 16], 16),
+            rcv_timeo: ([0_u8; 16], 16),
+        }
+    }
+}
+
 /// In-memory offline socket descriptor entry (zero host OS resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineSocket {
@@ -203,6 +273,8 @@ pub struct OfflineSocket {
     pub exempt: bool,
     /// Shutdown bitmask (`bit 0 = read`, `bit 1 = write`).
     pub shutdown_mask: u8,
+    /// Stored local socket options.
+    pub opts: OfflineSockOpts,
 }
 
 /// Per-session offline BSD descriptor table shared across `bsd:u` / `bsd:s` sessions.
@@ -325,6 +397,7 @@ impl BsdService {
             listening: false,
             exempt,
             shutdown_mask: 0,
+            opts: OfflineSockOpts::default(),
         };
         match guard.alloc_slot(sock) {
             Ok(fd) => bsd_ret_errno(fd, BsdErrno::Success),
@@ -354,15 +427,64 @@ impl BsdService {
         resp
     }
 
-    fn handle_poll(req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_poll(&self, req: &IpcRequest<'_>) -> IpcResponse {
         let (Some(nfds), Some(_timeout)) = (read_i32_le(req.raw_in, 0), read_i32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        if nfds < 0 {
+        let Ok(nfds_usize) = usize::try_from(nfds) else {
+            return bsd_ret_errno(-1, BsdErrno::Inval);
+        };
+        if nfds_usize > MAX_BSD_FDS {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
-        bsd_ret_errno(0, BsdErrno::Success)
+        if nfds_usize == 0 {
+            return bsd_ret_errno(0, BsdErrno::Success);
+        }
+        let Some(needed_bytes) = nfds_usize.checked_mul(BSD_POLLFD_SIZE) else {
+            return bsd_ret_errno(-1, BsdErrno::Inval);
+        };
+        let Some(in_buf) = req
+            .buffers_a
+            .first()
+            .or_else(|| req.buffers_x.first())
+            .map(Vec::as_slice)
+        else {
+            return bsd_ret_errno(-1, BsdErrno::Inval);
+        };
+        let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        if in_buf.len() < needed_bytes || out_cap < needed_bytes {
+            return bsd_ret_errno(-1, BsdErrno::Inval);
+        }
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let mut out = vec![0_u8; needed_bytes];
+        let mut ready_count: i32 = 0;
+        for idx in 0..nfds_usize {
+            let off = idx.saturating_mul(BSD_POLLFD_SIZE);
+            let Some(fd) = read_i32_le(in_buf, off) else {
+                return bsd_ret_errno(-1, BsdErrno::Inval);
+            };
+            let events_end = off.saturating_add(6);
+            if let (Some(src), Some(dst)) =
+                (in_buf.get(off..events_end), out.get_mut(off..events_end))
+            {
+                dst.copy_from_slice(src);
+            }
+            let revents: u16 = if fd < 0 || guard.get(fd).is_some() {
+                0
+            } else {
+                ready_count = ready_count.saturating_add(1);
+                BSD_POLLNVAL
+            };
+            if let Some(rev_dst) = out.get_mut(events_end..off.saturating_add(BSD_POLLFD_SIZE)) {
+                rev_dst.copy_from_slice(&revents.to_le_bytes());
+            }
+        }
+        let mut resp = bsd_ret_errno(ready_count, BsdErrno::Success);
+        resp.out_buffers_b.push((0, out));
+        resp
     }
 
     fn handle_bind(&self, req: &IpcRequest<'_>) -> IpcResponse {
@@ -425,7 +547,7 @@ impl BsdService {
     }
 
     fn handle_get_sock_opt(&self, req: &IpcRequest<'_>) -> IpcResponse {
-        let (Some(fd), Some(_level), Some(_optname)) = (
+        let (Some(fd), Some(level), Some(optname)) = (
             read_i32_le(req.raw_in, 0),
             read_u32_le(req.raw_in, 4),
             read_u32_le(req.raw_in, 8),
@@ -435,17 +557,48 @@ impl BsdService {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        if guard.get(fd).is_none() {
+        let Some(sock) = guard.get(fd) else {
             return bsd_ret_errno_len(-1, BsdErrno::Badf, 0);
-        }
+        };
+        let val_bytes = match read_sock_opt_bytes(sock, level, optname) {
+            Ok(bytes) => bytes,
+            Err(errno) => return bsd_ret_errno_len(-1, errno, 0),
+        };
         let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
-        let write_len = out_cap.min(4);
+        let write_len = out_cap.min(val_bytes.len());
         let mut resp =
             bsd_ret_errno_len(0, BsdErrno::Success, u32::try_from(write_len).unwrap_or(0));
-        if write_len != 0 {
-            resp.out_buffers_b.push((0, vec![0_u8; write_len]));
+        if write_len != 0
+            && let Some(slice) = val_bytes.get(..write_len)
+        {
+            resp.out_buffers_b.push((0, slice.to_vec()));
         }
         resp
+    }
+
+    fn handle_set_sock_opt(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(fd), Some(level), Some(optname)) = (
+            read_i32_le(req.raw_in, 0),
+            read_u32_le(req.raw_in, 4),
+            read_u32_le(req.raw_in, 8),
+        ) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let Some(sock) = guard.get_mut(fd) else {
+            return bsd_ret_errno(-1, BsdErrno::Badf);
+        };
+        let optval = req
+            .buffers_a
+            .first()
+            .or_else(|| req.buffers_x.first())
+            .map_or(&[][..], Vec::as_slice);
+        match write_sock_opt_bytes(sock, level, optname, optval) {
+            Ok(()) => bsd_ret_errno(0, BsdErrno::Success),
+            Err(errno) => bsd_ret_errno(-1, errno),
+        }
     }
 
     fn handle_fcntl(&self, req: &IpcRequest<'_>) -> IpcResponse {
@@ -583,7 +736,7 @@ impl ServiceHandler for BsdService {
             2 => self.handle_socket(req, false),
             3 => self.handle_socket(req, true),
             5 => Self::handle_select(req),
-            6 => Self::handle_poll(req),
+            6 => self.handle_poll(req),
             8 => {
                 self.handle_fd_offline_err(req, 8, BsdErrno::NotConn, Some(BsdErrno::Again), false)
             }
@@ -615,23 +768,7 @@ impl ServiceHandler for BsdService {
                 }
             }
             20 => self.handle_fcntl(req),
-            21 => {
-                let (Some(fd), Some(_level), Some(_optname)) = (
-                    read_i32_le(req.raw_in, 0),
-                    read_u32_le(req.raw_in, 4),
-                    read_u32_le(req.raw_in, 8),
-                ) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                if guard.get(fd).is_some() {
-                    bsd_ret_errno(0, BsdErrno::Success)
-                } else {
-                    bsd_ret_errno(-1, BsdErrno::Badf)
-                }
-            }
+            21 => self.handle_set_sock_opt(req),
             22 => self.handle_shutdown(req),
             24 | 25 => self.handle_fd_offline_err(req, 4, BsdErrno::NotConn, None, false),
             26 => {
@@ -684,6 +821,116 @@ fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
     let end = offset.checked_add(8)?;
     let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
     Some(i64::from_le_bytes(arr))
+}
+
+fn write_sock_opt_bytes(
+    sock: &mut OfflineSocket,
+    level: u32,
+    optname: u32,
+    optval: &[u8],
+) -> Result<(), BsdErrno> {
+    match (level, optname) {
+        (BSD_IPPROTO_TCP, BSD_TCP_NODELAY) => {
+            if sock.socket_type != BSD_SOCK_STREAM {
+                return Err(BsdErrno::OpNotSupp);
+            }
+            let val = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)?;
+            sock.opts.tcp_nodelay = val != 0;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_REUSEADDR) => {
+            sock.opts.reuse_addr = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)? != 0;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_KEEPALIVE) => {
+            sock.opts.keep_alive = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)? != 0;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_BROADCAST) => {
+            sock.opts.broadcast = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)? != 0;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_NOSIGPIPE) => {
+            sock.opts.no_sigpipe = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)? != 0;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_SNDBUF) => {
+            sock.opts.snd_buf = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)?;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_RCVBUF) => {
+            sock.opts.rcv_buf = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)?;
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_LINGER) => {
+            let onoff = read_u32_le(optval, 0).ok_or(BsdErrno::Inval)?;
+            let linger = read_u32_le(optval, 4).ok_or(BsdErrno::Inval)?;
+            sock.opts.linger = (onoff, linger);
+            Ok(())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_SNDTIMEO) => store_timeo(&mut sock.opts.snd_timeo, optval),
+        (BSD_SOL_SOCKET, BSD_SO_RCVTIMEO) => store_timeo(&mut sock.opts.rcv_timeo, optval),
+        _ => Err(BsdErrno::NoProtoOpt),
+    }
+}
+
+fn store_timeo(slot: &mut ([u8; 16], usize), optval: &[u8]) -> Result<(), BsdErrno> {
+    if optval.len() < 8 {
+        return Err(BsdErrno::Inval);
+    }
+    let copy_len = optval.len().min(16);
+    let mut buf = [0_u8; 16];
+    if let (Some(src), Some(dst)) = (optval.get(..copy_len), buf.get_mut(..copy_len)) {
+        dst.copy_from_slice(src);
+    }
+    *slot = (buf, copy_len);
+    Ok(())
+}
+
+fn read_sock_opt_bytes(
+    sock: &OfflineSocket,
+    level: u32,
+    optname: u32,
+) -> Result<Vec<u8>, BsdErrno> {
+    match (level, optname) {
+        (BSD_IPPROTO_TCP, BSD_TCP_NODELAY) => {
+            if sock.socket_type != BSD_SOCK_STREAM {
+                return Err(BsdErrno::OpNotSupp);
+            }
+            Ok(u32::from(sock.opts.tcp_nodelay).to_le_bytes().to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_REUSEADDR) => {
+            Ok(u32::from(sock.opts.reuse_addr).to_le_bytes().to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_KEEPALIVE) => {
+            Ok(u32::from(sock.opts.keep_alive).to_le_bytes().to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_BROADCAST) => {
+            Ok(u32::from(sock.opts.broadcast).to_le_bytes().to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_NOSIGPIPE) => {
+            Ok(u32::from(sock.opts.no_sigpipe).to_le_bytes().to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_SNDBUF) => Ok(sock.opts.snd_buf.to_le_bytes().to_vec()),
+        (BSD_SOL_SOCKET, BSD_SO_RCVBUF) => Ok(sock.opts.rcv_buf.to_le_bytes().to_vec()),
+        (BSD_SOL_SOCKET, BSD_SO_LINGER) => {
+            let mut out = Vec::with_capacity(8);
+            out.extend_from_slice(&sock.opts.linger.0.to_le_bytes());
+            out.extend_from_slice(&sock.opts.linger.1.to_le_bytes());
+            Ok(out)
+        }
+        (BSD_SOL_SOCKET, BSD_SO_SNDTIMEO) => {
+            let (buf, len) = sock.opts.snd_timeo;
+            Ok(buf.get(..len).unwrap_or(&[]).to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_RCVTIMEO) => {
+            let (buf, len) = sock.opts.rcv_timeo;
+            Ok(buf.get(..len).unwrap_or(&[]).to_vec())
+        }
+        (BSD_SOL_SOCKET, BSD_SO_ERROR) => Ok(0_u32.to_le_bytes().to_vec()),
+        (BSD_SOL_SOCKET, BSD_SO_TYPE) => Ok(sock.socket_type.to_le_bytes().to_vec()),
+        _ => Err(BsdErrno::NoProtoOpt),
+    }
 }
 
 #[cfg(test)]
@@ -910,12 +1157,12 @@ mod tests {
         opt_in.extend_from_slice(&0xFFFF_u32.to_le_bytes());
         opt_in.extend_from_slice(&4_u32.to_le_bytes());
         assert_eq!(
-            parse_ret_errno(&call(&mut bsd_u, 21, &opt_in, &[], &[]).raw_out),
+            parse_ret_errno(&call(&mut bsd_u, 21, &opt_in, &[&1_u32.to_le_bytes()], &[]).raw_out),
             (0, BsdErrno::Success as u32)
         );
         let gso = call(&mut bsd_u, 17, &opt_in, &[], &[4]);
         assert_eq!(parse_ret_errno(&gso.raw_out), (0, BsdErrno::Success as u32));
-        assert_eq!(gso.out_buffers_b[0], vec![0, 0, 0, 0]);
+        assert_eq!(gso.out_buffers_b[0], vec![1, 0, 0, 0]);
     }
 
     #[test]
@@ -1029,13 +1276,20 @@ mod tests {
             (-1, BsdErrno::Inval as u32)
         );
 
-        // Poll valid & negative nfds.
+        // Poll valid (with buffers), short buffer, and negative nfds.
         let mut poll_ok = Vec::new();
         poll_ok.extend_from_slice(&2_i32.to_le_bytes());
         poll_ok.extend_from_slice(&0_i32.to_le_bytes());
+        let mut poll_fds = vec![0_u8; 16];
+        poll_fds[0..4].copy_from_slice(&(-1_i32).to_le_bytes());
+        poll_fds[8..12].copy_from_slice(&(-2_i32).to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_ok, &[&poll_fds], &[16]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
         assert_eq!(
             parse_ret_errno(&call(&mut bsd_u, 6, &poll_ok, &[], &[]).raw_out),
-            (0, BsdErrno::Success as u32)
+            (-1, BsdErrno::Inval as u32)
         );
         let mut poll_bad = Vec::new();
         poll_bad.extend_from_slice(&(-1_i32).to_le_bytes());
@@ -1158,8 +1412,8 @@ mod tests {
         );
         let mut opt_ok = Vec::new();
         opt_ok.extend_from_slice(&fd0.to_le_bytes());
-        opt_ok.extend_from_slice(&0_u32.to_le_bytes());
-        opt_ok.extend_from_slice(&0_u32.to_le_bytes());
+        opt_ok.extend_from_slice(&super::BSD_SOL_SOCKET.to_le_bytes());
+        opt_ok.extend_from_slice(&super::BSD_SO_REUSEADDR.to_le_bytes());
         let sockopt_empty = call(&mut bsd_u, 17, &opt_ok, &[], &[]);
         assert_eq!(
             parse_ret_errno(&sockopt_empty.raw_out),
@@ -1167,9 +1421,9 @@ mod tests {
         );
         assert_eq!(sockopt_empty.out_buffers_b.len(), 0);
 
-        // SetSockOpt (21): valid fd, bad fd, truncated raw_in.
+        // SetSockOpt (21): valid fd + payload, bad fd, truncated raw_in.
         assert_eq!(
-            parse_ret_errno(&call(&mut bsd_u, 21, &opt_ok, &[], &[]).raw_out),
+            parse_ret_errno(&call(&mut bsd_u, 21, &opt_ok, &[&1_u32.to_le_bytes()], &[]).raw_out),
             (0, BsdErrno::Success as u32)
         );
         assert_eq!(
@@ -1265,6 +1519,229 @@ mod tests {
         assert_eq!(
             parse_ret_errno(&call(&mut bsd_u, 8, &[], &[], &[]).raw_out),
             (-1, BsdErrno::NotConn as u32)
+        );
+    }
+
+    #[test]
+    fn bsd_poll_overwrites_revents_and_reports_pollnval_and_short_buffers() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let mut bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+        let mut tcp_in = Vec::new();
+        tcp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        tcp_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        tcp_in.extend_from_slice(&6_u32.to_le_bytes());
+        let (fd_open, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        let (fd_closed, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 26, &fd_closed.to_le_bytes(), &[], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+
+        // 3 entries: open fd (stale revents 0x0005 -> cleared to 0), closed fd (-> POLLNVAL), negative fd (-> 0).
+        let mut in_fds = Vec::with_capacity(24);
+        for (fd, ev, stale_rev) in [
+            (fd_open, 0x0001_u16, 0x0005_u16),
+            (fd_closed, 0x0004_u16, 0x0001_u16),
+            (-1_i32, 0x0001_u16, 0x00FF_u16),
+        ] {
+            in_fds.extend_from_slice(&fd.to_le_bytes());
+            in_fds.extend_from_slice(&ev.to_le_bytes());
+            in_fds.extend_from_slice(&stale_rev.to_le_bytes());
+        }
+        let mut poll_raw = Vec::new();
+        poll_raw.extend_from_slice(&3_i32.to_le_bytes());
+        poll_raw.extend_from_slice(&0_i32.to_le_bytes());
+
+        // `call` pre-fills output buffer B with 0xAA sentinel bytes.
+        let resp = call(&mut bsd_u, 6, &poll_raw, &[&in_fds], &[24]);
+        assert_eq!(
+            parse_ret_errno(&resp.raw_out),
+            (1, BsdErrno::Success as u32)
+        );
+        let out = &resp.out_buffers_b[0];
+        assert_eq!(out.len(), 24);
+        assert_eq!(i32::from_le_bytes(out[0..4].try_into().unwrap()), fd_open);
+        assert_eq!(u16::from_le_bytes(out[4..6].try_into().unwrap()), 0x0001);
+        assert_eq!(u16::from_le_bytes(out[6..8].try_into().unwrap()), 0);
+        assert_eq!(
+            i32::from_le_bytes(out[8..12].try_into().unwrap()),
+            fd_closed
+        );
+        assert_eq!(u16::from_le_bytes(out[12..14].try_into().unwrap()), 0x0004);
+        assert_eq!(
+            u16::from_le_bytes(out[14..16].try_into().unwrap()),
+            super::BSD_POLLNVAL
+        );
+        assert_eq!(i32::from_le_bytes(out[16..20].try_into().unwrap()), -1);
+        assert_eq!(u16::from_le_bytes(out[20..22].try_into().unwrap()), 0x0001);
+        assert_eq!(u16::from_le_bytes(out[22..24].try_into().unwrap()), 0);
+
+        // Short input buffer, short output buffer B, and nfds > MAX_BSD_FDS fail with EINVAL.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_raw, &[&in_fds[..16]], &[24]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &poll_raw, &[&in_fds], &[16]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        let mut too_many = Vec::new();
+        too_many.extend_from_slice(&(i32::try_from(MAX_BSD_FDS).unwrap() + 1).to_le_bytes());
+        too_many.extend_from_slice(&0_i32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 6, &too_many, &[&in_fds], &[24]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+    }
+
+    #[test]
+    fn bsd_sockopt_roundtrip_unknown_and_short_payloads() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let mut bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+        let mut tcp_in = Vec::new();
+        tcp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        tcp_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        tcp_in.extend_from_slice(&6_u32.to_le_bytes());
+        let (tcp_fd, _) = parse_ret_errno(&call(&mut bsd_u, 2, &tcp_in, &[], &[]).raw_out);
+        let mut udp_in = Vec::new();
+        udp_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        udp_in.extend_from_slice(&BSD_SOCK_DGRAM.to_le_bytes());
+        udp_in.extend_from_slice(&17_u32.to_le_bytes());
+        let (udp_fd, _) = parse_ret_errno(&call(&mut bsd_u, 2, &udp_in, &[], &[]).raw_out);
+
+        let opt_hdr = |fd: i32, level: u32, opt: u32| -> Vec<u8> {
+            let mut v = Vec::with_capacity(12);
+            v.extend_from_slice(&fd.to_le_bytes());
+            v.extend_from_slice(&level.to_le_bytes());
+            v.extend_from_slice(&opt.to_le_bytes());
+            v
+        };
+
+        // TCP_NODELAY 1/0 round-trip on stream; rejected with OpNotSupp on datagram.
+        let nodelay = opt_hdr(tcp_fd, super::BSD_IPPROTO_TCP, super::BSD_TCP_NODELAY);
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &nodelay, &[&1_u32.to_le_bytes()], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            call(&mut bsd_u, 17, &nodelay, &[], &[4]).out_buffers_b[0],
+            1_u32.to_le_bytes()
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &nodelay, &[&0_u32.to_le_bytes()], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            call(&mut bsd_u, 17, &nodelay, &[], &[4]).out_buffers_b[0],
+            0_u32.to_le_bytes()
+        );
+        let udp_nodelay = opt_hdr(udp_fd, super::BSD_IPPROTO_TCP, super::BSD_TCP_NODELAY);
+        assert_eq!(
+            parse_ret_errno(
+                &call(&mut bsd_u, 21, &udp_nodelay, &[&1_u32.to_le_bytes()], &[]).raw_out
+            ),
+            (-1, BsdErrno::OpNotSupp as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 17, &udp_nodelay, &[], &[4]).raw_out),
+            (-1, BsdErrno::OpNotSupp as u32)
+        );
+
+        // SOL_SOCKET bool/u32/linger/timeo/read-only round-trips.
+        for opt in [
+            super::BSD_SO_REUSEADDR,
+            super::BSD_SO_KEEPALIVE,
+            super::BSD_SO_BROADCAST,
+            super::BSD_SO_NOSIGPIPE,
+        ] {
+            let hdr = opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, opt);
+            assert_eq!(
+                parse_ret_errno(&call(&mut bsd_u, 21, &hdr, &[&1_u32.to_le_bytes()], &[]).raw_out),
+                (0, BsdErrno::Success as u32)
+            );
+            assert_eq!(
+                call(&mut bsd_u, 17, &hdr, &[], &[4]).out_buffers_b[0],
+                1_u32.to_le_bytes()
+            );
+        }
+        for opt in [super::BSD_SO_SNDBUF, super::BSD_SO_RCVBUF] {
+            let hdr = opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, opt);
+            assert_eq!(
+                parse_ret_errno(
+                    &call(&mut bsd_u, 21, &hdr, &[&131_072_u32.to_le_bytes()], &[]).raw_out
+                ),
+                (0, BsdErrno::Success as u32)
+            );
+            assert_eq!(
+                call(&mut bsd_u, 17, &hdr, &[], &[4]).out_buffers_b[0],
+                131_072_u32.to_le_bytes()
+            );
+        }
+        let linger_hdr = opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, super::BSD_SO_LINGER);
+        let mut linger_val = Vec::new();
+        linger_val.extend_from_slice(&1_u32.to_le_bytes());
+        linger_val.extend_from_slice(&5_u32.to_le_bytes());
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &linger_hdr, &[&linger_val], &[]).raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(
+            call(&mut bsd_u, 17, &linger_hdr, &[], &[8]).out_buffers_b[0],
+            linger_val
+        );
+        for opt in [super::BSD_SO_SNDTIMEO, super::BSD_SO_RCVTIMEO] {
+            let hdr = opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, opt);
+            let tv = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+            assert_eq!(
+                parse_ret_errno(&call(&mut bsd_u, 21, &hdr, &[&tv], &[]).raw_out),
+                (0, BsdErrno::Success as u32)
+            );
+            assert_eq!(call(&mut bsd_u, 17, &hdr, &[], &[8]).out_buffers_b[0], tv);
+            assert_eq!(
+                parse_ret_errno(&call(&mut bsd_u, 21, &hdr, &[&[0_u8; 4]], &[]).raw_out),
+                (-1, BsdErrno::Inval as u32)
+            );
+        }
+        assert_eq!(
+            call(
+                &mut bsd_u,
+                17,
+                &opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, super::BSD_SO_ERROR),
+                &[],
+                &[4]
+            )
+            .out_buffers_b[0],
+            0_u32.to_le_bytes()
+        );
+        assert_eq!(
+            call(
+                &mut bsd_u,
+                17,
+                &opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, super::BSD_SO_TYPE),
+                &[],
+                &[4]
+            )
+            .out_buffers_b[0],
+            BSD_SOCK_STREAM.to_le_bytes()
+        );
+
+        // Short payload -> EINVAL; unknown option -> ENOPROTOOPT.
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &nodelay, &[&[1_u8; 2]], &[]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &linger_hdr, &[&[1_u8; 4]], &[]).raw_out),
+            (-1, BsdErrno::Inval as u32)
+        );
+        let unknown = opt_hdr(tcp_fd, super::BSD_SOL_SOCKET, 0x9999);
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 21, &unknown, &[&1_u32.to_le_bytes()], &[]).raw_out),
+            (-1, BsdErrno::NoProtoOpt as u32)
+        );
+        assert_eq!(
+            parse_ret_errno(&call(&mut bsd_u, 17, &unknown, &[], &[4]).raw_out),
+            (-1, BsdErrno::NoProtoOpt as u32)
         );
     }
 }

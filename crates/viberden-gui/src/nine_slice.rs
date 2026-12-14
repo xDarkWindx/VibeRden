@@ -153,6 +153,53 @@ pub(crate) fn paint_title_bar(
     painter.galley(text_pos, galley, title_color);
 }
 
+/// Paints an aspect-ratio-preserving (`contain`) game cover/icon inside `box_size`, or a clean framed placeholder.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "artwork helper takes box size, optional texture, and theme frame colors"
+)]
+pub(crate) fn paint_contained_art(
+    ui: &mut egui::Ui,
+    box_size: Vec2,
+    texture: Option<&TextureHandle>,
+    bg: Color32,
+    border: Color32,
+    radius: u8,
+    placeholder_text: &str,
+    placeholder_color: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+    let painter = ui.painter();
+    let cr = egui::CornerRadius::same(radius);
+    painter.rect_filled(rect, cr, bg);
+    painter.rect_stroke(
+        rect,
+        cr,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(2.0);
+    if let Some(tex) = texture {
+        let sz = tex.size();
+        let tw = u16::try_from(sz[0]).map_or(256.0, f32::from).max(1.0);
+        let th = u16::try_from(sz[1]).map_or(256.0, f32::from).max(1.0);
+        let scale = (inner.width() / tw).min(inner.height() / th);
+        let draw_size = Vec2::new((tw * scale).max(1.0), (th * scale).max(1.0));
+        let draw_rect = Rect::from_center_size(inner.center(), draw_size);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(tex.id(), draw_rect, uv, Color32::WHITE);
+    } else if !placeholder_text.is_empty() {
+        painter.text(
+            inner.center(),
+            egui::Align2::CENTER_CENTER,
+            placeholder_text,
+            FontId::proportional((box_size.y * 0.22).clamp(10.0, 16.0)),
+            placeholder_color,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

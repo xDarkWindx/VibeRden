@@ -2,12 +2,14 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use viberden_theme::{
-    GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedUi,
-    ThemeCatalog,
+    GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedOverlay,
+    ResolvedUi, ThemeCatalog,
 };
 
+use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{to_color32, to_color32_alpha};
+use crate::nine_slice::{paint_contained_art, to_color32, to_color32_alpha};
+use crate::overlay_view::paint_overlay_panel;
 use crate::runner::CliRunner;
 use crate::settings_ui::{
     first_overlay_palette_default, library_view_label, overlay_palette_choices, sync_linked_layers,
@@ -73,10 +75,10 @@ impl StdPalette {
     }
 }
 
-/// Renders the standard themed UI (top toolbar, container-aware library views, and console).
+/// Renders the standard themed UI (top toolbar, container-aware library views, and docked idle overlay).
 #[expect(
     clippy::too_many_arguments,
-    reason = "standard view renders toolbar, container-aware library views, and console"
+    reason = "standard view renders toolbar, container-aware library views, artwork, and docked overlay"
 )]
 pub(crate) fn show_standard_view(
     ctx: &egui::Context,
@@ -84,6 +86,8 @@ pub(crate) fn show_standard_view(
     catalog: &ThemeCatalog,
     ui_resolved: &ResolvedUi,
     lib_resolved: &ResolvedLibrary,
+    ov_resolved: &ResolvedOverlay,
+    assets: &mut ThemeAssetCache,
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
@@ -122,6 +126,7 @@ pub(crate) fn show_standard_view(
         .layout
         .as_ref()
         .is_none_or(|n| !tree_has_hidden_details(n));
+    let dock_idle_overlay = settings.show_overlay && !runner.is_running();
 
     egui::CentralPanel::default()
         .frame(
@@ -163,23 +168,30 @@ pub(crate) fn show_standard_view(
             }
 
             match settings.library_variant {
-                LibraryViewMode::List => {
-                    render_list_view(
-                        ui,
-                        &filtered,
-                        selected_idx,
-                        settings,
-                        show_details,
-                        &pal,
-                        &mut actions,
-                    );
-                }
+                LibraryViewMode::List => render_list_view(
+                    ui,
+                    &filtered,
+                    selected_idx,
+                    settings,
+                    show_details,
+                    dock_idle_overlay.then_some(ov_resolved),
+                    assets,
+                    &pal,
+                    &mut actions,
+                ),
                 LibraryViewMode::Grid => {
-                    render_grid_view(ui, &filtered, selected_idx, &pal, &mut actions);
+                    render_grid_view(ui, &filtered, selected_idx, assets, &pal, &mut actions);
                 }
-                LibraryViewMode::Carousel => {
-                    render_carousel_view(ui, &filtered, selected_idx, settings, &pal, &mut actions);
-                }
+                LibraryViewMode::Carousel => render_carousel_view(
+                    ui,
+                    &filtered,
+                    selected_idx,
+                    settings,
+                    dock_idle_overlay.then_some(ov_resolved),
+                    assets,
+                    &pal,
+                    &mut actions,
+                ),
             }
         });
 
@@ -403,25 +415,84 @@ fn render_runner_panel(
         });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "list view renders thumbnail rows alongside the details + docked overlay sidebar"
+)]
 fn render_list_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
     show_details: bool,
+    docked_overlay: Option<&ResolvedOverlay>,
+    assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
-    let render_rows = |ui: &mut egui::Ui,
-                       selected_idx: &mut Option<usize>,
-                       actions: &mut Vec<StandardCommand>| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
+    let total_w = ui.available_width();
+    let gap = 12.0_f32;
+    let details_w = if show_details {
+        (total_w * 0.36).clamp(290.0, 420.0)
+    } else {
+        0.0
+    };
+    let list_w = if show_details {
+        (total_w - details_w - gap).max(240.0)
+    } else {
+        total_w
+    };
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(list_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                render_list_rows(ui, filtered, selected_idx, settings, assets, pal, actions);
+            },
+        );
+        if show_details {
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                Vec2::new(details_w, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    render_details_sidebar(
+                        ui,
+                        filtered,
+                        *selected_idx,
+                        settings,
+                        docked_overlay,
+                        assets,
+                        pal,
+                        actions,
+                    );
+                },
+            );
+        }
+    });
+}
+
+fn render_list_rows(
+    ui: &mut egui::Ui,
+    filtered: &[(usize, &GameEntry)],
+    selected_idx: &mut Option<usize>,
+    settings: &GuiSettings,
+    assets: &mut ThemeAssetCache,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("std_list_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             for &(idx, game) in filtered {
                 let is_sel = *selected_idx == Some(idx);
                 let fill = if is_sel {
                     to_color32_alpha(
                         viberden_theme::Rgba::rgb(pal.accent.r(), pal.accent.g(), pal.accent.b()),
-                        55,
+                        50,
                     )
                 } else {
                     pal.surface_alt
@@ -430,21 +501,56 @@ fn render_list_view(
                     .fill(fill)
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if is_sel { pal.accent } else { pal.border },
+                        if is_sel { pal.focus } else { pal.border },
                     ))
                     .corner_radius(CornerRadius::same(pal.radius.min(8)))
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&game.title).strong().color(pal.text));
+                            let tex = game
+                                .artwork
+                                .thumbnail
+                                .as_ref()
+                                .and_then(|s| assets.get_game_art(ui.ctx(), s));
+                            paint_contained_art(
+                                ui,
+                                Vec2::splat(32.0),
+                                tex,
+                                pal.surface,
+                                pal.border,
+                                6,
+                                game.kind.label(),
+                                pal.muted,
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&game.title).strong().color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                                let sub = format_row_subtitle(game, settings);
+                                ui.add(
+                                    egui::Label::new(RichText::new(sub).small().color(pal.muted))
+                                        .truncate(),
+                                );
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
                                         RichText::new(format_size(game.size_bytes))
+                                            .small()
                                             .color(pal.muted),
                                     );
-                                    ui.label(RichText::new(game.kind.label()).color(pal.accent));
+                                    ui.label(
+                                        RichText::new(game.kind.label())
+                                            .small()
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
                                 },
                             );
                         });
@@ -461,99 +567,109 @@ fn render_list_view(
                 ui.add_space(4.0);
             }
         });
-    };
-
-    if show_details {
-        ui.columns(2, |cols| {
-            if let [left, right] = cols {
-                render_rows(left, selected_idx, actions);
-                render_details_card(right, filtered, *selected_idx, settings, pal, actions);
-            }
-        });
-    } else {
-        render_rows(ui, selected_idx, actions);
-    }
 }
 
 fn render_grid_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
+    assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
-            for &(idx, game) in filtered {
-                let is_sel = *selected_idx == Some(idx);
-                let frame = egui::Frame::NONE
-                    .fill(pal.surface_alt)
-                    .stroke(Stroke::new(
-                        if is_sel { 2.0_f32 } else { 1.0_f32 },
-                        if is_sel { pal.focus } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(pal.radius))
-                    .inner_margin(Margin::same(10));
-                let resp = frame
-                    .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(160.0, 120.0));
-                        ui.set_max_width(170.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(game.kind.label()).small().color(pal.accent));
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(&game.title)
-                                    .strong()
-                                    .size(14.5)
-                                    .color(pal.text),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format_size(game.size_bytes))
+    egui::ScrollArea::vertical()
+        .id_salt("std_grid_scroll")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+                for &(idx, game) in filtered {
+                    let is_sel = *selected_idx == Some(idx);
+                    let frame = egui::Frame::NONE
+                        .fill(pal.surface_alt)
+                        .stroke(Stroke::new(
+                            if is_sel { 2.0_f32 } else { 1.0_f32 },
+                            if is_sel { pal.focus } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(pal.radius))
+                        .inner_margin(Margin::same(8));
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(152.0, 210.0));
+                            ui.set_max_width(156.0);
+                            ui.vertical_centered(|ui| {
+                                let tex = game
+                                    .artwork
+                                    .thumbnail
+                                    .as_ref()
+                                    .and_then(|s| assets.get_game_art(ui.ctx(), s));
+                                paint_contained_art(
+                                    ui,
+                                    Vec2::new(136.0, 136.0),
+                                    tex,
+                                    pal.surface,
+                                    pal.border,
+                                    pal.radius.min(8),
+                                    game.kind.label(),
+                                    pal.muted,
+                                );
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&game.title).strong().color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} • {}",
+                                        game.kind.label(),
+                                        format_size(game.size_bytes)
+                                    ))
                                     .small()
                                     .color(pal.muted),
-                            );
-                            ui.add_space(10.0);
-                            if ui.button("▶ Jogar").clicked() {
-                                actions.push(StandardCommand::LaunchIndex(idx));
-                            }
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if is_sel && pal.focus_glow > 0 {
-                    ui.painter().rect_stroke(
-                        resp.rect.expand(2.0),
-                        CornerRadius::same(pal.radius.saturating_add(2)),
-                        Stroke::new(
-                            2.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                pal.focus.r(),
-                                pal.focus.g(),
-                                pal.focus.b(),
-                                80,
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if is_sel && pal.focus_glow > 0 {
+                        ui.painter().rect_stroke(
+                            resp.rect.expand(2.0),
+                            CornerRadius::same(pal.radius.saturating_add(2)),
+                            Stroke::new(
+                                2.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    pal.focus.r(),
+                                    pal.focus.g(),
+                                    pal.focus.b(),
+                                    80,
+                                ),
                             ),
-                        ),
-                        egui::StrokeKind::Outside,
-                    );
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if resp.clicked() {
+                        *selected_idx = Some(idx);
+                    }
+                    if resp.double_clicked() {
+                        actions.push(StandardCommand::LaunchIndex(idx));
+                    }
                 }
-                if resp.clicked() {
-                    *selected_idx = Some(idx);
-                }
-                if resp.double_clicked() {
-                    actions.push(StandardCommand::LaunchIndex(idx));
-                }
-            }
+            });
         });
-    });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carousel view renders hero details, docked overlay preview, and cover strip"
+)]
 fn render_carousel_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
+    docked_overlay: Option<&ResolvedOverlay>,
+    assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
@@ -564,59 +680,86 @@ fn render_carousel_view(
         *selected_idx = Some(idx);
     }
 
-    render_details_card(ui, filtered, *selected_idx, settings, pal, actions);
-    ui.add_space(14.0);
+    render_details_sidebar(
+        ui,
+        filtered,
+        *selected_idx,
+        settings,
+        docked_overlay,
+        assets,
+        pal,
+        actions,
+    );
+    ui.add_space(12.0);
 
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            for (pos, &(idx, game)) in filtered.iter().enumerate() {
-                let is_center = pos == active_pos;
-                let card_size = if is_center {
-                    Vec2::new(190.0, 110.0)
-                } else {
-                    Vec2::new(150.0, 92.0)
-                };
-                let resp = egui::Frame::NONE
-                    .fill(pal.surface_alt)
-                    .stroke(Stroke::new(
-                        if is_center { 2.0_f32 } else { 1.0_f32 },
-                        if is_center { pal.focus } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(pal.radius))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_size(card_size);
-                        ui.set_max_size(card_size);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(game.kind.label()).small().color(pal.accent));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(&game.title).strong().color(pal.text));
-                            ui.label(
-                                RichText::new(format_size(game.size_bytes))
-                                    .small()
-                                    .color(pal.muted),
-                            );
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if resp.clicked() {
-                    *selected_idx = Some(idx);
+    egui::ScrollArea::horizontal()
+        .id_salt("std_carousel_scroll")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (pos, &(idx, game)) in filtered.iter().enumerate() {
+                    let is_center = pos == active_pos;
+                    let art_side = if is_center { 128.0_f32 } else { 96.0_f32 };
+                    let card_w = art_side + 16.0;
+                    let resp = egui::Frame::NONE
+                        .fill(pal.surface_alt)
+                        .stroke(Stroke::new(
+                            if is_center { 2.0_f32 } else { 1.0_f32 },
+                            if is_center { pal.focus } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(pal.radius))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.vertical_centered(|ui| {
+                                let tex = game
+                                    .artwork
+                                    .thumbnail
+                                    .as_ref()
+                                    .and_then(|s| assets.get_game_art(ui.ctx(), s));
+                                paint_contained_art(
+                                    ui,
+                                    Vec2::splat(art_side),
+                                    tex,
+                                    pal.surface,
+                                    pal.border,
+                                    pal.radius.min(8),
+                                    game.kind.label(),
+                                    pal.muted,
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&game.title).strong().color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        *selected_idx = Some(idx);
+                    }
+                    if resp.double_clicked() {
+                        actions.push(StandardCommand::LaunchIndex(idx));
+                    }
                 }
-                if resp.double_clicked() {
-                    actions.push(StandardCommand::LaunchIndex(idx));
-                }
-            }
+            });
         });
-    });
 }
 
-fn render_details_card(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "details sidebar renders cover art, metadata, synopsis, play CTA, and docked idle overlay"
+)]
+fn render_details_sidebar(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: Option<usize>,
     settings: &GuiSettings,
+    docked_overlay: Option<&ResolvedOverlay>,
+    assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
@@ -630,16 +773,34 @@ fn render_details_card(
         .fill(pal.surface_alt)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .corner_radius(CornerRadius::same(pal.radius))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
+            let art_w = ui.available_width().min(300.0);
+            let tex = game
+                .artwork
+                .preview
+                .as_ref()
+                .and_then(|s| assets.get_game_art(ui.ctx(), s));
+            ui.vertical_centered(|ui| {
+                paint_contained_art(
+                    ui,
+                    Vec2::new(art_w, 150.0),
+                    tex,
+                    pal.surface,
+                    pal.border,
+                    pal.radius.min(8),
+                    game.kind.label(),
+                    pal.muted,
+                );
+            });
+            ui.add_space(8.0);
             ui.label(
                 RichText::new(&game.title)
                     .strong()
-                    .size(20.0)
+                    .size(18.0)
                     .color(pal.text),
             );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(game.kind.label()).strong().color(pal.accent));
                 ui.label(
                     RichText::new(format!("• {}", format_size(game.size_bytes))).color(pal.muted),
@@ -648,25 +809,64 @@ fn render_details_card(
                     RichText::new(format!("• {}", platform_label(settings.platform)))
                         .color(pal.muted),
                 );
+                if let Some(ref dev) = game.metadata.developer {
+                    ui.label(RichText::new(format!("• {dev}")).color(pal.muted));
+                }
+                if let Some(ref genre) = game.metadata.genre {
+                    ui.label(RichText::new(format!("• {genre}")).color(pal.muted));
+                }
             });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(game.path.to_string_lossy().as_ref())
-                    .small()
-                    .color(pal.muted),
+            if let Some(ref desc) = game.metadata.description {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("std_details_desc")
+                    .max_height(88.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(desc).color(pal.text)).wrap());
+                    });
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(game.path.to_string_lossy().as_ref())
+                        .small()
+                        .color(pal.muted),
+                )
+                .wrap(),
             );
-            ui.add_space(12.0);
+            ui.add_space(8.0);
             if ui
                 .add(
                     egui::Button::new(RichText::new("▶ JOGAR").strong().color(Color32::WHITE))
                         .fill(pal.accent)
-                        .min_size(Vec2::new(120.0, 32.0)),
+                        .min_size(Vec2::new(120.0, 30.0)),
                 )
                 .clicked()
             {
                 actions.push(StandardCommand::LaunchIndex(idx));
             }
+
+            // Dock idle overlay preview neatly inside the sidebar so it never covers the game list.
+            if let Some(ov) = docked_overlay {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(RichText::new("Prévia do Overlay").small().color(pal.muted));
+                ui.add_space(4.0);
+                paint_overlay_panel(ui, ov, assets, 0.0, false, true);
+            }
         });
+}
+
+fn format_row_subtitle(game: &GameEntry, settings: &GuiSettings) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(ref dev) = game.metadata.developer {
+        parts.push(dev.as_str());
+    }
+    if let Some(ref genre) = game.metadata.genre {
+        parts.push(genre.as_str());
+    }
+    parts.push(platform_label(settings.platform));
+    parts.join(" • ")
 }
 
 fn tree_has_visible_kind(node: &LayoutNode, kind: LayoutNodeKind) -> bool {

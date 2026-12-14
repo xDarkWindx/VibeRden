@@ -10,7 +10,7 @@ use viberden_theme::{
 };
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
-use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, show_emuamp_view};
+use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, PlaylistSort, show_emuamp_view};
 use crate::library::{GameEntry, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
@@ -29,6 +29,7 @@ pub(crate) struct VibeRdenApp {
     search: String,
     runner: CliRunner,
     emuamp_panels: EmuAmpPanelState,
+    playlist_sort: PlaylistSort,
     settings_open: bool,
     fullscreen: bool,
     status_banner: Option<String>,
@@ -66,7 +67,8 @@ impl VibeRdenApp {
         let mut assets = ThemeAssetCache::default();
         assets.register_catalog_fonts(&cc.egui_ctx, &catalog);
 
-        let (games, lib_diags) = scan_game_dirs(&settings.game_dirs);
+        let (games, lib_diags) =
+            scan_game_dirs(&settings.game_dirs, settings.metadata_dir.as_deref());
         let mut diagnostics: Vec<String> = catalog
             .diagnostics
             .iter()
@@ -85,6 +87,7 @@ impl VibeRdenApp {
             search: String::new(),
             runner: CliRunner::default(),
             emuamp_panels: EmuAmpPanelState::default(),
+            playlist_sort: PlaylistSort::Name,
             settings_open: false,
             fullscreen: false,
             status_banner: load_err,
@@ -114,9 +117,26 @@ impl VibeRdenApp {
     }
 
     fn rescan_library(&mut self) {
-        let (games, diags) = scan_game_dirs(&self.settings.game_dirs);
+        let (games, diags) = scan_game_dirs(
+            &self.settings.game_dirs,
+            self.settings.metadata_dir.as_deref(),
+        );
         self.games = games;
         self.diagnostics.extend(diags);
+    }
+
+    fn launch_game_at(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx).cloned() else {
+            return;
+        };
+        if !game.kind.is_runnable_phase1() {
+            self.status_banner = Some(String::from(
+                "Arquivos .nsp/.xci requerem extração para ExeFS na Fase 1",
+            ));
+            return;
+        }
+        self.status_banner = None;
+        self.runner.launch(game.title, &game.path, &self.settings);
     }
 
     fn open_file_and_run(&mut self) {
@@ -316,6 +336,7 @@ impl eframe::App for VibeRdenApp {
                 &mut self.assets,
                 &self.settings,
                 &mut self.emuamp_panels,
+                &mut self.playlist_sort,
                 &self.games,
                 &mut self.selected_idx,
                 &mut self.search,
@@ -336,11 +357,7 @@ impl eframe::App for VibeRdenApp {
                     EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
                     EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
                     EmuAmpCommand::AddFolder => self.add_folder_dialog(),
-                    EmuAmpCommand::LaunchIndex(idx) => {
-                        if let Some(game) = self.games.get(idx).cloned() {
-                            self.runner.launch(game.title, &game.path, &self.settings);
-                        }
-                    }
+                    EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx),
                 }
             }
         } else {
@@ -350,6 +367,8 @@ impl eframe::App for VibeRdenApp {
                 &self.catalog,
                 &ui_res,
                 &lib_res,
+                &ov_res,
+                &mut self.assets,
                 &self.games,
                 &mut self.selected_idx,
                 &mut self.search,
@@ -364,21 +383,12 @@ impl eframe::App for VibeRdenApp {
                     StandardCommand::OpenSettings => self.settings_open = true,
                     StandardCommand::StopGame => self.runner.stop(),
                     StandardCommand::RestartGame => self.runner.restart(&self.settings),
-                    StandardCommand::LaunchIndex(idx) => {
-                        if let Some(game) = self.games.get(idx).cloned() {
-                            self.runner.launch(game.title, &game.path, &self.settings);
-                        }
-                    }
+                    StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx),
                 }
             }
-            if self.settings.show_overlay {
-                show_floating_overlay(
-                    ctx,
-                    &ov_res,
-                    &self.assets,
-                    self.runner.elapsed_secs(),
-                    self.runner.is_running(),
-                );
+            // Float overlay ONLY while a game is actively running; when idle it docks in Details.
+            if self.settings.show_overlay && self.runner.is_running() {
+                show_floating_overlay(ctx, &ov_res, &self.assets, self.runner.elapsed_secs(), true);
             }
         }
 

@@ -1,7 +1,8 @@
-//! Theme directory discovery, `@2x` DPI-aware texture cache, and package TTF font loader.
+//! Theme directory discovery, `@2x` DPI-aware texture cache, lazy game artwork cache, and TTF font loader.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +10,11 @@ use eframe::egui::{
     self, ColorImage, FontData, FontDefinitions, FontFamily, FontId, TextureHandle, TextureOptions,
 };
 use viberden_theme::{ThemeCatalog, ThemePackage, discover_theme_packages};
+
+use crate::metadata::{ArtSource, MAX_NRO_ICON_BYTES};
+
+const MAX_ART_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ART_SIDE: u32 = 4096;
 
 /// Builds the prioritized list of theme search directories.
 #[must_use]
@@ -54,10 +60,11 @@ pub(crate) fn load_theme_catalog(custom_dir: Option<&str>) -> ThemeCatalog {
     discover_theme_packages(&refs)
 }
 
-/// Cached GPU textures and registered TTF fonts for loaded theme packages.
+/// Cached GPU textures (theme skin art + lazy game covers/icons) and registered TTF fonts.
 #[derive(Default)]
 pub(crate) struct ThemeAssetCache {
     textures: BTreeMap<String, (TextureHandle, f32)>,
+    art_textures: BTreeMap<String, TextureHandle>,
     failed_paths: BTreeSet<String>,
     registered_fonts: BTreeSet<String>,
     /// Non-silent diagnostics for failed texture/font loads.
@@ -68,6 +75,7 @@ impl std::fmt::Debug for ThemeAssetCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThemeAssetCache")
             .field("textures", &self.textures.len())
+            .field("art_textures", &self.art_textures.len())
             .field("registered_fonts", &self.registered_fonts.len())
             .field("diagnostics", &self.diagnostics.len())
             .finish_non_exhaustive()
@@ -176,7 +184,7 @@ impl ThemeAssetCache {
         }
 
         let (resolved_path, scale) = pick_dpi_path(root, rel_path, prefer_2x);
-        match decode_color_image(&resolved_path) {
+        match decode_file_color_image(&resolved_path) {
             Ok(img) => {
                 let handle = ctx.load_texture(&cache_key, img, TextureOptions::NEAREST);
                 self.textures.insert(cache_key.clone(), (handle, scale));
@@ -188,6 +196,44 @@ impl ThemeAssetCache {
                     "failed to load theme texture `{}`: {err}",
                     resolved_path.display()
                 ));
+                None
+            }
+        }
+    }
+
+    /// Lazily decodes and caches game cover/screenshot/icon artwork (`<= 16 MiB`, `<= 4096 px`).
+    pub(crate) fn get_game_art(
+        &mut self,
+        ctx: &egui::Context,
+        source: &ArtSource,
+    ) -> Option<&TextureHandle> {
+        let key = source.cache_key();
+        if self.art_textures.contains_key(&key) {
+            return self.art_textures.get(&key);
+        }
+        if self.failed_paths.contains(&key) {
+            return None;
+        }
+
+        let decoded = match source {
+            ArtSource::File(path) => decode_file_color_image(path),
+            ArtSource::NroEmbedded {
+                nro_path,
+                offset,
+                len,
+            } => decode_nro_embedded_art(nro_path, *offset, *len),
+        };
+
+        match decoded {
+            Ok(img) => {
+                let handle = ctx.load_texture(&key, img, TextureOptions::LINEAR);
+                self.art_textures.insert(key.clone(), handle);
+                self.art_textures.get(&key)
+            }
+            Err(err) => {
+                self.failed_paths.insert(key);
+                self.diagnostics
+                    .push(format!("failed to decode game art: {err}"));
                 None
             }
         }
@@ -211,8 +257,36 @@ fn pick_dpi_path(root: &Path, rel_path: &str, prefer_2x: bool) -> (PathBuf, f32)
     (base, 1.0)
 }
 
-fn decode_color_image(path: &Path) -> Result<ColorImage, String> {
+fn decode_file_color_image(path: &Path) -> Result<ColorImage, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_ART_BYTES {
+        return Err(format!("image exceeds 16 MiB limit ({} bytes)", meta.len()));
+    }
     let dyn_img = image::open(path).map_err(|e| e.to_string())?;
+    dyn_to_color_image(&dyn_img)
+}
+
+fn decode_nro_embedded_art(path: &Path, offset: u64, len: u32) -> Result<ColorImage, String> {
+    if len == 0 || len > MAX_NRO_ICON_BYTES {
+        return Err(String::from("embedded NRO icon size out of bounds"));
+    }
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; usize::try_from(len).map_err(|_| String::from("len overflow"))?];
+    file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    let dyn_img = image::load_from_memory(&buf).map_err(|e| e.to_string())?;
+    dyn_to_color_image(&dyn_img)
+}
+
+fn dyn_to_color_image(dyn_img: &image::DynamicImage) -> Result<ColorImage, String> {
+    if dyn_img.width() > MAX_ART_SIDE || dyn_img.height() > MAX_ART_SIDE {
+        return Err(format!(
+            "image dimensions {}x{} exceed {MAX_ART_SIDE}px limit",
+            dyn_img.width(),
+            dyn_img.height()
+        ));
+    }
     let rgba = dyn_img.to_rgba8();
     let size = [
         usize::try_from(rgba.width()).map_err(|_| String::from("image width overflow"))?,

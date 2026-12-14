@@ -28,7 +28,8 @@ pub(crate) fn show_floating_overlay(
 
     egui::Area::new(egui::Id::new("viberden_floating_overlay"))
         .anchor(align, offset)
-        .interactable(false)
+        .movable(true)
+        .interactable(true)
         .show(ctx, |ui| {
             paint_overlay_panel(ui, resolved, assets, elapsed_secs, is_running, false);
         });

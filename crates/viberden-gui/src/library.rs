@@ -1,18 +1,29 @@
-//! Pure game library directory scanner for `.nro` homebrew and `ExeFS` folders.
+//! Game library directory scanner for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use viberden_theme::LibraryMetadata;
 use viberden_types::Platform;
 
-/// Recognized guest executable format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::metadata::{
+    ArtSource, GameArtwork, clean_filename_title, extract_title_id_from_name, format_title_id,
+    is_base_title_id, load_external_metadata, parse_npdm_bytes, read_nro_aset_from_file,
+    resolve_artwork, resolve_metadata_root,
+};
+
+/// Recognized guest executable or package format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum GameKind {
     /// Switch `.nro` homebrew binary.
     Nro,
     /// Unpacked `ExeFS` folder containing `main` and `main.npdm`.
     ExeFs,
+    /// Nintendo Submission Package (`.nsp`, base title only).
+    Nsp,
+    /// NX Card Image (`.xci`, base title only).
+    Xci,
 }
 
 impl GameKind {
@@ -22,35 +33,60 @@ impl GameKind {
         match self {
             Self::Nro => "NRO",
             Self::ExeFs => "ExeFS",
+            Self::Nsp => "NSP",
+            Self::Xci => "XCI",
         }
+    }
+
+    /// Returns true if Phase 1 `viberden-cli` can execute this format directly.
+    #[must_use]
+    pub(crate) const fn is_runnable_phase1(self) -> bool {
+        matches!(self, Self::Nro | Self::ExeFs)
     }
 }
 
 /// Discovered game or homebrew entry in the library.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GameEntry {
-    /// Display title derived from filename or folder name.
+    /// Display title (metadata override -> NACP -> cleaned filename).
     pub(crate) title: String,
-    /// Full path to `.nro` file or `ExeFS` directory.
+    /// Optional 16-hex Title ID (e.g. `0400486024DEC000`).
+    pub(crate) title_id: Option<String>,
+    /// Full path to `.nro`/`.nsp`/`.xci` file or `ExeFS` directory.
     pub(crate) path: PathBuf,
-    /// Detected executable format.
+    /// Detected format.
     pub(crate) kind: GameKind,
     /// File size in bytes (`main` size for `ExeFS`).
     pub(crate) size_bytes: u64,
+    /// Merged Vibeden / embedded metadata.
+    pub(crate) metadata: LibraryMetadata,
+    /// Lazy artwork sources (decoded on-demand when visible).
+    pub(crate) artwork: GameArtwork,
 }
 
-/// Scans `dirs` (up to 2 levels deep) for `.nro` files and `ExeFS` folders (`main` + `main.npdm`).
+/// Scans `dirs` (up to 2 levels deep) for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
 ///
-/// Returns `(entries, diagnostics)` so unreadable folders are reported instead of silently skipped.
+/// Updates/DLCs (`(title_id & 0xFFF) != 0`) are skipped so they never duplicate base games.
 #[must_use]
-pub(crate) fn scan_game_dirs(dirs: &[String]) -> (Vec<GameEntry>, Vec<String>) {
+pub(crate) fn scan_game_dirs(
+    dirs: &[String],
+    metadata_dir: Option<&str>,
+) -> (Vec<GameEntry>, Vec<String>) {
+    let meta_root = resolve_metadata_root(metadata_dir);
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
     let mut seen = BTreeSet::new();
 
     for raw in dirs {
         let root = Path::new(raw);
-        scan_dir_recursive(root, 0, &mut seen, &mut entries, &mut diagnostics);
+        scan_dir_recursive(
+            root,
+            0,
+            meta_root.as_deref(),
+            &mut seen,
+            &mut entries,
+            &mut diagnostics,
+        );
     }
 
     entries.sort_by_key(|e| e.title.to_lowercase());
@@ -60,6 +96,7 @@ pub(crate) fn scan_game_dirs(dirs: &[String]) -> (Vec<GameEntry>, Vec<String>) {
 fn scan_dir_recursive(
     dir: &Path,
     depth: usize,
+    meta_root: Option<&Path>,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<GameEntry>,
     diagnostics: &mut Vec<String>,
@@ -67,18 +104,7 @@ fn scan_dir_recursive(
     const MAX_SCAN_DEPTH: usize = 2;
     if is_exefs_dir(dir) {
         if seen.insert(dir.to_path_buf()) {
-            let title = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("ExeFS")
-                .to_owned();
-            let size_bytes = fs::metadata(dir.join("main")).map_or(0, |m| m.len());
-            out.push(GameEntry {
-                title,
-                path: dir.to_path_buf(),
-                kind: GameKind::ExeFs,
-                size_bytes,
-            });
+            out.push(build_exefs_entry(dir, meta_root));
         }
         return;
     }
@@ -93,29 +119,149 @@ fn scan_dir_recursive(
 
     for item in rd.filter_map(Result::ok) {
         let path = item.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("nro"))
-        {
-            if seen.insert(path.clone()) {
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Homebrew")
-                    .to_owned();
-                let size_bytes = fs::metadata(&path).map_or(0, |m| m.len());
-                out.push(GameEntry {
-                    title,
-                    path,
-                    kind: GameKind::Nro,
-                    size_bytes,
-                });
+        if path.is_file() {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("nro") {
+                if seen.insert(path.clone()) {
+                    out.push(build_nro_entry(&path, meta_root));
+                }
+            } else if ext.eq_ignore_ascii_case("nsp") || ext.eq_ignore_ascii_case("xci") {
+                let kind = if ext.eq_ignore_ascii_case("nsp") {
+                    GameKind::Nsp
+                } else {
+                    GameKind::Xci
+                };
+                if seen.insert(path.clone())
+                    && let Some(entry) = build_package_entry(&path, kind, meta_root)
+                {
+                    out.push(entry);
+                }
             }
         } else if path.is_dir() && depth < MAX_SCAN_DEPTH {
-            scan_dir_recursive(&path, depth.saturating_add(1), seen, out, diagnostics);
+            scan_dir_recursive(
+                &path,
+                depth.saturating_add(1),
+                meta_root,
+                seen,
+                out,
+                diagnostics,
+            );
         }
     }
+}
+
+fn build_nro_entry(path: &Path, meta_root: Option<&Path>) -> GameEntry {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Homebrew");
+    let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
+    let aset = read_nro_aset_from_file(path);
+    let embedded_meta = LibraryMetadata {
+        title: aset.as_ref().and_then(|a| a.title.clone()),
+        developer: aset.as_ref().and_then(|a| a.author.clone()),
+        ..LibraryMetadata::default()
+    };
+    let embedded_icon =
+        aset.and_then(|a| a.icon_slice)
+            .map(|(offset, len)| ArtSource::NroEmbedded {
+                nro_path: path.to_path_buf(),
+                offset,
+                len,
+            });
+    let title_id = extract_title_id_from_name(stem).map(format_title_id);
+    let external = title_id
+        .as_deref()
+        .and_then(|tid| meta_root.and_then(|r| load_external_metadata(r, tid)));
+    let metadata = external.map_or(embedded_meta.clone(), |ext| ext.merge_over(&embedded_meta));
+    let title = metadata
+        .title
+        .clone()
+        .unwrap_or_else(|| clean_filename_title(stem));
+    let artwork = resolve_artwork(meta_root, title_id.as_deref(), embedded_icon);
+
+    GameEntry {
+        title,
+        title_id,
+        path: path.to_path_buf(),
+        kind: GameKind::Nro,
+        size_bytes,
+        metadata,
+        artwork,
+    }
+}
+
+fn build_exefs_entry(dir: &Path, meta_root: Option<&Path>) -> GameEntry {
+    let folder_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("ExeFS");
+    let size_bytes = fs::metadata(dir.join("main")).map_or(0, |m| m.len());
+    let npdm = fs::read(dir.join("main.npdm"))
+        .ok()
+        .and_then(|b| parse_npdm_bytes(&b));
+    let parent_tid = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .and_then(extract_title_id_from_name);
+    let tid_u64 = npdm
+        .as_ref()
+        .and_then(|n| n.title_id)
+        .or_else(|| extract_title_id_from_name(folder_name))
+        .or(parent_tid);
+    let title_id = tid_u64.map(format_title_id);
+    let external = title_id
+        .as_deref()
+        .and_then(|tid| meta_root.and_then(|r| load_external_metadata(r, tid)));
+    let metadata = external.unwrap_or_default();
+    let fallback_name = npdm
+        .and_then(|n| n.title_name)
+        .filter(|n| !n.eq_ignore_ascii_case("application"))
+        .unwrap_or_else(|| clean_filename_title(folder_name));
+    let title = metadata.title.clone().unwrap_or(fallback_name);
+    let artwork = resolve_artwork(meta_root, title_id.as_deref(), None);
+
+    GameEntry {
+        title,
+        title_id,
+        path: dir.to_path_buf(),
+        kind: GameKind::ExeFs,
+        size_bytes,
+        metadata,
+        artwork,
+    }
+}
+
+fn build_package_entry(path: &Path, kind: GameKind, meta_root: Option<&Path>) -> Option<GameEntry> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Jogo");
+    let tid_u64 = extract_title_id_from_name(stem);
+    if let Some(tid) = tid_u64
+        && !is_base_title_id(tid)
+    {
+        // Skip updates (...800) and DLCs (...001+) so they never duplicate base games.
+        return None;
+    }
+    let title_id = tid_u64.map(format_title_id);
+    let external = title_id
+        .as_deref()
+        .and_then(|tid| meta_root.and_then(|r| load_external_metadata(r, tid)));
+    let metadata = external.unwrap_or_default();
+    let title = metadata
+        .title
+        .clone()
+        .unwrap_or_else(|| clean_filename_title(stem));
+    let artwork = resolve_artwork(meta_root, title_id.as_deref(), None);
+    let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
+
+    Some(GameEntry {
+        title,
+        title_id,
+        path: path.to_path_buf(),
+        kind,
+        size_bytes,
+        metadata,
+        artwork,
+    })
 }
 
 fn is_exefs_dir(dir: &Path) -> bool {
@@ -167,24 +313,33 @@ mod tests {
     }
 
     #[test]
-    fn scan_game_dirs_finds_nro_and_exefs_and_reports_missing() {
+    fn scan_game_dirs_finds_nro_exefs_base_nsp_and_skips_updates() {
         let tmp = std::env::temp_dir().join(format!("viberden-gui-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("my_exefs")).unwrap();
         fs::write(tmp.join("demo.nro"), b"NRO0").unwrap();
         fs::write(tmp.join("my_exefs/main"), b"NSO01234").unwrap();
         fs::write(tmp.join("my_exefs/main.npdm"), b"META").unwrap();
+        fs::write(tmp.join("Zelda [0100ABCDEF000000][v0].nsp"), b"NSP").unwrap();
+        fs::write(tmp.join("Zelda [0100ABCDEF000800][v65536].nsp"), b"UPD").unwrap();
 
         let missing = tmp.join("missing_dir");
-        let (games, diags) = scan_game_dirs(&[
-            tmp.to_string_lossy().into_owned(),
-            missing.to_string_lossy().into_owned(),
-        ]);
-        assert_eq!(games.len(), 2);
+        let (games, diags) = scan_game_dirs(
+            &[
+                tmp.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+            ],
+            None,
+        );
+        assert_eq!(games.len(), 3);
         assert_eq!(games[0].title, "demo");
         assert_eq!(games[0].kind, GameKind::Nro);
         assert_eq!(games[1].title, "my_exefs");
         assert_eq!(games[1].kind, GameKind::ExeFs);
+        assert_eq!(games[2].title, "Zelda");
+        assert_eq!(games[2].kind, GameKind::Nsp);
+        assert_eq!(games[2].title_id.as_deref(), Some("0100ABCDEF000000"));
+        assert!(!games[2].kind.is_runnable_phase1());
         assert_eq!(diags.len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }

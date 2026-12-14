@@ -22,8 +22,8 @@ use super::{
     DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp,
     Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, MaxwellComputeEngine,
-    MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller, PullerLimits, SemaphoreAction,
-    SyncpointAction, block_linear_footprint_bytes,
+    MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller, PullerLimits,
+    SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
     exec_3d::{
         build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
@@ -715,9 +715,15 @@ impl MaxwellChannelExecutor {
                     stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                     Ok(())
                 }
-                SemaphoreAction::Acquire { .. } => Err(GpuExecError::UnsupportedOp {
-                    op: "semaphore_acquire",
-                }),
+                SemaphoreAction::Acquire { addr, payload, op } => {
+                    if evaluate_semaphore_acquire(bus, addr, payload, op)? {
+                        Ok(())
+                    } else {
+                        Err(GpuExecError::UnsupportedOp {
+                            op: "semaphore_acquire_unmet",
+                        })
+                    }
+                }
             },
 
             MaxwellOpKind::I2mUpload(upload) => {
@@ -802,17 +808,25 @@ impl MaxwellChannelExecutor {
                 payload,
                 byte_len,
                 operation,
-            } => {
-                if operation == 0 || operation == 2 {
+            } => match operation {
+                0 | 2 => {
                     write_semaphore_release(bus, addr, payload, byte_len)?;
                     stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                     Ok(())
-                } else {
-                    Err(GpuExecError::UnsupportedOp {
-                        op: "maxwell3d_semaphore_non_release",
-                    })
                 }
-            }
+                1 => {
+                    if evaluate_semaphore_acquire(bus, addr, payload, SemaphoreAcquireOp::Equal)? {
+                        Ok(())
+                    } else {
+                        Err(GpuExecError::UnsupportedOp {
+                            op: "maxwell3d_semaphore_acquire_unmet",
+                        })
+                    }
+                }
+                _ => Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_semaphore_non_release",
+                }),
+            },
             Maxwell3dOpKind::Barrier { .. } => Ok(()),
             Maxwell3dOpKind::ClearSurface {
                 rt_index,
@@ -1874,6 +1888,23 @@ fn check_cap(bytes: u64, max_surface_bytes: usize) -> Result<usize, GpuExecError
         });
     }
     Ok(len)
+}
+
+fn evaluate_semaphore_acquire(
+    bus: &mut dyn GpuMemoryBus,
+    addr: GpuVAddr,
+    payload: u32,
+    op: SemaphoreAcquireOp,
+) -> Result<bool, GpuExecError> {
+    let mut raw = [0u8; 4];
+    bus.read_gpu(addr, &mut raw)?;
+    let word = u32::from_le_bytes(raw);
+    Ok(match op {
+        SemaphoreAcquireOp::Equal => word == payload,
+        // Signed 32-bit wrap-safe `word >= payload` matching Tegra Host1x/Puller hardware.
+        SemaphoreAcquireOp::Gequal => word.wrapping_sub(payload) < 0x8000_0000,
+        SemaphoreAcquireOp::Mask => (word & payload) != 0,
+    })
 }
 
 fn write_semaphore_release(
@@ -3858,23 +3889,148 @@ mod tests {
         .unwrap();
         assert_eq!(bus.read_vec(dst_va, 4), 0xABCD_0123u32.to_le_bytes());
 
-        let mut w_acq = Vec::new();
+        // Operation 1 (Acquire) succeeds when guest memory matches payload (0xABCD_0123).
+        let mut w_acq_ok = Vec::new();
         push_one(
-            &mut w_acq,
+            &mut w_acq_ok,
             0,
             maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
             1 | (1 << 28),
         );
-        bus.write_words(pb_va, &w_acq);
+        bus.write_words(pb_va, &w_acq_ok);
+        exec.submit_gpfifo(
+            WorkSeq::new(6),
+            &[make_gpfifo_entry(pb_va, w_acq_ok.len())],
+            &mut bus,
+        )
+        .unwrap();
+
+        // Operation 1 (Acquire) fails closed when guest memory does not match payload.
+        let mut w_acq_unmet = Vec::new();
+        push_one(
+            &mut w_acq_unmet,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 2,
+            0xDEAD_BEEF,
+        );
+        push_one(
+            &mut w_acq_unmet,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            1 | (1 << 28),
+        );
+        bus.write_words(pb_va, &w_acq_unmet);
         assert_eq!(
             exec.submit_gpfifo(
-                WorkSeq::new(6),
-                &[make_gpfifo_entry(pb_va, w_acq.len())],
+                WorkSeq::new(7),
+                &[make_gpfifo_entry(pb_va, w_acq_unmet.len())],
+                &mut bus,
+            )
+            .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_semaphore_acquire_unmet"
+            }
+        );
+
+        // Operation 3 (Trap) remains fail-closed as non-release.
+        let mut w_trap = Vec::new();
+        push_one(
+            &mut w_trap,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            3 | (1 << 28),
+        );
+        bus.write_words(pb_va, &w_trap);
+        assert_eq!(
+            exec.submit_gpfifo(
+                WorkSeq::new(8),
+                &[make_gpfifo_entry(pb_va, w_trap.len())],
                 &mut bus,
             )
             .unwrap_err(),
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_semaphore_non_release"
+            }
+        );
+    }
+
+    #[test]
+    fn puller_semaphore_acquire_equal_gequal_and_mask_against_guest_memory() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x1000u64;
+        let sem_va = 0x2000u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(sem_va, 0x1000);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+
+        let run_trigger = |exec: &mut MaxwellChannelExecutor,
+                           bus: &mut MockGpuBus,
+                           seq: u64,
+                           payload: u32,
+                           trigger_op: u32| {
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+            push_one(
+                &mut pb,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                u32::try_from(sem_va).unwrap(),
+            );
+            push_one(&mut pb, 0, puller_method::SEMAPHORE_SEQUENCE, payload);
+            push_one(&mut pb, 0, puller_method::SEMAPHORE_TRIGGER, trigger_op);
+            bus.write_words(pb_va, &pb);
+            exec.submit_gpfifo(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(pb_va, pb.len())],
+                bus,
+            )
+        };
+
+        // Release 0x0000_0005 then verify Equal(5) passes and Equal(6) fails closed.
+        bus.write_words(sem_va, &[5]);
+        assert!(run_trigger(&mut exec, &mut bus, 1, 5, 1).is_ok());
+        assert_eq!(
+            run_trigger(&mut exec, &mut bus, 2, 6, 1).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "semaphore_acquire_unmet"
+            }
+        );
+
+        // AcquireGequal (op=4): exact equality, greater, wrap-around (0 >= 0xFFFF_FFFF),
+        // and boundary at 0x8000_0000 (0x7FFF_FFFF >= 0 is true, 0x8000_0000 >= 0 is false).
+        bus.write_words(sem_va, &[5]);
+        assert!(run_trigger(&mut exec, &mut bus, 3, 5, 4).is_ok());
+        assert!(run_trigger(&mut exec, &mut bus, 4, 4, 4).is_ok());
+        assert_eq!(
+            run_trigger(&mut exec, &mut bus, 5, 6, 4).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "semaphore_acquire_unmet"
+            }
+        );
+        bus.write_words(sem_va, &[0]);
+        assert!(run_trigger(&mut exec, &mut bus, 6, 0xFFFF_FFFF, 4).is_ok());
+        bus.write_words(sem_va, &[0x7FFF_FFFF]);
+        assert!(run_trigger(&mut exec, &mut bus, 7, 0, 4).is_ok());
+        bus.write_words(sem_va, &[0x8000_0000]);
+        assert_eq!(
+            run_trigger(&mut exec, &mut bus, 8, 0, 4).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "semaphore_acquire_unmet"
+            }
+        );
+
+        // AcquireMask (op=8): (word & payload) != 0 passes, == 0 fails closed.
+        bus.write_words(sem_va, &[0x0000_0010]);
+        assert!(run_trigger(&mut exec, &mut bus, 9, 0x0000_0018, 8).is_ok());
+        assert_eq!(
+            run_trigger(&mut exec, &mut bus, 10, 0x0000_000F, 8).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "semaphore_acquire_unmet"
             }
         );
     }

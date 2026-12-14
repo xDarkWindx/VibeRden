@@ -1310,6 +1310,7 @@ impl LowerCtx<'_> {
     pub(super) fn lower_txd(
         &mut self,
         raw: u64,
+        is_bindless: bool,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -1323,13 +1324,19 @@ impl LowerCtx<'_> {
                 detail: "TXD only supports 2D without offset/clamp/sparse",
             });
         }
-        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
-            .unwrap_or(0)
-            .saturating_mul(4);
-        let coord_reg = reg_field(raw, 8);
+        let mut base_reg = reg_field(raw, 8);
+        let cbuf_byte_offset = if is_bindless {
+            let handle = self.read_u32(base_reg);
+            base_reg = base_reg.saturating_add(1);
+            self.resolve_bindless_cbuf_offset(handle, offset)?
+        } else {
+            u32::try_from((raw >> 36) & 0x1FFF)
+                .unwrap_or(0)
+                .saturating_mul(4)
+        };
         let deriv_reg = reg_field(raw, 20);
-        let coord_u = self.read_f32(coord_reg);
-        let coord_v = self.read_f32(coord_reg.saturating_add(1));
+        let coord_u = self.read_f32(base_reg);
+        let coord_v = self.read_f32(base_reg.saturating_add(1));
         // Maxwell SM_53 TXD packs 2D derivatives interleaved per coordinate axis:
         // r+0 = ds/dx, r+1 = ds/dy, r+2 = dt/dx, r+3 = dt/dy -> dPdx=(r+0, r+2), dPdy=(r+1, r+3).
         let grad = Inst::SampleTex2dGrad {
@@ -1364,6 +1371,7 @@ impl LowerCtx<'_> {
     pub(super) fn lower_txq(
         &mut self,
         raw: u64,
+        is_bindless: bool,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -1374,10 +1382,17 @@ impl LowerCtx<'_> {
                 detail: "TXQ only supports Dimension mode",
             });
         }
-        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
-            .unwrap_or(0)
-            .saturating_mul(4);
-        let lod = self.read_u32(reg_field(raw, 8));
+        let mut src_reg = reg_field(raw, 8);
+        let cbuf_byte_offset = if is_bindless {
+            let handle = self.read_u32(src_reg);
+            src_reg = src_reg.saturating_add(1);
+            self.resolve_bindless_cbuf_offset(handle, offset)?
+        } else {
+            u32::try_from((raw >> 36) & 0x1FFF)
+                .unwrap_or(0)
+                .saturating_mul(4)
+        };
+        let lod = self.read_u32(src_reg);
         let mask = (raw >> 31) & 0x0F;
         let mut dest = reg_field(raw, 0);
         for comp in 0u8..4u8 {
@@ -1408,6 +1423,7 @@ impl LowerCtx<'_> {
     pub(super) fn lower_tex(
         &mut self,
         raw: u64,
+        is_bindless: bool,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -1421,18 +1437,33 @@ impl LowerCtx<'_> {
         let ndv = ((raw >> 35) & 1) != 0;
         let dc = ((raw >> 50) & 1) != 0;
         let sparse_pred = (raw >> 51) & 7;
-        let aoffi = ((raw >> 54) & 1) != 0;
-        let blod = (raw >> 55) & 7;
-        let lc = ((raw >> 58) & 1) != 0;
+        let (aoffi, blod, lc) = if is_bindless {
+            (
+                ((raw >> 36) & 1) != 0,
+                (raw >> 37) & 7,
+                ((raw >> 40) & 1) != 0,
+            )
+        } else {
+            (
+                ((raw >> 54) & 1) != 0,
+                (raw >> 55) & 7,
+                ((raw >> 58) & 1) != 0,
+            )
+        };
         if tex_type != 2 || ndv || dc || sparse_pred != 7 || aoffi || blod != 0 || lc {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "TEX only supports 2D non-shadow implicit-LOD without ndv/offset/clamp/sparse",
             });
         }
-        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
-            .unwrap_or(0)
-            .saturating_mul(4);
+        let cbuf_byte_offset = if is_bindless {
+            let handle = self.read_u32(reg_field(raw, 20));
+            self.resolve_bindless_cbuf_offset(handle, offset)?
+        } else {
+            u32::try_from((raw >> 36) & 0x1FFF)
+                .unwrap_or(0)
+                .saturating_mul(4)
+        };
         let coord_reg = reg_field(raw, 8);
         let coord_u = self.read_f32(coord_reg);
         let coord_v = self.read_f32(coord_reg.saturating_add(1));
@@ -1466,6 +1497,7 @@ impl LowerCtx<'_> {
     pub(super) fn lower_tld(
         &mut self,
         raw: u64,
+        is_bindless: bool,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -1481,14 +1513,21 @@ impl LowerCtx<'_> {
                 detail: "TLD only supports 2D non-MS fetch without offset/clamp/sparse",
             });
         }
-        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
-            .unwrap_or(0)
-            .saturating_mul(4);
+        let mut meta_reg = reg_field(raw, 20);
+        let cbuf_byte_offset = if is_bindless {
+            let handle = self.read_u32(meta_reg);
+            meta_reg = meta_reg.saturating_add(1);
+            self.resolve_bindless_cbuf_offset(handle, offset)?
+        } else {
+            u32::try_from((raw >> 36) & 0x1FFF)
+                .unwrap_or(0)
+                .saturating_mul(4)
+        };
         let coord_reg = reg_field(raw, 8);
         let coord_x = self.read_u32(coord_reg);
         let coord_y = self.read_u32(coord_reg.saturating_add(1));
         let lod = if has_lod {
-            self.read_u32(reg_field(raw, 20))
+            self.read_u32(meta_reg)
         } else {
             self.const_u32(0)
         };
@@ -3978,5 +4017,165 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn stage2_bindless_textures_2d_and_fail_closed() {
+        // LDC.32 Rd, c[0x0][byte_off] (base = RZ = 255, size = 4 = 32-bit).
+        let ldc_u32 = |rd: u64, byte_off: u64| -> u64 {
+            (0xEF90u64 << 48) | (4u64 << 48) | ((byte_off & 0xFFFF) << 20) | PT | (255u64 << 8) | rd
+        };
+        // MOV32I Rd, imm32 (lane mask 0xF in bits [15:12]).
+        let mov32i = |rd: u64, imm: u32| -> u64 {
+            (0x0100u64 << 48) | (u64::from(imm) << 20) | PT | (0xFu64 << 12) | rd
+        };
+
+        // 1. TEX_b: handle in R4 (loaded via LDC c[0][0x20] = 32), coords in R2..R3, dest R0..R3.
+        let tex_b = (0xDE80u64 << 48)
+            | (7u64 << 51) // sparse_pred = PT
+            | (0xFu64 << 31) // RGBA mask
+            | (2u64 << 28) // 2D
+            | (4u64 << 20) // meta_reg = R4 (handle)
+            | PT
+            | (2u64 << 8); // coord_reg = R2
+        let tb = lower_fs(&[ldc_u32(4, 0x20), tex_b, EXIT]).unwrap();
+        assert!(tb.iter().any(|i| matches!(
+            i,
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 0x20,
+                ..
+            }
+        )));
+        // TEX_b fail-closed: aoffi (bit 36), blod (bits 39:37), lc (bit 40), untraceable handle.
+        assert!(matches!(
+            lower_fs(&[ldc_u32(4, 0x20), tex_b | (1u64 << 36), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_fs(&[ldc_u32(4, 0x20), tex_b | (1u64 << 37), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_fs(&[ldc_u32(4, 0x20), tex_b | (1u64 << 40), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_fs(&[mov32i(4, 0x1234), tex_b, EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        let lower_fs_prog = |insns: &[u64]| {
+            let hdr =
+                MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false))
+                    .unwrap();
+            lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())
+                .unwrap()
+                .program
+        };
+
+        // 2. TLD_b with has_lod=1: handle in R4 (cbuf 0x28), lod in R5 (const 3), coords in R2..R3.
+        let fetch_b = (0xDD00u64 << 48)
+            | (1u64 << 55) // has_lod
+            | (7u64 << 51) // sparse_pred = PT
+            | (0xFu64 << 31)
+            | (2u64 << 28) // 2D
+            | (4u64 << 20) // meta_reg = R4 (handle), R5 (lod)
+            | PT
+            | (2u64 << 8); // coord_reg = R2
+        let lb_prog = lower_fs_prog(&[ldc_u32(4, 0x28), mov32i(5, 3), fetch_b, EXIT]);
+        let fetch = lb_prog.blocks[0]
+            .insts
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::FetchTex2d {
+                    cbuf_byte_offset,
+                    lod,
+                    ..
+                } => Some((cbuf_byte_offset, lod)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fetch.0, 0x28);
+        assert_eq!(lb_prog.get_inst(fetch.1).unwrap().inst, Inst::ConstU32(3));
+        // TLD_b untraceable handle fails closed.
+        assert!(matches!(
+            lower_fs(&[mov32i(4, 0x99), fetch_b, EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // 3. TXD_b: handle in R2 (cbuf 0x30), coords in R3..R4, derivs in R8..R11.
+        let grad_b = (0xDE40u64 << 48)
+            | (7u64 << 51) // sparse_pred = PT
+            | (0xFu64 << 31)
+            | (2u64 << 28) // 2D
+            | (8u64 << 20) // deriv_reg = R8
+            | PT
+            | (2u64 << 8); // base_reg = R2 (handle), R3..R4 (coords)
+        let db_prog = lower_fs_prog(&[
+            ldc_u32(2, 0x30),
+            mov32i(3, 0.25f32.to_bits()),
+            mov32i(4, 0.75f32.to_bits()),
+            grad_b,
+            EXIT,
+        ]);
+        let grad = db_prog.blocks[0]
+            .insts
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::SampleTex2dGrad {
+                    cbuf_byte_offset,
+                    coord_u,
+                    coord_v,
+                    ..
+                } => Some((cbuf_byte_offset, coord_u, coord_v)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(grad.0, 0x30);
+        // coord_u comes from R3 (0.25), coord_v comes from R4 (0.75), NOT R2 (handle).
+        let bitcast_src = |id| match db_prog.get_inst(id).unwrap().inst {
+            Inst::BitcastU32ToF32(src) => db_prog.get_inst(src).unwrap().inst.clone(),
+            ref other => other.clone(),
+        };
+        assert_eq!(bitcast_src(grad.1), Inst::ConstU32(0.25f32.to_bits()));
+        assert_eq!(bitcast_src(grad.2), Inst::ConstU32(0.75f32.to_bits()));
+        // TXD_b untraceable handle fails closed.
+        assert!(matches!(
+            lower_fs(&[mov32i(2, 0x55), grad_b, EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // 4. TXQ_b: handle in R2 (cbuf 0x38), lod in R3 (const 2), Dimension mode, mask 0b1011.
+        let query_b = (0xDF50u64 << 48)
+            | (0b1011u64 << 31)
+            | (1u64 << 22) // Dimension
+            | PT
+            | (2u64 << 8); // src_reg = R2 (handle), R3 (lod)
+        let qb_prog = lower_fs_prog(&[ldc_u32(2, 0x38), mov32i(3, 2), query_b, EXIT]);
+        let q_size = qb_prog.blocks[0]
+            .insts
+            .iter()
+            .find_map(|n| match n.inst {
+                Inst::QueryTex2dSize {
+                    cbuf_byte_offset,
+                    lod,
+                    component: 0,
+                } => Some((cbuf_byte_offset, lod)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(q_size.0, 0x38);
+        assert_eq!(qb_prog.get_inst(q_size.1).unwrap().inst, Inst::ConstU32(2));
+        assert!(qb_prog.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::QueryTex2dLevels {
+                cbuf_byte_offset: 0x38
+            }
+        )));
+        // TXQ_b untraceable handle fails closed.
+        assert!(matches!(
+            lower_fs(&[mov32i(2, 0x77), query_b, EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 }

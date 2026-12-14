@@ -191,11 +191,15 @@ pub enum MaxwellOpcode {
     Pset,
     Psetp,
     Tex,
+    TexB,
     Texs,
     Tld,
+    TldB,
     Tlds,
     Txd,
+    TxdB,
     Txq,
+    TxqB,
 }
 
 impl MaxwellOpcode {
@@ -278,6 +282,7 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFFF8, 0x5C28, MaxwellOpcode::ShrReg),
     (0xFFF8, 0xF0F8, MaxwellOpcode::Sync),
     (0xFFF8, 0xDF48, MaxwellOpcode::Txq),
+    (0xFFF8, 0xDF50, MaxwellOpcode::TxqB),
     // 12-bit prefix masks (bits 63..52)
     (0xFFF0, 0xE240, MaxwellOpcode::Bra),
     (0xFFF0, 0xE270, MaxwellOpcode::Pret),
@@ -343,6 +348,8 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFEF0, 0x36C0, MaxwellOpcode::PrmtImm),
     // 10-bit / 9-bit / 8-bit / 7-bit / 6-bit / 5-bit masks
     (0xFFC0, 0xDE00, MaxwellOpcode::Txd),
+    (0xFFC0, 0xDE40, MaxwellOpcode::TxdB),
+    (0xFFC0, 0xDE80, MaxwellOpcode::TexB),
     (0xFFC0, 0x5B00, MaxwellOpcode::XmadReg),
     (0xFEC0, 0x3600, MaxwellOpcode::XmadImm),
     (0xFF80, 0x4980, MaxwellOpcode::FfmaCr),
@@ -360,6 +367,7 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFF00, 0x5800, MaxwellOpcode::FsetReg),
     (0xFF00, 0xE000, MaxwellOpcode::Ipa),
     (0xFF00, 0xDC00, MaxwellOpcode::Tld),
+    (0xFF00, 0xDD00, MaxwellOpcode::TldB),
     (0xFE00, 0x3000, MaxwellOpcode::FsetImm),
     (0xFE00, 0x1C00, MaxwellOpcode::Iadd32i),
     (0xFE00, 0x0200, MaxwellOpcode::Lop3Cbuf),

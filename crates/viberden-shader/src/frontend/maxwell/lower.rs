@@ -9,6 +9,7 @@ use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::{MaxwellHeader, PixelImap};
+use crate::ir::pass::{IrPassBudget, MemoCache, trace_cbuf_origin};
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
@@ -43,10 +44,11 @@ pub(super) struct LowerCtx<'a> {
     pred_locals: [Option<LocalId>; 8],
     dirty_regs: [bool; 256],
     dirty_preds: [bool; 8],
+    ir_visit_budget: u32,
 }
 
 impl<'a> LowerCtx<'a> {
-    fn new(header: &'a MaxwellHeader) -> Self {
+    fn new(header: &'a MaxwellHeader, ir_visit_budget: u32) -> Self {
         let mut program = IrProgram::new(header.stage);
         let entry = program.new_block();
         let zero_u32 = program.emit(entry, Some(IrType::U32), Inst::ConstU32(0));
@@ -66,10 +68,11 @@ impl<'a> LowerCtx<'a> {
             pred_locals: [None; 8],
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
+            ir_visit_budget,
         }
     }
 
-    pub(super) fn new_for_cfg(header: &'a MaxwellHeader) -> Self {
+    pub(super) fn new_for_cfg(header: &'a MaxwellHeader, ir_visit_budget: u32) -> Self {
         let mut program = IrProgram::new(header.stage);
         let entry = program.new_block();
         Self {
@@ -87,7 +90,23 @@ impl<'a> LowerCtx<'a> {
             pred_locals: [None; 8],
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
+            ir_visit_budget,
         }
+    }
+
+    pub(super) fn resolve_bindless_cbuf_offset(
+        &self,
+        handle: ValueId,
+        offset: u32,
+    ) -> Result<u32, ShaderError> {
+        let mut budget = IrPassBudget::new(self.ir_visit_budget);
+        let mut memo = MemoCache::default();
+        trace_cbuf_origin(&self.program, handle, &mut budget, &mut memo)?
+            .map(|cb| cb.max_byte_offset)
+            .ok_or(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "bindless texture handle cannot be traced to static cbuf offset",
+            })
     }
 
     pub(super) const fn cur_block(&self) -> BlockId {
@@ -1892,11 +1911,15 @@ impl LowerCtx<'_> {
             }
             MaxwellOpcode::S2r => self.lower_s2r(raw, guard, off),
             MaxwellOpcode::Texs => self.lower_texs(raw, guard, off),
-            MaxwellOpcode::Tex => self.lower_tex(raw, guard, off),
-            MaxwellOpcode::Tld => self.lower_tld(raw, guard, off),
+            MaxwellOpcode::Tex => self.lower_tex(raw, false, guard, off),
+            MaxwellOpcode::TexB => self.lower_tex(raw, true, guard, off),
+            MaxwellOpcode::Tld => self.lower_tld(raw, false, guard, off),
+            MaxwellOpcode::TldB => self.lower_tld(raw, true, guard, off),
             MaxwellOpcode::Tlds => self.lower_tlds(raw, guard, off),
-            MaxwellOpcode::Txd => self.lower_txd(raw, guard, off),
-            MaxwellOpcode::Txq => self.lower_txq(raw, guard, off),
+            MaxwellOpcode::Txd => self.lower_txd(raw, false, guard, off),
+            MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
+            MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
+            MaxwellOpcode::TxqB => self.lower_txq(raw, true, guard, off),
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm
@@ -2004,7 +2027,7 @@ pub fn lower_maxwell(
     if cfg::needs_general_cfg(&words) {
         return cfg::lower_maxwell_general_cfg(header, &words, config);
     }
-    let mut ctx = LowerCtx::new(header);
+    let mut ctx = LowerCtx::new(header, config.ir_visit_budget);
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`

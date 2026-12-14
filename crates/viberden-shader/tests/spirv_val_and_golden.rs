@@ -2439,3 +2439,66 @@ fn spirv_val_validates_w15_c1_i2f_i2i_and_f2f_conversions() {
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w15_c1_i2f_i2i_f2f_conversions", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w15_c2_bindless_textures_2d() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, false);
+
+    let ldc_u32 = |rd: u64, byte_off: u64| -> u64 {
+        (0xEF90u64 << 48)
+            | (4u64 << 48)
+            | ((byte_off & 0xFFFF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | rd
+    };
+    let insns = [
+        // Load UV coords into R4..R5 and bindless handles into R6..R9.
+        enc_ipa(4, 32),
+        enc_ipa(5, 33),
+        ldc_u32(6, 0x20),
+        ldc_u32(7, 0x24),
+        ldc_u32(8, 0x28),
+        ldc_u32(9, 0x2C),
+        // TEX_b: handle in R6, coords R4..R5 -> R0..R3.
+        (0xDE80u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PRED_PT
+            | (4u64 << 8),
+        // TLD_b (has_lod=1): handle in R7, lod in R8 (reusing R8 as u32), coords R4..R5 -> R10..R13.
+        (0xDD00u64 << 48)
+            | (1u64 << 55)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (7u64 << 20)
+            | PRED_PT
+            | (4u64 << 8)
+            | 0x0A,
+        // TXD_b: handle in R8, coords R9..R10, derivs R0..R3 -> R14..R17.
+        (0xDE40u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | PRED_PT
+            | (8u64 << 8)
+            | 0x0E,
+        // TXQ_b: handle in R9, lod in R10, Dimension mode, mask 0b1011 -> R18..R20.
+        (0xDF50u64 << 48) | (0b1011u64 << 31) | (1u64 << 22) | PRED_PT | (9u64 << 8) | 0x12,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    let offsets: Vec<u32> = res
+        .resources
+        .textures_2d
+        .iter()
+        .map(|t| t.cbuf_byte_offset)
+        .collect();
+    assert_eq!(offsets, vec![0x20, 0x24, 0x28, 0x2C]);
+    assert_spirv_val_ok("w15_c2_bindless_textures_2d", &res.spirv);
+}

@@ -1039,6 +1039,17 @@ pub struct ViLayer {
     pub z_index: i32,
 }
 
+/// Host-supplied callback invoked with the monotonic frame number whenever a guest presents
+/// a frame via `IHOSBinderDriver::TransactParcel(QueueBuffer)`.
+#[derive(Clone)]
+struct FramePresentHook(Arc<dyn Fn(u64) + Send + Sync>);
+
+impl std::fmt::Debug for FramePresentHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FramePresentHook(..)")
+    }
+}
+
 /// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
 /// `am::ISelfController::CreateManagedDisplayLayer`.
 #[derive(Debug)]
@@ -1051,6 +1062,7 @@ pub struct ViState {
     total_queued_frames: u64,
     vsync_events: BTreeSet<KernelObjectHandle>,
     next_vsync_deadline: Option<u64>,
+    frame_present_hook: Option<FramePresentHook>,
 }
 
 impl Default for ViState {
@@ -1083,7 +1095,14 @@ impl ViState {
             total_queued_frames: 0,
             vsync_events: BTreeSet::new(),
             next_vsync_deadline: None,
+            frame_present_hook: None,
         }
+    }
+
+    /// Registers (or clears) a host callback invoked with the monotonic presented frame count
+    /// whenever a guest queues a frame via `transact_binder`.
+    pub fn set_frame_present_callback(&mut self, cb: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
+        self.frame_present_hook = cb.map(FramePresentHook);
     }
 
     /// Opens a display by canonical name (`"Default"`, `"External"`, `"Edid"`, `"Internal"`,
@@ -1307,6 +1326,11 @@ impl ViState {
         let (reply, status) = binder.transact_with_status(code, parcel_data);
         let delta = binder.queued_frames().saturating_sub(before);
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
+        if delta > 0
+            && let Some(hook) = &self.frame_present_hook
+        {
+            (hook.0)(self.total_queued_frames);
+        }
         Some((reply, status))
     }
 
@@ -4806,5 +4830,59 @@ mod tests {
         // Reclaiming display session unregisters the vsync event and clears next_vsync_tick.
         router.reclaim_session(&mut kernel, disp_sess);
         assert_eq!(state.lock().expect("lock").next_vsync_tick(0), None);
+    }
+
+    #[test]
+    fn vi_state_frame_present_callback_fires_only_on_actual_queue_buffer() {
+        let mut vi = ViState::new();
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_cb = Arc::clone(&seen);
+        vi.set_frame_present_callback(Some(Arc::new(move |frame_num| {
+            seen_cb.lock().expect("lock").push(frame_num);
+        })));
+        assert!(format!("{vi:?}").contains("FramePresentHook"));
+        let disp_id = vi.open_display("Default").expect("open_display");
+        let (layer_id, binder_id) = vi.create_stray_layer(disp_id).expect("create_stray_layer");
+        assert!(layer_id > 0);
+
+        // Non-present transaction (`CONNECT` = 10) must NOT fire the callback.
+        let mut connect_body = Vec::new();
+        connect_body.extend_from_slice(&0_u32.to_le_bytes()); // has_listener = false
+        connect_body.extend_from_slice(&2_i32.to_le_bytes()); // api = EGL
+        connect_body.extend_from_slice(&0_u32.to_le_bytes()); // producer_controlled_by_app
+        let _ = vi.transact_binder(binder_id, 10, &build_input_parcel(&connect_body));
+        assert!(seen.lock().expect("lock").is_empty());
+
+        // QueueBuffer (`7`) after DequeueBuffer (`3`) fires with monotonic frame count `1`, `2`.
+        for expected in [1_u64, 2_u64] {
+            let mut dq_in = Vec::new();
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            dq_in.extend_from_slice(&1280_u32.to_le_bytes());
+            dq_in.extend_from_slice(&720_u32.to_le_bytes());
+            dq_in.extend_from_slice(&1_u32.to_le_bytes());
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            let (dq_reply, _) = vi
+                .transact_binder(binder_id, 3, &build_input_parcel(&dq_in))
+                .expect("dequeue");
+            let slot = i32::from_le_bytes(
+                dq_reply[PARCEL_HEADER_SIZE..PARCEL_HEADER_SIZE + 4]
+                    .try_into()
+                    .expect("slot"),
+            );
+            let _ = vi.transact_binder(binder_id, 1, &build_input_parcel(&slot.to_le_bytes()));
+
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(
+                &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                    .expect("size")
+                    .to_le_bytes(),
+            );
+            q_body.extend_from_slice(&0_u32.to_le_bytes());
+            q_body.extend_from_slice(&[0u8; QUEUE_BUFFER_INPUT_SIZE]);
+            let _ = vi.transact_binder(binder_id, 7, &build_input_parcel(&q_body));
+            assert_eq!(vi.total_queued_frames(), expected);
+        }
+        assert_eq!(*seen.lock().expect("lock"), vec![1, 2]);
     }
 }

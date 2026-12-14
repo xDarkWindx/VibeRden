@@ -17,7 +17,7 @@ use std::path::Path;
 
 use viberden_hos::ipc::{ServiceGapEntry, ServiceGapKind, ServiceGapReport};
 use viberden_policy::{
-    DiagnosticFlag, LogBudget, LogGroup, LogSelection, LogSelectionError, StatsLevel,
+    DiagnosticFlag, LogDecision, LogGroup, LogSelection, LogSelectionError, StatsLevel,
     parse_stats_spec,
 };
 
@@ -86,15 +86,82 @@ pub(crate) fn resolve_log_selection(
     Ok(selection)
 }
 
+/// O(1) per-category log budget preserving the exact first-8 + powers-of-two throttling rule
+/// without looping `count` times on bulk counts (`#167 [D1]`).
+#[derive(Debug, Default, Clone, Copy)]
+struct CategoryBudget {
+    total: u64,
+    logged: u64,
+    last_logged_total: u64,
+}
+
+impl CategoryBudget {
+    const INITIAL_BURST: u64 = 8;
+
+    const fn new() -> Self {
+        Self {
+            total: 0,
+            logged: 0,
+            last_logged_total: 0,
+        }
+    }
+
+    fn record_count(&mut self, count: u64) -> LogDecision {
+        if count == 0 {
+            return LogDecision {
+                should_log: false,
+                total: self.total,
+                suppressed_since_last: self.total.saturating_sub(self.last_logged_total),
+            };
+        }
+        let prev = self.total;
+        let next = prev.saturating_add(count);
+        self.total = next;
+        let next_trigger = if prev < Self::INITIAL_BURST {
+            prev.saturating_add(1)
+        } else {
+            prev.checked_next_power_of_two().map_or(u64::MAX, |p| {
+                if p == prev { p.saturating_mul(2) } else { p }
+            })
+        };
+        if next >= next_trigger && next_trigger > prev {
+            let suppressed_since_last = next
+                .saturating_sub(self.last_logged_total)
+                .saturating_sub(1);
+            self.logged = self.logged.saturating_add(1);
+            self.last_logged_total = next;
+            LogDecision {
+                should_log: true,
+                total: next,
+                suppressed_since_last,
+            }
+        } else {
+            LogDecision {
+                should_log: false,
+                total: next,
+                suppressed_since_last: next.saturating_sub(self.last_logged_total),
+            }
+        }
+    }
+
+    const fn total(self) -> u64 {
+        self.total
+    }
+
+    const fn suppressed(self) -> u64 {
+        self.total.saturating_sub(self.logged)
+    }
+}
+
 /// Session-owned `.log` and `.frametimes.csv` writer with bounded ring-buffer tail and
-/// per-category [`LogBudget`] throttling.
+/// per-category [`CategoryBudget`] throttling.
 pub(crate) struct SessionLogWriter {
     selection: LogSelection,
     log_file: Option<BufWriter<File>>,
     csv_file: Option<BufWriter<File>>,
     csv_header_written: bool,
-    budgets: BTreeMap<String, LogBudget>,
-    overflow_budget: LogBudget,
+    budgets: BTreeMap<String, CategoryBudget>,
+    overflow_budget: CategoryBudget,
     tail: VecDeque<String>,
 }
 
@@ -120,7 +187,7 @@ impl SessionLogWriter {
             csv_file,
             csv_header_written: false,
             budgets: BTreeMap::new(),
-            overflow_budget: LogBudget::new(),
+            overflow_budget: CategoryBudget::new(),
             tail: VecDeque::with_capacity(64),
         })
     }
@@ -144,7 +211,8 @@ impl SessionLogWriter {
         self.tail.iter().skip(skip).cloned().collect()
     }
 
-    /// Writes the fixed build identity header, `[Policy] effective:`, and `[Log] selection:`.
+    /// Writes the fixed build identity header, `[Policy] effective:`, `[Log] selection:`, and
+    /// explicit build/validation flags (`dirty`, `benchmark_clean`, `vk_validation`).
     pub(crate) fn write_header(
         &mut self,
         build_info_line: &str,
@@ -156,24 +224,50 @@ impl SessionLogWriter {
         self.push_line(&sel_line)
     }
 
-    /// Records a critical error or alarm. Always emits even when `LogSelection` is `off`,
-    /// throttled per-category via [`LogBudget`] while preserving exact running totals.
+    /// Emits explicit build cleanliness and Vulkan validation status into the session log.
+    pub(crate) fn write_runtime_flags(
+        &mut self,
+        dirty: bool,
+        benchmark_clean: bool,
+        vk_validation: bool,
+    ) -> Result<(), String> {
+        let line = format!(
+            "[Log] flags: dirty={dirty} benchmark_clean={benchmark_clean} vk_validation={vk_validation}"
+        );
+        self.push_line(&line)
+    }
+
+    /// Records a single critical error or alarm.
     pub(crate) fn record_critical_error(
         &mut self,
         category: &str,
         detail: &str,
     ) -> Result<(), String> {
+        self.record_critical_error_count(category, detail, 1)
+    }
+
+    /// Records `count` occurrences of a critical error or alarm in O(1) without looping `count`
+    /// times while preserving exact totals and first-8 + powers-of-two throttling.
+    pub(crate) fn record_critical_error_count(
+        &mut self,
+        category: &str,
+        detail: &str,
+        count: u64,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
         // Critical errors are never suppressed by `LogSelection::off()`.
         debug_assert!(self.selection.emits_critical_errors());
         let decision = if let Some(budget) = self.budgets.get_mut(category) {
-            budget.record()
+            budget.record_count(count)
         } else if self.budgets.len() < MAX_ERROR_BUDGET_CATEGORIES {
-            let mut budget = LogBudget::new();
-            let d = budget.record();
+            let mut budget = CategoryBudget::new();
+            let d = budget.record_count(count);
             let _ = self.budgets.insert(category.to_owned(), budget);
             d
         } else {
-            self.overflow_budget.record()
+            self.overflow_budget.record_count(count)
         };
         if decision.should_log {
             let line = if decision.suppressed_since_last > 0 {
@@ -270,6 +364,13 @@ impl SessionLogWriter {
                 .map_err(|err| format!("failed to flush `--log-file`: {err}"))?;
         }
         if let Some(writer) = self.csv_file.as_mut() {
+            // Ensure enabled CSV outputs always contain the header row even with 0 presented frames.
+            if self.selection.is_enabled() && !self.csv_header_written {
+                writer
+                    .write_all(b"timestamp_s,frametime_ms,draws_3d,clears_3d\n")
+                    .map_err(|err| format!("failed to write frametimes CSV header: {err}"))?;
+                self.csv_header_written = true;
+            }
             writer
                 .flush()
                 .map_err(|err| format!("failed to flush `--frametimes-csv`: {err}"))?;
@@ -668,5 +769,72 @@ mod tests {
 
         write_service_gaps_json(&gaps_path, &gaps).unwrap();
         assert_eq!(fs::read_to_string(&gaps_path).unwrap(), json);
+    }
+
+    #[test]
+    fn zero_frames_writes_header_only_csv_and_bulk_error_count_is_o1() {
+        let dir = TempDir::new("zero_frames_and_bulk");
+        let log_path = dir.0.join("zero.log");
+        let csv_path = dir.0.join("zero.csv");
+        let sel = resolve_log_selection(Some("basic"), None, Ok(LogSelection::off())).unwrap();
+
+        let mut w = SessionLogWriter::create(sel, Some(&log_path), Some(&csv_path)).unwrap();
+        w.write_header("VibeRden build=test", "[Policy] effective: default")
+            .unwrap();
+        w.write_runtime_flags(true, false, true).unwrap();
+        // Zero-count is a no-op; huge count updates budget in O(1) without looping.
+        w.record_critical_error_count("gpu_exec", "noop", 0)
+            .unwrap();
+        w.record_critical_error_count("gpu_exec", "vk_err", 1_000_000)
+            .unwrap();
+        w.finish(&HealthSummary {
+            gpu_device_errors: 1_000_000,
+            benchmark_valid: false,
+            exit_marker: Some(ExitMarker::Unclean),
+            ..HealthSummary::default()
+        })
+        .unwrap();
+
+        let csv_text = fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(csv_text, "timestamp_s,frametime_ms,draws_3d,clears_3d\n");
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("[Log] flags: dirty=true benchmark_clean=false vk_validation=true")
+        );
+        assert!(log_text.contains("[Error][gpu_exec] count=1000000 (+999999 suppressed) vk_err"));
+        assert!(log_text.contains("gpu_exec_total=1000000(gpu_exec_suppressed=999999)"));
+
+        // Multi-frame CSV with known timestamps writes exact N rows.
+        let mut sat = super::CategoryBudget::new();
+        assert!(sat.record_count(u64::MAX).should_log);
+        assert!(!sat.record_count(1).should_log);
+
+        let csv_multi = dir.0.join("multi.csv");
+        let mut w2 = SessionLogWriter::create(sel, None, Some(&csv_multi)).unwrap();
+        assert!(
+            w2.record_frametime(FrametimeSample {
+                timestamp_s: 0.016_667,
+                frametime_ms: 16.667,
+                draws_3d: 4,
+                clears_3d: 1,
+            })
+            .unwrap()
+        );
+        assert!(
+            w2.record_frametime(FrametimeSample {
+                timestamp_s: 0.033_333,
+                frametime_ms: 16.666,
+                draws_3d: 7,
+                clears_3d: 2,
+            })
+            .unwrap()
+        );
+        w2.finish(&HealthSummary::default()).unwrap();
+        let multi_text = fs::read_to_string(&csv_multi).unwrap();
+        let rows: Vec<&str> = multi_text.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "timestamp_s,frametime_ms,draws_3d,clears_3d");
+        assert_eq!(rows[1], "0.016667,16.667,4,1");
+        assert_eq!(rows[2], "0.033333,16.666,7,2");
     }
 }

@@ -1696,6 +1696,7 @@ pub struct VkMaxwell3dSink {
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
+    failed_shader_dump_dir: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -1733,6 +1734,7 @@ impl VkMaxwell3dSink {
             last_vk_error: None,
             shader_watchdog_reports: 0,
             last_shader_watchdog: None,
+            failed_shader_dump_dir: None,
         }
     }
 
@@ -1772,6 +1774,31 @@ impl VkMaxwell3dSink {
         self.config.validation
     }
 
+    /// Configures (or clears) the host directory where failed shader binaries are dumped.
+    pub fn set_failed_shader_dump_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.failed_shader_dump_dir = dir;
+    }
+
+    fn dump_failed_shader(&self, bytecode: &[u8], err_tag: &'static str, err_msg: &str) {
+        let Some(dir) = &self.failed_shader_dump_dir else {
+            return;
+        };
+        let stage = if err_tag.contains("vs") { "vs" } else { "fs" };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytecode {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let stem = format!("{stage}_{hash:016x}");
+        if std::fs::create_dir_all(dir).is_ok() {
+            let _ = std::fs::write(dir.join(format!("{stem}.bin")), bytecode);
+            let _ = std::fs::write(
+                dir.join(format!("{stem}.err.txt")),
+                format!("stage={stage}\ntag={err_tag}\nerror={err_msg}\n"),
+            );
+        }
+    }
+
     fn translate_stage_shader(
         &mut self,
         bytecode: &[u8],
@@ -1779,7 +1806,9 @@ impl VkMaxwell3dSink {
         err_tag: &'static str,
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
         let res = translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
-            self.last_vk_error = Some(err.to_string());
+            let err_msg = err.to_string();
+            self.dump_failed_shader(bytecode, err_tag, &err_msg);
+            self.last_vk_error = Some(err_msg);
             GpuExecError::InvalidSurface(err_tag)
         })?;
         for alert in &res.stats.watchdog_alerts {
@@ -10712,5 +10741,49 @@ mod tests {
 
         sink.pipelines_evicted.store(3, Ordering::Relaxed);
         assert_eq!(sink.pipelines_evicted(), 3);
+    }
+
+    #[test]
+    fn failed_shader_dump_writes_bin_and_err_txt_on_translate_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "viberden-failed-shader-dump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        sink.set_failed_shader_dump_dir(Some(dir.clone()));
+
+        let bad_bytes = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let mut expected_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bad_bytes {
+            expected_hash ^= u64::from(b);
+            expected_hash = expected_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let expected_bin = dir.join(format!("vs_{expected_hash:016x}.bin"));
+        let expected_err = dir.join(format!("vs_{expected_hash:016x}.err.txt"));
+
+        let cfg = viberden_shader::TranslateConfig::default();
+        let err = sink
+            .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_vs_translate_failed")
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed")
+        );
+        assert_eq!(std::fs::read(&expected_bin).unwrap(), bad_bytes);
+        let txt = std::fs::read_to_string(&expected_err).unwrap();
+        assert!(txt.contains("stage=vs\n"));
+        assert!(txt.contains("tag=maxwell3d_vs_translate_failed\n"));
+        assert!(txt.contains("error="));
+
+        let fs_err = sink
+            .translate_stage_shader(&bad_bytes, &cfg, "maxwell3d_fs_translate_failed")
+            .unwrap_err();
+        assert_eq!(
+            fs_err,
+            GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed")
+        );
+        assert!(dir.join(format!("fs_{expected_hash:016x}.bin")).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

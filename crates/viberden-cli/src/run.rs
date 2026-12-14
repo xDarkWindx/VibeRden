@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1147,16 +1147,22 @@ struct CliMaxwellGpuBackend {
 }
 
 impl CliMaxwellGpuBackend {
-    fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
+    fn new_with_options(
+        hosts: Vec<Arc<CliHostMemory>>,
+        policies: PolicySet,
+        vk_validation: bool,
+        failed_shader_dump_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
                 "CliMaxwellGpuBackend requires at least one HostMemory",
             ));
         }
-        let sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+        let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             policies,
-            validation: cfg!(debug_assertions),
+            validation: vk_validation,
         });
+        sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
         let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
             sink_3d.validation_enabled(),
         )));
@@ -1167,6 +1173,11 @@ impl CliMaxwellGpuBackend {
             diag,
             next_work_seq: 0,
         })
+    }
+
+    #[cfg(test)]
+    fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
+        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None)
     }
 
     fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
@@ -1254,18 +1265,40 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 
 /// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
 /// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution, returning its shared execution diagnostics.
-fn attach_maxwell_gpu_backend(
+fn attach_maxwell_gpu_backend_with_options(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     hosts: Vec<Arc<CliHostMemory>>,
     policies: &PolicySet,
+    vk_validation: bool,
+    failed_shader_dump_dir: Option<PathBuf>,
 ) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
-    let backend = CliMaxwellGpuBackend::new(hosts, policies.clone())?;
+    let backend = CliMaxwellGpuBackend::new_with_options(
+        hosts,
+        policies.clone(),
+        vk_validation,
+        failed_shader_dump_dir,
+    )?;
     let diag = backend.diagnostics();
     let mut guard = nvdrv_state
         .lock()
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
     guard.attach_gpu_backend(Box::new(backend));
     Ok(diag)
+}
+
+#[cfg(any(test, feature = "dynarmic"))]
+fn attach_maxwell_gpu_backend(
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    hosts: Vec<Arc<CliHostMemory>>,
+    policies: &PolicySet,
+) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
+    attach_maxwell_gpu_backend_with_options(
+        nvdrv_state,
+        hosts,
+        policies,
+        cfg!(debug_assertions),
+        None,
+    )
 }
 
 /// Bootstrapped kernel, IPC router, main thread, and `HomebrewBootPlan` ready for execution.
@@ -1279,7 +1312,6 @@ struct BootedGuest {
     hid_shmem_paddr: GuestPAddr,
     #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
-    #[cfg(test)]
     vi_state: std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
 }
 
@@ -1291,6 +1323,7 @@ struct BootedProcess {
     initial_context: CpuContext,
     tls_va: GuestVAddr,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
+    vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
 }
 
 impl BootedGuest {
@@ -1302,6 +1335,7 @@ impl BootedGuest {
             initial_context: self.plan.initial_context,
             tls_va: self.plan.tls_va,
             nvdrv_state: self.nvdrv_state,
+            vi_state: self.vi_state,
         }
     }
 }
@@ -1760,7 +1794,7 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state, nvdrv_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
     #[cfg(not(test))]
-    let _ = (hid_shmem_paddr, time_shmem_paddr, vi_state);
+    let _ = (hid_shmem_paddr, time_shmem_paddr);
 
     Ok(BootedGuest {
         kernel,
@@ -1772,7 +1806,6 @@ fn boot_nro_guest<P: MappingPublisher>(
         hid_shmem_paddr,
         #[cfg(test)]
         time_shmem_paddr,
-        #[cfg(test)]
         vi_state,
     })
 }
@@ -1956,7 +1989,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         main_guest_handle.raw(),
     )?;
 
-    let (ipc, _hid_paddr, _time_paddr, _vi_state, nvdrv_state) =
+    let (ipc, _hid_paddr, _time_paddr, vi_state, nvdrv_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
 
     let mut initial_context = CpuContext {
@@ -1974,6 +2007,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         initial_context,
         tls_va,
         nvdrv_state,
+        vi_state,
     })
 }
 
@@ -2148,11 +2182,19 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
 }
 
 /// Runs a guest image (`NRO` or `ExeFS`) on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
+struct SingleCpuRuntimeOptions<'a> {
+    vk_validation: bool,
+    failed_shader_dump_dir: Option<PathBuf>,
+    control: Option<(&'a Arc<LiveControlMetrics>, &'a Arc<AtomicBool>)>,
+    frame_samples: Option<Arc<Mutex<Vec<FrametimeSample>>>>,
+    run_started: Instant,
+}
+
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "binds host memory, guest boot params, overshoot guard, and core factory explicitly"
 )]
-#[cfg(test)]
 fn execute_single_cpu_on_host<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -2178,14 +2220,20 @@ where
         max_steps,
         max_run_overshoot_guard,
         sd_fs,
-        None,
+        SingleCpuRuntimeOptions {
+            vk_validation: cfg!(debug_assertions),
+            failed_shader_dump_dir: None,
+            control: None,
+            frame_samples: None,
+            run_started: Instant::now(),
+        },
         make_core,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal single-CPU host runner helper wiring optional live control metrics"
+    reason = "internal single-CPU host runner helper wiring runtime diagnostics and control metrics"
 )]
 fn execute_single_cpu_on_host_with_control<'a, C>(
     host: &'a Arc<CliHostMemory>,
@@ -2197,7 +2245,7 @@ fn execute_single_cpu_on_host_with_control<'a, C>(
     max_steps: u64,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
-    control: Option<(&Arc<LiveControlMetrics>, &Arc<AtomicBool>)>,
+    mut opts: SingleCpuRuntimeOptions<'_>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics), String>
 where
@@ -2214,8 +2262,14 @@ where
         sd_fs,
         &mut publisher,
     )?;
-    let gpu_diag =
-        attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)], policies)?;
+    let gpu_diag = attach_maxwell_gpu_backend_with_options(
+        &booted.nvdrv_state,
+        vec![Arc::clone(host)],
+        policies,
+        opts.vk_validation,
+        opts.failed_shader_dump_dir.take(),
+    )?;
+    install_vi_present_hook(&booted.vi_state, &gpu_diag, &opts);
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
@@ -2244,7 +2298,7 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
-        if let Some((live, quit)) = control {
+        if let Some((live, quit)) = opts.control {
             machine
                 .run_until_stop_with_observer(max_steps, |steps| {
                     live.steps.store(steps, Ordering::Relaxed);
@@ -4276,6 +4330,7 @@ fn compute_run_health_summary(
     report: &RunReport,
     gpu_exec_diag: &CliGpuExecDiagnostics,
     selection: viberden_policy::LogSelection,
+    build_benchmark_clean: bool,
 ) -> HealthSummary {
     let clean_exit = matches!(
         report.stop_reason,
@@ -4288,7 +4343,9 @@ fn compute_run_health_summary(
         .copied()
         .fold(gpu_exec_diag.exec_errors_overflow, u64::saturating_add);
     let svc_breaks = u64::try_from(report.break_events.len()).unwrap_or(u64::MAX);
-    let benchmark_valid = clean_exit
+    let benchmark_valid = build_benchmark_clean
+        && !gpu_exec_diag.vk_validation
+        && clean_exit
         && svc_breaks == 0
         && unmapped_faults == 0
         && gpu_device_errors == 0
@@ -4310,51 +4367,106 @@ fn compute_run_health_summary(
     }
 }
 
-fn emit_run_session_artifacts(
-    args: &RunArgs,
-    resolved: &ResolvedRunConfig,
-    report: &RunReport,
-    gpu_exec_diag: &CliGpuExecDiagnostics,
+fn install_vi_present_hook(
+    vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
+    gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+    opts: &SingleCpuRuntimeOptions<'_>,
+) {
+    if opts.frame_samples.is_none() && opts.control.is_none() {
+        return;
+    }
+    let diag_cb = Arc::clone(gpu_diag);
+    let samples_cb = opts.frame_samples.clone();
+    let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
+    let started = opts.run_started;
+    let last_present = Mutex::new(started);
+    if let Ok(mut vi_guard) = vi_state.lock() {
+        vi_guard.set_frame_present_callback(Some(Arc::new(move |frame_num| {
+            if let Some(live) = &live_cb {
+                live.frames_presented.store(frame_num, Ordering::Relaxed);
+            }
+            if let Some(samples) = &samples_cb {
+                let now = Instant::now();
+                let frametime_ms = if let Ok(mut prev) = last_present.lock() {
+                    let dt = now.duration_since(*prev).as_secs_f64() * 1000.0;
+                    *prev = now;
+                    dt
+                } else {
+                    0.0
+                };
+                let (draws_3d, clears_3d) =
+                    diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
+                if let Ok(mut vec) = samples.lock() {
+                    vec.push(FrametimeSample {
+                        timestamp_s: now.duration_since(started).as_secs_f64(),
+                        frametime_ms,
+                        draws_3d,
+                        clears_3d,
+                    });
+                }
+            }
+        })));
+    }
+}
+
+fn finish_session_log_on_error(
+    session_log: &mut Option<SessionLogWriter>,
+    category: &str,
+    err_msg: &str,
+    verify_mismatches: u64,
+) {
+    if let Some(writer) = session_log.as_mut() {
+        let _ = writer.record_critical_error(category, err_msg);
+        // `HealthSummary::default()` keeps `benchmark_valid: false` and `exit_marker: None`,
+        // which `SessionLogWriter::finish` writes as `[Exit] status=unclean`.
+        let _ = writer.finish(&HealthSummary {
+            verify_mismatches,
+            ..HealthSummary::default()
+        });
+    }
+}
+
+struct RunArtifactSummary<'a> {
+    selection: viberden_policy::LogSelection,
+    frame_samples: &'a [FrametimeSample],
+    report: &'a RunReport,
+    gpu_exec_diag: &'a CliGpuExecDiagnostics,
     elapsed_s: f64,
+    build_benchmark_clean: bool,
+}
+
+fn finish_run_session_artifacts(
+    args: &RunArgs,
+    mut session_log: Option<SessionLogWriter>,
+    summary: &RunArtifactSummary<'_>,
 ) -> Result<(), String> {
-    let selection = resolve_log_selection(
-        args.log.stats.as_deref(),
-        args.log.stats_window,
-        viberden_policy::read_env_stats(),
-    )?;
-    if args.log.log_file.is_some() || args.log.frametimes_csv.is_some() {
-        let mut writer = SessionLogWriter::create(
-            selection,
-            args.log.log_file.as_deref(),
-            args.log.frametimes_csv.as_deref(),
-        )?;
-        writer.write_header(
-            &format_build_info_line(),
-            &resolved.policies.format_effective_log(),
-        )?;
-        for ev in &report.break_events {
+    if let Some(writer) = session_log.as_mut() {
+        for ev in &summary.report.break_events {
             writer.record_critical_error(
                 "svc_break",
                 &format!("reason=0x{:x} addr=0x{:x}", ev.reason, ev.address),
             )?;
         }
-        for (detail, &count) in &gpu_exec_diag.exec_errors {
-            for _ in 0..count {
-                writer.record_critical_error("gpu_exec", detail)?;
-            }
+        for (detail, &count) in &summary.gpu_exec_diag.exec_errors {
+            writer.record_critical_error_count("gpu_exec", detail, count)?;
         }
-        let health = compute_run_health_summary(report, gpu_exec_diag, selection);
+        let health = compute_run_health_summary(
+            summary.report,
+            summary.gpu_exec_diag,
+            summary.selection,
+            summary.build_benchmark_clean,
+        );
         if health.exit_marker != Some(ExitMarker::Clean) {
-            writer.record_critical_error("stop", &stop_reason_label(report.stop_reason))?;
+            writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
         }
-        let duration_ms = elapsed_s * 1000.0;
+        let duration_ms = summary.elapsed_s * 1000.0;
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,
             viberden_policy::StatsLevel::Basic,
             false,
             &format!(
                 "steps={} ticks={} elapsed_ms={duration_ms:.3}",
-                report.total_steps, report.total_ticks
+                summary.report.total_steps, summary.report.total_ticks
             ),
         )?;
         let _ = writer.emit_stats_line(
@@ -4363,79 +4475,128 @@ fn emit_run_session_artifacts(
             false,
             &format!(
                 "submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={}",
-                gpu_exec_diag.submits_ok,
-                gpu_exec_diag.clears_3d,
-                gpu_exec_diag.draws_3d,
-                gpu_exec_diag.blits_2d,
-                gpu_exec_diag.dma_ops
+                summary.gpu_exec_diag.submits_ok,
+                summary.gpu_exec_diag.clears_3d,
+                summary.gpu_exec_diag.draws_3d,
+                summary.gpu_exec_diag.blits_2d,
+                summary.gpu_exec_diag.dma_ops
             ),
         )?;
-        let _ = writer.record_frametime(FrametimeSample {
-            timestamp_s: elapsed_s,
-            frametime_ms: duration_ms,
-            draws_3d: gpu_exec_diag.draws_3d,
-            clears_3d: gpu_exec_diag.clears_3d,
-        })?;
+        // Record ONLY real presented frames (0 presented frames -> header-only CSV).
+        for &sample in summary.frame_samples {
+            let _ = writer.record_frametime(sample)?;
+        }
         writer.finish(&health)?;
     }
     if let Some(gaps_path) = args.log.service_gaps.as_deref() {
-        write_service_gaps_json(gaps_path, &report.service_gaps)?;
+        write_service_gaps_json(gaps_path, &summary.report.service_gaps)?;
     }
     Ok(())
 }
 
-fn run_guest_image(
+fn open_run_session_log(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
-    image: &GuestImage<'_>,
-    host_romfs: Option<&HostDirRomFsStorage>,
-    sd_fs: Box<dyn VirtualSdFs>,
-    sd_display: &str,
-    dram_bytes: u64,
-) -> Result<RunCommandOutput, String> {
-    let run_started = Instant::now();
-    let control_ctx = if let Some(pipe_path) = args.log.control_pipe.as_deref() {
-        let quit = Arc::new(AtomicBool::new(false));
-        let live = Arc::new(LiveControlMetrics::default());
-        let build_info = crate::replay::build_identity();
-        live.dirty.store(build_info.git_dirty, Ordering::Release);
-        live.benchmark_valid
-            .store(build_info.is_benchmark_clean(), Ordering::Release);
-        let ctrl_state = Arc::new(Mutex::new(ControlSessionState::new(
-            resolved.policies.format_effective_log(),
-            args.log.allow_read_mem,
-            Arc::clone(&quit),
-            Arc::clone(&live),
-        )));
-        let server = ControlServerHandle::spawn(pipe_path, ctrl_state, Arc::clone(&quit))?;
-        Some((server, live, quit))
-    } else {
-        None
+    selection: viberden_policy::LogSelection,
+    build_info: &viberden_build_info::BuildIdentity,
+    vk_validation: bool,
+) -> Result<Option<SessionLogWriter>, String> {
+    if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
+        return Ok(None);
+    }
+    let mut writer = SessionLogWriter::create(
+        selection,
+        args.log.log_file.as_deref(),
+        args.log.frametimes_csv.as_deref(),
+    )?;
+    writer.write_header(
+        &format_build_info_line(),
+        &resolved.policies.format_effective_log(),
+    )?;
+    writer.write_runtime_flags(
+        build_info.git_dirty,
+        build_info.is_benchmark_clean(),
+        vk_validation,
+    )?;
+    Ok(Some(writer))
+}
+
+struct ActiveControlServer {
+    server: ControlServerHandle,
+    live: Arc<LiveControlMetrics>,
+    quit: Arc<AtomicBool>,
+}
+
+fn spawn_run_control_server(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    selection: viberden_policy::LogSelection,
+    build_info: &viberden_build_info::BuildIdentity,
+    vk_validation: bool,
+) -> Result<Option<ActiveControlServer>, String> {
+    let Some(pipe_path) = args.log.control_pipe.as_deref() else {
+        return Ok(None);
     };
-    let control_ref = control_ctx.as_ref().map(|(_, live, quit)| (live, quit));
-    let (report, gpu_exec_diag, verify_ok) = match resolved.cpu {
-        CpuBackend::Interp => {
-            let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
-                execute_single_cpu_on_host_with_control(
-                    host,
-                    image,
-                    resolved.platform,
-                    resolved.dram_layout,
-                    &resolved.policies,
-                    args.argv.as_deref(),
-                    args.max_steps.get(),
-                    0,
-                    sd_fs,
-                    control_ref,
-                    |_facts| Ok(InterpA64::new()),
-                )
-            })?;
-            (report, gpu_diag, false)
-        }
+    let quit = Arc::new(AtomicBool::new(false));
+    let live = Arc::new(LiveControlMetrics::default());
+    live.dirty.store(build_info.git_dirty, Ordering::Release);
+    live.benchmark_valid.store(
+        build_info.is_benchmark_clean() && !vk_validation && selection.benchmark_valid(),
+        Ordering::Release,
+    );
+    let ctrl_state = Arc::new(Mutex::new(ControlSessionState::new(
+        resolved.policies.format_effective_log(),
+        args.log.allow_read_mem,
+        Arc::clone(&quit),
+        Arc::clone(&live),
+    )));
+    let server = ControlServerHandle::spawn(pipe_path, ctrl_state, Arc::clone(&quit))?;
+    Ok(Some(ActiveControlServer { server, live, quit }))
+}
+
+struct GuestBackendExecParams<'a> {
+    args: &'a RunArgs,
+    resolved: &'a ResolvedRunConfig,
+    image: &'a GuestImage<'a>,
+    sd_display: &'a str,
+    dram_bytes: u64,
+    runtime: SingleCpuRuntimeOptions<'a>,
+}
+
+fn execute_run_guest_backend(
+    params: GuestBackendExecParams<'_>,
+    sd_fs: Box<dyn VirtualSdFs>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, bool), (String, u64)> {
+    let GuestBackendExecParams {
+        args,
+        resolved,
+        image,
+        sd_display,
+        dram_bytes,
+        runtime,
+    } = params;
+    match resolved.cpu {
+        CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
+            execute_single_cpu_on_host_with_control(
+                host,
+                image,
+                resolved.platform,
+                resolved.dram_layout,
+                &resolved.policies,
+                args.argv.as_deref(),
+                args.max_steps.get(),
+                0,
+                sd_fs,
+                runtime,
+                |_facts| Ok(InterpA64::new()),
+            )
+        })
+        .map(|(r, g)| (r, g, false))
+        .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                let (report, gpu_diag) = run_with_single_host_fastmem(dram_bytes, |host| {
+                run_with_single_host_fastmem(dram_bytes, |host| {
                     let arena = host.fastmem_arena().cloned();
                     execute_single_cpu_on_host_with_control(
                         host,
@@ -4447,7 +4608,7 @@ fn run_guest_image(
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
-                        control_ref,
+                        runtime,
                         |facts| {
                             create_dynarmic_base_core_opt_fastmem(
                                 facts,
@@ -4456,20 +4617,26 @@ fn run_guest_image(
                             )
                         },
                     )
-                })?;
-                (report, gpu_diag, false)
+                })
+                .map(|(r, g)| (r, g, false))
+                .map_err(|e| (e, 0))
             }
             #[cfg(not(feature = "dynarmic"))]
             {
-                return Err(String::from(
-                    "`--cpu dynarmic` requires building `viberden-cli` with the `dynarmic` feature enabled",
-                ));
+                let _ = runtime;
+                Err((
+                    String::from(
+                        "`--cpu dynarmic` requires building `viberden-cli` with the `dynarmic` feature enabled",
+                    ),
+                    0,
+                ))
             }
         }
         CpuBackend::VerifyBase => {
+            let _ = runtime;
             #[cfg(feature = "dynarmic")]
             {
-                let (outcome, gpu_diag) = run_with_dual_hosts(dram_bytes, |host_a, host_b| {
+                match run_with_dual_hosts(dram_bytes, |host_a, host_b| {
                     execute_verify_dual_cpu_on_hosts(
                         host_a,
                         host_b,
@@ -4485,36 +4652,112 @@ fn run_guest_image(
                             Ok((InterpA64::new(), cand))
                         },
                     )
-                })?;
-                match outcome {
-                    VerifyOutcome::Matched(report) => (*report, gpu_diag, true),
-                    VerifyOutcome::Diverged(div) => {
-                        return Err(format_divergence_error(resolved, sd_display, &div));
+                }) {
+                    Ok((VerifyOutcome::Matched(report), gpu_diag)) => Ok((*report, gpu_diag, true)),
+                    Ok((VerifyOutcome::Diverged(div), _)) => {
+                        Err((format_divergence_error(resolved, sd_display, &div), 1))
                     }
+                    Err(e) => Err((e, 0)),
                 }
             }
             #[cfg(not(feature = "dynarmic"))]
             {
-                return Err(String::from(
-                    "`--cpu verify-base` requires building `viberden-cli` with the `dynarmic` feature enabled",
-                ));
+                let _ = sd_display;
+                Err((
+                    String::from(
+                        "`--cpu verify-base` requires building `viberden-cli` with the `dynarmic` feature enabled",
+                    ),
+                    0,
+                ))
             }
         }
-    };
+    }
+}
 
-    if let Some((mut server, _live, _quit)) = control_ctx {
-        server.shutdown();
-        if let Some(err) = server.last_error() {
-            return Err(format!("control server error: {err}"));
+fn run_guest_image(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    image: &GuestImage<'_>,
+    host_romfs: Option<&HostDirRomFsStorage>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    sd_display: &str,
+    dram_bytes: u64,
+) -> Result<RunCommandOutput, String> {
+    let run_started = Instant::now();
+    // Resolve and validate `--stats` / `--stats-window` / `VIBERDEN_STATS` BEFORE booting guest.
+    let selection = resolve_log_selection(
+        args.log.stats.as_deref(),
+        args.log.stats_window,
+        viberden_policy::read_env_stats(),
+    )?;
+    let vk_validation = cfg!(debug_assertions)
+        || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
+    let build_info = crate::replay::build_identity();
+    let mut session_log =
+        open_run_session_log(args, resolved, selection, build_info, vk_validation)?;
+    let control_ctx =
+        match spawn_run_control_server(args, resolved, selection, build_info, vk_validation) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                finish_session_log_on_error(&mut session_log, "control_server", &err, 0);
+                return Err(err);
+            }
+        };
+    let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
+    let frame_samples = args
+        .log
+        .frametimes_csv
+        .is_some()
+        .then(|| Arc::new(Mutex::new(Vec::<FrametimeSample>::new())));
+
+    let exec_result = execute_run_guest_backend(
+        GuestBackendExecParams {
+            args,
+            resolved,
+            image,
+            sd_display,
+            dram_bytes,
+            runtime: SingleCpuRuntimeOptions {
+                vk_validation,
+                failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
+                control: control_ref,
+                frame_samples: frame_samples.clone(),
+                run_started,
+            },
+        },
+        sd_fs,
+    );
+
+    if let Some(mut ctrl) = control_ctx {
+        ctrl.server.shutdown();
+        if let Some(err) = ctrl.server.last_error() {
+            let msg = format!("control server error: {err}");
+            finish_session_log_on_error(&mut session_log, "control_server", &msg, 0);
+            return Err(msg);
         }
     }
+    let (report, gpu_exec_diag, verify_ok) = match exec_result {
+        Ok(ok) => ok,
+        Err((err, verify_mismatches)) => {
+            finish_session_log_on_error(&mut session_log, "run_error", &err, verify_mismatches);
+            return Err(err);
+        }
+    };
+    let captured_frames = frame_samples
+        .and_then(|s| s.lock().ok().map(|v| v.clone()))
+        .unwrap_or_default();
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
-    emit_run_session_artifacts(
+    finish_run_session_artifacts(
         args,
-        resolved,
-        &report,
-        &gpu_exec_diag,
-        run_started.elapsed().as_secs_f64(),
+        session_log,
+        &RunArtifactSummary {
+            selection,
+            frame_samples: &captured_frames,
+            report: &report,
+            gpu_exec_diag: &gpu_exec_diag,
+            elapsed_s: run_started.elapsed().as_secs_f64(),
+            build_benchmark_clean: build_info.is_benchmark_clean(),
+        },
     )?;
     let exit_code = stop_reason_exit_code(report.stop_reason);
     let text = if args.json {
@@ -11350,24 +11593,79 @@ mod tests {
         assert!(log_text.contains("VibeRden build="));
         assert!(log_text.contains("[Policy] effective:"));
         assert!(log_text.contains("[Log] selection:"));
+        assert!(log_text.contains("[Log] flags: dirty="));
+        assert!(log_text.contains(&format!("vk_validation={}", cfg!(debug_assertions))));
         assert!(log_text.contains("[Stats][perf]"));
         assert!(log_text.contains("[Stats][gpu]"));
         assert!(!log_text.contains("[Error][stop]"));
         assert!(log_text.contains("[Health] svc_breaks=0 "));
-        assert!(log_text.contains("benchmark_valid=true"));
+        assert!(log_text.contains("benchmark_valid=false"));
         assert!(log_text.contains("[Exit] status=clean"));
 
+        // 0 presented frames -> header-only CSV (zero synthetic rows!).
         let csv_text = fs::read_to_string(&csv_path).unwrap();
         let csv_lines: Vec<&str> = csv_text.lines().collect();
-        assert_eq!(csv_lines.len(), 2);
+        assert_eq!(csv_lines.len(), 1);
         assert_eq!(csv_lines[0], "timestamp_s,frametime_ms,draws_3d,clears_3d");
 
         let gaps_text = fs::read_to_string(&gaps_path).unwrap();
         assert!(gaps_text.contains("\"overflow\":0"));
         assert!(gaps_text.contains("\"entries\":[]"));
 
-        // Direct checks on `emit_run_session_artifacts` (log-only, csv-only with exact elapsed_ms,
-        // unclean stop) and all 5 `compute_run_health_summary` benchmark_valid gates.
+        // Invalid `--stats` fails pre-boot BEFORE executing the guest.
+        let bad_stats_err = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(tmp.0.join("diag.nro")),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(100).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    stats: Some(String::from("totally_bogus_spec")),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(bad_stats_err.contains("invalid `--stats`"));
+
+        // Early boot/run error still flushes critical error + [Health] + [Exit] into `--log-file`.
+        let bad_nro = tmp.0.join("corrupt.nro");
+        let early_log = tmp.0.join("early_err.log");
+        fs::write(&bad_nro, [0x00_u8; 32]).unwrap();
+        assert!(
+            run_nro(
+                &RunArgs {
+                    target: RunTarget::Nro(bad_nro),
+                    cpu: Some(CpuBackend::Interp),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: false,
+                    log: RunLogArgs {
+                        log_file: Some(early_log.clone()),
+                        ..RunLogArgs::default()
+                    },
+                },
+                Ok(None),
+            )
+            .is_err()
+        );
+        let early_txt = fs::read_to_string(&early_log).unwrap();
+        assert!(early_txt.contains("[Error][run_error]"));
+        assert!(early_txt.contains("benchmark_valid=false"));
+        assert!(early_txt.contains("[Exit] status=unclean"));
+    }
+
+    #[test]
+    fn session_log_health_summary_and_artifact_error_paths() {
+        let tmp = RunTempDir::new("session_log_health");
+        // Direct checks on `finish_run_session_artifacts` and all `compute_run_health_summary`
+        // `benchmark_valid` gates (`build_benchmark_clean`, `vk_validation`, `selection`, errors).
         let clean_report = viberden_hos::runner::RunReport {
             stop_reason: StopReason::ProcessExited,
             total_steps: 10,
@@ -11379,9 +11677,19 @@ mod tests {
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
+        let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
         let ok_sel = viberden_policy::LogSelection::off();
         assert!(
-            super::compute_run_health_summary(&clean_report, &clean_diag, ok_sel).benchmark_valid
+            super::compute_run_health_summary(&clean_report, &clean_diag, ok_sel, true)
+                .benchmark_valid
+        );
+        assert!(
+            !super::compute_run_health_summary(&clean_report, &clean_diag, ok_sel, false)
+                .benchmark_valid
+        );
+        assert!(
+            !super::compute_run_health_summary(&clean_report, &vk_val_diag, ok_sel, true)
+                .benchmark_valid
         );
 
         let mut break_rep = clean_report.clone();
@@ -11392,7 +11700,8 @@ mod tests {
             payload_u32: None,
         });
         assert!(
-            !super::compute_run_health_summary(&break_rep, &clean_diag, ok_sel).benchmark_valid
+            !super::compute_run_health_summary(&break_rep, &clean_diag, ok_sel, true)
+                .benchmark_valid
         );
 
         let mut fault_rep = clean_report.clone();
@@ -11406,30 +11715,33 @@ mod tests {
             },
         };
         assert!(
-            !super::compute_run_health_summary(&fault_rep, &clean_diag, ok_sel).benchmark_valid
+            !super::compute_run_health_summary(&fault_rep, &clean_diag, ok_sel, true)
+                .benchmark_valid
         );
 
         let mut err_diag = clean_diag.clone();
         err_diag.record_err(String::from("vk_fail"));
         assert!(
-            !super::compute_run_health_summary(&clean_report, &err_diag, ok_sel).benchmark_valid
+            !super::compute_run_health_summary(&clean_report, &err_diag, ok_sel, true)
+                .benchmark_valid
         );
 
         let mut overflow_diag = clean_diag.clone();
         overflow_diag.exec_errors_overflow = 2;
         let overflow_health =
-            super::compute_run_health_summary(&clean_report, &overflow_diag, ok_sel);
+            super::compute_run_health_summary(&clean_report, &overflow_diag, ok_sel, true);
         assert_eq!(overflow_health.gpu_device_errors, 2);
         assert!(!overflow_health.benchmark_valid);
 
         let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
         assert!(
-            !super::compute_run_health_summary(&clean_report, &clean_diag, full_sel)
+            !super::compute_run_health_summary(&clean_report, &clean_diag, full_sel, true)
                 .benchmark_valid
         );
 
         let log_only = tmp.0.join("log_only.log");
         let csv_only = tmp.0.join("csv_only.csv");
+        let base_sel = viberden_policy::parse_stats_spec("basic").unwrap();
         let base_args = RunArgs {
             target: RunTarget::Nro(PathBuf::from("x.nro")),
             cpu: Some(CpuBackend::Interp),
@@ -11440,41 +11752,233 @@ mod tests {
             json: false,
             log: RunLogArgs {
                 stats: Some(String::from("basic")),
-                stats_window: None,
                 log_file: Some(log_only.clone()),
-                frametimes_csv: None,
-                service_gaps: None,
-                dump_failed_shaders: None,
                 ..RunLogArgs::default()
             },
         };
-        let resolved = resolve_run_config(&base_args, Ok(None)).unwrap();
-        super::emit_run_session_artifacts(&base_args, &resolved, &fault_rep, &clean_diag, 1.5)
+        let mut lo_writer =
+            crate::session_log::SessionLogWriter::create(base_sel, Some(&log_only), None).unwrap();
+        lo_writer
+            .write_header("VibeRden build=t", "[Policy] effective: d")
             .unwrap();
+        super::finish_run_session_artifacts(
+            &base_args,
+            Some(lo_writer),
+            &super::RunArtifactSummary {
+                selection: base_sel,
+                frame_samples: &[],
+                report: &fault_rep,
+                gpu_exec_diag: &clean_diag,
+                elapsed_s: 1.5,
+                build_benchmark_clean: true,
+            },
+        )
+        .unwrap();
         let lo_txt = fs::read_to_string(&log_only).unwrap();
         assert!(lo_txt.contains("[Error][stop]"));
         assert!(lo_txt.contains("elapsed_ms=1500.000"));
         assert!(lo_txt.contains("[Exit] status=unclean"));
 
-        let csv_args = RunArgs {
-            log: RunLogArgs {
-                stats: Some(String::from("basic")),
-                stats_window: None,
-                log_file: None,
-                frametimes_csv: Some(csv_only.clone()),
-                service_gaps: None,
-                dump_failed_shaders: None,
-                ..RunLogArgs::default()
+        let csv_writer =
+            crate::session_log::SessionLogWriter::create(base_sel, None, Some(&csv_only)).unwrap();
+        super::finish_run_session_artifacts(
+            &base_args,
+            Some(csv_writer),
+            &super::RunArtifactSummary {
+                selection: base_sel,
+                frame_samples: &[crate::session_log::FrametimeSample {
+                    timestamp_s: 0.5,
+                    frametime_ms: 16.5,
+                    draws_3d: 2,
+                    clears_3d: 1,
+                }],
+                report: &clean_report,
+                gpu_exec_diag: &clean_diag,
+                elapsed_s: 1.5,
+                build_benchmark_clean: true,
             },
-            ..base_args
-        };
-        super::emit_run_session_artifacts(&csv_args, &resolved, &clean_report, &clean_diag, 1.5)
-            .unwrap();
+        )
+        .unwrap();
         assert!(
             fs::read_to_string(&csv_only)
                 .unwrap()
-                .contains("1.500000,1500.000,0,0")
+                .contains("0.500000,16.500,2,1")
         );
+
+        // Verify `finish_session_log_on_error` preserves non-zero `verify_mismatches`.
+        let div_log = tmp.0.join("div.log");
+        let mut div_writer = Some(
+            crate::session_log::SessionLogWriter::create(ok_sel, Some(&div_log), None).unwrap(),
+        );
+        super::finish_session_log_on_error(&mut div_writer, "verify", "diverged", 2);
+        let div_txt = fs::read_to_string(&div_log).unwrap();
+        assert!(div_txt.contains("verify_mismatches=2 benchmark_valid=false"));
+        assert!(div_txt.contains("[Exit] status=unclean"));
+    }
+
+    #[test]
+    fn session_log_control_server_gates_and_vi_present_hook() {
+        let tmp = RunTempDir::new("session_log_ctrl_vi");
+        let ok_sel = viberden_policy::LogSelection::off();
+        let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
+        let base_ctrl_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("x.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(10).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs::default(),
+        };
+        let resolved_ctrl = resolve_run_config(&base_ctrl_args, Ok(None)).unwrap();
+        let clean_build = viberden_build_info::BuildIdentity {
+            git_sha: "0123456789abcdef",
+            git_dirty: false,
+            rustc_version: "rustc 1.100.0",
+            profile: "release",
+            opt_level: "3",
+            debug_assertions: false,
+            binary_build_confirmed: true,
+            observed_rustc_argv: None,
+            ..*crate::replay::build_identity()
+        };
+        let dirty_build = viberden_build_info::BuildIdentity {
+            git_dirty: true,
+            ..clean_build
+        };
+        for (idx, (build, vk_val, sel, expected_valid)) in [
+            (&clean_build, false, ok_sel, true),
+            (&dirty_build, false, ok_sel, false),
+            (&clean_build, true, ok_sel, false),
+            (&clean_build, false, full_sel, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pipe = if cfg!(windows) {
+                PathBuf::from(format!(
+                    r"\\.\pipe\viberden-ctrl-gate-{}-{idx}",
+                    std::process::id()
+                ))
+            } else {
+                tmp.0.join(format!("ctrl_gate_{idx}.sock"))
+            };
+            let ctrl_args = RunArgs {
+                target: RunTarget::Nro(PathBuf::from("x.nro")),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(10).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    control_pipe: Some(pipe),
+                    ..RunLogArgs::default()
+                },
+            };
+            let mut active =
+                super::spawn_run_control_server(&ctrl_args, &resolved_ctrl, sel, build, vk_val)
+                    .unwrap()
+                    .expect("active control server");
+            assert_eq!(
+                active.live.benchmark_valid.load(Ordering::Acquire),
+                expected_valid
+            );
+            active.server.shutdown();
+        }
+    }
+
+    #[test]
+    fn session_log_vi_present_hook() {
+        // Verify `install_vi_present_hook` works with frame_samples-only (exact ms range) AND control-only.
+        let vi = std::sync::Arc::new(std::sync::Mutex::new(
+            viberden_hos::services::vi::ViState::new(),
+        ));
+        let gpu_diag_arc = std::sync::Arc::new(std::sync::Mutex::new(
+            super::CliGpuExecDiagnostics::new(false),
+        ));
+        let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(5))
+            .unwrap_or_else(std::time::Instant::now);
+        super::install_vi_present_hook(
+            &vi,
+            &gpu_diag_arc,
+            &super::SingleCpuRuntimeOptions {
+                vk_validation: false,
+                failed_shader_dump_dir: None,
+                control: None,
+                frame_samples: Some(std::sync::Arc::clone(&samples)),
+                run_started: started,
+            },
+        );
+        let binder_id = {
+            let mut g = vi.lock().unwrap();
+            let d = g.open_display("Default").unwrap();
+            g.create_stray_layer(d).unwrap().1
+        };
+        let make_binder_parcel = |body: &[u8]| -> Vec<u8> {
+            let token = "android.gui.IGraphicBufferProducer";
+            let mut p = viberden_hos::services::vi::OutputParcel::new();
+            p.write_u32(0x100);
+            p.write_u32(u32::try_from(token.len()).unwrap());
+            let mut utf16 = Vec::with_capacity((token.len() + 1) * 2);
+            for ch in token.encode_utf16() {
+                utf16.extend_from_slice(&ch.to_le_bytes());
+            }
+            utf16.extend_from_slice(&0_u16.to_le_bytes());
+            p.write_bytes_aligned(&utf16);
+            p.write_bytes_aligned(body);
+            p.serialize()
+        };
+        let queue_one_frame =
+            |vi: &std::sync::Arc<std::sync::Mutex<viberden_hos::services::vi::ViState>>| {
+                let mut g = vi.lock().unwrap();
+                let mut dq_in = Vec::new();
+                dq_in.extend_from_slice(&0_u32.to_le_bytes());
+                dq_in.extend_from_slice(&1280_u32.to_le_bytes());
+                dq_in.extend_from_slice(&720_u32.to_le_bytes());
+                dq_in.extend_from_slice(&1_u32.to_le_bytes());
+                dq_in.extend_from_slice(&0_u32.to_le_bytes());
+                let (dq_reply, _) = g
+                    .transact_binder(binder_id, 3, &make_binder_parcel(&dq_in))
+                    .unwrap();
+                let slot = i32::from_le_bytes(dq_reply[16..20].try_into().unwrap());
+                let _ = g.transact_binder(binder_id, 1, &make_binder_parcel(&slot.to_le_bytes()));
+                let q_sz = viberden_hos::services::vi::QUEUE_BUFFER_INPUT_SIZE;
+                let mut qb = Vec::new();
+                qb.extend_from_slice(&slot.to_le_bytes());
+                qb.extend_from_slice(&u32::try_from(q_sz).unwrap().to_le_bytes());
+                qb.extend_from_slice(&0_u32.to_le_bytes());
+                qb.extend_from_slice(&vec![0u8; q_sz]);
+                let _ = g.transact_binder(binder_id, 7, &make_binder_parcel(&qb));
+            };
+        queue_one_frame(&vi);
+        {
+            let s = samples.lock().unwrap();
+            assert_eq!(s.len(), 1);
+            assert!(
+                s[0].frametime_ms >= 1.0 && s[0].frametime_ms < 500.0,
+                "unexpected frametime_ms={}",
+                s[0].frametime_ms
+            );
+        }
+        let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
+        let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        super::install_vi_present_hook(
+            &vi,
+            &gpu_diag_arc,
+            &super::SingleCpuRuntimeOptions {
+                vk_validation: false,
+                failed_shader_dump_dir: None,
+                control: Some((&live, &quit)),
+                frame_samples: None,
+                run_started: started,
+            },
+        );
+        queue_one_frame(&vi);
+        assert_eq!(live.frames_presented.load(Ordering::Relaxed), 2);
     }
 
     #[test]

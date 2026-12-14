@@ -382,11 +382,9 @@ impl CliRunner {
         );
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
-        if settings.memory_layout != MemoryLayoutMode::Auto {
-            cmd.env(
-                ENV_POLICY_VAR,
-                format!("memory_layout={}", settings.memory_layout.as_str()),
-            );
+        let env_vars = build_cli_env_vars(settings);
+        for (k, v) in &env_vars {
+            cmd.env(k, v);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -399,6 +397,9 @@ impl CliRunner {
             cli_bin.display(),
             args_display.join(" ")
         ));
+        if let Some(stats_spec) = settings.format_viberden_stats_env() {
+            self.push_line(format!("[VibeRden] VIBERDEN_STATS={stats_spec}"));
+        }
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -609,6 +610,28 @@ fn ensure_default_sd_dir(settings: &GuiSettings) -> Option<PathBuf> {
     let sdmc = exe.parent()?.join("sdmc");
     let _ = fs::create_dir_all(&sdmc);
     Some(sdmc)
+}
+
+/// Builds environment variables passed to `viberden-cli` from the active [`GuiSettings`].
+#[must_use]
+pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, String)> {
+    let mut vars = Vec::new();
+    if settings.memory_layout != MemoryLayoutMode::Auto {
+        vars.push((
+            ENV_POLICY_VAR,
+            format!("memory_layout={}", settings.memory_layout.as_str()),
+        ));
+    }
+    if let Some(stats) = settings.format_viberden_stats_env() {
+        vars.push(("VIBERDEN_STATS", stats));
+    }
+    if settings.debug_server_enabled {
+        vars.push(("VIBERDEN_DEBUG_PIPE", settings.debug_server_pipe.clone()));
+    }
+    if let Some(ref keys_path) = settings.prod_keys_path {
+        vars.push(("VIBERDEN_PROD_KEYS", keys_path.clone()));
+    }
+    vars
 }
 
 /// Builds the `viberden-cli run ...` argument list for `.nro`, `ExeFS`, or game-root folders.
@@ -884,5 +907,23 @@ mod tests {
             ControllerInputState::decode_vrin(&encoded[..VRIN_PACKET_SIZE - 1]),
             None
         );
+    }
+
+    #[test]
+    fn build_cli_env_vars_emits_stats_debug_pipe_and_prod_keys_path() {
+        let mut settings = GuiSettings::default();
+        assert_eq!(build_cli_env_vars(&settings), Vec::<(&str, String)>::new());
+
+        settings.log_level = viberden_theme::GuiLogLevel::Medium;
+        settings.set_log_group(viberden_theme::LOG_GROUP_SHADERS, true);
+        settings.debug_server_enabled = true;
+        settings.prod_keys_path = Some(String::from(r"E:\keys\prod.keys"));
+        let vars = build_cli_env_vars(&settings);
+        assert!(vars.contains(&("VIBERDEN_STATS", String::from("medium,window=4s,+shaders"))));
+        assert!(vars.contains(&(
+            "VIBERDEN_DEBUG_PIPE",
+            String::from(r"\\.\pipe\viberden-debug")
+        )));
+        assert!(vars.contains(&("VIBERDEN_PROD_KEYS", String::from(r"E:\keys\prod.keys"))));
     }
 }

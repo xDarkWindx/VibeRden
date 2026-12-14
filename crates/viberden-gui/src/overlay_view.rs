@@ -15,6 +15,7 @@ pub(crate) fn show_floating_overlay(
     elapsed_secs: f32,
     is_running: bool,
     telemetry: &LiveTelemetry,
+    log_badge: Option<&str>,
 ) {
     let margin = f32::from(resolved.margin);
     let (align, offset) = match resolved.anchor {
@@ -40,12 +41,17 @@ pub(crate) fn show_floating_overlay(
                 elapsed_secs,
                 is_running,
                 telemetry,
+                log_badge,
                 false,
             );
         });
 }
 
 /// Renders the performance overlay card (used both embedded in `EmuAmp` and floating).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overlay panel takes resolved style, font cache, live telemetry, and optional log badge"
+)]
 pub(crate) fn paint_overlay_panel(
     ui: &mut egui::Ui,
     resolved: &ResolvedOverlay,
@@ -53,6 +59,7 @@ pub(crate) fn paint_overlay_panel(
     elapsed_secs: f32,
     is_running: bool,
     telemetry: &LiveTelemetry,
+    log_badge: Option<&str>,
     embedded: bool,
 ) {
     let st = &resolved.style;
@@ -168,6 +175,17 @@ pub(crate) fn paint_overlay_panel(
                     paint_sparkline(ui, graph_bg, fps_col, telemetry, is_running, embedded);
                 }
             }
+        }
+        if let Some(badge) = log_badge {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(badge)
+                    .font(assets.font_id(
+                        resolved.font.as_deref().or(Some("Monospace")),
+                        (font_size - 1.0).max(9.5),
+                    ))
+                    .color(st.warn.map_or(Color32::from_rgb(245, 200, 80), to_color32)),
+            );
         }
     });
 

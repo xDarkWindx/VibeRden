@@ -36,6 +36,9 @@ pub use resolve::{
     ResolvedLibrary, ResolvedOverlay, ResolvedUi, resolve_library, resolve_overlay, resolve_ui,
 };
 pub use settings::{
-    GuiCpuBackend, GuiSettings, LibraryViewMode, MAX_SETTINGS_BYTES, SettingsError,
+    DEFAULT_DEBUG_SERVER_PIPE, DEFAULT_LOG_WINDOW_SECS, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS,
+    DIAG_GUEST_DEBUG, DIAG_VERIFY, GuiCpuBackend, GuiLogLevel, GuiSettings, LOG_GROUP_CPU,
+    LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS,
+    LibraryViewMode, MAX_LOG_WINDOW_SECS, MAX_SETTINGS_BYTES, MIN_LOG_WINDOW_SECS, SettingsError,
     is_memory_layout_compatible,
 };

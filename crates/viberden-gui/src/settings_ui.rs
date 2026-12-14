@@ -1,11 +1,28 @@
 //! Zero-bloat Portuguese Settings window exposing ONLY real working VibeRden options.
 
-use eframe::egui;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use eframe::egui::{self, Color32, RichText};
 use viberden_policy::MemoryLayoutMode;
 use viberden_theme::{
-    GuiCpuBackend, GuiSettings, LibraryViewMode, ThemeCatalog, is_memory_layout_compatible,
+    DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
+    DIAG_VERIFY, GuiCpuBackend, GuiLogLevel, GuiSettings, LOG_GROUP_CPU, LOG_GROUP_FS,
+    LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode,
+    MAX_LOG_WINDOW_SECS, MIN_LOG_WINDOW_SECS, ThemeCatalog, is_memory_layout_compatible,
 };
 use viberden_types::Platform;
+
+/// Active tab inside the Settings window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Appearance,
+    Library,
+    Emulation,
+    LogsAndDiagnostics,
+}
 
 /// Actions returned by the Settings drawer to be executed by the app owner.
 #[derive(Debug, Default)]
@@ -22,6 +39,7 @@ pub(crate) struct SettingsActions {
 pub(crate) fn show_settings_window(
     ctx: &egui::Context,
     open: &mut bool,
+    tab: &mut SettingsTab,
     settings: &mut GuiSettings,
     catalog: &ThemeCatalog,
     diagnostics: &[String],
@@ -34,32 +52,36 @@ pub(crate) fn show_settings_window(
     egui::Window::new("⚙ Ajustes do VibeRden")
         .open(open)
         .resizable(true)
-        .default_width(520.0)
+        .default_width(560.0)
+        .default_height(460.0)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Aparência e Temas");
-                ui.add_space(4.0);
-                render_appearance_section(ui, settings, catalog, &mut actions);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Biblioteca de Jogos");
-                ui.add_space(4.0);
-                render_library_section(ui, settings, &mut actions);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Emulação (Opções Reais do VibeRden)");
-                ui.add_space(4.0);
-                render_emulation_section(ui, settings, &mut actions);
-
-                if !diagnostics.is_empty() {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.heading("Diagnósticos");
-                    for msg in diagnostics {
-                        ui.small(msg);
-                    }
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(tab, SettingsTab::Appearance, "Aparência");
+                ui.selectable_value(tab, SettingsTab::Library, "Biblioteca");
+                ui.selectable_value(tab, SettingsTab::Emulation, "Emulação");
+                ui.selectable_value(tab, SettingsTab::LogsAndDiagnostics, "Logs & Diagnósticos");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match *tab {
+                SettingsTab::Appearance => {
+                    ui.heading("Aparência e Temas");
+                    ui.add_space(4.0);
+                    render_appearance_section(ui, settings, catalog, &mut actions);
+                }
+                SettingsTab::Library => {
+                    ui.heading("Biblioteca de Jogos");
+                    ui.add_space(4.0);
+                    render_library_section(ui, settings, &mut actions);
+                }
+                SettingsTab::Emulation => {
+                    ui.heading("Emulação, Chaves e Debug Server");
+                    ui.add_space(4.0);
+                    render_emulation_section(ui, settings, &mut actions);
+                }
+                SettingsTab::LogsAndDiagnostics => {
+                    ui.heading("Logs & Diagnósticos");
+                    ui.add_space(4.0);
+                    render_logs_diagnostics_section(ui, settings, diagnostics, &mut actions);
                 }
             });
         });
@@ -367,18 +389,246 @@ fn render_emulation_section(
             });
             ui.end_row();
 
-            ui.label("Validação Vulkan:");
-            if ui
-                .checkbox(
-                    &mut settings.vulkan_validation,
-                    "Ativar Vulkan Validation Layers (depuração)",
-                )
-                .changed()
-            {
-                actions.save_settings = true;
-            }
+            ui.label("Arquivo prod.keys:");
+            ui.horizontal(|ui| {
+                if let Some(ref path) = settings.prod_keys_path {
+                    ui.label(
+                        RichText::new("Configurado")
+                            .strong()
+                            .color(Color32::from_rgb(90, 220, 120)),
+                    );
+                    ui.small(path);
+                } else {
+                    ui.label("(não configurado)");
+                }
+                if ui.button("Escolher...").clicked()
+                    && let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Switch Keys (prod.keys)", &["keys"])
+                        .pick_file()
+                {
+                    settings.prod_keys_path = Some(file.to_string_lossy().into_owned());
+                    actions.save_settings = true;
+                }
+                if settings.prod_keys_path.is_some() && ui.small_button("Limpar").clicked() {
+                    settings.prod_keys_path = None;
+                    actions.save_settings = true;
+                }
+            });
+            ui.end_row();
+
+            ui.label("Debug Server:");
+            ui.vertical(|ui| {
+                if ui
+                    .checkbox(&mut settings.debug_server_enabled, "Ativar Debug Server")
+                    .changed()
+                {
+                    actions.save_settings = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.small("Pipe local:");
+                    if ui
+                        .add_enabled(
+                            settings.debug_server_enabled,
+                            egui::TextEdit::singleline(&mut settings.debug_server_pipe)
+                                .desired_width(240.0),
+                        )
+                        .changed()
+                    {
+                        if settings.debug_server_pipe.trim().is_empty() {
+                            settings.debug_server_pipe = String::from(DEFAULT_DEBUG_SERVER_PIPE);
+                        }
+                        actions.save_settings = true;
+                    }
+                });
+            });
             ui.end_row();
         });
+}
+
+fn render_logs_diagnostics_section(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    diagnostics: &[String],
+    actions: &mut SettingsActions,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Nível de Log:");
+        egui::ComboBox::from_id_salt("cfg_log_level")
+            .selected_text(log_level_label(settings.log_level))
+            .show_ui(ui, |ui| {
+                for level in [
+                    GuiLogLevel::Off,
+                    GuiLogLevel::Basic,
+                    GuiLogLevel::Medium,
+                    GuiLogLevel::Full,
+                ] {
+                    if ui
+                        .selectable_value(&mut settings.log_level, level, log_level_label(level))
+                        .changed()
+                    {
+                        actions.save_settings = true;
+                    }
+                }
+            });
+        if settings.log_level == GuiLogLevel::Full {
+            paint_benchmark_warning_badge(ui);
+        }
+    });
+    ui.small("Erros críticos sempre são gravados, mesmo no Desligado.");
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        ui.label("Janela de agregação:");
+        let mut win = settings.log_window_secs;
+        if ui
+            .add(
+                egui::Slider::new(&mut win, MIN_LOG_WINDOW_SECS..=MAX_LOG_WINDOW_SECS).suffix(" s"),
+            )
+            .changed()
+        {
+            settings.log_window_secs = win;
+            actions.save_settings = true;
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Grupos independentes:").strong());
+    egui::Grid::new("cfg_log_groups_grid")
+        .num_columns(3)
+        .spacing([18.0, 4.0])
+        .show(ui, |ui| {
+            log_group_checkbox(ui, settings, LOG_GROUP_GPU, "GPU", actions);
+            log_group_checkbox(ui, settings, LOG_GROUP_SHADERS, "Shaders", actions);
+            log_group_checkbox(ui, settings, LOG_GROUP_MEMORY, "Memória", actions);
+            ui.end_row();
+            log_group_checkbox(ui, settings, LOG_GROUP_HOS, "HOS/IPC", actions);
+            log_group_checkbox(ui, settings, LOG_GROUP_FS, "FS", actions);
+            log_group_checkbox(ui, settings, LOG_GROUP_CPU, "CPU", actions);
+            ui.end_row();
+        });
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("Diagnósticos separados:").strong());
+    diag_checkbox(
+        ui,
+        settings,
+        DIAG_GUEST_DEBUG,
+        "Guest Debug",
+        false,
+        actions,
+    );
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut settings.vulkan_validation, "Validation Layers")
+            .changed()
+        {
+            actions.save_settings = true;
+        }
+        paint_benchmark_warning_badge(ui);
+    });
+    diag_checkbox(
+        ui,
+        settings,
+        DIAG_GPU_TIMESTAMPS,
+        "GPU Timestamps",
+        true,
+        actions,
+    );
+    diag_checkbox(
+        ui,
+        settings,
+        DIAG_FLUSH_PER_LINE,
+        "Flush por linha",
+        false,
+        actions,
+    );
+    diag_checkbox(ui, settings, DIAG_VERIFY, "Verify", true, actions);
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Abrir pasta de logs").clicked() {
+            open_logs_folder();
+        }
+        if let Some(spec) = settings.format_viberden_stats_env() {
+            ui.small(format!("VIBERDEN_STATS={spec}"));
+        }
+    });
+
+    if !diagnostics.is_empty() {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("Diagnósticos de inicialização:").strong());
+        for msg in diagnostics {
+            ui.small(msg);
+        }
+    }
+}
+
+fn log_group_checkbox(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    flag: u8,
+    label: &str,
+    actions: &mut SettingsActions,
+) {
+    let mut checked = settings.has_log_group(flag);
+    if ui.checkbox(&mut checked, label).changed() {
+        settings.set_log_group(flag, checked);
+        actions.save_settings = true;
+    }
+}
+
+fn diag_checkbox(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    flag: u8,
+    label: &str,
+    invalidates_bench: bool,
+    actions: &mut SettingsActions,
+) {
+    ui.horizontal(|ui| {
+        let mut checked = settings.has_diag(flag);
+        if ui.checkbox(&mut checked, label).changed() {
+            settings.set_diag(flag, checked);
+            actions.save_settings = true;
+        }
+        if invalidates_bench {
+            paint_benchmark_warning_badge(ui);
+        }
+    });
+}
+
+fn paint_benchmark_warning_badge(ui: &mut egui::Ui) {
+    ui.label(
+        RichText::new("⚠ Invalida benchmark")
+            .small()
+            .color(Color32::from_rgb(245, 190, 70)),
+    );
+}
+
+fn log_level_label(level: GuiLogLevel) -> &'static str {
+    match level {
+        GuiLogLevel::Off => "Desligado (off)",
+        GuiLogLevel::Basic => "Nível 1 — Básico (basic)",
+        GuiLogLevel::Medium => "Nível 2 — Médio (medium)",
+        GuiLogLevel::Full => "Nível 3 — Completo (full)",
+    }
+}
+
+fn open_logs_folder() {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("logs")))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("xdg-open").arg(&dir).spawn();
+    }
 }
 
 /// Synchronizes library/overlay theme and default palette when switching UI theme.

@@ -160,6 +160,7 @@ pub(crate) fn show_emuamp_view(
                     .inner_margin(Margin::same(2)),
             )
             .show(ctx, |ui| {
+                let log_badge = settings.active_log_badge();
                 render_top_strip(
                     ui,
                     pkg,
@@ -169,6 +170,7 @@ pub(crate) fn show_emuamp_view(
                     panel_state,
                     runner,
                     telemetry,
+                    log_badge.as_deref(),
                     &mut actions,
                 );
             });
@@ -218,6 +220,7 @@ fn render_top_strip(
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    log_badge: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
     let both_open = panel_state.controls != PanelVisibility::Closed
@@ -252,6 +255,7 @@ fn render_top_strip(
             panel_state,
             runner,
             telemetry,
+            log_badge,
         );
     } else if panel_state.controls != PanelVisibility::Closed {
         render_controls_panel(ui, avail, pkg, ui_res, assets, panel_state, runner, actions);
@@ -266,6 +270,7 @@ fn render_top_strip(
             panel_state,
             runner,
             telemetry,
+            log_badge,
         );
     }
 }
@@ -388,6 +393,7 @@ fn render_monitor_panel(
     panel_state: &mut EmuAmpPanelState,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
+    log_badge: Option<&str>,
 ) {
     let Some(node) = ui_res.find_node("monitor") else {
         return;
@@ -411,6 +417,7 @@ fn render_monitor_panel(
             runner.elapsed_secs(),
             runner.is_running(),
             telemetry,
+            log_badge,
             true,
         );
         return;
@@ -431,7 +438,7 @@ fn render_monitor_panel(
                 .find_node("standby-build")
                 .and_then(|n| n.look.as_ref()),
             assets,
-            "STANDBY // VibeRden",
+            log_badge.unwrap_or("STANDBY // VibeRden"),
             false,
         );
         paint_lcd_box(

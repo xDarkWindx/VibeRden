@@ -7,6 +7,55 @@ use viberden_types::Platform;
 
 /// Maximum persisted settings file size (`64 KiB`).
 pub const MAX_SETTINGS_BYTES: usize = 65_536;
+/// Minimum log aggregation window in seconds (`1 s`).
+pub const MIN_LOG_WINDOW_SECS: u8 = 1;
+/// Maximum log aggregation window in seconds (`30 s`).
+pub const MAX_LOG_WINDOW_SECS: u8 = 30;
+/// Default log aggregation window in seconds (`4 s`).
+pub const DEFAULT_LOG_WINDOW_SECS: u8 = 4;
+/// Default Windows named pipe path for the local Debug Server.
+pub const DEFAULT_DEBUG_SERVER_PIPE: &str = r"\\.\pipe\viberden-debug";
+
+/// Three-level diagnostic logging verbosity (+ `Off`).
+///
+/// Critical errors are always logged even when `Off`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GuiLogLevel {
+    /// Disabled (critical errors still recorded).
+    #[default]
+    Off,
+    /// Level 1 — Basic summary counters.
+    Basic,
+    /// Level 2 — Medium detail + periodic window stats.
+    Medium,
+    /// Level 3 — Full verbose trace (invalidates benchmark).
+    Full,
+}
+
+impl GuiLogLevel {
+    /// Canonical lowercase token used in `viberden-gui.cfg` and `VIBERDEN_STATS`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Basic => "basic",
+            Self::Medium => "medium",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses a log level token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "basic" => Some(Self::Basic),
+            "medium" => Some(Self::Medium),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
 
 /// Supported CPU execution backend selectable from the GUI.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,6 +169,28 @@ impl fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
+/// Bitflag constants for independent log groups (`GuiSettings::log_groups`).
+pub const LOG_GROUP_GPU: u8 = 1 << 0;
+/// Shader compiler/cache log group bitflag.
+pub const LOG_GROUP_SHADERS: u8 = 1 << 1;
+/// Memory model/page-ledger log group bitflag.
+pub const LOG_GROUP_MEMORY: u8 = 1 << 2;
+/// Horizon OS / IPC log group bitflag.
+pub const LOG_GROUP_HOS: u8 = 1 << 3;
+/// Filesystem / SD / `RomFS` log group bitflag.
+pub const LOG_GROUP_FS: u8 = 1 << 4;
+/// CPU JIT / interpreter log group bitflag.
+pub const LOG_GROUP_CPU: u8 = 1 << 5;
+
+/// Bitflag constants for separate diagnostic toggles (`GuiSettings::diag_flags`).
+pub const DIAG_GUEST_DEBUG: u8 = 1 << 0;
+/// GPU timestamp queries diagnostic bitflag (invalidates benchmark).
+pub const DIAG_GPU_TIMESTAMPS: u8 = 1 << 1;
+/// Flush log output after every line diagnostic bitflag.
+pub const DIAG_FLUSH_PER_LINE: u8 = 1 << 2;
+/// Differential CPU verify diagnostic bitflag (invalidates benchmark).
+pub const DIAG_VERIFY: u8 = 1 << 3;
+
 /// Minimal, real-options-only GUI settings persisted as UTF-8 `key=value`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuiSettings {
@@ -155,6 +226,20 @@ pub struct GuiSettings {
     pub sd_dir: Option<String>,
     /// Whether to enable Vulkan validation layers.
     pub vulkan_validation: bool,
+    /// 3-level diagnostic logging verbosity (`off`, `basic`, `medium`, `full`).
+    pub log_level: GuiLogLevel,
+    /// Log stats aggregation window in seconds (`1..=30`, default `4`).
+    pub log_window_secs: u8,
+    /// Bitmask of enabled independent log groups (`LOG_GROUP_*`).
+    pub log_groups: u8,
+    /// Bitmask of enabled separate diagnostic toggles (`DIAG_*`).
+    pub diag_flags: u8,
+    /// Enable local Debug Server named pipe (off by default).
+    pub debug_server_enabled: bool,
+    /// Local named pipe path for the Debug Server.
+    pub debug_server_pipe: String,
+    /// Optional path to `prod.keys` (path only; contents are never read or displayed by the GUI).
+    pub prod_keys_path: Option<String>,
 }
 
 impl Default for GuiSettings {
@@ -176,12 +261,49 @@ impl Default for GuiSettings {
             memory_layout: MemoryLayoutMode::Auto,
             sd_dir: None,
             vulkan_validation: false,
+            log_level: GuiLogLevel::Off,
+            log_window_secs: DEFAULT_LOG_WINDOW_SECS,
+            log_groups: 0,
+            diag_flags: 0,
+            debug_server_enabled: false,
+            debug_server_pipe: String::from(DEFAULT_DEBUG_SERVER_PIPE),
+            prod_keys_path: None,
         }
     }
 }
 
 impl GuiSettings {
-    /// Validates cross-field invariants (such as platform vs memory layout compatibility).
+    /// Returns whether a `LOG_GROUP_*` bitflag is enabled.
+    #[must_use]
+    pub const fn has_log_group(&self, flag: u8) -> bool {
+        (self.log_groups & flag) != 0
+    }
+
+    /// Sets or clears a `LOG_GROUP_*` bitflag.
+    pub const fn set_log_group(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.log_groups |= flag;
+        } else {
+            self.log_groups &= !flag;
+        }
+    }
+
+    /// Returns whether a `DIAG_*` bitflag is enabled.
+    #[must_use]
+    pub const fn has_diag(&self, flag: u8) -> bool {
+        (self.diag_flags & flag) != 0
+    }
+
+    /// Sets or clears a `DIAG_*` bitflag.
+    pub const fn set_diag(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.diag_flags |= flag;
+        } else {
+            self.diag_flags &= !flag;
+        }
+    }
+
+    /// Validates cross-field invariants (platform vs memory layout, log window bounds).
     pub fn validate(&self) -> Result<(), SettingsError> {
         if !is_memory_layout_compatible(self.platform, self.memory_layout) {
             return Err(SettingsError {
@@ -193,7 +315,92 @@ impl GuiSettings {
                 ),
             });
         }
+        if self.log_window_secs < MIN_LOG_WINDOW_SECS || self.log_window_secs > MAX_LOG_WINDOW_SECS
+        {
+            return Err(SettingsError {
+                line: 0,
+                message: format!(
+                    "log_window_secs `{}` out of range ({MIN_LOG_WINDOW_SECS}..={MAX_LOG_WINDOW_SECS})",
+                    self.log_window_secs
+                ),
+            });
+        }
         Ok(())
+    }
+
+    /// Returns true if any active log/diagnostic option invalidates benchmark measurements.
+    #[must_use]
+    pub const fn invalidates_benchmark(&self) -> bool {
+        matches!(self.log_level, GuiLogLevel::Full)
+            || self.vulkan_validation
+            || self.has_diag(DIAG_GPU_TIMESTAMPS)
+            || self.has_diag(DIAG_VERIFY)
+    }
+
+    /// Formats the `VIBERDEN_STATS` environment variable value when logging or diagnostics are active.
+    #[must_use]
+    pub fn format_viberden_stats_env(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let any_diag = self.diag_flags != 0 || self.vulkan_validation;
+        if self.log_level == GuiLogLevel::Off && self.log_groups == 0 && !any_diag {
+            return None;
+        }
+        parts.push(self.log_level.as_str().to_owned());
+        parts.push(format!("window={}s", self.log_window_secs));
+        self.push_group_tokens(&mut parts);
+        if self.has_diag(DIAG_GUEST_DEBUG) {
+            parts.push(String::from("guest_debug"));
+        }
+        if self.vulkan_validation {
+            parts.push(String::from("vk_validation"));
+        }
+        if self.has_diag(DIAG_GPU_TIMESTAMPS) {
+            parts.push(String::from("gpu_timestamps"));
+        }
+        if self.has_diag(DIAG_FLUSH_PER_LINE) {
+            parts.push(String::from("flush"));
+        }
+        if self.has_diag(DIAG_VERIFY) {
+            parts.push(String::from("verify"));
+        }
+        Some(parts.join(","))
+    }
+
+    /// Short overlay badge string (e.g. `"LOG: medium +shaders"`) when logging is non-`off`.
+    #[must_use]
+    pub fn active_log_badge(&self) -> Option<String> {
+        let mut groups: Vec<String> = Vec::new();
+        self.push_group_tokens(&mut groups);
+        if self.log_level == GuiLogLevel::Off && groups.is_empty() {
+            return None;
+        }
+        let mut out = format!("LOG: {}", self.log_level.as_str());
+        for g in groups {
+            out.push(' ');
+            out.push_str(&g);
+        }
+        Some(out)
+    }
+
+    fn push_group_tokens(&self, dst: &mut Vec<String>) {
+        if self.has_log_group(LOG_GROUP_GPU) {
+            dst.push(String::from("+gpu"));
+        }
+        if self.has_log_group(LOG_GROUP_SHADERS) {
+            dst.push(String::from("+shaders"));
+        }
+        if self.has_log_group(LOG_GROUP_MEMORY) {
+            dst.push(String::from("+memory"));
+        }
+        if self.has_log_group(LOG_GROUP_HOS) {
+            dst.push(String::from("+hos"));
+        }
+        if self.has_log_group(LOG_GROUP_FS) {
+            dst.push(String::from("+fs"));
+        }
+        if self.has_log_group(LOG_GROUP_CPU) {
+            dst.push(String::from("+cpu"));
+        }
     }
 
     /// Serializes settings into deterministic UTF-8 `key=value` text.
@@ -226,6 +433,39 @@ impl GuiSettings {
             let _ = writeln!(out, "sd_dir={sd}");
         }
         let _ = writeln!(out, "vulkan_validation={}", self.vulkan_validation);
+        let _ = writeln!(out, "log_level={}", self.log_level.as_str());
+        let _ = writeln!(out, "log_window_secs={}", self.log_window_secs);
+        let _ = writeln!(out, "log_group_gpu={}", self.has_log_group(LOG_GROUP_GPU));
+        let _ = writeln!(
+            out,
+            "log_group_shaders={}",
+            self.has_log_group(LOG_GROUP_SHADERS)
+        );
+        let _ = writeln!(
+            out,
+            "log_group_memory={}",
+            self.has_log_group(LOG_GROUP_MEMORY)
+        );
+        let _ = writeln!(out, "log_group_hos={}", self.has_log_group(LOG_GROUP_HOS));
+        let _ = writeln!(out, "log_group_fs={}", self.has_log_group(LOG_GROUP_FS));
+        let _ = writeln!(out, "log_group_cpu={}", self.has_log_group(LOG_GROUP_CPU));
+        let _ = writeln!(out, "diag_guest_debug={}", self.has_diag(DIAG_GUEST_DEBUG));
+        let _ = writeln!(
+            out,
+            "diag_gpu_timestamps={}",
+            self.has_diag(DIAG_GPU_TIMESTAMPS)
+        );
+        let _ = writeln!(
+            out,
+            "diag_flush_per_line={}",
+            self.has_diag(DIAG_FLUSH_PER_LINE)
+        );
+        let _ = writeln!(out, "diag_verify={}", self.has_diag(DIAG_VERIFY));
+        let _ = writeln!(out, "debug_server_enabled={}", self.debug_server_enabled);
+        let _ = writeln!(out, "debug_server_pipe={}", self.debug_server_pipe);
+        if let Some(ref keys) = self.prod_keys_path {
+            let _ = writeln!(out, "prod_keys_path={keys}");
+        }
         out
     }
 
@@ -305,6 +545,31 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         }
         "sd_dir" => cfg.sd_dir = opt_nonempty(val),
         "vulkan_validation" => cfg.vulkan_validation = parse_bool(val, key, line)?,
+        "log_level" => {
+            cfg.log_level = GuiLogLevel::parse(val).ok_or_else(|| SettingsError {
+                line,
+                message: format!("invalid log_level `{val}`"),
+            })?;
+        }
+        "log_window_secs" => {
+            cfg.log_window_secs = val.parse::<u8>().map_err(|_| SettingsError {
+                line,
+                message: format!("invalid log_window_secs `{val}`"),
+            })?;
+        }
+        "log_group_gpu" => cfg.set_log_group(LOG_GROUP_GPU, parse_bool(val, key, line)?),
+        "log_group_shaders" => cfg.set_log_group(LOG_GROUP_SHADERS, parse_bool(val, key, line)?),
+        "log_group_memory" => cfg.set_log_group(LOG_GROUP_MEMORY, parse_bool(val, key, line)?),
+        "log_group_hos" => cfg.set_log_group(LOG_GROUP_HOS, parse_bool(val, key, line)?),
+        "log_group_fs" => cfg.set_log_group(LOG_GROUP_FS, parse_bool(val, key, line)?),
+        "log_group_cpu" => cfg.set_log_group(LOG_GROUP_CPU, parse_bool(val, key, line)?),
+        "diag_guest_debug" => cfg.set_diag(DIAG_GUEST_DEBUG, parse_bool(val, key, line)?),
+        "diag_gpu_timestamps" => cfg.set_diag(DIAG_GPU_TIMESTAMPS, parse_bool(val, key, line)?),
+        "diag_flush_per_line" => cfg.set_diag(DIAG_FLUSH_PER_LINE, parse_bool(val, key, line)?),
+        "diag_verify" => cfg.set_diag(DIAG_VERIFY, parse_bool(val, key, line)?),
+        "debug_server_enabled" => cfg.debug_server_enabled = parse_bool(val, key, line)?,
+        "debug_server_pipe" => cfg.debug_server_pipe = require_nonempty(val, key, line)?,
+        "prod_keys_path" => cfg.prod_keys_path = opt_nonempty(val),
         _ => {
             return Err(SettingsError {
                 line,
@@ -352,5 +617,50 @@ fn parse_platform(raw: &str) -> Option<Platform> {
         "switch1" => Some(Platform::Switch1),
         "switch2" => Some(Platform::Switch2),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_diagnostics_debug_server_and_prod_keys_roundtrip() {
+        let mut cfg = GuiSettings::default();
+        assert_eq!(cfg.format_viberden_stats_env(), None);
+        assert_eq!(cfg.active_log_badge(), None);
+        assert!(!cfg.invalidates_benchmark());
+
+        cfg.log_level = GuiLogLevel::Medium;
+        cfg.log_window_secs = 8;
+        cfg.set_log_group(LOG_GROUP_GPU, true);
+        cfg.set_log_group(LOG_GROUP_SHADERS, true);
+        cfg.set_diag(DIAG_GUEST_DEBUG, true);
+        cfg.set_diag(DIAG_FLUSH_PER_LINE, true);
+        cfg.debug_server_enabled = true;
+        cfg.debug_server_pipe = String::from(r"\\.\pipe\viberden-test");
+        cfg.prod_keys_path = Some(String::from(r"E:\keys\prod.keys"));
+
+        assert_eq!(
+            cfg.format_viberden_stats_env().as_deref(),
+            Some("medium,window=8s,+gpu,+shaders,guest_debug,flush")
+        );
+        assert_eq!(
+            cfg.active_log_badge().as_deref(),
+            Some("LOG: medium +gpu +shaders")
+        );
+        assert!(!cfg.invalidates_benchmark());
+
+        let kv = cfg.to_kv_string();
+        let parsed = GuiSettings::from_kv_str(&kv).unwrap();
+        assert_eq!(parsed, cfg);
+
+        cfg.log_level = GuiLogLevel::Full;
+        assert!(cfg.invalidates_benchmark());
+
+        let bad_window = GuiSettings::from_kv_str("log_window_secs=0\n");
+        assert!(bad_window.is_err());
+        let bad_level = GuiSettings::from_kv_str("log_level=verbose\n");
+        assert!(bad_level.is_err());
     }
 }

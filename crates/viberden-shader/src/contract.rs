@@ -357,9 +357,10 @@ impl ShaderCacheKey {
         );
         match stage {
             ShaderStage::Fragment => {
-                let packed = pack_color_output_types(&config.color_output_types)
-                    | (u64::from(config.invert_point_coord_y) << 16);
-                hasher.write_u64(packed);
+                hasher.write_u64(pack_color_output_types(&config.color_output_types));
+                if config.invert_point_coord_y {
+                    hasher.write_u64(1);
+                }
             }
             ShaderStage::Vertex => match config.fixed_state_point_size {
                 Some(bits) => {

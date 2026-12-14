@@ -2552,3 +2552,21 @@ fn spirv_val_validates_w16_fmnmx_ftz_and_i2f_directed_neg() {
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w16_fmnmx_ftz_and_i2f_directed_neg", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w16_c2_f2f_f16_conversions() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 0x3C00_4000), // H0=2.0h, H1=1.0h
+        // F2F.F32.F16 R2, R1.H1
+        (0x5CA8u64 << 48) | (1u64 << 41) | (1u64 << 20) | PRED_PT | (1u64 << 10) | (2u64 << 8) | 2,
+        // F2F.F16.F32 R3, R2
+        (0x5CA8u64 << 48) | (2u64 << 20) | PRED_PT | (2u64 << 10) | (1u64 << 8) | 3,
+        // F2F.F16.F16.ROUND R0, R3
+        (0x5CA8u64 << 48) | (8u64 << 39) | (3u64 << 20) | PRED_PT | (1u64 << 10) | (1u64 << 8),
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w16_c2_f2f_f16_conversions", &res.spirv);
+}

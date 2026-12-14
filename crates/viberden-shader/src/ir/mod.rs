@@ -187,6 +187,13 @@ pub enum Inst {
     ConvertUToF(ValueId),
     ConvertFToS(ValueId),
     ConvertFToU(ValueId),
+    /// Packs two `F32` values (`lo`, `hi`) into a `U32` containing two IEEE-754 binary16 halves (`PackHalf2x16`).
+    PackHalf2x16(ValueId, ValueId),
+    /// Unpacks the low (`high == false`) or high (`high == true`) IEEE-754 binary16 half of a `U32` into `F32` (`UnpackHalf2x16`).
+    UnpackHalf2x16 {
+        packed: ValueId,
+        high: bool,
+    },
     BitAnd(ValueId, ValueId),
     BitOr(ValueId, ValueId),
     BitXor(ValueId, ValueId),

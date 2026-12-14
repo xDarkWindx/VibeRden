@@ -1752,17 +1752,8 @@ impl LowerCtx<'_> {
                     detail: "F2I immediate form not supported",
                 });
             }
-            MaxwellOpcode::F2fReg => {
-                let src = self.read_f32(reg_field(raw, 20));
-                self.lower_f2f(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::F2fCbuf => {
-                let src = self.read_cbuf_f32(raw, off)?;
-                self.lower_f2f(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::F2fImm => {
-                let src = self.read_imm20_f32(raw);
-                self.lower_f2f(raw, src, guard, off)?;
+            MaxwellOpcode::F2fReg | MaxwellOpcode::F2fCbuf | MaxwellOpcode::F2fImm => {
+                self.lower_f2f(opcode, raw, guard, off)?;
             }
             other => self.lower_fp_ext_op(other, raw, guard, off)?,
         }

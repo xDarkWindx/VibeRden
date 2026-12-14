@@ -887,19 +887,46 @@ impl LowerCtx<'_> {
 
     pub(super) fn lower_f2f(
         &mut self,
+        opcode: MaxwellOpcode,
         raw: u64,
-        src: ValueId,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
         let dst_size = (raw >> 8) & 3;
         let src_size = (raw >> 10) & 3;
-        if ((raw >> 47) & 1) != 0 || dst_size != 2 || src_size != 2 {
+        if ((raw >> 47) & 1) != 0 || !matches!(dst_size, 1 | 2) || !matches!(src_size, 1 | 2) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2F CC or non-32-bit width not supported",
+                detail: "F2F CC or F64/invalid width not supported",
             });
         }
+        let src = if src_size == 1 {
+            let (packed, high) = match opcode {
+                MaxwellOpcode::F2fReg => {
+                    (self.read_u32(reg_field(raw, 20)), ((raw >> 41) & 1) != 0)
+                }
+                MaxwellOpcode::F2fCbuf => {
+                    (self.read_cbuf_u32(raw, offset)?, ((raw >> 41) & 1) != 0)
+                }
+                _ => {
+                    if ((raw >> 56) & 1) != 0 {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset,
+                            detail: "F2F F16 immediate sign bit not supported",
+                        });
+                    }
+                    let imm16 = u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    (self.const_u32(imm16), false)
+                }
+            };
+            self.emit(Some(IrType::F32), Inst::UnpackHalf2x16 { packed, high })
+        } else {
+            match opcode {
+                MaxwellOpcode::F2fReg => self.read_f32(reg_field(raw, 20)),
+                MaxwellOpcode::F2fCbuf => self.read_cbuf_f32(raw, offset)?,
+                _ => self.read_imm20_f32(raw),
+            }
+        };
         let dest = reg_field(raw, 0);
         let ftz = ((raw >> 44) & 1) != 0;
         let abs = ((raw >> 49) & 1) != 0;
@@ -909,24 +936,40 @@ impl LowerCtx<'_> {
         if ftz {
             input = self.flush_subnormal_f32(input);
         }
-        let rounding_op = ((raw >> 39) & 0x0F) & 0x0B;
-        let mut res = match rounding_op {
-            0 | 3 => input,
-            8 => self.emit(Some(IrType::F32), Inst::FRoundEven(input)),
-            9 => self.emit(Some(IrType::F32), Inst::FFloor(input)),
-            10 => self.emit(Some(IrType::F32), Inst::FCeil(input)),
-            11 => self.emit(Some(IrType::F32), Inst::FTrunc(input)),
-            _ => {
+        let mut res = if src_size == dst_size {
+            let rounding_op = ((raw >> 39) & 0x0F) & 0x0B;
+            match rounding_op {
+                0 | 3 => input,
+                8 => self.emit(Some(IrType::F32), Inst::FRoundEven(input)),
+                9 => self.emit(Some(IrType::F32), Inst::FFloor(input)),
+                10 => self.emit(Some(IrType::F32), Inst::FCeil(input)),
+                11 => self.emit(Some(IrType::F32), Inst::FTrunc(input)),
+                _ => {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "unsupported F2F rounding mode",
+                    });
+                }
+            }
+        } else {
+            if dst_size == 1 && ((raw >> 39) & 3) != 0 {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "unsupported F2F rounding mode",
+                    detail: "F2F F32->F16 directed rounding not supported",
                 });
             }
+            input
         };
         if sat {
             res = self.apply_fp_sat(res);
         }
-        self.write_f32(dest, res, guard);
+        if dst_size == 1 {
+            let zero = self.const_f32(0.0f32);
+            let packed = self.emit(Some(IrType::U32), Inst::PackHalf2x16(res, zero));
+            self.write_u32(dest, packed, guard);
+        } else {
+            self.write_f32(dest, res, guard);
+        }
         Ok(())
     }
 
@@ -2862,8 +2905,10 @@ mod tests {
             (0x5CB0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x38B0u64 << 48) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
-            (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x5CA8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
+            (0x5CA8u64 << 48) | PT | (2u64 << 10) | (3u64 << 8),
+            (0x5CA8u64 << 48) | PT | (2u64 << 8),
+            (0x5CA8u64 << 48) | PT | (2u64 << 10),
             (0x5CA8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
@@ -4444,5 +4489,70 @@ mod tests {
             prog.resources.textures_2d[0].binding,
             prog.resources.textures_2d[1].binding
         );
+    }
+
+    #[test]
+    fn stage2_f2f_f16_pack_unpack_and_fail_closed() {
+        // F2F.F32.F16 reg (selector = 0 -> high = false, selector = 1 -> high = true).
+        let f16_to_f32_lo = (0x5CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8);
+        let lo = lower_fs(&[f16_to_f32_lo, EXIT]).unwrap();
+        assert!(
+            lo.iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+        );
+        let hi = lower_fs(&[f16_to_f32_lo | (1u64 << 41), EXIT]).unwrap();
+        assert!(
+            hi.iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: true, .. }))
+        );
+
+        // F2F.F32.F16 cbuf (selector = 0 -> high = false, selector = 1 -> high = true) and imm (0x3C00 = 1.0h, high = false).
+        let f16_cbuf_lo = (0x4CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8);
+        let cb_lo = lower_fs(&[f16_cbuf_lo, EXIT]).unwrap();
+        assert!(cb_lo.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(
+            cb_lo
+                .iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+        );
+        let cb = lower_fs(&[f16_cbuf_lo | (1u64 << 41), EXIT]).unwrap();
+        assert!(
+            cb.iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: true, .. }))
+        );
+        // F2F.F32.F32 reg reads register (not imm20) when reg holds a non-zero value.
+        let mov_r1 =
+            (0x0100u64 << 48) | (u64::from(1.0f32.to_bits()) << 20) | PT | (0xFu64 << 12) | 1;
+        let f32_reg = (0x5CA8u64 << 48) | (1u64 << 20) | PT | (2u64 << 10) | (2u64 << 8);
+        let f32_r = lower_fs(&[mov_r1, f32_reg, EXIT]).unwrap();
+        assert!(!f32_r.contains(&Inst::ConstF32(1u32 << 12)));
+        let f16_imm = (0x38A8u64 << 48) | (0x3C00u64 << 20) | PT | (1u64 << 10) | (2u64 << 8);
+        let im = lower_fs(&[f16_imm, EXIT]).unwrap();
+        assert!(im.contains(&Inst::ConstU32(0x3C00)));
+        assert!(
+            im.iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+        );
+        // F2F.F32.F16 imm with sign bit 56 fails closed.
+        assert!(matches!(
+            lower_fs(&[f16_imm | (1u64 << 56), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // F2F.F16.F32 reg -> PackHalf2x16; directed rounding (!= 0) fails closed.
+        let f32_to_f16 = (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8);
+        let pk = lower_fs(&[f32_to_f16, EXIT]).unwrap();
+        assert!(pk.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(matches!(
+            lower_fs(&[f32_to_f16 | (1u64 << 39), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // F2F.F16.F16 reg with ROUND -> UnpackHalf2x16 + FRoundEven + PackHalf2x16.
+        let f16_to_f16_rnd = (0x5CA8u64 << 48) | (8u64 << 39) | PT | (1u64 << 10) | (1u64 << 8);
+        let hh = lower_fs(&[f16_to_f16_rnd, EXIT]).unwrap();
+        assert!(hh.iter().any(|i| matches!(i, Inst::UnpackHalf2x16 { .. })));
+        assert!(hh.iter().any(|i| matches!(i, Inst::FRoundEven(_))));
+        assert!(hh.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
     }
 }

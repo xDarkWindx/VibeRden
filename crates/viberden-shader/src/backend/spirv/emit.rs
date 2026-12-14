@@ -158,6 +158,8 @@ const GLSL_FMAX: u32 = 40;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_SMSB: u32 = 74;
 const GLSL_FIND_UMSB: u32 = 75;
 
@@ -1157,6 +1159,8 @@ fn emit_alu_inst(
         Inst::ConvertUToF(src) => emit_unary(b, OP_CONVERT_U_TO_F, b.ty_f32, src, val_map)?,
         Inst::ConvertFToS(src) => emit_unary(b, OP_CONVERT_F_TO_S, b.ty_u32, src, val_map)?,
         Inst::ConvertFToU(src) => emit_unary(b, OP_CONVERT_F_TO_U, b.ty_u32, src, val_map)?,
+        Inst::PackHalf2x16(lo, hi) => emit_pack_half_2x16(b, lo, hi, val_map)?,
+        Inst::UnpackHalf2x16 { packed, high } => emit_unpack_half_2x16(b, packed, high, val_map)?,
         Inst::BitAnd(a, c) => emit_binary(b, OP_BITWISE_AND, b.ty_u32, a, c, val_map)?,
         Inst::BitOr(a, c) => emit_binary(b, OP_BITWISE_OR, b.ty_u32, a, c, val_map)?,
         Inst::BitXor(a, c) => emit_binary(b, OP_BITWISE_XOR, b.ty_u32, a, c, val_map)?,
@@ -1495,6 +1499,52 @@ fn emit_tex_inst(
         _ => return emit_tex_query_or_grad(b, inst, val_map),
     };
     Ok(Some(res))
+}
+
+fn emit_pack_half_2x16(
+    b: &mut SpirvBuilder,
+    lo: ValueId,
+    hi: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (llo, lhi) = (lookup_val(lo, val_map)?, lookup_val(hi, val_map)?);
+    let ty_v2f = b.ty_vec2_f32();
+    let vec_id = b.alloc_id();
+    let res_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_CONSTRUCT,
+        &[ty_v2f, vec_id, llo, lhi],
+    );
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[b.ty_u32, res_id, b.glsl_ext_id, GLSL_PACK_HALF_2X16, vec_id],
+    );
+    Ok(res_id)
+}
+
+fn emit_unpack_half_2x16(
+    b: &mut SpirvBuilder,
+    packed: ValueId,
+    high: bool,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let lp = lookup_val(packed, val_map)?;
+    let ty_v2f = b.ty_vec2_f32();
+    let vec_id = b.alloc_id();
+    let res_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[ty_v2f, vec_id, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, lp],
+    );
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_f32, res_id, vec_id, u32::from(high)],
+    );
+    Ok(res_id)
 }
 
 fn emit_tex_query_or_grad(

@@ -7,6 +7,8 @@
 //!   persistent service-owned `KSharedMemory` (`0x40000` bytes, `Perm_R` user) backed by
 //!   `ctx.hid_shared_memory_paddr()`, released in `on_close`.
 
+use std::collections::BTreeMap;
+
 use viberden_types::{ByteLen, KernelObjectHandle};
 
 use crate::ipc::{
@@ -206,11 +208,73 @@ pub const HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS: &[ServiceCmdMeta] = &[Servi
 
 /// Maximum active vibration device handles tracked per `IActiveVibrationDeviceList` (`100`).
 pub const MAX_ACTIVE_VIBRATION_DEVICES: usize = 100;
+/// Horizon OS HID `ResultVibrationArraySizeMismatch` (`module = 202, desc = 123`).
+pub const HID_VIBRATION_ARRAY_SIZE_MISMATCH: ResultCode = match ResultCode::from_parts(202, 123) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+
+/// Horizon OS `nn::hid::VibrationValue` (`16` bytes: low/high band amplitude and frequency).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VibrationValue {
+    pub amp_low: f32,
+    pub freq_low: f32,
+    pub amp_high: f32,
+    pub freq_high: f32,
+}
+
+impl VibrationValue {
+    /// Neutral resting `VibrationValue` (`0.0, 160.0, 0.0, 320.0`).
+    pub const DEFAULT: Self = Self {
+        amp_low: 0.0,
+        freq_low: 160.0,
+        amp_high: 0.0,
+        freq_high: 320.0,
+    };
+
+    /// Decodes a 16-byte little-endian `VibrationValue` at `offset`.
+    #[must_use]
+    pub fn from_le_bytes(src: &[u8], offset: usize) -> Option<Self> {
+        let end = offset.checked_add(16)?;
+        let bytes = src.get(offset..end)?;
+        let f = |off: usize| -> Option<f32> {
+            let chunk: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+            Some(f32::from_le_bytes(chunk))
+        };
+        Some(Self {
+            amp_low: f(0)?,
+            freq_low: f(4)?,
+            amp_high: f(8)?,
+            freq_high: f(12)?,
+        })
+    }
+
+    /// Returns `true` when all four vibration parameters are finite IEEE-754 floats.
+    #[must_use]
+    pub const fn is_finite(self) -> bool {
+        self.amp_low.is_finite()
+            && self.freq_low.is_finite()
+            && self.amp_high.is_finite()
+            && self.freq_high.is_finite()
+    }
+
+    /// Encodes this `VibrationValue` into 16 little-endian bytes.
+    #[must_use]
+    pub fn to_le_bytes(self) -> [u8; 16] {
+        let mut out = [0_u8; 16];
+        out[0..4].copy_from_slice(&self.amp_low.to_le_bytes());
+        out[4..8].copy_from_slice(&self.freq_low.to_le_bytes());
+        out[8..12].copy_from_slice(&self.amp_high.to_le_bytes());
+        out[12..16].copy_from_slice(&self.freq_high.to_le_bytes());
+        out
+    }
+}
 
 /// Horizon OS `hid::IHidServer` service handler.
 #[derive(Debug)]
 pub struct HidServer {
     vibration_permitted: bool,
+    vibration_values: BTreeMap<u32, VibrationValue>,
 }
 
 impl Default for HidServer {
@@ -225,7 +289,108 @@ impl HidServer {
     pub const fn new() -> Self {
         Self {
             vibration_permitted: true,
+            vibration_values: BTreeMap::new(),
         }
+    }
+
+    fn store_vibration_value(
+        &mut self,
+        handle: u32,
+        val: VibrationValue,
+    ) -> Result<(), ResultCode> {
+        if !val.is_finite() {
+            return Err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        if !self.vibration_values.contains_key(&handle)
+            && self.vibration_values.len() >= MAX_ACTIVE_VIBRATION_DEVICES
+        {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        let effective = if self.vibration_permitted {
+            val
+        } else {
+            VibrationValue::DEFAULT
+        };
+        self.vibration_values.insert(handle, effective);
+        Ok(())
+    }
+
+    fn handle_send_vibration_value(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(handle), Some(val)) = (
+            read_u32_le(req.raw_in, 0),
+            VibrationValue::from_le_bytes(req.raw_in, 4),
+        ) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        match self.store_vibration_value(handle, val) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_get_actual_vibration_value(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(handle) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let val = if self.vibration_permitted {
+            self.vibration_values
+                .get(&handle)
+                .copied()
+                .unwrap_or(VibrationValue::DEFAULT)
+        } else {
+            VibrationValue::DEFAULT
+        };
+        IpcResponse::ok_raw(val.to_le_bytes().to_vec())
+    }
+
+    fn handle_send_vibration_values(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (handles_buf, values_buf) = match (req.buffers_x.first(), req.buffers_x.get(1)) {
+            (Some(h), Some(v)) => (h.as_slice(), v.as_slice()),
+            _ => match (req.buffers_a.first(), req.buffers_a.get(1)) {
+                (Some(h), Some(v)) => (h.as_slice(), v.as_slice()),
+                _ => return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE),
+            },
+        };
+        if !handles_buf.len().is_multiple_of(4) || !values_buf.len().is_multiple_of(16) {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        let handle_count = handles_buf.len() / 4;
+        let value_count = values_buf.len() / 16;
+        if handle_count != value_count {
+            return IpcResponse::err(HID_VIBRATION_ARRAY_SIZE_MISMATCH);
+        }
+        let mut parsed = Vec::with_capacity(handle_count);
+        let mut new_keys = 0_usize;
+        for idx in 0..handle_count {
+            let Some(handle) = read_u32_le(handles_buf, idx.saturating_mul(4)) else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+            };
+            let Some(val) = VibrationValue::from_le_bytes(values_buf, idx.saturating_mul(16))
+            else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+            };
+            if !val.is_finite() {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+            }
+            if !self.vibration_values.contains_key(&handle)
+                && !parsed.iter().any(|&(h, _)| h == handle)
+            {
+                new_keys = new_keys.saturating_add(1);
+            }
+            parsed.push((handle, val));
+        }
+        if self.vibration_values.len().saturating_add(new_keys) > MAX_ACTIVE_VIBRATION_DEVICES {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        for (handle, val) in parsed {
+            let effective = if self.vibration_permitted {
+                val
+            } else {
+                VibrationValue::DEFAULT
+            };
+            self.vibration_values.insert(handle, effective);
+        }
+        IpcResponse::ok()
     }
 }
 
@@ -274,17 +439,10 @@ impl ServiceHandler for HidServer {
                 out.extend_from_slice(&0_u32.to_le_bytes()); // VibrationDevicePosition::None
                 IpcResponse::ok_raw(out)
             }
-            // SendVibrationValue (201) & SendVibrationValues (206): accept valid vibration payloads cleanly.
-            201 | 206 => IpcResponse::ok(),
-            // GetActualVibrationValue (202): returns 16-byte neutral VibrationValue (0.0, 160.0, 0.0, 320.0).
-            202 => {
-                let mut out = Vec::with_capacity(16);
-                out.extend_from_slice(&0.0_f32.to_le_bytes());
-                out.extend_from_slice(&160.0_f32.to_le_bytes());
-                out.extend_from_slice(&0.0_f32.to_le_bytes());
-                out.extend_from_slice(&320.0_f32.to_le_bytes());
-                IpcResponse::ok_raw(out)
-            }
+            // SendVibrationValue (201): validates and stores per-device vibration state.
+            201 => self.handle_send_vibration_value(req),
+            // GetActualVibrationValue (202): returns stored (or neutral default) 16-byte VibrationValue.
+            202 => self.handle_get_actual_vibration_value(req),
             // CreateActiveVibrationDeviceList (203): spawns `hid::IActiveVibrationDeviceList`.
             203 => IpcResponse {
                 result: ResultCode::SUCCESS,
@@ -306,6 +464,8 @@ impl ServiceHandler for HidServer {
             }
             // IsVibrationPermitted (205): returns current vibration permission boolean.
             205 => IpcResponse::ok_raw(vec![u8::from(self.vibration_permitted)]),
+            // SendVibrationValues (206): validates and stores batched per-device vibration state.
+            206 => self.handle_send_vibration_values(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -686,6 +846,78 @@ mod tests {
         buf
     }
 
+    struct HidTestEnv {
+        kernel: crate::svc::KernelState,
+        caller: viberden_types::KernelObjectHandle,
+        router: IpcRouter,
+        hid_sess: viberden_types::KernelObjectHandle,
+        mem: MockGuestMem,
+    }
+
+    impl HidTestEnv {
+        fn new() -> Self {
+            let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+            let mut router = IpcRouter::new().unwrap();
+            router
+                .registry_mut()
+                .register("hid", || Box::new(HidServer::default()))
+                .unwrap();
+            let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+            Self {
+                kernel,
+                caller,
+                router,
+                hid_sess,
+                mem: MockGuestMem::new(),
+            }
+        }
+
+        fn cmd(
+            &mut self,
+            cmd_id: u32,
+            raw_in: &[u8],
+        ) -> crate::services::test_harness::DecodedCmifResp {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, raw_in);
+            send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.hid_sess,
+                &mut self.mem,
+                &req,
+            )
+        }
+
+        fn cmd_206_x(&mut self, h_bytes: &[u8], v_bytes: &[u8]) -> ResultCode {
+            use crate::ipc::wire::BufferDescriptorX;
+            use crate::services::test_harness::BUF_X0_VA;
+            self.mem.write_raw(BUF_X0_VA, h_bytes);
+            self.mem.write_raw(BUF_X0_VA.saturating_add(0x400), v_bytes);
+            let x = [
+                BufferDescriptorX {
+                    counter: 0,
+                    size: u16::try_from(h_bytes.len()).unwrap(),
+                    address: BUF_X0_VA,
+                },
+                BufferDescriptorX {
+                    counter: 1,
+                    size: u16::try_from(v_bytes.len()).unwrap(),
+                    address: BUF_X0_VA.saturating_add(0x400),
+                },
+            ];
+            let req = build_cmif_req(false, &[], &x, &[], &[], &[], 206, &[]);
+            send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.hid_sess,
+                &mut self.mem,
+                &req,
+            )
+            .result
+        }
+    }
+
     #[test]
     fn hid_vibration_commands_and_active_vibration_device_list() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
@@ -738,38 +970,48 @@ mod tests {
         assert_eq!(&info.raw_out[0..4], &1_u32.to_le_bytes());
         assert_eq!(&info.raw_out[4..8], &0_u32.to_le_bytes());
 
-        // SendVibrationValue (201) & SendVibrationValues (206) & GetActualVibrationValue (202)
-        for cmd in [201_u32, 206] {
-            assert_eq!(
-                send_cmif(
-                    &mut router,
-                    &mut kernel,
-                    caller,
-                    hid_sess,
-                    &mut mem,
-                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
-                )
-                .result,
-                ResultCode::SUCCESS
-            );
-        }
-        let actual = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            hid_sess,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 202, &[]),
-        );
-        assert_eq!(actual.result, ResultCode::SUCCESS);
+        // SendVibrationValue (201) -> GetActualVibrationValue (202) round-trip + malformed rejection.
+        let mut env = HidTestEnv::new();
+        let sample = super::VibrationValue {
+            amp_low: 0.5,
+            freq_low: 170.0,
+            amp_high: 0.25,
+            freq_high: 310.0,
+        };
+        let mut send_in = Vec::with_capacity(20);
+        send_in.extend_from_slice(&1_u32.to_le_bytes());
+        send_in.extend_from_slice(&sample.to_le_bytes());
+        assert_eq!(env.cmd(201, &send_in).result, ResultCode::SUCCESS);
+        let actual_stored = env.cmd(202, &1_u32.to_le_bytes());
+        assert_eq!(actual_stored.result, ResultCode::SUCCESS);
+        assert_eq!(&actual_stored.raw_out[0..16], &sample.to_le_bytes());
+        let actual_default = env.cmd(202, &9_u32.to_le_bytes());
+        assert_eq!(actual_default.result, ResultCode::SUCCESS);
         assert_eq!(
-            f32::from_le_bytes(actual.raw_out[4..8].try_into().unwrap()).to_bits(),
-            160.0_f32.to_bits()
+            &actual_default.raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
         );
         assert_eq!(
-            f32::from_le_bytes(actual.raw_out[12..16].try_into().unwrap()).to_bits(),
-            320.0_f32.to_bits()
+            env.cmd(201, &[0_u8; 8]).result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
         );
+        assert_eq!(
+            send_cmif(
+                &mut env.router,
+                &mut env.kernel,
+                env.caller,
+                env.hid_sess,
+                &mut env.mem,
+                &build_unpadded_empty_cmif(202),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            env.cmd(206, &[]).result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(env.router.gaps().ranked_entries().len(), 0);
 
         // PermitVibration (204) & IsVibrationPermitted (205)
         assert_eq!(
@@ -931,5 +1173,157 @@ mod tests {
                 "HID_SERVER_COMMANDS missing implemented cmd_id {cmd_id}"
             );
         }
+    }
+
+    #[test]
+    fn hid_send_vibration_values_batch_roundtrip_and_validation() {
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::BUF_A0_VA;
+
+        let mut env = HidTestEnv::new();
+        let v1 = super::VibrationValue {
+            amp_low: 0.4,
+            freq_low: 150.0,
+            amp_high: 0.6,
+            freq_high: 300.0,
+        };
+        let v2 = super::VibrationValue {
+            amp_low: 0.8,
+            freq_low: 180.0,
+            amp_high: 0.2,
+            freq_high: 340.0,
+        };
+        let mut handles = Vec::new();
+        handles.extend_from_slice(&10_u32.to_le_bytes());
+        handles.extend_from_slice(&11_u32.to_le_bytes());
+        let mut values = Vec::new();
+        values.extend_from_slice(&v1.to_le_bytes());
+        values.extend_from_slice(&v2.to_le_bytes());
+
+        // Valid batch via HipcPointer (buffers_x) round-trips through cmd 202.
+        assert_eq!(env.cmd_206_x(&handles, &values), ResultCode::SUCCESS);
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v1.to_le_bytes()
+        );
+        assert_eq!(
+            &env.cmd(202, &11_u32.to_le_bytes()).raw_out[0..16],
+            &v2.to_le_bytes()
+        );
+
+        // Valid batch via MapAlias fallback (buffers_a).
+        env.mem.write_raw(BUF_A0_VA, &handles);
+        env.mem.write_raw(BUF_A0_VA.saturating_add(0x400), &values);
+        let a = [
+            BufferDescriptorABW {
+                size: u64::try_from(handles.len()).unwrap(),
+                address: BUF_A0_VA,
+                flags: 0,
+            },
+            BufferDescriptorABW {
+                size: u64::try_from(values.len()).unwrap(),
+                address: BUF_A0_VA.saturating_add(0x400),
+                flags: 0,
+            },
+        ];
+        assert_eq!(
+            send_cmif(
+                &mut env.router,
+                &mut env.kernel,
+                env.caller,
+                env.hid_sess,
+                &mut env.mem,
+                &build_cmif_req(false, &[], &[], &a, &[], &[], 206, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Mismatched count -> HID_VIBRATION_ARRAY_SIZE_MISMATCH; misaligned / NaN -> INVALID_ARGUMENT.
+        assert_eq!(
+            env.cmd_206_x(&10_u32.to_le_bytes(), &values),
+            super::HID_VIBRATION_ARRAY_SIZE_MISMATCH
+        );
+        assert_eq!(
+            env.cmd_206_x(&[0_u8; 3], &values),
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            env.cmd_206_x(&handles, &[0_u8; 15]),
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        let nan_val = super::VibrationValue {
+            amp_low: f32::NAN,
+            ..v1
+        };
+        let mut bad_201 = Vec::new();
+        bad_201.extend_from_slice(&10_u32.to_le_bytes());
+        bad_201.extend_from_slice(&nan_val.to_le_bytes());
+        assert_eq!(
+            env.cmd(201, &bad_201).result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        let mut bad_vals = v2.to_le_bytes().to_vec();
+        bad_vals.extend_from_slice(&nan_val.to_le_bytes());
+        assert_eq!(
+            env.cmd_206_x(&handles, &bad_vals),
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &v1.to_le_bytes()
+        );
+        assert_eq!(env.router.gaps().ranked_entries().len(), 0);
+    }
+
+    #[test]
+    fn hid_vibration_permission_gating_and_capacity_cap() {
+        let mut env = HidTestEnv::new();
+        let v1 = super::VibrationValue {
+            amp_low: 0.4,
+            freq_low: 150.0,
+            amp_high: 0.6,
+            freq_high: 300.0,
+        };
+        let mut raw_10 = Vec::new();
+        raw_10.extend_from_slice(&10_u32.to_le_bytes());
+        raw_10.extend_from_slice(&v1.to_le_bytes());
+        assert_eq!(env.cmd(201, &raw_10).result, ResultCode::SUCCESS);
+
+        // PermitVibration(false) silences cmd 202 and writes DEFAULT on 201.
+        assert_eq!(env.cmd(204, &[0, 0, 0, 0]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            &env.cmd(202, &10_u32.to_le_bytes()).raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
+        );
+        let mut raw_12 = Vec::new();
+        raw_12.extend_from_slice(&12_u32.to_le_bytes());
+        raw_12.extend_from_slice(&v1.to_le_bytes());
+        assert_eq!(env.cmd(201, &raw_12).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(204, &[1, 0, 0, 0]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            &env.cmd(202, &12_u32.to_le_bytes()).raw_out[0..16],
+            &super::VibrationValue::DEFAULT.to_le_bytes()
+        );
+
+        // Fill remaining 98 slots (100 total) and confirm 101st fails closed on 201 and 206.
+        for h in 100..198_u32 {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&h.to_le_bytes());
+            raw.extend_from_slice(&v1.to_le_bytes());
+            assert_eq!(env.cmd(201, &raw).result, ResultCode::SUCCESS);
+        }
+        let mut over = Vec::new();
+        over.extend_from_slice(&999_u32.to_le_bytes());
+        over.extend_from_slice(&v1.to_le_bytes());
+        assert_eq!(
+            env.cmd(201, &over).result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        assert_eq!(
+            env.cmd_206_x(&999_u32.to_le_bytes(), &v1.to_le_bytes()),
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        assert_eq!(env.router.gaps().ranked_entries().len(), 0);
     }
 }

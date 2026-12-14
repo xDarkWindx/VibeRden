@@ -73,6 +73,26 @@ pub(crate) enum VecIntOp {
     Cmeq,
     Cmgt,
     Cmge,
+    Cmhi,
+    Cmhs,
+    Cmtst,
+    Smax,
+    Umax,
+    Smin,
+    Umin,
+    Mul,
+    Mla,
+    Mls,
+}
+
+/// Vector pairwise integer operation (3-same).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairwiseOp {
+    Addp,
+    Smaxp,
+    Umaxp,
+    Sminp,
+    Uminp,
 }
 
 /// Vector FP binary/ternary operation (3-same).
@@ -123,8 +143,11 @@ pub(crate) enum TwoRegOp {
     Rev64,
     Rev32,
     Rev16,
+    Cls,
+    Clz,
     Cnt,
     Not,
+    Abs,
     Neg,
     Fabs,
     Fneg,
@@ -189,6 +212,14 @@ pub(crate) enum NeonInst {
         is_q: bool,
         esize: ElemSize,
         op: VecIntOp,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    Pairwise {
+        is_q: bool,
+        esize: ElemSize,
+        op: PairwiseOp,
         rd: u8,
         rn: u8,
         rm: u8,
@@ -540,8 +571,17 @@ const fn decode_two_reg(op: u32) -> DecodeOutcome {
         (false, 0b00000, 0..=2) => (TwoRegOp::Rev64, ElemSize::from_bits(size)),
         (true, 0b00000, 0..=1) => (TwoRegOp::Rev32, ElemSize::from_bits(size)),
         (false, 0b00001, 0) => (TwoRegOp::Rev16, ElemSize::B),
+        (false, 0b00100, 0..=2) => (TwoRegOp::Cls, ElemSize::from_bits(size)),
+        (true, 0b00100, 0..=2) => (TwoRegOp::Clz, ElemSize::from_bits(size)),
+        (_, 0b00100, 3) => return DecodeOutcome::Undefined,
         (false, 0b00101, 0) => (TwoRegOp::Cnt, ElemSize::B),
         (true, 0b00101, 0) => (TwoRegOp::Not, ElemSize::B),
+        (false, 0b01011, 0..=3) => {
+            if size == 3 && !is_q {
+                return DecodeOutcome::Undefined;
+            }
+            (TwoRegOp::Abs, ElemSize::from_bits(size))
+        }
         (true, 0b01011, 0..=3) => {
             if size == 3 && !is_q {
                 return DecodeOutcome::Undefined;
@@ -611,21 +651,52 @@ const fn decode_three_same(op: u32) -> DecodeOutcome {
         }));
     }
 
-    if let Some(int_op) = match (u, opcode) {
-        (false, 0b10000) => Some(VecIntOp::Add),
-        (true, 0b10000) => Some(VecIntOp::Sub),
-        (true, 0b10001) => Some(VecIntOp::Cmeq),
-        (false, 0b00110) => Some(VecIntOp::Cmgt),
-        (false, 0b00111) => Some(VecIntOp::Cmge),
+    if let Some((int_op, allow_d)) = match (u, opcode) {
+        (false, 0b10000) => Some((VecIntOp::Add, true)),
+        (true, 0b10000) => Some((VecIntOp::Sub, true)),
+        (true, 0b10001) => Some((VecIntOp::Cmeq, true)),
+        (false, 0b10001) => Some((VecIntOp::Cmtst, true)),
+        (false, 0b00110) => Some((VecIntOp::Cmgt, true)),
+        (true, 0b00110) => Some((VecIntOp::Cmhi, true)),
+        (false, 0b00111) => Some((VecIntOp::Cmge, true)),
+        (true, 0b00111) => Some((VecIntOp::Cmhs, true)),
+        (false, 0b01100) => Some((VecIntOp::Smax, false)),
+        (true, 0b01100) => Some((VecIntOp::Umax, false)),
+        (false, 0b01101) => Some((VecIntOp::Smin, false)),
+        (true, 0b01101) => Some((VecIntOp::Umin, false)),
+        (false, 0b10011) => Some((VecIntOp::Mul, false)),
+        (false, 0b10010) => Some((VecIntOp::Mla, false)),
+        (true, 0b10010) => Some((VecIntOp::Mls, false)),
         _ => None,
     } {
-        if size == 3 && !is_q {
+        if size == 3 && (!allow_d || !is_q) {
             return DecodeOutcome::Undefined;
         }
         return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::VecInt {
             is_q,
             esize: ElemSize::from_bits(size),
             op: int_op,
+            rd,
+            rn,
+            rm,
+        }));
+    }
+
+    if let Some((pw_op, allow_d)) = match (u, opcode) {
+        (false, 0b10100) => Some((PairwiseOp::Smaxp, false)),
+        (true, 0b10100) => Some((PairwiseOp::Umaxp, false)),
+        (false, 0b10101) => Some((PairwiseOp::Sminp, false)),
+        (true, 0b10101) => Some((PairwiseOp::Uminp, false)),
+        (false, 0b10111) => Some((PairwiseOp::Addp, true)),
+        _ => None,
+    } {
+        if size == 3 && (!allow_d || !is_q) {
+            return DecodeOutcome::Undefined;
+        }
+        return DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::Pairwise {
+            is_q,
+            esize: ElemSize::from_bits(size),
+            op: pw_op,
             rd,
             rn,
             rm,
@@ -736,6 +807,14 @@ pub(crate) fn execute(core: &mut InterpA64, pc: GuestVAddr, inst: NeonInst) -> E
             rn,
             rm,
         } => execute_vec_int(core, is_q, esize, op, rd, rn, rm),
+        NeonInst::Pairwise {
+            is_q,
+            esize,
+            op,
+            rd,
+            rn,
+            rm,
+        } => execute_pairwise(core, is_q, esize, op, rd, rn, rm),
         NeonInst::VecFp {
             is_q,
             is_f64,
@@ -908,6 +987,7 @@ fn execute_vec_int(
 ) {
     let vn = core.read_simd(rn);
     let vm = core.read_simd(rm);
+    let vd = core.read_simd(rd);
     let count = esize.lane_count(is_q);
     let mut out = 0u128;
     for idx in 0..count {
@@ -937,8 +1017,99 @@ fn execute_vec_int(
                     0
                 }
             }
+            VecIntOp::Cmhi => {
+                if a > b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            VecIntOp::Cmhs => {
+                if a >= b {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            VecIntOp::Cmtst => {
+                if (a & b) != 0 {
+                    u64::MAX
+                } else {
+                    0
+                }
+            }
+            VecIntOp::Smax => {
+                if sign_ext_lane(a, esize) >= sign_ext_lane(b, esize) {
+                    a
+                } else {
+                    b
+                }
+            }
+            VecIntOp::Umax => a.max(b),
+            VecIntOp::Smin => {
+                if sign_ext_lane(a, esize) <= sign_ext_lane(b, esize) {
+                    a
+                } else {
+                    b
+                }
+            }
+            VecIntOp::Umin => a.min(b),
+            VecIntOp::Mul => a.wrapping_mul(b),
+            VecIntOp::Mla => read_lane_u64(vd, esize, idx).wrapping_add(a.wrapping_mul(b)),
+            VecIntOp::Mls => read_lane_u64(vd, esize, idx).wrapping_sub(a.wrapping_mul(b)),
         };
         out = write_lane_u64(out, esize, idx, res);
+    }
+    core.write_simd(rd, out);
+}
+
+fn eval_pairwise_lane(a: u64, b: u64, esize: ElemSize, op: PairwiseOp) -> u64 {
+    match op {
+        PairwiseOp::Addp => a.wrapping_add(b),
+        PairwiseOp::Smaxp => {
+            if sign_ext_lane(a, esize) >= sign_ext_lane(b, esize) {
+                a
+            } else {
+                b
+            }
+        }
+        PairwiseOp::Umaxp => a.max(b),
+        PairwiseOp::Sminp => {
+            if sign_ext_lane(a, esize) <= sign_ext_lane(b, esize) {
+                a
+            } else {
+                b
+            }
+        }
+        PairwiseOp::Uminp => a.min(b),
+    }
+}
+
+fn execute_pairwise(
+    core: &mut InterpA64,
+    is_q: bool,
+    esize: ElemSize,
+    op: PairwiseOp,
+    rd: u8,
+    rn: u8,
+    rm: u8,
+) {
+    let vn = core.read_simd(rn);
+    let vm = core.read_simd(rm);
+    let half = esize.lane_count(is_q) >> 1;
+    let mut out = 0u128;
+    for i in 0..half {
+        let lo_a = read_lane_u64(vn, esize, i.wrapping_mul(2));
+        let lo_b = read_lane_u64(vn, esize, i.wrapping_mul(2).wrapping_add(1));
+        out = write_lane_u64(out, esize, i, eval_pairwise_lane(lo_a, lo_b, esize, op));
+        let hi_a = read_lane_u64(vm, esize, i.wrapping_mul(2));
+        let hi_b = read_lane_u64(vm, esize, i.wrapping_mul(2).wrapping_add(1));
+        out = write_lane_u64(
+            out,
+            esize,
+            half.wrapping_add(i),
+            eval_pairwise_lane(hi_a, hi_b, esize, op),
+        );
     }
     core.write_simd(rd, out);
 }
@@ -1070,28 +1241,68 @@ fn execute_two_reg(
             }
             res
         }
-        TwoRegOp::Neg | TwoRegOp::Fabs | TwoRegOp::Fneg => {
+        TwoRegOp::Cls
+        | TwoRegOp::Clz
+        | TwoRegOp::Abs
+        | TwoRegOp::Neg
+        | TwoRegOp::Fabs
+        | TwoRegOp::Fneg => {
             let count = esize.lane_count(is_q);
             let mut res = 0u128;
             for idx in 0..count {
                 let lane = read_lane_u64(vn, esize, idx);
-                let val = match op {
-                    TwoRegOp::Neg => 0u64.wrapping_sub(lane),
-                    TwoRegOp::Fabs => match esize {
-                        ElemSize::S => lane & 0x7FFF_FFFF,
-                        _ => lane & 0x7FFF_FFFF_FFFF_FFFF,
-                    },
-                    _ => match esize {
-                        ElemSize::S => lane ^ 0x8000_0000,
-                        _ => lane ^ 0x8000_0000_0000_0000,
-                    },
-                };
+                let val = eval_two_reg_lane(lane, esize, op);
                 res = write_lane_u64(res, esize, idx, val);
             }
             res
         }
     };
     core.write_simd(rd, out);
+}
+
+fn eval_two_reg_lane(lane: u64, esize: ElemSize, op: TwoRegOp) -> u64 {
+    let [b0, b1, b2, b3, ..] = lane.to_le_bytes();
+    match op {
+        TwoRegOp::Cls => match esize {
+            ElemSize::B => {
+                let sign = if (b0 >> 7) != 0 { u8::MAX } else { 0 };
+                u64::from((b0 ^ sign).leading_zeros().saturating_sub(1))
+            }
+            ElemSize::H => {
+                let v = u16::from_le_bytes([b0, b1]);
+                let sign = if (v >> 15) != 0 { u16::MAX } else { 0 };
+                u64::from((v ^ sign).leading_zeros().saturating_sub(1))
+            }
+            ElemSize::S | ElemSize::D => {
+                let v = u32::from_le_bytes([b0, b1, b2, b3]);
+                let sign = if (v >> 31) != 0 { u32::MAX } else { 0 };
+                u64::from((v ^ sign).leading_zeros().saturating_sub(1))
+            }
+        },
+        TwoRegOp::Clz => match esize {
+            ElemSize::B => u64::from(b0.leading_zeros()),
+            ElemSize::H => u64::from(u16::from_le_bytes([b0, b1]).leading_zeros()),
+            ElemSize::S | ElemSize::D => {
+                u64::from(u32::from_le_bytes([b0, b1, b2, b3]).leading_zeros())
+            }
+        },
+        TwoRegOp::Abs => {
+            if sign_ext_lane(lane, esize) < 0 {
+                0u64.wrapping_sub(lane)
+            } else {
+                lane
+            }
+        }
+        TwoRegOp::Neg => 0u64.wrapping_sub(lane),
+        TwoRegOp::Fabs => match esize {
+            ElemSize::S => lane & 0x7FFF_FFFF,
+            _ => lane & 0x7FFF_FFFF_FFFF_FFFF,
+        },
+        _ => match esize {
+            ElemSize::S => lane ^ 0x8000_0000,
+            _ => lane ^ 0x8000_0000_0000_0000,
+        },
+    }
 }
 
 fn execute_addv(core: &mut InterpA64, is_q: bool, esize: ElemSize, rd: u8, rn: u8) {
@@ -1903,6 +2114,213 @@ mod tests {
         assert_eq!(
             core.ctx().v[0],
             u128_from_le_u64_pair([snan_d | 0x0008_0000_0000_0000, qnan_d])
+        );
+    }
+
+    #[test]
+    fn neon_three_same_compare_minmax_pairwise_mul_and_umaxp_6ebea7de() {
+        let mut core = InterpA64::new();
+        let pack_4s = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+            u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+        };
+
+        // Exact nxdiag verify-base stop opcode: 0x6ebea7de = UMAXP V30.4S, V30.4S, V30.4S.
+        assert_eq!(
+            decode_a64(0x6EBE_A7DE),
+            DecodeOutcome::Decoded(DecodedInst::Neon(NeonInst::Pairwise {
+                is_q: true,
+                esize: ElemSize::S,
+                op: PairwiseOp::Umaxp,
+                rd: 30,
+                rn: 30,
+                rm: 30,
+            }))
+        );
+        core.ctx_mut().v[30] = pack_4s(10, 0xFFFF_FFF0, 7, 42);
+        run_one(&mut core, 0x6EBE_A7DE);
+        assert_eq!(core.ctx().v[30], pack_4s(0xFFFF_FFF0, 42, 0xFFFF_FFF0, 42));
+
+        // SMAXP / SMINP / UMINP / ADDP on 4S and ADDP on 2D.
+        core.ctx_mut().v[1] = pack_4s(
+            (-5i32).cast_unsigned(),
+            3,
+            (-10i32).cast_unsigned(),
+            (-2i32).cast_unsigned(),
+        );
+        core.ctx_mut().v[2] = pack_4s(1, 0x8000_0000, 100, 50);
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10100, 1, 0)); // SMAXP 4S
+        assert_eq!(core.ctx().v[0], pack_4s(3, (-2i32).cast_unsigned(), 1, 100));
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10101, 1, 0)); // SMINP 4S
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                (-5i32).cast_unsigned(),
+                (-10i32).cast_unsigned(),
+                0x8000_0000,
+                50
+            )
+        );
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b10101, 1, 0)); // UMINP 4S
+        assert_eq!(core.ctx().v[0], pack_4s(3, (-10i32).cast_unsigned(), 1, 50));
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10111, 1, 0)); // ADDP 4S
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                (-2i32).cast_unsigned(),
+                (-12i32).cast_unsigned(),
+                0x8000_0001,
+                150
+            )
+        );
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([10, 20]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([30, 40]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 0b10111, 1, 0)); // ADDP 2D
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([30, 70]));
+
+        // CMHI / CMHS / CMTST on 4S.
+        core.ctx_mut().v[1] = pack_4s(5, 5, 0xFFFF_FFFF, 0x0F00);
+        core.ctx_mut().v[2] = pack_4s(4, 5, 1, 0x00F0);
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b00110, 1, 0)); // CMHI 4S
+        assert_eq!(core.ctx().v[0], pack_4s(u32::MAX, 0, u32::MAX, u32::MAX));
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b00111, 1, 0)); // CMHS 4S
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(u32::MAX, u32::MAX, u32::MAX, u32::MAX)
+        );
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10001, 1, 0)); // CMTST 4S
+        assert_eq!(core.ctx().v[0], pack_4s(u32::MAX, u32::MAX, u32::MAX, 0));
+
+        // SMAX / UMAX / SMIN / UMIN on 4S.
+        core.ctx_mut().v[1] = pack_4s((-3i32).cast_unsigned(), 10, 5, 0x8000_0000);
+        core.ctx_mut().v[2] = pack_4s(2, (-1i32).cast_unsigned(), 5, 1);
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b01100, 1, 0)); // SMAX 4S
+        assert_eq!(core.ctx().v[0], pack_4s(2, 10, 5, 1));
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b01100, 1, 0)); // UMAX 4S
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                (-3i32).cast_unsigned(),
+                (-1i32).cast_unsigned(),
+                5,
+                0x8000_0000
+            )
+        );
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b01101, 1, 0)); // SMIN 4S
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                (-3i32).cast_unsigned(),
+                (-1i32).cast_unsigned(),
+                5,
+                0x8000_0000
+            )
+        );
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b01101, 1, 0)); // UMIN 4S
+        assert_eq!(core.ctx().v[0], pack_4s(2, 10, 5, 1));
+
+        // MUL / MLA / MLS on 4S.
+        core.ctx_mut().v[1] = pack_4s(3, 4, 5, 6);
+        core.ctx_mut().v[2] = pack_4s(10, 20, 30, 40);
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10011, 1, 0)); // MUL 4S
+        assert_eq!(core.ctx().v[0], pack_4s(30, 80, 150, 240));
+        core.ctx_mut().v[0] = pack_4s(1, 2, 3, 4);
+        run_one(&mut core, enc_three_same(1, 0, 2, 2, 0b10010, 1, 0)); // MLA 4S
+        assert_eq!(core.ctx().v[0], pack_4s(31, 82, 153, 244));
+        run_one(&mut core, enc_three_same(1, 1, 2, 2, 0b10010, 1, 0)); // MLS 4S
+        assert_eq!(core.ctx().v[0], pack_4s(1, 2, 3, 4));
+
+        // Undefined checks: size=3 on UMAXP/SMAX/MUL and size=3, Q=0 on ADDP/CMHI.
+        assert_eq!(
+            decode_a64(enc_three_same(1, 1, 3, 2, 0b10100, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(1, 0, 3, 2, 0b01100, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(1, 0, 3, 2, 0b10011, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 0b10111, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_three_same(0, 1, 3, 2, 0b00110, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+    }
+
+    #[test]
+    fn neon_two_reg_cls_clz_and_abs() {
+        let mut core = InterpA64::new();
+        // CLZ / CLS on 8B, 4H, 4S.
+        core.ctx_mut().v[1] = u128::from_le_bytes([
+            0x00, 0x0F, 0x80, 0xE0, 0xFF, 0x40, 0x01, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        run_one(&mut core, enc_two_reg(0, 1, 0, 0b00100, 1, 0)); // CLZ 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([8, 4, 0, 0, 0, 1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        run_one(&mut core, enc_two_reg(0, 0, 0, 0b00100, 1, 0)); // CLS 8B
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from_le_bytes([7, 3, 0, 2, 7, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+
+        // 4H: [0x00FF, 0xE000, 0x0000, 0xFFFF]
+        core.ctx_mut().v[1] =
+            u128::from(0x00FFu16) | (u128::from(0xE000u16) << 16) | (u128::from(0xFFFFu16) << 48);
+        run_one(&mut core, enc_two_reg(0, 1, 1, 0b00100, 1, 0)); // CLZ 4H
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(8u16) | (u128::from(16u16) << 32)
+        );
+        run_one(&mut core, enc_two_reg(0, 0, 1, 0b00100, 1, 0)); // CLS 4H
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(7u16)
+                | (u128::from(2u16) << 16)
+                | (u128::from(15u16) << 32)
+                | (u128::from(15u16) << 48)
+        );
+
+        // 2S: [0x0010_0000, 0xF000_0000]
+        core.ctx_mut().v[1] = u128::from(0x0010_0000u32) | (u128::from(0xF000_0000u32) << 32);
+        run_one(&mut core, enc_two_reg(0, 1, 2, 0b00100, 1, 0)); // CLZ 2S
+        assert_eq!(core.ctx().v[0], u128::from(11u32));
+        run_one(&mut core, enc_two_reg(0, 0, 2, 0b00100, 1, 0)); // CLS 2S
+        assert_eq!(
+            core.ctx().v[0],
+            u128::from(10u32) | (u128::from(3u32) << 32)
+        );
+
+        // ABS 2D: [-5, i64::MIN] -> [5, i64::MIN] and positive preserved.
+        core.ctx_mut().v[1] =
+            u128_from_le_u64_pair([(-5i64).cast_unsigned(), i64::MIN.cast_unsigned()]);
+        run_one(&mut core, enc_two_reg(1, 0, 3, 0b01011, 1, 0)); // ABS 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([5, i64::MIN.cast_unsigned()])
+        );
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([42, 0]);
+        run_one(&mut core, enc_two_reg(1, 0, 3, 0b01011, 1, 0)); // ABS 2D positive
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([42, 0]));
+
+        // Undefined: size=3 for CLS/CLZ, and size=3 Q=0 for ABS.
+        assert_eq!(
+            decode_a64(enc_two_reg(1, 0, 3, 0b00100, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_two_reg(1, 1, 3, 0b00100, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 0, 3, 0b01011, 1, 0)),
+            DecodeOutcome::Undefined
         );
     }
 }

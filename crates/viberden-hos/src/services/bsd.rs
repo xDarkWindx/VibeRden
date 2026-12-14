@@ -445,9 +445,13 @@ impl BsdService {
             guard.infinite_timeout_immediate_returns =
                 guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
+        // Bound each output fd_set bitmap to `MAX_BSD_FDS / 8` (16 bytes, matching
+        // `Vibeden bsd.cpp:871-872, 925`) so a guest-controlled Buffer B length cannot OOM the host.
+        let max_fd_set_bytes = MAX_BSD_FDS / 8;
         let mut resp = bsd_ret_errno(0, BsdErrno::Success);
         for (idx, &len) in req.buffer_b_lens.iter().take(3).enumerate() {
-            resp.out_buffers_b.push((idx, vec![0_u8; len]));
+            resp.out_buffers_b
+                .push((idx, vec![0_u8; len.min(max_fd_set_bytes)]));
         }
         resp
     }
@@ -1960,5 +1964,71 @@ mod tests {
             state.lock().unwrap().infinite_timeout_immediate_returns(),
             3
         );
+    }
+
+    #[test]
+    fn bsd_select_caps_output_fd_set_buffers_to_max_bsd_fds_bitmap_size() {
+        use crate::ipc::IpcRequest;
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::{
+            BUF_B0_VA, MockGuestMem, build_cmif_req, open_direct_session, send_cmif,
+        };
+
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let bsd_u = BsdService::new("bsd:u", true, Arc::clone(&state));
+
+        let mut sel = vec![0_u8; 32];
+        sel[0..4].copy_from_slice(&8_i32.to_le_bytes());
+        sel[24] = 1; // timeout_is_null
+        let huge_len = 1_usize << 28; // 256 MiB malicious guest Buffer B descriptor
+
+        // 1. Direct `handle_select` call proves bounded 16-byte allocation (`MAX_BSD_FDS / 8`)
+        //    and zero host OOM for huge guest Buffer B lengths.
+        let req = IpcRequest {
+            is_tipc: false,
+            cmd_id: 5,
+            raw_in: &sel,
+            buffers_a: &[],
+            buffer_b_lens: &[8, 16, huge_len],
+            buffers_x: &[],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            caller_pid: None,
+            domain_in_objects: &[],
+        };
+        let resp = bsd_u.handle_select(&req);
+        assert_eq!(
+            parse_ret_errno(&resp.raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        assert_eq!(resp.out_buffers_b.len(), 3);
+        assert_eq!(resp.out_buffers_b[0], (0, vec![0_u8; 8]));
+        assert_eq!(resp.out_buffers_b[1], (1, vec![0_u8; 16]));
+        assert_eq!(resp.out_buffers_b[2], (2, vec![0_u8; MAX_BSD_FDS / 8]));
+        assert_eq!(resp.out_buffers_b[2].1.len(), 16);
+
+        // 2. End-to-end CMIF dispatch with a 256 MiB Buffer B descriptor zeroes only the first
+        //    16 bytes and leaves trailing guest memory untouched without OOM.
+        let (mut kernel, caller) = make_kernel(viberden_hw_spec::PlatformFacts::SWITCH1);
+        let mut router = crate::ipc::IpcRouter::new().unwrap();
+        let _set = crate::services::register_default_services(router.registry_mut()).unwrap();
+        let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "bsd:u");
+        let mut mem = MockGuestMem::new();
+        mem.write_raw(BUF_B0_VA, &[0xAA_u8; 32]);
+        let huge_b = BufferDescriptorABW {
+            size: u64::try_from(huge_len).unwrap(),
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let frame = build_cmif_req(false, &[], &[], &[], &[huge_b], &[], 5, &sel);
+        let cmif_resp = send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &frame);
+        assert_eq!(
+            parse_ret_errno(&cmif_resp.raw_out),
+            (0, BsdErrno::Success as u32)
+        );
+        let after = mem.read_raw(BUF_B0_VA, 32);
+        assert_eq!(&after[..16], &[0_u8; 16]);
+        assert_eq!(&after[16..], &[0xAA_u8; 16]);
     }
 }

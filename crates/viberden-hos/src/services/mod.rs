@@ -68,6 +68,7 @@ pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use friend::{
     FRIEND_CREATOR_COMMANDS, FRIEND_NOTIFICATION_COMMANDS, FRIEND_NOTIFICATION_QUEUE_EMPTY,
     FRIEND_SERVICE_COMMANDS, FriendNotificationService, FriendService, FriendServiceCreator,
+    FriendState,
 };
 pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
@@ -144,6 +145,32 @@ pub use vi::{
 use crate::ipc::ServiceRegistry;
 use crate::result::ResultCode;
 
+/// Deterministic per-session diagnostics snapshot across offline network and audio HOS services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServiceDiagnostics {
+    /// Offline/unconnected BSD socket rejections (`ENETDOWN`, `ENOTCONN`, `EAGAIN`, offline `Accept`).
+    pub bsd_offline_rejections: u64,
+    /// Immediate returns from offline `bsd` `Select`/`Poll` calls with infinite timeouts.
+    pub bsd_infinite_timeout_immediate_returns: u64,
+    /// Offline `nifm` rejections (`NIFM_NO_INTERNET_CONNECTION` on IP queries / `IRequest::GetResult`).
+    pub nifm_offline_rejections: u64,
+    /// Offline `friend` rejections (`FRIEND_NOTIFICATION_QUEUE_EMPTY` on `INotificationService::Pop`).
+    pub friend_offline_rejections: u64,
+    /// `IAudioOut` buffers released immediately without real-time PCM consumption pacing.
+    pub audout_instant_releases: u64,
+}
+
+impl ServiceDiagnostics {
+    /// Returns the total number of deterministic offline network rejections across `bsd`, `nifm`,
+    /// and `friend`.
+    #[must_use]
+    pub const fn total_offline_network_rejections(&self) -> u64 {
+        self.bsd_offline_rejections
+            .saturating_add(self.nifm_offline_rejections)
+            .saturating_add(self.friend_offline_rejections)
+    }
+}
+
 /// Per-session state owner for all pure Layer 1 HOS services.
 ///
 /// Dropping [`ServiceSet`] (along with its [`ServiceRegistry`]) releases 100% of session service
@@ -163,6 +190,7 @@ pub struct ServiceSet {
     bsd_state: Arc<Mutex<BsdState>>,
     lm_state: Arc<Mutex<LmState>>,
     nifm_state: Arc<Mutex<NifmState>>,
+    friend_state: Arc<Mutex<FriendState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
@@ -201,6 +229,7 @@ impl ServiceSet {
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
             lm_state: Arc::new(Mutex::new(LmState::new())),
             nifm_state: Arc::new(Mutex::new(NifmState::new())),
+            friend_state: Arc::new(Mutex::new(FriendState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
@@ -252,6 +281,58 @@ impl ServiceSet {
     #[must_use]
     pub fn audio_state(&self) -> Arc<Mutex<AudioState>> {
         Arc::clone(&self.audio_state)
+    }
+
+    /// Returns a shared handle to the per-session [`BsdState`].
+    #[must_use]
+    pub fn bsd_state(&self) -> Arc<Mutex<BsdState>> {
+        Arc::clone(&self.bsd_state)
+    }
+
+    /// Returns a shared handle to the per-session [`NifmState`].
+    #[must_use]
+    pub fn nifm_state(&self) -> Arc<Mutex<NifmState>> {
+        Arc::clone(&self.nifm_state)
+    }
+
+    /// Returns a shared handle to the per-session [`FriendState`].
+    #[must_use]
+    pub fn friend_state(&self) -> Arc<Mutex<FriendState>> {
+        Arc::clone(&self.friend_state)
+    }
+
+    /// Captures a point-in-time [`ServiceDiagnostics`] snapshot of offline network rejection and
+    /// audio instant-release counters owned by this session.
+    #[must_use]
+    pub fn diagnostics_snapshot(&self) -> ServiceDiagnostics {
+        let (bsd_offline_rejections, bsd_infinite_timeout_immediate_returns) = self
+            .bsd_state
+            .lock()
+            .map_or((0, 0), |g| {
+                (
+                    g.offline_rejections(),
+                    g.infinite_timeout_immediate_returns(),
+                )
+            });
+        let nifm_offline_rejections = self
+            .nifm_state
+            .lock()
+            .map_or(0, |g| g.offline_rejections());
+        let friend_offline_rejections = self
+            .friend_state
+            .lock()
+            .map_or(0, |g| g.offline_rejections());
+        let audout_instant_releases = self
+            .audio_state
+            .lock()
+            .map_or(0, |g| g.audout_instant_releases());
+        ServiceDiagnostics {
+            bsd_offline_rejections,
+            bsd_infinite_timeout_immediate_returns,
+            nifm_offline_rejections,
+            friend_offline_rejections,
+            audout_instant_releases,
+        }
     }
 
     /// Registers all implemented Phase 1 HOS services into `registry`, sharing this session's
@@ -352,7 +433,10 @@ impl ServiceSet {
                 Box::new(NifmStaticService::new(name, Arc::clone(&nifm_state)))
             })?;
         }
-        registry.register("friend:u", || Box::new(FriendServiceCreator::new()))?;
+        let friend_state = Arc::clone(&self.friend_state);
+        registry.register("friend:u", move || {
+            Box::new(FriendServiceCreator::with_state(Arc::clone(&friend_state)))
+        })?;
 
         for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
             let pctl_state = Arc::clone(&self.pctl_state);
@@ -1310,5 +1394,211 @@ mod tests {
             assert_eq!(handler.interface_name(), expected_iface);
             assert_eq!(handler.command_table(), expected_cmds);
         }
+    }
+
+    #[test]
+    fn service_set_diagnostics_snapshot_aggregates_bsd_nifm_friend_and_audio_counters() {
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::{
+            BUF_A0_VA, BUF_B0_VA, resolve_move_session,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = register_default_services(router.registry_mut()).unwrap();
+        let mut mem = MockGuestMem::new();
+
+        assert_eq!(set.diagnostics_snapshot(), ServiceDiagnostics::default());
+        assert_eq!(
+            set.diagnostics_snapshot()
+                .total_offline_network_rejections(),
+            0
+        );
+
+        // 1. Trigger bsd offline rejection (Connect) + infinite-timeout Select.
+        let (_g, bsd_sess) = open_direct_session(&mut kernel, &mut router, "bsd:u");
+        let mut sock_in = Vec::new();
+        sock_in.extend_from_slice(&BSD_AF_INET.to_le_bytes());
+        sock_in.extend_from_slice(&BSD_SOCK_STREAM.to_le_bytes());
+        sock_in.extend_from_slice(&0_u32.to_le_bytes());
+        let sock_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            bsd_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &sock_in),
+        );
+        let fd = i32::from_le_bytes(sock_resp.raw_out[..4].try_into().unwrap());
+        let _ = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            bsd_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 14, &fd.to_le_bytes()),
+        );
+        let mut sel_inf = vec![0_u8; 25];
+        sel_inf[0..4].copy_from_slice(&1_i32.to_le_bytes());
+        sel_inf[24] = 1;
+        let _ = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            bsd_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &sel_inf),
+        );
+
+        // 2. Trigger nifm offline rejections (GetCurrentIpAddress + IRequest::GetResult).
+        let (_g, nifm_root) = open_direct_session(&mut kernel, &mut router, "nifm:u");
+        let gen_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            nifm_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        let gen_sess = resolve_move_session(&kernel, gen_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                gen_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 12, &[]),
+            )
+            .result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+        let req_obj = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            gen_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        let req_sess = resolve_move_session(&kernel, req_obj.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                req_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            NIFM_NO_INTERNET_CONNECTION
+        );
+
+        // 3. Trigger friend offline rejection (INotificationService::Pop).
+        let (_g, friend_root) = open_direct_session(&mut kernel, &mut router, "friend:u");
+        let notif = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            friend_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1_u8; 16]),
+        );
+        let notif_sess = resolve_move_session(&kernel, notif.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                notif_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            FRIEND_NOTIFICATION_QUEUE_EMPTY
+        );
+
+        // 4. Trigger audout instant release.
+        let (_g, aud_mgr) = open_direct_session(&mut kernel, &mut router, "audout:u");
+        let mut open_raw = Vec::new();
+        open_raw.extend_from_slice(&48_000_u32.to_le_bytes());
+        open_raw.extend_from_slice(&2_u16.to_le_bytes());
+        open_raw.extend_from_slice(&0_u16.to_le_bytes());
+        let b_name = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: AUDIO_DEVICE_NAME_SIZE as u64,
+            flags: 0,
+        };
+        let aud_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            aud_mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_name], &[], 1, &open_raw),
+        );
+        let aud_sess = resolve_move_session(&kernel, aud_open.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                aud_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut desc = vec![0_u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        desc[0x18..0x20].copy_from_slice(&480_u64.to_le_bytes());
+        mem.write_raw(BUF_A0_VA, &desc);
+        let a_desc = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: desc.len() as u64,
+            flags: 0,
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                aud_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[a_desc],
+                    &[],
+                    &[],
+                    3,
+                    &0x1234_u64.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        let snap = set.diagnostics_snapshot();
+        assert_eq!(
+            snap,
+            ServiceDiagnostics {
+                bsd_offline_rejections: 1,
+                bsd_infinite_timeout_immediate_returns: 1,
+                nifm_offline_rejections: 2,
+                friend_offline_rejections: 1,
+                audout_instant_releases: 1,
+            }
+        );
+        assert_eq!(snap.total_offline_network_rejections(), 4);
+        assert_eq!(set.bsd_state().lock().unwrap().offline_rejections(), 1);
+        assert_eq!(set.nifm_state().lock().unwrap().offline_rejections(), 2);
+        assert_eq!(set.friend_state().lock().unwrap().offline_rejections(), 1);
+        assert_eq!(
+            set.audio_state().lock().unwrap().audout_instant_releases(),
+            1
+        );
     }
 }

@@ -10,7 +10,7 @@ use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, paint_live_video, to_color32, to_color32_alpha};
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry};
+use crate::runner::{CliRunner, LiveTelemetry, format_active_buttons};
 use crate::settings_ui::{
     first_overlay_palette_default, library_view_label, overlay_palette_choices, sync_linked_layers,
     theme_display_name, ui_palette_choices,
@@ -446,6 +446,20 @@ fn render_runner_panel(
                     }
                 });
             });
+            if runner.is_running() {
+                let active_btns = runner.active_input_buttons();
+                let hint = if active_btns != 0 {
+                    format!(
+                        "INPUT: Teclado [{}]  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Espaço: +",
+                        format_active_buttons(active_btns)
+                    )
+                } else {
+                    String::from(
+                        "INPUT: Teclado  •  Setas: D-Pad • Z/Enter: A • X: B • A/S: X/Y • Q/E: L/R • Espaço: +",
+                    )
+                };
+                ui.label(RichText::new(hint).size(11.0).color(pal.muted));
+            }
             ui.separator();
             if runner.is_running()
                 && !*show_console_log

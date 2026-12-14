@@ -351,6 +351,8 @@ pub struct IrProgram {
     next_value_id: u32,
     next_block_id: u32,
     next_local_id: u32,
+    value_index: Vec<Option<(usize, usize)>>,
+    block_index: Vec<Option<usize>>,
 }
 
 impl IrProgram {
@@ -365,6 +367,8 @@ impl IrProgram {
             next_value_id: 0,
             next_block_id: 0,
             next_local_id: 0,
+            value_index: Vec::new(),
+            block_index: Vec::new(),
         }
     }
 
@@ -385,10 +389,12 @@ impl IrProgram {
 
     /// Appends a previously reserved [`BlockId`] to `blocks` in topological emission order.
     pub fn push_block(&mut self, id: BlockId) {
+        let block_idx = self.blocks.len();
         self.blocks.push(Block {
             id,
             insts: Vec::new(),
         });
+        set_dense_slot(&mut self.block_index, id.0, block_idx);
     }
 
     /// Appends a new empty basic block and returns its [`BlockId`].
@@ -398,12 +404,32 @@ impl IrProgram {
         id
     }
 
+    fn find_block_idx_indexed(&self, block_id: BlockId) -> Option<usize> {
+        let key = usize::try_from(block_id.0).ok()?;
+        let &Some(idx) = self.block_index.get(key)? else {
+            return None;
+        };
+        self.blocks
+            .get(idx)
+            .is_some_and(|b| b.id == block_id)
+            .then_some(idx)
+    }
+
+    fn find_block_idx(&self, block_id: BlockId) -> Option<usize> {
+        self.find_block_idx_indexed(block_id)
+            .or_else(|| self.blocks.iter().position(|b| b.id == block_id))
+    }
+
     /// Appends an SSA instruction to `block_id` and returns its [`ValueId`].
     pub fn emit(&mut self, block_id: BlockId, ty: Option<IrType>, inst: Inst) -> ValueId {
         let id = ValueId(self.next_value_id);
         self.next_value_id = self.next_value_id.saturating_add(1);
-        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == block_id) {
+        if let Some(block_idx) = self.find_block_idx(block_id)
+            && let Some(block) = self.blocks.get_mut(block_idx)
+        {
+            let inst_idx = block.insts.len();
             block.insts.push(InstNode { id, ty, inst });
+            set_dense_slot(&mut self.value_index, id.0, (block_idx, inst_idx));
         }
         id
     }
@@ -415,9 +441,22 @@ impl IrProgram {
         u32::try_from(total).unwrap_or(u32::MAX)
     }
 
-    /// Looks up an [`InstNode`] by its [`ValueId`].
+    fn get_inst_indexed(&self, value: ValueId) -> Option<&InstNode> {
+        let key = usize::try_from(value.0).ok()?;
+        let &Some((block_idx, inst_idx)) = self.value_index.get(key)? else {
+            return None;
+        };
+        let node = self.blocks.get(block_idx)?.insts.get(inst_idx)?;
+        (node.id == value).then_some(node)
+    }
+
+    /// Looks up an [`InstNode`] by its [`ValueId`] in `O(1)` via the dense value index,
+    /// falling back to a linear scan only if the index slot is absent or stale.
     #[must_use]
     pub fn get_inst(&self, value: ValueId) -> Option<&InstNode> {
+        if let Some(node) = self.get_inst_indexed(value) {
+            return Some(node);
+        }
         for block in &self.blocks {
             for node in &block.insts {
                 if node.id == value {
@@ -431,10 +470,71 @@ impl IrProgram {
     /// Returns whether `block_id` already ends in a terminator instruction.
     #[must_use]
     pub fn is_block_terminated(&self, block_id: BlockId) -> bool {
-        self.blocks
-            .iter()
-            .find(|b| b.id == block_id)
+        self.find_block_idx(block_id)
+            .and_then(|idx| self.blocks.get(idx))
             .and_then(|b| b.insts.last())
             .is_some_and(|n| n.inst.is_terminator())
+    }
+}
+
+fn set_dense_slot<T: Copy>(table: &mut Vec<Option<T>>, id: u32, val: T) {
+    if let Ok(key) = usize::try_from(id)
+        && let Some(need_len) = key.checked_add(1)
+    {
+        table.resize(table.len().max(need_len), None);
+        if let Some(slot) = table.get_mut(key) {
+            *slot = Some(val);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_value_and_block_indices_handle_out_of_order_and_manual_fallback() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let b0 = prog.reserve_block_id();
+        let b1 = prog.reserve_block_id();
+        // Push b1 before b0 to exercise non-identity block_id -> block_idx mapping and non-shrinking insert.
+        prog.push_block(b1);
+        prog.push_block(b0);
+        assert_eq!(prog.find_block_idx_indexed(b1), Some(0));
+        assert_eq!(prog.find_block_idx_indexed(b0), Some(1));
+        assert_eq!(prog.block_index, vec![Some(1), Some(0)]);
+
+        let v0 = prog.emit(b0, Some(IrType::U32), Inst::ConstU32(42));
+        let v1 = prog.emit(b1, Some(IrType::U32), Inst::ConstU32(99));
+        assert_eq!(
+            prog.get_inst_indexed(v0).map(|n| &n.inst),
+            Some(&Inst::ConstU32(42))
+        );
+        assert_eq!(
+            prog.get_inst_indexed(v1).map(|n| &n.inst),
+            Some(&Inst::ConstU32(99))
+        );
+        assert_eq!(prog.value_index, vec![Some((1, 0)), Some((0, 0))]);
+        assert_eq!(prog.get_inst(ValueId(999)), None);
+        assert!(!prog.is_block_terminated(b0));
+        prog.emit(b0, None, Inst::Return);
+        assert!(prog.is_block_terminated(b0));
+
+        // Hand-constructed / externally mutated block falls back cleanly to linear scan.
+        prog.blocks.push(Block {
+            id: BlockId(5),
+            insts: vec![InstNode {
+                id: ValueId(50),
+                ty: Some(IrType::U32),
+                inst: Inst::ConstU32(7),
+            }],
+        });
+        assert_eq!(prog.get_inst_indexed(ValueId(50)), None);
+        assert_eq!(
+            prog.get_inst(ValueId(50)).map(|n| &n.inst),
+            Some(&Inst::ConstU32(7))
+        );
+        assert_eq!(prog.find_block_idx_indexed(BlockId(5)), None);
+        assert_eq!(prog.find_block_idx(BlockId(5)), Some(2));
     }
 }

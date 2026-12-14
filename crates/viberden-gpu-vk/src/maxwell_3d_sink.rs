@@ -1466,6 +1466,7 @@ struct WorkerState {
     config: VkMaxwell3dSinkConfig,
     session: Option<Maxwell3dVkSession>,
     depth_reconfigures: Arc<AtomicU64>,
+    pipelines_evicted: Arc<AtomicU64>,
 }
 
 impl WorkerState {
@@ -1635,6 +1636,8 @@ impl WorkerState {
         } else {
             None
         };
+        let evicted = session.pipelines_evicted();
+        self.pipelines_evicted.store(evicted, Ordering::Relaxed);
         Ok((color_raw, depth, stencil))
     }
 
@@ -1689,7 +1692,10 @@ pub struct VkMaxwell3dSink {
     config: VkMaxwell3dSinkConfig,
     translate_config: TranslateConfig,
     worker: Option<WorkerHandle>,
+    pipelines_evicted: Arc<AtomicU64>,
     last_vk_error: Option<String>,
+    shader_watchdog_reports: u64,
+    last_shader_watchdog: Option<String>,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -1723,7 +1729,10 @@ impl VkMaxwell3dSink {
             config,
             translate_config,
             worker: None,
+            pipelines_evicted: Arc::new(AtomicU64::new(0)),
             last_vk_error: None,
+            shader_watchdog_reports: 0,
+            last_shader_watchdog: None,
         }
     }
 
@@ -1739,6 +1748,24 @@ impl VkMaxwell3dSink {
         self.last_vk_error.as_deref()
     }
 
+    /// Returns the cumulative count of shader translation watchdog alerts observed by this sink.
+    #[must_use]
+    pub const fn shader_watchdog_reports(&self) -> u64 {
+        self.shader_watchdog_reports
+    }
+
+    /// Returns the most recent formatted shader translation watchdog alert, if any.
+    #[must_use]
+    pub fn last_shader_watchdog(&self) -> Option<&str> {
+        self.last_shader_watchdog.as_deref()
+    }
+
+    /// Returns the cumulative count of compiled Vulkan graphics pipelines evicted by the session pool.
+    #[must_use]
+    pub fn pipelines_evicted(&self) -> u64 {
+        self.pipelines_evicted.load(Ordering::Relaxed)
+    }
+
     /// Returns `true` if `VK_LAYER_KHRONOS_validation` is enabled for this sink.
     #[must_use]
     pub const fn validation_enabled(&self) -> bool {
@@ -1751,10 +1778,29 @@ impl VkMaxwell3dSink {
         config: &TranslateConfig,
         err_tag: &'static str,
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
-        translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
+        let res = translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
             self.last_vk_error = Some(err.to_string());
             GpuExecError::InvalidSurface(err_tag)
-        })
+        })?;
+        for alert in &res.stats.watchdog_alerts {
+            self.shader_watchdog_reports = self.shader_watchdog_reports.saturating_add(1);
+            let h = alert.shader_hash.0;
+            self.last_shader_watchdog = Some(format!(
+                "pass={} elapsed_ms={} ir_nodes={} hash={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                alert.pass_name,
+                alert.elapsed_ms,
+                alert.ir_nodes,
+                h[0],
+                h[1],
+                h[2],
+                h[3],
+                h[4],
+                h[5],
+                h[6],
+                h[7],
+            ));
+        }
+        Ok(res)
     }
 
     fn finish_worker_reply<T>(
@@ -1798,6 +1844,7 @@ impl VkMaxwell3dSink {
             let worker_alive = Arc::clone(&alive);
             let depth_reconfigures = Arc::new(AtomicU64::new(0));
             let worker_depth_reconfigures = Arc::clone(&depth_reconfigures);
+            let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -1805,6 +1852,7 @@ impl VkMaxwell3dSink {
                         config: cfg,
                         session: None,
                         depth_reconfigures: worker_depth_reconfigures,
+                        pipelines_evicted: worker_pipelines_evicted,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -10626,5 +10674,43 @@ mod tests {
                 "maxwell3d_tex_cb_out_of_range"
             ))
         );
+    }
+
+    #[test]
+    fn shader_watchdog_reports_and_pipelines_evicted_are_surfaced() {
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert_eq!(sink.shader_watchdog_reports(), 0);
+        assert_eq!(sink.last_shader_watchdog(), None);
+        assert_eq!(sink.pipelines_evicted(), 0);
+
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0f32.to_bits()),
+                enc_mov32i(1, 0.0f32.to_bits()),
+                enc_mov32i(2, 0.0f32.to_bits()),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        let cfg = viberden_shader::TranslateConfig {
+            watchdog_threshold_ms: 0,
+            ..viberden_shader::TranslateConfig::default()
+        };
+        let _ = sink
+            .translate_stage_shader(&fs, &cfg, "maxwell3d_fs_translate_failed")
+            .unwrap();
+        assert!(sink.shader_watchdog_reports() >= 1);
+        let last = sink.last_shader_watchdog().unwrap();
+        assert!(
+            last.contains("pass=")
+                && last.contains("elapsed_ms=")
+                && last.contains("ir_nodes=")
+                && last.contains("hash="),
+            "unexpected watchdog format: {last}"
+        );
+
+        sink.pipelines_evicted.store(3, Ordering::Relaxed);
+        assert_eq!(sink.pipelines_evicted(), 3);
     }
 }

@@ -623,10 +623,12 @@ pub(super) fn lower_maxwell_general_cfg(
     ctx.set_cur_block(entry_block);
     ctx.init_cfg_entry_locals(pc_local, loop_header);
 
+    let bindless_trace_visits = ctx.bindless_trace_visits();
     Ok(MaxwellLowerOutput {
         program: ctx.into_program(),
         instructions_decoded: decoded_count,
         unknown_opcodes_mitigated: unknown_mitigated,
+        bindless_trace_visits,
     })
 }
 

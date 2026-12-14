@@ -10,7 +10,9 @@ use crate::frontend::maxwell::cfg;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::{MaxwellHeader, PixelImap};
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
-use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
+use crate::ir::{
+    AttrId, BlockId, CbufBinding, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId,
+};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,7 @@ pub struct MaxwellLowerOutput {
     pub program: IrProgram,
     pub instructions_decoded: u32,
     pub unknown_opcodes_mitigated: u32,
+    pub bindless_trace_visits: u32,
 }
 
 const REG_RZ: usize = 255;
@@ -44,7 +47,8 @@ pub(super) struct LowerCtx<'a> {
     pred_locals: [Option<LocalId>; 8],
     dirty_regs: [bool; 256],
     dirty_preds: [bool; 8],
-    ir_visit_budget: u32,
+    bindless_budget: IrPassBudget,
+    bindless_memo: MemoCache<CbufBinding>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -68,7 +72,8 @@ impl<'a> LowerCtx<'a> {
             pred_locals: [None; 8],
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
-            ir_visit_budget,
+            bindless_budget: IrPassBudget::new(ir_visit_budget),
+            bindless_memo: MemoCache::default(),
         }
     }
 
@@ -90,23 +95,31 @@ impl<'a> LowerCtx<'a> {
             pred_locals: [None; 8],
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
-            ir_visit_budget,
+            bindless_budget: IrPassBudget::new(ir_visit_budget),
+            bindless_memo: MemoCache::default(),
         }
     }
 
     pub(super) fn resolve_bindless_cbuf(
-        &self,
+        &mut self,
         handle: ValueId,
         offset: u32,
     ) -> Result<(u32, u32), ShaderError> {
-        let mut budget = IrPassBudget::new(self.ir_visit_budget);
-        let mut memo = MemoCache::default();
-        trace_unique_cbuf_origin(&self.program, handle, &mut budget, &mut memo)?
-            .map(|cb| (cb.binding, cb.max_byte_offset))
-            .ok_or(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "bindless texture handle cannot be traced to unique static cbuf offset",
-            })
+        trace_unique_cbuf_origin(
+            &self.program,
+            handle,
+            &mut self.bindless_budget,
+            &mut self.bindless_memo,
+        )?
+        .map(|cb| (cb.binding, cb.max_byte_offset))
+        .ok_or(ShaderError::UnsupportedFeature {
+            offset,
+            detail: "bindless texture handle cannot be traced to unique static cbuf offset",
+        })
+    }
+
+    pub(super) const fn bindless_trace_visits(&self) -> u32 {
+        self.bindless_budget.visited()
     }
 
     pub(super) const fn cur_block(&self) -> BlockId {
@@ -2125,10 +2138,12 @@ pub fn lower_maxwell(
         }
     }
 
+    let bindless_trace_visits = ctx.bindless_trace_visits();
     Ok(MaxwellLowerOutput {
         program: ctx.program,
         instructions_decoded: decoded_count,
         unknown_opcodes_mitigated: ctx.unknown_mitigated,
+        bindless_trace_visits,
     })
 }
 
@@ -2870,5 +2885,94 @@ mod tests {
             lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn b1_shared_bindless_memo_and_budget_is_linear_and_rejects_divergent_select() {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let ldc_r4_c0_10 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (0x10u64 << 20) | PT | (255u64 << 8) | 4;
+        let ldc_r5_c0_14 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (0x14u64 << 20) | PT | (255u64 << 8) | 5;
+        let sel_r4_r4_r4 = (0x5CA0u64 << 48) | (4u64 << 20) | PT | (4u64 << 8) | 4;
+        let sel_r4_r4_r5 = (0x5CA0u64 << 48) | (5u64 << 20) | PT | (4u64 << 8) | 4;
+        let tex_b_r0_r2_r4 = (0xDE80u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (4u64 << 20)
+            | PT
+            | (2u64 << 8);
+
+        let n = 1024usize;
+        let mut insns = Vec::with_capacity(2 * n + 2);
+        insns.push(ldc_r4_c0_10);
+        insns.extend(std::iter::repeat_n(sel_r4_r4_r4, n));
+        insns.extend(std::iter::repeat_n(tex_b_r0_r2_r4, n));
+        insns.push(exit_pt());
+        let code = pack_bundles(&insns);
+
+        let cfg = TranslateConfig::default();
+        let lowered = lower_maxwell(&hdr, &code, &cfg).unwrap();
+        // Shared memo visits each Select + LDC at most once (1025 total, well below 8 * N).
+        assert!(
+            lowered.bindless_trace_visits <= 8 * 1024,
+            "expected O(N) visits, got {}",
+            lowered.bindless_trace_visits
+        );
+        assert!(lowered.bindless_trace_visits > 1000);
+
+        let translated = crate::translate_maxwell_parts(&hdr, &code, &cfg).unwrap();
+        assert_eq!(translated.stats.watchdog_alerts.len(), 0);
+
+        // Divergent Select origins (c[0][0x10] vs c[0][0x14]) MUST still fail closed.
+        let bad_code = pack_bundles(&[
+            ldc_r4_c0_10,
+            ldc_r5_c0_14,
+            sel_r4_r4_r5,
+            tex_b_r0_r2_r4,
+            exit_pt(),
+        ]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &bad_code, &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn b1_release_timing_probe_n1024_and_n1536() {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let ldc_r4_c0_10 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (0x10u64 << 20) | PT | (255u64 << 8) | 4;
+        let sel_r4_r4_r4 = (0x5CA0u64 << 48) | (4u64 << 20) | PT | (4u64 << 8) | 4;
+        let tex_b_r0_r2_r4 = (0xDE80u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (4u64 << 20)
+            | PT
+            | (2u64 << 8);
+        let cfg = TranslateConfig::default();
+        for n in [1024usize, 1536usize] {
+            let mut insns = Vec::with_capacity(2 * n + 2);
+            insns.push(ldc_r4_c0_10);
+            insns.extend(std::iter::repeat_n(sel_r4_r4_r4, n));
+            insns.extend(std::iter::repeat_n(tex_b_r0_r2_r4, n));
+            insns.push(exit_pt());
+            let code = pack_bundles(&insns);
+            let t0 = std::time::Instant::now();
+            let res = crate::translate_maxwell_parts(&hdr, &code, &cfg).unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let lowered = lower_maxwell(&hdr, &code, &cfg).unwrap();
+            eprintln!(
+                "[B1_BENCH] N={n} elapsed_ms={elapsed_ms:.3} ir_nodes={} visits={} watchdogs={}",
+                lowered.program.node_count(),
+                lowered.bindless_trace_visits,
+                res.stats.watchdog_alerts.len(),
+            );
+            assert_eq!(res.stats.watchdog_alerts.len(), 0);
+        }
     }
 }

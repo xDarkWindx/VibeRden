@@ -817,11 +817,6 @@ impl MaxwellDmaState {
             let range = make_gpu_range(context, va, byte_len)?;
             return Ok((DmaOperandLayout::Linear1D, byte_len, range));
         }
-        if self.line_count == 0 {
-            return Err(MaxwellFrontError::InvalidDmaConfig(
-                "DMA line_count must be non-zero in multi-line mode",
-            ));
-        }
         match regs.layout {
             DmaMemoryLayout::Pitch => {
                 let line_bytes = u64::from(self.line_length_in)

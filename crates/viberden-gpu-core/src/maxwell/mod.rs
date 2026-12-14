@@ -113,7 +113,8 @@ pub enum MaxwellFrontError {
         /// Total expected payload bytes (`line_length_in * line_count`).
         expected_bytes: usize,
     },
-    /// GPU virtual address or `[gpu_va, gpu_va + len)` range failed validation (zero, >40-bit, or wrap).
+    /// GPU virtual address or `[gpu_va, gpu_va + len)` range failed validation (zero-length,
+    /// `> 40-bit`, or arithmetic wrap/underflow; note that `gpu_va == 0` with `len > 0` is valid).
     InvalidAddressRange {
         /// Static context label identifying the failing operand.
         context: &'static str,

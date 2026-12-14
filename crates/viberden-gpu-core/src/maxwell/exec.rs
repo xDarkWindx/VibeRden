@@ -20,10 +20,11 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::{
     DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
-    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp,
-    Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, MaxwellComputeEngine,
-    MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller, PullerLimits,
-    SemaphoreAcquireOp, SemaphoreAction, SyncpointAction, block_linear_footprint_bytes,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp,
+    MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp,
+    Maxwell3dOpKind, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits,
+    Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
+    block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
     exec_3d::{
         build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
@@ -486,6 +487,12 @@ pub struct SignedPitchedCopy {
 
 /// Executes a 2D pitched-to-pitched DMA copy supporting signed (positive or inverted/negative)
 /// `pitch_in` and `pitch_out` strides (`Vibeden@e6822ae5`).
+///
+/// Pre-validates pitch magnitude, `max_surface_bytes`, signed address arithmetic, and 40-bit
+/// Maxwell GPU VA bounds (`end <= 1 << 40`) across all four copy endpoints (`src_va`, `last_src`,
+/// `dst_va`, `last_dst`) before performing any bus I/O. Bus-level mapping/fault checks still occur
+/// per row during `read_gpu`/`write_gpu` (this pre-validation covers arithmetic and 40-bit VA
+/// bounds, not bus-mapping atomicity across intermediate lines).
 pub fn execute_pitched_copy_signed(
     bus: &mut dyn GpuMemoryBus,
     copy: SignedPitchedCopy,
@@ -516,7 +523,11 @@ pub fn execute_pitched_copy_signed(
     let last_dst = offset_signed_va(copy.dst_va, copy.pitch_out, last_line)?;
     let line_len_u64 = u64::from(copy.line_length_bytes);
     for va in [copy.src_va, last_src, copy.dst_va, last_dst] {
-        if va.get().checked_add(line_len_u64).is_none() {
+        if va
+            .get()
+            .checked_add(line_len_u64)
+            .is_none_or(|end| end > MAX_GPU_VA_40_EXCLUSIVE)
+        {
             return Err(GpuExecError::UnmappedGpuVa {
                 gpu_va: va,
                 len: ByteLen::new(line_len_u64),
@@ -5560,6 +5571,8 @@ mod tests {
 
     #[test]
     fn execute_pitched_copy_signed_prevalidates_row_end_overflow_before_io() {
+        use super::MAX_GPU_VA_40_EXCLUSIVE;
+
         struct CountingBus {
             io_calls: usize,
         }
@@ -5613,6 +5626,40 @@ mod tests {
                 line_length_bytes: 4,
                 line_count: 2,
             },
+            // 40-bit Maxwell VA ceiling exceeded on each of the 4 endpoints (src_va, last_src,
+            // dst_va, last_dst) must also fail closed before any bus I/O.
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 2),
+                dst_va: GpuVAddr::new(0x1000),
+                pitch_in: -4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 6),
+                dst_va: GpuVAddr::new(0x1000),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(0x1000),
+                dst_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 2),
+                pitch_in: 4,
+                pitch_out: -4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(0x1000),
+                dst_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 6),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
         ] {
             let mut cbus = CountingBus { io_calls: 0 };
             assert!(matches!(
@@ -5620,6 +5667,30 @@ mod tests {
                 Err(GpuExecError::UnmappedGpuVa { .. })
             ));
             assert_eq!(cbus.io_calls, 0);
+        }
+
+        // Exact 40-bit VA ceiling (end == MAX_GPU_VA_40_EXCLUSIVE) succeeds across all 4 endpoints.
+        for ok_copy in [
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 4),
+                dst_va: GpuVAddr::new(0x1000),
+                pitch_in: -4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(0x1000),
+                dst_va: GpuVAddr::new(MAX_GPU_VA_40_EXCLUSIVE - 8),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 2,
+            },
+        ] {
+            let mut cbus = CountingBus { io_calls: 0 };
+            execute_pitched_copy_signed(&mut cbus, ok_copy, 64).unwrap();
+            assert_eq!(cbus.io_calls, 4);
         }
     }
 

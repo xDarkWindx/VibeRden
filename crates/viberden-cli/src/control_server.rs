@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -227,6 +227,17 @@ pub(crate) fn dispatch_wire_request(
     }
 }
 
+fn trim_line_endings(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b'\n' || last == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Serves newline-delimited JSON-RPC requests over an already-connected local stream.
 pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
     mut reader: R,
@@ -234,19 +245,48 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
     state: &Mutex<ControlSessionState>,
 ) -> Result<(), String> {
     let limits = ControlLimits::default();
-    let mut line = String::new();
+    let max_read = u64::try_from(limits.max_line_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(3);
+    let mut raw = Vec::new();
     loop {
-        line.clear();
+        raw.clear();
         let read = reader
-            .read_line(&mut line)
+            .by_ref()
+            .take(max_read)
+            .read_until(b'\n', &mut raw)
             .map_err(|err| format!("control stream read error: {err}"))?;
         if read == 0 {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let response = match decode_request_line(trimmed, limits) {
-            Ok(req) => dispatch_wire_request(req, state),
-            Err(err) => WireResponse::from_control_error(None, &err),
+        let trimmed_bytes = trim_line_endings(&raw);
+        if trimmed_bytes.len() > limits.max_line_bytes {
+            let response = WireResponse::from_control_error(
+                None,
+                &ControlError::LineTooLong {
+                    actual: trimmed_bytes.len(),
+                    limit: limits.max_line_bytes,
+                },
+            );
+            let encoded = encode_response_line(&response);
+            writeln!(writer, "{encoded}")
+                .map_err(|err| format!("control stream write error: {err}"))?;
+            writer
+                .flush()
+                .map_err(|err| format!("control stream flush error: {err}"))?;
+            break;
+        }
+        let response = match std::str::from_utf8(trimmed_bytes) {
+            Ok(trimmed) => match decode_request_line(trimmed, limits) {
+                Ok(req) => dispatch_wire_request(req, state),
+                Err(err) => WireResponse::from_control_error(None, &err),
+            },
+            Err(_) => WireResponse::from_control_error(
+                None,
+                &ControlError::InvalidRequest(String::from(
+                    "control request line is not valid UTF-8",
+                )),
+            ),
         };
         let encoded = encode_response_line(&response);
         writeln!(writer, "{encoded}")
@@ -450,8 +490,10 @@ impl ControlServerHandle {
         }
     }
 
-    /// Signals shutdown and joins the background server thread (waking a blocked accept if needed).
-    pub(crate) fn shutdown(mut self) {
+    fn shutdown_inner(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
         self.quit_requested.store(true, Ordering::Release);
         #[cfg(windows)]
         {
@@ -472,6 +514,17 @@ impl ControlServerHandle {
         {
             let _ = std::fs::remove_file(&self.socket_path);
         }
+    }
+
+    /// Signals shutdown and joins the background server thread (waking a blocked accept if needed).
+    pub(crate) fn shutdown(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+impl Drop for ControlServerHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 
@@ -596,7 +649,7 @@ mod tests {
                 false,
                 Arc::clone(&quit),
             )));
-            let server = ControlServerHandle::spawn(
+            let mut server = ControlServerHandle::spawn(
                 Path::new(&pipe_name),
                 Arc::clone(&state),
                 Arc::clone(&quit),
@@ -657,7 +710,7 @@ mod tests {
                 false,
                 Arc::clone(&idle_quit),
             )));
-            let idle_server = ControlServerHandle::spawn(
+            let mut idle_server = ControlServerHandle::spawn(
                 Path::new(&idle_pipe),
                 idle_state,
                 Arc::clone(&idle_quit),
@@ -666,6 +719,97 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             idle_server.shutdown();
             assert!(idle_quit.load(Ordering::Acquire));
+            drop(idle_server);
+        }
+    }
+
+    #[test]
+    fn handle_client_stream_bounds_unterminated_overlong_line_without_unbounded_alloc() {
+        let limits = viberden_control::protocol::ControlLimits::default();
+        let quit = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(ControlSessionState::new(
+            String::from("[Policy] effective: default"),
+            false,
+            quit,
+        )));
+
+        // 1) Exact max_line_bytes with CRLF is accepted cleanly (tests `>` vs `>=` and `\r\n` trim).
+        let base_req = "{\"id\":1,\"method\":\"status\"}";
+        let mut exact_line = String::from(base_req);
+        while exact_line.len() < limits.max_line_bytes {
+            exact_line.push(' ');
+        }
+        assert_eq!(exact_line.len(), limits.max_line_bytes);
+        exact_line.push_str("\r\n");
+        let mut out_exact = Vec::new();
+        handle_client_stream(Cursor::new(exact_line.as_bytes()), &mut out_exact, &state).unwrap();
+        let text_exact = String::from_utf8(out_exact).unwrap();
+        assert!(text_exact.contains("\"ok\":true") && text_exact.contains("\"id\":1"));
+
+        // 2) Invalid UTF-8 line returns InvalidRequest without panicking.
+        let mut out_utf8 = Vec::new();
+        handle_client_stream(
+            Cursor::new(&[0xFFu8, 0xFE, b'\n'][..]),
+            &mut out_utf8,
+            &state,
+        )
+        .unwrap();
+        let text_utf8 = String::from_utf8(out_utf8).unwrap();
+        assert!(
+            text_utf8.contains("\"code\":\"invalid_request\"")
+                && text_utf8.contains("not valid UTF-8")
+        );
+
+        // 3) Unterminated overlong payload (max_line_bytes + 4096, no '\n') returns LineTooLong
+        //    and stops reading at the bounded cap instead of buffering all bytes.
+        let overlong = vec![b'a'; limits.max_line_bytes + 4096];
+        let mut cursor = Cursor::new(overlong.as_slice());
+        let mut out_over = Vec::new();
+        handle_client_stream(&mut cursor, &mut out_over, &state).unwrap();
+        let text_over = String::from_utf8(out_over).unwrap();
+        assert!(text_over.contains("\"code\":\"line_too_long\""));
+        assert!(
+            cursor.position() <= u64::try_from(limits.max_line_bytes).unwrap() + 3,
+            "stream consumed {} bytes past bounded cap",
+            cursor.position()
+        );
+    }
+
+    #[test]
+    fn control_server_handle_drop_shuts_down_thread_and_releases_pipe() {
+        #[cfg(windows)]
+        {
+            let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pipe_name = format!(r"\\.\pipe\viberden-raii-drop-{}-{seq}", std::process::id());
+            let quit1 = Arc::new(AtomicBool::new(false));
+            let state1 = Arc::new(Mutex::new(ControlSessionState::new(
+                String::from("[Policy] effective: drop1"),
+                false,
+                Arc::clone(&quit1),
+            )));
+            {
+                let _server =
+                    ControlServerHandle::spawn(Path::new(&pipe_name), state1, Arc::clone(&quit1))
+                        .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                // Drop without calling `.shutdown()`!
+            }
+            assert!(quit1.load(Ordering::Acquire));
+
+            // Immediately re-binding the exact same pipe name proves Drop joined the thread and
+            // released the FILE_FLAG_FIRST_PIPE_INSTANCE OS handle.
+            let quit2 = Arc::new(AtomicBool::new(false));
+            let state2 = Arc::new(Mutex::new(ControlSessionState::new(
+                String::from("[Policy] effective: drop2"),
+                false,
+                Arc::clone(&quit2),
+            )));
+            let mut server2 =
+                ControlServerHandle::spawn(Path::new(&pipe_name), state2, Arc::clone(&quit2))
+                    .unwrap();
+            server2.shutdown();
+            assert!(quit2.load(Ordering::Acquire));
+            drop(server2);
         }
     }
 }

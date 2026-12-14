@@ -4234,7 +4234,11 @@ fn compute_run_health_summary(
         StopReason::ProcessExited | StopReason::AllThreadsExited
     );
     let unmapped_faults = u64::from(matches!(report.stop_reason, StopReason::MemoryFault { .. }));
-    let gpu_device_errors: u64 = gpu_exec_diag.exec_errors.values().copied().sum();
+    let gpu_device_errors: u64 = gpu_exec_diag
+        .exec_errors
+        .values()
+        .copied()
+        .fold(gpu_exec_diag.exec_errors_overflow, u64::saturating_add);
     let svc_breaks = u64::try_from(report.break_events.len()).unwrap_or(u64::MAX);
     let benchmark_valid = clean_exit
         && svc_breaks == 0
@@ -4438,7 +4442,7 @@ fn run_guest_image(
         }
     };
 
-    if let Some(server) = control_server {
+    if let Some(mut server) = control_server {
         server.shutdown();
     }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
@@ -11347,6 +11351,13 @@ mod tests {
         assert!(
             !super::compute_run_health_summary(&clean_report, &err_diag, ok_sel).benchmark_valid
         );
+
+        let mut overflow_diag = clean_diag.clone();
+        overflow_diag.exec_errors_overflow = 2;
+        let overflow_health =
+            super::compute_run_health_summary(&clean_report, &overflow_diag, ok_sel);
+        assert_eq!(overflow_health.gpu_device_errors, 2);
+        assert!(!overflow_health.benchmark_valid);
 
         let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
         assert!(

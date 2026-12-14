@@ -15,6 +15,7 @@ use crate::backend::spirv::ops::{
     OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL, OP_STORE,
     OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, push_op,
 };
+use crate::backend::spirv::types::SpvCapabilities;
 use crate::contract::{AlphaTestFunc, ColorOutputType, ShaderError, ShaderStage};
 use crate::ir::{AttrId, BlockId, Inst, IrProgram, SysVal, ValueId};
 
@@ -685,7 +686,7 @@ pub(super) fn emit_tex_query_or_grad(
             }
             let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
             let ll = lookup_val(lod, val_map)?;
-            b.needs_image_query = true;
+            b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
             let ty_si = b.ty_sampled_image_2d();
             let ty_img = b.ty_image_2d();
             let ty_v2u = b.ty_vec2_u32();
@@ -712,7 +713,7 @@ pub(super) fn emit_tex_query_or_grad(
             cbuf_byte_offset,
         } => {
             let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            b.needs_image_query = true;
+            b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
             let ty_si = b.ty_sampled_image_2d();
             let ty_img = b.ty_image_2d();
             let si_id = b.alloc_id();

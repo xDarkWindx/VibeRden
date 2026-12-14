@@ -4,6 +4,7 @@ pub mod emit;
 mod emit_alu;
 mod emit_io;
 mod ops;
+mod types;
 pub mod validate;
 
 pub use emit::{emit_spirv, emit_spirv_with_config, emit_spirv_with_outputs};

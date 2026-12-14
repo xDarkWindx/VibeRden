@@ -12,17 +12,16 @@ use crate::backend::spirv::ops::{
     BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX, BUILTIN_LOCAL_INVOCATION_ID,
     BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_SAMPLE_MASK,
     BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_VERTEX_INDEX, BUILTIN_WORKGROUP_ID,
-    CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
-    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET,
-    EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN,
-    OP_CAPABILITY, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
-    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL,
-    OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
-    OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER,
-    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE,
-    STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
-    encode_literal_string, push_op,
+    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
+    DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_LOCAL_SIZE,
+    EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE,
+    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_FSUB, OP_FUNCTION,
+    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE,
+    OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER,
+    OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT,
+    STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
+use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
     ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
@@ -69,28 +68,9 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) ty_ptr_in_f32: u32,
     pub(super) ty_ptr_out_f32: u32,
     pub(super) ty_ptr_uniform_u32: u32,
-    pub(super) ty_i32: Option<u32>,
-    pub(super) ty_vec4_i32: Option<u32>,
-    pub(super) ty_ptr_out_vec4_u32: Option<u32>,
-    pub(super) ty_ptr_out_u32: Option<u32>,
-    pub(super) ty_ptr_out_vec4_i32: Option<u32>,
-    pub(super) ty_ptr_out_i32: Option<u32>,
-    pub(super) ty_ptr_fn_u32: Option<u32>,
-    pub(super) ty_ptr_fn_bool: Option<u32>,
-    pub(super) ty_ptr_fn_f32: Option<u32>,
-    pub(super) ty_struct_u32_pair: Option<u32>,
-    pub(super) ty_vec2_f32: Option<u32>,
-    pub(super) ty_ptr_in_vec2_f32: Option<u32>,
-    pub(super) ty_vec2_u32: Option<u32>,
-    pub(super) ty_vec3_u32: Option<u32>,
-    pub(super) ty_ptr_in_u32: Option<u32>,
-    pub(super) ty_ptr_in_vec3_u32: Option<u32>,
-    pub(super) ty_image_2d: Option<u32>,
-    pub(super) ty_sampled_image_2d: Option<u32>,
-    pub(super) ty_ptr_uc_sampled_image_2d: Option<u32>,
+    pub(super) types: SpvTypeInterner,
     pub(super) glsl_ext_id: u32,
-    pub(super) needs_group_non_uniform: bool,
-    pub(super) needs_image_query: bool,
+    pub(super) capabilities: SpvCapabilities,
     pub(super) const_true: Option<u32>,
     pub(super) const_false: Option<u32>,
     pub(super) consts_u32: BTreeMap<u32, u32>,
@@ -127,28 +107,9 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_in_f32: 0,
             ty_ptr_out_f32: 0,
             ty_ptr_uniform_u32: 0,
-            ty_i32: None,
-            ty_vec4_i32: None,
-            ty_ptr_out_vec4_u32: None,
-            ty_ptr_out_u32: None,
-            ty_ptr_out_vec4_i32: None,
-            ty_ptr_out_i32: None,
-            ty_ptr_fn_u32: None,
-            ty_ptr_fn_bool: None,
-            ty_ptr_fn_f32: None,
-            ty_struct_u32_pair: None,
-            ty_vec2_f32: None,
-            ty_ptr_in_vec2_f32: None,
-            ty_vec2_u32: None,
-            ty_vec3_u32: None,
-            ty_ptr_in_u32: None,
-            ty_ptr_in_vec3_u32: None,
-            ty_image_2d: None,
-            ty_sampled_image_2d: None,
-            ty_ptr_uc_sampled_image_2d: None,
+            types: SpvTypeInterner::new(),
             glsl_ext_id: 0,
-            needs_group_non_uniform: false,
-            needs_image_query: false,
+            capabilities: SpvCapabilities::new(),
             const_true: None,
             const_false: None,
             consts_u32: BTreeMap::new(),
@@ -290,239 +251,136 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
-    pub(super) fn ty_struct_u32_pair(&mut self) -> u32 {
-        if let Some(id) = self.ty_struct_u32_pair {
+    pub(super) fn intern_type(&mut self, key: SpvTypeKey) -> u32 {
+        if let Some(id) = self.types.get(key) {
             return id;
         }
         let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_STRUCT,
-            &[id, self.ty_u32, self.ty_u32],
-        );
-        self.ty_struct_u32_pair = Some(id);
+        emit_type_op(key, id, &mut self.types_consts_vars);
+        self.types.insert(key, id);
         id
+    }
+
+    pub(super) fn ty_struct_u32_pair(&mut self) -> u32 {
+        self.intern_type(SpvTypeKey::StructPair {
+            first: self.ty_u32,
+            second: self.ty_u32,
+        })
     }
 
     pub(super) fn ty_vec2_f32(&mut self) -> u32 {
-        if let Some(id) = self.ty_vec2_f32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_VECTOR,
-            &[id, self.ty_f32, 2],
-        );
-        self.ty_vec2_f32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Vector {
+            elem: self.ty_f32,
+            count: 2,
+        })
     }
 
     pub(super) fn ty_ptr_in_vec2_f32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_in_vec2_f32 {
-            return id;
-        }
         let vec2 = self.ty_vec2_f32();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_INPUT, vec2],
-        );
-        self.ty_ptr_in_vec2_f32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: vec2,
+        })
     }
 
     pub(super) fn ty_vec2_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_vec2_u32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_VECTOR,
-            &[id, self.ty_u32, 2],
-        );
-        self.ty_vec2_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Vector {
+            elem: self.ty_u32,
+            count: 2,
+        })
     }
 
     pub(super) fn ty_vec3_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_vec3_u32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_VECTOR,
-            &[id, self.ty_u32, 3],
-        );
-        self.ty_vec3_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Vector {
+            elem: self.ty_u32,
+            count: 3,
+        })
     }
 
     pub(super) fn ty_ptr_in_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_in_u32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_INPUT, self.ty_u32],
-        );
-        self.ty_ptr_in_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: self.ty_u32,
+        })
     }
 
     pub(super) fn ty_ptr_in_vec3_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_in_vec3_u32 {
-            return id;
-        }
         let vec3 = self.ty_vec3_u32();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_INPUT, vec3],
-        );
-        self.ty_ptr_in_vec3_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: vec3,
+        })
     }
 
     pub(super) fn ty_image_2d(&mut self) -> u32 {
-        if let Some(id) = self.ty_image_2d {
-            return id;
-        }
-        let id = self.alloc_id();
-        // OpTypeImage: SampledType=f32, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_IMAGE,
-            &[id, self.ty_f32, 1, 0, 0, 0, 1, 0],
-        );
-        self.ty_image_2d = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Image2d {
+            sampled_ty: self.ty_f32,
+        })
     }
 
     pub(super) fn ty_sampled_image_2d(&mut self) -> u32 {
-        if let Some(id) = self.ty_sampled_image_2d {
-            return id;
-        }
         let img = self.ty_image_2d();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_SAMPLED_IMAGE,
-            &[id, img],
-        );
-        self.ty_sampled_image_2d = Some(id);
-        id
+        self.intern_type(SpvTypeKey::SampledImage { image_ty: img })
     }
 
     pub(super) fn ty_ptr_uc_sampled_image_2d(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_uc_sampled_image_2d {
-            return id;
-        }
         let si = self.ty_sampled_image_2d();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_UNIFORM_CONSTANT, si],
-        );
-        self.ty_ptr_uc_sampled_image_2d = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: si,
+        })
     }
 
     pub(super) fn ty_i32(&mut self) -> u32 {
-        if let Some(id) = self.ty_i32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(&mut self.types_consts_vars, OP_TYPE_INT, &[id, 32, 1]);
-        self.ty_i32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Int {
+            width: 32,
+            signed: true,
+        })
     }
 
     pub(super) fn ty_vec4_i32(&mut self) -> u32 {
-        if let Some(id) = self.ty_vec4_i32 {
-            return id;
-        }
         let i32_ty = self.ty_i32();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_VECTOR,
-            &[id, i32_ty, 4],
-        );
-        self.ty_vec4_i32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Vector {
+            elem: i32_ty,
+            count: 4,
+        })
     }
 
     pub(super) fn ty_ptr_out_vec4_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_out_vec4_u32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_OUTPUT, self.ty_vec4_u32],
-        );
-        self.ty_ptr_out_vec4_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_OUTPUT,
+            pointee: self.ty_vec4_u32,
+        })
     }
 
     pub(super) fn ty_ptr_out_u32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_out_u32 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_OUTPUT, self.ty_u32],
-        );
-        self.ty_ptr_out_u32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_OUTPUT,
+            pointee: self.ty_u32,
+        })
     }
 
     pub(super) fn ty_ptr_out_vec4_i32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_out_vec4_i32 {
-            return id;
-        }
         let vec4_i32 = self.ty_vec4_i32();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_OUTPUT, vec4_i32],
-        );
-        self.ty_ptr_out_vec4_i32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_OUTPUT,
+            pointee: vec4_i32,
+        })
     }
 
     pub(super) fn ty_ptr_out_i32(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_out_i32 {
-            return id;
-        }
         let i32_ty = self.ty_i32();
-        let id = self.alloc_id();
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_OUTPUT, i32_ty],
-        );
-        self.ty_ptr_out_i32 = Some(id);
-        id
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_OUTPUT,
+            pointee: i32_ty,
+        })
     }
 
     pub(super) fn ty_ptr_fn(&mut self, ty: IrType) -> Result<u32, ShaderError> {
-        let (slot, pointee) = match ty {
-            IrType::U32 => (&mut self.ty_ptr_fn_u32, self.ty_u32),
-            IrType::U1 => (&mut self.ty_ptr_fn_bool, self.ty_bool),
-            IrType::F32 => (&mut self.ty_ptr_fn_f32, self.ty_f32),
+        let pointee = match ty {
+            IrType::U32 => self.ty_u32,
+            IrType::U1 => self.ty_bool,
+            IrType::F32 => self.ty_f32,
             IrType::U64 | IrType::Vec4F32 => {
                 return Err(ShaderError::InvalidSpirv {
                     word_offset: 0,
@@ -530,18 +388,10 @@ impl<'a> SpirvBuilder<'a> {
                 });
             }
         };
-        if let Some(id) = *slot {
-            return Ok(id);
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        push_op(
-            &mut self.types_consts_vars,
-            OP_TYPE_POINTER,
-            &[id, STORAGE_FUNCTION, pointee],
-        );
-        *slot = Some(id);
-        Ok(id)
+        Ok(self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_FUNCTION,
+            pointee,
+        }))
     }
 
     pub(super) fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
@@ -716,7 +566,7 @@ impl<'a> SpirvBuilder<'a> {
                     VarKey::InputVertexIndex => BUILTIN_VERTEX_INDEX,
                     VarKey::InputInstanceIndex => BUILTIN_INSTANCE_INDEX,
                     _ => {
-                        self.needs_group_non_uniform = true;
+                        self.capabilities.enable(SpvCapabilities::GROUP_NON_UNIFORM);
                         BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID
                     }
                 };
@@ -1027,13 +877,7 @@ fn assemble_spirv_module(
     quantize_frag_depth: bool,
 ) -> Vec<u32> {
     let mut words = vec![SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, b.next_id, 0];
-    push_op(&mut words, OP_CAPABILITY, &[CAP_SHADER]);
-    if b.needs_group_non_uniform {
-        push_op(&mut words, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
-    }
-    if b.needs_image_query {
-        push_op(&mut words, OP_CAPABILITY, &[CAP_IMAGE_QUERY]);
-    }
+    b.capabilities.emit_into(&mut words);
 
     let mut ext_ops = vec![b.glsl_ext_id];
     ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
@@ -1220,17 +1064,18 @@ pub fn emit_spirv_with_config(
 mod tests {
     use super::*;
     use crate::backend::spirv::ops::{
-        DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMAX,
-        GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SIN, GLSL_SMAX,
-        GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, OP_BITCAST, OP_BITFIELD_INSERT,
-        OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_COMPOSITE_CONSTRUCT,
-        OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
-        OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL,
-        OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL, OP_FUNORD_LESS_THAN,
-        OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE, OP_IMAGE_FETCH,
-        OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB, OP_KILL, OP_LOGICAL_NOT_EQUAL,
-        OP_LOOP_MERGE, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC,
-        OP_SHIFT_RIGHT_LOGICAL, OP_SWITCH, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
+        CAP_GROUP_NON_UNIFORM, DEC_NO_CONTRACTION, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS,
+        GLSL_FLOOR, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS,
+        GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, OP_BITCAST,
+        OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND,
+        OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S,
+        OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV,
+        OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL, OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL,
+        OP_FUNORD_LESS_THAN, OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE,
+        OP_IMAGE_FETCH, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB,
+        OP_KILL, OP_LOGICAL_NOT_EQUAL, OP_LOOP_MERGE, OP_SELECT, OP_SHIFT_LEFT_LOGICAL,
+        OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SWITCH, OP_TYPE_IMAGE,
+        OP_TYPE_SAMPLED_IMAGE, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_UMUL_EXTENDED,
     };
     use crate::backend::spirv::validate::validate_spirv_structure;
     use crate::ir::IrPassBudget;
@@ -3030,5 +2875,106 @@ mod tests {
                 .unwrap(),
             emit_spirv_with_config(&vs, &DeviceCaps::default(), &cfg_on).unwrap()
         );
+    }
+
+    #[test]
+    fn emit_spirv_is_byte_identical_across_independent_instances() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let loc_u32 = prog.new_local(IrType::U32);
+        let lane = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let c7 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(7));
+        let mul_hi = prog.emit(blk, Some(IrType::U32), Inst::UMulHi(lane, c7));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreLocal {
+                local: loc_u32,
+                value: mul_hi,
+            },
+        );
+        let loaded = prog.emit(blk, Some(IrType::U32), Inst::LoadLocal(loc_u32));
+        let qsize = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dSize {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                lod: loaded,
+                component: 0,
+            },
+        );
+        let qlevels = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dLevels {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+        );
+        let qsum = prog.emit(blk, Some(IrType::U32), Inst::IAdd(qsize, qlevels));
+        let pc_x = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::PointCoord(0),
+            },
+        );
+        let fval = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(qsum));
+        let out_r = prog.emit(blk, Some(IrType::F32), Inst::FAdd(fval, pc_x));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: out_r,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        collect_resources(&mut prog, &mut IrPassBudget::new(128)).unwrap();
+
+        let mut cfg = TranslateConfig::default();
+        cfg.color_output_types[0] = ColorOutputType::Sint;
+        let baseline = emit_spirv_with_config(&prog, &DeviceCaps::default(), &cfg).unwrap();
+        validate_spirv_structure(&baseline).unwrap();
+
+        let insts = spv_insts(&baseline);
+        assert!(insts.iter().any(|&(op, _)| op == OP_IMAGE_QUERY_LEVELS));
+        let struct_ids: Vec<u32> = insts
+            .iter()
+            .filter(|&&(op, _)| op == OP_TYPE_STRUCT)
+            .map(|&(_, ops)| ops[0])
+            .collect();
+        let umul_ty = insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_UMUL_EXTENDED).then(|| ops[0]))
+            .expect("OpUMulExtended must be emitted");
+        assert!(struct_ids.contains(&umul_ty));
+        let pc_var_id = insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_DECORATE
+                    && ops.len() >= 3
+                    && ops[1] == DEC_BUILT_IN
+                    && ops[2] == BUILTIN_POINT_COORD)
+                    .then(|| ops[0])
+            })
+            .expect("PointCoord variable must be decorated");
+        let pc_ptr_ty = insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_VARIABLE && ops[1] == pc_var_id).then(|| ops[0]))
+            .expect("PointCoord OpVariable must exist");
+        assert!(insts.iter().any(|&(op, ops)| op == OP_TYPE_POINTER
+            && ops[0] == pc_ptr_ty
+            && ops[1] == STORAGE_INPUT));
+
+        for _ in 0..8 {
+            let run = emit_spirv_with_config(&prog, &DeviceCaps::default(), &cfg).unwrap();
+            assert_eq!(run, baseline);
+        }
     }
 }

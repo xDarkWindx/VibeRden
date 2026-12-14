@@ -1,0 +1,263 @@
+//! Deterministic SPIR-V 1.3 type interner (`SpvTypeKey`) and capability bitset (`SpvCapabilities`).
+//!
+//! Insertion-order `Vec` arena guarantees deterministic `OpType*` order; the companion `HashMap`
+//! is strictly O(1) lookup-only and is NEVER iterated during SPIR-V emission.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+
+use crate::backend::spirv::ops::{
+    CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, OP_CAPABILITY, OP_TYPE_IMAGE, OP_TYPE_INT,
+    OP_TYPE_POINTER, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+};
+
+/// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpvCapabilities(u64);
+
+impl SpvCapabilities {
+    pub(super) const SHADER: u64 = 1;
+    pub(super) const GROUP_NON_UNIFORM: u64 = 1 << 1;
+    pub(super) const IMAGE_QUERY: u64 = 1 << 2;
+
+    const ORDERED_CAPS: [(u64, u32); 3] = [
+        (Self::SHADER, CAP_SHADER),
+        (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
+        (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
+    ];
+
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self(Self::SHADER)
+    }
+
+    pub(super) fn enable(&mut self, bit: u64) {
+        self.0 |= bit;
+    }
+
+    #[must_use]
+    pub(super) const fn contains(self, bit: u64) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub(super) fn emit_into(self, out: &mut Vec<u32>) {
+        for (bit, cap_word) in Self::ORDERED_CAPS {
+            if self.contains(bit) {
+                push_op(out, OP_CAPABILITY, &[cap_word]);
+            }
+        }
+    }
+}
+
+/// Structural key for lazily interned SPIR-V composite, integer, image, and pointer types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SpvTypeKey {
+    Int { width: u32, signed: bool },
+    Vector { elem: u32, count: u32 },
+    Pointer { storage: u32, pointee: u32 },
+    StructPair { first: u32, second: u32 },
+    Image2d { sampled_ty: u32 },
+    SampledImage { image_ty: u32 },
+}
+
+/// Emits the SPIR-V `OpType*` instruction for `key` with result ID `id`.
+pub(super) fn emit_type_op(key: SpvTypeKey, id: u32, out: &mut Vec<u32>) {
+    match key {
+        SpvTypeKey::Int { width, signed } => {
+            push_op(out, OP_TYPE_INT, &[id, width, u32::from(signed)]);
+        }
+        SpvTypeKey::Vector { elem, count } => {
+            push_op(out, OP_TYPE_VECTOR, &[id, elem, count]);
+        }
+        SpvTypeKey::Pointer { storage, pointee } => {
+            push_op(out, OP_TYPE_POINTER, &[id, storage, pointee]);
+        }
+        SpvTypeKey::StructPair { first, second } => {
+            push_op(out, OP_TYPE_STRUCT, &[id, first, second]);
+        }
+        SpvTypeKey::Image2d { sampled_ty } => {
+            // OpTypeImage: SampledType, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
+            push_op(out, OP_TYPE_IMAGE, &[id, sampled_ty, 1, 0, 0, 0, 1, 0]);
+        }
+        SpvTypeKey::SampledImage { image_ty } => {
+            push_op(out, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
+        }
+    }
+}
+
+/// Insertion-order SPIR-V type arena with O(1) `HashMap` lookup (never iterated).
+pub(super) struct SpvTypeInterner<S = RandomState> {
+    arena: Vec<(SpvTypeKey, u32)>,
+    index: HashMap<SpvTypeKey, u32, S>,
+}
+
+impl SpvTypeInterner<RandomState> {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self::with_hasher(RandomState::new())
+    }
+}
+
+impl<S: BuildHasher> SpvTypeInterner<S> {
+    #[must_use]
+    pub(super) fn with_hasher(hasher: S) -> Self {
+        Self {
+            arena: Vec::new(),
+            index: HashMap::with_hasher(hasher),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn get(&self, key: SpvTypeKey) -> Option<u32> {
+        self.index.get(&key).copied()
+    }
+
+    pub(super) fn insert(&mut self, key: SpvTypeKey, id: u32) {
+        self.arena.push((key, id));
+        self.index.insert(key, id);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn entries(&self) -> &[(SpvTypeKey, u32)] {
+        &self.arena
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{BuildHasher, Hasher};
+
+    use super::*;
+    use crate::backend::spirv::ops::{STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT};
+
+    #[derive(Clone, Copy)]
+    struct SeededXorHasher(u64);
+
+    impl Hasher for SeededXorHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x100_0000_01B3) ^ u64::from(b);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SeededBuildHasher(u64);
+
+    impl BuildHasher for SeededBuildHasher {
+        type Hasher = SeededXorHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            SeededXorHasher(self.0)
+        }
+    }
+
+    #[test]
+    fn capabilities_emit_in_fixed_bit_order_regardless_of_enable_order() {
+        let base = SpvCapabilities::new();
+        assert!(base.contains(SpvCapabilities::SHADER));
+        assert!(!base.contains(SpvCapabilities::GROUP_NON_UNIFORM));
+        assert!(!base.contains(SpvCapabilities::IMAGE_QUERY));
+        let mut base_words = Vec::new();
+        base.emit_into(&mut base_words);
+        assert_eq!(
+            base_words,
+            vec![(2 << 16) | u32::from(OP_CAPABILITY), CAP_SHADER]
+        );
+
+        let mut only_iq = SpvCapabilities::new();
+        only_iq.enable(SpvCapabilities::IMAGE_QUERY);
+        assert!(!only_iq.contains(SpvCapabilities::GROUP_NON_UNIFORM));
+        assert!(only_iq.contains(SpvCapabilities::IMAGE_QUERY));
+
+        let mut caps_a = SpvCapabilities::new();
+        caps_a.enable(SpvCapabilities::IMAGE_QUERY);
+        caps_a.enable(SpvCapabilities::GROUP_NON_UNIFORM);
+
+        let mut caps_b = SpvCapabilities::new();
+        caps_b.enable(SpvCapabilities::GROUP_NON_UNIFORM);
+        caps_b.enable(SpvCapabilities::IMAGE_QUERY);
+
+        let mut words_a = Vec::new();
+        let mut words_b = Vec::new();
+        caps_a.emit_into(&mut words_a);
+        caps_b.emit_into(&mut words_b);
+        assert_eq!(words_a, words_b);
+        assert_eq!(
+            words_a,
+            vec![
+                (2 << 16) | u32::from(OP_CAPABILITY),
+                CAP_SHADER,
+                (2 << 16) | u32::from(OP_CAPABILITY),
+                CAP_GROUP_NON_UNIFORM,
+                (2 << 16) | u32::from(OP_CAPABILITY),
+                CAP_IMAGE_QUERY,
+            ]
+        );
+    }
+
+    #[test]
+    fn type_interner_produces_byte_identical_ops_across_distinct_hashers() {
+        let keys = [
+            SpvTypeKey::Int {
+                width: 32,
+                signed: true,
+            },
+            SpvTypeKey::Vector { elem: 10, count: 4 },
+            SpvTypeKey::Pointer {
+                storage: STORAGE_INPUT,
+                pointee: 11,
+            },
+            SpvTypeKey::StructPair {
+                first: 4,
+                second: 4,
+            },
+            SpvTypeKey::Image2d { sampled_ty: 5 },
+            SpvTypeKey::SampledImage { image_ty: 14 },
+            SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: 11,
+            },
+            SpvTypeKey::Pointer {
+                storage: STORAGE_FUNCTION,
+                pointee: 4,
+            },
+            // Duplicate lookup must return cached ID without re-emitting.
+            SpvTypeKey::Vector { elem: 10, count: 4 },
+        ];
+
+        let run = |seed: u64| {
+            let mut interner = SpvTypeInterner::with_hasher(SeededBuildHasher(seed));
+            let mut next_id = 100u32;
+            let mut out = Vec::new();
+            let mut ids = Vec::new();
+            for key in keys {
+                let id = if let Some(existing) = interner.get(key) {
+                    existing
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    emit_type_op(key, id, &mut out);
+                    interner.insert(key, id);
+                    id
+                };
+                ids.push(id);
+            }
+            (ids, out, interner.entries().to_vec())
+        };
+
+        let (ids_a, out_a, entries_a) = run(0x1111_2222_3333_4444);
+        let (ids_b, out_b, entries_b) = run(0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(ids_a, ids_b);
+        assert_eq!(out_a, out_b);
+        assert_eq!(entries_a, entries_b);
+        assert_eq!(entries_a.len(), 8);
+        assert_eq!(ids_a[1], ids_a[8]);
+    }
+}

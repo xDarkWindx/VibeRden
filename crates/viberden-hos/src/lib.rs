@@ -96,8 +96,8 @@ pub use runner::{
 pub use runner_a32::{GuestMachineA32, ThreadExecStateA32, build_initial_cpu_context_a32};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use services::{
-    AudioState, BsdState, FSP_STORAGE_COMMANDS, FailClosedNvdecSink, FontRegion, FriendState,
-    HidInputSample, HidKeyboardSample, HidNpadPublicationConfig, HidSharedState,
+    AudioState, BsdState, FSP_STORAGE_COMMANDS, FailClosedNvdecSink, FailClosedVicSink, FontRegion,
+    FriendState, HidInputSample, HidKeyboardSample, HidNpadPublicationConfig, HidSharedState,
     LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
     LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState, LogManager, Logger, MAX_VIC_SURFACE_DIM,
     MemoryStorage, NSD_DEFAULT_ENVIRONMENT_ID, NSD_FQDN_MAX_LEN, NSD_MANAGER_COMMANDS,
@@ -112,10 +112,11 @@ pub use services::{
     SSL_RESULT_INVALID_SOCKET, SSL_RESULT_NO_SOCKET, SSL_SERVICE_COMMANDS, ServiceDiagnostics,
     ServiceSet, SfdnsresService, SfdnsresState, SharedFontManager, SharedFontType, SslConnection,
     SslContext, SslService, SslState, StorageHandle, VicColorSpace, VicComposeOp, VicCropRect,
-    VicSurfaceFormat, VirtualStorage, apply_hid_npad_publication, build_romfs_image,
-    build_romfs_layout, default_shared_font_regions, encode_hid_shared_memory_for_config,
-    execute_vic_compose, extract_text_log, gai_error_message, npad_button, nvdec_method,
-    push_hid_keyboard_sample, push_hid_npad_sample, romfs_hash_name, vic_method,
+    VicExecuteRequest, VicSurfaceFormat, VicVideoSink, VirtualStorage, apply_hid_npad_publication,
+    build_romfs_image, build_romfs_layout, default_shared_font_regions,
+    encode_hid_shared_memory_for_config, execute_vic_compose, extract_text_log, gai_error_message,
+    npad_button, nvdec_method, push_hid_keyboard_sample, push_hid_npad_sample, romfs_hash_name,
+    vic_method,
 };
 pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,

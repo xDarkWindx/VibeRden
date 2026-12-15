@@ -54,6 +54,8 @@ pub enum NvdecCodecId {
     H264,
     /// VP8 (`application_id = 0x5`).
     Vp8,
+    /// H.265 / HEVC (`application_id = 0x7`).
+    H265,
     /// VP9 (`application_id = 0x9`).
     Vp9,
 }
@@ -66,6 +68,7 @@ impl NvdecCodecId {
             0x1 => Some(Self::Mpeg4),
             0x3 => Some(Self::H264),
             0x5 => Some(Self::Vp8),
+            0x7 => Some(Self::H265),
             0x9 => Some(Self::Vp9),
             _ => None,
         }
@@ -78,6 +81,7 @@ impl NvdecCodecId {
             Self::Mpeg4 => 0x1,
             Self::H264 => 0x3,
             Self::Vp8 => 0x5,
+            Self::H265 => 0x7,
             Self::Vp9 => 0x9,
         }
     }
@@ -322,6 +326,52 @@ impl NvdecVideoSink for FailClosedNvdecSink {
         _mem: &mut dyn NvdecMemoryAccess,
     ) -> Result<NvdecDecodedFrame, NvdecError> {
         Err(NvdecError::UnsupportedCodec(req.application_id))
+    }
+}
+
+/// Snapshot of VIC register state captured when `EXECUTE` is submitted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VicExecuteRequest {
+    /// Raw `SET_CONTROL_PARAMS` register value.
+    pub control_params: u32,
+    /// Byte address of the VIC `ConfigStruct` (`raw << 8`).
+    pub config_struct_offset: u64,
+    /// Byte address of the output luma/RGBA surface (`raw << 8`).
+    pub output_luma_offset: u64,
+    /// Byte address of the output chroma-U/UV surface (`raw << 8`).
+    pub output_chroma_u_offset: u64,
+    /// Byte address of the output chroma-V surface (`raw << 8`).
+    pub output_chroma_v_offset: u64,
+}
+
+/// Layer 1 contract for VIC surface composition backends.
+///
+/// Implementations in Layer 2/3 can attach a live VIC composer; the default
+/// [`FailClosedVicSink`] always returns [`NvdecError::DecodeFailed`] so VIC `EXECUTE`
+/// never silently succeeds without performing composition.
+pub trait VicVideoSink: Send {
+    /// Executes a VIC composition request described by `req` using `mem`.
+    ///
+    /// # Errors
+    /// Returns an [`NvdecError`] if composition is unsupported or fails.
+    fn execute_compose(
+        &mut self,
+        req: &VicExecuteRequest,
+        mem: &mut dyn NvdecMemoryAccess,
+    ) -> Result<(), NvdecError>;
+}
+
+/// Default fail-closed [`VicVideoSink`] that rejects every VIC `EXECUTE` request explicitly.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FailClosedVicSink;
+
+impl VicVideoSink for FailClosedVicSink {
+    fn execute_compose(
+        &mut self,
+        _req: &VicExecuteRequest,
+        _mem: &mut dyn NvdecMemoryAccess,
+    ) -> Result<(), NvdecError> {
+        Err(NvdecError::DecodeFailed)
     }
 }
 
@@ -607,6 +657,10 @@ mod tests {
             Some(NvdecCodecId::Vp8)
         );
         assert_eq!(
+            NvdecCodecId::from_application_id(0x7),
+            Some(NvdecCodecId::H265)
+        );
+        assert_eq!(
             NvdecCodecId::from_application_id(0x9),
             Some(NvdecCodecId::Vp9)
         );
@@ -616,6 +670,7 @@ mod tests {
         assert_eq!(NvdecCodecId::Mpeg4.as_application_id(), 0x1);
         assert_eq!(NvdecCodecId::H264.as_application_id(), 0x3);
         assert_eq!(NvdecCodecId::Vp8.as_application_id(), 0x5);
+        assert_eq!(NvdecCodecId::H265.as_application_id(), 0x7);
         assert_eq!(NvdecCodecId::Vp9.as_application_id(), 0x9);
     }
 
@@ -641,6 +696,13 @@ mod tests {
         assert_eq!(
             sink.decode_frame(&req, &mut mem),
             Err(NvdecError::UnsupportedCodec(0x3))
+        );
+
+        let mut vic_sink = FailClosedVicSink;
+        let vic_req = VicExecuteRequest::default();
+        assert_eq!(
+            vic_sink.execute_compose(&vic_req, &mut mem),
+            Err(NvdecError::DecodeFailed)
         );
     }
 

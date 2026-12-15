@@ -109,9 +109,10 @@ pub use nsd::{
     NSD_RESULT_OVERFLOW, NSD_SERVER_ENV_LP, NsdManager, NsdState,
 };
 pub use nvdec::{
-    FailClosedNvdecSink, MAX_VIC_SURFACE_DIM, NullNvdecMemory, NvdecCodecId, NvdecDecodeRequest,
-    NvdecDecodedFrame, NvdecError, NvdecMemoryAccess, NvdecVideoSink, VicColorSpace, VicComposeOp,
-    VicCropRect, VicSurfaceFormat, execute_vic_compose, nvdec_method, vic_method,
+    FailClosedNvdecSink, FailClosedVicSink, MAX_VIC_SURFACE_DIM, NullNvdecMemory, NvdecCodecId,
+    NvdecDecodeRequest, NvdecDecodedFrame, NvdecError, NvdecMemoryAccess, NvdecVideoSink,
+    VicColorSpace, VicComposeOp, VicCropRect, VicExecuteRequest, VicSurfaceFormat, VicVideoSink,
+    execute_vic_compose, nvdec_method, vic_method,
 };
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,

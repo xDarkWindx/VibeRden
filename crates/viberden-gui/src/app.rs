@@ -443,6 +443,7 @@ impl eframe::App for VibeRdenApp {
                 &ov_res,
                 &mut self.assets,
                 &self.settings,
+                &self.runtime_settings,
                 &mut self.emuamp_panels,
                 &mut self.playlist_sort,
                 &self.games,
@@ -483,6 +484,7 @@ impl eframe::App for VibeRdenApp {
             let commands = show_standard_view(
                 ctx,
                 &mut self.settings,
+                &self.runtime_settings,
                 &self.catalog,
                 &ui_res,
                 &lib_res,

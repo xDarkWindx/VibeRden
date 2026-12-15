@@ -5,7 +5,7 @@ use viberden_theme::{GraphPosition, OverlayAnchor, OverlayBlock, ResolvedOverlay
 
 use crate::assets::ThemeAssetCache;
 use crate::nine_slice::{to_color32, to_color32_alpha};
-use crate::runner::LiveTelemetry;
+use crate::runner::{LiveTelemetry, PerfWindowStats};
 
 /// Renders the performance overlay anchored as a floating HUD over the viewport.
 pub(crate) fn show_floating_overlay(
@@ -176,6 +176,13 @@ pub(crate) fn paint_overlay_panel(
                 }
             }
         }
+        if !embedded {
+            let stats = telemetry.perf_window.summary();
+            ui.add_space(3.0);
+            paint_perf_stats_row(ui, &stats, &font, label_col, fps_col, ft_col, is_running);
+            ui.add_space(2.0);
+            paint_telemetry_bar(ui, telemetry, is_running, graph_bg, good_col, label_col);
+        }
         if let Some(badge) = log_badge {
             ui.add_space(2.0);
             ui.label(
@@ -303,12 +310,34 @@ fn format_block(
             text_col,
         ),
         OverlayBlock::Shaders => ("SHD", String::from("PRONTO"), good_col),
-        OverlayBlock::Tail => ("1% LOW", String::from("--"), good_col),
+        OverlayBlock::Tail => {
+            let stats = telemetry.perf_window.summary();
+            (
+                "MIN",
+                if is_running && stats.sample_count > 0 {
+                    format!("{:.1}", stats.min_fps)
+                } else {
+                    String::from("--")
+                },
+                good_col,
+            )
+        }
         OverlayBlock::Header => ("TEMPO", format!("{:.0}s", elapsed_secs.max(0.0)), text_col),
         OverlayBlock::Threads => ("THR", String::from("EXACT"), text_col),
         OverlayBlock::Settling => ("PACE", String::from("OK"), good_col),
         OverlayBlock::Policies => ("POL", String::from("EXACT"), text_col),
-        OverlayBlock::Stats => ("STAT", String::from("READY"), text_col),
+        OverlayBlock::Stats => {
+            let stats = telemetry.perf_window.summary();
+            (
+                "AVG",
+                if is_running && stats.sample_count > 0 {
+                    format!("{:.1}", stats.avg_fps)
+                } else {
+                    String::from("--")
+                },
+                text_col,
+            )
+        }
         OverlayBlock::RamFree => ("FREE", String::from("--"), text_col),
         OverlayBlock::Cpu => ("CPU", String::from("--"), text_col),
         OverlayBlock::VramFree => ("VFREE", String::from("--"), text_col),
@@ -339,11 +368,21 @@ fn paint_sparkline(
         egui::StrokeKind::Inside,
     );
 
-    let history = &telemetry.fps_history;
+    let history = telemetry.perf_window.fps_samples();
     if is_running && history.len() >= 2 {
         let count_minus_1 = u16::try_from(history.len().saturating_sub(1))
             .map_or(1.0, f32::from)
             .max(1.0);
+        // Subtle 60 FPS reference guide line.
+        let guide_y =
+            rect.max.y - 2.0 - (60.0_f32 / 65.0).clamp(0.05, 0.95) * (rect.height() - 4.0);
+        painter.line_segment(
+            [
+                pos2(rect.min.x + 2.0, guide_y),
+                pos2(rect.max.x - 2.0, guide_y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        );
         let mut pts: Vec<Pos2> = Vec::with_capacity(history.len());
         for (i, &fps_sample) in history.iter().enumerate() {
             let frac = u16::try_from(i).map_or(0.0, f32::from) / count_minus_1;
@@ -359,5 +398,136 @@ fn paint_sparkline(
             [pos2(rect.min.x + 2.0, mid_y), pos2(rect.max.x - 2.0, mid_y)],
             Stroke::new(1.2_f32, line_col),
         );
+    }
+}
+
+fn paint_perf_stats_row(
+    ui: &mut egui::Ui,
+    stats: &PerfWindowStats,
+    font: &egui::FontId,
+    label_col: Color32,
+    fps_col: Color32,
+    ft_col: Color32,
+    is_running: bool,
+) {
+    let small_font = egui::FontId::new((font.size - 1.5).max(9.5), font.family.clone());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if is_running && stats.sample_count > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "MIN {:.0}  AVG {:.0}  MAX {:.0}",
+                    stats.min_fps, stats.avg_fps, stats.max_fps
+                ))
+                .font(small_font.clone())
+                .color(fps_col),
+            );
+            ui.label(
+                egui::RichText::new(format!("FT {:.1}ms", stats.avg_frametime_ms))
+                    .font(small_font)
+                    .color(ft_col),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new("MIN --  AVG --  MAX --  FT --")
+                    .font(small_font)
+                    .color(label_col),
+            );
+        }
+    });
+}
+
+fn paint_telemetry_bar(
+    ui: &mut egui::Ui,
+    telemetry: &LiveTelemetry,
+    is_running: bool,
+    bg: Color32,
+    fill_col: Color32,
+    label_col: Color32,
+) {
+    let desired = Vec2::new(172.0, 12.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, bg);
+    painter.rect_stroke(
+        rect,
+        2.0,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        egui::StrokeKind::Inside,
+    );
+
+    let (fill_frac, caption) = format_telemetry_bar(telemetry, is_running);
+    if fill_frac > 0.0 {
+        let bar_w = ((rect.width() - 2.0) * fill_frac.clamp(0.0, 1.0)).max(2.0);
+        let fill_rect = egui::Rect::from_min_size(
+            pos2(rect.min.x + 1.0, rect.min.y + 1.0),
+            Vec2::new(bar_w, (rect.height() - 2.0).max(2.0)),
+        );
+        painter.rect_filled(
+            fill_rect,
+            1.5,
+            Color32::from_rgba_unmultiplied(fill_col.r(), fill_col.g(), fill_col.b(), 85),
+        );
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        caption,
+        egui::FontId::monospace(9.0),
+        label_col,
+    );
+}
+
+/// Computes normalized fill fraction (`0.0..=1.0`) and compact memory/shader caption for the bar.
+#[must_use]
+pub(crate) fn format_telemetry_bar(telemetry: &LiveTelemetry, is_running: bool) -> (f32, String) {
+    if !is_running {
+        return (0.0, String::from("MEM --  SHD OK"));
+    }
+    let fb_bytes = u64::from(telemetry.width)
+        .saturating_mul(u64::from(telemetry.height))
+        .saturating_mul(4);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display-only MiB metric for compact telemetry bar"
+    )]
+    let fb_mib = fb_bytes as f64 / (1024.0 * 1024.0);
+    // Frame budget utilization against 16.67 ms (60 FPS) capped at 100%.
+    let frac = (telemetry.frametime_ms / 16.67).clamp(0.0, 1.0);
+    let label = if fb_bytes > 0 {
+        format!("FB {fb_mib:.1}MiB  3D {}d  SHD OK", telemetry.draws_3d)
+    } else {
+        format!(
+            "3D {}d/{}c  SHD OK",
+            telemetry.draws_3d, telemetry.clears_3d
+        )
+    };
+    (frac, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_bar_formats_idle_and_active_framebuffer_metrics() {
+        let idle = LiveTelemetry::default();
+        let (frac_idle, label_idle) = format_telemetry_bar(&idle, false);
+        assert_eq!(frac_idle, 0.0);
+        assert_eq!(label_idle, "MEM --  SHD OK");
+
+        let active = LiveTelemetry {
+            width: 1280,
+            height: 720,
+            frametime_ms: 8.335,
+            draws_3d: 42,
+            clears_3d: 2,
+            ..LiveTelemetry::default()
+        };
+        let (frac_active, label_active) = format_telemetry_bar(&active, true);
+        assert!((frac_active - 0.5).abs() < 0.01);
+        assert!(label_active.contains("FB 3.5MiB"));
+        assert!(label_active.contains("3D 42d"));
+        assert!(label_active.contains("SHD OK"));
     }
 }

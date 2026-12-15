@@ -1,5 +1,7 @@
 //! Clean, friendly Portuguese UI for standard Vibeden themes (`classic`, `studio`, `lounge`, `terialemen`, custom).
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use viberden_theme::{
     GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedOverlay,
@@ -10,7 +12,7 @@ use crate::assets::ThemeAssetCache;
 use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, paint_live_video, to_color32, to_color32_alpha};
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry};
+use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
 use crate::settings_ui::{
     first_overlay_palette_default, library_view_label, overlay_palette_choices, sync_linked_layers,
     theme_display_name, ui_palette_choices,
@@ -83,6 +85,7 @@ impl StdPalette {
 pub(crate) fn show_standard_view(
     ctx: &egui::Context,
     settings: &mut GuiSettings,
+    runtime: &RuntimeSettings,
     catalog: &ThemeCatalog,
     ui_resolved: &ResolvedUi,
     lib_resolved: &ResolvedLibrary,
@@ -102,6 +105,16 @@ pub(crate) fn show_standard_view(
     let pal = StdPalette::from_resolved(ui_resolved, lib_resolved);
 
     render_top_bar(ctx, settings, catalog, search, &pal, &mut actions);
+    render_bottom_status_bar(
+        ctx,
+        runtime,
+        runner,
+        telemetry,
+        input_label,
+        show_console_log,
+        &pal,
+        &mut actions,
+    );
 
     // Respect theme UI `hints` container (e.g. Lounge, Terialemen) when declared.
     if ui_resolved
@@ -971,4 +984,103 @@ fn tree_has_hidden_details(node: &LayoutNode) -> bool {
         return true;
     }
     node.children.iter().any(tree_has_hidden_details)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "status bar combines runtime display/locale badges, live runner telemetry, and theme palette"
+)]
+fn render_bottom_status_bar(
+    ctx: &egui::Context,
+    runtime: &RuntimeSettings,
+    runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    input_label: &str,
+    show_console_log: &mut bool,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    egui::TopBottomPanel::bottom("std_status_bar")
+        .exact_height(26.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.surface_alt)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::symmetric(10, 3)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .small_button(RichText::new("⚙ Ajustes").color(pal.text))
+                    .clicked()
+                {
+                    actions.push(StandardCommand::OpenSettings);
+                }
+                if ui
+                    .small_button(
+                        RichText::new(if *show_console_log { "Console" } else { "Menu" })
+                            .color(pal.muted),
+                    )
+                    .clicked()
+                {
+                    *show_console_log = !*show_console_log;
+                }
+                ui.separator();
+                ui.label(RichText::new("Vulkan").small().strong().color(pal.accent));
+                ui.separator();
+                ui.label(
+                    RichText::new(runtime.docked_label())
+                        .small()
+                        .color(pal.text),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(runtime.format_filter_aa_badge())
+                        .small()
+                        .color(pal.text),
+                );
+                ui.separator();
+                let res_text = if runner.is_running() && telemetry.width > 0 && telemetry.height > 0
+                {
+                    format!("{}x{}", telemetry.width, telemetry.height)
+                } else {
+                    String::from("--")
+                };
+                ui.label(RichText::new(res_text).small().color(pal.muted));
+                ui.separator();
+                ui.label(RichText::new(input_label).small().color(pal.muted));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clock = if runner.is_running() {
+                        runner.formatted_active_time()
+                    } else {
+                        current_hhmm_utc()
+                    };
+                    ui.label(RichText::new(clock).small().monospace().color(pal.muted));
+                    ui.separator();
+                    let (fps_text, fps_color) = if runner.is_running() && telemetry.fps > 0.0 {
+                        (
+                            format!("{:.1} FPS", telemetry.fps),
+                            Color32::from_rgb(80, 235, 130),
+                        )
+                    } else if runner.is_running() {
+                        (String::from("-- FPS"), pal.muted)
+                    } else {
+                        (String::from("IDLE"), pal.muted)
+                    };
+                    ui.label(RichText::new(fps_text).small().monospace().color(fps_color));
+                });
+            });
+        });
+}
+
+fn current_hhmm_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mins_total = secs / 60;
+    let hh = (mins_total / 60) % 24;
+    let mm = mins_total % 60;
+    format!("{hh:02}:{mm:02}")
 }

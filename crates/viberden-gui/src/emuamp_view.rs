@@ -14,7 +14,7 @@ use crate::nine_slice::{
     paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
 };
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry};
+use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +112,7 @@ pub(crate) fn show_emuamp_view(
     ov_res: &ResolvedOverlay,
     assets: &mut ThemeAssetCache,
     settings: &GuiSettings,
+    runtime: &RuntimeSettings,
     panel_state: &mut EmuAmpPanelState,
     sort_mode: &mut PlaylistSort,
     games: &[GameEntry],
@@ -139,7 +140,18 @@ pub(crate) fn show_emuamp_view(
                 .inner_margin(Margin::same(2)),
         )
         .show(ctx, |ui| {
-            render_status_deck(ui, pkg, ui_res, assets, settings, panel_state, &mut actions);
+            render_status_deck(
+                ui,
+                pkg,
+                ui_res,
+                assets,
+                runtime,
+                runner,
+                telemetry,
+                input_label,
+                panel_state,
+                &mut actions,
+            );
         });
 
     // Top Dual-Panel Strip (when at least one panel is open)
@@ -1033,12 +1045,19 @@ fn render_emuamp_running_screen(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "status deck renders runtime display/locale badges, live FPS/resolution, input, and clock"
+)]
 fn render_status_deck(
     ui: &mut egui::Ui,
     pkg: &ThemePackage,
     ui_res: &ResolvedUi,
     assets: &mut ThemeAssetCache,
-    settings: &GuiSettings,
+    runtime: &RuntimeSettings,
+    runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    input_label: &str,
     panel_state: &mut EmuAmpPanelState,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
@@ -1126,29 +1145,42 @@ fn render_status_deck(
             pkg,
             chip_docked,
             None,
-            platform_label(settings.platform),
+            runtime.docked_label(),
             assets,
         );
+        let filter_badge = runtime.format_filter_aa_badge();
         paint_chip(
             ui,
-            Vec2::new(72.0, h),
+            Vec2::new(112.0, h),
             pkg,
             chip_input,
             None,
-            settings.cpu_backend.as_str(),
+            &filter_badge,
             assets,
         );
         let shd_img = chip_shader
             .and_then(|n| n.states.as_ref())
             .and_then(|s| s.idle.as_ref())
             .and_then(|e| e.image.as_deref());
+        let perf_chip_text = if runner.is_running() && telemetry.fps > 0.0 {
+            if telemetry.width > 0 && telemetry.height > 0 {
+                format!(
+                    "{}x{} {:.0}FPS",
+                    telemetry.width, telemetry.height, telemetry.fps
+                )
+            } else {
+                format!("{:.1} FPS", telemetry.fps)
+            }
+        } else {
+            format!("{input_label} • SHD OK")
+        };
         paint_chip(
             ui,
-            Vec2::new(112.0, h),
+            Vec2::new(136.0, h),
             pkg,
             chip_shader.and_then(|n| n.look.as_ref()),
             shd_img,
-            "SHADERS: OK",
+            &perf_chip_text,
             assets,
         );
 

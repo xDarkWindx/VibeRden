@@ -30,7 +30,7 @@ const VRIN_MAGIC: &[u8; 4] = b"VRIN";
 const VRIN_PACKET_SIZE: usize = 28;
 const MAX_VIDEO_WIDTH: usize = 3840;
 const MAX_VIDEO_HEIGHT: usize = 2160;
-const FPS_HISTORY_CAP: usize = 60;
+pub(crate) const PERF_WINDOW_CAP: usize = 60;
 
 /// Switch `HidNpadButton` bitmask constants matching Horizon OS (`hid_types.h`).
 pub(crate) const BTN_A: u64 = 1 << 0;
@@ -286,6 +286,117 @@ impl RuntimeSettings {
             .map_err(|e| format!("invalid locale config: {e}"))?;
         Ok(cfg)
     }
+
+    /// Short human-readable console mode label for the bottom status bar.
+    #[must_use]
+    pub(crate) const fn docked_label(&self) -> &'static str {
+        match self.locale.docked_mode {
+            DockedMode::Docked => "Docked",
+            DockedMode::Handheld => "Handheld",
+        }
+    }
+
+    /// Concise filter + post-AA badge for the bottom status bar (e.g. `"FSR 1.0 (88%) + SMAA"`).
+    #[must_use]
+    pub(crate) fn format_filter_aa_badge(&self) -> String {
+        let filter_part = if self.display.present_filter == PresentFilterMode::Fsr1 {
+            format!("FSR 1.0 ({}%)", self.display.fsr_sharpness_percent)
+        } else {
+            String::from(self.display.present_filter.spec().display_name)
+        };
+        if self.display.present_aa == PresentAaMode::None {
+            filter_part
+        } else {
+            format!(
+                "{filter_part} + {}",
+                self.display.present_aa.spec().display_name
+            )
+        }
+    }
+}
+
+/// Aggregated statistics computed over a bounded [`RollingPerfWindow`].
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct PerfWindowStats {
+    /// Number of valid frame samples currently stored (`0..=PERF_WINDOW_CAP`).
+    pub(crate) sample_count: usize,
+    /// Minimum instantaneous FPS in the active window (`0.0` when empty).
+    pub(crate) min_fps: f32,
+    /// Maximum instantaneous FPS in the active window (`0.0` when empty).
+    pub(crate) max_fps: f32,
+    /// Arithmetic mean FPS across the active window (`0.0` when empty).
+    pub(crate) avg_fps: f32,
+    /// Minimum frametime in milliseconds across the active window (`0.0` when empty).
+    pub(crate) min_frametime_ms: f32,
+    /// Maximum frametime in milliseconds across the active window (`0.0` when empty).
+    pub(crate) max_frametime_ms: f32,
+    /// Arithmetic mean frametime in milliseconds across the active window (`0.0` when empty).
+    pub(crate) avg_frametime_ms: f32,
+}
+
+/// Bounded 60-sample rolling ring buffer for live FPS and frametime telemetry.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RollingPerfWindow {
+    fps: VecDeque<f32>,
+    frametime_ms: VecDeque<f32>,
+}
+
+impl RollingPerfWindow {
+    /// Records one valid `(fps, frametime_ms)` sample, evicting the oldest entry past 60 samples.
+    pub(crate) fn push(&mut self, fps: f32, frametime_ms: f32) {
+        if !fps.is_finite() || fps <= 0.0 || !frametime_ms.is_finite() || frametime_ms <= 0.0 {
+            return;
+        }
+        if self.fps.len() >= PERF_WINDOW_CAP {
+            let _ = self.fps.pop_front();
+        }
+        if self.frametime_ms.len() >= PERF_WINDOW_CAP {
+            let _ = self.frametime_ms.pop_front();
+        }
+        self.fps.push_back(fps);
+        self.frametime_ms.push_back(frametime_ms);
+    }
+
+    /// Returns the ordered FPS history (oldest to newest) for sparkline plotting.
+    #[must_use]
+    pub(crate) const fn fps_samples(&self) -> &VecDeque<f32> {
+        &self.fps
+    }
+
+    /// Computes min, max, and average FPS and frametime across the current window.
+    #[must_use]
+    pub(crate) fn summary(&self) -> PerfWindowStats {
+        let count = self.fps.len().min(self.frametime_ms.len());
+        if count == 0 {
+            return PerfWindowStats::default();
+        }
+        let mut min_fps = f32::INFINITY;
+        let mut max_fps = 0.0_f32;
+        let mut sum_fps = 0.0_f32;
+        for &v in self.fps.iter().take(count) {
+            min_fps = min_fps.min(v);
+            max_fps = max_fps.max(v);
+            sum_fps += v;
+        }
+        let mut min_ft = f32::INFINITY;
+        let mut max_ft = 0.0_f32;
+        let mut sum_ft = 0.0_f32;
+        for &v in self.frametime_ms.iter().take(count) {
+            min_ft = min_ft.min(v);
+            max_ft = max_ft.max(v);
+            sum_ft += v;
+        }
+        let denom = u16::try_from(count).map_or(1.0, f32::from);
+        PerfWindowStats {
+            sample_count: count,
+            min_fps,
+            max_fps,
+            avg_fps: sum_fps / denom,
+            min_frametime_ms: min_ft,
+            max_frametime_ms: max_ft,
+            avg_frametime_ms: sum_ft / denom,
+        }
+    }
 }
 
 /// Real-time telemetry snapshot populated from incoming `VRFR` frame headers.
@@ -305,8 +416,8 @@ pub(crate) struct LiveTelemetry {
     pub(crate) draws_3d: u32,
     /// Cumulative 3D clear count reported by `viberden-cli`.
     pub(crate) clears_3d: u32,
-    /// Bounded 60-sample FPS ring buffer for the overlay sparkline.
-    pub(crate) fps_history: Vec<f32>,
+    /// Bounded 60-sample FPS and frametime rolling window for the overlay monitor.
+    pub(crate) perf_window: RollingPerfWindow,
 }
 
 #[derive(Debug)]
@@ -711,12 +822,7 @@ fn spawn_frame_receiver(
                 t.frametime_ms = frametime_ms;
                 t.draws_3d = draws_3d;
                 t.clears_3d = clears_3d;
-                if fps > 0.0 {
-                    if t.fps_history.len() >= FPS_HISTORY_CAP {
-                        let _ = t.fps_history.remove(0);
-                    }
-                    t.fps_history.push(fps);
-                }
+                t.perf_window.push(fps, frametime_ms);
             }
             egui_ctx.request_repaint();
         }
@@ -1509,5 +1615,73 @@ mod tests {
         assert!(has_pair(&nro_args, "--nand-dir", "D:/VibeRden/nand"));
         assert!(has_pair(&nro_args, "--save-dir", "D:/VibeRden/saves"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_perf_window_handles_empty_partial_full_and_overflow() {
+        let mut win = RollingPerfWindow::default();
+        assert_eq!(win.summary(), PerfWindowStats::default());
+        assert!(win.fps_samples().is_empty());
+
+        // Non-finite and non-positive samples must be ignored.
+        win.push(0.0, 16.6);
+        win.push(-10.0, 16.6);
+        win.push(f32::NAN, 16.6);
+        win.push(60.0, 0.0);
+        win.push(60.0, f32::INFINITY);
+        assert_eq!(win.summary().sample_count, 0);
+
+        // Partial window (3 samples).
+        win.push(30.0, 33.0);
+        win.push(60.0, 16.5);
+        win.push(90.0, 11.1);
+        let partial = win.summary();
+        assert_eq!(partial.sample_count, 3);
+        assert!((partial.min_fps - 30.0).abs() < 1e-4);
+        assert!((partial.max_fps - 90.0).abs() < 1e-4);
+        assert!((partial.avg_fps - 60.0).abs() < 1e-4);
+        assert!((partial.min_frametime_ms - 11.1).abs() < 1e-4);
+        assert!((partial.max_frametime_ms - 33.0).abs() < 1e-4);
+        assert!((partial.avg_frametime_ms - 20.2).abs() < 1e-3);
+
+        // Exact 60-sample fill + overflow eviction (push 75 deterministic samples: 1..=75).
+        let mut full = RollingPerfWindow::default();
+        for i in 1_u16..=60 {
+            full.push(f32::from(i), f32::from(i) * 0.5);
+        }
+        let s60 = full.summary();
+        assert_eq!(s60.sample_count, PERF_WINDOW_CAP);
+        assert!((s60.min_fps - 1.0).abs() < 1e-4);
+        assert!((s60.max_fps - 60.0).abs() < 1e-4);
+        assert!((s60.avg_fps - 30.5).abs() < 1e-4);
+
+        for i in 61_u16..=75 {
+            full.push(f32::from(i), f32::from(i) * 0.5);
+        }
+        let s_overflow = full.summary();
+        assert_eq!(s_overflow.sample_count, PERF_WINDOW_CAP);
+        assert_eq!(full.fps_samples().len(), PERF_WINDOW_CAP);
+        assert!((s_overflow.min_fps - 16.0).abs() < 1e-4);
+        assert!((s_overflow.max_fps - 75.0).abs() < 1e-4);
+        assert!((s_overflow.avg_fps - 45.5).abs() < 1e-4);
+        assert!((s_overflow.min_frametime_ms - 8.0).abs() < 1e-4);
+        assert!((s_overflow.max_frametime_ms - 37.5).abs() < 1e-4);
+        assert!((s_overflow.avg_frametime_ms - 22.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn runtime_settings_status_badges_format_filter_aa_and_docked_mode() {
+        let mut rt = RuntimeSettings::default();
+        assert_eq!(rt.docked_label(), "Docked");
+        assert_eq!(rt.format_filter_aa_badge(), "Bilinear");
+
+        rt.display.present_filter = PresentFilterMode::Fsr1;
+        rt.display.fsr_sharpness_percent = 88;
+        assert_eq!(rt.format_filter_aa_badge(), "FSR 1.0 (88%)");
+
+        rt.display.present_aa = PresentAaMode::Smaa;
+        rt.locale.docked_mode = DockedMode::Handheld;
+        assert_eq!(rt.docked_label(), "Handheld");
+        assert_eq!(rt.format_filter_aa_badge(), "FSR 1.0 (88%) + SMAA");
     }
 }

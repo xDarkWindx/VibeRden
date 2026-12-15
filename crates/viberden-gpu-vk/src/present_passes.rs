@@ -1226,4 +1226,184 @@ mod tests {
             (120, 90)
         );
     }
+
+    fn build_high_contrast_test_image(w: u32, h: u32) -> Vec<u8> {
+        let cap = usize::try_from(w.saturating_mul(h).saturating_mul(4)).unwrap_or(0);
+        let mut rgba = Vec::with_capacity(cap);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if x < w / 2 {
+                    // Left half: crisp diagonal edge (white above diagonal, dark blue below).
+                    if x.saturating_mul(h) >= y.saturating_mul(w / 2) {
+                        [240_u8, 240, 240, 255]
+                    } else {
+                        [16_u8, 32, 80, 255]
+                    }
+                } else {
+                    // Right half: 2x2 high-contrast checkerboard.
+                    if ((x / 2) ^ (y / 2)) & 1 == 0 {
+                        [230_u8, 60, 40, 255]
+                    } else {
+                        [30_u8, 200, 180, 255]
+                    }
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+        rgba
+    }
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = usize::try_from(y.saturating_mul(width).saturating_add(x).saturating_mul(4))
+            .unwrap_or(0);
+        [
+            rgba[idx],
+            rgba[idx.saturating_add(1)],
+            rgba[idx.saturating_add(2)],
+            rgba[idx.saturating_add(3)],
+        ]
+    }
+
+    fn run_present_cfg(
+        exec: &mut super::PresentPassExecutor,
+        ctx: &crate::VkHeadlessContext,
+        src: &[u8],
+        cfg: &DisplayConfig,
+    ) -> Vec<u8> {
+        exec.execute_rgba8(ctx, src, 64, 36, 160, 90, cfg).unwrap()
+    }
+
+    fn run_stretch(
+        exec: &mut super::PresentPassExecutor,
+        ctx: &crate::VkHeadlessContext,
+        src: &[u8],
+        filter: PresentFilterMode,
+        aa: PresentAaMode,
+        sharpness: u8,
+    ) -> Vec<u8> {
+        let cfg = DisplayConfig {
+            present_filter: filter,
+            present_aa: aa,
+            fsr_sharpness_percent: sharpness,
+            aspect_ratio: AspectRatioMode::Stretch,
+            ..DisplayConfig::default()
+        };
+        run_present_cfg(exec, ctx, src, &cfg)
+    }
+
+    #[test]
+    fn rtx_w26a2_present_filters_and_aa_chain() {
+        use super::PresentPassExecutor;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let mut exec = PresentPassExecutor::new(&ctx).unwrap();
+        let (src_w, src_h, dst_w, dst_h) = (64_u32, 36_u32, 160_u32, 90_u32);
+        let src = build_high_contrast_test_image(src_w, src_h);
+
+        // Fail-closed error checks on invalid input length and invalid config.
+        assert!(
+            exec.execute_rgba8(
+                &ctx,
+                &src[..16],
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                &DisplayConfig::default(),
+            )
+            .is_err()
+        );
+        let bad_cfg = DisplayConfig {
+            fsr_sharpness_percent: 101,
+            ..DisplayConfig::default()
+        };
+        assert!(
+            exec.execute_rgba8(&ctx, &src, src_w, src_h, dst_w, dst_h, &bad_cfg)
+                .is_err()
+        );
+
+        let none = PresentAaMode::None;
+
+        // 1. All PresentFilterMode variants (Stretch so full 160x90 is active).
+        let out_nearest = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Nearest, none, 0);
+        let out_bilinear = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Bilinear, none, 0);
+        let out_bicubic = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Bicubic, none, 0);
+        let out_lanczos = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Lanczos, none, 0);
+        let out_scaleforce = run_stretch(
+            &mut exec,
+            &ctx,
+            &src,
+            PresentFilterMode::ScaleForce,
+            none,
+            0,
+        );
+        let out_fsr0 = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Fsr1, none, 0);
+        let out_fsr88 = run_stretch(&mut exec, &ctx, &src, PresentFilterMode::Fsr1, none, 88);
+
+        let expected_len = usize::try_from(dst_w.saturating_mul(dst_h).saturating_mul(4)).unwrap();
+        assert_eq!(out_nearest.len(), expected_len);
+        assert_ne!(out_nearest, out_bilinear);
+        assert_ne!(out_bilinear, out_bicubic);
+        assert_ne!(out_bicubic, out_lanczos);
+        assert_ne!(out_bilinear, out_scaleforce);
+        assert_ne!(
+            out_fsr0, out_fsr88,
+            "FSR RCAS sharpness 88% must differ from 0%"
+        );
+
+        // 2. All PresentAaMode variants (None, FXAA, SMAA) including 3-pass PostAa -> EASU -> RCAS.
+        let out_fxaa = run_stretch(
+            &mut exec,
+            &ctx,
+            &src,
+            PresentFilterMode::Bilinear,
+            PresentAaMode::Fxaa,
+            0,
+        );
+        let out_smaa = run_stretch(
+            &mut exec,
+            &ctx,
+            &src,
+            PresentFilterMode::Bilinear,
+            PresentAaMode::Smaa,
+            0,
+        );
+        let out_smaa_fsr = run_stretch(
+            &mut exec,
+            &ctx,
+            &src,
+            PresentFilterMode::Fsr1,
+            PresentAaMode::Smaa,
+            88,
+        );
+        assert_ne!(out_fxaa, out_bilinear);
+        assert_ne!(out_smaa, out_bilinear);
+        assert_ne!(out_smaa_fsr, out_fsr88);
+        assert_eq!(exec.cached_pipeline_count(), 8);
+
+        // 3. AspectRatioMode::Force4x3 pillarbox verification with custom background_rgba.
+        let bg = [16_u8, 48, 96, 255];
+        let cfg_4x3 = DisplayConfig {
+            present_filter: PresentFilterMode::Fsr1,
+            present_aa: PresentAaMode::Fxaa,
+            fsr_sharpness_percent: 88,
+            aspect_ratio: AspectRatioMode::Force4x3,
+            background_rgba: bg,
+            ..DisplayConfig::default()
+        };
+        let out_4x3 = run_present_cfg(&mut exec, &ctx, &src, &cfg_4x3);
+        assert_eq!(pixel_at(&out_4x3, dst_w, 5, 45), bg);
+        assert_eq!(pixel_at(&out_4x3, dst_w, 155, 45), bg);
+        assert_ne!(pixel_at(&out_4x3, dst_w, 80, 45), bg);
+        assert_eq!(exec.cached_pipeline_count(), 8);
+
+        exec.destroy(&ctx);
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
 }

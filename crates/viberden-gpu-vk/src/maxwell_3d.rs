@@ -309,6 +309,10 @@ pub struct Maxwell3dDeviceLimits {
     pub storage_image_write_without_format: bool,
     /// Whether Vulkan 1.0 `shaderClipDistance` is enabled.
     pub shader_clip_distance: bool,
+    /// Whether Vulkan 1.0 `geometryShader` is enabled.
+    pub geometry_shader: bool,
+    /// Whether Vulkan 1.0 `multiViewport` is enabled.
+    pub multi_viewport: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -427,6 +431,8 @@ impl Maxwell3dDeviceLimits {
             storage_image_read_without_format: false,
             storage_image_write_without_format: false,
             shader_clip_distance: false,
+            geometry_shader: false,
+            multi_viewport: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
@@ -525,6 +531,8 @@ impl Maxwell3dDeviceLimits {
         out.storage_image_write_without_format =
             context.shader_storage_image_write_without_format_enabled();
         out.shader_clip_distance = context.shader_clip_distance_enabled();
+        out.geometry_shader = context.geometry_shader_enabled();
+        out.multi_viewport = context.multi_viewport_enabled();
         Ok(out)
     }
 
@@ -6247,6 +6255,8 @@ mod tests {
             storage_image_read_without_format: true,
             storage_image_write_without_format: true,
             shader_clip_distance: true,
+            geometry_shader: true,
+            multi_viewport: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -13421,6 +13431,8 @@ mod tests {
             "RX 9070 XT supports storage image read/write without format"
         );
         assert!(limits.shader_clip_distance);
+        assert!(limits.geometry_shader);
+        assert!(limits.multi_viewport);
 
         // VS writes Position (0x70..0x7C), Layer = 0 (0x64), and ViewportIndex = 0 (0x68).
         let vs_pass = build_stream(

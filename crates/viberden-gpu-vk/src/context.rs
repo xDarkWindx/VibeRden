@@ -390,7 +390,9 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 0x4_0000;
     const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 0x8_0000;
     const SHADER_CLIP_DISTANCE: u32 = 0x10_0000;
-    const ALL: Self = Self(0x1F_FFFF);
+    const GEOMETRY_SHADER: u32 = 0x20_0000;
+    const MULTI_VIEWPORT: u32 = 0x40_0000;
+    const ALL: Self = Self(0x7F_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -508,6 +510,18 @@ fn select_enabled_10_features(
         enabled_bits |= LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE;
         en10 = en10.shader_clip_distance(true);
     }
+    if allow_features.contains(LogicalDeviceFeatureFlags::GEOMETRY_SHADER)
+        && supported_10.geometry_shader == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::GEOMETRY_SHADER;
+        en10 = en10.geometry_shader(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
+        && supported_10.multi_viewport == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::MULTI_VIEWPORT;
+        en10 = en10.multi_viewport(true);
+    }
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
 
@@ -582,6 +596,7 @@ fn probe_optional_ssbo_atomic_features(
         && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
     // VUID-VkPhysicalDeviceVulkan12Features-shaderOutputViewportIndex-03097 requires multiViewport.
     let viewport_index_layer_ok = multi_viewport_10 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
         && vk12.shader_output_viewport_index == vk::TRUE
         && vk12.shader_output_layer == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER);
@@ -1121,6 +1136,20 @@ impl VkHeadlessContext {
     pub const fn shader_clip_distance_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE)
+    }
+
+    /// Returns whether Vulkan 1.0 `geometryShader` was enabled.
+    #[must_use]
+    pub const fn geometry_shader_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::GEOMETRY_SHADER)
+    }
+
+    /// Returns whether Vulkan 1.0 `multiViewport` was enabled.
+    #[must_use]
+    pub const fn multi_viewport_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1935,11 +1964,15 @@ mod tests {
         let sup = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
-            .shader_clip_distance(true);
+            .shader_clip_distance(true)
+            .geometry_shader(true)
+            .multi_viewport(true);
         for bit in [
             F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
             F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
             F::SHADER_CLIP_DISTANCE,
+            F::GEOMETRY_SHADER,
+            F::MULTI_VIEWPORT,
         ] {
             let (only, _) = select_enabled_10_features(F(bit), &sup);
             assert_eq!(only, F(bit));
@@ -1953,6 +1986,8 @@ mod tests {
         assert!(ctx_on.shader_storage_image_read_without_format_enabled());
         assert!(ctx_on.shader_storage_image_write_without_format_enabled());
         assert!(ctx_on.shader_clip_distance_enabled());
+        assert!(ctx_on.geometry_shader_enabled());
+        assert!(ctx_on.multi_viewport_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
         let ctx_off = VkHeadlessContext::new_internal(&cfg, true, F(0), true).unwrap();
@@ -1960,6 +1995,8 @@ mod tests {
         assert!(!ctx_off.shader_storage_image_read_without_format_enabled());
         assert!(!ctx_off.shader_storage_image_write_without_format_enabled());
         assert!(!ctx_off.shader_clip_distance_enabled());
+        assert!(!ctx_off.geometry_shader_enabled());
+        assert!(!ctx_off.multi_viewport_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
     }
 }

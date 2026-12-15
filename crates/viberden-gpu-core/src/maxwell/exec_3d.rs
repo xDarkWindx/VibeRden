@@ -12,7 +12,7 @@ use super::{
     DrawArraysIndirectCommand, DrawElementsIndirectCommand, GpuExecError, GpuMemoryBus,
     MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dAlphaTestState, Maxwell3dBlendState,
     Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
-    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState,
+    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState, Maxwell3dMsaaMode,
     Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
     Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib,
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
@@ -269,6 +269,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub user_clip_enable: u8,
     /// Packed 8-plane `USER_CLIP_OP` (`0x0650`) non-clip/cull mask (bit `i` set iff nibble `i != 0`).
     pub user_clip_op: u8,
+    /// Decoded MSAA sample mode (`ANTI_ALIAS_SAMPLES_MODE`, `0x0574`).
+    pub msaa_mode: Maxwell3dMsaaMode,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -436,11 +438,17 @@ fn build_draw_snapshot_common(
             op: "maxwell3d_optional_shader_stages",
         });
     }
-    if state.user_clip_enable != 0 && state.user_clip_op != 0 {
+    if (state.user_clip_enable & state.user_clip_op) != 0 {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_user_clip_op",
         });
     }
+    let msaa_mode =
+        Maxwell3dMsaaMode::from_raw(state.anti_alias_samples_mode_raw).map_err(|_| {
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_mode_reserved",
+            }
+        })?;
     let vertex_program = resolve_shader_program(state.program_region, state.shader_offsets[1])?;
     let fragment_program = resolve_shader_program(state.program_region, state.shader_offsets[5])?;
     let rt0 = state.render_target_slots.first().copied().flatten();
@@ -510,6 +518,7 @@ fn build_draw_snapshot_common(
         mandated_early_z: state.mandated_early_z,
         user_clip_enable: state.user_clip_enable,
         user_clip_op: state.user_clip_op,
+        msaa_mode,
     })
 }
 
@@ -2141,9 +2150,16 @@ mod tests {
         assert_eq!(draws_disabled[0].user_clip_enable, 0);
         assert_eq!(draws_disabled[0].user_clip_op, 0x80);
 
-        // USER_CLIP_ENABLE != 0 && USER_CLIP_OP != 0 -> fails closed BEFORE drawing (both plane 0 and plane 7).
-        for op_raw in [0x01_u32, 1_u32 << 28] {
-            let err = run(&mut bus, 0x01, op_raw).unwrap_err();
+        // USER_CLIP_ENABLE = 0x01, USER_CLIP_OP = plane 1 cull (disabled plane) -> allowed (#308 [D2]).
+        let draws_disjoint = run(&mut bus, 0x01, 1 << 4).unwrap();
+        assert_eq!(draws_disjoint.len(), 1);
+        assert_eq!(draws_disjoint[0].user_clip_enable, 0x01);
+        assert_eq!(draws_disjoint[0].user_clip_op, 0x02);
+        assert_eq!(draws_disjoint[0].msaa_mode, super::Maxwell3dMsaaMode::Ms1x1);
+
+        // USER_CLIP_ENABLE & USER_CLIP_OP != 0 -> fails closed BEFORE drawing (both plane 0 and plane 7).
+        for (clip_en, op_raw) in [(0x01_u32, 0x01_u32), (0x80_u32, 1_u32 << 28)] {
+            let err = run(&mut bus, clip_en, op_raw).unwrap_err();
             assert_eq!(
                 err,
                 GpuExecError::UnsupportedOp {
@@ -2151,5 +2167,49 @@ mod tests {
                 }
             );
         }
+
+        // ANTI_ALIAS_SAMPLES_MODE propagates decoded Maxwell3dMsaaMode and fails closed on reserved mode 7 (#304 [D3]).
+        let run_msaa = |bus: &mut SparseBus, raw_mode: u32| {
+            let mut words = Vec::new();
+            bind_3d(&mut words);
+            push_one(&mut words, 0, maxwell3d_reg::PROGRAM_REGION_BASE, 0);
+            push_one(
+                &mut words,
+                0,
+                maxwell3d_reg::PROGRAM_REGION_BASE + 1,
+                0x0030_0000,
+            );
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x10, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x11, 0x100);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x50, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x51, 0x200);
+            push_one(
+                &mut words,
+                0,
+                maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE,
+                raw_mode,
+            );
+            push_one(&mut words, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut words, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut words, 0, maxwell3d_reg::DRAW_END, 0);
+            bus.write_words(pb_va, &words);
+            let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+            let mut sink = Recording3dSink::default();
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                bus,
+                &mut sink,
+            )
+            .map(|_| sink.draws)
+        };
+        let draws_ms4 = run_msaa(&mut bus, 2).unwrap();
+        assert_eq!(draws_ms4[0].msaa_mode, super::Maxwell3dMsaaMode::Ms2x2);
+        assert_eq!(
+            run_msaa(&mut bus, 7).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_mode_reserved",
+            }
+        );
     }
 }

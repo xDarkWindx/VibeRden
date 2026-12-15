@@ -2997,6 +2997,23 @@ fn translate_pre_frag_stages(
 
 /// Compiles Maxwell VS (+ optional TCS/TES/GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan
 /// graphics pipeline completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
+fn validate_fs_clip_distance_inputs(
+    input_attrs: &[viberden_shader::ir::AttrId],
+    user_clip_enable: u8,
+) -> Res<()> {
+    for &attr in input_attrs {
+        if let viberden_shader::ir::AttrId::ClipDistance(idx) = attr
+            && (idx >= 8 || (user_clip_enable & (1_u8 << idx)) == 0)
+        {
+            return Err(E::Shader(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "fragment shader reads disabled ClipDistance plane",
+            }));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_maxwell_pipeline_unlocked(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
@@ -3064,6 +3081,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
+    validate_fs_clip_distance_inputs(
+        &fs_res.resources.input_attrs,
+        inputs.rasterizer_state.user_clip_enable,
+    )?;
     let spirv_set = StageSpirvSet {
         vs: &pre.vs.spirv,
         tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
@@ -17151,6 +17172,98 @@ mod tests {
                 assert_eq!(pixel_at(&rgba_tess, 4, x, y), [0, 0, 255, 255]);
             }
         }
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w26e_d1_fs_clip_distance_disabled_plane_fails_closed() {
+        use viberden_shader::ir::AttrId;
+
+        // Pure helper checks: enabled plane passes, disabled or out-of-range plane fails closed.
+        assert!(super::validate_fs_clip_distance_inputs(&[AttrId::ClipDistance(0)], 0x01).is_ok());
+        assert!(super::validate_fs_clip_distance_inputs(&[AttrId::ClipDistance(7)], 0x80).is_ok());
+        assert!(super::validate_fs_clip_distance_inputs(&[AttrId::Generic(0, 0)], 0x00).is_ok());
+        for (idx, mask) in [
+            (0_u8, 0x00_u8),
+            (0_u8, 0x02_u8),
+            (2_u8, 0x01_u8),
+            (8_u8, 0xFF),
+        ] {
+            assert!(matches!(
+                super::validate_fs_clip_distance_inputs(&[AttrId::ClipDistance(idx)], mask),
+                Err(VkBackendError::Shader(
+                    viberden_shader::ShaderError::UnsupportedFeature {
+                        detail: "fragment shader reads disabled ClipDistance plane",
+                        ..
+                    }
+                ))
+            ));
+        }
+
+        // End-to-end compile_maxwell_pipeline_unlocked guard via live RX 9070 XT session:
+        // FS reads ClipDistance[0] (0x2C0) -> rejected when user_clip_enable == 0x02 (plane 0 off),
+        // accepted when user_clip_enable == 0x01 (plane 0 on).
+        let vs_clip = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(5, 1.0_f32.to_bits()),
+                enc_ast(5, 0x2C0, 0),
+                enc_exit(),
+            ],
+        );
+        let fs_read_clip0 = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ald(0, 0x2C0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        let mut session = w22c_open_2x2_rgba_session();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let base_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_clip,
+            gs_bytecode: None,
+            fs_bytecode: &fs_read_clip0,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState {
+                user_clip_enable: 0x02,
+                ..RasterizerState::default()
+            },
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        let err = session.draw_arrays(&base_desc, 3, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature {
+                    detail: "fragment shader reads disabled ClipDistance plane",
+                    ..
+                })
+            ),
+            "expected disabled ClipDistance guard error, got {err:?}"
+        );
+        let ok_desc = Maxwell3dDrawDesc {
+            rasterizer_state: RasterizerState {
+                user_clip_enable: 0x01,
+                ..RasterizerState::default()
+            },
+            ..base_desc
+        };
+        session.draw_arrays(&ok_desc, 3, 0).unwrap();
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

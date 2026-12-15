@@ -4094,8 +4094,6 @@ fn validate_zeta_capabilities(
     Ok(fmt)
 }
 
-/// Classifies whether ZETA `(z_width, z_height)` matches RT `(rt_width, rt_height)` directly
-/// (`S1`) or under a valid Maxwell MSAA surface scale (`2x1`, `2x2`, `4x2`).
 /// Decodes Maxwell `ANTI_ALIAS_SAMPLES_MODE` into [`Maxwell3dSampleCount`], rejecting reserved
 /// mode `7` (`#304 [D3]`) and multisampled integer render targets fail-closed.
 pub fn resolve_msaa_sample_count(
@@ -4127,6 +4125,8 @@ pub fn resolve_msaa_sample_count(
     Ok(sc)
 }
 
+/// Classifies whether ZETA `(z_width, z_height)` matches RT `(rt_width, rt_height)` directly
+/// (`S1`) or under a valid Maxwell MSAA surface scale (`2x1`, `2x2`, `4x2`).
 pub(crate) fn classify_zeta_msaa_scale(
     z_width: u32,
     z_height: u32,
@@ -5371,6 +5371,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
         let kind = resolve_worker_draw_kind(cmd, bus)?;
+        if cmd.msaa_mode != viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_sink_msaa_draw",
+            });
+        }
         let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
@@ -6628,6 +6633,7 @@ mod tests {
             mandated_early_z: false,
             user_clip_enable: 0,
             user_clip_op: 0,
+            msaa_mode: viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1,
         }
     }
 
@@ -19067,5 +19073,95 @@ mod tests {
             .unwrap();
         assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
         assert_eq!(cold_sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w26e_pushbuffer_msaa_fail_closed_preserves_guest_ram() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs);
+
+        let mut pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (w, h), 0, 0, true);
+        // Set ANTI_ALIAS_SAMPLES_MODE = 2 (Ms2x2 = 4x MSAA) right after CLEAR_SURFACE (blue) and before DRAW_BEGIN.
+        let insert_at = pb.len() - 6;
+        let mut msaa_pb = pb.split_off(insert_at);
+        push_one(&mut pb, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 2);
+        pb.append(&mut msaa_pb);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        bus.write_words(cmd_va, &pb);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_sink_msaa_draw",
+            }
+        );
+        // Prior blue CLEAR_SURFACE in guest RAM must remain 100% untouched.
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+
+        // Reserved ANTI_ALIAS_SAMPLES_MODE = 7 fails closed in gpu-core before reaching the sink.
+        let mut pb_res = Vec::new();
+        push_one(&mut pb_res, maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE, 7);
+        push_one(&mut pb_res, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_res, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb_res, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb_res);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(cmd_va, pb_res.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_mode_reserved",
+            }
+        );
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

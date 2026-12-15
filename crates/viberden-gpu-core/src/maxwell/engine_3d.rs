@@ -1128,6 +1128,8 @@ pub struct Maxwell3dDrawState {
     pub user_clip_enable: u8,
     /// Packed 8-plane `USER_CLIP_OP` (`0x0650`) non-clip/cull mask (bit `i` set iff nibble `i != 0`).
     pub user_clip_op: u8,
+    /// Raw `ANTI_ALIAS_SAMPLES_MODE` (`0x0574`) register word decoded into [`Maxwell3dMsaaMode`].
+    pub anti_alias_samples_mode_raw: u32,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -2249,6 +2251,7 @@ impl Maxwell3dEngine {
             mandated_early_z: self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0,
             user_clip_enable: self.user_clip_enable(),
             user_clip_op: pack_user_clip_op_mask(self.user_clip_op()),
+            anti_alias_samples_mode_raw: self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE),
             logic_op: Maxwell3dLogicOpState {
                 enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
                 op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),

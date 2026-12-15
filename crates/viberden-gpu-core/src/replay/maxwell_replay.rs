@@ -117,6 +117,7 @@ pub struct LiveTraceRecorder {
     events: Vec<StreamEvent>,
     recorded_frames: u64,
     first_present_dims: Option<(u32, u32)>,
+    trace_capture_drops: u64,
 }
 
 impl LiveTraceRecorder {
@@ -148,6 +149,7 @@ impl LiveTraceRecorder {
             events: Vec::new(),
             recorded_frames: 0,
             first_present_dims: None,
+            trace_capture_drops: 0,
         })
     }
 
@@ -161,6 +163,19 @@ impl LiveTraceRecorder {
     #[must_use]
     pub const fn recorded_frames(&self) -> u64 {
         self.recorded_frames
+    }
+
+    /// Returns the number of dropped trace-capture events (e.g., overflowing or misaligned GPU
+    /// mappings) observed since this recorder was created.
+    #[must_use]
+    pub const fn trace_capture_drops(&self) -> u64 {
+        self.trace_capture_drops
+    }
+
+    /// Records a dropped trace-capture event so [`Self::finish`] fails closed instead of silently
+    /// producing an incomplete `.vrtrace`.
+    pub const fn record_capture_drop(&mut self) {
+        self.trace_capture_drops = self.trace_capture_drops.saturating_add(1);
     }
 
     fn ensure_started(&mut self) {
@@ -180,13 +195,16 @@ impl LiveTraceRecorder {
         let page = GUEST_PAGE_SIZE;
         let va_start = gpu_va.get().saturating_sub(gpu_va.get() % page);
         let Some(va_end_raw) = gpu_va.get().checked_add(len.get()) else {
+            self.record_capture_drop();
             return;
         };
         let page_offset_in_first = gpu_va.get().saturating_sub(va_start);
         let Some(pa_start) = paddr.get().checked_sub(page_offset_in_first) else {
+            self.record_capture_drop();
             return;
         };
         if !GuestPAddr::new(pa_start).is_aligned(page) {
+            self.record_capture_drop();
             return;
         }
         self.ensure_started();
@@ -334,10 +352,16 @@ impl LiveTraceRecorder {
 
     /// Finalizes and validates the captured `.vrtrace` v1 document.
     ///
-    /// Fails closed with [`E::RecordFromOutOfRange`] if fewer than `from_frame` frames were
-    /// presented during the run.
+    /// Fails closed if any capture event was dropped (`trace_capture_drops > 0`) or with
+    /// [`E::RecordFromOutOfRange`] if fewer than `from_frame` frames were presented during the
+    /// run.
     pub fn finish(mut self) -> Result<VrTraceDocument, E> {
         use VrTraceRecord as R;
+        if self.trace_capture_drops > 0 {
+            return Err(E::ResourceError(
+                "live trace capture dropped mapping or memory event",
+            ));
+        }
         if self.frames_seen < self.from_frame.get() {
             return Err(E::RecordFromOutOfRange(
                 self.from_frame.get(),
@@ -1818,6 +1842,106 @@ mod tests {
                 .unwrap()
                 .replay_document(&big_doc, &mut sink, None, None),
             Err(PipelineError::UnsupportedPresentLayer(_))
+        ));
+    }
+
+    #[test]
+    fn live_trace_recorder_tracks_capture_drops_and_fails_closed_on_finish() {
+        let present = || PresentLayer {
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba8Unorm,
+            transform: PresentTransform::Identity,
+            crop: SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            backing: SurfaceBacking::GuestPhysical {
+                paddr: GuestPAddr::new(0x1000),
+            },
+            layout: SurfaceMemoryLayout::Linear { stride_bytes: 16 },
+        };
+
+        // Clean capture keeps trace_capture_drops == 0 and succeeds.
+        let mut clean = LiveTraceRecorder::new(
+            test_meta(),
+            VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        clean.sync_gpu_mapping(
+            GpuVAddr::new(0x10_0000),
+            GuestPAddr::new(0x20_0000),
+            ByteLen::new(4096),
+        );
+        clean.record_present(present());
+        assert_eq!(clean.trace_capture_drops(), 0);
+        assert!(clean.finish().is_ok());
+
+        // Overflowing gpu_va + len increments trace_capture_drops and fails finish().
+        let mut ov = LiveTraceRecorder::new(
+            test_meta(),
+            VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        ov.sync_gpu_mapping(
+            GpuVAddr::new(u64::MAX - 0x100),
+            GuestPAddr::new(0x20_0000),
+            ByteLen::new(4096),
+        );
+        ov.record_present(present());
+        assert_eq!(ov.trace_capture_drops(), 1);
+        assert!(matches!(ov.finish(), Err(PipelineError::ResourceError(_))));
+
+        // Underflowing paddr - page_offset increments trace_capture_drops and fails finish().
+        let mut uf = LiveTraceRecorder::new(
+            test_meta(),
+            VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        uf.sync_gpu_mapping(
+            GpuVAddr::new(0x10_0200),
+            GuestPAddr::new(0x100),
+            ByteLen::new(4096),
+        );
+        uf.record_present(present());
+        assert_eq!(uf.trace_capture_drops(), 1);
+        assert!(matches!(uf.finish(), Err(PipelineError::ResourceError(_))));
+
+        // Misaligned pa_start increments trace_capture_drops and fails finish().
+        let mut mis = LiveTraceRecorder::new(
+            test_meta(),
+            VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        mis.sync_gpu_mapping(
+            GpuVAddr::new(0x10_0000),
+            GuestPAddr::new(0x20_0100),
+            ByteLen::new(4096),
+        );
+        mis.record_present(present());
+        assert_eq!(mis.trace_capture_drops(), 1);
+        assert!(matches!(mis.finish(), Err(PipelineError::ResourceError(_))));
+
+        // Explicit record_capture_drop increments beyond 1 and fails finish().
+        let mut manual = LiveTraceRecorder::new(
+            test_meta(),
+            VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        manual.record_capture_drop();
+        manual.record_capture_drop();
+        manual.record_present(present());
+        assert_eq!(manual.trace_capture_drops(), 2);
+        assert!(matches!(
+            manual.finish(),
+            Err(PipelineError::ResourceError(_))
         ));
     }
 }

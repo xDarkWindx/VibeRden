@@ -2103,4 +2103,127 @@ mod tests {
         }
         assert_eq!(fdiv_cnt, 6);
     }
+
+    #[test]
+    fn w23b_clip_distance_bounds_and_isolated_layer_builtins() {
+        use super::{input_var_key, output_var_key};
+        use crate::backend::spirv::ops::{
+            BUILTIN_LAYER, BUILTIN_VIEWPORT_INDEX, CAP_CLIP_DISTANCE, CAP_GEOMETRY, DEC_BUILT_IN,
+            OP_CAPABILITY, OP_DECORATE,
+        };
+        use crate::contract::DeviceCaps;
+        use crate::ir::AttrId;
+
+        fn has_builtin(words: &[u32], builtin: u32) -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                let op = (words[pos] & 0xFFFF) as u16;
+                if op == OP_DECORATE
+                    && wc >= 4
+                    && words[pos.saturating_add(2)] == DEC_BUILT_IN
+                    && words[pos.saturating_add(3)] == builtin
+                {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        }
+
+        // Kills emit_io.rs:34,52 (ClipDistance(c) if c < 8).
+        assert!(input_var_key(ShaderStage::Fragment, AttrId::ClipDistance(7)).is_some());
+        assert!(input_var_key(ShaderStage::Fragment, AttrId::ClipDistance(8)).is_none());
+        assert!(output_var_key(ShaderStage::Vertex, AttrId::ClipDistance(7)).is_some());
+        assert!(output_var_key(ShaderStage::Vertex, AttrId::ClipDistance(8)).is_none());
+
+        // Isolated FS InputLayer (kills emit.rs:638 == vs !=).
+        let mut fs_layer = IrProgram::new(ShaderStage::Fragment);
+        let b = fs_layer.new_block();
+        let _ = fs_layer.emit(
+            b,
+            Some(IrType::U32),
+            Inst::LoadAttr {
+                attr: AttrId::Layer,
+            },
+        );
+        fs_layer.emit(b, None, Inst::Return);
+        let mut budget = IrPassBudget::new(1024);
+        collect_resources(&mut fs_layer, &mut budget).unwrap();
+        let frag_spv = emit_spirv_with_config(
+            &fs_layer,
+            &DeviceCaps::default(),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
+        assert!(has_builtin(&frag_spv, BUILTIN_LAYER));
+        assert!(!has_builtin(&frag_spv, BUILTIN_VIEWPORT_INDEX));
+        let mut has_cap_geometry = false;
+        let mut pos = 5usize;
+        while pos < frag_spv.len() {
+            let wc = (frag_spv[pos] >> 16) as usize;
+            if (frag_spv[pos] & 0xFFFF) as u16 == OP_CAPABILITY
+                && wc >= 2
+                && frag_spv[pos.saturating_add(1)] == CAP_GEOMETRY
+            {
+                has_cap_geometry = true;
+            }
+            pos = pos.saturating_add(wc.max(1));
+        }
+        assert!(has_cap_geometry);
+
+        // Isolated VS OutputLayer (kills emit.rs:667 == vs !=).
+        let mut vs_layer = IrProgram::new(ShaderStage::Vertex);
+        let b = vs_layer.new_block();
+        let z = vs_layer.emit(b, Some(IrType::U32), Inst::ConstU32(0));
+        vs_layer.emit(
+            b,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Layer,
+                value: z,
+            },
+        );
+        vs_layer.emit(b, None, Inst::Return);
+        collect_resources(&mut vs_layer, &mut budget).unwrap();
+        let mut cfg_vs = TranslateConfig::default();
+        cfg_vs.device_caps.supports_shader_viewport_index_layer = true;
+        let vert_spv = emit_spirv_with_config(&vs_layer, &cfg_vs.device_caps, &cfg_vs).unwrap();
+        assert!(has_builtin(&vert_spv, BUILTIN_LAYER));
+        assert!(!has_builtin(&vert_spv, BUILTIN_VIEWPORT_INDEX));
+
+        // ClipDistance emits OpCapability ClipDistance (kills types.rs:32 << -> >>).
+        let mut vs_clip = IrProgram::new(ShaderStage::Vertex);
+        let b = vs_clip.new_block();
+        let f = vs_clip.emit(b, Some(IrType::F32), Inst::ConstF32(0));
+        vs_clip.emit(
+            b,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ClipDistance(0),
+                value: f,
+            },
+        );
+        vs_clip.emit(b, None, Inst::Return);
+        collect_resources(&mut vs_clip, &mut budget).unwrap();
+        let clip_spv = emit_spirv_with_config(
+            &vs_clip,
+            &DeviceCaps::default(),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
+        let mut has_cap_clip = false;
+        let mut cpos = 5usize;
+        while cpos < clip_spv.len() {
+            let wc = (clip_spv[cpos] >> 16) as usize;
+            if (clip_spv[cpos] & 0xFFFF) as u16 == OP_CAPABILITY
+                && wc >= 2
+                && clip_spv[cpos.saturating_add(1)] == CAP_CLIP_DISTANCE
+            {
+                has_cap_clip = true;
+            }
+            cpos = cpos.saturating_add(wc.max(1));
+        }
+        assert!(has_cap_clip);
+    }
 }

@@ -705,4 +705,294 @@ mod tests {
             .is_err()
         );
     }
+
+    fn has_decorate(words: &[u32], dec: u32) -> bool {
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = (words[pos] & 0xFFFF) as u16;
+            if op == 71 && wc >= 3 && words[pos.saturating_add(2)] == dec {
+                return true;
+            }
+            pos = pos.saturating_add(wc.max(1));
+        }
+        false
+    }
+
+    fn has_opcode(words: &[u32], target_op: u16) -> bool {
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            if (words[pos] & 0xFFFF) as u16 == target_op {
+                return true;
+            }
+            pos = pos.saturating_add(wc.max(1));
+        }
+        false
+    }
+
+    fn lower_stream(stream: &[u8], cfg: &TranslateConfig) -> Result<IrProgram, ShaderError> {
+        use crate::frontend::maxwell::lower::lower_maxwell;
+        let hdr = MaxwellHeader::parse(stream)?;
+        let out = lower_maxwell(&hdr, &stream[80..], cfg)?;
+        Ok(out.program)
+    }
+
+    #[test]
+    fn w23b_suld_sust_suatom_exact_ir_and_spirv_decorations() {
+        let mut read_only_cfg = TranslateConfig::default();
+        read_only_cfg
+            .device_caps
+            .supports_storage_image_read_without_format = true;
+        let mut write_only_cfg = TranslateConfig::default();
+        write_only_cfg
+            .device_caps
+            .supports_storage_image_write_without_format = true;
+
+        // SULD.D read-only: DEC_NON_WRITABLE(24) present, DEC_NON_READABLE(25) absent; cache=1 accepted.
+        let suld_cache1 = (0xEB00u64 << 48)
+            | (1u64 << 52)
+            | (1u64 << 51)
+            | (1u64 << 36)
+            | (3u64 << 33)
+            | (1u64 << 24)
+            | (4u64 << 20)
+            | PRED_PT;
+        let read_only_res = translate_maxwell_to_spirv(
+            &build_fs(&[suld_cache1, enc_exit()]),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
+        assert!(has_decorate(&read_only_res.spirv, 24));
+        assert!(!has_decorate(&read_only_res.spirv, 25));
+
+        // SUST.D write-only: DEC_NON_READABLE(25) present, DEC_NON_WRITABLE(24) absent, OP_IMAGE_WRITE(99) emitted;
+        // works with default caps (without_format=false); cache=1 accepted, cache=2 rejected, clamp!=0 rejected.
+        let sust_cache1 = (0xEB20u64 << 48)
+            | (1u64 << 52)
+            | (1u64 << 51)
+            | (1u64 << 36)
+            | (3u64 << 33)
+            | (1u64 << 24)
+            | (4u64 << 20)
+            | PRED_PT;
+        let write_only_res = translate_maxwell_to_spirv(
+            &build_fs(&[sust_cache1, enc_exit()]),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
+        assert!(has_decorate(&write_only_res.spirv, 25));
+        assert!(!has_decorate(&write_only_res.spirv, 24));
+        assert!(has_opcode(&write_only_res.spirv, 99));
+        let sust_cache2 = (sust_cache1 & !(3u64 << 24)) | (2u64 << 24);
+        assert!(
+            translate_maxwell_to_spirv(&build_fs(&[sust_cache2, enc_exit()]), &write_only_cfg)
+                .is_err()
+        );
+        assert!(
+            translate_maxwell_to_spirv(
+                &build_fs(&[sust_cache1 | (1u64 << 49), enc_exit()]),
+                &write_only_cfg
+            )
+            .is_err()
+        );
+
+        // SULD.P requires read_without_format (fails with write-only cap, succeeds with read-only cap),
+        // and swizzle_mask=0x5 extracts ONLY components 0 and 2.
+        let suld_p_05 = (0xEB00u64 << 48)
+            | (1u64 << 51)
+            | (1u64 << 36)
+            | (3u64 << 33)
+            | (0x5u64 << 20)
+            | PRED_PT;
+        assert!(
+            translate_maxwell_to_spirv(&build_fs(&[suld_p_05, enc_exit()]), &write_only_cfg)
+                .is_err()
+        );
+        let ir_suld_p = lower_stream(&build_fs(&[suld_p_05, enc_exit()]), &read_only_cfg).unwrap();
+        let extracted: Vec<u8> = ir_suld_p
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i.inst {
+                Inst::Vec4ExtractF32 { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(extracted, vec![0, 2]);
+
+        // SUST.P requires write_without_format (fails with read-only cap, succeeds with write-only cap),
+        // and swizzle_mask=0x5 populates lanes 0 and 2 from R0/R1 while lanes 1 and 3 stay ConstU32(0).
+        let sust_p_05 = (0xEB20u64 << 48)
+            | (1u64 << 51)
+            | (1u64 << 36)
+            | (3u64 << 33)
+            | (0x5u64 << 20)
+            | PRED_PT;
+        assert!(
+            translate_maxwell_to_spirv(&build_fs(&[sust_p_05, enc_exit()]), &read_only_cfg)
+                .is_err()
+        );
+        let ir_sust_p = lower_stream(
+            &build_fs(&[enc_mov32i(0, 11), enc_mov32i(1, 22), sust_p_05, enc_exit()]),
+            &write_only_cfg,
+        )
+        .unwrap();
+        let write_data = ir_sust_p
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::ImageWrite { data, .. } => Some(data),
+                _ => None,
+            })
+            .expect("ImageWrite");
+        assert_ne!(write_data[0], write_data[1]);
+        assert_ne!(write_data[2], write_data[1]);
+        assert_eq!(write_data[1], write_data[3]);
+    }
+
+    #[test]
+    fn w23b_suatom_ir_cas_detail_and_signed_bitcast() {
+        // SUATOM exact IR: bound XOR on 2D + bindless on 2D.
+        let suatom_xor_2d = (0xEA00u64 << 48)
+            | (1u64 << 36)
+            | (3u64 << 33)
+            | (7u64 << 29)
+            | (10u64 << 20)
+            | PRED_PT;
+        let default_cfg = TranslateConfig::default();
+        let ir_atom = lower_stream(
+            &build_fs(&[enc_mov32i(10, 5), suatom_xor_2d, enc_exit()]),
+            &default_cfg,
+        )
+        .unwrap();
+        let (op, dim, cbuf) = ir_atom
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::ImageAtomicU32 {
+                    op, dim, handle, ..
+                } => Some((op, dim, handle.cbuf_binding)),
+                _ => None,
+            })
+            .expect("ImageAtomicU32");
+        assert_eq!(op, AtomicOp::Xor);
+        assert_eq!(dim, StorageImageDim::Dim2D);
+        assert_eq!(cbuf, None);
+
+        let ldc_r8 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (0x20u64 << 20) | PRED_PT | (255u64 << 8) | 8;
+        let suatom_bindless = (0xEA00u64 << 48)
+            | (1u64 << 54)
+            | (8u64 << 39)
+            | (3u64 << 33)
+            | (10u64 << 20)
+            | PRED_PT;
+        let ir_atom_bl = lower_stream(
+            &build_fs(&[ldc_r8, enc_mov32i(10, 5), suatom_bindless, enc_exit()]),
+            &default_cfg,
+        )
+        .unwrap();
+        let bl_cbuf = ir_atom_bl
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::ImageAtomicU32 { handle, .. } => Some(handle.cbuf_binding),
+                _ => None,
+            })
+            .expect("bindless ImageAtomicU32");
+        assert_eq!(bl_cbuf, Some(0));
+
+        // SUATOM.CAS reports its specific UnsupportedFeature detail, and SUATOM.U32 vs SUATOM.S32
+        // only bitcasts the atomic result back to u32 for S32 (kills emit_mem.rs:1294).
+        let suatom_cas_err = lower_stream(
+            &build_fs(&[(0xEA80u64 << 48) | PRED_PT, enc_exit()]),
+            &default_cfg,
+        )
+        .unwrap_err();
+        assert_eq!(
+            suatom_cas_err,
+            ShaderError::UnsupportedFeature {
+                offset: 8,
+                detail: "SUATOM.CAS not supported",
+            }
+        );
+        let unsigned_atom =
+            (0xEA00u64 << 48) | (1u64 << 36) | (3u64 << 33) | (10u64 << 20) | PRED_PT;
+        let signed_atom = unsigned_atom | (1u64 << 51);
+        let unsigned_spv = translate_maxwell_to_spirv(
+            &build_fs(&[enc_mov32i(10, 5), unsigned_atom, enc_exit()]),
+            &default_cfg,
+        )
+        .unwrap()
+        .spirv;
+        let signed_spv = translate_maxwell_to_spirv(
+            &build_fs(&[enc_mov32i(10, 5), signed_atom, enc_exit()]),
+            &default_cfg,
+        )
+        .unwrap()
+        .spirv;
+        let count_op = |words: &[u32], op_code: u16| -> usize {
+            let mut n = 0usize;
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                if (words[pos] & 0xFFFF) as u16 == op_code {
+                    n = n.saturating_add(1);
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            n
+        };
+        assert_eq!(
+            count_op(&signed_spv, 124),
+            count_op(&unsigned_spv, 124).saturating_add(2)
+        );
+    }
+
+    #[test]
+    fn w23b_clip_distance_index_and_ast_patch_lower_guards() {
+        use crate::ir::AttrId;
+
+        fn build_vs(insns: &[u64]) -> Vec<u8> {
+            let mut out = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]).to_vec();
+            for chunk in insns.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for j in 0..3 {
+                    let w = chunk.get(j).copied().unwrap_or(0x50B0_0000_0000_0000);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        }
+
+        let default_cfg = TranslateConfig::default();
+        // ClipDistance(1) at 0x2C4 verifies `(byte_offset - 0x2C0) / 4` (kills `/` -> `%`).
+        let ast_clip1 = (0xEFF0u64 << 48) | (0x2C4u64 << 20) | PRED_PT | (255u64 << 8);
+        let ir_vs = lower_stream(&build_vs(&[ast_clip1, enc_exit()]), &default_cfg).unwrap();
+        assert!(ir_vs.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            matches!(
+                i.inst,
+                Inst::StoreAttr {
+                    attr: AttrId::ClipDistance(1),
+                    ..
+                }
+            )
+        }));
+
+        // VS ALD of ClipDistance(0)/Layer/ViewportIndex must fail directly in lower_maxwell.
+        for attr_off in [0x2C0u64, 0x064u64, 0x060u64] {
+            let ald_vs = (0xEFD8u64 << 48) | (attr_off << 20) | PRED_PT | (255u64 << 8);
+            assert!(lower_stream(&build_vs(&[ald_vs, enc_exit()]), &default_cfg).is_err());
+        }
+
+        // AST patch=1 (bit 31, index_reg=RZ) AND AST indexed (index_reg=R1, patch=0) must fail.
+        let ast_patch = ast_clip1 | (1u64 << 31);
+        let ast_indexed = (0xEFF0u64 << 48) | (0x2C0u64 << 20) | PRED_PT | (1u64 << 8);
+        assert!(lower_stream(&build_vs(&[ast_patch, enc_exit()]), &default_cfg).is_err());
+        assert!(lower_stream(&build_vs(&[ast_indexed, enc_exit()]), &default_cfg).is_err());
+    }
 }

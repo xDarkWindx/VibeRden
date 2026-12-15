@@ -862,4 +862,35 @@ mod tests {
         ]);
         assert!(validate_spirv_structure(&rev_bad).is_err());
     }
+
+    #[test]
+    fn validator_checks_op_image_write_first_operand() {
+        let op = |wc: u16, code: u16| (u32::from(wc) << 16) | u32::from(code);
+        // OP_IMAGE_WRITE must validate operand word 1 (image ID) for def-before-use.
+        let mut img_write_bad = valid_prefix(12);
+        img_write_bad.extend_from_slice(&[
+            op(4, OP_TYPE_INT),
+            4,
+            32,
+            0,
+            op(4, OP_CONSTANT),
+            4,
+            5,
+            0,
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            6,
+            op(4, OP_IMAGE_WRITE),
+            9, // undefined image operand at word 1
+            5,
+            5,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&img_write_bad).is_err());
+    }
 }

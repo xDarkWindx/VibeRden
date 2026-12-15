@@ -130,9 +130,9 @@ pub use romfs::{
 };
 pub use set::{
     AVAILABLE_LANGUAGE_CODES, ColorSetId, DEFAULT_KEYBOARD_LAYOUT, FIRMWARE_VERSION_SIZE,
-    FirmwareVersion, LANG_EN_US, PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE,
+    FirmwareVersion, LANG_EN_US, LANG_PT_BR, PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE,
     SET_INVALID_LANGUAGE, SettingsServer, SystemRegionCode, SystemSettingsServer,
-    SystemSettingsState,
+    SystemSettingsState, language_code_from_bcp47,
 };
 pub use sfdnsres::{
     SFDNSRES_COMMANDS, SFDNSRES_EAI_AGAIN, SFDNSRES_NETDB_TRY_AGAIN, SfdnsresService,
@@ -374,6 +374,24 @@ impl ServiceSet {
     #[must_use]
     pub fn pl_state(&self) -> Arc<Mutex<PlState>> {
         Arc::clone(&self.pl_state)
+    }
+
+    /// Configures the session's Horizon OS language and region codes, also propagating the
+    /// desired language to [`AppletState`].
+    pub fn set_locale(&mut self, language_code: u64, region_code: SystemRegionCode) {
+        self.language_code = language_code;
+        self.region_code = region_code;
+        if let Ok(mut applet) = self.applet_state.lock() {
+            applet.desired_language = language_code;
+        }
+    }
+
+    /// Configures the session's docked/handheld [`OperationMode`] (and corresponding
+    /// [`AppletPerformanceMode`]) on [`AppletState`].
+    pub fn set_operation_mode(&self, mode: OperationMode) {
+        if let Ok(mut applet) = self.applet_state.lock() {
+            applet.set_operation_mode(mode);
+        }
     }
 
     /// Captures a point-in-time [`ServiceDiagnostics`] snapshot of offline network rejection and
@@ -1777,5 +1795,95 @@ mod tests {
         assert_eq!(set.ssl_state().lock().unwrap().offline_rejections(), 1);
         assert!(Arc::ptr_eq(&set.pl_state(), &set.pl_state()));
         assert_eq!(set.pl_state().lock().unwrap().shared_memory_paddr(), None);
+    }
+
+    #[test]
+    fn service_set_locale_and_operation_mode_propagate_to_set_and_applet() {
+        let mut set = ServiceSet::new();
+        let all_tags = [
+            "ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW",
+            "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR",
+        ];
+        for (idx, tag) in all_tags.iter().enumerate() {
+            assert_eq!(
+                language_code_from_bcp47(tag),
+                Some(AVAILABLE_LANGUAGE_CODES[idx])
+            );
+        }
+        assert_eq!(language_code_from_bcp47("invalid"), None);
+        assert_eq!(
+            SystemRegionCode::from_locale_name("japan"),
+            Some(SystemRegionCode::Japan)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("usa"),
+            Some(SystemRegionCode::Usa)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("europe"),
+            Some(SystemRegionCode::Europe)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("australia"),
+            Some(SystemRegionCode::Australia)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("china"),
+            Some(SystemRegionCode::China)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("korea"),
+            Some(SystemRegionCode::HongKongTaiwanKorea)
+        );
+        assert_eq!(
+            SystemRegionCode::from_locale_name("taiwan"),
+            Some(SystemRegionCode::HongKongTaiwanKorea)
+        );
+
+        set.set_locale(LANG_PT_BR, SystemRegionCode::HongKongTaiwanKorea);
+        set.set_operation_mode(OperationMode::Docked);
+        let applet_arc = set.applet_state();
+        {
+            let applet = applet_arc.lock().unwrap();
+            assert_eq!(applet.desired_language, LANG_PT_BR);
+            assert_eq!(applet.operation_mode, OperationMode::Docked);
+            assert_eq!(applet.performance_mode, AppletPerformanceMode::Boost);
+        }
+        set.set_operation_mode(OperationMode::Handheld);
+        {
+            let applet = applet_arc.lock().unwrap();
+            assert_eq!(applet.operation_mode, OperationMode::Handheld);
+            assert_eq!(applet.performance_mode, AppletPerformanceMode::Normal);
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        set.register_into(router.registry_mut()).unwrap();
+        let mut mem = MockGuestMem::new();
+        let (_g, set_sess) = open_direct_session(&mut kernel, &mut router, "set");
+        let lang_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            set_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(
+            u64::from_le_bytes(lang_resp.raw_out[..8].try_into().unwrap()),
+            LANG_PT_BR
+        );
+        let reg_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            set_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(reg_resp.raw_out[..4].try_into().unwrap()),
+            SystemRegionCode::HongKongTaiwanKorea as u32
+        );
     }
 }

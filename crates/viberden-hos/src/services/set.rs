@@ -21,6 +21,8 @@ pub const SERIAL_NUMBER_SIZE: usize = 0x18;
 pub const PRE_4_0_MAX_LANGUAGE_CODES: usize = 15;
 /// Canonical `"en-US"` 8-byte Horizon OS language code (`0x0000_0053_552D_6E65`).
 pub const LANG_EN_US: u64 = 0x0000_0053_552D_6E65;
+/// Canonical `"pt-BR"` 8-byte Horizon OS language code (`BrazilianPortuguese`, 18th HOS language).
+pub const LANG_PT_BR: u64 = encode_lang_code(*b"pt-BR\0\0\0");
 /// Settings module `ResultInvalidLanguage` (`module = 105, desc = 625`).
 pub const SET_INVALID_LANGUAGE: ResultCode = match ResultCode::from_parts(105, 625) {
     Some(rc) => rc,
@@ -31,8 +33,9 @@ pub const DEFAULT_KEYBOARD_LAYOUT: u32 = 1;
 /// Maximum valid `KeyboardLayout` discriminant (`ChineseTraditional = 14`).
 const MAX_KEYBOARD_LAYOUT: u32 = 14;
 
-/// Canonical Horizon OS available language codes (first 15 match pre-4.0 `GetAvailableLanguageCodes`).
-pub const AVAILABLE_LANGUAGE_CODES: &[u64; 17] = &[
+/// Canonical Horizon OS available language codes (18 languages; first 15 match pre-4.0
+/// `GetAvailableLanguageCodes`).
+pub const AVAILABLE_LANGUAGE_CODES: &[u64; 18] = &[
     encode_lang_code(*b"ja\0\0\0\0\0\0"),
     encode_lang_code(*b"en-US\0\0\0"),
     encode_lang_code(*b"fr\0\0\0\0\0\0"),
@@ -50,7 +53,36 @@ pub const AVAILABLE_LANGUAGE_CODES: &[u64; 17] = &[
     encode_lang_code(*b"es-419\0\0"),
     encode_lang_code(*b"zh-Hans\0"),
     encode_lang_code(*b"zh-Hant\0"),
+    LANG_PT_BR,
 ];
+
+/// Resolves a BCP-47 language tag (e.g. `"en-US"`, `"pt-BR"`, `"ja"`, `"zh-Hans"`) to its
+/// 8-byte Horizon OS language code from [`AVAILABLE_LANGUAGE_CODES`].
+#[must_use]
+pub fn language_code_from_bcp47(tag: &str) -> Option<u64> {
+    let idx = match tag {
+        "ja" => 0,
+        "en-US" => 1,
+        "fr" => 2,
+        "de" => 3,
+        "it" => 4,
+        "es" => 5,
+        "zh-CN" => 6,
+        "ko" => 7,
+        "nl" => 8,
+        "pt" => 9,
+        "ru" => 10,
+        "zh-TW" => 11,
+        "en-GB" => 12,
+        "fr-CA" => 13,
+        "es-419" => 14,
+        "zh-Hans" => 15,
+        "zh-Hant" => 16,
+        "pt-BR" => 17,
+        _ => return None,
+    };
+    AVAILABLE_LANGUAGE_CODES.get(idx).copied()
+}
 
 const fn encode_lang_code(bytes: [u8; 8]) -> u64 {
     u64::from_le_bytes(bytes)
@@ -94,6 +126,23 @@ pub enum SystemRegionCode {
     HongKongTaiwanKorea = 4,
     /// China (`5`).
     China = 5,
+}
+
+impl SystemRegionCode {
+    /// Maps a canonical session region tag (including `"korea"` and `"taiwan"` ->
+    /// [`Self::HongKongTaiwanKorea`]) to its Horizon OS [`SystemRegionCode`].
+    #[must_use]
+    pub fn from_locale_name(name: &str) -> Option<Self> {
+        match name {
+            "japan" => Some(Self::Japan),
+            "usa" => Some(Self::Usa),
+            "europe" => Some(Self::Europe),
+            "australia" => Some(Self::Australia),
+            "china" => Some(Self::China),
+            "korea" | "taiwan" | "hong-kong-taiwan-korea" => Some(Self::HongKongTaiwanKorea),
+            _ => None,
+        }
+    }
 }
 
 /// Deterministic firmware version metadata returned by `GetFirmwareVersion` / `GetFirmwareVersion2`.
@@ -666,7 +715,7 @@ impl ServiceHandler for SettingsServer {
             4 => IpcResponse::ok_raw((self.region_code as u32).to_le_bytes().to_vec()),
             5 => Self::handle_get_available_language_codes2(req),
             6 => {
-                let count = i32::try_from(AVAILABLE_LANGUAGE_CODES.len()).unwrap_or(17);
+                let count = i32::try_from(AVAILABLE_LANGUAGE_CODES.len()).unwrap_or(18);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
             _ => {
@@ -848,7 +897,7 @@ mod tests {
         );
         assert_eq!(mk_bad.result, SET_INVALID_LANGUAGE);
 
-        // Cmd 3 GetAvailableLanguageCodeCount -> 15; Cmd 6 GetAvailableLanguageCodeCount2 -> 17.
+        // Cmd 3 GetAvailableLanguageCodeCount -> 15; Cmd 6 GetAvailableLanguageCodeCount2 -> 18.
         let cnt1 = send_cmif(
             &mut router,
             &mut kernel,
@@ -873,10 +922,10 @@ mod tests {
         assert_eq!(cnt2.result, ResultCode::SUCCESS);
         assert_eq!(
             i32::from_le_bytes(cnt2.raw_out[..4].try_into().expect("i32")),
-            17
+            18
         );
 
-        // Cmd 5 GetAvailableLanguageCodes2 uses Buffer B and returns all 17 codes.
+        // Cmd 5 GetAvailableLanguageCodes2 uses Buffer B and returns all 18 codes (incl. pt-BR).
         let b_desc = crate::ipc::wire::BufferDescriptorABW {
             address: crate::services::test_harness::BUF_B0_VA,
             size: 20 * 8,
@@ -893,12 +942,16 @@ mod tests {
         assert_eq!(codes2.result, ResultCode::SUCCESS);
         assert_eq!(
             i32::from_le_bytes(codes2.raw_out[..4].try_into().expect("i32")),
-            17
+            18
         );
-        let raw_codes2 = mem.read_raw(crate::services::test_harness::BUF_B0_VA, 17 * 8);
+        let raw_codes2 = mem.read_raw(crate::services::test_harness::BUF_B0_VA, 18 * 8);
         assert_eq!(
             u64::from_le_bytes(raw_codes2[8..16].try_into().expect("u64")),
             LANG_EN_US
+        );
+        assert_eq!(
+            u64::from_le_bytes(raw_codes2[17 * 8..18 * 8].try_into().expect("u64")),
+            super::LANG_PT_BR
         );
 
         // Partial Buffer B (24 bytes = 3 slots) caps count at 3.

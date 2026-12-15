@@ -254,6 +254,16 @@ impl AppletState {
         }
     }
 
+    /// Updates the applet operation mode and aligns [`AppletPerformanceMode`]
+    /// (`Docked` -> `Boost`, `Handheld` -> `Normal`).
+    pub const fn set_operation_mode(&mut self, mode: OperationMode) {
+        self.operation_mode = mode;
+        self.performance_mode = match mode {
+            OperationMode::Docked => AppletPerformanceMode::Boost,
+            OperationMode::Handheld => AppletPerformanceMode::Normal,
+        };
+    }
+
     /// Returns `true` when the applet system event should be signaled
     /// (`LifecycleManager::ShouldSignalSystemEvent`).
     #[must_use]

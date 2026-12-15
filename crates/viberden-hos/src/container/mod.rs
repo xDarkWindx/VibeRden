@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod keys;
 pub mod nca;
 pub mod nsp;
+pub mod patch;
 pub mod pfs0;
 pub mod xci;
 
@@ -34,6 +35,10 @@ pub use nca::{
 };
 pub use nsp::{
     ExtractedNspProgram, ExtractedRomFs, NspProgramExtractor, TicketInfo, parse_common_ticket,
+};
+pub use patch::{
+    IPS_EOF, IPS_MAGIC, IPS32_EOF, IPS32_MAGIC, MAX_PATCH_OUTPUT_BYTES, ParsedPatch, PatchChunk,
+    PatchError, PatchFormat, apply_patch, parse_ips, parse_ips_or_ips32, parse_ips32, parse_pchtxt,
 };
 pub use pfs0::{
     MAX_PFS0_ENTRIES, MAX_PFS0_STRTAB_BYTES, PFS0_ENTRY_SIZE, PFS0_HEADER_SIZE, PFS0_MAGIC,

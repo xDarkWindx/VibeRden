@@ -3219,4 +3219,78 @@ mod tests {
         );
         assert_eq!(b.types_consts_vars.len(), words_before);
     }
+
+    #[test]
+    fn emit_spirv_mandated_early_z_and_fixed_point_size_stage_guards() {
+        let mut fs_prog = IrProgram::new(ShaderStage::Fragment);
+        let fb = fs_prog.new_block();
+        fs_prog.emit(fb, None, Inst::Return);
+        let mut vs_prog = IrProgram::new(ShaderStage::Vertex);
+        let vb = vs_prog.new_block();
+        vs_prog.emit(vb, None, Inst::Return);
+
+        let cfg_ez = TranslateConfig {
+            mandated_early_z: true,
+            fixed_state_point_size: Some(4.0f32.to_bits()),
+            ..TranslateConfig::default()
+        };
+        let has_exec_mode = |words: &[u32], mode: u32| {
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xFFFF) as u16;
+                if op == OP_EXECUTION_MODE && wc >= 3 && words[i + 2] == mode {
+                    return true;
+                }
+                i += wc.max(1);
+            }
+            false
+        };
+        let has_builtin = |words: &[u32], bi: u32| {
+            let mut i = 5usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = (words[i] & 0xFFFF) as u16;
+                if op == OP_DECORATE
+                    && wc >= 4
+                    && words[i + 2] == DEC_BUILT_IN
+                    && words[i + 3] == bi
+                {
+                    return true;
+                }
+                i += wc.max(1);
+            }
+            false
+        };
+        let fs_spv = emit_spirv_with_config(&fs_prog, &DeviceCaps::default(), &cfg_ez).unwrap();
+        let vs_spv = emit_spirv_with_config(&vs_prog, &DeviceCaps::default(), &cfg_ez).unwrap();
+        assert!(has_exec_mode(&fs_spv, EXEC_MODE_EARLY_FRAGMENT_TESTS));
+        assert!(!has_exec_mode(&vs_spv, EXEC_MODE_EARLY_FRAGMENT_TESTS));
+        assert!(has_builtin(&vs_spv, BUILTIN_POINT_SIZE));
+        assert!(!has_builtin(&fs_spv, BUILTIN_POINT_SIZE));
+
+        // mandated_early_z fails closed on quantize_frag_depth_unorm24 alone OR FragDepth write alone.
+        let cfg_ez_q = TranslateConfig {
+            mandated_early_z: true,
+            quantize_frag_depth_unorm24: true,
+            ..TranslateConfig::default()
+        };
+        assert!(emit_spirv_with_config(&fs_prog, &DeviceCaps::default(), &cfg_ez_q).is_err());
+
+        let mut fs_depth = IrProgram::new(ShaderStage::Fragment);
+        let db = fs_depth.new_block();
+        let half = fs_depth.emit(db, Some(IrType::F32), Inst::ConstF32(0.5f32.to_bits()));
+        fs_depth.emit(
+            db,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::FragDepth,
+                value: half,
+            },
+        );
+        fs_depth.emit(db, None, Inst::Return);
+        let mut budget = IrPassBudget::new(1024);
+        collect_resources(&mut fs_depth, &mut budget).unwrap();
+        assert!(emit_spirv_with_config(&fs_depth, &DeviceCaps::default(), &cfg_ez).is_err());
+    }
 }

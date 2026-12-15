@@ -1120,7 +1120,89 @@ mod tests {
         collect_resources(&mut p_unused, &mut budget).unwrap();
         assert_eq!(p_unused.resources.local_mem_words, 0);
 
-        // 2. Explicit shared_mem_words fails closed when static offset >= declared size.
+        let mut p_loc_exact = IrProgram::new(ShaderStage::Fragment);
+        p_loc_exact.resources.local_mem_words = 64;
+        let bl = p_loc_exact.new_block();
+        let w10 = p_loc_exact.emit(bl, Some(IrType::U32), Inst::ConstU32(10));
+        p_loc_exact.emit(
+            bl,
+            Some(IrType::U32),
+            Inst::LoadLocalMemU32 { word_index: w10 },
+        );
+        p_loc_exact.emit(bl, None, Inst::Return);
+        collect_resources(&mut p_loc_exact, &mut budget).unwrap();
+        assert_eq!(p_loc_exact.resources.local_mem_words, 64);
+
+        let mut p_loc_default = IrProgram::new(ShaderStage::Fragment);
+        let bld = p_loc_default.new_block();
+        let w0 = p_loc_default.emit(bld, Some(IrType::U32), Inst::ConstU32(0));
+        p_loc_default.emit(
+            bld,
+            Some(IrType::U32),
+            Inst::LoadLocalMemU32 { word_index: w0 },
+        );
+        p_loc_default.emit(bld, None, Inst::Return);
+        collect_resources(&mut p_loc_default, &mut budget).unwrap();
+        assert_eq!(p_loc_default.resources.local_mem_words, 256);
+
+        let mut p_sh_default = IrProgram::new(ShaderStage::Compute);
+        let bsd = p_sh_default.new_block();
+        let ws0 = p_sh_default.emit(bsd, Some(IrType::U32), Inst::ConstU32(0));
+        p_sh_default.emit(
+            bsd,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: ws0 },
+        );
+        p_sh_default.emit(bsd, None, Inst::Return);
+        collect_resources(&mut p_sh_default, &mut budget).unwrap();
+        assert_eq!(p_sh_default.resources.shared_mem_words, 256);
+
+        let mut p_loc_cap = IrProgram::new(ShaderStage::Fragment);
+        let blc = p_loc_cap.new_block();
+        let max_l = p_loc_cap.emit(
+            blc,
+            Some(IrType::U32),
+            Inst::ConstU32(MAX_LOCAL_MEM_WORDS - 1),
+        );
+        p_loc_cap.emit(
+            blc,
+            Some(IrType::U32),
+            Inst::LoadLocalMemU32 { word_index: max_l },
+        );
+        p_loc_cap.emit(blc, None, Inst::Return);
+        collect_resources(&mut p_loc_cap, &mut budget).unwrap();
+        assert_eq!(p_loc_cap.resources.local_mem_words, MAX_LOCAL_MEM_WORDS);
+
+        // 2. Explicit shared_mem_words respects declared size and fails closed on overflow.
+        let mut p_sh_exact = IrProgram::new(ShaderStage::Compute);
+        p_sh_exact.resources.shared_mem_words = 64;
+        let bs = p_sh_exact.new_block();
+        let w8 = p_sh_exact.emit(bs, Some(IrType::U32), Inst::ConstU32(8));
+        p_sh_exact.emit(
+            bs,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: w8 },
+        );
+        p_sh_exact.emit(bs, None, Inst::Return);
+        collect_resources(&mut p_sh_exact, &mut budget).unwrap();
+        assert_eq!(p_sh_exact.resources.shared_mem_words, 64);
+
+        let mut p_sh_cap = IrProgram::new(ShaderStage::Compute);
+        let bsc = p_sh_cap.new_block();
+        let max_s = p_sh_cap.emit(
+            bsc,
+            Some(IrType::U32),
+            Inst::ConstU32(MAX_SHARED_MEM_WORDS - 1),
+        );
+        p_sh_cap.emit(
+            bsc,
+            Some(IrType::U32),
+            Inst::LoadSharedU32 { word_index: max_s },
+        );
+        p_sh_cap.emit(bsc, None, Inst::Return);
+        collect_resources(&mut p_sh_cap, &mut budget).unwrap();
+        assert_eq!(p_sh_cap.resources.shared_mem_words, MAX_SHARED_MEM_WORDS);
+
         let mut p_sh_oob = IrProgram::new(ShaderStage::Compute);
         p_sh_oob.resources.shared_mem_words = 32;
         let b1 = p_sh_oob.new_block();

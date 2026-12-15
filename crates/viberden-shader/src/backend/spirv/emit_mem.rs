@@ -885,8 +885,11 @@ mod tests {
         assert_eq!(res16.resources.ssbos.len(), 1);
         assert_eq!(res16.resources.ssbos[0].min_byte_range, 20);
         assert!(res16.spirv.contains(&15)); // align_mask = 16 - 1
+        assert!(validate_spirv_structure(&res16.spirv).is_ok());
         assert_eq!(count_op(&res16.spirv, OP_STORE), 5); // 4 FS color outputs + 1 STG
+        assert_eq!(count_op(&res16.spirv, OP_ATOMIC_IADD), 2);
         assert_eq!(count_op(&res16.spirv, OP_ATOMIC_COMPARE_EXCHANGE), 1);
+        assert_eq!(count_op(&res16.spirv, 29), 1); // OP_TYPE_RUNTIME_ARRAY (u32 SSBO)
         assert!(!has_decorate(&res16.spirv, DEC_NON_WRITABLE));
 
         // Read-only SSBO (LDG only) sets NonWritable, !uses_ssbo_writes, and cbuf_byte_offset=0x18 -> (1, 2).
@@ -937,6 +940,22 @@ mod tests {
         cfg_f32.device_caps.supports_buffer_f32_atomic_add = true;
         let f32_res = translate_maxwell_parts(&hdr, &f32_code, &cfg_f32).unwrap();
         assert!(validate_spirv_structure(&f32_res.spirv).is_ok());
+        assert_eq!(count_op(&f32_res.spirv, OP_ATOMIC_FADD_EXT), 1);
+        assert_eq!(count_op(&f32_res.spirv, 29), 2); // u32 + f32 OP_TYPE_RUNTIME_ARRAY
+        let mut ssbo_var_ids = Vec::new();
+        let mut j = 5usize;
+        while j < f32_res.spirv.len() {
+            let wc = (f32_res.spirv[j] >> 16) as usize;
+            let op = (f32_res.spirv[j] & 0xFFFF) as u16;
+            if op == OP_VARIABLE && wc >= 4 && f32_res.spirv[j + 3] == STORAGE_STORAGE_BUFFER {
+                assert!(f32_res.spirv[j + 1] > 1);
+                assert!(f32_res.spirv[j + 2] > 1);
+                ssbo_var_ids.push(f32_res.spirv[j + 2]);
+            }
+            j += wc.max(1);
+        }
+        assert_eq!(ssbo_var_ids.len(), 2);
+        assert_ne!(ssbo_var_ids[0], ssbo_var_ids[1]);
     }
 
     #[test]
@@ -1032,5 +1051,37 @@ mod tests {
             emit_spirv_with_config(&bad_prog, &DeviceCaps::default(), &cfg),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+
+        // Direct IR test for Inst::AtomicSharedCasU32 (emits OpAtomicCompareExchange).
+        let mut cas_prog = IrProgram::new(ShaderStage::Compute);
+        let cb = cas_prog.new_block();
+        let c0 = cas_prog.emit(cb, Some(IrType::U32), Inst::ConstU32(0));
+        let c1 = cas_prog.emit(cb, Some(IrType::U32), Inst::ConstU32(1));
+        cas_prog.emit(
+            cb,
+            Some(IrType::U32),
+            Inst::AtomicSharedCasU32 {
+                word_index: c0,
+                cmp: c0,
+                swap: c1,
+            },
+        );
+        cas_prog.emit(cb, None, Inst::Return);
+        collect_resources(&mut cas_prog, &mut budget).unwrap();
+        let cas_spv = emit_spirv_with_config(&cas_prog, &DeviceCaps::default(), &cfg).unwrap();
+        assert!(validate_spirv_structure(&cas_spv).is_ok());
+        let mut found_cas = false;
+        let mut i = 5usize;
+        while i < cas_spv.len() {
+            let wc = (cas_spv[i] >> 16) as usize;
+            if (cas_spv[i] & 0xFFFF) as u16 == OP_ATOMIC_COMPARE_EXCHANGE {
+                found_cas = true;
+            }
+            i += wc.max(1);
+        }
+        assert!(
+            found_cas,
+            "expected OpAtomicCompareExchange for AtomicSharedCasU32"
+        );
     }
 }

@@ -1037,6 +1037,16 @@ mod tests {
             );
             assert_ne!(base, k);
         }
+        // mandated_early_z must change Fragment cache key (kills << 4 -> >> 4).
+        let cfg_ez_off = TranslateConfig::default();
+        let cfg_ez_on = TranslateConfig {
+            mandated_early_z: true,
+            ..TranslateConfig::default()
+        };
+        assert_ne!(
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ez_off),
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ez_on)
+        );
     }
 
     #[test]

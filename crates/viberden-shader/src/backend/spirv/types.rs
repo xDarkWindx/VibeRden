@@ -194,8 +194,10 @@ mod tests {
         let mut caps_a = SpvCapabilities::new();
         caps_a.enable(SpvCapabilities::IMAGE_QUERY);
         caps_a.enable(SpvCapabilities::GROUP_NON_UNIFORM);
+        caps_a.enable(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT);
 
         let mut caps_b = SpvCapabilities::new();
+        caps_b.enable(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT);
         caps_b.enable(SpvCapabilities::GROUP_NON_UNIFORM);
         caps_b.enable(SpvCapabilities::IMAGE_QUERY);
 
@@ -213,6 +215,8 @@ mod tests {
                 CAP_GROUP_NON_UNIFORM,
                 (2 << 16) | u32::from(OP_CAPABILITY),
                 CAP_IMAGE_QUERY,
+                (2 << 16) | u32::from(OP_CAPABILITY),
+                CAP_ATOMIC_FLOAT32_ADD_EXT,
             ]
         );
     }

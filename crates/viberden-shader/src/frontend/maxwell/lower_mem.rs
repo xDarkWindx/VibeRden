@@ -921,8 +921,6 @@ mod tests {
     fn lower_mem_b3_subword_bit_off_and_b6_hi_reg_validation() {
         let cfg = TranslateConfig::default();
         let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
-        let iadd_lo = (0x5C10u64 << 48) | PRED_PT | (4u64 << 20) | 2;
-        let iadd_hi = (0x5C10u64 << 48) | PRED_PT | (255u64 << 20) | (1u64 << 8) | 3;
         let ldg_sz = |sz: u64, dst: u64, addr: u64, off: u64| {
             (0xEED0u64 << 48)
                 | (sz << 48)
@@ -975,18 +973,112 @@ mod tests {
                     )
             )
         )));
+    }
 
-        // [B6] Reject 32-bit (.E == 0), addr_reg == 254, and mismatched high register.
+    #[test]
+    fn lower_mem_b6_hi_reg_validation_and_cbuf_reservation() {
+        let cfg = TranslateConfig::default();
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
+        let iadd_lo = (0x5C10u64 << 48) | PRED_PT | (4u64 << 20) | 2;
+        let iadd_hi = (0x5C10u64 << 48) | PRED_PT | (255u64 << 20) | (1u64 << 8) | 3;
+        let ldg_sz = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEED0u64 << 48)
+                | (sz << 48)
+                | (1u64 << 45)
+                | PRED_PT
+                | (off << 20)
+                | (addr << 8)
+                | dst
+        };
+
+        // [B6] Reject 32-bit (.E == 0), odd addr_reg, addr_reg == 254, and mismatched high register
+        // (wrong cbuf binding, wrong cbuf offset, both direct and via IAdd, plus PassBudgetExceeded).
         let ldg_no_e = (0xEED0u64 << 48) | (4u64 << 48) | PRED_PT | 8;
         assert!(matches!(
             lower_frag(&[ldc64_r0, ldg_no_e, EXIT], &cfg),
             Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains(".E == 0")
         ));
-        let ldg_r254 = ldg_sz(4, 8, 254, 0);
-        assert!(lower_frag(&[ldc64_r0, ldg_r254, EXIT], &cfg).is_err());
+        assert!(matches!(
+            lower_frag(&[ldc64_r0, ldg_sz(4, 8, 1, 0), EXIT], &cfg),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("unaligned 64-bit")
+        ));
+        assert!(matches!(
+            lower_frag(&[ldc64_r0, ldg_sz(4, 8, 254, 0), EXIT], &cfg),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("unaligned 64-bit")
+        ));
         assert!(matches!(
             lower_frag(&[ldc64_r0, mov32i(1, 0), ldg_sz(4, 8, 0, 0), EXIT], &cfg),
             Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        // Wrong cbuf binding in R1 (same offset 0x14, cbuf 1 instead of 0) and wrong offset (0x18).
+        let ldc32_r1_c1_14 = (0xEF90u64 << 48)
+            | (4u64 << 48)
+            | PRED_PT
+            | (1u64 << 36)
+            | (0x14u64 << 20)
+            | (255u64 << 8)
+            | 1;
+        let ldc32_r1_c0_18 =
+            (0xEF90u64 << 48) | (4u64 << 48) | PRED_PT | (0x18u64 << 20) | (255u64 << 8) | 1;
+        assert!(lower_frag(&[ldc64_r0, ldc32_r1_c1_14, ldg_sz(4, 8, 0, 0), EXIT], &cfg).is_err());
+        assert!(lower_frag(&[ldc64_r0, ldc32_r1_c0_18, ldg_sz(4, 8, 0, 0), EXIT], &cfg).is_err());
+        // Same mismatch through IADD R3, R1, RZ.
+        assert!(
+            lower_frag(
+                &[
+                    ldc64_r0,
+                    ldc32_r1_c1_14,
+                    mov32i(4, 16),
+                    iadd_lo,
+                    iadd_hi,
+                    ldg_sz(4, 8, 2, 0),
+                    EXIT,
+                ],
+                &cfg,
+            )
+            .is_err()
+        );
+        assert!(
+            lower_frag(
+                &[
+                    ldc64_r0,
+                    ldc32_r1_c0_18,
+                    mov32i(4, 16),
+                    iadd_lo,
+                    iadd_hi,
+                    ldg_sz(4, 8, 2, 0),
+                    EXIT,
+                ],
+                &cfg,
+            )
+            .is_err()
+        );
+        // Tight ir_visit_budget propagates PassBudgetExceeded in verify_ssbo_hi_reg (direct + IAdd).
+        let tight1 = TranslateConfig {
+            ir_visit_budget: 1,
+            ..TranslateConfig::default()
+        };
+        let tight3 = TranslateConfig {
+            ir_visit_budget: 3,
+            ..TranslateConfig::default()
+        };
+        assert!(matches!(
+            lower_frag(&[ldc64_r0, ldg_sz(4, 8, 0, 0), EXIT], &tight1),
+            Err(ShaderError::PassBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            lower_frag(
+                &[
+                    ldc64_r0,
+                    mov32i(4, 16),
+                    iadd_lo,
+                    iadd_hi,
+                    ldg_sz(4, 8, 2, 0),
+                    EXIT
+                ],
+                &tight3,
+            ),
+            Err(ShaderError::PassBudgetExceeded { .. })
         ));
         // High register derived via IADD R3, R1, RZ (carry-add pattern) must be accepted.
         assert!(
@@ -1112,29 +1204,57 @@ mod tests {
             ShaderError::UnsupportedFeature { detail, .. } if !detail.contains("shaderBufferInt64Atomics")
         ));
 
-        // Verify signed vs unsigned ATOM.MIN/MAX op ordering (kills is_signed == -> !=).
-        let unsigned_min =
-            (0xED00u64 << 48) | (1u64 << 48) | (1u64 << 52) | PRED_PT | (4u64 << 20) | 6;
-        let signed_min = (0xED00u64 << 48)
-            | (1u64 << 48)
-            | (1u64 << 52)
-            | (1u64 << 49)
-            | PRED_PT
-            | (4u64 << 20)
-            | 6;
-        let p_minmax = lower_frag(
-            &[ldc64_r0, mov32i(4, 1), unsigned_min, signed_min, EXIT],
-            &cfg,
+        // Verify all global ATOM ops (UMin/SMin/UMax/SMax/And/Or/Xor/Exchange/F32Add).
+        let atom_enc = |op_code: u64, sz_code: u64| {
+            (0xED00u64 << 48)
+                | (1u64 << 48)
+                | (op_code << 52)
+                | (sz_code << 49)
+                | PRED_PT
+                | (4u64 << 20)
+                | 6
+        };
+        let mut f32_cfg = cfg;
+        f32_cfg.device_caps.supports_buffer_f32_atomic_add = true;
+        let p_all_ops = lower_frag(
+            &[
+                ldc64_r0,
+                mov32i(4, 1),
+                atom_enc(1, 0), // UMin
+                atom_enc(1, 1), // SMin
+                atom_enc(2, 0), // UMax
+                atom_enc(2, 1), // SMax
+                atom_enc(5, 0), // And
+                atom_enc(6, 0), // Or
+                atom_enc(7, 0), // Xor
+                atom_enc(8, 0), // Exchange
+                atom_enc(0, 3), // F32Add
+                EXIT,
+            ],
+            &f32_cfg,
         )
         .unwrap();
-        let g_ops: Vec<AtomicOp> = collect_insts(&p_minmax)
+        let g_ops: Vec<AtomicOp> = collect_insts(&p_all_ops)
             .iter()
             .filter_map(|i| match *i {
                 Inst::AtomicGlobalU32 { op, .. } => Some(op),
                 _ => None,
             })
             .collect();
-        assert_eq!(g_ops, vec![AtomicOp::UMin, AtomicOp::SMin]);
+        assert_eq!(
+            g_ops,
+            vec![
+                AtomicOp::UMin,
+                AtomicOp::SMin,
+                AtomicOp::UMax,
+                AtomicOp::SMax,
+                AtomicOp::And,
+                AtomicOp::Or,
+                AtomicOp::Xor,
+                AtomicOp::Exchange,
+                AtomicOp::F32Add,
+            ]
+        );
     }
 
     #[test]
@@ -1250,18 +1370,31 @@ mod tests {
         );
 
         // Unaligned LDL/STL/LDS/STS and invalid ATOMS/BAR encodings must fail closed.
-        assert!(lower_comp(&[local_ld(5, 3, 255, 0), EXIT], &cfg).is_err());
-        assert!(lower_comp(&[local_st(5, 3, 255, 0), EXIT], &cfg).is_err());
-        assert!(lower_comp(&[local_st(6, 2, 255, 0), EXIT], &cfg).is_err());
-        assert!(lower_comp(&[atoms_op(0, 2, 6, 255, 0), EXIT], &cfg).is_err()); // U64 ATOMS
-        assert!(lower_comp(&[bar_sync & !(1u64 << 43), EXIT], &cfg).is_err()); // !is_a_imm
-        assert!(lower_comp(&[bar_sync & !(1u64 << 44), EXIT], &cfg).is_err()); // !is_b_imm
-        assert!(lower_comp(&[bar_sync | (1u64 << 8), EXIT], &cfg).is_err()); // imm_a != 0
-        assert!(lower_comp(&[bar_sync | (1u64 << 20), EXIT], &cfg).is_err()); // imm_b != 0
-        assert!(lower_comp(&[bar_sync & !(0xFu64 << 16), EXIT], &cfg).is_err()); // predicated BAR
+        for bad in [
+            local_ld(5, 3, 255, 0),
+            local_st(5, 3, 255, 0),
+            local_st(6, 2, 255, 0),
+            atoms_op(0, 2, 6, 255, 0),
+            bar_sync & !(1u64 << 43),
+            bar_sync & !(1u64 << 44),
+            bar_sync | (1u64 << 8),
+            bar_sync | (1u64 << 20),
+            bar_sync & !(0xFu64 << 16),
+        ] {
+            assert!(lower_comp(&[bad, EXIT], &cfg).is_err());
+        }
         assert!(lower_frag(&[bar_sync, EXIT], &cfg).is_err()); // BAR outside compute
+    }
 
-        // [B2] Unverified ATOMS.CAS fails closed cleanly.
+    #[test]
+    fn lower_mem_b2_atoms_cas_and_b5_local_mem_header_caps() {
+        let cfg = TranslateConfig::default();
+        let local_ld = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEF40u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | dst
+        };
+        let local_st = |sz: u64, data: u64, addr: u64, off: u64| {
+            (0xEF50u64 << 48) | (sz << 48) | PRED_PT | (off << 20) | (addr << 8) | data
+        };
         let hdr_comp = MaxwellHeader {
             stage: ShaderStage::Compute,
             ..MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap()
@@ -1272,7 +1405,6 @@ mod tests {
             Err(ShaderError::UnsupportedFeature { offset: 0x08, detail }) if detail.contains("ATOMS.CAS")
         ));
 
-        // [B5] SPH local_memory_size > 1 KiB propagates to local_mem_words and caps fail-closed.
         let hdr_2k = MaxwellHeader {
             local_memory_size: 2048,
             ..MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap()
@@ -1287,6 +1419,17 @@ mod tests {
         let mut budget = crate::ir::IrPassBudget::new(4096);
         crate::ir::collect_resources(&mut p_2k, &mut budget).unwrap();
         assert_eq!(p_2k.resources.local_mem_words, 512);
+
+        let hdr_exact_cap = MaxwellHeader {
+            local_memory_size: u64::from(crate::ir::MAX_LOCAL_MEM_WORDS) * 4,
+            ..hdr_2k.clone()
+        };
+        assert!(lower_maxwell(&hdr_exact_cap, &pack_bundles(&[EXIT]), &cfg).is_ok());
+
+        let ctx_cfg_2k = LowerCtx::new_for_cfg(&hdr_2k, 1024, cfg.device_caps);
+        assert_eq!(ctx_cfg_2k.program.resources.local_mem_words, 512);
+        let ctx_cfg_0 = LowerCtx::new_for_cfg(&hdr_comp, 1024, cfg.device_caps);
+        assert_eq!(ctx_cfg_0.program.resources.local_mem_words, 0);
 
         let hdr_huge = MaxwellHeader {
             local_memory_size: u64::from(crate::ir::MAX_LOCAL_MEM_WORDS) * 4 + 4,

@@ -495,11 +495,21 @@ fn resolve_run_target(
             let is_nsp = ext.is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
             let is_xci = ext.is_some_and(|e| e.eq_ignore_ascii_case("xci"));
             if is_nsp {
+                if has_dlc {
+                    return Err(String::from(
+                        "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
+                    ));
+                }
                 Ok(RunTarget::Nsp {
                     nsp_path: path,
                     keys_path,
                 })
             } else if is_xci {
+                if has_dlc {
+                    return Err(String::from(
+                        "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
+                    ));
+                }
                 Ok(RunTarget::Xci {
                     xci_path: path,
                     keys_path,
@@ -1345,8 +1355,6 @@ mod tests {
             "prod.keys",
             "--update",
             "upd.nsp",
-            "--dlc",
-            "dlc.nsp",
         ]))
         .unwrap();
         assert_eq!(
@@ -1364,11 +1372,22 @@ mod tests {
                 json: false,
                 log: RunLogArgs {
                     update: Some(PathBuf::from("upd.nsp")),
-                    dlc: Some(PathBuf::from("dlc.nsp")),
                     ..RunLogArgs::default()
                 },
             }))
         );
+
+        // `#298 [B4]`: `--dlc` fails closed on both `.nsp` and `.xci` until `aoc:u` is wired.
+        for dlc_cmd in [
+            &["run", "game.nsp", "--dlc", "dlc.nsp"][..],
+            &["run", "cart.XCI", "--keys", "prod.keys", "--dlc", "dlc.nsp"][..],
+        ] {
+            let err = parse_args(&args(dlc_cmd)).unwrap_err();
+            assert!(
+                err.contains("OpenDataStorageByDataId"),
+                "expected aoc:u fail-closed error for {dlc_cmd:?}, got {err}"
+            );
+        }
 
         // Fail-closed rejections for --update / --dlc duplicates, empty values, and incompatible targets.
         for bad in [

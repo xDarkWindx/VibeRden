@@ -5939,19 +5939,10 @@ fn apply_update_and_dlc_overlays(
             romfs_layers.push(r);
         }
     }
-    if let Some(dlc) = dlc_path {
-        let dlc_is_xci = is_xci_container_file(dlc);
-        let file = File::open(dlc)
-            .map_err(|err| format!("failed to open `--dlc` `{}`: {err}", dlc.display()))?;
-        let extracted_dlc = if dlc_is_xci {
-            viberden_hos::container::XciProgramExtractor::extract_romfs_region(file, keys)
-        } else {
-            viberden_hos::container::NspProgramExtractor::extract_romfs_region(file, keys)
-        }
-        .map_err(|err| format!("failed to extract `--dlc` `{}`: {err}", dlc.display()))?;
-        let dlc_romfs =
-            open_container_romfs_storage(dlc, &extracted_dlc.region, extracted_dlc.nca_offset)?;
-        romfs_layers.push(dlc_romfs);
+    if dlc_path.is_some() {
+        return Err(String::from(
+            "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
+        ));
     }
     let final_romfs: Option<Arc<dyn VirtualStorage>> = match romfs_layers.len() {
         0 => None,
@@ -19456,18 +19447,33 @@ mod tests {
         )
         .unwrap();
 
-        // Direct overlay helper check: ExeFS uses updated `main`, RomFS overrides `cfg.bin`, adds
-        // `added.txt` + `dlc/item.dat`, and preserves `keep.txt`.
+        // Direct overlay helper check: `--dlc` fails closed (`#298 [B4]`) and is never merged into
+        // the base program RomFS; `--update` alone updates `main`, overrides `cfg.bin`, adds
+        // `added.txt`, and preserves `keep.txt`.
         let keys = super::load_keyset_from_path(&keys_path).unwrap();
         assert!(super::is_xci_container_file(&xci_path));
         assert!(!super::is_xci_container_file(&upd_path));
         let (base_prog, base_store) =
             super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+        let dlc_err = super::apply_update_and_dlc_overlays(
+            base_prog.exefs.clone(),
+            base_store.clone(),
+            Some(&upd_path),
+            Some(&dlc_path),
+            &keys,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            dlc_err.contains("OpenDataStorageByDataId"),
+            "expected fail-closed --dlc error, got {dlc_err}"
+        );
+
         let (merged_exefs, merged_romfs) = super::apply_update_and_dlc_overlays(
             base_prog.exefs,
             base_store,
             Some(&upd_path),
-            Some(&dlc_path),
+            None,
             &keys,
         )
         .unwrap();
@@ -19479,12 +19485,9 @@ mod tests {
         assert_eq!(view.read_file("keep.txt").unwrap(), Some(&b"BASE_KEEP"[..]));
         assert_eq!(view.read_file("cfg.bin").unwrap(), Some(&b"UPDATE_V2"[..]));
         assert_eq!(view.read_file("added.txt").unwrap(), Some(&b"PATCHED"[..]));
-        assert_eq!(
-            view.read_file("dlc/item.dat").unwrap(),
-            Some(&b"DLC_ITEM"[..])
-        );
+        assert_eq!(view.read_file("dlc/item.dat").unwrap(), None);
 
-        // E2E boot via `run_nro` with `.xci` + `--update` + `--dlc` + `--json` + `--log-file` + `--stats`.
+        // E2E boot via `run_nro` with `.xci` + `--update` + `--json` + `--log-file` + `--stats`.
         let log_path = tmp.0.join("session.log");
         let out = run_nro(
             &RunArgs {
@@ -19502,7 +19505,7 @@ mod tests {
                     stats: Some(String::from("medium")),
                     log_file: Some(log_path.clone()),
                     update: Some(upd_path),
-                    dlc: Some(dlc_path),
+                    dlc: None,
                     ..RunLogArgs::default()
                 },
             },
@@ -19580,17 +19583,16 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            run_case(
-                xci_path,
-                Some(keys_path.clone()),
-                RunLogArgs {
-                    dlc: Some(tmp.0.join("missing_dlc.nsp")),
-                    ..RunLogArgs::default()
-                },
-            )
-            .is_err()
-        );
+        let dlc_err = run_case(
+            xci_path,
+            Some(keys_path.clone()),
+            RunLogArgs {
+                dlc: Some(tmp.0.join("missing_dlc.nsp")),
+                ..RunLogArgs::default()
+            },
+        )
+        .unwrap_err();
+        assert!(dlc_err.contains("OpenDataStorageByDataId"));
 
         // `is_xci_container_file` matches either `HEAD` magic OR `.xci` extension (`||` vs `&&`).
         assert!(super::is_xci_container_file(&tmp.0.join("nonexistent.xci")));

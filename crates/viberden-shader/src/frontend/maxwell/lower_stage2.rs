@@ -308,6 +308,20 @@ impl LowerCtx<'_> {
                 let base = self.read_imm20_u32(raw);
                 self.lower_lea_lo(raw, base, guard, off)?;
             }
+            MaxwellOpcode::LeaHiReg => {
+                let base = self.read_u32(reg_field(raw, 20));
+                let scale = u32::try_from((raw >> 28) & 0x1F).unwrap_or(0);
+                let neg = ((raw >> 37) & 1) != 0;
+                let x = ((raw >> 38) & 1) != 0;
+                self.lower_lea_hi(raw, base, (scale, neg, x), guard, off)?;
+            }
+            MaxwellOpcode::LeaHiCbuf => {
+                let base = self.read_cbuf_u32(raw, off)?;
+                let scale = u32::try_from((raw >> 51) & 0x1F).unwrap_or(0);
+                let neg = ((raw >> 56) & 1) != 0;
+                let x = ((raw >> 57) & 1) != 0;
+                self.lower_lea_hi(raw, base, (scale, neg, x), guard, off)?;
+            }
             other => self.lower_int_ext_op(other, raw, guard, off)?,
         }
         Ok(())
@@ -585,6 +599,64 @@ impl LowerCtx<'_> {
         let scale = u32::try_from((raw >> 39) & 0x1F).unwrap_or(0);
         let shift = self.const_u32(scale);
         let scaled = self.emit(Some(IrType::U32), Inst::Shl(off_val, shift));
+        let res = self.emit(Some(IrType::U32), Inst::IAdd(base, scaled));
+        self.write_u32(dest, res, guard);
+        Ok(())
+    }
+
+    fn lower_lea_hi(
+        &mut self,
+        raw: u64,
+        base: ValueId,
+        (scale, neg, x): (u32, bool, bool),
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if x || ((raw >> 47) & 1) != 0 || ((raw >> 48) & 7) != 7 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "LEA.HI X/CC/dest_pred not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let mut lo = self.read_u32(reg_field(raw, 8));
+        let mut hi = self.read_u32(reg_field(raw, 39));
+        if neg {
+            let zero = self.const_u32(0);
+            let one = self.const_u32(1);
+            let lo_nz = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: crate::ir::CmpOp::Ne,
+                    signed: false,
+                    lhs: lo,
+                    rhs: zero,
+                },
+            );
+            let borrow = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: lo_nz,
+                    if_true: one,
+                    if_false: zero,
+                    ty: IrType::U32,
+                },
+            );
+            lo = self.emit(Some(IrType::U32), Inst::ISub(zero, lo));
+            let neg_hi = self.emit(Some(IrType::U32), Inst::ISub(zero, hi));
+            hi = self.emit(Some(IrType::U32), Inst::ISub(neg_hi, borrow));
+        }
+        // Guard scale == 0 so we never shift a 32-bit word by 32 (UB in SPIR-V).
+        let scaled = if scale == 0 {
+            hi
+        } else {
+            let hi_scale = 32_u32.saturating_sub(scale);
+            let c_hi_scale = self.const_u32(hi_scale);
+            let c_scale = self.const_u32(scale);
+            let lo_part = self.emit(Some(IrType::U32), Inst::ShrU(lo, c_hi_scale));
+            let hi_part = self.emit(Some(IrType::U32), Inst::Shl(hi, c_scale));
+            self.emit(Some(IrType::U32), Inst::BitOr(lo_part, hi_part))
+        };
         let res = self.emit(Some(IrType::U32), Inst::IAdd(base, scaled));
         self.write_u32(dest, res, guard);
         Ok(())
@@ -1386,6 +1458,70 @@ mod tests {
             lea_reg | (1u64 << 46),  // x
             lea_reg | (1u64 << 47),  // cc
             lea_reg & !(7u64 << 48), // pred != 7
+        ] {
+            assert!(matches!(
+                lower_fs(&[bad, EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn stage2_lea_hi_variants_scale_zero_guard_and_fail_closed() {
+        // LEA.HI reg: 0x5BD8, pred=7 ([50:48]), offset_hi=R3 ([46:39]), scale=[32:28], neg=37, x=38, base=R2 ([27:20]), offset_lo=R1 ([15:8])
+        let lea_hi_reg = |scale: u64, neg: bool| {
+            (0x5BD8u64 << 48)
+                | (7u64 << 48)
+                | (3u64 << 39)
+                | (u64::from(neg) << 37)
+                | (scale << 28)
+                | (2u64 << 20)
+                | PT
+                | (1u64 << 8)
+        };
+        // scale == 0 must NOT emit ShrU/Shl/BitOr (no UB shift by 32).
+        let s0 = lower_fs(&[lea_hi_reg(0, false), EXIT]).unwrap();
+        assert!(
+            !s0.iter()
+                .any(|i| matches!(i, Inst::ShrU(_, _) | Inst::Shl(_, _)))
+        );
+        assert!(s0.iter().any(|i| matches!(i, Inst::IAdd(_, _))));
+
+        // scale == 3 with neg == true emits 64-bit borrow negate + ShrU(29) | Shl(3).
+        let s3_neg = lower_fs(&[lea_hi_reg(3, true), EXIT]).unwrap();
+        assert!(s3_neg.contains(&Inst::ConstU32(29)));
+        assert!(s3_neg.contains(&Inst::ConstU32(3)));
+        assert!(s3_neg.iter().any(|i| matches!(i, Inst::ShrU(_, _))));
+        assert!(s3_neg.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        assert!(s3_neg.iter().any(|i| matches!(i, Inst::BitOr(_, _))));
+        assert!(s3_neg.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        assert!(s3_neg.iter().any(|i| matches!(i, Inst::Select { .. })));
+
+        // LEA.HI cbuf: 0x1800, pred=7 ([50:48]), scale=[55:51], neg=56, x=57, cbuf[0][0x10] (imm=4)
+        let lea_hi_cbuf = (0x1800u64 << 48)
+            | (1u64 << 56)
+            | (4u64 << 51)
+            | (7u64 << 48)
+            | (3u64 << 39)
+            | (4u64 << 20)
+            | PT
+            | (1u64 << 8);
+        let lc = lower_fs(&[lea_hi_cbuf, EXIT]).unwrap();
+        assert!(lc.iter().any(|i| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 16
+            }
+        )));
+        assert!(lc.contains(&Inst::ConstU32(28)));
+        assert!(lc.contains(&Inst::ConstU32(4)));
+
+        for bad in [
+            lea_hi_reg(1, false) | (1u64 << 38),  // reg X
+            lea_hi_reg(1, false) | (1u64 << 47),  // reg CC
+            lea_hi_reg(1, false) & !(7u64 << 48), // reg pred != 7
+            lea_hi_cbuf | (1u64 << 57),           // cbuf X
         ] {
             assert!(matches!(
                 lower_fs(&[bad, EXIT]),

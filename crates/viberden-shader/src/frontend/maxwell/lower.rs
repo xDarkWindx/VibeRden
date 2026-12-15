@@ -897,6 +897,7 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm
             | MaxwellOpcode::Fadd32i
+            | MaxwellOpcode::Fswzadd
             | MaxwellOpcode::FmulReg
             | MaxwellOpcode::FmulCbuf
             | MaxwellOpcode::FmulImm

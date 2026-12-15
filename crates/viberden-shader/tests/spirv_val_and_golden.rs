@@ -3478,3 +3478,45 @@ fn spirv_val_validates_w22a_lop3_dest_pred_and_iadd_cc_x() {
     let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
     assert_spirv_val_ok("w22a_lop3_dest_pred_and_iadd_cc_x", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w22a_lea_hi_and_fswzadd() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // LEA.HI R0, R1, R2, R3, 0 (scale=0) and scale=4 with neg=1, plus LEA.HI cbuf
+    let lea_hi_s0 =
+        (0x5BD8u64 << 48) | (7u64 << 48) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let lea_hi_s4_neg = (0x5BD8u64 << 48)
+        | (7u64 << 48)
+        | (3u64 << 39)
+        | (1u64 << 37)
+        | (4u64 << 28)
+        | (2u64 << 20)
+        | PRED_PT
+        | (1u64 << 8)
+        | 1;
+    let lea_hi_cbuf = (0x1800u64 << 48)
+        | (2u64 << 51)
+        | (7u64 << 48)
+        | (3u64 << 39)
+        | (4u64 << 20)
+        | PRED_PT
+        | (1u64 << 8)
+        | 2;
+    // FSWZADD.FTZ R3, R0, R1, [0xE4]
+    let fswz = (0x50F8u64 << 48) | (1u64 << 44) | (0xE4u64 << 28) | (1u64 << 20) | PRED_PT | 3;
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(1, 0x8000_0000),
+            enc_mov32i(2, 0x10),
+            enc_mov32i(3, 0x0000_0005),
+            lea_hi_s0,
+            lea_hi_s4_neg,
+            lea_hi_cbuf,
+            fswz,
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w22a_lea_hi_and_fswzadd", &res.spirv);
+}

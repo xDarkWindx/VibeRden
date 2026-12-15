@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use viberden_hos::result::ResultCode;
+use viberden_hos::services::fsp_srv::{SaveDataBackend, SaveDataKey, format_save_data_subpath};
 use viberden_hos::services::sd_fs::{
     DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
     SdFileTimeStampRaw, SdOpenDirMode, SdOpenMode, VirtualSdFs,
@@ -40,6 +41,7 @@ pub(crate) struct HostSdFs {
     next_file_id: u64,
     max_open_files: usize,
     open_file_cap_rejections: u64,
+    commit_count: u64,
     current_posix_secs: i64,
     file_timestamps: BTreeMap<NormalizedSdPath, SdFileTimeStampRaw>,
 }
@@ -71,6 +73,7 @@ impl HostSdFs {
             next_file_id: 1,
             max_open_files,
             open_file_cap_rejections: 0,
+            commit_count: 0,
             current_posix_secs: DEFAULT_BASE_POSIX_SECS,
             file_timestamps: BTreeMap::new(),
         })
@@ -92,6 +95,12 @@ impl HostSdFs {
     #[must_use]
     pub(crate) const fn open_file_cap_rejections(&self) -> u64 {
         self.open_file_cap_rejections
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn commit_count(&self) -> u64 {
+        self.commit_count
     }
 
     fn ensure_contained(&self, resolved: &Path) -> Result<(), ResultCode> {
@@ -664,6 +673,84 @@ impl VirtualSdFs for HostSdFs {
     fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
         let _ = self.resolve_existing(path)?;
         Ok(DEFAULT_HOST_SD_TOTAL_BYTES)
+    }
+
+    fn commit(&mut self) -> Result<(), ResultCode> {
+        for open in self.open_files.values() {
+            let Ok(mut file) = open.file.lock() else {
+                return Err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            if open.mode.can_write() {
+                file.sync_data().map_err(|err| map_io_error(&err))?;
+            } else {
+                // Avoid `FlushFileBuffers` (`ERROR_ACCESS_DENIED`) on read-only Windows handles.
+                file.flush().map_err(|err| map_io_error(&err))?;
+            }
+        }
+        self.commit_count = self.commit_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Persistent host-directory [`SaveDataBackend`] storing each `(title_id, user_id)` namespace
+/// under `<save_root>/<title_id_16hex>/<user_id_32hex>/` with strict canonical containment.
+#[derive(Debug)]
+pub(crate) struct HostSaveDataBackend {
+    canonical_save_root: PathBuf,
+    fallback_program_id: u64,
+}
+
+impl HostSaveDataBackend {
+    /// Creates a new [`HostSaveDataBackend`] rooted at `save_root` (creating it if absent) and
+    /// verifying that the canonical root is a directory.
+    pub(crate) fn new(save_root: impl AsRef<Path>, fallback_program_id: u64) -> io::Result<Self> {
+        fs::create_dir_all(save_root.as_ref())?;
+        let canonical_save_root = fs::canonicalize(save_root.as_ref())?;
+        let meta = fs::metadata(&canonical_save_root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!(
+                    "save root `{}` is not a directory",
+                    canonical_save_root.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            canonical_save_root,
+            fallback_program_id,
+        })
+    }
+    fn ensure_contained_subdir(
+        &self,
+        parent: &Path,
+        component: &str,
+    ) -> Result<PathBuf, ResultCode> {
+        let child = parent.join(component);
+        match fs::create_dir(&child) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(map_io_error(&err)),
+        }
+        let resolved = fs::canonicalize(&child).map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        if !resolved.starts_with(&self.canonical_save_root) {
+            return Err(ResultCode::FS_PERMISSION_DENIED);
+        }
+        let target_meta = fs::metadata(&resolved).map_err(|err| map_io_error(&err))?;
+        if !target_meta.is_dir() {
+            return Err(ResultCode::FS_PERMISSION_DENIED);
+        }
+        Ok(resolved)
+    }
+}
+
+impl SaveDataBackend for HostSaveDataBackend {
+    fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
+        let (title_hex, user_hex) = format_save_data_subpath(key, self.fallback_program_id);
+        let title_dir = self.ensure_contained_subdir(&self.canonical_save_root, &title_hex)?;
+        let user_dir = self.ensure_contained_subdir(&title_dir, &user_hex)?;
+        let host_fs = HostSdFs::new(&user_dir).map_err(|err| map_io_error(&err))?;
+        Ok(Box::new(host_fs))
     }
 }
 
@@ -1238,5 +1325,126 @@ mod tests {
         assert_eq!(host_fs.entry_type(&dir), Ok(SdEntryType::Directory));
         assert_eq!(host_fs.entry_type(&sub), Err(ResultCode::FS_PATH_NOT_FOUND));
         assert_eq!(host_fs.entry_type(&f1), Err(ResultCode::FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn host_save_data_backend_persists_across_sessions_and_rejects_traversal() {
+        use super::{HostSaveDataBackend, SaveDataBackend};
+
+        let tmp = SdTempDir::new("save_backend");
+        let save_root = tmp.0.join("saves");
+        let mut attr = [0_u8; 0x40];
+        attr[0..8].copy_from_slice(&0x0100_0000_0000_5A7E_u64.to_le_bytes());
+        attr[8..24].copy_from_slice(&[0xAB; 16]);
+        let key = (1_u8, attr);
+        let save_path = NormalizedSdPath::parse_str("/slot0.bin").unwrap();
+        let rw = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+
+        // Session 1: create, write, commit.
+        {
+            let backend1 = HostSaveDataBackend::new(&save_root, 0).unwrap();
+            let mut fs1 = backend1.open_save_data(key).unwrap();
+            fs1.create_file(&save_path, 8).unwrap();
+            let fid = fs1.open_file(&save_path, rw).unwrap();
+            fs1.write_file(fid, 0, b"SAVE23C!", false).unwrap();
+            fs1.commit().unwrap();
+            fs1.close_file(fid);
+        }
+
+        // Verify exact host directory layout `<save_root>/<title_id_16hex>/<user_id_32hex>/slot0.bin`.
+        let expected_host_file = save_root
+            .join("0100000000005a7e")
+            .join("abababababababababababababababab")
+            .join("slot0.bin");
+        assert_eq!(fs::read(&expected_host_file).unwrap(), b"SAVE23C!");
+
+        // Session 2: fresh backend instance reads back the exact persisted bytes.
+        {
+            let backend2 = HostSaveDataBackend::new(&save_root, 0).unwrap();
+            let mut fs2 = backend2.open_save_data(key).unwrap();
+            let fid = fs2.open_file(&save_path, rw).unwrap();
+            let mut buf = [0_u8; 8];
+            assert_eq!(fs2.read_file(fid, 0, &mut buf).unwrap(), 8);
+            assert_eq!(&buf, b"SAVE23C!");
+            fs2.close_file(fid);
+            // Path traversal `..` is rejected fail-closed by NormalizedSdPath.
+            assert!(NormalizedSdPath::parse_str("/../escape.bin").is_err());
+        }
+
+        // Direct HostSdFs::commit increments commit_count and handles both open read-only and
+        // open writable handles cleanly without Windows `ERROR_ACCESS_DENIED` on read-only handles.
+        let mut direct_fs = HostSdFs::new(
+            save_root
+                .join("0100000000005a7e")
+                .join("abababababababababababababababab"),
+        )
+        .unwrap();
+        assert_eq!(direct_fs.commit_count(), 0);
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let readonly_fid = direct_fs.open_file(&save_path, ro).unwrap();
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.commit_count(), 1);
+        direct_fs.close_file(readonly_fid);
+        let writable_fid = direct_fs.open_file(&save_path, rw).unwrap();
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.commit_count(), 2);
+        direct_fs.close_file(writable_fid);
+
+        // Non-directory path fails closed.
+        let file_not_dir = tmp.0.join("not_a_dir");
+        fs::write(&file_not_dir, b"x").unwrap();
+        assert!(HostSaveDataBackend::new(&file_not_dir, 0).is_err());
+
+        // Intermediate `<save_root>/<title_hex>` being a regular file fails closed before creating
+        // any child directory.
+        let backend_guard = HostSaveDataBackend::new(&save_root, 0).unwrap();
+        let mut blocked_attr = [0_u8; 0x40];
+        blocked_attr[0..8].copy_from_slice(&0x0100_0000_0000_DEAD_u64.to_le_bytes());
+        blocked_attr[8..24].copy_from_slice(&[0x11; 16]);
+        let blocked_title = save_root.join("010000000000dead");
+        fs::write(&blocked_title, b"not-a-dir").unwrap();
+        assert_eq!(
+            backend_guard.open_save_data((1, blocked_attr)).unwrap_err(),
+            ResultCode::FS_PERMISSION_DENIED
+        );
+
+        // Escaping directory link at `<save_root>/<title_hex>` fails closed and never creates
+        // `<user_hex>` outside `save_root`.
+        let outside_dir = tmp.0.join("outside_escape_target");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let mut escape_attr = [0_u8; 0x40];
+        escape_attr[0..8].copy_from_slice(&0x0100_0000_0000_BEEF_u64.to_le_bytes());
+        escape_attr[8..24].copy_from_slice(&[0x22; 16]);
+        let escape_title = save_root.join("010000000000beef");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&escape_title)
+                .arg(&outside_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J must succeed on Windows");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &escape_title).unwrap();
+        }
+        assert_eq!(
+            backend_guard.open_save_data((1, escape_attr)).unwrap_err(),
+            ResultCode::FS_PERMISSION_DENIED
+        );
+        assert!(
+            !outside_dir
+                .join("22222222222222222222222222222222")
+                .exists(),
+            "escaping title_dir must never create user_dir outside save_root"
+        );
+
+        // Missing parent directory maps to `FS_PATH_NOT_FOUND` rather than falling through.
+        assert_eq!(
+            backend_guard.ensure_contained_subdir(&tmp.0.join("missing_parent"), "child"),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
     }
 }

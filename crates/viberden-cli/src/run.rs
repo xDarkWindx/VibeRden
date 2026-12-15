@@ -59,9 +59,14 @@ use viberden_hos::runner::{
 };
 use viberden_hos::runner_a32::{GuestMachineA32, build_initial_cpu_context_a32};
 use viberden_hos::scheduler::ThreadCreateParams;
+use viberden_hos::services::fsp_srv::SaveDataBackend;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
     NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
+};
+use viberden_hos::services::pl::{
+    FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
+    PL_SHARED_MEMORY_SIZE, build_synthetic_shared_font_prefix,
 };
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
@@ -103,7 +108,7 @@ use viberden_cpu_dynarmic::{
 use crate::args::{CpuBackend, RunArgs, RunTarget};
 use crate::control_server::{ControlServerHandle, ControlSessionState, LiveControlMetrics};
 use crate::host_romfs::HostDirRomFsStorage;
-use crate::host_sd_fs::HostSdFs;
+use crate::host_sd_fs::{HostSaveDataBackend, HostSdFs};
 use crate::inspect::load_keyset_from_path;
 use crate::replay::format_build_info_line;
 use crate::session_log::{
@@ -1629,6 +1634,8 @@ fn compute_application_memory_cap(
         .map_err(|_| String::from("HID shared memory size overflow"))?;
     let time_bytes = u64::try_from(TIME_SHARED_MEMORY_SIZE)
         .map_err(|_| String::from("time shared memory size overflow"))?;
+    let pl_bytes = u64::try_from(PL_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("pl:u shared memory size overflow"))?;
     let fixed_boot_bytes = nro_segments_bytes
         .saturating_add(EXIT_TRAMPOLINE_PAGE_SIZE)
         .saturating_add(config_size)
@@ -1636,6 +1643,7 @@ fn compute_application_memory_cap(
         .saturating_add(GUEST_PAGE_SIZE)
         .saturating_add(hid_bytes)
         .saturating_add(time_bytes)
+        .saturating_add(pl_bytes)
         .saturating_add(DYNAMIC_BOOT_RESERVE_BYTES);
     let available = dram_bytes.saturating_sub(fixed_boot_bytes);
     let aligned_available = available & !HOS_REGION_MASK;
@@ -1873,6 +1881,148 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
     )
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct BootHostResources<'a> {
+    save_dir: Option<&'a Path>,
+    shared_font_dir: Option<&'a Path>,
+}
+
+fn resolve_save_dir(save_dir: Option<&Path>, sd_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = save_dir {
+        Some(dir.to_path_buf())
+    } else {
+        sd_dir.map(|sd| sd.join("viberden_saves"))
+    }
+}
+
+const fn pl_shared_font_label(has_host_dir: bool) -> &'static str {
+    if has_host_dir { "host" } else { "synthetic" }
+}
+
+const BFTTF_ENCRYPTED_MAGIC: u32 = 0x36F8_1A1E;
+const BFTTF_DECRYPTED_MAGIC: u32 = 0x7F9A_0218;
+const PL_FONT_SLOT_ALIGN: usize = 0x1000;
+const PL_SYNTHETIC_PAYLOAD_SIZE: u32 = 0x0FF8;
+
+fn encode_bfttf_slot(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
+    let Some(magic_bytes) = raw.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return Err(String::from("shared font file is smaller than 8 bytes"));
+    };
+    if raw.len() < 8 {
+        return Err(String::from("shared font file is smaller than 8 bytes"));
+    }
+    let first_word = u32::from_be_bytes(magic_bytes);
+    if first_word == BFTTF_ENCRYPTED_MAGIC {
+        if !raw.len().is_multiple_of(4) {
+            return Err(String::from(
+                "encrypted .bfttf shared font length must be a multiple of 4 bytes",
+            ));
+        }
+        let key = BFTTF_ENCRYPTED_MAGIC ^ BFTTF_DECRYPTED_MAGIC;
+        let mut out = Vec::with_capacity(raw.len());
+        for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let word_be = u32::from_be_bytes(*chunk);
+            if idx == 1 {
+                out.extend_from_slice(&word_be.to_le_bytes());
+            } else {
+                out.extend_from_slice(&(word_be ^ key).to_be_bytes());
+            }
+        }
+        let payload_len = u32::try_from(out.len().saturating_sub(8))
+            .map_err(|_| String::from("shared font payload size exceeds u32"))?;
+        return Ok((out, payload_len));
+    }
+    let payload_len =
+        u32::try_from(raw.len()).map_err(|_| String::from("shared font file size exceeds u32"))?;
+    let mut out = Vec::with_capacity(raw.len().saturating_add(8));
+    out.extend_from_slice(&PL_BFTTF_MAGIC);
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(raw);
+    Ok((out, payload_len))
+}
+
+fn load_shared_font_image(
+    shared_font_dir: Option<&Path>,
+) -> Result<(Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>), String> {
+    let Some(dir) = shared_font_dir else {
+        return Ok((build_synthetic_shared_font_prefix(), None));
+    };
+    if !dir.is_dir() {
+        return Err(format!(
+            "`--shared-font-dir` `{}` is not an existing directory",
+            dir.display()
+        ));
+    }
+    let mut image = Vec::new();
+    let mut regions = [FontRegion { offset: 8, size: 0 }; PL_SHARED_FONT_COUNT];
+    let mut loaded_count = 0_usize;
+    for (idx, filename) in PL_SHARED_FONT_FILENAMES.iter().enumerate() {
+        let rem = image.len() % PL_FONT_SLOT_ALIGN;
+        if rem != 0 {
+            image.resize(
+                image
+                    .len()
+                    .saturating_add(PL_FONT_SLOT_ALIGN.saturating_sub(rem)),
+                0,
+            );
+        }
+        let slot_start = image.len();
+        let candidate = dir.join(filename);
+        let payload_len = if candidate.exists() {
+            let file_len = fs::metadata(&candidate)
+                .map_err(|err| {
+                    format!(
+                        "failed to stat shared font `{}`: {err}",
+                        candidate.display()
+                    )
+                })?
+                .len();
+            if file_len > PL_SHARED_MEMORY_SIZE as u64 {
+                return Err(format!(
+                    "shared font `{}` ({file_len} bytes) is larger than PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)",
+                    candidate.display()
+                ));
+            }
+            let raw = fs::read(&candidate).map_err(|err| {
+                format!(
+                    "failed to read shared font `{}`: {err}",
+                    candidate.display()
+                )
+            })?;
+            let (slot_bytes, payload_len) = encode_bfttf_slot(&raw)?;
+            image.extend_from_slice(&slot_bytes);
+            loaded_count = loaded_count.saturating_add(1);
+            payload_len
+        } else {
+            image.extend_from_slice(&PL_BFTTF_MAGIC);
+            image.extend_from_slice(&PL_SYNTHETIC_PAYLOAD_SIZE.to_be_bytes());
+            image.resize(slot_start.saturating_add(PL_FONT_SLOT_ALIGN), 0);
+            PL_SYNTHETIC_PAYLOAD_SIZE
+        };
+        if image.len() > PL_SHARED_MEMORY_SIZE {
+            return Err(format!(
+                "shared fonts in `{}` exceed PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)",
+                dir.display()
+            ));
+        }
+        let offset = u32::try_from(slot_start.saturating_add(8))
+            .map_err(|_| String::from("shared font offset overflow"))?;
+        if let Some(slot) = regions.get_mut(idx) {
+            *slot = FontRegion {
+                offset,
+                size: payload_len,
+            };
+        }
+    }
+    if loaded_count == 0 {
+        return Err(format!(
+            "`--shared-font-dir` `{}` contains none of the recognized Switch .bfttf font files",
+            dir.display()
+        ));
+    }
+    Ok((image, Some(regions)))
+}
+
 struct BootServicesInit {
     ipc: IpcRouter,
     hid_shmem_paddr: GuestPAddr,
@@ -1887,6 +2037,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     publisher: &mut P,
     sd_fs: Box<dyn VirtualSdFs>,
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    resources: BootHostResources<'_>,
 ) -> Result<BootServicesInit, String> {
     let hid_len = ByteLen::new(
         u64::try_from(HID_SHARED_MEMORY_SIZE)
@@ -1910,29 +2061,70 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .zero_physical(time_paddr, time_len, KernelZeroKind::FreshAllocationZero)
         .map_err(|err| format!("zero_physical(time) failed: {err}"))?;
 
+    let (pl_bytes, pl_custom_regions) = load_shared_font_image(resources.shared_font_dir)?;
+    let pl_len = ByteLen::new(
+        u64::try_from(PL_SHARED_MEMORY_SIZE)
+            .map_err(|_| String::from("pl:u shared memory size overflow"))?,
+    );
+    let pl_paddr = publisher
+        .alloc_physical(pl_len)
+        .ok_or_else(|| String::from("out of physical DRAM allocating pl:u shared font memory"))?;
+    let _ = publisher
+        .zero_physical(pl_paddr, pl_len, KernelZeroKind::FreshAllocationZero)
+        .map_err(|err| format!("zero_physical(pl:u) failed: {err}"))?;
+    publisher
+        .write_physical(pl_paddr, &pl_bytes, WriterId::HleService(0))
+        .map_err(|err| format!("failed to initialize pl:u shared font memory: {err}"))?;
+
     let _ = kernel
         .register_named_port("sm:", SM_MAX_SESSIONS)
         .map_err(|rc| format!("failed to register named port `sm:`: {rc}"))?;
     let mut registry = ServiceRegistry::new();
     let service_set: ServiceSet = register_default_services(&mut registry)
         .map_err(|rc| format!("failed to register default HOS services: {rc}"))?;
-    if let Some(storage) = romfs_storage {
+    {
+        let pl_arc = service_set.pl_state();
+        let mut pl_guard = pl_arc
+            .lock()
+            .map_err(|_| String::from("pl:u state lock poisoned"))?;
+        pl_guard
+            .set_shared_memory_paddr(pl_paddr)
+            .map_err(|rc| format!("failed to configure pl:u shared memory paddr: {rc}"))?;
+        if let Some(regions) = pl_custom_regions {
+            pl_guard
+                .set_regions(regions)
+                .map_err(|rc| format!("failed to configure pl:u shared font regions: {rc}"))?;
+        }
+    }
+    let save_backend: Option<Arc<dyn SaveDataBackend>> = match resources.save_dir {
+        Some(dir) => {
+            let backend = HostSaveDataBackend::new(dir, kernel.program_id().get())
+                .map_err(|err| format!("invalid `--save-dir` `{}`: {err}", dir.display()))?;
+            Some(Arc::new(backend))
+        }
+        None => None,
+    };
+    if romfs_storage.is_some() || save_backend.is_some() {
         let _ = registry.unregister("fsp-srv");
         let dir_tracker = service_set.dir_tracker();
         let save_data_fs = Arc::new(Mutex::new(BTreeMap::new()));
         let clock_fsp = service_set.clock();
         registry
             .register("fsp-srv", move || {
-                Box::new(
-                    FileSystemProxy::with_shared(
-                        Arc::clone(&dir_tracker),
-                        Arc::clone(&save_data_fs),
-                        clock_fsp.clone(),
-                    )
-                    .with_romfs_storage(Arc::clone(&storage)),
-                )
+                let mut proxy = FileSystemProxy::with_shared(
+                    Arc::clone(&dir_tracker),
+                    Arc::clone(&save_data_fs),
+                    clock_fsp.clone(),
+                );
+                if let Some(storage) = &romfs_storage {
+                    proxy = proxy.with_romfs_storage(Arc::clone(storage));
+                }
+                if let Some(backend) = &save_backend {
+                    proxy = proxy.with_save_data_backend(Arc::clone(backend));
+                }
+                Box::new(proxy)
             })
-            .map_err(|rc| format!("failed to register fsp-srv with RomFS storage: {rc}"))?;
+            .map_err(|rc| format!("failed to register fsp-srv with host storage: {rc}"))?;
     }
     let time_shmem_image = service_set
         .clock()
@@ -1968,6 +2160,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
 /// publishing all initial mappings, zeroing `.bss`/stack/TLS/`hid`/`time`, and initializing
 /// `time` shared memory once at boot via `publisher`.
+#[cfg(test)]
 fn boot_nro_guest<P: MappingPublisher>(
     raw_nro: &[u8],
     platform: Platform,
@@ -1976,6 +2169,32 @@ fn boot_nro_guest<P: MappingPublisher>(
     argv: Option<&str>,
     sd_fs: Box<dyn VirtualSdFs>,
     publisher: &mut P,
+) -> Result<BootedGuest, String> {
+    boot_nro_guest_with_resources(
+        raw_nro,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        publisher,
+        BootHostResources::default(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds NRO image, platform/DRAM config, argv, SD FS, publisher, and host save/font resources"
+)]
+fn boot_nro_guest_with_resources<P: MappingPublisher>(
+    raw_nro: &[u8],
+    platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
+    argv: Option<&str>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    publisher: &mut P,
+    resources: BootHostResources<'_>,
 ) -> Result<BootedGuest, String> {
     let image = NroImage::parse(raw_nro).map_err(|err| format!("invalid NRO image: {err}"))?;
     let boot_cfg = HomebrewBootConfig {
@@ -1992,7 +2211,7 @@ fn boot_nro_guest<P: MappingPublisher>(
         vi_state,
         nvdrv_state,
         service_set,
-    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
+    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None, resources)?;
     #[cfg(not(test))]
     let _ = time_shmem_paddr;
 
@@ -2029,11 +2248,14 @@ fn compute_exefs_application_memory_cap(
         .map_err(|_| String::from("HID shared memory size overflow"))?;
     let time_bytes = u64::try_from(TIME_SHARED_MEMORY_SIZE)
         .map_err(|_| String::from("time shared memory size overflow"))?;
+    let pl_bytes = u64::try_from(PL_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("pl:u shared memory size overflow"))?;
     let fixed_boot_bytes = total_code_bytes
         .saturating_add(main_stack_size)
         .saturating_add(GUEST_PAGE_SIZE)
         .saturating_add(hid_bytes)
         .saturating_add(time_bytes)
+        .saturating_add(pl_bytes)
         .saturating_add(DYNAMIC_BOOT_RESERVE_BYTES);
     let available = dram_bytes.saturating_sub(fixed_boot_bytes);
     let aligned_available = available & !HOS_REGION_MASK;
@@ -2065,11 +2287,10 @@ fn allocate_exefs_segment_paddrs<P: MappingPublisher>(
     Ok(paddrs)
 }
 
-/// Boots a multi-NSO `ExeFS` bundle (`main.npdm` + `rtld`/`main`/`subsdk0..9`/`sdk`) with
-/// optional lazy `RomFS` storage into a single authoritative `KernelState` + `IpcRouter`.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "binds ExeFS inputs, platform, DRAM layout, virtual FS/RomFS, and publisher explicitly"
+    reason = "test convenience wrapper over boot_exefs_guest_with_resources"
 )]
 fn boot_exefs_guest<P: MappingPublisher>(
     npdm_bytes: &[u8],
@@ -2080,6 +2301,37 @@ fn boot_exefs_guest<P: MappingPublisher>(
     sd_fs: Box<dyn VirtualSdFs>,
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
     publisher: &mut P,
+) -> Result<BootedProcess, String> {
+    boot_exefs_guest_with_resources(
+        npdm_bytes,
+        modules,
+        platform,
+        dram_layout,
+        dram_bytes,
+        sd_fs,
+        romfs_storage,
+        publisher,
+        BootHostResources::default(),
+    )
+}
+
+/// Boots a multi-NSO `ExeFS` bundle (`main.npdm` + `rtld`/`main`/`subsdk0..9`/`sdk`) with
+/// optional lazy `RomFS` storage and host save/font resources into a single authoritative
+/// `KernelState` + `IpcRouter`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds ExeFS inputs, platform, DRAM layout, virtual FS/RomFS, publisher, and host resources explicitly"
+)]
+fn boot_exefs_guest_with_resources<P: MappingPublisher>(
+    npdm_bytes: &[u8],
+    modules: &[ExefsModuleInput],
+    platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    publisher: &mut P,
+    resources: BootHostResources<'_>,
 ) -> Result<BootedProcess, String> {
     let npdm_probe =
         NpdmMetadata::parse(npdm_bytes).map_err(|err| format!("plan_exefs_load failed: {err}"))?;
@@ -2209,7 +2461,7 @@ fn boot_exefs_guest<P: MappingPublisher>(
         vi_state,
         nvdrv_state,
         service_set,
-    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
+    } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage, resources)?;
 
     let (initial_context, initial_context_a32) = build_boot_initial_contexts(
         guest_arch,
@@ -2369,6 +2621,7 @@ fn map_exefs_modules_and_stack_tls<P: MappingPublisher>(
     )
 }
 
+#[cfg(test)]
 fn boot_guest_image<P: MappingPublisher>(
     image: &GuestImage<'_>,
     platform: Platform,
@@ -2378,8 +2631,34 @@ fn boot_guest_image<P: MappingPublisher>(
     sd_fs: Box<dyn VirtualSdFs>,
     publisher: &mut P,
 ) -> Result<BootedProcess, String> {
+    boot_guest_image_with_resources(
+        image,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        publisher,
+        BootHostResources::default(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches NRO vs ExeFS boot with host save/font resources"
+)]
+fn boot_guest_image_with_resources<P: MappingPublisher>(
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
+    argv: Option<&str>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    publisher: &mut P,
+    resources: BootHostResources<'_>,
+) -> Result<BootedProcess, String> {
     match image {
-        GuestImage::Nro(raw_nro) => boot_nro_guest(
+        GuestImage::Nro(raw_nro) => boot_nro_guest_with_resources(
             raw_nro,
             platform,
             dram_layout,
@@ -2387,13 +2666,14 @@ fn boot_guest_image<P: MappingPublisher>(
             argv,
             sd_fs,
             publisher,
+            resources,
         )
         .map(BootedGuest::into_process),
         GuestImage::Exefs {
             npdm_bytes,
             modules,
             romfs_storage,
-        } => boot_exefs_guest(
+        } => boot_exefs_guest_with_resources(
             npdm_bytes,
             modules,
             platform,
@@ -2402,6 +2682,7 @@ fn boot_guest_image<P: MappingPublisher>(
             sd_fs,
             romfs_storage.clone(),
             publisher,
+            resources,
         ),
     }
 }
@@ -3104,6 +3385,7 @@ where
     clippy::too_many_arguments,
     reason = "mirrors execute_single_cpu_on_host_with_control for static-dispatch A32 cores"
 )]
+#[cfg(test)]
 fn execute_single_cpu_a32_on_host<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -3114,6 +3396,43 @@ fn execute_single_cpu_a32_on_host<'a, C>(
     max_steps: u64,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
+    opts: SingleCpuRuntimeOptions<'_>,
+    make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
+where
+    C: CpuCoreA32<HostRunnerEnv<'a>>,
+{
+    execute_single_cpu_a32_on_host_with_resources(
+        host,
+        image,
+        platform,
+        dram_layout,
+        policies,
+        argv,
+        max_steps,
+        max_run_overshoot_guard,
+        sd_fs,
+        BootHostResources::default(),
+        opts,
+        make_core,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors execute_single_cpu_on_host_with_resources for static-dispatch A32 cores"
+)]
+fn execute_single_cpu_a32_on_host_with_resources<'a, C>(
+    host: &'a Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: u64,
+    max_run_overshoot_guard: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    resources: BootHostResources<'_>,
     mut opts: SingleCpuRuntimeOptions<'_>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
@@ -3122,7 +3441,7 @@ where
 {
     let mut publisher = HostMappingPublisher::new(host.as_ref());
     let dram_bytes = host.device_memory().len().get();
-    let booted = boot_guest_image(
+    let booted = boot_guest_image_with_resources(
         image,
         platform,
         dram_layout,
@@ -3130,6 +3449,7 @@ where
         argv,
         sd_fs,
         &mut publisher,
+        resources,
     )?;
     if booted.guest_arch != GuestArch::A32 {
         return Err(String::from(
@@ -3238,6 +3558,7 @@ where
     Ok((report, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "binds host memory, guest image, platform, DRAM layout, policy set, CLI args, SD FS, control/log hooks, and CPU constructor"
@@ -3252,6 +3573,43 @@ fn execute_single_cpu_on_host_with_control<'a, C>(
     max_steps: u64,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
+    opts: SingleCpuRuntimeOptions<'_>,
+    make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
+where
+    C: CpuCore<HostRunnerEnv<'a>>,
+{
+    execute_single_cpu_on_host_with_resources(
+        host,
+        image,
+        platform,
+        dram_layout,
+        policies,
+        argv,
+        max_steps,
+        max_run_overshoot_guard,
+        sd_fs,
+        BootHostResources::default(),
+        opts,
+        make_core,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds host memory, guest image, platform, DRAM layout, policy set, CLI args, SD FS, host resources, control/log hooks, and CPU constructor"
+)]
+fn execute_single_cpu_on_host_with_resources<'a, C>(
+    host: &'a Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: u64,
+    max_run_overshoot_guard: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    resources: BootHostResources<'_>,
     mut opts: SingleCpuRuntimeOptions<'_>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
@@ -3260,7 +3618,7 @@ where
 {
     let mut publisher = HostMappingPublisher::new(host.as_ref());
     let dram_bytes = host.device_memory().len().get();
-    let booted = boot_guest_image(
+    let booted = boot_guest_image_with_resources(
         image,
         platform,
         dram_layout,
@@ -3268,6 +3626,7 @@ where
         argv,
         sd_fs,
         &mut publisher,
+        resources,
     )?;
     let gpu_diag = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
@@ -4370,6 +4729,7 @@ where
         argv,
         max_steps,
         sd_fs,
+        BootHostResources::default(),
         SingleCpuRuntimeOptions {
             vk_validation: cfg!(debug_assertions),
             failed_shader_dump_dir: None,
@@ -4400,6 +4760,7 @@ fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
     argv: Option<&str>,
     max_steps: u64,
     sd_fs: Box<dyn VirtualSdFs>,
+    resources: BootHostResources<'_>,
     mut opts: SingleCpuRuntimeOptions<'_>,
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
 ) -> Result<(VerifyOutcome, CliGpuExecDiagnostics, ServiceDiagnostics), String>
@@ -4413,7 +4774,7 @@ where
         .len()
         .get()
         .min(host_b.device_memory().len().get());
-    let booted = boot_guest_image(
+    let booted = boot_guest_image_with_resources(
         image,
         platform,
         dram_layout,
@@ -4421,6 +4782,7 @@ where
         argv,
         sd_fs,
         &mut publisher,
+        resources,
     )?;
     let gpu_diag = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
@@ -6188,9 +6550,14 @@ fn execute_run_guest_backend_a32(
         dram_bytes,
         runtime,
     } = params;
+    let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
+    let resources = BootHostResources {
+        save_dir: effective_save_dir.as_deref(),
+        shared_font_dir: args.log.shared_font_dir.as_deref(),
+    };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
-            execute_single_cpu_a32_on_host(
+            execute_single_cpu_a32_on_host_with_resources(
                 host,
                 image,
                 resolved.platform,
@@ -6200,6 +6567,7 @@ fn execute_run_guest_backend_a32(
                 args.max_steps.get(),
                 0,
                 sd_fs,
+                resources,
                 runtime,
                 |_facts| Ok(InterpA32::new()),
             )
@@ -6210,7 +6578,7 @@ fn execute_run_guest_backend_a32(
             #[cfg(feature = "dynarmic")]
             {
                 run_with_single_host(dram_bytes, |host| {
-                    execute_single_cpu_a32_on_host(
+                    execute_single_cpu_a32_on_host_with_resources(
                         host,
                         image,
                         resolved.platform,
@@ -6220,6 +6588,7 @@ fn execute_run_guest_backend_a32(
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
+                        resources,
                         runtime,
                         |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
                     )
@@ -6266,9 +6635,14 @@ fn execute_run_guest_backend(
         dram_bytes,
         runtime,
     } = params;
+    let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
+    let resources = BootHostResources {
+        save_dir: effective_save_dir.as_deref(),
+        shared_font_dir: args.log.shared_font_dir.as_deref(),
+    };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
-            execute_single_cpu_on_host_with_control(
+            execute_single_cpu_on_host_with_resources(
                 host,
                 image,
                 resolved.platform,
@@ -6278,6 +6652,7 @@ fn execute_run_guest_backend(
                 args.max_steps.get(),
                 0,
                 sd_fs,
+                resources,
                 runtime,
                 |_facts| Ok(InterpA64::new()),
             )
@@ -6289,7 +6664,7 @@ fn execute_run_guest_backend(
             {
                 run_with_single_host_fastmem(dram_bytes, |host| {
                     let arena = host.fastmem_arena().cloned();
-                    execute_single_cpu_on_host_with_control(
+                    execute_single_cpu_on_host_with_resources(
                         host,
                         image,
                         resolved.platform,
@@ -6299,6 +6674,7 @@ fn execute_run_guest_backend(
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
+                        resources,
                         runtime,
                         |facts| {
                             create_dynarmic_base_core_opt_fastmem(
@@ -6337,6 +6713,7 @@ fn execute_run_guest_backend(
                         args.argv.as_deref(),
                         args.max_steps.get(),
                         sd_fs,
+                        resources,
                         runtime,
                         |facts| {
                             let cand = create_dynarmic_base_core(facts, CoreExecutionMode::Verify)?;
@@ -6579,6 +6956,11 @@ fn run_guest_image(
     };
     if !args.json {
         text.push_str(&format_service_diag_summary_line(&service_diag));
+        let _ = writeln!(
+            text,
+            "pl_shared_font={}",
+            pl_shared_font_label(args.log.shared_font_dir.is_some())
+        );
     }
     if !args.json
         && args.log.frame_tcp.is_some()
@@ -6640,7 +7022,7 @@ mod tests {
     use crate::args::{CpuBackend, RunArgs, RunLogArgs, RunTarget};
     use crate::host_sd_fs::HostSdFs;
 
-    const TEST_DRAM_BYTES: u64 = 16 * 1024 * 1024;
+    const TEST_DRAM_BYTES: u64 = 32 * 1024 * 1024;
     static RUN_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct RunTempDir(PathBuf);
@@ -9054,12 +9436,12 @@ mod tests {
         pre_plan.total_size = ByteLen::new(0x3001);
         let code_region_size = ByteLen::new(0x10_0000);
         // Fixed boot = seg_sum (0x4000) + tramp (0x1000) + config (0x10_0000 - 0x4000 - 0x1000)
-        //            + stack (1 MiB) + tls (4 KiB) + hid (256 KiB) + time (4 KiB) + reserve (4 MiB)
-        //            = 0x64_2000.
-        // Setting DRAM = 0x64_2000 + 4 MiB sits right on the 2-MiB boundary so any misrounding of
+        //            + stack (1 MiB) + tls (4 KiB) + hid (256 KiB) + time (4 KiB) + pl (17 MiB)
+        //            + reserve (4 MiB) = 0x0174_2000.
+        // Setting DRAM = 0x0174_2000 + 4 MiB sits right on the 2-MiB boundary so any misrounding of
         // `nro_span` or `DYNAMIC_BOOT_RESERVE_BYTES` changes the resulting cap.
         let cap_small = super::compute_application_memory_cap(
-            0x0064_2000 + 4 * 1024 * 1024,
+            0x0064_2000 + (super::PL_SHARED_MEMORY_SIZE as u64) + 4 * 1024 * 1024,
             PlatformFacts::SWITCH1,
             DramLayout::Gb4,
             &pre_plan,
@@ -12910,7 +13292,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cap.get() & super::HOS_REGION_MASK, 0);
-        assert_eq!(cap.get(), 26 * 1024 * 1024);
+        assert_eq!(cap.get(), 8 * 1024 * 1024);
         let capped_by_platform = super::compute_exefs_application_memory_cap(
             8 * 1024 * 1024 * 1024,
             facts_s1,
@@ -14505,6 +14887,7 @@ mod tests {
                     None,
                     1_000_000,
                     Box::new(MemorySdFs::new()),
+                    super::BootHostResources::default(),
                     super::SingleCpuRuntimeOptions {
                         vk_validation: false,
                         failed_shader_dump_dir: None,
@@ -14586,6 +14969,7 @@ mod tests {
                 None,
                 100,
                 Box::new(MemorySdFs::new()),
+                super::BootHostResources::default(),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
                     failed_shader_dump_dir: None,
@@ -18197,5 +18581,618 @@ mod tests {
             vk_fail.depth_d24_early_z,
             DepthD24EarlyZMode::FailOnConflict
         );
+    }
+
+    fn send_cmif_frame_on_host(
+        host: &super::CliHostMemory,
+        booted: &mut super::BootedGuest,
+        sess: viberden_types::KernelObjectHandle,
+        frame: &[u8; IPC_BUFFER_SIZE],
+    ) -> (u32, Vec<u32>, Vec<u32>, Vec<u8>) {
+        use std::rc::Rc;
+        use viberden_hos::ipc::IpcBridge as _;
+        use viberden_hos::ipc::wire::CommandHeader;
+        use viberden_hos::runner::GuestRunnerEnv as _;
+
+        let mut env =
+            super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None))).unwrap();
+        let tls_va = booted.plan.tls_va;
+        env.hle_memory()
+            .write_bytes(tls_va, WriterId::HleService(0), frame)
+            .unwrap();
+        let rc = booted.ipc.execute_sync_request(
+            &mut booted.kernel,
+            booted.main_thread,
+            tls_va,
+            sess,
+            env.hle_memory(),
+        );
+        assert_eq!(rc, viberden_hos::result::ResultCode::SUCCESS);
+        let mut resp_buf = [0_u8; IPC_BUFFER_SIZE];
+        env.hle_memory().read_bytes(tls_va, &mut resp_buf).unwrap();
+        let mut words = [0_u32; IPC_BUFFER_SIZE / 4];
+        for (idx, chunk) in resp_buf.as_chunks::<4>().0.iter().enumerate() {
+            words[idx] = u32::from_le_bytes(*chunk);
+        }
+        let hdr = CommandHeader::decode(words[0], words[1]).unwrap();
+        let mut cursor = 2_usize;
+        let mut copy_handles = Vec::new();
+        let mut move_handles = Vec::new();
+        if hdr.enable_handle_descriptor {
+            let hw = words[cursor];
+            cursor += 1;
+            if (hw & 1) != 0 {
+                cursor += 2;
+            }
+            for _ in 0..((hw >> 1) & 0xF) {
+                copy_handles.push(words[cursor]);
+                cursor += 1;
+            }
+            for _ in 0..((hw >> 5) & 0xF) {
+                move_handles.push(words[cursor]);
+                cursor += 1;
+            }
+        }
+        let pad = (4 - (cursor % 4)) % 4;
+        let raw_start = cursor + pad;
+        // CMIF OutHeader: magic "SFCO" (word 0), version (word 1), result (word 2), token (word 3).
+        assert_eq!(words[raw_start], 0x4F43_4653);
+        let result_raw = words[raw_start + 2];
+        let raw_out = resp_buf[(raw_start + 4) * 4..].to_vec();
+        (result_raw, copy_handles, move_handles, raw_out)
+    }
+
+    fn open_service_via_sm_on_host(
+        host: &super::CliHostMemory,
+        booted: &mut super::BootedGuest,
+        service_name: &str,
+    ) -> viberden_types::KernelObjectHandle {
+        use viberden_hos::ipc::IpcBridge as _;
+
+        let sm_resp = booted.kernel.dispatch_svc(
+            booted.main_thread,
+            viberden_hos::svc::SvcRequest::ConnectToNamedPort {
+                name: String::from("sm:"),
+            },
+            None,
+        );
+        assert!(sm_resp.result.is_success());
+        let viberden_hos::svc::SvcPayload::Handle(sm_gh) = sm_resp.payload else {
+            panic!("ConnectToNamedPort(sm:) did not return a handle");
+        };
+        let sm_sess = booted
+            .kernel
+            .handle_table()
+            .resolve_without_pseudo(sm_gh.raw())
+            .unwrap();
+        booted.ipc.attach_port_session(sm_sess, "sm:").unwrap();
+
+        let f_init = build_cmif_frame(true, &[], &[], 0, &0_u64.to_le_bytes());
+        let (rc_init, _, _, _) = send_cmif_frame_on_host(host, booted, sm_sess, &f_init);
+        assert_eq!(rc_init, 0);
+
+        let mut name_raw = [0_u8; 8];
+        name_raw[..service_name.len()].copy_from_slice(service_name.as_bytes());
+        let f_get = build_cmif_frame(false, &[], &[], 1, &name_raw);
+        let (rc_get, _, moves, _) = send_cmif_frame_on_host(host, booted, sm_sess, &f_get);
+        assert_eq!(rc_get, 0);
+        booted
+            .kernel
+            .handle_table()
+            .resolve_without_pseudo(moves[0])
+            .unwrap()
+    }
+
+    #[test]
+    fn w23c_savedata_persistence_across_sessions_and_traversal_rejection() {
+        use std::rc::Rc;
+        use viberden_hos::ipc::IpcBridge as _;
+        use viberden_hos::runner::GuestRunnerEnv as _;
+
+        let p_save = PathBuf::from("my_saves");
+        let p_sd = PathBuf::from("my_sd");
+        assert_eq!(
+            super::resolve_save_dir(Some(&p_save), Some(&p_sd)),
+            Some(p_save)
+        );
+        assert_eq!(
+            super::resolve_save_dir(None, Some(&p_sd)),
+            Some(p_sd.join("viberden_saves"))
+        );
+        assert_eq!(super::resolve_save_dir(None, None), None);
+
+        let tmp = RunTempDir::new("w23c_savedata");
+        let save_dir = tmp.0.join("saves");
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xC1; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        let mut raw_open = vec![0_u8; 0x48];
+        raw_open[0] = 1;
+        raw_open[8..16].copy_from_slice(&0x0100_0000_0000_23C0_u64.to_le_bytes());
+        raw_open[16..32].copy_from_slice(&[0x42; 16]);
+
+        // Session 1: open fsp-srv -> OpenSaveDataFileSystem -> CreateFile -> WriteFile -> Commit.
+        run_with_single_host(TEST_DRAM_BYTES, |host| {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let mut booted = super::boot_nro_guest_with_resources(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+                super::BootHostResources {
+                    save_dir: Some(&save_dir),
+                    shared_font_dir: None,
+                },
+            )?;
+            let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
+            let f_open = build_cmif_frame(false, &[], &[], 51, &raw_open);
+            let (rc, _, moves, _) = send_cmif_frame_on_host(host, &mut booted, fsp_sess, &f_open);
+            assert_eq!(rc, 0);
+            let save_sess = booted
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(moves[0])
+                .unwrap();
+
+            let path_va = booted.plan.stack_base_va.get() + 0x1000;
+            let data_va = booted.plan.stack_base_va.get() + 0x2000;
+            {
+                let mut env =
+                    super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None)))
+                        .unwrap();
+                let mut pbuf = vec![0_u8; 0x301];
+                pbuf[..9].copy_from_slice(b"/save.dat");
+                env.hle_memory()
+                    .write_bytes(GuestVAddr::new(path_va), WriterId::HleService(0), &pbuf)
+                    .unwrap();
+                env.hle_memory()
+                    .write_bytes(
+                        GuestVAddr::new(data_va),
+                        WriterId::HleService(0),
+                        b"VIBERDEN_23C",
+                    )
+                    .unwrap();
+            }
+            let x_desc = [BufferDescriptorX {
+                counter: 0,
+                address: path_va,
+                size: 0x301,
+            }];
+            let mut create_raw = [0_u8; 16];
+            create_raw[8..16].copy_from_slice(&12_i64.to_le_bytes());
+            let f_create = build_cmif_frame(false, &x_desc, &[], 0, &create_raw);
+            assert_eq!(
+                send_cmif_frame_on_host(host, &mut booted, save_sess, &f_create).0,
+                0
+            );
+            let f_open_f = build_cmif_frame(false, &x_desc, &[], 8, &3_u32.to_le_bytes());
+            let (rc_of, _, moves_of, _) =
+                send_cmif_frame_on_host(host, &mut booted, save_sess, &f_open_f);
+            assert_eq!(rc_of, 0);
+            let file_sess = booted
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(moves_of[0])
+                .unwrap();
+            let a_desc = [BufferDescriptorABW {
+                address: data_va,
+                size: 12,
+                flags: 0,
+            }];
+            let mut write_raw = [0_u8; 24];
+            write_raw[16..24].copy_from_slice(&12_u64.to_le_bytes());
+            let f_write = build_cmif_frame(false, &[], &a_desc, 1, &write_raw);
+            assert_eq!(
+                send_cmif_frame_on_host(host, &mut booted, file_sess, &f_write).0,
+                0
+            );
+            let f_commit = build_cmif_frame(false, &[], &[], 10, &[]);
+            assert_eq!(
+                send_cmif_frame_on_host(host, &mut booted, save_sess, &f_commit).0,
+                0
+            );
+            booted.ipc.reclaim_session(&mut booted.kernel, file_sess);
+
+            // Traversal `..` attempt fails closed.
+            {
+                let mut env =
+                    super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None)))
+                        .unwrap();
+                let mut bad_pbuf = vec![0_u8; 0x301];
+                bad_pbuf[..14].copy_from_slice(b"/../escape.dat");
+                env.hle_memory()
+                    .write_bytes(GuestVAddr::new(path_va), WriterId::HleService(0), &bad_pbuf)
+                    .unwrap();
+            }
+            assert_ne!(
+                send_cmif_frame_on_host(host, &mut booted, save_sess, &f_create).0,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // Session 2: fresh boot reads back exact bytes persisted in Session 1.
+        verify_savedata_persisted_in_fresh_session(&nro_bytes, &save_dir, &raw_open);
+    }
+
+    fn verify_savedata_persisted_in_fresh_session(
+        nro_bytes: &[u8],
+        save_dir: &std::path::Path,
+        raw_open: &[u8],
+    ) {
+        use std::rc::Rc;
+        use viberden_hos::runner::GuestRunnerEnv as _;
+
+        run_with_single_host(TEST_DRAM_BYTES, |host| {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let mut booted = super::boot_nro_guest_with_resources(
+                nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+                super::BootHostResources {
+                    save_dir: Some(save_dir),
+                    shared_font_dir: None,
+                },
+            )?;
+            let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
+            let f_open = build_cmif_frame(false, &[], &[], 51, raw_open);
+            let (rc, _, moves, _) = send_cmif_frame_on_host(host, &mut booted, fsp_sess, &f_open);
+            assert_eq!(rc, 0);
+            let save_sess = booted
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(moves[0])
+                .unwrap();
+
+            let path_va = booted.plan.stack_base_va.get() + 0x1000;
+            let read_va = booted.plan.stack_base_va.get() + 0x2000;
+            {
+                let mut env =
+                    super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None)))
+                        .unwrap();
+                let mut pbuf = vec![0_u8; 0x301];
+                pbuf[..9].copy_from_slice(b"/save.dat");
+                env.hle_memory()
+                    .write_bytes(GuestVAddr::new(path_va), WriterId::HleService(0), &pbuf)
+                    .unwrap();
+            }
+            let x_desc = [BufferDescriptorX {
+                counter: 0,
+                address: path_va,
+                size: 0x301,
+            }];
+            let f_open_f = build_cmif_frame(false, &x_desc, &[], 8, &1_u32.to_le_bytes());
+            let (rc_of, _, moves_of, _) =
+                send_cmif_frame_on_host(host, &mut booted, save_sess, &f_open_f);
+            assert_eq!(rc_of, 0);
+            let file_sess = booted
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(moves_of[0])
+                .unwrap();
+            let b_desc = [BufferDescriptorABW {
+                address: read_va,
+                size: 12,
+                flags: 0,
+            }];
+            let mut read_raw = [0_u8; 24];
+            read_raw[16..24].copy_from_slice(&12_u64.to_le_bytes());
+            let f_read = build_cmif_frame_with_b(false, &b_desc, 0, &read_raw);
+            assert_eq!(
+                send_cmif_frame_on_host(host, &mut booted, file_sess, &f_read).0,
+                0
+            );
+            let mut env =
+                super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None))).unwrap();
+            let mut out = [0_u8; 12];
+            env.hle_memory()
+                .read_bytes(GuestVAddr::new(read_va), &mut out)
+                .unwrap();
+            assert_eq!(&out, b"VIBERDEN_23C");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn w23c_bfttf_and_font_image_boundaries() {
+        use viberden_hos::services::pl::{PL_BFTTF_MAGIC, PL_SHARED_MEMORY_SIZE};
+
+        assert!(super::encode_bfttf_slot(&[1, 2, 3]).is_err());
+        assert!(super::encode_bfttf_slot(&[0; 7]).is_err());
+        assert!(super::encode_bfttf_slot(&[0; 8]).is_ok());
+
+        let key = super::BFTTF_ENCRYPTED_MAGIC ^ super::BFTTF_DECRYPTED_MAGIC;
+        // Real on-disk `.bfttf` is big-endian (`[0x36, 0xF8, 0x1A, 0x1E, ...]`) encrypting a
+        // TrueType prefix `[0x00, 0x01, 0x00, 0x00]`. Word 1 is byte-swapped without XORing.
+        let word1_be: u32 = 0x1234_5678;
+        let ttf_prefix_be: u32 = 0x0001_0000;
+        let mut enc_bfttf = Vec::new();
+        enc_bfttf.extend_from_slice(&super::BFTTF_ENCRYPTED_MAGIC.to_be_bytes());
+        enc_bfttf.extend_from_slice(&word1_be.to_be_bytes());
+        enc_bfttf.extend_from_slice(&(ttf_prefix_be ^ key).to_be_bytes());
+        let (dec_slot, dec_len) = super::encode_bfttf_slot(&enc_bfttf).unwrap();
+        assert_eq!(dec_len, 4);
+        assert_eq!(&dec_slot[0..4], &PL_BFTTF_MAGIC);
+        assert_eq!(&dec_slot[4..8], &word1_be.to_le_bytes());
+        assert_eq!(&dec_slot[8..12], &[0x00, 0x01, 0x00, 0x00]);
+
+        // Encrypted `.bfttf` magic with non-4-byte-multiple length must fail closed (never fall
+        // through to the raw-TTF branch).
+        let mut bad_enc_bfttf = enc_bfttf.clone();
+        bad_enc_bfttf.push(0xAA);
+        assert!(super::encode_bfttf_slot(&bad_enc_bfttf).is_err());
+
+        let tmp = RunTempDir::new("w23c_pl_bounds");
+        assert!(super::load_shared_font_image(Some(&tmp.0.join("missing"))).is_err());
+        let empty_dir = tmp.0.join("empty_fonts");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(super::load_shared_font_image(Some(&empty_dir)).is_err());
+
+        // 4 KiB slot alignment between font 0 and font 1 (`%` vs `/` and `+`).
+        let align_dir = tmp.0.join("align_fonts");
+        fs::create_dir_all(&align_dir).unwrap();
+        fs::write(align_dir.join("FontStandard.bfttf"), b"HOSTFONT_W23C!!!").unwrap();
+        let (_, align_regions) = super::load_shared_font_image(Some(&align_dir)).unwrap();
+        let align_regions = align_regions.unwrap();
+        assert_eq!(align_regions[0].offset, 8);
+        assert_eq!(align_regions[1].offset, 0x1008);
+
+        // Exact PL_SHARED_MEMORY_SIZE boundary succeeds; 1 byte over fails closed.
+        let exact_dir = tmp.0.join("exact_fonts");
+        fs::create_dir_all(&exact_dir).unwrap();
+        let exact_payload = PL_SHARED_MEMORY_SIZE - 5 * 0x1000 - 8;
+        fs::write(
+            exact_dir.join("FontStandard.bfttf"),
+            vec![0x55_u8; exact_payload],
+        )
+        .unwrap();
+        assert!(super::load_shared_font_image(Some(&exact_dir)).is_ok());
+        fs::write(
+            exact_dir.join("FontStandard.bfttf"),
+            vec![0x55_u8; exact_payload + 1],
+        )
+        .unwrap();
+        assert!(super::load_shared_font_image(Some(&exact_dir)).is_err());
+
+        // Pre-read metadata guard rejects single files larger than PL_SHARED_MEMORY_SIZE before
+        // allocating host RAM, while an exact PL_SHARED_MEMORY_SIZE file passes the pre-read check
+        // and fails at total-image packing.
+        let huge_path = exact_dir.join("FontStandard.bfttf");
+        let huge_file = fs::File::create(&huge_path).unwrap();
+        huge_file.set_len(PL_SHARED_MEMORY_SIZE as u64).unwrap();
+        drop(huge_file);
+        let err_at_cap = super::load_shared_font_image(Some(&exact_dir)).unwrap_err();
+        assert!(err_at_cap.contains("exceed PL_SHARED_MEMORY_SIZE"));
+        let huge_file = fs::File::create(&huge_path).unwrap();
+        huge_file.set_len(PL_SHARED_MEMORY_SIZE as u64 + 1).unwrap();
+        drop(huge_file);
+        let err_over_cap = super::load_shared_font_image(Some(&exact_dir)).unwrap_err();
+        assert!(err_over_cap.contains("is larger than PL_SHARED_MEMORY_SIZE"));
+    }
+
+    #[test]
+    fn w23c_pl_shared_font_provisioning_synthetic_and_host_bfttf() {
+        use std::path::Path;
+        use std::rc::Rc;
+        use viberden_hos::runner::{GuestRunnerEnv as _, MappingPublisher as _};
+        use viberden_hos::services::pl::{
+            PL_BFTTF_MAGIC, PL_LOAD_STATE_LOADED, PL_SHARED_MEMORY_SIZE,
+        };
+
+        let tmp = RunTempDir::new("w23c_pl_fonts");
+        let host_font_dir = tmp.0.join("host_fonts");
+        fs::create_dir_all(&host_font_dir).unwrap();
+        fs::write(
+            host_font_dir.join("FontStandard.bfttf"),
+            b"HOSTFONT_W23C!!!",
+        )
+        .unwrap();
+
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xC2; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        let verify_pl_boot = |font_dir: Option<&Path>,
+                              expected_size: u32,
+                              expected_payload: &[u8]| {
+            run_with_single_host(TEST_DRAM_BYTES, |host| {
+                let mut publisher = HostMappingPublisher::new(host.as_ref());
+                let mut booted = super::boot_nro_guest_with_resources(
+                    &nro_bytes,
+                    Platform::Switch1,
+                    DramLayout::Gb4,
+                    TEST_DRAM_BYTES,
+                    None,
+                    Box::new(MemorySdFs::new()),
+                    &mut publisher,
+                    super::BootHostResources {
+                        save_dir: None,
+                        shared_font_dir: font_dir,
+                    },
+                )?;
+                let pl_sess = open_service_via_sm_on_host(host, &mut booted, "pl:u");
+                let f1 = build_cmif_frame(false, &[], &[], 1, &0_u32.to_le_bytes());
+                let (rc1, _, _, raw1) = send_cmif_frame_on_host(host, &mut booted, pl_sess, &f1);
+                assert_eq!(rc1, 0);
+                assert_eq!(
+                    u32::from_le_bytes(raw1[0..4].try_into().unwrap()),
+                    PL_LOAD_STATE_LOADED
+                );
+                let f2 = build_cmif_frame(false, &[], &[], 2, &0_u32.to_le_bytes());
+                let (_, _, _, raw2) = send_cmif_frame_on_host(host, &mut booted, pl_sess, &f2);
+                assert_eq!(
+                    u32::from_le_bytes(raw2[0..4].try_into().unwrap()),
+                    expected_size
+                );
+                let f3 = build_cmif_frame(false, &[], &[], 3, &0_u32.to_le_bytes());
+                let (_, _, _, raw3) = send_cmif_frame_on_host(host, &mut booted, pl_sess, &f3);
+                let off = u32::from_le_bytes(raw3[0..4].try_into().unwrap());
+                assert_eq!(off, 8);
+                let f4 = build_cmif_frame(false, &[], &[], 4, &[]);
+                let (rc4, copies, _, _) = send_cmif_frame_on_host(host, &mut booted, pl_sess, &f4);
+                assert_eq!(rc4, 0);
+                let map_va = booted.kernel.page_table().kernel_map_region().start.get() + 0x10_0000;
+                let map_resp = booted.kernel.dispatch_svc(
+                    booted.main_thread,
+                    viberden_hos::svc::SvcRequest::MapSharedMemory {
+                        handle: copies[0],
+                        addr: GuestVAddr::new(map_va),
+                        size: ByteLen::new(PL_SHARED_MEMORY_SIZE as u64),
+                        permission: MemoryPermission::READ,
+                    },
+                    None,
+                );
+                assert!(map_resp.result.is_success());
+                if let Some(batch) = map_resp.mapping_batch {
+                    publisher.publish_batch(&batch).unwrap();
+                }
+                let mut env =
+                    super::HostRunnerEnv::new(host, 19_200_000, Rc::new(RefCell::new(None)))
+                        .unwrap();
+                let mut header = [0_u8; 8];
+                env.hle_memory()
+                    .read_bytes(GuestVAddr::new(map_va), &mut header)
+                    .unwrap();
+                assert_eq!(&header[0..4], &PL_BFTTF_MAGIC);
+                assert_eq!(&header[4..8], &expected_size.to_be_bytes());
+                let mut payload = vec![0_u8; expected_payload.len()];
+                env.hle_memory()
+                    .read_bytes(GuestVAddr::new(map_va + u64::from(off)), &mut payload)
+                    .unwrap();
+                assert_eq!(payload.as_slice(), expected_payload);
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        verify_pl_boot(None, 0x0FF8, &[0_u8; 16]);
+        verify_pl_boot(Some(&host_font_dir), 16, b"HOSTFONT_W23C!!!");
+
+        let nro_path = tmp.0.join("pl_test.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+        let out_syn = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path.clone()),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(out_syn.text.contains("pl_shared_font=synthetic"));
+
+        let out_host = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    shared_font_dir: Some(host_font_dir),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(out_host.text.contains("pl_shared_font=host"));
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn w23c_verify_base_honors_save_dir_and_shared_font_dir() {
+        let tmp = RunTempDir::new("w23c_verify_base_res");
+        let host_font_dir = tmp.0.join("host_fonts");
+        fs::create_dir_all(&host_font_dir).unwrap();
+        fs::write(
+            host_font_dir.join("FontStandard.bfttf"),
+            b"HOSTFONT_W23C!!!",
+        )
+        .unwrap();
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xC3; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let nro_path = tmp.0.join("verify_base_res.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+
+        let save_dir = tmp.0.join("verify_base_saves");
+        let out_verify = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path.clone()),
+                cpu: Some(CpuBackend::VerifyBase),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    save_dir: Some(save_dir.clone()),
+                    shared_font_dir: Some(host_font_dir),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(out_verify.text.contains("pl_shared_font=host"));
+        assert!(
+            save_dir.is_dir(),
+            "verify-base must initialize --save-dir host root"
+        );
+
+        // Invalid `--shared-font-dir` must fail closed under `--cpu verify-base`.
+        let bad_verify = run_nro(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                cpu: Some(CpuBackend::VerifyBase),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    shared_font_dir: Some(tmp.0.join("nonexistent_font_dir")),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        );
+        assert!(bad_verify.is_err());
     }
 }

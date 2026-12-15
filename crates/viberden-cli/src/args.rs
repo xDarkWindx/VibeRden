@@ -116,6 +116,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) gamepad_layout: GamepadLayout,
     pub(crate) frame_tcp: Option<SocketAddr>,
     pub(crate) record_trace: Option<RecordArgs>,
+    pub(crate) save_dir: Option<PathBuf>,
+    pub(crate) shared_font_dir: Option<PathBuf>,
 }
 
 impl RunLogArgs {
@@ -178,7 +180,8 @@ pub(crate) struct ReplayArgs {
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
-     [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--argv <str>] \\\n    \
+     [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
+     [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
@@ -354,6 +357,16 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             }
             "--cpu" => set_once(&mut cpu, parse_cpu_backend(next_arg(&mut it, arg)?)?, arg)?,
             "--sd-dir" => set_once(&mut sd_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            "--save-dir" => set_once(
+                &mut log.save_dir,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--shared-font-dir" => set_once(
+                &mut log.shared_font_dir,
+                parse_path(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
             "--argv" => set_once(&mut argv, parse_argv(next_arg(&mut it, arg)?)?, arg)?,
             "--max-steps" => set_once(
                 &mut max_steps,
@@ -1321,6 +1334,19 @@ mod tests {
             &["run", "a.nro", "--unknown"],
             &["run", "a.nro", "--cpu", "interp", "--cpu", "dynarmic"],
             &["run", "a.nro", "--sd-dir", "a", "--sd-dir", "b"],
+            &["run", "a.nro", "--save-dir", ""],
+            &["run", "a.nro", "--save-dir", "--json"],
+            &["run", "a.nro", "--save-dir", "a", "--save-dir", "b"],
+            &["run", "a.nro", "--shared-font-dir", ""],
+            &["run", "a.nro", "--shared-font-dir", "--json"],
+            &[
+                "run",
+                "a.nro",
+                "--shared-font-dir",
+                "a",
+                "--shared-font-dir",
+                "b",
+            ],
             &["run", "a.nro", "--argv", "a", "--argv", "b"],
             &["run", "a.nro", "--max-steps", "1", "--max-steps", "2"],
             &[

@@ -27,8 +27,8 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hw_spec::maxwell::{
     DepthCompareFunc, MaxwellRtFormat, MaxwellZetaFormat, MsaaMode, RenderTargetNumericClass,
-    SwizzleSource, TextureFilter, TextureHandle, TextureMipmapFilter, TextureType, TicDescriptor,
-    TicHeaderVersion, TscDescriptor, WrapMode,
+    SamplerReduction, SwizzleSource, TextureFilter, TextureHandle, TextureMipmapFilter,
+    TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor, WrapMode,
 };
 use viberden_policy::PolicySet;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
@@ -45,7 +45,7 @@ use crate::maxwell_3d::{
     Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
     Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_bc_vk_format,
     map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
-    translate_config_for_rts,
+    translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -772,15 +772,18 @@ fn map_tsc_mipmap_mode(filter: TextureMipmapFilter) -> Maxwell3dMipmapMode {
     }
 }
 
-fn map_tsc_wrap(mode: WrapMode) -> Maxwell3dAddressMode {
+fn map_tsc_wrap(mode: WrapMode) -> Result<Maxwell3dAddressMode, GpuExecError> {
     match mode {
-        WrapMode::Wrap => Maxwell3dAddressMode::Repeat,
-        WrapMode::Mirror => Maxwell3dAddressMode::MirroredRepeat,
-        WrapMode::ClampToEdge | WrapMode::Clamp => Maxwell3dAddressMode::ClampToEdge,
-        WrapMode::Border => Maxwell3dAddressMode::ClampToBorder,
-        WrapMode::MirrorOnceClampToEdge
-        | WrapMode::MirrorOnceBorder
-        | WrapMode::MirrorOnceClampOgl => Maxwell3dAddressMode::MirrorClampToEdge,
+        WrapMode::Wrap => Ok(Maxwell3dAddressMode::Repeat),
+        WrapMode::Mirror => Ok(Maxwell3dAddressMode::MirroredRepeat),
+        WrapMode::ClampToEdge | WrapMode::Clamp => Ok(Maxwell3dAddressMode::ClampToEdge),
+        WrapMode::Border => Ok(Maxwell3dAddressMode::ClampToBorder),
+        WrapMode::MirrorOnceClampToEdge | WrapMode::MirrorOnceClampOgl => {
+            Ok(Maxwell3dAddressMode::MirrorClampToEdge)
+        }
+        WrapMode::MirrorOnceBorder => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tsc_mirror_once_border_unsupported",
+        }),
     }
 }
 
@@ -823,22 +826,29 @@ fn map_tsc_border_color(
     }
 }
 
+/// Matches NVIDIA `g80_max_anisotropy` (`rnndb g80_defs.xml`, Mesa `nv50_state.c`).
 fn map_tsc_max_anisotropy(raw: u8) -> f32 {
     match raw {
         0 => 1.0,
         1 => 2.0,
         2 => 4.0,
-        3 => 8.0,
-        4 => 10.0,
-        5 => 12.0,
+        3 => 6.0,
+        4 => 8.0,
+        5 => 10.0,
+        6 => 12.0,
         _ => 16.0,
     }
 }
 
 fn build_sampler_from_tsc(tsc: &TscDescriptor) -> Result<Maxwell3dSamplerConfig, GpuExecError> {
-    let address_u = map_tsc_wrap(tsc.wrap[0]);
-    let address_v = map_tsc_wrap(tsc.wrap[1]);
-    let address_w = map_tsc_wrap(tsc.wrap[2]);
+    if tsc.reduction != SamplerReduction::WeightedAverage {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tsc_sampler_reduction_unsupported",
+        });
+    }
+    let address_u = map_tsc_wrap(tsc.wrap[0])?;
+    let address_v = map_tsc_wrap(tsc.wrap[1])?;
+    let address_w = map_tsc_wrap(tsc.wrap[2])?;
     let uses_border = matches!(address_u, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_v, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_w, Maxwell3dAddressMode::ClampToBorder);
@@ -1300,7 +1310,19 @@ fn read_tic_texture_data(
     } else {
         (tic.height >> min_mip).max(1)
     };
+    let is_bc = is_bc_vk_format(vk_format);
     let view_d = if is_3d { (depth >> min_mip).max(1) } else { 1 };
+    validate_texture_view_geometry(
+        target,
+        is_bc,
+        view_w,
+        view_h,
+        view_d,
+        array_layers,
+        mip_levels,
+        None,
+    )
+    .map_err(GpuExecError::InvalidSurface)?;
 
     let (pixels, mip_regions) = match tic.header_version {
         TicHeaderVersion::Pitch => {
@@ -16041,12 +16063,12 @@ mod tests {
     fn w22c_tsc_full_sampler_and_custom_border_fail_closed() {
         use viberden_hw_spec::maxwell::{DepthCompareFunc, TscDescriptor};
 
-        // Full TSC: address_u=Border(3), address_v=MirrorOnceClampToEdge(6), address_w=Wrap(0),
-        // compare_enable=1, compare_op=Less(1), max_aniso=3 (8x), mag=Linear(2), min=Linear(2),
+        // Full TSC: address_u=Border(3), address_v=MirrorOnceClampToEdge(5), address_w=Wrap(0),
+        // compare_enable=1, compare_op=Less(1), max_aniso=3 (6x), mag=Linear(2), min=Linear(2),
         // mipmap=Linear(3), mip_lod_bias=1.5 (+384 in S4.8), min_lod=1.0 (256 in U4.8), max_lod=4.0 (1024),
         // border_color = opaque white [1.0, 1.0, 1.0, 1.0].
         let mut w = [0u32; 8];
-        w[0] = 3 | (6 << 3) | (1 << 9) | (1 << 10) | (3 << 20);
+        w[0] = 3 | (5 << 3) | (1 << 9) | (1 << 10) | (3 << 20);
         w[1] = 2 | (2 << 4) | (3 << 6) | (384 << 12);
         w[2] = 256 | (1024 << 12);
         w[4] = 1.0_f32.to_bits();
@@ -16066,7 +16088,7 @@ mod tests {
             cfg.compare_op,
             Some(crate::maxwell_3d_state::CompareOp::Less)
         );
-        assert_eq!(cfg.max_anisotropy_bits, 8.0_f32.to_bits());
+        assert_eq!(cfg.max_anisotropy_bits, 6.0_f32.to_bits());
         assert_eq!(cfg.mip_lod_bias_bits, 1.5_f32.to_bits());
         assert_eq!(cfg.min_lod_bits, 1.0_f32.to_bits());
         assert_eq!(cfg.max_lod_bits, 4.0_f32.to_bits());
@@ -16145,10 +16167,11 @@ mod tests {
             (0u8, 1.0_f32),
             (1, 2.0),
             (2, 4.0),
-            (3, 8.0),
-            (4, 10.0),
-            (5, 12.0),
-            (6, 16.0),
+            (3, 6.0),
+            (4, 8.0),
+            (5, 10.0),
+            (6, 12.0),
+            (7, 16.0),
         ] {
             assert_eq!(super::map_tsc_max_anisotropy(raw).to_bits(), exp.to_bits());
         }
@@ -16162,6 +16185,85 @@ mod tests {
         w_bw[4] = 0;
         let cfg_bw = super::build_sampler_from_tsc(&TscDescriptor::decode(w_bw).unwrap()).unwrap();
         assert_eq!(cfg_bw.max_lod_bits, 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn w22c_delta1_b1_b2_tsc_reduction_mirror_once_border_and_tic_geometry() {
+        use viberden_hw_spec::maxwell::{TicDescriptor, TscDescriptor};
+
+        // [B1] Varying ONLY w1[11:10] (SamplerReduction): 0=WeightedAverage passes; 1=Min & 2=Max fail closed.
+        let mut base = [0u32; 8];
+        base[1] = 1 | (1 << 4) | (1 << 6); // mag=Nearest, min=Nearest, mipmap=None, reduction=WeightedAverage(0)
+        assert!(super::build_sampler_from_tsc(&TscDescriptor::decode(base).unwrap()).is_ok());
+        for red_raw in [1u32, 2u32] {
+            let mut w = base;
+            w[1] |= red_raw << 10;
+            assert_eq!(
+                super::build_sampler_from_tsc(&TscDescriptor::decode(w).unwrap()).unwrap_err(),
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_tsc_sampler_reduction_unsupported"
+                }
+            );
+        }
+
+        // [B1] WrapMode::MirrorOnceBorder (raw = 6) fails closed on U, V, and W independently;
+        // MirrorOnceClampToEdge (5) and MirrorOnceClampOgl (7) succeed.
+        for shift in [0u32, 3, 6] {
+            let mut w_bad = base;
+            w_bad[0] = 6u32 << shift;
+            assert_eq!(
+                super::build_sampler_from_tsc(&TscDescriptor::decode(w_bad).unwrap()).unwrap_err(),
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_tsc_mirror_once_border_unsupported"
+                }
+            );
+            for ok_mode in [5u32, 7] {
+                let mut w_ok = base;
+                w_ok[0] = ok_mode << shift;
+                assert!(
+                    super::build_sampler_from_tsc(&TscDescriptor::decode(w_ok).unwrap()).is_ok()
+                );
+            }
+        }
+
+        // [B2] Pre-read TIC geometry validation fails closed BEFORE reading guest bytes
+        // (empty unmapped SparseBus -> InvalidSurface, NOT UnmappedGpuVa!).
+        let mut empty_bus = SparseBus::default();
+        let tex_va = 0x5_0000u64;
+        // 1) Non-square 4x2 cubemap -> maxwell3d_tex_cube_invalid_geometry
+        let bad_cube = make_tic_a8b8g8r8(tex_va, 4, 2, true, 0, 3);
+        assert_eq!(
+            super::read_tic_texture_data(&TicDescriptor::decode(bad_cube).unwrap(), &mut empty_bus)
+                .err(),
+            Some(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_cube_invalid_geometry"
+            ))
+        );
+        // 2) 1x1 texture with mip_levels == 2 -> maxwell3d_tex_mip_levels_exceed_extent
+        let mut bad_mips = make_tic_a8b8g8r8(tex_va, 1, 1, true, 0, 1);
+        bad_mips[3] |= 1 << 28; // max_mip_level = 1
+        bad_mips[7] = 1 << 4; // res_max_mip_level = 1
+        assert_eq!(
+            super::read_tic_texture_data(&TicDescriptor::decode(bad_mips).unwrap(), &mut empty_bus)
+                .err(),
+            Some(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_mip_levels_exceed_extent"
+            ))
+        );
+        // 3) BC1 (DXT1) on 1D texture fails closed pre-read (#280).
+        let mut bc_1d = [0u32; 8];
+        bc_1d[0] = 0x24 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16); // Dxt1 Unorm
+        bc_1d[1] = u32::try_from(tex_va).unwrap();
+        bc_1d[2] = 3 << 21; // BlockLinear
+        bc_1d[4] = 4 - 1; // width=4, OneD (0) at bits 26:23
+        bc_1d[5] = 1 << 31; // height=1, normalized_coords=true
+        assert_eq!(
+            super::read_tic_texture_data(&TicDescriptor::decode(bc_1d).unwrap(), &mut empty_bus)
+                .err(),
+            Some(GpuExecError::InvalidSurface(
+                "maxwell3d_tex_bc_on_1d_unsupported"
+            ))
+        );
     }
 
     #[test]

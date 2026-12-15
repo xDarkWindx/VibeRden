@@ -268,7 +268,11 @@ pub struct Maxwell3dDeviceLimits {
     pub max_uniform_buffer_range: u32,
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
+    pub max_image_dimension_1d: u32,
     pub max_image_dimension_2d: u32,
+    pub max_image_dimension_3d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
     pub max_per_stage_descriptor_samplers: u32,
     pub max_per_stage_descriptor_sampled_images: u32,
     pub max_viewport_dimensions: [u32; 2],
@@ -387,7 +391,11 @@ impl Maxwell3dDeviceLimits {
             max_uniform_buffer_range: limits.max_uniform_buffer_range,
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,
+            max_image_dimension_1d: limits.max_image_dimension1_d,
             max_image_dimension_2d: limits.max_image_dimension2_d,
+            max_image_dimension_3d: limits.max_image_dimension3_d,
+            max_image_dimension_cube: limits.max_image_dimension_cube,
+            max_image_array_layers: limits.max_image_array_layers,
             max_per_stage_descriptor_samplers: limits.max_per_stage_descriptor_samplers,
             max_per_stage_descriptor_sampled_images: limits.max_per_stage_descriptor_sampled_images,
             max_viewport_dimensions: limits.max_viewport_dimensions,
@@ -2963,6 +2971,86 @@ pub struct Maxwell3dVkSession {
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
+/// Validates texture view geometry invariants (positive extents, square cubemap with 6N layers,
+/// `VUID-VkImageCreateInfo-mipLevels-00958`, per-target extent invariants, and optional device limits).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure shared validator for TIC/Vulkan texture view geometry, BC 1D guard, and device image limits"
+)]
+pub(crate) fn validate_texture_view_geometry(
+    target: viberden_shader::TexTarget,
+    is_bc: bool,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_layers: u32,
+    mip_levels: u32,
+    limits: Option<&Maxwell3dDeviceLimits>,
+) -> Result<(), &'static str> {
+    if width == 0 || height == 0 || depth == 0 || array_layers == 0 || mip_levels == 0 {
+        return Err("maxwell3d_tex_zero_extent");
+    }
+    let max_dim = width.max(height).max(depth);
+    let max_mips = 32u32.saturating_sub(max_dim.leading_zeros());
+    if mip_levels > max_mips {
+        return Err("maxwell3d_tex_mip_levels_exceed_extent");
+    }
+    match target {
+        viberden_shader::TexTarget::Color1D | viberden_shader::TexTarget::ColorArray1D => {
+            if is_bc {
+                return Err("maxwell3d_tex_bc_on_1d_unsupported");
+            }
+            if height != 1 || depth != 1 {
+                return Err("maxwell3d_tex_1d_invalid_extent");
+            }
+        }
+        viberden_shader::TexTarget::Color2D
+        | viberden_shader::TexTarget::ColorArray2D
+        | viberden_shader::TexTarget::Color2DMs => {
+            if depth != 1 {
+                return Err("maxwell3d_tex_2d_invalid_depth");
+            }
+        }
+        viberden_shader::TexTarget::ColorCube | viberden_shader::TexTarget::ColorArrayCube => {
+            if width != height || depth != 1 || !array_layers.is_multiple_of(6) {
+                return Err("maxwell3d_tex_cube_invalid_geometry");
+            }
+        }
+        viberden_shader::TexTarget::Color3D => {
+            if array_layers != 1 {
+                return Err("maxwell3d_tex_3d_invalid_layers");
+            }
+        }
+    }
+    if let Some(lim) = limits {
+        if array_layers > lim.max_image_array_layers {
+            return Err("maxwell3d_tex_layers_exceed_limit");
+        }
+        let dim_ok = match target {
+            viberden_shader::TexTarget::Color1D | viberden_shader::TexTarget::ColorArray1D => {
+                width <= lim.max_image_dimension_1d
+            }
+            viberden_shader::TexTarget::Color2D
+            | viberden_shader::TexTarget::ColorArray2D
+            | viberden_shader::TexTarget::Color2DMs => {
+                width <= lim.max_image_dimension_2d && height <= lim.max_image_dimension_2d
+            }
+            viberden_shader::TexTarget::ColorCube | viberden_shader::TexTarget::ColorArrayCube => {
+                width <= lim.max_image_dimension_cube
+            }
+            viberden_shader::TexTarget::Color3D => {
+                width <= lim.max_image_dimension_3d
+                    && height <= lim.max_image_dimension_3d
+                    && depth <= lim.max_image_dimension_3d
+            }
+        };
+        if !dim_ok {
+            return Err("maxwell3d_tex_extent_exceeds_limit");
+        }
+    }
+    Ok(())
+}
+
 impl Maxwell3dVkSession {
     /// Creates a new Maxwell 3D Vulkan session owning `context` and offscreen color + D32 depth targets.
     pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
@@ -3348,16 +3436,22 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
             || slot >= MAX_TEXTURE_2D_SLOTS
-            || upload.width == 0
-            || upload.height == 0
-            || upload.depth == 0
-            || upload.array_layers == 0
-            || upload.mip_levels == 0
             || upload.data.is_empty()
             || upload.mip_regions.is_empty()
         {
             return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
         }
+        validate_texture_view_geometry(
+            upload.target,
+            upload.is_bc,
+            upload.width,
+            upload.height,
+            upload.depth,
+            upload.array_layers,
+            upload.mip_levels,
+            Some(limits),
+        )
+        .map_err(E::RecorderStateViolation)?;
         if upload.target == viberden_shader::TexTarget::Color2DMs {
             return Err(E::UnsupportedDeviceFeature("multisample_texture_upload"));
         }
@@ -5981,7 +6075,11 @@ mod tests {
             max_uniform_buffer_range: 65_536,
             max_framebuffer_width: 4096,
             max_framebuffer_height: 4096,
+            max_image_dimension_1d: 4096,
             max_image_dimension_2d: 4096,
+            max_image_dimension_3d: 256,
+            max_image_dimension_cube: 4096,
+            max_image_array_layers: 256,
             max_per_stage_descriptor_samplers: 16,
             max_per_stage_descriptor_sampled_images: 16,
             max_color_attachments: 8,
@@ -10738,7 +10836,14 @@ mod tests {
     #[test]
     fn w22c_validate_texture_upload_preconditions_and_caps() {
         let mut lim = Maxwell3dDeviceLimits::from_vk_limits(
-            &vk::PhysicalDeviceLimits::default(),
+            &vk::PhysicalDeviceLimits {
+                max_image_dimension1_d: 4096,
+                max_image_dimension2_d: 4096,
+                max_image_dimension3_d: 256,
+                max_image_dimension_cube: 4096,
+                max_image_array_layers: 256,
+                ..vk::PhysicalDeviceLimits::default()
+            },
             true,
             true,
             true,
@@ -10819,6 +10924,7 @@ mod tests {
         assert!(val(ShaderStage::Fragment, 0, &bc_up, &lim).is_ok());
         let cube_arr = Maxwell3dTextureUpload {
             target: viberden_shader::TexTarget::ColorArrayCube,
+            array_layers: 6,
             mip_regions: base_up.mip_regions.clone(),
             ..base_up
         };
@@ -10927,6 +11033,116 @@ mod tests {
         assert_eq!(base_key.fs_cache_key, vs_unnorm_key.fs_cache_key);
         assert_ne!(base_key.fs_cache_key, fs_unnorm_key.fs_cache_key);
         assert_eq!(base_key.vs_cache_key, fs_unnorm_key.vs_cache_key);
+    }
+
+    #[test]
+    fn w22c_delta1_b2_validate_texture_view_geometry_positive_and_limits() {
+        use viberden_shader::TexTarget as T;
+
+        let vk_lim = vk::PhysicalDeviceLimits {
+            max_image_dimension1_d: 4096,
+            max_image_dimension2_d: 4096,
+            max_image_dimension3_d: 256,
+            max_image_dimension_cube: 4096,
+            max_image_array_layers: 256,
+            ..vk::PhysicalDeviceLimits::default()
+        };
+        let lim = Maxwell3dDeviceLimits::from_vk_limits(
+            &vk_lim,
+            true,
+            true,
+            true,
+            super::DepthFormatSupport {
+                d24_unorm_s8: true,
+                d32_sfloat_s8: true,
+            },
+            Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
+        );
+        assert_eq!(
+            (
+                lim.max_image_dimension_1d,
+                lim.max_image_dimension_2d,
+                lim.max_image_dimension_3d,
+                lim.max_image_dimension_cube,
+                lim.max_image_array_layers
+            ),
+            (4096, 4096, 256, 4096, 256)
+        );
+        let ok = |t, bc, dims: [u32; 5]| {
+            super::validate_texture_view_geometry(
+                t,
+                bc,
+                dims[0],
+                dims[1],
+                dims[2],
+                dims[3],
+                dims[4],
+                Some(&lim),
+            )
+        };
+        assert_eq!(ok(T::Color1D, false, [4096, 1, 1, 1, 13]), Ok(()));
+        assert_eq!(ok(T::ColorArray1D, false, [1, 1, 1, 256, 1]), Ok(()));
+        assert_eq!(ok(T::Color2D, true, [1, 1, 1, 1, 1]), Ok(()));
+        assert_eq!(ok(T::Color2D, false, [2, 2, 1, 1, 2]), Ok(()));
+        assert_eq!(ok(T::ColorArray2D, false, [4096, 4096, 1, 256, 13]), Ok(()));
+        assert_eq!(ok(T::ColorCube, true, [4, 4, 1, 6, 3]), Ok(()));
+        assert_eq!(
+            ok(T::ColorArrayCube, false, [4096, 4096, 1, 12, 13]),
+            Ok(())
+        );
+        assert_eq!(ok(T::Color3D, false, [4, 4, 4, 1, 3]), Ok(()));
+        assert_eq!(ok(T::Color3D, false, [256, 256, 256, 1, 9]), Ok(()));
+        let lim_err = Err("maxwell3d_tex_extent_exceeds_limit");
+        assert_eq!(ok(T::Color1D, false, [4097, 1, 1, 1, 1]), lim_err);
+        assert_eq!(ok(T::Color2D, false, [4097, 1, 1, 1, 1]), lim_err);
+        assert_eq!(ok(T::Color2D, false, [1, 4097, 1, 1, 1]), lim_err);
+        assert_eq!(ok(T::ColorCube, false, [4097, 4097, 1, 6, 1]), lim_err);
+        assert_eq!(ok(T::Color3D, false, [257, 1, 1, 1, 1]), lim_err);
+        assert_eq!(ok(T::Color3D, false, [1, 257, 1, 1, 1]), lim_err);
+        assert_eq!(ok(T::Color3D, false, [1, 1, 257, 1, 1]), lim_err);
+        assert_eq!(
+            ok(T::ColorArray2D, false, [4, 4, 1, 257, 1]),
+            Err("maxwell3d_tex_layers_exceed_limit")
+        );
+    }
+
+    #[test]
+    fn w22c_delta1_b2_validate_texture_view_geometry_invariants() {
+        use viberden_shader::TexTarget as T;
+
+        let chk = |t, bc, dims: [u32; 5]| {
+            super::validate_texture_view_geometry(
+                t, bc, dims[0], dims[1], dims[2], dims[3], dims[4], None,
+            )
+        };
+        let bc1d = Err("maxwell3d_tex_bc_on_1d_unsupported");
+        assert_eq!(chk(T::Color1D, true, [4, 1, 1, 1, 1]), bc1d);
+        assert_eq!(chk(T::ColorArray1D, true, [4, 1, 1, 2, 1]), bc1d);
+        let zero = Err("maxwell3d_tex_zero_extent");
+        assert_eq!(chk(T::Color2D, false, [0, 1, 1, 1, 1]), zero);
+        assert_eq!(chk(T::Color2D, false, [1, 0, 1, 1, 1]), zero);
+        assert_eq!(chk(T::Color2D, false, [1, 1, 0, 1, 1]), zero);
+        assert_eq!(chk(T::Color2D, false, [1, 1, 1, 0, 1]), zero);
+        assert_eq!(chk(T::Color2D, false, [1, 1, 1, 1, 0]), zero);
+        let mips = Err("maxwell3d_tex_mip_levels_exceed_extent");
+        assert_eq!(chk(T::Color2D, false, [1, 1, 1, 1, 2]), mips);
+        assert_eq!(chk(T::Color3D, false, [4, 4, 4, 1, 4]), mips);
+        let d1 = Err("maxwell3d_tex_1d_invalid_extent");
+        assert_eq!(chk(T::Color1D, false, [4, 2, 1, 1, 1]), d1);
+        assert_eq!(chk(T::Color1D, false, [4, 1, 2, 1, 1]), d1);
+        assert_eq!(
+            chk(T::Color2D, false, [4, 4, 2, 1, 1]),
+            Err("maxwell3d_tex_2d_invalid_depth")
+        );
+        let cube = Err("maxwell3d_tex_cube_invalid_geometry");
+        assert_eq!(chk(T::ColorCube, false, [4, 2, 1, 6, 1]), cube);
+        assert_eq!(chk(T::ColorCube, false, [4, 4, 2, 6, 1]), cube);
+        assert_eq!(chk(T::ColorCube, false, [4, 4, 1, 5, 1]), cube);
+        assert_eq!(chk(T::ColorArrayCube, false, [4, 4, 1, 7, 1]), cube);
+        assert_eq!(
+            chk(T::Color3D, false, [4, 4, 4, 2, 1]),
+            Err("maxwell3d_tex_3d_invalid_layers")
+        );
     }
 
     #[test]

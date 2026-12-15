@@ -11,12 +11,20 @@
 //! - Unified benchmark-validity calculation across build cleanliness, policies, guest health,
 //!   and intrusive tools.
 
+pub mod display;
 pub mod health;
 pub mod lifecycle;
 pub mod runtime;
 pub mod source;
 pub mod surface;
 
+pub use display::{
+    AspectRatioMode, DEFAULT_FSR_SHARPNESS_PERCENT, DisplayConfig, DisplayConfigError, DockedMode,
+    FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_LOCALE_TEXT_BYTES, MAX_SPEED_PERCENT,
+    MIN_SPEED_PERCENT, PresentAaMode, PresentAaSpec, PresentPassChain, PresentPassStep,
+    PresentRect, SpeedLimiterConfig, SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
+    plan_present_chain,
+};
 pub use health::{
     FrameLedger, FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
     benchmark_invalidation_reasons, is_benchmark_valid,

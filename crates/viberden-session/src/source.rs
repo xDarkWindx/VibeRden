@@ -169,7 +169,7 @@ fn is_valid_storage_root(root: &str) -> bool {
         && !root.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-/// Logical host storage roots passed as session parameters (cache, save, log — §15).
+/// Logical host storage roots passed as session parameters (cache, save, log + optional roots — §15).
 ///
 /// Desktop hosts pass directory paths; Android/scoped-storage hosts pass opaque document URIs or
 /// logical roots handled by their [`HostFs`] implementation.
@@ -181,17 +181,103 @@ pub struct SessionStorageRoots {
     pub save_root: String,
     /// Session log output root.
     pub log_root: String,
+    /// Optional NAND storage root.
+    pub nand: Option<String>,
+    /// Optional SD card storage root.
+    pub sd_card: Option<String>,
+    /// Optional layered-FS mod load root.
+    pub mod_load: Option<String>,
+    /// Optional content/asset dump root.
+    pub dump: Option<String>,
 }
 
 impl SessionStorageRoots {
+    /// Constructs [`SessionStorageRoots`] from required `cache`, `save`, and `log` roots.
+    #[must_use]
+    pub fn new(
+        cache_root: impl Into<String>,
+        save_root: impl Into<String>,
+        log_root: impl Into<String>,
+    ) -> Self {
+        Self {
+            cache_root: cache_root.into(),
+            save_root: save_root.into(),
+            log_root: log_root.into(),
+            nand: None,
+            sd_card: None,
+            mod_load: None,
+            dump: None,
+        }
+    }
+
     /// Returns valid virtual storage roots suitable for in-memory fixtures and headless tests.
     #[must_use]
     pub fn default_virtual() -> Self {
-        Self {
-            cache_root: String::from("viberden://cache"),
-            save_root: String::from("viberden://save"),
-            log_root: String::from("viberden://log"),
+        Self::new("viberden://cache", "viberden://save", "viberden://log")
+    }
+
+    /// Sets the optional NAND storage root after validating it.
+    pub fn with_nand(mut self, root: impl Into<String>) -> Result<Self, HostFsError> {
+        let root = root.into();
+        if !is_valid_storage_root(&root) {
+            return Err(HostFsError::InvalidRoot("nand"));
         }
+        self.nand = Some(root);
+        Ok(self)
+    }
+
+    /// Sets the optional SD card storage root after validating it.
+    pub fn with_sd_card(mut self, root: impl Into<String>) -> Result<Self, HostFsError> {
+        let root = root.into();
+        if !is_valid_storage_root(&root) {
+            return Err(HostFsError::InvalidRoot("sd_card"));
+        }
+        self.sd_card = Some(root);
+        Ok(self)
+    }
+
+    /// Sets the optional mod load storage root after validating it.
+    pub fn with_mod_load(mut self, root: impl Into<String>) -> Result<Self, HostFsError> {
+        let root = root.into();
+        if !is_valid_storage_root(&root) {
+            return Err(HostFsError::InvalidRoot("mod_load"));
+        }
+        self.mod_load = Some(root);
+        Ok(self)
+    }
+
+    /// Sets the optional dump storage root after validating it.
+    pub fn with_dump(mut self, root: impl Into<String>) -> Result<Self, HostFsError> {
+        let root = root.into();
+        if !is_valid_storage_root(&root) {
+            return Err(HostFsError::InvalidRoot("dump"));
+        }
+        self.dump = Some(root);
+        Ok(self)
+    }
+
+    /// Returns the configured NAND storage root, if any.
+    #[must_use]
+    pub fn nand(&self) -> Option<&str> {
+        self.nand.as_deref()
+    }
+
+    /// Returns the configured SD card storage root, if any.
+    #[must_use]
+    pub fn sd_card(&self) -> Option<&str> {
+        self.sd_card.as_deref()
+    }
+
+    /// Returns the configured mod load storage root, if any.
+    #[must_use]
+    pub fn mod_load(&self) -> Option<&str> {
+        self.mod_load.as_deref()
+    }
+
+    /// Returns the configured dump storage root, if any.
+    #[must_use]
+    pub fn dump(&self) -> Option<&str> {
+        self.dump.as_deref()
     }
 
     /// Validates that every configured storage root is bounded, well-formed, and free of traversal segments.
@@ -204,6 +290,18 @@ impl SessionStorageRoots {
         }
         if !is_valid_storage_root(&self.log_root) {
             return Err(HostFsError::InvalidRoot("log_root"));
+        }
+        for (opt, name) in [
+            (&self.nand, "nand"),
+            (&self.sd_card, "sd_card"),
+            (&self.mod_load, "mod_load"),
+            (&self.dump, "dump"),
+        ] {
+            if let Some(root) = opt
+                && !is_valid_storage_root(root)
+            {
+                return Err(HostFsError::InvalidRoot(name));
+            }
         }
         Ok(())
     }
@@ -503,12 +601,93 @@ mod tests {
             (
                 SessionStorageRoots {
                     log_root: long_root,
-                    ..valid
+                    ..valid.clone()
                 },
                 "log_root",
             ),
         ] {
             assert_eq!(root.validate(), Err(HostFsError::InvalidRoot(name)));
+        }
+
+        // Optional roots: constructors, builders, getters, and fail-closed validation.
+    }
+
+    #[test]
+    fn session_storage_optional_roots_builders_getters_and_validation() {
+        let valid = SessionStorageRoots::default_virtual();
+        let constructed = SessionStorageRoots::new("/c", "/s", "/l");
+        assert_eq!(constructed.cache_root, "/c");
+        assert_eq!(constructed.save_root, "/s");
+        assert_eq!(constructed.log_root, "/l");
+        assert_eq!(constructed.nand(), None);
+        assert_eq!(constructed.sd_card(), None);
+        assert_eq!(constructed.mod_load(), None);
+        assert_eq!(constructed.dump(), None);
+
+        let full = valid
+            .clone()
+            .with_nand("viberden://nand")
+            .unwrap()
+            .with_sd_card("viberden://sd")
+            .unwrap()
+            .with_mod_load("viberden://mods")
+            .unwrap()
+            .with_dump("viberden://dump")
+            .unwrap();
+        assert_eq!(full.nand(), Some("viberden://nand"));
+        assert_eq!(full.sd_card(), Some("viberden://sd"));
+        assert_eq!(full.mod_load(), Some("viberden://mods"));
+        assert_eq!(full.dump(), Some("viberden://dump"));
+        assert_eq!(full.validate(), Ok(()));
+
+        assert_eq!(
+            valid.clone().with_nand(""),
+            Err(HostFsError::InvalidRoot("nand"))
+        );
+        assert_eq!(
+            valid.clone().with_sd_card(" /pad"),
+            Err(HostFsError::InvalidRoot("sd_card"))
+        );
+        assert_eq!(
+            valid.clone().with_mod_load("/a/../b"),
+            Err(HostFsError::InvalidRoot("mod_load"))
+        );
+        assert_eq!(
+            valid.clone().with_dump("/bad\0dump"),
+            Err(HostFsError::InvalidRoot("dump"))
+        );
+
+        for (bad_opt, name) in [
+            (
+                SessionStorageRoots {
+                    nand: Some(String::new()),
+                    ..valid.clone()
+                },
+                "nand",
+            ),
+            (
+                SessionStorageRoots {
+                    sd_card: Some(String::from("  ")),
+                    ..valid.clone()
+                },
+                "sd_card",
+            ),
+            (
+                SessionStorageRoots {
+                    mod_load: Some(String::from("../escape")),
+                    ..valid.clone()
+                },
+                "mod_load",
+            ),
+            (
+                SessionStorageRoots {
+                    dump: Some(String::from("/bad\ndump")),
+                    ..valid
+                },
+                "dump",
+            ),
+        ] {
+            assert_eq!(bad_opt.validate(), Err(HostFsError::InvalidRoot(name)));
         }
     }
 

@@ -435,18 +435,27 @@ struct PendingPresentSubmission {
     readback_buf: VkBufferEntry,
     src_img: ScratchImage,
     dst_img: ScratchImage,
+    #[cfg(any(test, feature = "test-hooks"))]
     test_wait_semaphore: Option<vk::Semaphore>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_signaller: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PendingPresentSubmission {
     fn destroy(self, ctx: &VkHeadlessContext) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(handle) = self.test_signaller {
+            // Happens-before: ensure `vkSignalSemaphore` returned before destroying `sem` or `dev`.
+            let _ = handle.join();
+        }
         if let Ok((h, dev)) = dev_handles(ctx) {
             // SAFETY: Caller verified fence reached `Completed` or `DeviceLost`.
             unsafe { dev.destroy_fence(self.fence, None) };
             // SAFETY: Caller verified fence reached `Completed` or `DeviceLost`.
             unsafe { dev.free_command_buffers(h.command_pool, &[self.cmd]) };
+            #[cfg(any(test, feature = "test-hooks"))]
             if let Some(sem) = self.test_wait_semaphore {
-                // SAFETY: Fence for the submit waiting on `sem` has completed.
+                // SAFETY: Signaller joined above and fence for the submit waiting on `sem` completed.
                 unsafe { dev.destroy_semaphore(sem, None) };
             }
             self.src_img.destroy(dev);
@@ -1204,7 +1213,10 @@ impl PresentPassExecutor {
                     readback_buf,
                     src_img,
                     dst_img,
+                    #[cfg(any(test, feature = "test-hooks"))]
                     test_wait_semaphore: None,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    test_signaller: None,
                 });
             return Err(wait_res
                 .err()
@@ -1221,7 +1233,10 @@ impl PresentPassExecutor {
             readback_buf,
             src_img,
             dst_img,
+            #[cfg(any(test, feature = "test-hooks"))]
             test_wait_semaphore: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_signaller: None,
         }
         .destroy(ctx);
         read_res
@@ -1436,11 +1451,11 @@ impl PresentPassExecutor {
         Ok(())
     }
 
-    fn inject_pending_submission_inner(
-        &mut self,
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn build_pending_submission_for_test(
         ctx: &VkHeadlessContext,
         test_wait_semaphore: Option<vk::Semaphore>,
-    ) -> Res<vk::Fence> {
+    ) -> Res<PendingPresentSubmission> {
         let (h, dev) = dev_handles(ctx)?;
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
@@ -1451,35 +1466,68 @@ impl PresentPassExecutor {
             host_flags,
             false,
         )?;
-        let readback_buf = VkBufferEntry::create(
+        let readback_buf = match VkBufferEntry::create(
             ctx,
             4,
             vk::BufferUsageFlags::TRANSFER_DST,
             host_flags,
             false,
-        )?;
-        let src_img = ScratchImage::create(
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                upload_buf.destroy(ctx);
+                return Err(err);
+            }
+        };
+        let src_img = match ScratchImage::create(
             ctx,
             1,
             1,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        let dst_img = ScratchImage::create(
+        ) {
+            Ok(img) => img,
+            Err(err) => {
+                upload_buf.destroy(ctx);
+                readback_buf.destroy(ctx);
+                return Err(err);
+            }
+        };
+        let dst_img = match ScratchImage::create(
             ctx,
             1,
             1,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::TRANSFER_SRC,
-        )?;
+        ) {
+            Ok(img) => img,
+            Err(err) => {
+                src_img.destroy(dev);
+                upload_buf.destroy(ctx);
+                readback_buf.destroy(ctx);
+                return Err(err);
+            }
+        };
         let cmd_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(h.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: `dev` and `h.command_pool` are live.
-        let cmds = unsafe { dev.allocate_command_buffers(&cmd_info) }
-            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
+        let cmds = match unsafe { dev.allocate_command_buffers(&cmd_info) } {
+            Ok(c) => c,
+            Err(e) => {
+                src_img.destroy(dev);
+                dst_img.destroy(dev);
+                upload_buf.destroy(ctx);
+                readback_buf.destroy(ctx);
+                return Err(vk_err("vkAllocateCommandBuffers", e));
+            }
+        };
         let Some(&cmd) = cmds.first() else {
+            src_img.destroy(dev);
+            dst_img.destroy(dev);
+            upload_buf.destroy(ctx);
+            readback_buf.destroy(ctx);
             return Err(vk_err(
                 "vkAllocateCommandBuffers",
                 vk::Result::ERROR_UNKNOWN,
@@ -1487,30 +1535,41 @@ impl PresentPassExecutor {
         };
         let fence_info = vk::FenceCreateInfo::default();
         // SAFETY: `dev` is live; creates an unsignaled fence owned by `PendingPresentSubmission`.
-        let fence = unsafe { dev.create_fence(&fence_info, None) }
-            .map_err(|e| vk_err("vkCreateFence", e))?;
-        self.pending_submission
-            .store_in_flight(PendingPresentSubmission {
-                fence,
-                cmd,
-                upload_buf,
-                readback_buf,
-                src_img,
-                dst_img,
-                test_wait_semaphore,
-            });
-        Ok(fence)
+        let fence = match unsafe { dev.create_fence(&fence_info, None) } {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: `cmd` was never submitted; safe to free on error.
+                unsafe { dev.free_command_buffers(h.command_pool, &[cmd]) };
+                src_img.destroy(dev);
+                dst_img.destroy(dev);
+                upload_buf.destroy(ctx);
+                readback_buf.destroy(ctx);
+                return Err(vk_err("vkCreateFence", e));
+            }
+        };
+        Ok(PendingPresentSubmission {
+            fence,
+            cmd,
+            upload_buf,
+            readback_buf,
+            src_img,
+            dst_img,
+            test_wait_semaphore,
+            test_signaller: None,
+        })
     }
 
-    /// Test-only helper submitting a real Vulkan 1.3 timeline-semaphore-gated queue submission
-    /// whose fence stays genuinely in-flight until a background thread calls `vkSignalSemaphore`
-    /// after `delay` (`#322 [B1]`).
+    /// Test-only helper (gated behind `test-hooks`) submitting a real Vulkan 1.3
+    /// timeline-semaphore-gated queue submission whose fence stays genuinely in-flight until a
+    /// background thread calls `vkSignalSemaphore` after `delay` (`#322 [B1]`). The signaller
+    /// thread handle is owned by `PendingPresentSubmission` and joined before `destroy_semaphore`.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn inject_delayed_pending_submission_for_shutdown_test(
         &mut self,
         ctx: &VkHeadlessContext,
         delay: std::time::Duration,
-    ) -> Res<std::thread::JoinHandle<Result<(), String>>> {
+    ) -> Res<()> {
         self.ensure_owner_device(ctx)?;
         let (h, dev) = dev_handles(ctx)?;
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
@@ -1520,8 +1579,8 @@ impl PresentPassExecutor {
         // SAFETY: `dev` is a Vulkan 1.3 device with timelineSemaphore enabled.
         let sem = unsafe { dev.create_semaphore(&sem_info, None) }
             .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-        let fence = match self.inject_pending_submission_inner(ctx, Some(sem)) {
-            Ok(f) => f,
+        let mut pending = match Self::build_pending_submission_for_test(ctx, Some(sem)) {
+            Ok(p) => p,
             Err(err) => {
                 // SAFETY: `sem` was not submitted; safe to destroy on error.
                 unsafe { dev.destroy_semaphore(sem, None) };
@@ -1537,24 +1596,29 @@ impl PresentPassExecutor {
             .wait_semaphores(&wait_sems)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut tl_info);
-        // SAFETY: `h.queue`, `sem`, and `fence` belong to `dev`; `fence` stays genuinely in-flight
-        // until the spawned thread signals `sem = 1`.
-        unsafe { dev.queue_submit(h.queue, &[submit], fence) }
-            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        // SAFETY: `h.queue`, `sem`, and `pending.fence` belong to `dev`; `pending.fence` stays
+        // genuinely in-flight until the spawned thread signals `sem = 1`.
+        if let Err(e) = unsafe { dev.queue_submit(h.queue, &[submit], pending.fence) } {
+            pending.destroy(ctx);
+            return Err(vk_err("vkQueueSubmit", e));
+        }
         let dev_clone = dev.clone();
-        let handle = std::thread::spawn(move || {
+        pending.test_signaller = Some(std::thread::spawn(move || {
             std::thread::sleep(delay);
             let sig = vk::SemaphoreSignalInfo::default().semaphore(sem).value(1);
-            // SAFETY: `sem` remains alive until `fence` signals and `PendingPresentSubmission::destroy` runs.
-            unsafe { dev_clone.signal_semaphore(&sig) }
-                .map_err(|e| format!("vkSignalSemaphore failed: {e:?}"))
-        });
-        Ok(handle)
+            // SAFETY: `sem` remains alive until `test_signaller` is joined in `PendingPresentSubmission::destroy`.
+            let _ = unsafe { dev_clone.signal_semaphore(&sig) };
+        }));
+        self.pending_submission.store_in_flight(pending);
+        Ok(())
     }
 
     #[cfg(test)]
     fn inject_pending_submission_for_test(&mut self, ctx: &VkHeadlessContext) -> Res<vk::Fence> {
-        self.inject_pending_submission_inner(ctx, None)
+        let pending = Self::build_pending_submission_for_test(ctx, None)?;
+        let fence = pending.fence;
+        self.pending_submission.store_in_flight(pending);
+        Ok(fence)
     }
 }
 
@@ -2335,12 +2399,11 @@ mod tests {
         let ctx = mk_ctx();
         let foreign_ctx = mk_ctx();
         let mut exec = PresentPassExecutor::new(&ctx).unwrap();
-        let signaller = exec
-            .inject_delayed_pending_submission_for_shutdown_test(
-                &ctx,
-                std::time::Duration::from_millis(40),
-            )
-            .unwrap();
+        exec.inject_delayed_pending_submission_for_shutdown_test(
+            &ctx,
+            std::time::Duration::from_millis(40),
+        )
+        .unwrap();
 
         // 1. Foreign context rejected before FFI, retaining ownership of `exec`.
         let (exec, foreign_err) = exec
@@ -2360,11 +2423,10 @@ mod tests {
             VkBackendError::RecorderStateViolation("present_pass_submission_still_in_flight")
         );
 
-        // 3. Shutdown drain (5 s) waits on the named fence until signaller submits, reaps once,
-        //    destroys all executor handles, and ctx.finish() reports 0 VL errors.
+        // 3. Shutdown drain (5 s) waits on the named fence until signaller submits, joins
+        //    signaller before destroy_semaphore, reaps once, and ctx.finish() reports 0 VL errors.
         exec.drain_and_destroy_on_shutdown(&ctx, 5_000_000_000)
             .unwrap();
-        signaller.join().unwrap().unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);
         assert_eq!(foreign_ctx.finish().unwrap().error_count, 0);
     }

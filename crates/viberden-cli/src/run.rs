@@ -1371,32 +1371,50 @@ struct CliMaxwellGpuBackend {
 }
 
 fn normalize_path_for_containment(path: &Path) -> PathBuf {
-    let base = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-        }
-    });
-    let mut out = PathBuf::new();
-    for comp in base.components() {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                let _ = out.pop();
+                let _ = cleaned.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => cleaned.push(other.as_os_str()),
         }
     }
+    // Walk up to the deepest existing ancestor, canonicalize it to resolve symlinks/junctions
+    // even on cold non-existent leaf paths, then re-append the non-existent tail (#322 [B4]).
+    let mut existing = cleaned.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved = loop {
+        if let Ok(canon) = std::fs::canonicalize(existing) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            break full;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                existing = parent;
+            }
+            _ => break cleaned,
+        }
+    };
     #[cfg(windows)]
     {
-        let s = out.to_string_lossy();
+        let s = resolved.to_string_lossy();
         let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
         PathBuf::from(trimmed.to_ascii_lowercase())
     }
     #[cfg(not(windows))]
     {
-        out
+        resolved
     }
 }
 
@@ -1413,22 +1431,41 @@ fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     clippy::disallowed_methods,
     reason = "CLI entrypoint resolves host-private pipeline cache root from OS standard cache env var (#322 B2)"
 )]
-fn host_private_pipeline_cache_root() -> PathBuf {
+fn host_private_pipeline_cache_root() -> Option<PathBuf> {
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA");
+    {
+        let local = std::env::var_os("LOCALAPPDATA");
+        host_private_pipeline_cache_root_from(local.as_deref(), None)
+    }
     #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CACHE_HOME");
-    host_private_pipeline_cache_root_from(base.as_deref())
+    {
+        let xdg = std::env::var_os("XDG_CACHE_HOME");
+        let home = std::env::var_os("HOME");
+        host_private_pipeline_cache_root_from(xdg.as_deref(), home.as_deref())
+    }
 }
 
-fn host_private_pipeline_cache_root_from(env_dir: Option<&std::ffi::OsStr>) -> PathBuf {
-    if let Some(dir) = env_dir.filter(|v| !v.is_empty()) {
+/// Resolves the host-private cache root strictly from user-owned environment variables, failing
+/// closed (`None`) when unset rather than falling back to shared `/tmp` (`#322 [B4]`).
+fn host_private_pipeline_cache_root_from(
+    primary_cache_dir: Option<&std::ffi::OsStr>,
+    unix_home_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = primary_cache_dir.filter(|v| !v.is_empty()) {
         #[cfg(windows)]
-        return PathBuf::from(dir).join("VibeRden").join("pipeline-cache");
+        return Some(PathBuf::from(dir).join("VibeRden").join("pipeline-cache"));
         #[cfg(not(windows))]
-        return PathBuf::from(dir).join("viberden").join("pipeline-cache");
+        return Some(PathBuf::from(dir).join("viberden").join("pipeline-cache"));
     }
-    std::env::temp_dir().join("viberden-pipeline-cache")
+    if let Some(home) = unix_home_dir.filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("viberden")
+                .join("pipeline-cache"),
+        );
+    }
+    None
 }
 
 /// Resolves a host-private `VkPipelineCache` path keyed by canonical `sd_dir` hash, failing closed
@@ -1461,6 +1498,7 @@ fn default_pipeline_cache_path(
     nand_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let sd = sd_dir?;
+    let host_root = host_private_pipeline_cache_root()?;
     let mut guest_roots: Vec<&Path> = Vec::with_capacity(2);
     if let Some(save) = save_dir {
         guest_roots.push(save);
@@ -1468,7 +1506,7 @@ fn default_pipeline_cache_path(
     if let Some(nand) = nand_dir {
         guest_roots.push(nand);
     }
-    resolve_private_pipeline_cache_path(sd, &guest_roots, &host_private_pipeline_cache_root())
+    resolve_private_pipeline_cache_path(sd, &guest_roots, &host_root)
 }
 
 impl CliMaxwellGpuBackend {
@@ -3140,26 +3178,35 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
 }
 
 /// Observable counters for `--frame-tcp` streaming and live HID SHM updates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FrameStreamDiagnostics {
     frames_sent: u64,
     frames_dropped: u64,
     frame_decode_errors: u64,
+    present_pass_errors: u64,
+    last_present_pass_error: Option<String>,
     send_errors: u64,
     disconnect_events: u64,
     shm_write_errors: u64,
 }
 
 fn format_frame_stream_summary_line(diag: &FrameStreamDiagnostics) -> String {
-    format!(
-        "frame_stream: frames_sent={} frames_dropped={} frame_decode_errors={} send_errors={} disconnect_events={} shm_write_errors={}\n",
+    let mut line = format!(
+        "frame_stream: frames_sent={} frames_dropped={} frame_decode_errors={} present_pass_errors={} send_errors={} disconnect_events={} shm_write_errors={}\n",
         diag.frames_sent,
         diag.frames_dropped,
         diag.frame_decode_errors,
+        diag.present_pass_errors,
         diag.send_errors,
         diag.disconnect_events,
         diag.shm_write_errors
-    )
+    );
+    if diag.present_pass_errors > 0
+        && let Some(ref err) = diag.last_present_pass_error
+    {
+        let _ = writeln!(line, "last_present_pass_error: {err}");
+    }
+    line
 }
 
 fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
@@ -3507,7 +3554,8 @@ fn classify_present_teardown_vl_error(error_count: u64) -> Option<String> {
 
 fn finish_present_worker_teardown(
     exec: viberden_gpu_vk::PresentPassExecutor,
-    ctx: viberden_gpu_vk::VkHeadlessContext,
+    mut ctx: viberden_gpu_vk::VkHeadlessContext,
+    shutdown_timeout_ns: u64,
     teardown: &Arc<Mutex<PresentPipelineTeardownState>>,
 ) {
     let mut deferred = false;
@@ -3515,7 +3563,7 @@ fn finish_present_worker_teardown(
         Ok(()) => Ok(()),
         Err((exec, _)) => {
             deferred = true;
-            exec.drain_and_destroy_on_shutdown(&ctx, 5_000_000_000)
+            exec.drain_and_destroy_on_shutdown(&ctx, shutdown_timeout_ns)
         }
     };
     let (vl_error_count, teardown_error) = match destroy_res {
@@ -3527,7 +3575,9 @@ fn finish_present_worker_teardown(
             Err(err) => (None, Some(format!("present_pass_ctx_finish_error={err}"))),
         },
         Err((_exec, err)) => {
-            // Never call `ctx.finish()` while executor child handles remain live on the GPU.
+            // Abandon in-flight Vulkan device handles explicitly so `Drop for VkHeadlessContext`
+            // never blocks in blind `vkDeviceWaitIdle` or calls `vkDestroyDevice` with live children (#322 [B1]).
+            ctx.abandon_in_flight();
             (None, Some(format!("present_pass_teardown_error={err}")))
         }
     };
@@ -3567,6 +3617,7 @@ impl FrameStreamPresentPipeline {
             gpu_adapter,
             display,
             false,
+            5_000_000_000,
             #[cfg(test)]
             None,
         )
@@ -3576,6 +3627,7 @@ impl FrameStreamPresentPipeline {
         gpu_adapter: Option<String>,
         display: viberden_session::DisplayConfig,
         require_validation: bool,
+        shutdown_timeout_ns: u64,
         #[cfg(test)] inject_delayed_fence: Option<std::time::Duration>,
     ) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<PresentFrameReq>(2);
@@ -3619,24 +3671,22 @@ impl FrameStreamPresentPipeline {
                     }
                 };
                 #[cfg(test)]
-                let signaller = match inject_delayed_fence {
-                    Some(delay) => {
-                        match exec.inject_delayed_pending_submission_for_shutdown_test(&ctx, delay)
-                        {
-                            Ok(h) => Some(h),
-                            Err(err) => {
-                                let _ = exec.destroy(&ctx);
-                                let _ = ctx.finish();
-                                worker_alive_bg.store(false, Ordering::Release);
-                                let _ = init_tx.send(Err(format!(
-                                    "failed to inject delayed pending fence: {err}"
-                                )));
-                                return;
-                            }
-                        }
+                if let Some(delay) = inject_delayed_fence
+                    && let Err(err) =
+                        exec.inject_delayed_pending_submission_for_shutdown_test(&ctx, delay)
+                {
+                    if exec.destroy(&ctx).is_ok() {
+                        let _ = ctx.finish();
+                    } else {
+                        let mut ctx = ctx;
+                        ctx.abandon_in_flight();
                     }
-                    None => None,
-                };
+                    worker_alive_bg.store(false, Ordering::Release);
+                    let _ = init_tx.send(Err(format!(
+                        "failed to inject delayed pending fence: {err}"
+                    )));
+                    return;
+                }
                 let _ = init_tx.send(Ok(()));
                 while let Ok(req) = rx.recv() {
                     let res = exec
@@ -3646,11 +3696,7 @@ impl FrameStreamPresentPipeline {
                         .map_err(|err| format!("PresentPassExecutor failed: {err}"));
                     let _ = req.reply.send(res);
                 }
-                finish_present_worker_teardown(exec, ctx, &teardown_bg);
-                #[cfg(test)]
-                if let Some(h) = signaller {
-                    let _ = h.join();
-                }
+                finish_present_worker_teardown(exec, ctx, shutdown_timeout_ns, &teardown_bg);
                 #[cfg(test)]
                 worker_alive_bg.store(false, Ordering::Release);
             })
@@ -3817,6 +3863,8 @@ impl LiveInputHub {
             frames_sent,
             frames_dropped,
             frame_decode_errors: self.frame_decode_errors,
+            present_pass_errors: self.present_pass_errors,
+            last_present_pass_error: self.last_present_pass_error.clone(),
             send_errors,
             disconnect_events,
             shm_write_errors: self.publisher.shm_write_errors(),
@@ -10622,57 +10670,6 @@ mod tests {
         assert_eq!(zero_gpu.pipeline_cache_saved, 0);
         assert_eq!(zero_gpu.pipeline_cache_save_errors, 0);
         assert!(zero_gpu.last_pipeline_cache_save_error.is_none());
-        assert_eq!(super::default_pipeline_cache_path(None, None, None), None);
-        assert_eq!(super::fnv1a_64_bytes(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(super::fnv1a_64_bytes(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(super::classify_present_teardown_vl_error(0), None);
-        assert!(super::classify_present_teardown_vl_error(1).is_some());
-        assert_eq!(
-            super::host_private_pipeline_cache_root_from(Some(std::ffi::OsStr::new(""))),
-            std::env::temp_dir().join("viberden-pipeline-cache")
-        );
-        assert_eq!(
-            super::host_private_pipeline_cache_root_from(Some(std::ffi::OsStr::new("C:\\AppData")))
-                .file_name()
-                .and_then(|s| s.to_str()),
-            Some("pipeline-cache")
-        );
-        assert!(super::host_private_pipeline_cache_root().is_absolute());
-        let sd_probe = std::env::temp_dir().join("viberden_w27_d1_b2_sd_probe");
-        let resolved_pcache =
-            super::default_pipeline_cache_path(Some(&sd_probe), None, None).unwrap();
-        assert!(!resolved_pcache.starts_with(&sd_probe));
-        assert_eq!(
-            resolved_pcache.file_name().and_then(|s| s.to_str()),
-            Some("maxwell3d.vkcache")
-        );
-        // Host cache root pointed inside sd_dir, save_dir, or nand_dir MUST fail closed (None).
-        let save_probe = std::env::temp_dir().join("viberden_w27_d1_b2_save_probe");
-        let nand_probe = std::env::temp_dir().join("viberden_w27_d1_b2_nand_probe");
-        assert_eq!(
-            super::resolve_private_pipeline_cache_path(
-                &sd_probe,
-                &[&save_probe, &nand_probe],
-                &sd_probe.join("nested"),
-            ),
-            None
-        );
-        assert_eq!(
-            super::resolve_private_pipeline_cache_path(
-                &sd_probe,
-                &[&save_probe, &nand_probe],
-                &save_probe.join("nested"),
-            ),
-            None
-        );
-        assert_eq!(
-            super::resolve_private_pipeline_cache_path(
-                &sd_probe,
-                &[&save_probe, &nand_probe],
-                &nand_probe.join("nested"),
-            ),
-            None
-        );
         assert_eq!(zero_gpu.shader_watchdog_reports, 0);
         assert_eq!(zero_gpu.last_shader_watchdog, None);
         assert_eq!(zero_gpu.ssbo_probed_bytes, 0);
@@ -10719,6 +10716,79 @@ mod tests {
         assert!(!text_zero.contains("last_shader_watchdog"));
         assert!(!text_zero.contains("last_pipeline_cache_save_error"));
         assert!(!text_zero.contains("romfs_last_io_error"));
+    }
+
+    #[test]
+    fn w27_d1_b2_pipeline_cache_root_and_containment() {
+        assert_eq!(super::default_pipeline_cache_path(None, None, None), None);
+        assert_eq!(super::fnv1a_64_bytes(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(super::fnv1a_64_bytes(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(super::classify_present_teardown_vl_error(0), None);
+        assert!(super::classify_present_teardown_vl_error(1).is_some());
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(Some(std::ffi::OsStr::new("")), None),
+            None
+        );
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(
+                None,
+                Some(std::ffi::OsStr::new("/home/u"))
+            ),
+            Some(
+                PathBuf::from("/home/u")
+                    .join(".cache")
+                    .join("viberden")
+                    .join("pipeline-cache")
+            )
+        );
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(
+                Some(std::ffi::OsStr::new("C:\\AppData")),
+                None
+            )
+            .and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string)),
+            Some(std::ffi::OsString::from("pipeline-cache"))
+        );
+        assert!(
+            super::host_private_pipeline_cache_root()
+                .as_ref()
+                .is_some_and(|p| p.is_absolute())
+        );
+        let sd_probe = std::env::temp_dir().join("viberden_w27_d1_b2_sd_probe");
+        let resolved_pcache =
+            super::default_pipeline_cache_path(Some(&sd_probe), None, None).unwrap();
+        assert!(!resolved_pcache.starts_with(&sd_probe));
+        assert_eq!(
+            resolved_pcache.file_name().and_then(|s| s.to_str()),
+            Some("maxwell3d.vkcache")
+        );
+        // Host cache root pointed inside sd_dir, save_dir, or nand_dir MUST fail closed (None).
+        let save_probe = std::env::temp_dir().join("viberden_w27_d1_b2_save_probe");
+        let nand_probe = std::env::temp_dir().join("viberden_w27_d1_b2_nand_probe");
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &sd_probe.join("nested"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &save_probe.join("nested"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &nand_probe.join("nested"),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -17250,7 +17320,7 @@ mod tests {
         }
         assert_eq!(
             super::format_frame_stream_summary_line(&diag),
-            "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
+            "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 present_pass_errors=0 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
         );
         assert_disconnect_skips_decode(&hub, &booted.vi_state, binder_id, 1);
         teardown_host_memory(&host).unwrap();
@@ -22112,6 +22182,7 @@ mod tests {
             None,
             viberden_session::DisplayConfig::default(),
             true,
+            5_000_000_000,
             Some(std::time::Duration::from_millis(50)),
         )
         .unwrap();
@@ -22125,5 +22196,83 @@ mod tests {
         assert!(state.initial_destroy_deferred);
         assert_eq!(state.teardown_error, None);
         assert_eq!(state.vl_error_count, Some(0));
+
+        // [B1] Timeout during shutdown drain abandons VkHeadlessContext cleanly without hanging
+        // in `vkDeviceWaitIdle` or triggering `vkDestroyDevice` VL errors.
+        let pipe_to = super::FrameStreamPresentPipeline::open_inner(
+            None,
+            viberden_session::DisplayConfig::default(),
+            true,
+            1_000_000, // 1 ms < 120 ms fence delay
+            Some(std::time::Duration::from_millis(120)),
+        )
+        .unwrap();
+        let teardown_to = std::sync::Arc::clone(&pipe_to.teardown);
+        let started = std::time::Instant::now();
+        drop(pipe_to);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let state_to = teardown_to.lock().unwrap().clone();
+        assert!(state_to.initial_destroy_deferred);
+        assert_eq!(state_to.vl_error_count, None);
+        assert!(
+            state_to
+                .teardown_error
+                .as_deref()
+                .is_some_and(|s| s.contains("present_pass_teardown_error"))
+        );
+
+        // [B2] Present-pass errors are tracked separately from TCP frame_decode_errors and formatted.
+        let diag_ok = super::FrameStreamDiagnostics {
+            frames_sent: 1,
+            present_pass_errors: 0,
+            last_present_pass_error: Some(String::from("ignored_when_zero")),
+            ..Default::default()
+        };
+        let line_ok = super::format_frame_stream_summary_line(&diag_ok);
+        assert!(line_ok.contains("present_pass_errors=0"));
+        assert!(!line_ok.contains("last_present_pass_error"));
+
+        let diag_err = super::FrameStreamDiagnostics {
+            frames_sent: 1,
+            frame_decode_errors: 0,
+            present_pass_errors: 1,
+            last_present_pass_error: Some(String::from("vk_present_oom")),
+            ..Default::default()
+        };
+        let line_err = super::format_frame_stream_summary_line(&diag_err);
+        assert!(line_err.contains("frame_decode_errors=0 present_pass_errors=1"));
+        assert!(line_err.contains("last_present_pass_error: vk_present_oom\n"));
+
+        // [B4] Cold non-existent child path behind a symlink/junction pointing into `sd_dir`
+        // MUST be caught by ancestor canonicalization and return `None`.
+        let j_root =
+            std::env::temp_dir().join(format!("viberden_w27_d1_b4_junc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&j_root);
+        let real_sd = j_root.join("real_sd");
+        let link_dir = j_root.join("cache_link");
+        std::fs::create_dir_all(&real_sd).unwrap();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_dir.to_string_lossy(),
+                &real_sd.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&real_sd, &link_dir).is_ok();
+        assert!(linked, "failed to create test junction/symlink");
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &real_sd,
+                &[],
+                &link_dir.join("cold_nonexistent_subdir"),
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&j_root);
     }
 }

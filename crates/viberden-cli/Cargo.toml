@@ -28,6 +28,7 @@ viberden-shader = { path = "../viberden-shader" }
 viberden-types = { path = "../viberden-types" }
 
 [dev-dependencies]
+viberden-gpu-vk = { path = "../viberden-gpu-vk", features = ["test-hooks"] }
 viberden-hos = { path = "../viberden-hos", features = ["test-fixtures"] }
 
 [lints]

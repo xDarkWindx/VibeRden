@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
 viberden-gpu-core = { path = "../viberden-gpu-core" }

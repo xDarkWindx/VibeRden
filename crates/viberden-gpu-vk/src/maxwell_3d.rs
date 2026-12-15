@@ -1449,7 +1449,21 @@ pub fn save_pipeline_cache_to_disk(
     identity: &PipelineCacheIdentity,
     driver_blob: &[u8],
 ) -> Res<()> {
+    save_pipeline_cache_to_disk_with_limit(path, identity, driver_blob, MAX_PIPELINE_CACHE_BYTES)
+}
+
+fn save_pipeline_cache_to_disk_with_limit(
+    path: &std::path::Path,
+    identity: &PipelineCacheIdentity,
+    driver_blob: &[u8],
+    max_payload_bytes: usize,
+) -> Res<()> {
     static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if driver_blob.len() > max_payload_bytes {
+        return Err(E::ReadbackError(String::from(
+            "pipeline_cache_exceeds_max_size",
+        )));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -17116,6 +17130,13 @@ mod tests {
         assert_eq!(ok_lim.as_deref(), Some(exact_payload.as_slice()));
         assert!(ok_diag.is_none());
         let over_payload = vec![0x5Au8; 65];
+        // save_pipeline_cache_to_disk_with_limit rejects oversize blobs before writing (#322 [D1]).
+        assert!(
+            super::save_pipeline_cache_to_disk_with_limit(&path, &id, &exact_payload, 64).is_ok()
+        );
+        assert!(
+            super::save_pipeline_cache_to_disk_with_limit(&path, &id, &over_payload, 64).is_err()
+        );
         save_pipeline_cache_to_disk(&path, &id, &over_payload).unwrap();
         let (over_lim, over_diag) = super::load_pipeline_cache_from_disk_with_limit(&path, &id, 64);
         assert!(over_lim.is_none());

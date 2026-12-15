@@ -1302,7 +1302,7 @@ impl VkHeadlessContext {
 
     /// Abandons in-flight device/surface/instance handles without calling `vkDeviceWaitIdle` or
     /// `vkDestroyDevice`, while unregistering `VkDebugUtilsMessengerEXT` to prevent callback UAF.
-    pub(crate) fn abandon_in_flight(&mut self) {
+    pub fn abandon_in_flight(&mut self) {
         if let Some(h) = self.handles.take() {
             h.abandon_in_flight();
         }

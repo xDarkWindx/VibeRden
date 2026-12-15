@@ -1177,6 +1177,7 @@ struct CliGpuExecDiagnostics {
     clears_3d: u64,
     draws_3d: u64,
     blits_2d: u64,
+    blits_2d_cpu_fallback: u64,
     dma_ops: u64,
     i2m_uploads: u64,
     compute_dispatches: u64,
@@ -1254,6 +1255,9 @@ impl CliGpuExecDiagnostics {
         self.clears_3d = self.clears_3d.saturating_add(stats.clears_3d);
         self.draws_3d = self.draws_3d.saturating_add(stats.draws_3d);
         self.blits_2d = self.blits_2d.saturating_add(stats.blits_2d);
+        self.blits_2d_cpu_fallback = self
+            .blits_2d_cpu_fallback
+            .saturating_add(stats.blits_2d_cpu_fallback);
         self.dma_ops = self
             .dma_ops
             .saturating_add(stats.dma_copies.saturating_add(stats.dma_clears));
@@ -5951,7 +5955,7 @@ fn format_run_report_text(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -5961,6 +5965,7 @@ fn format_run_report_text(
                 diag.clears_3d,
                 diag.draws_3d,
                 diag.blits_2d,
+                diag.blits_2d_cpu_fallback,
                 diag.dma_ops,
                 diag.i2m_uploads,
                 diag.compute_dispatches,
@@ -6158,12 +6163,13 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
         diag.draws_3d,
         diag.blits_2d,
+        diag.blits_2d_cpu_fallback,
         diag.dma_ops,
         diag.i2m_uploads,
         diag.compute_dispatches,
@@ -10247,6 +10253,7 @@ mod tests {
             clears_3d: 2,
             draws_3d: 5,
             blits_2d: 1,
+            blits_2d_cpu_fallback: 2,
             dma_copies: 3,
             dma_clears: 4,
             i2m_uploads: 6,
@@ -10297,7 +10304,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -10311,7 +10318,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
@@ -13648,6 +13655,7 @@ mod tests {
             clears_3d: 1,
             draws_3d: 2,
             blits_2d: 3,
+            blits_2d_cpu_fallback: 2,
             dma_copies: 4,
             dma_clears: 5,
             i2m_uploads: 6,
@@ -13657,6 +13665,7 @@ mod tests {
         assert_eq!(diag.clears_3d, 1);
         assert_eq!(diag.draws_3d, 2);
         assert_eq!(diag.blits_2d, 3);
+        assert_eq!(diag.blits_2d_cpu_fallback, 2);
         assert_eq!(diag.dma_ops, 9);
         assert_eq!(diag.i2m_uploads, 6);
 

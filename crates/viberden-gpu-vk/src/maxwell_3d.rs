@@ -301,6 +301,14 @@ pub struct Maxwell3dDeviceLimits {
     pub max_sampler_lod_bias: f32,
     /// Whether Vulkan 1.2 `samplerMirrorClampToEdge` is enabled on the logical device.
     pub sampler_mirror_clamp_to_edge: bool,
+    /// Whether Vulkan 1.2 `shaderOutputViewportIndex` + `shaderOutputLayer` are enabled.
+    pub shader_viewport_index_layer: bool,
+    /// Whether Vulkan 1.0 `shaderStorageImageReadWithoutFormat` is enabled.
+    pub storage_image_read_without_format: bool,
+    /// Whether Vulkan 1.0 `shaderStorageImageWriteWithoutFormat` is enabled.
+    pub storage_image_write_without_format: bool,
+    /// Whether Vulkan 1.0 `shaderClipDistance` is enabled.
+    pub shader_clip_distance: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -415,6 +423,10 @@ impl Maxwell3dDeviceLimits {
             max_sampler_anisotropy: limits.max_sampler_anisotropy,
             max_sampler_lod_bias: limits.max_sampler_lod_bias,
             sampler_mirror_clamp_to_edge: false,
+            shader_viewport_index_layer: false,
+            storage_image_read_without_format: false,
+            storage_image_write_without_format: false,
+            shader_clip_distance: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
@@ -448,9 +460,10 @@ impl Maxwell3dDeviceLimits {
             supports_robust_buffer_access2: self.robust_buffer_access2,
             supports_image_cube_array: self.image_cube_array(),
             supports_image_gather_extended: self.shader_image_gather_extended(),
-            supports_shader_viewport_index_layer: false,
-            supports_storage_image_read_without_format: false,
-            supports_storage_image_write_without_format: false,
+            supports_shader_viewport_index_layer: self.shader_viewport_index_layer,
+            supports_storage_image_read_without_format: self.storage_image_read_without_format,
+            supports_storage_image_write_without_format: self.storage_image_write_without_format,
+            // Fail-closed per #292 [B3] until user_clip_enable/user_clip_op is wired.
             supports_shader_clip_distance: false,
             supports_geometry_shader: false,
             supports_multi_viewport: false,
@@ -506,6 +519,12 @@ impl Maxwell3dDeviceLimits {
         out.vertex_pipeline_stores_and_atomics =
             context.vertex_pipeline_stores_and_atomics_enabled();
         out.sampler_mirror_clamp_to_edge = context.sampler_mirror_clamp_to_edge_enabled();
+        out.shader_viewport_index_layer = context.shader_viewport_index_layer_enabled();
+        out.storage_image_read_without_format =
+            context.shader_storage_image_read_without_format_enabled();
+        out.storage_image_write_without_format =
+            context.shader_storage_image_write_without_format_enabled();
+        out.shader_clip_distance = context.shader_clip_distance_enabled();
         Ok(out)
     }
 
@@ -6224,6 +6243,10 @@ mod tests {
             min_texel_gather_offset: -32,
             max_texel_gather_offset: 31,
             sampler_mirror_clamp_to_edge: true,
+            shader_viewport_index_layer: true,
+            storage_image_read_without_format: true,
+            storage_image_write_without_format: true,
+            shader_clip_distance: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -13357,6 +13380,105 @@ mod tests {
                 VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
             ),
             "expected UnsupportedFeature fail-closed for SUST.D, got {err:?}"
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w24a_device_caps_feature_propagation() {
+        let mut lim = test_device_limits();
+        lim.shader_viewport_index_layer = true;
+        lim.storage_image_read_without_format = true;
+        lim.storage_image_write_without_format = true;
+        let caps = lim.to_shader_device_caps();
+        assert!(caps.supports_shader_viewport_index_layer);
+        assert!(caps.supports_storage_image_read_without_format);
+        assert!(caps.supports_storage_image_write_without_format);
+
+        lim.shader_viewport_index_layer = false;
+        lim.storage_image_read_without_format = false;
+        lim.storage_image_write_without_format = false;
+        let caps_off = lim.to_shader_device_caps();
+        assert!(!caps_off.supports_shader_viewport_index_layer);
+        assert!(!caps_off.supports_storage_image_read_without_format);
+        assert!(!caps_off.supports_storage_image_write_without_format);
+    }
+
+    #[test]
+    fn rtx_w24a_vs_layer_viewport_index_and_clip_distance() {
+        // Live RX 9070 XT draw verifying real DeviceCaps feature propagation and VS outputs for
+        // Layer (0x064), ViewportIndex (0x068), and ClipDistance0 (0x2C0) with 0 VL errors.
+        let mut session = w22c_open_2x2_rgba_session();
+        let limits = session.device_limits();
+        let caps = limits.to_shader_device_caps();
+        assert!(
+            caps.supports_shader_viewport_index_layer,
+            "RX 9070 XT supports Vulkan 1.2 shaderOutputViewportIndex + shaderOutputLayer"
+        );
+        assert!(
+            caps.supports_storage_image_read_without_format
+                && caps.supports_storage_image_write_without_format,
+            "RX 9070 XT supports storage image read/write without format"
+        );
+        assert!(limits.shader_clip_distance);
+
+        // VS writes Position (0x70..0x7C), Layer = 0 (0x64), and ViewportIndex = 0 (0x68).
+        let vs_pass = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(4, 0),
+                enc_ast(4, 0x64, 0), // Layer = 0
+                enc_ast(4, 0x68, 0), // ViewportIndex = 0
+                enc_exit(),
+            ],
+        );
+        // ClipDistance0 (0x2C0) must fail closed under supports_shader_clip_distance == false (#292 [B3]).
+        assert!(!caps.supports_shader_clip_distance);
+        let vs_clip = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(5, (-1.0_f32).to_bits()),
+                enc_ast(5, 0x2C0, 0), // ClipDistance[0] -> rejected fail-closed
+                enc_exit(),
+            ],
+        );
+        let fs_green = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc_pass = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_pass,
+            fs_bytecode: &fs_green,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        session.draw_arrays(&desc_pass, 3, 0).unwrap();
+        let px = session.readback_rgba().unwrap();
+        assert_eq!([px[0], px[1], px[2], px[3]], [0, 255, 0, 255]);
+
+        let desc_clip = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_clip,
+            ..desc_pass
+        };
+        let clip_err = session.draw_arrays(&desc_clip, 3, 0).unwrap_err();
+        assert!(
+            matches!(
+                clip_err,
+                VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
+            ),
+            "expected UnsupportedFeature fail-closed for ClipDistance, got {clip_err:?}"
         );
         assert_eq!(session.finish().unwrap().error_count, 0);
     }

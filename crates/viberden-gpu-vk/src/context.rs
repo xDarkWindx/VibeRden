@@ -386,7 +386,11 @@ impl LogicalDeviceFeatureFlags {
     const IMAGE_CUBE_ARRAY: u32 = 0x4000;
     const SHADER_IMAGE_GATHER_EXTENDED: u32 = 0x8000;
     const SAMPLER_MIRROR_CLAMP_TO_EDGE: u32 = 0x1_0000;
-    const ALL: Self = Self(0x1_FFFF);
+    const SHADER_VIEWPORT_INDEX_LAYER: u32 = 0x2_0000;
+    const SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 0x4_0000;
+    const SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 0x8_0000;
+    const SHADER_CLIP_DISTANCE: u32 = 0x10_0000;
+    const ALL: Self = Self(0x1F_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -486,6 +490,24 @@ fn select_enabled_10_features(
         enabled_bits |= LogicalDeviceFeatureFlags::SHADER_IMAGE_GATHER_EXTENDED;
         en10 = en10.shader_image_gather_extended(true);
     }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
+        && supported_10.shader_storage_image_read_without_format == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT;
+        en10 = en10.shader_storage_image_read_without_format(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
+        && supported_10.shader_storage_image_write_without_format == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT;
+        en10 = en10.shader_storage_image_write_without_format(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE)
+        && supported_10.shader_clip_distance == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE;
+        en10 = en10.shader_clip_distance(true);
+    }
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
 
@@ -513,12 +535,25 @@ const fn select_optional_ssbo_atomic_features(
     (en_robust2, f32_add_ok, i64_atom_ok)
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "optional Vulkan 1.2/EXT device feature probe result"
+)]
+#[derive(Debug, Clone, Copy)]
+struct ProbedOptionalFeatures {
+    robust_buffer_access2: bool,
+    shader_buffer_f32_atomic_add: bool,
+    shader_buffer_i64_atomics: bool,
+    sampler_mirror_clamp_to_edge: bool,
+    shader_viewport_index_layer: bool,
+}
+
 fn probe_optional_ssbo_atomic_features(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
     robust_10: vk::Bool32,
     allow_features: LogicalDeviceFeatureFlags,
-) -> Res<(bool, bool, bool, bool)> {
+) -> Res<ProbedOptionalFeatures> {
     // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
     let raw_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }
         .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
@@ -544,6 +579,9 @@ fn probe_optional_ssbo_atomic_features(
 
     let mirror_clamp_ok = vk12.sampler_mirror_clamp_to_edge == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
+    let viewport_index_layer_ok = vk12.shader_output_viewport_index == vk::TRUE
+        && vk12.shader_output_layer == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER);
     let (en_robust2, f32_add_ok, i64_atom_ok) = select_optional_ssbo_atomic_features(
         has_robust2_ext,
         robust2.robust_buffer_access2,
@@ -553,7 +591,13 @@ fn probe_optional_ssbo_atomic_features(
         vk12.shader_buffer_int64_atomics,
         allow_features,
     );
-    Ok((en_robust2, f32_add_ok, i64_atom_ok, mirror_clamp_ok))
+    Ok(ProbedOptionalFeatures {
+        robust_buffer_access2: en_robust2,
+        shader_buffer_f32_atomic_add: f32_add_ok,
+        shader_buffer_i64_atomics: i64_atom_ok,
+        sampler_mirror_clamp_to_edge: mirror_clamp_ok,
+        shader_viewport_index_layer: viewport_index_layer_ok,
+    })
 }
 
 fn init_logical_device(
@@ -566,21 +610,20 @@ fn init_logical_device(
 ) -> Res<LogicalDeviceFeatureFlags> {
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let (en_robust2, f32_add_ok, i64_atom_ok, mirror_clamp_ok) =
-        probe_optional_ssbo_atomic_features(
-            &h.instance,
-            pdev,
-            supported_10.robust_buffer_access,
-            allow_features,
-        )?;
+    let opt = probe_optional_ssbo_atomic_features(
+        &h.instance,
+        pdev,
+        supported_10.robust_buffer_access,
+        allow_features,
+    )?;
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
     }
-    if en_robust2 {
+    if opt.robust_buffer_access2 {
         append_unique_ext(&mut final_exts, EXT_ROBUSTNESS2);
     }
-    if f32_add_ok {
+    if opt.shader_buffer_f32_atomic_add {
         append_unique_ext(&mut final_exts, EXT_SHADER_ATOMIC_FLOAT);
     }
     let e_cs = to_cstrings(&final_exts)?;
@@ -590,23 +633,28 @@ fn init_logical_device(
         .queue_family_index(qfi)
         .queue_priorities(&prio);
     let (mut enabled_flags, mut en10) = select_enabled_10_features(allow_features, &supported_10);
-    if en_robust2 {
+    if opt.robust_buffer_access2 {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2;
         en10 = en10.robust_buffer_access(true);
     }
-    if f32_add_ok {
+    if opt.shader_buffer_f32_atomic_add {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_F32_ATOMIC_ADD;
     }
-    if i64_atom_ok {
+    if opt.shader_buffer_i64_atomics {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS;
     }
-    if mirror_clamp_ok {
+    if opt.sampler_mirror_clamp_to_edge {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE;
+    }
+    if opt.shader_viewport_index_layer {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER;
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
-        .shader_buffer_int64_atomics(i64_atom_ok)
-        .sampler_mirror_clamp_to_edge(mirror_clamp_ok);
+        .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
+        .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)
+        .shader_output_viewport_index(opt.shader_viewport_index_layer)
+        .shader_output_layer(opt.shader_viewport_index_layer);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true);
@@ -625,10 +673,10 @@ fn init_logical_device(
     if enable_maint1 {
         dev_info = dev_info.push_next(&mut en_maint1);
     }
-    if en_robust2 {
+    if opt.robust_buffer_access2 {
         dev_info = dev_info.push_next(&mut en_robust2_feat);
     }
-    if f32_add_ok {
+    if opt.shader_buffer_f32_atomic_add {
         dev_info = dev_info.push_next(&mut en_f32_atomic_feat);
     }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, `en13`, and `en_maint1` live across the call.
@@ -1040,6 +1088,34 @@ impl VkHeadlessContext {
     pub const fn sampler_mirror_clamp_to_edge_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE)
+    }
+
+    /// Returns whether Vulkan 1.2 `shaderOutputViewportIndex` + `shaderOutputLayer` were enabled.
+    #[must_use]
+    pub const fn shader_viewport_index_layer_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER)
+    }
+
+    /// Returns whether Vulkan 1.0 `shaderStorageImageReadWithoutFormat` was enabled.
+    #[must_use]
+    pub const fn shader_storage_image_read_without_format_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
+    }
+
+    /// Returns whether Vulkan 1.0 `shaderStorageImageWriteWithoutFormat` was enabled.
+    #[must_use]
+    pub const fn shader_storage_image_write_without_format_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
+    }
+
+    /// Returns whether Vulkan 1.0 `shaderClipDistance` was enabled.
+    #[must_use]
+    pub const fn shader_clip_distance_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1846,5 +1922,39 @@ mod tests {
         assert!(!ctx_none.shader_image_gather_extended_enabled());
         assert!(!ctx_none.sampler_mirror_clamp_to_edge_enabled());
         assert_eq!(ctx_none.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w24a_device_feature_flags_storage_image_clip_and_viewport_layer() {
+        use super::{LogicalDeviceFeatureFlags as F, select_enabled_10_features};
+        let sup = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_read_without_format(true)
+            .shader_storage_image_write_without_format(true)
+            .shader_clip_distance(true);
+        for bit in [
+            F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+            F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+            F::SHADER_CLIP_DISTANCE,
+        ] {
+            let (only, _) = select_enabled_10_features(F(bit), &sup);
+            assert_eq!(only, F(bit));
+            let (without, _) = select_enabled_10_features(F::ALL.with(bit, false), &sup);
+            assert!(!without.contains(bit));
+        }
+
+        let cfg = base_config(true);
+        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_on.shader_viewport_index_layer_enabled());
+        assert!(ctx_on.shader_storage_image_read_without_format_enabled());
+        assert!(ctx_on.shader_storage_image_write_without_format_enabled());
+        assert!(ctx_on.shader_clip_distance_enabled());
+        assert_eq!(ctx_on.finish().unwrap().error_count, 0);
+
+        let ctx_off = VkHeadlessContext::new_internal(&cfg, true, F(0), true).unwrap();
+        assert!(!ctx_off.shader_viewport_index_layer_enabled());
+        assert!(!ctx_off.shader_storage_image_read_without_format_enabled());
+        assert!(!ctx_off.shader_storage_image_write_without_format_enabled());
+        assert!(!ctx_off.shader_clip_distance_enabled());
+        assert_eq!(ctx_off.finish().unwrap().error_count, 0);
     }
 }

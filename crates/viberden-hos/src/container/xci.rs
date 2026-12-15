@@ -23,6 +23,12 @@ pub const XCI_HEADER_SIZE: usize = 0x200;
 /// Byte offset of the `HEAD` magic within the `.xci` header.
 pub const XCI_MAGIC_OFFSET: usize = 0x100;
 
+/// Optional prepended Key Area byte length (`0x1000`) present in full cartridge dumps.
+pub const XCI_KEY_AREA_SIZE: usize = 0x1000;
+
+/// Byte offset of the `HEAD` magic when a `0x1000`-byte Key Area is prepended (`0x1100`).
+pub const XCI_KEY_AREA_MAGIC_OFFSET: usize = XCI_KEY_AREA_SIZE + XCI_MAGIC_OFFSET;
+
 /// Byte offset of the root `HFS0` partition offset field (`u64` LE) in the `.xci` header.
 pub const XCI_HFS0_OFFSET_FIELD: usize = 0x130;
 
@@ -208,20 +214,41 @@ impl<R: Read + Seek> XciArchive<R> {
         let mut raw_header = [0u8; XCI_HEADER_SIZE];
         reader.read_exact(&mut raw_header)?;
 
+        let mut key_area_offset = 0u64;
         let magic = read_array::<4>(&raw_header, XCI_MAGIC_OFFSET)?;
         if magic != XCI_MAGIC {
-            return Err(ContainerError::InvalidMagic {
-                expected: XCI_MAGIC,
-                found: magic,
-            });
+            let ka_size = u64::try_from(XCI_KEY_AREA_SIZE).map_err(|_| ContainerError::Overflow)?;
+            let ka_min = ka_size
+                .checked_add(min_xci)
+                .ok_or(ContainerError::Overflow)?;
+            let mut found_key_area = false;
+            if total_size >= ka_min {
+                reader.seek(SeekFrom::Start(ka_size))?;
+                let mut ka_header = [0u8; XCI_HEADER_SIZE];
+                reader.read_exact(&mut ka_header)?;
+                if read_array::<4>(&ka_header, XCI_MAGIC_OFFSET)? == XCI_MAGIC {
+                    raw_header = ka_header;
+                    key_area_offset = ka_size;
+                    found_key_area = true;
+                }
+            }
+            if !found_key_area {
+                return Err(ContainerError::InvalidMagic {
+                    expected: XCI_MAGIC,
+                    found: magic,
+                });
+            }
         }
 
-        let hfs0_offset = read_u64_le(&raw_header, XCI_HFS0_OFFSET_FIELD)?;
+        let raw_hfs0_offset = read_u64_le(&raw_header, XCI_HFS0_OFFSET_FIELD)?;
         let hfs0_header_size = read_u64_le(&raw_header, XCI_HFS0_HEADER_SIZE_FIELD)?;
         let min_hfs0 = u64::try_from(HFS0_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
-        if hfs0_offset < min_xci || hfs0_header_size < min_hfs0 {
+        if raw_hfs0_offset < min_xci || hfs0_header_size < min_hfs0 {
             return Err(ContainerError::InvalidField("xci hfs0 header bounds"));
         }
+        let hfs0_offset = raw_hfs0_offset
+            .checked_add(key_area_offset)
+            .ok_or(ContainerError::Overflow)?;
         let _ = check_range(hfs0_offset, hfs0_header_size, total_size)?;
 
         let root_span = total_size
@@ -779,6 +806,29 @@ mod tests {
         assert_eq!(extracted.exefs.modules[0].name, "main");
         assert_eq!(extracted.exefs.modules[0].bytes, b"NSO0_XCI");
         assert!(extracted.romfs_region.is_some());
+
+        // `24C [D2]`: optional 0x1000-byte Key Area prepended XCI dump (`HEAD` at 0x1100) shifts
+        // `hfs0_offset` by `+0x1000` and extracts identically.
+        let mut ka_xci = vec![0xCCu8; super::XCI_KEY_AREA_SIZE];
+        ka_xci.extend_from_slice(&xci_bytes);
+        let ka_archive = XciArchive::open(Cursor::new(&ka_xci)).unwrap();
+        assert_eq!(
+            ka_archive.header().hfs0_offset,
+            (super::XCI_KEY_AREA_SIZE + XCI_HEADER_SIZE) as u64
+        );
+        let ka_extracted = XciProgramExtractor::extract(Cursor::new(&ka_xci), &keys).unwrap();
+        assert_eq!(ka_extracted.title_id, 0x0100_0000_0000_24C0);
+        assert_eq!(ka_extracted.exefs.npdm_bytes, b"META_XCI");
+
+        // Exact `XCI_KEY_AREA_SIZE + XCI_HEADER_SIZE` with HEAD at 0x1100 parses header (and fails
+        // on HFS0 bounds rather than InvalidMagic, killing `>= -> >` on `total_size >= ka_min`).
+        let mut exact_ka_hdr = vec![0u8; super::XCI_KEY_AREA_SIZE + XCI_HEADER_SIZE];
+        exact_ka_hdr[super::XCI_KEY_AREA_MAGIC_OFFSET..super::XCI_KEY_AREA_MAGIC_OFFSET + 4]
+            .copy_from_slice(&XCI_MAGIC);
+        assert!(matches!(
+            XciArchive::open(Cursor::new(&exact_ka_hdr)),
+            Err(ContainerError::InvalidField("xci hfs0 header bounds"))
+        ));
 
         let (dlc_nca, dlc_keys) = build_minimal_program_nca(
             0x0100_0000_0000_24C1,

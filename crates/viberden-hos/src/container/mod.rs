@@ -35,8 +35,9 @@ pub use pfs0::{
 pub use xci::{
     HFS0_ENTRY_SIZE, HFS0_HEADER_SIZE, HFS0_MAGIC, Hfs0Archive, Hfs0Entry, MAX_HFS0_ENTRIES,
     MAX_HFS0_STRTAB_BYTES, XCI_HEADER_SIZE, XCI_HFS0_HEADER_SIZE_FIELD, XCI_HFS0_OFFSET_FIELD,
-    XCI_MAGIC, XCI_MAGIC_OFFSET, XCI_SECURE_PARTITION, XciArchive, XciHeaderInfo,
-    XciProgramExtractor, build_synthetic_hfs0, build_synthetic_xci,
+    XCI_KEY_AREA_MAGIC_OFFSET, XCI_KEY_AREA_SIZE, XCI_MAGIC, XCI_MAGIC_OFFSET,
+    XCI_SECURE_PARTITION, XciArchive, XciHeaderInfo, XciProgramExtractor, build_synthetic_hfs0,
+    build_synthetic_xci,
 };
 
 /// Fail-closed error returned by PFS0, NCA3, ticket, and NSP container parsers.

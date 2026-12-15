@@ -79,7 +79,7 @@ pub use fsp_srv::{
     DirectoryHandle, FSP_DIRECTORY_COMMANDS, FSP_FILE_COMMANDS, FSP_FILESYSTEM_COMMANDS,
     FSP_PROXY_COMMANDS, FSP_STORAGE_COMMANDS, FileHandle, FileSystem, FileSystemProxy,
     MAX_EPHEMERAL_SAVE_DATA_NAMESPACES, OpenDirTracker, SaveDataBackend, SaveDataFsHandle,
-    SaveDataKey, SaveDataMap, StorageHandle, format_save_data_subpath,
+    SaveDataKey, SaveDataMap, StorageHandle, format_save_data_subpath, normalize_save_data_key,
 };
 pub use hid::{
     ActiveVibrationDeviceList, AppletResource, HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,

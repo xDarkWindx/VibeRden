@@ -62,6 +62,19 @@ pub const fn is_temporary_save_data(key: SaveDataKey) -> bool {
     key.0 == SAVE_DATA_SPACE_TEMPORARY || key.1[0x20] == SAVE_DATA_TYPE_TEMPORARY
 }
 
+/// Normalizes a [`SaveDataKey`] before keying `save_data_fs` or opening host storage:
+/// replaces `program_id == 0` (`attr[0..8]`) with `fallback_program_id` and zeroes padding
+/// bytes `attr[0x24..0x40]`.
+#[must_use]
+pub fn normalize_save_data_key(key: SaveDataKey, fallback_program_id: u64) -> SaveDataKey {
+    let (space_id, mut attr) = key;
+    if attr[0..8] == [0u8; 8] {
+        attr[0..8].copy_from_slice(&fallback_program_id.to_le_bytes());
+    }
+    attr[0x24..0x40].fill(0);
+    (space_id, attr)
+}
+
 /// Formats a deterministic, traversal-free 2-component relative directory pair
 /// `(title_id_16hex, namespace_leaf)` from `(space_id, SaveDataAttribute)` (`0x40` bytes:
 /// `program_id` at `0x00..0x08`, `user_id` at `0x08..0x18`, `system_save_data_id` at
@@ -506,7 +519,8 @@ impl ServiceHandler for FileSystemProxy {
                 let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let fs = match self.open_or_create_save_data((space_id, attr)) {
+                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+                let fs = match self.open_or_create_save_data(key) {
                     Ok(fs) => fs,
                     Err(rc) => return IpcResponse::err(rc),
                 };
@@ -3314,5 +3328,110 @@ mod tests {
         );
         assert_eq!(commit_err.result, ResultCode::FS_PERMISSION_DENIED);
         assert_eq!(commits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn save_data_key_normalization_shares_handle_and_commit_across_zero_tid_and_padding() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::{
+            FileSystemProxy, OpenDirTracker, SaveDataBackend, SaveDataKey, SaveDataMap,
+            normalize_save_data_key,
+        };
+        use crate::result::ResultCode;
+        use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
+
+        struct CountingBackend {
+            opens: Arc<AtomicU64>,
+        }
+        impl SaveDataBackend for CountingBackend {
+            fn open_save_data(
+                &self,
+                _key: SaveDataKey,
+            ) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MemorySdFs::new()))
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let program_id = kernel.program_id().get();
+        let mut attr_zero = [0_u8; 0x40];
+        attr_zero[8..24].copy_from_slice(&[0x77; 16]);
+        attr_zero[0x24..0x40].fill(0xAA);
+        let mut attr_explicit = [0_u8; 0x40];
+        attr_explicit[0..8].copy_from_slice(&program_id.to_le_bytes());
+        attr_explicit[8..24].copy_from_slice(&[0x77; 16]);
+        attr_explicit[0x24..0x40].fill(0x55);
+
+        let nonzero_pid = 0x0100_0000_0000_25C0_u64;
+        let mut attr_nz = [0_u8; 0x40];
+        attr_nz[0..8].copy_from_slice(&nonzero_pid.to_le_bytes());
+        attr_nz[8..24].copy_from_slice(&[0x77; 16]);
+        attr_nz[0x24..0x40].fill(0x55);
+        let norm_zero = normalize_save_data_key((1, attr_zero), nonzero_pid);
+        let norm_nz = normalize_save_data_key((1, attr_nz), nonzero_pid);
+        assert_eq!(norm_zero, norm_nz);
+        assert_eq!(norm_zero.1[0..8], nonzero_pid.to_le_bytes());
+        assert_eq!(norm_zero.1[0x24..0x40], [0u8; 0x1C]);
+        assert_eq!(
+            normalize_save_data_key((1, attr_nz), 0xDEAD_BEEF).1[0..8],
+            nonzero_pid.to_le_bytes()
+        );
+
+        let opens = Arc::new(AtomicU64::new(0));
+        let backend: Arc<dyn SaveDataBackend> = Arc::new(CountingBackend {
+            opens: Arc::clone(&opens),
+        });
+        let mut mem = MockGuestMem::new();
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        let save_map: SaveDataMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let tracker = Arc::new(OpenDirTracker::default());
+        let clock = SessionClock::new();
+        reg.register("fsp-srv", move || {
+            Box::new(
+                FileSystemProxy::with_shared(
+                    Arc::clone(&tracker),
+                    Arc::clone(&save_map),
+                    clock.clone(),
+                )
+                .with_save_data_backend(Arc::clone(&backend)),
+            )
+        })
+        .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(reg, Box::new(MemorySdFs::new())).unwrap();
+        let (_, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+
+        let mut raw_zero = vec![0_u8; 0x48];
+        raw_zero[0] = 1;
+        raw_zero[8..0x48].copy_from_slice(&attr_zero);
+        let mut raw_explicit = vec![0_u8; 0x48];
+        raw_explicit[0] = 1;
+        raw_explicit[8..0x48].copy_from_slice(&attr_explicit);
+
+        let req_zero = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_zero);
+        let r1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &req_zero,
+        );
+        assert_eq!(r1.result, ResultCode::SUCCESS);
+        let req_explicit = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_explicit);
+        let r2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &req_explicit,
+        );
+        assert_eq!(r2.result, ResultCode::SUCCESS);
+        // Second open reuses the exact normalized entry without invoking backend a second time.
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 }

@@ -2601,14 +2601,17 @@ fn probe_contiguous_mapped_ssbo(
         if candidate <= lo {
             break;
         }
-        let check_va = aligned_base.saturating_add(candidate.saturating_sub(4));
+        let Some(check_va) = aligned_base.checked_add(candidate.saturating_sub(4)) else {
+            hi_unmapped = Some(candidate);
+            break;
+        };
         if bus.read_gpu(GpuVAddr::new(check_va), &mut probe).is_ok() {
             // Confirm full contiguous span before advancing `lo`.
             let span_len = usize::try_from(candidate.saturating_sub(lo)).unwrap_or(0);
             let mut span = vec![0u8; span_len];
-            if bus
-                .read_gpu(GpuVAddr::new(aligned_base.saturating_add(lo)), &mut span)
-                .is_ok()
+            if aligned_base
+                .checked_add(lo)
+                .is_some_and(|va| bus.read_gpu(GpuVAddr::new(va), &mut span).is_ok())
             {
                 lo = candidate;
                 step = step.saturating_mul(2);
@@ -2627,9 +2630,9 @@ fn probe_contiguous_mapped_ssbo(
             }
             let span_len = usize::try_from(mid.saturating_sub(lo)).unwrap_or(0);
             let mut span = vec![0u8; span_len];
-            if bus
-                .read_gpu(GpuVAddr::new(aligned_base.saturating_add(lo)), &mut span)
-                .is_ok()
+            if aligned_base
+                .checked_add(lo)
+                .is_some_and(|va| bus.read_gpu(GpuVAddr::new(va), &mut span).is_ok())
             {
                 lo = mid;
             } else {
@@ -15226,5 +15229,52 @@ mod tests {
             sink.ssbo_cap_logs(),
             &[String::from(SSBO_BIND_RANGE_CAP_LOG)]
         );
+    }
+
+    #[test]
+    fn w22b_b2_negative_static_ssbo_offset_passes_fetch_stage_ssbos() {
+        // [B2] Negative static offset (-4) in shader translates to min_byte_range == 4
+        // and passes fetch_stage_ssbos without falsely triggering the 16 MiB cap.
+        let mut neg_bus = SparseBus::default();
+        neg_bus.map_zero(0x4_0000, 32);
+        let ldc64_r6 = (0xEF90u64 << 48) | (5u64 << 48) | (7u64 << 16) | (255u64 << 8) | 6;
+        let ldg_neg4 = (0xEED0u64 << 48)
+            | (4u64 << 48)
+            | (1u64 << 45)
+            | (7u64 << 16)
+            | (0xFF_FFFCu64 << 20)
+            | (6u64 << 8);
+        let exit_insn: u64 = 0xE300_0000_0007_000F;
+        let mut fs_neg =
+            viberden_shader::MaxwellHeader::synthetic_fragment(&[], 0xF, false).to_vec();
+        for w in [0u64, ldc64_r6, ldg_neg4, exit_insn] {
+            fs_neg.extend_from_slice(&w.to_le_bytes());
+        }
+        let translated = viberden_shader::translate_maxwell_to_spirv(
+            &fs_neg,
+            &viberden_shader::TranslateConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(translated.resources.ssbos.len(), 1);
+        assert_eq!(translated.resources.ssbos[0].min_byte_range, 4);
+        let mut neg_cbuf = vec![0u8; 16];
+        neg_cbuf[0..8].copy_from_slice(&0x4_000Cu64.to_le_bytes());
+        let neg_cbufs = vec![(ShaderStage::Fragment, 0u32, neg_cbuf)];
+        let mut neg_slices = Vec::new();
+        let mut neg_wb = Vec::new();
+        let mut neg_cap = false;
+        super::fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            &translated.resources.ssbos,
+            &neg_cbufs,
+            16,
+            &mut neg_bus,
+            &mut neg_slices,
+            &mut neg_wb,
+            &mut neg_cap,
+        )
+        .unwrap();
+        assert!(!neg_cap);
+        assert_eq!(neg_slices.len(), 1);
     }
 }

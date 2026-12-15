@@ -11113,10 +11113,11 @@ mod tests {
                 // Valid +0: RED adds 1 (0x100 -> 0x101).
                 red_add(6, 0, 14),
                 // Outputs:
-                // R0 = LDG.32 [R6 - 4] (must be 0)
+                // R0 = LDG.32 [R6 - 4] | R15 (ATOM [R6 - 4] return; both must be 0, [D2])
                 // R1 = LDG.32 [R6 + 8] (must be 0)
                 // R2:R3 = LDG.64 [R6 + 4] (upper-bound straddle -> BOTH lanes must be 0!)
                 ldg_sz(4, 0, 6, neg4_24),
+                (0x5C47u64 << 48) | (1u64 << 41) | PRED_PT | (15u64 << 20), // LOP.OR PT, R0, R0, R15
                 ldg_sz(4, 1, 6, 8),
                 ldg_sz(5, 2, 6, 4),
                 enc_exit(),
@@ -11186,8 +11187,101 @@ mod tests {
         assert_eq!(
             rt_words,
             vec![0, 0, 0, 0],
-            "LDG -4, LDG +8, LDG.64 +4 all 0"
+            "LDG -4, ATOM -4, LDG +8, LDG.64 +4 all 0"
         );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w22b_b1_ssbo_subword_ldg_u8_u16_tail_and_oob() {
+        use super::Maxwell3dClearColor;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            1,
+            1,
+            MaxwellRtFormat::R32G32B32A32Uint,
+            &policies,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        session
+            .clear_target_typed(Some(Maxwell3dClearColor::Uint([0; 4])), None)
+            .unwrap();
+        let ldc64_r6 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (255u64 << 8) | 6;
+        let ldg_sz = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEED0u64 << 48)
+                | (sz << 48)
+                | (1u64 << 45)
+                | PRED_PT
+                | (off << 20)
+                | (addr << 8)
+                | dst
+        };
+        let neg1_24 = 0xFF_FFFFu64;
+        // Tight 8-byte SSBO (sub_off = 0, phys_bytes = 8):
+        // R0 = LDG.E.U8  [R6 + 7] -> 0x88 (last byte, must NOT be dropped!)
+        // R1 = LDG.E.U16 [R6 + 6] -> 0x8877 (last halfword, must NOT be dropped!)
+        // R2 = LDG.E.U16 [R6 + 7] -> 0 (straddling halfword at phys_bytes - 1 -> 0!)
+        // R3 = LDG.E.U8  [R6 + 8] | LDG.E.U8 [R6 - 1] -> 0 (both OOB!)
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                ldc64_r6,
+                ldg_sz(0, 0, 6, 7),
+                ldg_sz(2, 1, 6, 6),
+                ldg_sz(2, 2, 6, 7),
+                ldg_sz(0, 3, 6, 8),
+                ldg_sz(0, 4, 6, neg1_24),
+                (0x5C47u64 << 48) | (1u64 << 41) | PRED_PT | (4u64 << 20) | (3u64 << 8) | 3, // LOP.OR PT, R3, R3, R4
+                enc_exit(),
+            ],
+        );
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let mut cbuf0 = vec![0u8; 16];
+        cbuf0[0..8].copy_from_slice(&0x10000u64.to_le_bytes());
+        let ssbo_binding = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0);
+        let ssbo_init = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cbuf0)],
+            viewport: Maxwell3dViewport::full_target(1, 1).unwrap(),
+            scissor: Maxwell3dScissor::full_target(1, 1),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        session
+            .draw_arrays_instanced_mrt_with_ssbos(
+                &desc,
+                &[],
+                &[(ShaderStage::Fragment, ssbo_binding, &ssbo_init)],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        let rt_raw = session.readback_color_raw().unwrap();
+        let rt_words: Vec<u32> = rt_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(rt_words, vec![0x88, 0x8877, 0, 0]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

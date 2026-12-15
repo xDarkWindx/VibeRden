@@ -543,6 +543,11 @@ fn fetch_compute_storage_images(
         )?;
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        if tic.format.format_info().is_none_or(|i| i.is_compressed) {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format",
+            });
+        }
         let decoded = read_tic_texture_data(&tic, bus)?;
         validate_compute_tic_view(&tic, &decoded)?;
         let bpp = validate_storage_image_format_compat(img.format, decoded.vk_format)?;
@@ -620,14 +625,14 @@ fn fetch_compute_textures_2d(
                 op: "kepler_compute_unnormalized_texture_coords",
             });
         }
-        let tsc = TscDescriptor::decode(sampler_words)
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor"))?;
-        let decoded = read_tic_texture_data(&tic, bus)?;
-        if decoded.is_bc {
+        if tic.format.format_info().is_none_or(|i| i.is_compressed) {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampled_texture_target",
             });
         }
+        let tsc = TscDescriptor::decode(sampler_words)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor"))?;
+        let decoded = read_tic_texture_data(&tic, bus)?;
         validate_compute_tic_view(&tic, &decoded)?;
         let sampler = build_sampler_from_tsc(&tsc)?;
         if sampler_uses_mirror_clamp(&sampler) && !limits.sampler_mirror_clamp_to_edge {
@@ -3489,5 +3494,76 @@ mod tests {
         let mut ro_combined = tex_ranges;
         ro_combined.extend_from_slice(&img_ro_ranges);
         assert!(reject_overlapping_writable_ssbos(&ro_combined, &bus).is_ok());
+    }
+
+    #[test]
+    fn w24a_compute_b1_r2_rejects_astc_compressed_tic() {
+        let mut bus = SparseBus::default();
+        let img_va = 0x6_0000u64;
+        bus.map_zero(img_va, 512);
+        // ASTC_2D_8X8 (0x44) BlockLinear TIC with normalized_coords = true.
+        let mut astc_w = make_pitch_rgba8_tic(img_va, 8, 8, 64);
+        astc_w[0] = (astc_w[0] & !0x7F) | 0x44;
+        astc_w[2] = (astc_w[2] & !(0x7 << 21)) | (1 << 21); // BlockLinear (1)
+        let mut tic_bytes = [0u8; 32];
+        for (i, w) in astc_w.iter().enumerate() {
+            tic_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_0000, &tic_bytes);
+        let mut tsc_w = [0u32; 8];
+        tsc_w[1] = 1 | (1 << 4) | (1 << 6); // Nearest
+        let mut sampler_bytes = [0u8; 32];
+        for (i, w) in tsc_w.iter().enumerate() {
+            sampler_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_1000, &sampler_bytes);
+
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_0000),
+                limit: 2,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_1000),
+                limit: 2,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        let img = StorageImageBinding {
+            binding: 224,
+            handle: viberden_shader::ir::StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::Rgba8,
+            readable: true,
+            writable: true,
+        };
+        assert_eq!(
+            fetch_compute_storage_images(&[img], &cb0, &snap, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format"
+            }
+        );
+        let tex = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let limits = ComputeDeviceLimits::default();
+        assert_eq!(
+            fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_sampled_texture_target"
+            }
+        );
     }
 }

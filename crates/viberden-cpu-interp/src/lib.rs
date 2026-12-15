@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod a32;
 mod core;
 mod decode;
 mod exec_atomic;
@@ -17,5 +18,6 @@ mod exec_ldst;
 mod exec_neon;
 mod softfloat;
 
+pub use crate::a32::InterpA32;
 pub use crate::core::InterpA64;
 pub use crate::exec_branch_sys::{CTR_EL0_64B, DCZID_EL0_64B};

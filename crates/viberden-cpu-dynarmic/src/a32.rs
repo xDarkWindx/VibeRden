@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
-    CpuControlError, CpuEnv, CpuInterruptController, CpuInterruptHandle, CpuStateError, HaltReason,
-    InternalFaultKind, InterruptControlError, InterruptMask, InterruptWake,
+    Cpsr, CpuContextA32, CpuControlError, CpuCoreA32, CpuEnv, CpuInterruptController,
+    CpuInterruptHandle, CpuStateError, Fpscr, HaltReason, InternalFaultKind, InterruptControlError,
+    InterruptMask, InterruptWake,
 };
 
 use crate::abi::{
@@ -434,6 +435,92 @@ impl<E: CpuEnv> fmt::Debug for DynarmicA32<E> {
             .field("state_op_failures", &self.state_op_failures())
             .field("control_op_failures", &self.control_op_failures())
             .finish_non_exhaustive()
+    }
+}
+
+impl From<&CpuContextA32> for ViberdenCpuContextA32 {
+    fn from(ctx: &CpuContextA32) -> Self {
+        Self {
+            r: ctx.r,
+            ext_regs: ctx.ext_regs,
+            cpsr: ctx.cpsr.raw(),
+            fpscr: ctx.fpscr.raw(),
+            tpidr_urw: ctx.tpidr_urw,
+            tpidr_uro: ctx.tpidr_uro,
+            reserved: 0,
+        }
+    }
+}
+
+impl TryFrom<&ViberdenCpuContextA32> for CpuContextA32 {
+    type Error = CpuStateError;
+
+    fn try_from(raw: &ViberdenCpuContextA32) -> Result<Self, Self::Error> {
+        if raw.reserved != 0 {
+            let low = u32::try_from(raw.reserved & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+            return Err(CpuStateError::InvalidAbiPayload {
+                reserved_bits: if low != 0 { low } else { u32::MAX },
+            });
+        }
+        Ok(Self {
+            r: raw.r,
+            ext_regs: raw.ext_regs,
+            cpsr: Cpsr::from_raw(raw.cpsr),
+            fpscr: Fpscr::from_raw(raw.fpscr),
+            tpidr_urw: raw.tpidr_urw,
+            tpidr_uro: raw.tpidr_uro,
+        })
+    }
+}
+
+impl<E: CpuEnv> CpuCoreA32<E> for DynarmicA32<E> {
+    fn run(&mut self, env: &mut E) -> HaltReason {
+        self.run_core(env)
+    }
+
+    fn step(&mut self, env: &mut E) -> HaltReason {
+        self.step_core(env)
+    }
+
+    fn context(&self) -> Result<CpuContextA32, CpuStateError> {
+        let raw = self.context_raw()?;
+        CpuContextA32::try_from(&raw)
+    }
+
+    fn set_context(&mut self, ctx: &CpuContextA32) -> Result<(), CpuStateError> {
+        let raw = ViberdenCpuContextA32::from(ctx);
+        self.set_context_raw(&raw)
+    }
+
+    fn set_tpidruro(&mut self, val: u32) -> Result<(), CpuStateError> {
+        self.set_tpidruro_raw(val)
+    }
+
+    fn interrupt_handle(&self) -> CpuInterruptHandle {
+        self.interrupt_handle_core()
+    }
+
+    fn take_interrupt(
+        &mut self,
+        mask: InterruptMask,
+    ) -> Result<InterruptMask, InterruptControlError> {
+        self.take_interrupt_core(mask)
+    }
+
+    fn invalidate_cache_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(), CpuControlError> {
+        self.invalidate_cache_range_core(addr, len)
+    }
+
+    fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+        self.clear_cache_core()
+    }
+
+    fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError> {
+        self.clear_exclusive_state_core(env)
     }
 }
 

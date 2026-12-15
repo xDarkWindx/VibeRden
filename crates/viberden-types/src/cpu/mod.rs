@@ -7,6 +7,7 @@
 //! without any host-architecture, OS, or Dynarmic dependency.
 
 pub mod context;
+pub mod context_a32;
 pub mod core;
 pub mod env;
 pub mod halt;
@@ -16,7 +17,8 @@ pub use context::{
     CpuContext, FpRoundingMode, Fpcr, Fpsr, GPR_COUNT, Pstate, SIMD_COUNT, u128_from_le_u64_pair,
     u128_to_le_u64_pair,
 };
-pub use core::{CpuControlError, CpuCore, CpuStateError};
+pub use context_a32::{A32_EXT_REG_COUNT, A32_GPR_COUNT, Cpsr, CpuContextA32, Fpscr, GuestArch};
+pub use core::{CpuControlError, CpuCore, CpuCoreA32, CpuStateError};
 pub use env::{CpuEnv, DataCacheOp, InstructionCacheOp};
 pub use halt::{
     ActiveInterrupts, CpuMemoryFault, HaltReason, InternalFaultKind, InterruptMask,

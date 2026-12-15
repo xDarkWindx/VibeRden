@@ -863,8 +863,15 @@ void A32EmitX64::EmitA32SetFpscrNZCV(A32EmitContext& ctx, IR::Inst* inst) {
     code.mov(dword[code.ABI_JIT_PTR + offsetof(A32JitState, fpsr_nzcv)], value);
 }
 
-static void EmitCoprocessorException() {
-    UNREACHABLE();
+static void EmitCoprocessorException(BlockOfCode& code, A32EmitContext& ctx, const A32::UserConfig& conf, IR::Inst* result_inst = nullptr) {
+    code.SwitchMxcsrOnExit();
+    ctx.reg_alloc.HostCall(code, result_inst);
+    const u32 pc = ctx.Location().PC();
+    Devirtualize<&A32::UserCallbacks::ExceptionRaised>(conf.callbacks).EmitCall(code, [&](RegList param) {
+        code.mov(param[0], pc);
+        code.mov(param[1], static_cast<u64>(A32::Exception::UndefinedInstruction));
+    });
+    code.ForceReturnFromRunCode();
 }
 
 static void CallCoprocCallback(BlockOfCode& code, RegAlloc& reg_alloc, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
@@ -889,13 +896,13 @@ void A32EmitX64::EmitA32CoprocInternalOperation(A32EmitContext& ctx, IR::Inst* i
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
     const auto action = coproc->CompileInternalOperation(two, opc1, CRd, CRn, CRm, opc2);
     if (!action) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
@@ -914,14 +921,14 @@ void A32EmitX64::EmitA32CoprocSendOneWord(A32EmitContext& ctx, IR::Inst* inst) {
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
     const auto action = coproc->CompileSendOneWord(two, opc1, CRn, CRm, opc2);
 
     if (std::holds_alternative<std::monostate>(action)) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
@@ -954,14 +961,14 @@ void A32EmitX64::EmitA32CoprocSendTwoWords(A32EmitContext& ctx, IR::Inst* inst) 
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
     const auto action = coproc->CompileSendTwoWords(two, opc, CRm);
 
     if (std::holds_alternative<std::monostate>(action)) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
@@ -998,14 +1005,14 @@ void A32EmitX64::EmitA32CoprocGetOneWord(A32EmitContext& ctx, IR::Inst* inst) {
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf, inst);
         return;
     }
 
     const auto action = coproc->CompileGetOneWord(two, opc1, CRn, CRm, opc2);
 
     if (std::holds_alternative<std::monostate>(action)) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf, inst);
         return;
     }
 
@@ -1038,14 +1045,14 @@ void A32EmitX64::EmitA32CoprocGetTwoWords(A32EmitContext& ctx, IR::Inst* inst) {
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf, inst);
         return;
     }
 
     auto action = coproc->CompileGetTwoWords(two, opc, CRm);
 
     if (std::holds_alternative<std::monostate>(action)) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf, inst);
         return;
     }
 
@@ -1091,13 +1098,13 @@ void A32EmitX64::EmitA32CoprocLoadWords(A32EmitContext& ctx, IR::Inst* inst) {
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
     const auto action = coproc->CompileLoadWords(two, long_transfer, CRd, option);
     if (!action) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
@@ -1121,13 +1128,13 @@ void A32EmitX64::EmitA32CoprocStoreWords(A32EmitContext& ctx, IR::Inst* inst) {
 
     std::shared_ptr<A32::Coprocessor> coproc = conf.coprocessors[coproc_num];
     if (!coproc) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 
     const auto action = coproc->CompileStoreWords(two, long_transfer, CRd, option);
     if (!action) {
-        EmitCoprocessorException();
+        EmitCoprocessorException(code, ctx, conf);
         return;
     }
 

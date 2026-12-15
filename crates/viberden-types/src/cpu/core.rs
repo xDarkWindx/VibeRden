@@ -10,6 +10,7 @@ use std::fmt;
 
 use crate::addr::{ByteLen, GuestVAddr};
 use crate::cpu::context::CpuContext;
+use crate::cpu::context_a32::CpuContextA32;
 use crate::cpu::env::CpuEnv;
 use crate::cpu::halt::{HaltReason, InterruptMask};
 use crate::cpu::interrupt::{CpuInterruptHandle, InterruptControlError};
@@ -208,6 +209,50 @@ pub trait CpuCore<E: CpuEnv>: Sized {
     /// - Backend failure **must** return `Err(CpuControlError::...)` **and** permanently poison the
     ///   core so all subsequent [`Self::run`] and [`Self::step`] calls return
     ///   [`HaltReason::InternalFault`] with zero backend execution.
+    fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError>;
+}
+
+/// Sibling execution and state-control contract implemented by every `AArch32` CPU backend
+/// (`InterpA32`, `DynarmicA32`).
+///
+/// Mirrors [`CpuCore<E>`] with [`CpuContextA32`] and 32-bit `TPIDRURO` so AArch64 (`CpuCore`)
+/// stays completely unchanged.
+pub trait CpuCoreA32<E: CpuEnv>: Sized {
+    /// Runs guest A32 instructions until ticks expire, an interrupt arrives, or a trap occurs.
+    fn run(&mut self, env: &mut E) -> HaltReason;
+
+    /// Executes exactly one architectural A32 instruction (ARM or Thumb).
+    fn step(&mut self, env: &mut E) -> HaltReason;
+
+    /// Reads a complete architectural `AArch32` EL0 register snapshot by value.
+    fn context(&self) -> Result<CpuContextA32, CpuStateError>;
+
+    /// Replaces the architectural `AArch32` EL0 register state from `ctx`.
+    fn set_context(&mut self, ctx: &CpuContextA32) -> Result<(), CpuStateError>;
+
+    /// Fast path to update `TPIDRURO` (CP15 `c13, c0, 3`) coherently with [`Self::context`].
+    fn set_tpidruro(&mut self, val: u32) -> Result<(), CpuStateError>;
+
+    /// Returns a cloneable producer handle for cross-thread interrupt requests.
+    fn interrupt_handle(&self) -> CpuInterruptHandle;
+
+    /// Atomically consumes edge-triggered interrupt doorbells (`IRQ`, `BREAK_LOOP`).
+    fn take_interrupt(
+        &mut self,
+        mask: InterruptMask,
+    ) -> Result<InterruptMask, InterruptControlError>;
+
+    /// Invalidates cached translations covering `[addr, addr + len)`.
+    fn invalidate_cache_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(), CpuControlError>;
+
+    /// Invalidates all cached translations.
+    fn clear_cache(&mut self) -> Result<(), CpuControlError>;
+
+    /// Disarms the core's LL/SC exclusive reservation (`LDREX`/`STREX`/`CLREX`).
     fn clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError>;
 }
 

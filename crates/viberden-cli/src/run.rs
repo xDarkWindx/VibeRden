@@ -2140,11 +2140,8 @@ fn boot_exefs_guest<P: MappingPublisher>(
     let mut kernel = KernelState::new(kernel_cfg, MappingEpochClock::new())
         .map_err(|rc| format!("KernelState::new failed: {rc}"))?;
 
-    let stack_base_va = kernel.page_table().stack_region().start;
-    let stack_top_va = stack_base_va
-        .checked_add(ByteLen::new(main_stack_bytes))
-        .ok_or_else(|| String::from("ExeFS main stack address overflow"))?;
-    let tls_va = kernel.page_table().kernel_map_region().start;
+    let (stack_base_va, stack_top_va, tls_va) =
+        select_exefs_stack_and_tls(kernel.page_table(), main_stack_bytes)?;
 
     let dummy_caller = KernelObjectHandle::from_raw_parts(0, 1)
         .ok_or_else(|| String::from("internal dummy handle error"))?;
@@ -2229,6 +2226,39 @@ fn boot_exefs_guest<P: MappingPublisher>(
         vi_state,
         service_set,
     })
+}
+
+fn select_exefs_stack_and_tls(
+    pt: &viberden_hos::KPageTable,
+    main_stack_bytes: u64,
+) -> Result<(GuestVAddr, GuestVAddr, GuestVAddr), String> {
+    let stack_len = ByteLen::new(main_stack_bytes);
+    let stack_base_va = pt
+        .find_free_area(pt.stack_region(), stack_len, GUEST_PAGE_SIZE)
+        .ok_or_else(|| String::from("no free space in stack_region for ExeFS main stack"))?;
+    let stack_top_va = stack_base_va
+        .checked_add(stack_len)
+        .ok_or_else(|| String::from("ExeFS main stack address overflow"))?;
+    let km_region = pt.kernel_map_region();
+    let tls_search_region = if km_region.contains_range(stack_base_va, stack_len) {
+        let km_end = km_region
+            .end()
+            .ok_or_else(|| String::from("kernel_map_region end overflow"))?;
+        RegionBounds::new(
+            stack_top_va,
+            ByteLen::new(km_end.get().saturating_sub(stack_top_va.get())),
+        )
+    } else {
+        km_region
+    };
+    let tls_va = pt
+        .find_free_area(
+            tls_search_region,
+            ByteLen::new(GUEST_PAGE_SIZE),
+            GUEST_PAGE_SIZE,
+        )
+        .ok_or_else(|| String::from("no free space in kernel_map_region for ExeFS main TLS"))?;
+    Ok((stack_base_va, stack_top_va, tls_va))
 }
 
 fn build_boot_initial_contexts(

@@ -53,17 +53,22 @@ pub const HOS_REGION_ALIGNMENT: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_VM_REGIONS: usize = 65_536;
 
 const GIB: u64 = 1_u64 << 30;
-const MIB: u64 = 1_u64 << 20;
 const MIN_HEAP_REGION_SIZE: u64 = 8 * GIB;
 const MAX_HEAP_REGION_SIZE: u64 = 32 * GIB;
 const MAX_ALIAS_REGION_SIZE: u64 = 128 * GIB;
 const STACK_REGION_SIZE_39: u64 = 2 * GIB;
 const KERNEL_MAP_REGION_SIZE_39: u64 = 64 * GIB;
-const STACK_REGION_SIZE_32: u64 = 256 * MIB;
-const KERNEL_MAP_REGION_SIZE_32: u64 = 256 * MIB;
 const ALLOWED_ATTR_MASK: u32 = 0x18; // UNCACHED (0x08) | PERMISSION_LOCKED (0x10)
 const ATTR_CHANGE_FORBIDDEN_ATTRS: u32 = 0x03; // LOCKED (0x01) | IPC_LOCKED (0x02)
 const HEAP_SHRINK_FORBIDDEN_ATTRS: u32 = 0x07; // LOCKED | IPC_LOCKED | DEVICE_SHARED
+
+const fn align_up(value: u64, align: u64) -> Option<u64> {
+    let mask = align.wrapping_sub(1);
+    match value.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
 
 const fn overlaps_region(region: RegionBounds, addr: GuestVAddr, size: ByteLen) -> bool {
     if region.size.is_zero() || size.is_zero() {
@@ -607,7 +612,7 @@ impl KPageTable {
         }
 
         let (alias_region, heap_region, stack_region, kernel_map_region) = if is_32_bit {
-            Self::build_regions_32(config.address_space_kind, code_start, code_end)?
+            Self::build_regions_32(config.address_space_kind)
         } else {
             Self::build_regions_39(config.dram_layout, code_start, code_end)?
         };
@@ -673,6 +678,56 @@ impl KPageTable {
     #[must_use]
     pub const fn kernel_map_region(&self) -> RegionBounds {
         self.kernel_map_region
+    }
+
+    /// Finds the lowest `align`-aligned free range `[va, va + size)` completely contained inside
+    /// `region` that does not overlap `self.code_region` or any mapped/pending region.
+    ///
+    /// Used when `stack_region` / `kernel_map_region` overlap `code_region` (e.g. 32-bit
+    /// `MapSmall = [2 MiB, 1 GiB)` per `Vibeden/src/core/hle/kernel/k_page_table_base.cpp:253-264`).
+    #[must_use]
+    pub fn find_free_area(
+        &self,
+        region: RegionBounds,
+        size: ByteLen,
+        align: u64,
+    ) -> Option<GuestVAddr> {
+        if size.is_zero() || align < GUEST_PAGE_SIZE || !align.is_power_of_two() {
+            return None;
+        }
+        let region_end = region.end()?.get();
+        let code_start = self.code_region.start.get();
+        let code_end = self.code_region.end()?.get();
+        let mut cursor = align_up(region.start.get(), align)?;
+
+        let max_iters = self.regions.len().saturating_add(2);
+        for _ in 0..=max_iters {
+            let end = cursor.checked_add(size.get())?;
+            if end > region_end {
+                return None;
+            }
+            // Skip reserved process code range when `region` overlaps `code_region` (32-bit).
+            if cursor < code_end && code_start < end {
+                cursor = align_up(code_end, align)?;
+                continue;
+            }
+            // Check any existing mapping covering `cursor` from the left.
+            if let Some((&r_start, &r)) = self.regions.range(..=cursor).next_back() {
+                let r_end = r_start.checked_add(r.len)?;
+                if r_end > cursor {
+                    cursor = align_up(r_end, align)?;
+                    continue;
+                }
+            }
+            // Check the first existing mapping starting inside `(cursor, end)`.
+            if let Some((&r_start, &r)) = self.regions.range(cursor..end).next() {
+                let r_end = r_start.checked_add(r.len)?;
+                cursor = align_up(r_end, align)?;
+                continue;
+            }
+            return Some(GuestVAddr::new(cursor));
+        }
+        None
     }
 
     /// Returns the currently committed heap size in bytes.
@@ -1705,46 +1760,33 @@ impl KPageTable {
         Ok(out)
     }
 
-    fn build_regions_32(
+    const fn build_regions_32(
         kind: AddressSpaceKind,
-        code_start: u64,
-        code_end: u64,
-    ) -> Result<(RegionBounds, RegionBounds, RegionBounds, RegionBounds), PageTableError> {
-        // 32-bit Horizon layout (docs/architecture.md §6.4.5):
-        // MapSmall = [2 MiB, 1 GiB): code_region, stack_region, kernel_map_region.
+    ) -> (RegionBounds, RegionBounds, RegionBounds, RegionBounds) {
+        // 32-bit Horizon layout (`Vibeden/src/core/hle/kernel/k_page_table_base.cpp:253-264`):
+        // MapSmall = [2 MiB, 1 GiB): `stack_region` and `kernel_map_region` span the entire
+        // `MapSmall` range overlapping `code_region`.
         // MapLarge = [1 GiB, 4 GiB):
         //   Bit32:             alias [1 GiB, 2 GiB) (1 GiB), heap [2 GiB, 3 GiB) (1 GiB).
         //   Bit32WithoutAlias: alias empty (0),              heap [1 GiB, 3 GiB) (2 GiB).
-        let mut small_cursor = HOS_ASLR_START_32;
-        let stack_region = Self::place_region(
-            &mut small_cursor,
-            STACK_REGION_SIZE_32,
-            code_start,
-            code_end,
-            HOS_MAP_SMALL_END_32,
-        )?;
-        let kernel_map_region = Self::place_region(
-            &mut small_cursor,
-            KERNEL_MAP_REGION_SIZE_32,
-            code_start,
-            code_end,
-            HOS_MAP_SMALL_END_32,
-        )?;
-        let (alias_region, heap_region) = if kind == AddressSpaceKind::Bit32 {
-            (
+        let map_small = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_32),
+            ByteLen::new(HOS_MAP_SMALL_END_32.saturating_sub(HOS_ASLR_START_32)),
+        );
+        let (alias_region, heap_region) = match kind {
+            AddressSpaceKind::Bit32 => (
                 RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(GIB)),
                 RegionBounds::new(
                     GuestVAddr::new(HOS_MAP_SMALL_END_32.saturating_add(GIB)),
                     ByteLen::new(GIB),
                 ),
-            )
-        } else {
-            (
+            ),
+            _ => (
                 RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::ZERO),
                 RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(2 * GIB)),
-            )
+            ),
         };
-        Ok((alias_region, heap_region, stack_region, kernel_map_region))
+        (alias_region, heap_region, map_small, map_small)
     }
 
     fn build_regions_39(
@@ -2116,7 +2158,9 @@ impl KPageTable {
 mod tests {
     use viberden_hw_spec::{DramLayout, PlatformFacts};
     use viberden_memory_model::{KernelZeroKind, MappingEpochClock};
-    use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, Platform};
+    use viberden_types::{
+        ByteLen, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr, MappingEpoch, Platform,
+    };
 
     use super::{
         DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
@@ -2248,10 +2292,16 @@ mod tests {
             GuestVAddr::new(HOS_MAP_SMALL_END_32 + GIB)
         );
         assert_eq!(pt32.heap_region().size, ByteLen::new(GIB));
-        assert_eq!(pt32.stack_region().size, ByteLen::new(0x1000_0000));
-        assert_eq!(pt32.kernel_map_region().size, ByteLen::new(0x1000_0000));
-        assert!(pt32.stack_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
-        assert!(pt32.kernel_map_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
+        let expected_map_small = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_32),
+            ByteLen::new(HOS_MAP_SMALL_END_32 - HOS_ASLR_START_32),
+        );
+        assert_eq!(pt32.stack_region(), expected_map_small);
+        assert_eq!(pt32.kernel_map_region(), expected_map_small);
+        assert_eq!(
+            pt32.find_free_area(pt32.stack_region(), ByteLen::new(0x1_0000), GUEST_PAGE_SIZE),
+            cfg_32.code_range.end()
+        );
         let (inacc32, _) = pt32.query_memory(GuestVAddr::new(HOS_VA_LIMIT_32));
         assert_eq!(inacc32.state(), Some(MemoryState::Inaccessible));
         assert_eq!(inacc32.base_address, GuestVAddr::new(HOS_VA_LIMIT_32));
@@ -2265,6 +2315,8 @@ mod tests {
             GuestVAddr::new(HOS_MAP_SMALL_END_32)
         );
         assert_eq!(pt32_na.heap_region().size, ByteLen::new(2 * GIB));
+        assert_eq!(pt32_na.stack_region(), expected_map_small);
+        assert_eq!(pt32_na.kernel_map_region(), expected_map_small);
         // Code range past MapSmall (1 GiB) fails closed for 32-bit.
         let mut bad_code_32 = cfg_32;
         bad_code_32.code_range =
@@ -4156,5 +4208,127 @@ mod tests {
             GuestVAddr::new(0x1F_F000),
             ByteLen::new(0x2000)
         ));
+    }
+
+    #[test]
+    fn find_free_area_and_32bit_map_small_overlap_coherence() {
+        let clock = MappingEpochClock::new();
+        let code_start = GuestVAddr::new(HOS_ASLR_START_32 + 0x2_0000);
+        let code_size = ByteLen::new(0x4_0000);
+        let cfg = PageTableConfig {
+            address_space_kind: AddressSpaceKind::Bit32,
+            platform: PlatformFacts::SWITCH1,
+            dram_layout: DramLayout::Gb4,
+            code_range: RegionBounds::new(code_start, code_size),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
+        };
+        let mut pt = KPageTable::new(cfg, clock).unwrap();
+
+        // Invalid queries fail closed.
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::ZERO, GUEST_PAGE_SIZE),
+            None
+        );
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::new(0x1000), 0x800),
+            None
+        );
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::new(0x1000), 0x3000),
+            None
+        );
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::new(2 * GIB), GUEST_PAGE_SIZE),
+            None
+        );
+
+        // Request fitting exactly up to `code_start` (`end == code_start`) succeeds at MapSmall start.
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::new(0x2_0000), GUEST_PAGE_SIZE),
+            Some(GuestVAddr::new(HOS_ASLR_START_32))
+        );
+        // Request fitting exact `region_end` (`end == region_end`) succeeds.
+        assert_eq!(
+            pt.find_free_area(
+                RegionBounds::new(GuestVAddr::new(HOS_ASLR_START_32), ByteLen::new(0x1_0000)),
+                ByteLen::new(0x1_0000),
+                GUEST_PAGE_SIZE,
+            ),
+            Some(GuestVAddr::new(HOS_ASLR_START_32))
+        );
+        // Request too large to fit before `code_region` skips past `code_end`.
+        assert_eq!(
+            pt.find_free_area(pt.stack_region(), ByteLen::new(0x3_0000), GUEST_PAGE_SIZE),
+            Some(GuestVAddr::new(code_start.get() + code_size.get()))
+        );
+
+        // Map code at `code_start` and a shared page at `HOS_ASLR_START_32 + 0x1_0000`, then
+        // verify `find_free_area` skips both left-overlapping and interior-overlapping mappings.
+        let mut published = PublishedPageTable::new(pt.epoch());
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            code_start.get(),
+            0x1000_0000,
+            code_size.get(),
+            MemoryState::Code,
+            MemoryPermission::READ_EXECUTE,
+        );
+        let shm_batch = pt
+            .map_shared_memory(
+                GuestVAddr::new(HOS_ASLR_START_32 + 0x1_0000),
+                GuestPAddr::new(0x1100_0000),
+                ByteLen::new(0x1_0000),
+                MemoryPermission::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(published.apply_batch(&shm_batch), Ok(()));
+        // A 0x2_0000 request starting at HOS_ASLR_START_32 collides with the interior mapping at
+        // +0x1_0000, then collides with `code_region` at +0x2_0000, landing at `code_end`.
+        let stack_va = pt
+            .find_free_area(pt.stack_region(), ByteLen::new(0x2_0000), GUEST_PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            stack_va,
+            GuestVAddr::new(code_start.get() + code_size.get())
+        );
+
+        // A search starting inside the mapped shared page skips via the left-neighbor check.
+        let left_skip = pt
+            .find_free_area(
+                RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_32 + 0x1_2000),
+                    ByteLen::new(0x10_0000),
+                ),
+                ByteLen::new(0x1000),
+                GUEST_PAGE_SIZE,
+            )
+            .unwrap();
+        assert_eq!(
+            left_skip,
+            GuestVAddr::new(code_start.get() + code_size.get())
+        );
+
+        // Grow heap by 2 MiB and verify `map_memory_alias` succeeds at `stack_va` inside MapSmall,
+        // while overlapping mapped `Code` fails closed with `InvalidCurrentMemory`.
+        let heap_va = pt.heap_region().start;
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            heap_va.get(),
+            0x2000_0000,
+            HOS_REGION_ALIGNMENT,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        assert!(matches!(
+            pt.map_memory_alias(code_start, heap_va, ByteLen::new(0x1000)),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        assert!(
+            pt.map_memory_alias(stack_va, heap_va, ByteLen::new(0x1000))
+                .is_ok()
+        );
     }
 }

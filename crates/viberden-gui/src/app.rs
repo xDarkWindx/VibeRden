@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Stroke, Visuals};
+use viberden_session::UserDataDirs;
 use viberden_theme::{
     GuiSettings, KeyAction, ResolvedLibrary, ResolvedOverlay, ResolvedUi, ThemeCatalog,
     resolve_library, resolve_overlay, resolve_ui,
@@ -18,17 +19,20 @@ use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
 use crate::runner::{
-    CliRunner, ControllerInputState, RuntimeSettings, load_runtime_settings_from,
-    load_settings_from, runtime_settings_file_path, save_runtime_settings_to, save_settings_to,
+    CliRunner, ControllerInputState, RuntimeSettings, legacy_exe_config_path,
+    load_runtime_settings_with_legacy_fallback, load_settings_with_legacy_fallback,
+    resolve_host_user_dirs, runtime_settings_file_path, save_runtime_settings_to, save_settings_to,
     settings_file_path,
 };
 use crate::settings_ui::{
-    ControlsPreviewState, SettingsTab, show_settings_window, sync_linked_layers, ui_palette_choices,
+    ControlsPreviewState, SettingsTab, file_dialog_for_dir, file_dialog_for_file,
+    show_settings_window, sync_linked_layers, ui_palette_choices,
 };
 use crate::standard_view::{StandardCommand, show_standard_view};
 
 /// Top-level VibeRden desktop GUI application.
 pub(crate) struct VibeRdenApp {
+    user_dirs: UserDataDirs,
     settings: GuiSettings,
     settings_path: PathBuf,
     runtime_settings: RuntimeSettings,
@@ -68,11 +72,17 @@ impl VibeRdenApp {
     /// Creates and initializes the GUI application, discovering themes, fonts, and saved settings.
     #[must_use]
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings_path = settings_file_path();
-        let (mut settings, load_err) = load_settings_from(&settings_path);
-        let runtime_settings_path = runtime_settings_file_path();
-        let (runtime_settings, runtime_load_err) =
-            load_runtime_settings_from(&runtime_settings_path);
+        let user_dirs = resolve_host_user_dirs();
+        let settings_path = settings_file_path(&user_dirs);
+        let legacy_settings = legacy_exe_config_path("viberden-gui.cfg");
+        let (mut settings, load_err) =
+            load_settings_with_legacy_fallback(&settings_path, legacy_settings.as_deref());
+        let runtime_settings_path = runtime_settings_file_path(&user_dirs);
+        let legacy_runtime = legacy_exe_config_path("viberden-runtime.cfg");
+        let (runtime_settings, runtime_load_err) = load_runtime_settings_with_legacy_fallback(
+            &runtime_settings_path,
+            legacy_runtime.as_deref(),
+        );
         let catalog = load_theme_catalog(settings.custom_themes_dir.as_deref());
 
         // Fall back gracefully if a saved theme is no longer present.
@@ -99,6 +109,7 @@ impl VibeRdenApp {
         diagnostics.extend(assets.diagnostics.iter().cloned());
 
         Self {
+            user_dirs,
             settings,
             settings_path,
             runtime_settings,
@@ -201,9 +212,15 @@ impl VibeRdenApp {
     }
 
     fn open_file_and_run(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Switch (.nro / .nsp / .xci)", &["nro", "nsp", "xci"])
-            .pick_file()
+        let default_dir = self.settings.game_dirs.first().map(PathBuf::from);
+        if let Some(path) = file_dialog_for_file(
+            self.settings.last_file.as_deref(),
+            default_dir.as_deref(),
+            false,
+            self.user_dirs.root(),
+        )
+        .add_filter("Switch (.nro / .nsp / .xci)", &["nro", "nsp", "xci"])
+        .pick_file()
         {
             let needs_keys = path
                 .extension()
@@ -234,7 +251,10 @@ impl VibeRdenApp {
     }
 
     fn add_folder_dialog(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+        let last_game_dir = self.settings.game_dirs.last().map(String::as_str);
+        if let Some(dir) =
+            file_dialog_for_dir(last_game_dir, None, false, self.user_dirs.root()).pick_folder()
+        {
             let s = dir.to_string_lossy().into_owned();
             if !self.settings.game_dirs.contains(&s) {
                 self.settings.game_dirs.push(s);
@@ -542,6 +562,7 @@ impl eframe::App for VibeRdenApp {
             &mut self.settings_tab,
             &mut self.settings,
             &mut self.runtime_settings,
+            &self.user_dirs,
             &self.catalog,
             &self.diagnostics,
             ControlsPreviewState {

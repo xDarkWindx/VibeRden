@@ -18,7 +18,7 @@ use eframe::egui;
 use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
     AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
-    SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
+    SystemLanguage, SystemLocaleConfig, SystemRegion, UserDataDirs, UserDataEnv, VSyncMode,
 };
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
@@ -800,8 +800,9 @@ impl CliRunner {
             Err(_) => None,
         };
 
-        let default_sd = ensure_default_sd_dir(settings);
-        let (log_file, frametimes_csv) = prepare_session_log_paths(title, settings);
+        let user_dirs = resolve_host_user_dirs();
+        let default_sd = ensure_default_sd_dir(settings, &user_dirs);
+        let (log_file, frametimes_csv) = prepare_session_log_paths(title, settings, &user_dirs);
         let control_pipe = if cfg!(windows) || settings.debug_server_enabled {
             Some(format_gui_control_pipe(std::process::id(), self.launch_seq))
         } else {
@@ -1164,7 +1165,7 @@ fn read_le_u64(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(arr))
 }
 
-fn ensure_default_sd_dir(settings: &GuiSettings) -> Option<PathBuf> {
+fn ensure_default_sd_dir(settings: &GuiSettings, user_dirs: &UserDataDirs) -> Option<PathBuf> {
     if settings
         .sd_dir
         .as_deref()
@@ -1172,8 +1173,7 @@ fn ensure_default_sd_dir(settings: &GuiSettings) -> Option<PathBuf> {
     {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
-    let sdmc = exe.parent()?.join("sdmc");
+    let sdmc = user_dirs.sdmc_dir();
     let _ = fs::create_dir_all(&sdmc);
     Some(sdmc)
 }
@@ -1204,11 +1204,9 @@ pub(crate) fn format_gui_control_pipe(pid: u32, launch_seq: u64) -> String {
 fn prepare_session_log_paths(
     title: &str,
     settings: &GuiSettings,
+    user_dirs: &UserDataDirs,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let logs_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"));
+    let logs_dir = user_dirs.logs_dir();
     if fs::create_dir_all(&logs_dir).is_err() {
         return (None, None);
     }
@@ -1454,15 +1452,67 @@ pub(crate) fn locate_cli_binary() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-/// Path to the persisted GUI configuration file (`<exe_dir>/viberden-gui.cfg`).
+/// Resolves the canonical VibeRden user-data layout for the current host process.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "GUI entrypoint resolves UserDataDirs from OS standard environment variables"
+)]
 #[must_use]
-pub(crate) fn settings_file_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        return dir.join("viberden-gui.cfg");
+pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
+    let viberden_user_dir = std::env::var_os("VIBERDEN_USER_DIR");
+    let windows_appdata = std::env::var_os("APPDATA");
+    let windows_local_appdata = std::env::var_os("LOCALAPPDATA");
+    let unix_xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+    let unix_xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let unix_home = std::env::var_os("HOME");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let portable_user_dir_exists = exe_dir.as_deref().is_some_and(|d| d.join("user").is_dir());
+    UserDataDirs::resolve(&UserDataEnv {
+        viberden_user_dir: viberden_user_dir.as_deref(),
+        exe_dir: exe_dir.as_deref(),
+        portable_user_dir_exists,
+        windows_appdata: windows_appdata.as_deref(),
+        windows_local_appdata: windows_local_appdata.as_deref(),
+        unix_xdg_data_home: unix_xdg_data_home.as_deref(),
+        unix_xdg_cache_home: unix_xdg_cache_home.as_deref(),
+        unix_home: unix_home.as_deref(),
+        is_windows: cfg!(windows),
+    })
+}
+
+/// Legacy `<exe_dir>/<filename>` path used before canonical `<user_root>/config/` unification.
+#[must_use]
+pub(crate) fn legacy_exe_config_path(filename: &str) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(filename)))
+}
+
+/// Canonical path to the persisted GUI configuration file (`<user_root>/config/viberden-gui.cfg`).
+#[must_use]
+pub(crate) fn settings_file_path(user_dirs: &UserDataDirs) -> PathBuf {
+    user_dirs.gui_config_file()
+}
+
+/// Loads `GuiSettings` from `canonical`, falling back to `legacy` only when `canonical` does not
+/// exist yet (migration without losing prior configuration).
+#[must_use]
+pub(crate) fn load_settings_with_legacy_fallback(
+    canonical: &Path,
+    legacy: Option<&Path>,
+) -> (GuiSettings, Option<String>) {
+    if canonical.exists() {
+        return load_settings_from(canonical);
     }
-    PathBuf::from("viberden-gui.cfg")
+    if let Some(leg) = legacy
+        && leg != canonical
+        && leg.exists()
+    {
+        return load_settings_from(leg);
+    }
+    load_settings_from(canonical)
 }
 
 /// Loads `GuiSettings` from disk, returning any non-silent diagnostic message.
@@ -1490,22 +1540,45 @@ pub(crate) fn load_settings_from(path: &Path) -> (GuiSettings, Option<String>) {
     }
 }
 
-/// Persists `GuiSettings` to disk, returning an explicit error string on I/O failure.
+/// Persists `GuiSettings` to disk, creating parent directories and returning an explicit error on I/O failure.
 pub(crate) fn save_settings_to(path: &Path, settings: &GuiSettings) -> Result<(), String> {
     settings.validate().map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Falha ao criar diretório `{}` para `{}`: {err}",
+                parent.display(),
+                path.display()
+            )
+        })?;
+    }
     fs::write(path, settings.to_kv_string())
         .map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
 }
 
-/// Path to the persisted runtime settings file (`<exe_dir>/viberden-runtime.cfg`).
+/// Canonical path to the persisted runtime settings file (`<user_root>/config/viberden-runtime.cfg`).
 #[must_use]
-pub(crate) fn runtime_settings_file_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        return dir.join("viberden-runtime.cfg");
+pub(crate) fn runtime_settings_file_path(user_dirs: &UserDataDirs) -> PathBuf {
+    user_dirs.runtime_config_file()
+}
+
+/// Loads [`RuntimeSettings`] from `canonical`, falling back to `legacy` only when `canonical` does
+/// not exist yet.
+#[must_use]
+pub(crate) fn load_runtime_settings_with_legacy_fallback(
+    canonical: &Path,
+    legacy: Option<&Path>,
+) -> (RuntimeSettings, Option<String>) {
+    if canonical.exists() {
+        return load_runtime_settings_from(canonical);
     }
-    PathBuf::from("viberden-runtime.cfg")
+    if let Some(leg) = legacy
+        && leg != canonical
+        && leg.exists()
+    {
+        return load_runtime_settings_from(leg);
+    }
+    load_runtime_settings_from(canonical)
 }
 
 /// Loads [`RuntimeSettings`] from disk with a bounded read, returning any non-silent diagnostic message.
@@ -1582,6 +1655,15 @@ pub(crate) fn save_runtime_settings_to(
             "Configuração excede o limite de {MAX_SETTINGS_BYTES} bytes ({} bytes)",
             body.len()
         ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Falha ao criar diretório `{}` para `{}`: {err}",
+                parent.display(),
+                path.display()
+            )
+        })?;
     }
     fs::write(path, body).map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
 }
@@ -2508,6 +2590,118 @@ mod tests {
                     .contains("[Process] cause=killed_by_gui")
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_dirs_config_parent_creation_and_legacy_fallback() {
+        let dir = make_test_dir("user_dirs_fallback");
+        let user_root = dir.join("user_root");
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(user_root.as_os_str()),
+            is_windows: cfg!(windows),
+            ..UserDataEnv::default()
+        });
+        assert_eq!(settings_file_path(&dirs), dirs.gui_config_file());
+        assert_eq!(
+            runtime_settings_file_path(&dirs),
+            dirs.runtime_config_file()
+        );
+
+        // Default SD dir and session logs target `user_dirs.sdmc_dir()` and `user_dirs.logs_dir()`.
+        let mut gui = GuiSettings::default();
+        let default_sd = ensure_default_sd_dir(&gui, &dirs).unwrap();
+        assert_eq!(default_sd, dirs.sdmc_dir());
+        assert!(default_sd.is_dir());
+
+        gui.sd_dir = Some(dir.join("explicit_sd").to_string_lossy().into_owned());
+        assert_eq!(ensure_default_sd_dir(&gui, &dirs), None);
+
+        let (log_file, csv_file) = prepare_session_log_paths("Demo Title", &gui, &dirs);
+        assert_eq!(log_file.unwrap().parent(), Some(dirs.logs_dir().as_path()));
+        assert!(csv_file.is_none());
+
+        // Legacy fallback loads from `<legacy>` when canonical is missing, and canonical wins once saved.
+        let canonical_gui = dirs.gui_config_file();
+        let legacy_gui = dir.join("legacy-gui.cfg");
+        let leg_gui_cfg = GuiSettings {
+            ui_theme: String::from("classic"),
+            ..GuiSettings::default()
+        };
+        save_settings_to(&legacy_gui, &leg_gui_cfg).unwrap();
+
+        let (loaded_from_legacy, err_leg) =
+            load_settings_with_legacy_fallback(&canonical_gui, Some(&legacy_gui));
+        assert!(err_leg.is_none());
+        assert_eq!(loaded_from_legacy.ui_theme, "classic");
+
+        let can_gui_cfg = GuiSettings {
+            ui_theme: String::from("emuamp"),
+            ..GuiSettings::default()
+        };
+        // Saving creates missing `<user_root>/config` parent directory automatically.
+        save_settings_to(&canonical_gui, &can_gui_cfg).unwrap();
+        assert!(canonical_gui.is_file());
+
+        let (loaded_from_canonical, err_can) =
+            load_settings_with_legacy_fallback(&canonical_gui, Some(&legacy_gui));
+        assert!(err_can.is_none());
+        assert_eq!(loaded_from_canonical.ui_theme, "emuamp");
+
+        // Neither exists -> default with no error.
+        let missing = dir.join("nope").join("viberden-gui.cfg");
+        let (loaded_missing, err_missing) = load_settings_with_legacy_fallback(&missing, None);
+        assert!(err_missing.is_none());
+        assert_eq!(loaded_missing, GuiSettings::default());
+
+        // Runtime settings legacy fallback + independent missing-parent creation + canonical precedence.
+        let rt_root = dir.join("rt_user_root");
+        let rt_dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(rt_root.as_os_str()),
+            is_windows: cfg!(windows),
+            ..UserDataEnv::default()
+        });
+        let canonical_rt = rt_dirs.runtime_config_file();
+        let legacy_rt = dir.join("legacy-runtime.cfg");
+        let leg_rt_cfg = RuntimeSettings {
+            gpu_filter: String::from("LegacyGPU"),
+            ..RuntimeSettings::default()
+        };
+        save_runtime_settings_to(&legacy_rt, &leg_rt_cfg).unwrap();
+
+        let (rt_from_leg, rt_err_leg) =
+            load_runtime_settings_with_legacy_fallback(&canonical_rt, Some(&legacy_rt));
+        assert!(rt_err_leg.is_none());
+        assert_eq!(rt_from_leg.gpu_filter, "LegacyGPU");
+
+        let can_rt_cfg = RuntimeSettings {
+            gpu_filter: String::from("CanonicalGPU"),
+            ..RuntimeSettings::default()
+        };
+        assert!(!canonical_rt.parent().unwrap().exists());
+        save_runtime_settings_to(&canonical_rt, &can_rt_cfg).unwrap();
+        assert!(canonical_rt.is_file());
+
+        let (rt_from_can, rt_err_can) =
+            load_runtime_settings_with_legacy_fallback(&canonical_rt, Some(&legacy_rt));
+        assert!(rt_err_can.is_none());
+        assert_eq!(rt_from_can.gpu_filter, "CanonicalGPU");
+
+        let missing_rt = dir.join("nope").join("viberden-runtime.cfg");
+        let (rt_missing, rt_err_missing) =
+            load_runtime_settings_with_legacy_fallback(&missing_rt, None);
+        assert!(rt_err_missing.is_none());
+        assert_eq!(rt_missing, RuntimeSettings::default());
+
+        // Live host resolution smoke test.
+        let host_dirs = resolve_host_user_dirs();
+        assert!(!host_dirs.root().as_os_str().is_empty());
+        assert_eq!(
+            legacy_exe_config_path("viberden-gui.cfg")
+                .and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string)),
+            Some(OsString::from("viberden-gui.cfg"))
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

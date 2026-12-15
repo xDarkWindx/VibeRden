@@ -1,14 +1,15 @@
 //! Zero-bloat Portuguese Settings window exposing ONLY real working VibeRden options.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
 use viberden_policy::{MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
     AspectRatioMode, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_SPEED_PERCENT,
-    MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage, SystemRegion, VSyncMode,
+    MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage, SystemRegion, UserDataDirs,
+    VSyncMode, resolve_effective_save_dir,
 };
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
@@ -65,6 +66,7 @@ pub(crate) fn show_settings_window(
     tab: &mut SettingsTab,
     settings: &mut GuiSettings,
     runtime: &mut RuntimeSettings,
+    user_dirs: &UserDataDirs,
     catalog: &ThemeCatalog,
     diagnostics: &[String],
     controls_preview: ControlsPreviewState,
@@ -100,7 +102,7 @@ pub(crate) fn show_settings_window(
                 SettingsTab::Appearance => {
                     ui.heading("Aparência e Temas");
                     ui.add_space(4.0);
-                    render_appearance_section(ui, settings, catalog, &mut actions);
+                    render_appearance_section(ui, settings, user_dirs, catalog, &mut actions);
                 }
                 SettingsTab::Graphics => {
                     ui.heading("Gráficos e Apresentação (Vulkan 1.3)");
@@ -115,12 +117,12 @@ pub(crate) fn show_settings_window(
                 SettingsTab::Filesystem => {
                     ui.heading("Diretórios do Sistema (NAND, SD, Saves e Mods)");
                     ui.add_space(4.0);
-                    render_filesystem_section(ui, settings, runtime, &mut actions);
+                    render_filesystem_section(ui, settings, runtime, user_dirs, &mut actions);
                 }
                 SettingsTab::Library => {
                     ui.heading("Biblioteca de Jogos");
                     ui.add_space(4.0);
-                    render_library_section(ui, settings, &mut actions);
+                    render_library_section(ui, settings, user_dirs, &mut actions);
                 }
                 SettingsTab::Controls => {
                     ui.heading("Controles — Switch Pro Controller (Xbox + Teclado)");
@@ -136,12 +138,18 @@ pub(crate) fn show_settings_window(
                 SettingsTab::Emulation => {
                     ui.heading("Emulação, Chaves e Debug Server");
                     ui.add_space(4.0);
-                    render_emulation_section(ui, settings, &mut actions);
+                    render_emulation_section(ui, settings, user_dirs, &mut actions);
                 }
                 SettingsTab::LogsAndDiagnostics => {
                     ui.heading("Logs & Diagnósticos");
                     ui.add_space(4.0);
-                    render_logs_diagnostics_section(ui, settings, diagnostics, &mut actions);
+                    render_logs_diagnostics_section(
+                        ui,
+                        settings,
+                        user_dirs,
+                        diagnostics,
+                        &mut actions,
+                    );
                 }
             });
         });
@@ -450,21 +458,142 @@ fn render_system_section(
         });
 }
 
+fn existing_ancestor_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = if start.is_file() {
+        start.parent()?
+    } else {
+        start
+    };
+    loop {
+        if cur.is_dir() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// Resolves the initial directory for a native file/folder dialog.
+///
+/// Prefers `configured` (climbing to the nearest existing ancestor), else `default_dir` (creating
+/// it first when `ensure_default` is true), else the nearest existing ancestor of `fallback_root`.
+#[must_use]
+pub(crate) fn resolve_dialog_start_dir(
+    configured: Option<&str>,
+    default_dir: Option<&Path>,
+    ensure_default: bool,
+    fallback_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(cfg) = configured.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(dir) = existing_ancestor_dir(Path::new(cfg))
+    {
+        return Some(dir);
+    }
+    if let Some(def) = default_dir {
+        if ensure_default && !def.exists() {
+            let _ = fs::create_dir_all(def);
+        }
+        if let Some(dir) = existing_ancestor_dir(def) {
+            return Some(dir);
+        }
+    }
+    existing_ancestor_dir(fallback_root)
+}
+
+/// Builds a native folder/file dialog pre-positioned at the resolved directory.
+#[must_use]
+pub(crate) fn file_dialog_for_dir(
+    configured: Option<&str>,
+    default_dir: Option<&Path>,
+    ensure_default: bool,
+    fallback_root: &Path,
+) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    match resolve_dialog_start_dir(configured, default_dir, ensure_default, fallback_root) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
+}
+
+/// Resolves the initial directory for a file dialog from the parent of `configured_file`,
+/// falling back to `default_dir` or `fallback_root`.
+#[must_use]
+pub(crate) fn resolve_dialog_start_dir_for_file(
+    configured_file: Option<&str>,
+    default_dir: Option<&Path>,
+    ensure_default: bool,
+    fallback_root: &Path,
+) -> Option<PathBuf> {
+    let configured_parent = configured_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Path::new(s).parent())
+        .map(|p| p.to_string_lossy().into_owned());
+    resolve_dialog_start_dir(
+        configured_parent.as_deref(),
+        default_dir,
+        ensure_default,
+        fallback_root,
+    )
+}
+
+/// Builds a native file dialog using the parent folder of `configured_file` when present, or
+/// `default_dir` / `fallback_root`.
+#[must_use]
+pub(crate) fn file_dialog_for_file(
+    configured_file: Option<&str>,
+    default_dir: Option<&Path>,
+    ensure_default: bool,
+    fallback_root: &Path,
+) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    match resolve_dialog_start_dir_for_file(
+        configured_file,
+        default_dir,
+        ensure_default,
+        fallback_root,
+    ) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
+    }
+}
+
+fn format_dir_row_display(slot: Option<&str>, default_dir: &Path) -> (String, bool) {
+    if let Some(explicit) = slot.map(str::trim).filter(|s| !s.is_empty()) {
+        (explicit.to_owned(), false)
+    } else {
+        (format!("{} (padrão)", default_dir.display()), true)
+    }
+}
+
+fn effective_default_save_dir(sd_dir_setting: Option<&str>, user_dirs: &UserDataDirs) -> PathBuf {
+    let effective_sd = sd_dir_setting
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| user_dirs.sdmc_dir(), PathBuf::from);
+    resolve_effective_save_dir(None, Some(&effective_sd))
+        .unwrap_or_else(|| user_dirs.sdmc_dir().join("viberden_saves"))
+}
+
 fn render_dir_picker_row(
     ui: &mut egui::Ui,
     label: &str,
     slot: &mut Option<String>,
+    default_dir: &Path,
+    fallback_root: &Path,
     actions: &mut SettingsActions,
 ) {
     ui.label(label);
     ui.horizontal(|ui| {
-        let display = slot
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("(padrão)");
-        ui.label(display);
+        let (display, is_default) = format_dir_row_display(slot.as_deref(), default_dir);
+        if is_default {
+            ui.label(RichText::new(display).color(Color32::from_gray(160)));
+        } else {
+            ui.label(display);
+        }
         if ui.button("Escolher...").clicked()
-            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            && let Some(dir) =
+                file_dialog_for_dir(slot.as_deref(), Some(default_dir), true, fallback_root)
+                    .pick_folder()
         {
             *slot = Some(dir.to_string_lossy().into_owned());
             actions.save_settings = true;
@@ -481,8 +610,10 @@ fn render_filesystem_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
     runtime: &mut RuntimeSettings,
+    user_dirs: &UserDataDirs,
     actions: &mut SettingsActions,
 ) {
+    let default_save = effective_default_save_dir(settings.sd_dir.as_deref(), user_dirs);
     egui::Grid::new("settings_fs_grid")
         .num_columns(2)
         .spacing([12.0, 6.0])
@@ -491,22 +622,56 @@ fn render_filesystem_section(
                 ui,
                 "Diretório NAND (em breve / CLI headless):",
                 &mut runtime.nand_dir,
+                &user_dirs.nand_dir(),
+                user_dirs.root(),
                 actions,
             );
-            render_dir_picker_row(ui, "Cartão SD (--sd-dir):", &mut settings.sd_dir, actions);
-            render_dir_picker_row(ui, "Saves (--save-dir):", &mut runtime.save_dir, actions);
+            render_dir_picker_row(
+                ui,
+                "Cartão SD (--sd-dir):",
+                &mut settings.sd_dir,
+                &user_dirs.sdmc_dir(),
+                user_dirs.root(),
+                actions,
+            );
+            render_dir_picker_row(
+                ui,
+                "Saves (--save-dir):",
+                &mut runtime.save_dir,
+                &default_save,
+                user_dirs.root(),
+                actions,
+            );
             render_dir_picker_row(
                 ui,
                 "Shared Fonts / Firmware (--shared-font-dir):",
                 &mut runtime.shared_font_dir,
+                &user_dirs.shared_font_dir(),
+                user_dirs.root(),
                 actions,
             );
             render_dir_picker_row(
                 ui,
                 "Mods (--mod-dir, NSP/XCI/ExeFS):",
                 &mut runtime.mod_dir,
+                &user_dirs.mod_dir(),
+                user_dirs.root(),
                 actions,
             );
+            ui.label("Configuração:");
+            ui.label(
+                RichText::new(user_dirs.gui_config_file().display().to_string())
+                    .small()
+                    .color(Color32::from_gray(160)),
+            );
+            ui.end_row();
+            ui.label("Pasta de Logs:");
+            ui.label(
+                RichText::new(user_dirs.logs_dir().display().to_string())
+                    .small()
+                    .color(Color32::from_gray(160)),
+            );
+            ui.end_row();
         });
 }
 
@@ -540,6 +705,7 @@ const fn fullscreen_label(mode: FullscreenMode) -> &'static str {
 fn render_appearance_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
+    user_dirs: &UserDataDirs,
     catalog: &ThemeCatalog,
     actions: &mut SettingsActions,
 ) {
@@ -673,7 +839,13 @@ fn render_appearance_section(
                 let text = settings.custom_themes_dir.as_deref().unwrap_or("(nenhuma)");
                 ui.label(text);
                 if ui.button("Escolher...").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    && let Some(dir) = file_dialog_for_dir(
+                        settings.custom_themes_dir.as_deref(),
+                        None,
+                        false,
+                        user_dirs.root(),
+                    )
+                    .pick_folder()
                 {
                     settings.custom_themes_dir = Some(dir.to_string_lossy().into_owned());
                     actions.save_settings = true;
@@ -690,6 +862,7 @@ fn render_appearance_section(
 fn render_library_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
+    user_dirs: &UserDataDirs,
     actions: &mut SettingsActions,
 ) {
     let mut remove_idx: Option<usize> = None;
@@ -707,8 +880,10 @@ fn render_library_section(
         actions.rescan_library = true;
     }
     ui.horizontal(|ui| {
+        let last_game_dir = settings.game_dirs.last().map(String::as_str);
         if ui.button("+ Adicionar pasta de jogos").clicked()
-            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            && let Some(dir) =
+                file_dialog_for_dir(last_game_dir, None, false, user_dirs.root()).pick_folder()
         {
             let s = dir.to_string_lossy().into_owned();
             if !settings.game_dirs.contains(&s) {
@@ -726,7 +901,13 @@ fn render_library_section(
         ui.label("Pasta de metadados e capas (Vibeden user/config):");
         ui.label(settings.metadata_dir.as_deref().unwrap_or("(automático)"));
         if ui.button("Escolher...").clicked()
-            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            && let Some(dir) = file_dialog_for_dir(
+                settings.metadata_dir.as_deref(),
+                Some(&user_dirs.config_dir()),
+                false,
+                user_dirs.root(),
+            )
+            .pick_folder()
         {
             settings.metadata_dir = Some(dir.to_string_lossy().into_owned());
             actions.save_settings = true;
@@ -1018,6 +1199,7 @@ const fn key_action_label(action: KeyAction) -> &'static str {
 fn render_emulation_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
+    user_dirs: &UserDataDirs,
     actions: &mut SettingsActions,
 ) {
     egui::Grid::new("settings_emu_grid")
@@ -1096,21 +1278,14 @@ fn render_emulation_section(
                 });
             ui.end_row();
 
-            ui.label("Pasta SD Card:");
-            ui.horizontal(|ui| {
-                ui.label(settings.sd_dir.as_deref().unwrap_or("(padrão)"));
-                if ui.button("Escolher...").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    settings.sd_dir = Some(dir.to_string_lossy().into_owned());
-                    actions.save_settings = true;
-                }
-                if settings.sd_dir.is_some() && ui.small_button("Limpar").clicked() {
-                    settings.sd_dir = None;
-                    actions.save_settings = true;
-                }
-            });
-            ui.end_row();
+            render_dir_picker_row(
+                ui,
+                "Pasta SD Card:",
+                &mut settings.sd_dir,
+                &user_dirs.sdmc_dir(),
+                user_dirs.root(),
+                actions,
+            );
 
             ui.label("Arquivo prod.keys:");
             ui.horizontal(|ui| {
@@ -1125,9 +1300,14 @@ fn render_emulation_section(
                     ui.label("(não configurado)");
                 }
                 if ui.button("Escolher...").clicked()
-                    && let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Switch Keys (prod.keys)", &["keys"])
-                        .pick_file()
+                    && let Some(file) = file_dialog_for_file(
+                        settings.prod_keys_path.as_deref(),
+                        Some(&user_dirs.keys_dir()),
+                        true,
+                        user_dirs.root(),
+                    )
+                    .add_filter("Switch Keys (prod.keys)", &["keys"])
+                    .pick_file()
                 {
                     settings.prod_keys_path = Some(file.to_string_lossy().into_owned());
                     actions.save_settings = true;
@@ -1171,6 +1351,7 @@ fn render_emulation_section(
 fn render_logs_diagnostics_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
+    user_dirs: &UserDataDirs,
     diagnostics: &[String],
     actions: &mut SettingsActions,
 ) {
@@ -1270,7 +1451,7 @@ fn render_logs_diagnostics_section(
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui.button("Abrir pasta de logs").clicked() {
-            open_logs_folder();
+            open_logs_folder(&user_dirs.logs_dir());
         }
         if let Some(spec) = settings.format_viberden_stats_env() {
             ui.small(format!("VIBERDEN_STATS={spec}"));
@@ -1338,19 +1519,15 @@ fn log_level_label(level: GuiLogLevel) -> &'static str {
     }
 }
 
-fn open_logs_folder() {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"));
-    let _ = fs::create_dir_all(&dir);
+fn open_logs_folder(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer").arg(&dir).spawn();
+        let _ = Command::new("explorer").arg(dir).spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = Command::new("xdg-open").arg(&dir).spawn();
+        let _ = Command::new("xdg-open").arg(dir).spawn();
     }
 }
 
@@ -1458,5 +1635,220 @@ pub(crate) const fn mem_layout_label(mode: MemoryLayoutMode) -> &'static str {
         MemoryLayoutMode::Gb6 => "6 GiB",
         MemoryLayoutMode::Gb8 => "8 GiB",
         MemoryLayoutMode::Gb12 => "12 GiB (Switch 2)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use viberden_session::{UserDataDirs, UserDataEnv};
+
+    use super::{
+        ControlsPreviewState, SettingsTab, effective_default_save_dir, file_dialog_for_dir,
+        file_dialog_for_file, format_dir_row_display, resolve_dialog_start_dir,
+        resolve_dialog_start_dir_for_file, show_settings_window,
+    };
+
+    fn make_settings_ui_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "viberden-gui-settings-ui-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dir_row_display_and_effective_default_save_dir_match_cli_contract() {
+        let root = PathBuf::from("C:\\VibeRdenUser");
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(root.as_os_str()),
+            is_windows: true,
+            ..UserDataEnv::default()
+        });
+        assert_eq!(
+            effective_default_save_dir(None, &dirs),
+            dirs.sdmc_dir().join("viberden_saves")
+        );
+        assert_eq!(
+            effective_default_save_dir(Some("  "), &dirs),
+            dirs.sdmc_dir().join("viberden_saves")
+        );
+        assert_eq!(
+            effective_default_save_dir(Some("D:\\CustomSD"), &dirs),
+            PathBuf::from("D:\\CustomSD").join("viberden_saves")
+        );
+
+        assert_eq!(
+            format_dir_row_display(None, &dirs.sdmc_dir()),
+            (format!("{} (padrão)", dirs.sdmc_dir().display()), true)
+        );
+        assert_eq!(
+            format_dir_row_display(Some("  "), &dirs.sdmc_dir()),
+            (format!("{} (padrão)", dirs.sdmc_dir().display()), true)
+        );
+        assert_eq!(
+            format_dir_row_display(Some("D:\\MySD"), &dirs.sdmc_dir()),
+            (String::from("D:\\MySD"), false)
+        );
+    }
+
+    #[test]
+    fn dialog_start_dir_creates_managed_default_and_climbs_to_existing_ancestor() {
+        let dir = make_settings_ui_test_dir("dialog_start");
+        let managed_default = dir.join("user").join("sdmc");
+        let existing_cfg = dir.join("configured");
+        fs::create_dir_all(&existing_cfg).unwrap();
+
+        // 1. Configured existing directory wins.
+        let cfg_str = existing_cfg.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_dialog_start_dir(Some(&cfg_str), Some(&managed_default), true, &dir),
+            Some(existing_cfg.clone())
+        );
+
+        // 2. Configured non-existent nested child climbs to nearest existing ancestor.
+        let missing_child = existing_cfg.join("missing_a").join("missing_b");
+        let missing_str = missing_child.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_dialog_start_dir(Some(&missing_str), Some(&managed_default), false, &dir),
+            Some(existing_cfg.clone())
+        );
+
+        // 3. Configured file path climbs to its parent directory.
+        let dummy_file = existing_cfg.join("prod.keys");
+        fs::write(&dummy_file, b"").unwrap();
+        let file_str = dummy_file.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_dialog_start_dir(Some(&file_str), Some(&managed_default), false, &dir),
+            Some(existing_cfg)
+        );
+
+        // 4. Missing default_dir with ensure_default=false climbs without creating it.
+        assert!(!managed_default.exists());
+        assert_eq!(
+            resolve_dialog_start_dir(None, Some(&managed_default), false, &dir),
+            Some(dir.clone())
+        );
+        assert!(!managed_default.exists());
+
+        // 5. Missing default_dir with ensure_default=true creates and returns it.
+        assert_eq!(
+            resolve_dialog_start_dir(None, Some(&managed_default), true, &dir),
+            Some(managed_default.clone())
+        );
+        assert!(managed_default.is_dir());
+
+        // 6. None configured and None default falls back to fallback_root.
+        assert_eq!(
+            resolve_dialog_start_dir(None, None, false, &dir),
+            Some(dir.clone())
+        );
+
+        // 7. File-dialog start dir extracts parent of configured file and ignores blank strings.
+        assert_eq!(
+            resolve_dialog_start_dir_for_file(Some(&file_str), Some(&managed_default), false, &dir),
+            Some(dummy_file.parent().unwrap().to_path_buf())
+        );
+        assert_eq!(
+            resolve_dialog_start_dir_for_file(Some("   "), Some(&managed_default), false, &dir),
+            Some(managed_default.clone())
+        );
+
+        // Smoke-construct both rfd builders without invoking native UI.
+        let _d1 = file_dialog_for_dir(None, Some(&managed_default), false, &dir);
+        let _d2 = file_dialog_for_file(Some(&file_str), Some(&managed_default), false, &dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn collect_shape_texts(shapes: &[eframe::egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &eframe::egui::Shape, out: &mut String) {
+            match shape {
+                eframe::egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                eframe::egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn settings_window_renders_all_path_tabs_headlessly() {
+        let dir = make_settings_ui_test_dir("headless_render");
+        let user_root = dir.join("user");
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(user_root.as_os_str()),
+            is_windows: cfg!(windows),
+            ..UserDataEnv::default()
+        });
+        let ctx = eframe::egui::Context::default();
+        let mut settings = viberden_theme::GuiSettings::default();
+        let mut runtime = crate::runner::RuntimeSettings::default();
+        let catalog = viberden_theme::ThemeCatalog::builtin();
+        let mut remap = None;
+
+        for (tab, expected_needle) in [
+            (SettingsTab::Appearance, "Tema da Interface:"),
+            (SettingsTab::Filesystem, "Cartão SD (--sd-dir):"),
+            (SettingsTab::Library, "+ Adicionar pasta de jogos"),
+            (SettingsTab::Emulation, "Pasta SD Card:"),
+            (SettingsTab::LogsAndDiagnostics, "Nível de Log:"),
+        ] {
+            let mut open = true;
+            let mut cur_tab = tab;
+            let mut last_text = String::new();
+            for _ in 0..2 {
+                let raw = eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(1280.0, 900.0),
+                    )),
+                    ..eframe::egui::RawInput::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    let _ = show_settings_window(
+                        ctx,
+                        &mut open,
+                        &mut cur_tab,
+                        &mut settings,
+                        &mut runtime,
+                        &dirs,
+                        &catalog,
+                        &[],
+                        ControlsPreviewState::default(),
+                        &mut remap,
+                    );
+                });
+                last_text = collect_shape_texts(&out.shapes);
+            }
+            assert!(
+                last_text.contains(expected_needle),
+                "tab {tab:?} missing `{expected_needle}` in rendered text: {last_text}"
+            );
+            if tab == SettingsTab::Filesystem || tab == SettingsTab::Emulation {
+                let sdmc_label = format!("{} (padrão)", dirs.sdmc_dir().display());
+                assert!(
+                    last_text.contains(&sdmc_label),
+                    "tab {tab:?} must display resolved default SD path `{sdmc_label}`"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

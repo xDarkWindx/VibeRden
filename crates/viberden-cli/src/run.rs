@@ -1458,21 +1458,14 @@ fn host_private_pipeline_cache_root_from(
     primary_cache_dir: Option<&std::ffi::OsStr>,
     unix_home_dir: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = primary_cache_dir.filter(|v| !v.is_empty()) {
-        #[cfg(windows)]
-        return Some(PathBuf::from(dir).join("VibeRden").join("pipeline-cache"));
-        #[cfg(not(windows))]
-        return Some(PathBuf::from(dir).join("viberden").join("pipeline-cache"));
-    }
-    if let Some(home) = unix_home_dir.filter(|v| !v.is_empty()) {
-        return Some(
-            PathBuf::from(home)
-                .join(".cache")
-                .join("viberden")
-                .join("pipeline-cache"),
-        );
-    }
-    None
+    let env = viberden_session::UserDataEnv {
+        windows_local_appdata: primary_cache_dir,
+        unix_xdg_cache_home: primary_cache_dir,
+        unix_home: unix_home_dir,
+        is_windows: cfg!(windows) && unix_home_dir.is_none(),
+        ..viberden_session::UserDataEnv::default()
+    };
+    viberden_session::resolve_host_private_pipeline_cache_root(&env)
 }
 
 /// Resolves a host-private `VkPipelineCache` path keyed by canonical `sd_dir` hash, failing closed
@@ -2301,11 +2294,7 @@ fn is_compatible_update_title_id(base_title_id: u64, update_title_id: u64) -> bo
 }
 
 fn resolve_save_dir(save_dir: Option<&Path>, sd_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = save_dir {
-        Some(dir.to_path_buf())
-    } else {
-        sd_dir.map(|sd| sd.join("viberden_saves"))
-    }
+    viberden_session::resolve_effective_save_dir(save_dir, sd_dir)
 }
 
 const fn pl_shared_font_label(has_host_dir: bool) -> &'static str {
@@ -11043,11 +11032,38 @@ mod tests {
         );
         assert_eq!(
             super::host_private_pipeline_cache_root_from(
+                Some(std::ffi::OsStr::new("/xdg-cache")),
+                Some(std::ffi::OsStr::new("/home/u"))
+            ),
+            Some(
+                PathBuf::from("/xdg-cache")
+                    .join("viberden")
+                    .join("pipeline-cache")
+            )
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(
                 Some(std::ffi::OsStr::new("C:\\AppData")),
                 None
+            ),
+            Some(
+                PathBuf::from("C:\\AppData")
+                    .join("VibeRden")
+                    .join("pipeline-cache")
             )
-            .and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string)),
-            Some(std::ffi::OsString::from("pipeline-cache"))
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(
+                Some(std::ffi::OsStr::new("/var/cache")),
+                None
+            ),
+            Some(
+                PathBuf::from("/var/cache")
+                    .join("viberden")
+                    .join("pipeline-cache")
+            )
         );
         assert!(
             super::host_private_pipeline_cache_root()

@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 18;
+pub const TRANSLATOR_REVISION: u32 = 19;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -575,6 +575,74 @@ impl Default for ViewportSwizzle {
     }
 }
 
+/// Geometry shader input primitive topology (supplied by Maxwell 3D draw topology).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GeometryInputTopology {
+    Points,
+    Lines,
+    LinesAdjacency,
+    #[default]
+    Triangles,
+    TrianglesAdjacency,
+}
+
+impl GeometryInputTopology {
+    /// Number of input vertices per primitive (`1, 2, 4, 3, 6`).
+    #[must_use]
+    pub const fn vertex_count(self) -> u32 {
+        match self {
+            Self::Points => 1,
+            Self::Lines => 2,
+            Self::LinesAdjacency => 4,
+            Self::Triangles => 3,
+            Self::TrianglesAdjacency => 6,
+        }
+    }
+
+    /// Stable numeric discriminant for deterministic [`ShaderCacheKey`] hashing.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Points => 0,
+            Self::Lines => 1,
+            Self::LinesAdjacency => 2,
+            Self::Triangles => 3,
+            Self::TrianglesAdjacency => 4,
+        }
+    }
+}
+
+/// Geometry shader output primitive topology (decoded from Maxwell SPH `common3[27:24]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeometryOutputTopology {
+    Points,
+    LineStrip,
+    TriangleStrip,
+}
+
+impl GeometryOutputTopology {
+    /// Decodes Maxwell SPH `common3[27:24]` (`1=PointList, 6=LineStrip, 7=TriangleStrip`).
+    #[must_use]
+    pub const fn from_sph_raw(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Points),
+            6 => Some(Self::LineStrip),
+            7 => Some(Self::TriangleStrip),
+            _ => None,
+        }
+    }
+
+    /// Encodes as Maxwell SPH `common3[27:24]` raw value.
+    #[must_use]
+    pub const fn to_sph_raw(self) -> u8 {
+        match self {
+            Self::Points => 1,
+            Self::LineStrip => 6,
+            Self::TriangleStrip => 7,
+        }
+    }
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[expect(
     clippy::struct_excessive_bools,
@@ -618,6 +686,8 @@ pub struct TranslateConfig {
     /// coordinates by `vecN(OpImageQuerySizeLod(img, 0))` instead of using Vulkan
     /// `unnormalizedCoordinates` samplers.
     pub unnormalized_tex_mask: u128,
+    /// Geometry shader input primitive topology (`InputPoints`/`InputLines`/`Triangles`/adjacency).
+    pub geometry_input_topology: GeometryInputTopology,
 }
 
 impl Default for TranslateConfig {
@@ -638,6 +708,7 @@ impl Default for TranslateConfig {
             convert_depth_mode_minus_one_to_one: false,
             mandated_early_z: false,
             unnormalized_tex_mask: 0,
+            geometry_input_topology: GeometryInputTopology::Triangles,
         }
     }
 }
@@ -826,6 +897,9 @@ impl ShaderCacheKey {
                     hasher.write_u64(config.viewport_swizzle.packed());
                     hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
                 }
+            }
+            ShaderStage::Geometry => {
+                hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
             }
             _ => hasher.write_u64(0),
         }

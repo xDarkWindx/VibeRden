@@ -947,9 +947,12 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::MovImm
             | MaxwellOpcode::Mov32i
             | MaxwellOpcode::Ldc => self.lower_mov_or_ldc(opcode, raw, guard, off),
-            MaxwellOpcode::Ald | MaxwellOpcode::Ast | MaxwellOpcode::Ipa => {
-                self.lower_attr_op(opcode, raw, guard, off)
-            }
+            MaxwellOpcode::Ald
+            | MaxwellOpcode::Ast
+            | MaxwellOpcode::Ipa
+            | MaxwellOpcode::OutReg
+            | MaxwellOpcode::OutCbuf
+            | MaxwellOpcode::OutImm => self.lower_attr_op(opcode, raw, guard, off),
             MaxwellOpcode::S2r => self.lower_s2r(raw, guard, off),
             MaxwellOpcode::Vote => self.lower_vote(raw, guard, off),
             MaxwellOpcode::VoteVtg => Err(ShaderError::UnsupportedFeature {
@@ -1063,10 +1066,31 @@ pub fn lower_maxwell(
 ) -> Result<MaxwellLowerOutput, ShaderError> {
     if !matches!(
         header.stage,
-        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment | ShaderStage::Compute
     ) {
         return Err(ShaderError::UnsupportedStage(header.stage));
     }
+    let geometry_info = if header.stage == ShaderStage::Geometry {
+        let output_topology = header
+            .gs_output_topology()
+            .ok_or(ShaderError::InvalidHeader {
+                reason: "unsupported Geometry shader output_topology in common3",
+            })?;
+        let max_output_vertices = u32::from(header.gs_max_output_vertices);
+        if max_output_vertices == 0 || max_output_vertices > 1024 {
+            return Err(ShaderError::InvalidHeader {
+                reason: "Geometry shader max_output_vertices must be in 1..=1024",
+            });
+        }
+        Some(crate::ir::GeometryInfo {
+            input_topology: config.geometry_input_topology,
+            output_topology,
+            max_output_vertices,
+            invocations: header.gs_invocations(),
+        })
+    } else {
+        None
+    };
     if header.local_memory_size.div_ceil(4) > u64::from(crate::ir::MAX_LOCAL_MEM_WORDS) {
         return Err(ShaderError::UnsupportedFeature {
             offset: 0,
@@ -1076,9 +1100,12 @@ pub fn lower_maxwell(
 
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words) {
-        return cfg::lower_maxwell_general_cfg(header, &words, config);
+        let mut out = cfg::lower_maxwell_general_cfg(header, &words, config)?;
+        out.program.geometry = geometry_info;
+        return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
+    ctx.program.geometry = geometry_info;
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`

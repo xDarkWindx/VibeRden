@@ -25,36 +25,48 @@ use crate::ir::{AttrId, BlockId, Inst, IrProgram, SysVal, TexLodMode, TexTarget,
 
 pub(super) fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
     match (stage, attr) {
-        (ShaderStage::Fragment, AttrId::Position(c)) if c < 4 => {
+        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::Position(c)) if c < 4 => {
             Some((VarKey::InputPosition, u32::from(c)))
         }
+        (ShaderStage::Geometry, AttrId::PointSize) => Some((VarKey::InputPointSize, 0)),
         (ShaderStage::Fragment, AttrId::PointCoord(c)) if c < 2 => {
             Some((VarKey::InputPointCoord, u32::from(c)))
         }
-        (ShaderStage::Fragment, AttrId::ClipDistance(c)) if c < 8 => {
+        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::ClipDistance(c)) if c < 8 => {
             Some((VarKey::InputClipDistance, u32::from(c)))
         }
         (ShaderStage::Fragment, AttrId::Layer) => Some((VarKey::InputLayer, 0)),
         (ShaderStage::Fragment, AttrId::ViewportIndex) => Some((VarKey::InputViewportIndex, 0)),
-        (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::Generic(loc, c)) if c < 4 => {
-            Some((VarKey::InputGeneric(loc), u32::from(c)))
+        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::PrimitiveId) => {
+            Some((VarKey::InputPrimitiveId, 0))
         }
+        (
+            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment,
+            AttrId::Generic(loc, c),
+        ) if c < 4 => Some((VarKey::InputGeneric(loc), u32::from(c))),
         _ => None,
     }
 }
 
 pub(super) fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
     match (stage, attr) {
-        (ShaderStage::Vertex, AttrId::Position(c)) if c < 4 => {
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Position(c)) if c < 4 => {
             Some((VarKey::OutputPosition, u32::from(c)))
         }
-        (ShaderStage::Vertex, AttrId::PointSize) => Some((VarKey::OutputPointSize, 0)),
-        (ShaderStage::Vertex, AttrId::ClipDistance(c)) if c < 8 => {
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::PointSize) => {
+            Some((VarKey::OutputPointSize, 0))
+        }
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::ClipDistance(c)) if c < 8 => {
             Some((VarKey::OutputClipDistance, u32::from(c)))
         }
-        (ShaderStage::Vertex, AttrId::Layer) => Some((VarKey::OutputLayer, 0)),
-        (ShaderStage::Vertex, AttrId::ViewportIndex) => Some((VarKey::OutputViewportIndex, 0)),
-        (ShaderStage::Vertex, AttrId::Generic(loc, c)) if c < 4 => {
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Layer) => {
+            Some((VarKey::OutputLayer, 0))
+        }
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::ViewportIndex) => {
+            Some((VarKey::OutputViewportIndex, 0))
+        }
+        (ShaderStage::Geometry, AttrId::PrimitiveId) => Some((VarKey::OutputPrimitiveId, 0)),
+        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Generic(loc, c)) if c < 4 => {
             Some((VarKey::OutputGeneric(loc), u32::from(c)))
         }
         (ShaderStage::Fragment, AttrId::ColorTarget(rt, c)) if c < 4 => {
@@ -1370,7 +1382,7 @@ pub(super) fn emit_store_attr_inst(
         reason: "invalid output attribute for stage",
     })?;
     if key == VarKey::OutputPointSize {
-        if b.config.fixed_state_point_size.is_some() {
+        if b.stage == ShaderStage::Vertex && b.config.fixed_state_point_size.is_some() {
             return Ok(());
         }
         let var_id = b.declare_io_var(key)?;
@@ -1389,7 +1401,10 @@ pub(super) fn emit_store_attr_inst(
         push_op(&mut b.body, OP_STORE, &[var_id, out_id]);
         return Ok(());
     }
-    if matches!(key, VarKey::OutputLayer | VarKey::OutputViewportIndex) {
+    if matches!(
+        key,
+        VarKey::OutputLayer | VarKey::OutputViewportIndex | VarKey::OutputPrimitiveId
+    ) {
         let var_id = b.declare_io_var(key)?;
         let src_id = lookup_val(value, val_map)?;
         let ty_i32 = b.ty_i32();

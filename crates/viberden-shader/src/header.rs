@@ -3,7 +3,7 @@
 //! Layout verified against NVIDIA Open GPU Doc (`Shader-Program-Header.html`) and
 //! `Vibeden/src/shader_recompiler/program_header.h`.
 
-use crate::contract::{ShaderError, ShaderStage};
+use crate::contract::{GeometryOutputTopology, ShaderError, ShaderStage};
 
 /// Exact byte length of a Maxwell Shader Program Header (SPH).
 pub const MAXWELL_HEADER_BYTES: usize = 80;
@@ -58,6 +58,12 @@ pub struct MaxwellHeader {
     pub does_fp64: bool,
     pub local_memory_size: u64,
     pub local_memory_crs_size: u32,
+    /// `common2[31:24]`: Geometry shader invocations per input primitive (`0` or `1` -> 1 invocation).
+    pub gs_threads_per_input_primitive: u8,
+    /// `common3[27:24]`: raw Geometry shader output topology (`1=PointList, 6=LineStrip, 7=TriangleStrip`).
+    pub gs_output_topology_raw: u8,
+    /// `common4[11:0]`: Geometry shader maximum emitted vertices per invocation.
+    pub gs_max_output_vertices: u16,
     /// VTG input position mask (`[7:4]` of `imap_systemb`) or PS position mask.
     pub imap_position_mask: u8,
     /// VTG output position mask (`[7:4]` of `omap_systemb`); 0 for PS.
@@ -173,6 +179,9 @@ impl MaxwellHeader {
         let common3 = read_u32_le(&raw, 12).ok_or(ShaderError::InvalidHeader {
             reason: "missing common3",
         })?;
+        let common4 = read_u32_le(&raw, 16).ok_or(ShaderError::InvalidHeader {
+            reason: "missing common4",
+        })?;
 
         let (sph_type, stage) = parse_stage_and_sph(common0)?;
         let version = u8::try_from((common0 >> 5) & 0x1F).unwrap_or(0);
@@ -187,6 +196,9 @@ impl MaxwellHeader {
         let high = u64::from(common2 & 0x00FF_FFFF);
         let local_memory_size = low.wrapping_add(high << 24);
         let local_memory_crs_size = common3 & 0x00FF_FFFF;
+        let gs_threads_per_input_primitive = u8::try_from((common2 >> 24) & 0xFF).unwrap_or(0);
+        let gs_output_topology_raw = u8::try_from((common3 >> 24) & 0x0F).unwrap_or(0);
+        let gs_max_output_vertices = u16::try_from(common4 & 0x0FFF).unwrap_or(0);
 
         let imap_systemb = raw.get(23).copied().unwrap_or(0);
         let imap_position_mask = imap_systemb >> 4;
@@ -245,6 +257,9 @@ impl MaxwellHeader {
             does_fp64,
             local_memory_size,
             local_memory_crs_size,
+            gs_threads_per_input_primitive,
+            gs_output_topology_raw,
+            gs_max_output_vertices,
             imap_position_mask,
             omap_position_mask,
             vtg_imap_generic: vtg_in_generic,
@@ -324,6 +339,57 @@ impl MaxwellHeader {
         let packed_out = pack_generic_nibbles(&omap);
         if let Some(dst) = raw.get_mut(54..70) {
             dst.copy_from_slice(&packed_out);
+        }
+        raw
+    }
+
+    /// Returns the parsed Geometry shader output topology (`common3[27:24]`).
+    #[must_use]
+    pub const fn gs_output_topology(&self) -> Option<GeometryOutputTopology> {
+        GeometryOutputTopology::from_sph_raw(self.gs_output_topology_raw)
+    }
+
+    /// Returns the effective Geometry shader invocation count (`common2[31:24].max(1)`).
+    #[must_use]
+    pub const fn gs_invocations(&self) -> u32 {
+        if self.gs_threads_per_input_primitive == 0 {
+            1
+        } else {
+            self.gs_threads_per_input_primitive as u32
+        }
+    }
+
+    /// Constructs a valid synthetic 80-byte VTG Geometry header for testing.
+    #[must_use]
+    pub fn synthetic_geometry(
+        output_topology: GeometryOutputTopology,
+        max_output_vertices: u16,
+        invocations: u8,
+        output_position_mask: u8,
+    ) -> [u8; MAXWELL_HEADER_BYTES] {
+        let mut raw = [0u8; MAXWELL_HEADER_BYTES];
+        // sph_type=1 (VTG), version=3, shader_type=4 (Geometry), sass_version=1
+        let common0: u32 = 1u32
+            .wrapping_add(3 << 5)
+            .wrapping_add(4 << 10)
+            .wrapping_add(1 << 17);
+        let common2: u32 = u32::from(invocations) << 24;
+        let common3: u32 = u32::from(output_topology.to_sph_raw()) << 24;
+        let common4: u32 = u32::from(max_output_vertices & 0x0FFF);
+        if let Some(dst) = raw.get_mut(0..4) {
+            dst.copy_from_slice(&common0.to_le_bytes());
+        }
+        if let Some(dst) = raw.get_mut(8..12) {
+            dst.copy_from_slice(&common2.to_le_bytes());
+        }
+        if let Some(dst) = raw.get_mut(12..16) {
+            dst.copy_from_slice(&common3.to_le_bytes());
+        }
+        if let Some(dst) = raw.get_mut(16..20) {
+            dst.copy_from_slice(&common4.to_le_bytes());
+        }
+        if let Some(sysb) = raw.get_mut(53) {
+            *sysb = output_position_mask << 4;
         }
         raw
     }

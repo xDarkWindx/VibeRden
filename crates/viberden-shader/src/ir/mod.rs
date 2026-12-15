@@ -9,7 +9,7 @@ pub use pass::{
 
 use std::collections::BTreeMap;
 
-use crate::contract::ShaderStage;
+use crate::contract::{GeometryInputTopology, GeometryOutputTopology, ShaderStage};
 use crate::header::PixelImap;
 
 /// Value types in the Ampere-superset SSA IR.
@@ -64,6 +64,8 @@ pub enum AttrId {
     Layer,
     /// Built-in viewport array index (`gl_ViewportIndex`, Maxwell `0x068`, 32-bit integer).
     ViewportIndex,
+    /// Built-in primitive ID (`gl_PrimitiveID`, Maxwell `0x060`, 32-bit integer; GS/FS input, GS output).
+    PrimitiveId,
 }
 
 /// Built-in integer system value (`ALD` system attributes and `S2R` special registers).
@@ -287,10 +289,19 @@ pub enum Inst {
     LoadAttr {
         attr: AttrId,
     },
+    /// Per-vertex Geometry shader attribute load (`ALD` with vertex index register).
+    LoadAttrVertex {
+        attr: AttrId,
+        vertex: ValueId,
+    },
     StoreAttr {
         attr: AttrId,
         value: ValueId,
     },
+    /// Geometry shader vertex emission (`OUT.EMIT` -> SPIR-V `OpEmitVertex`).
+    EmitVertex,
+    /// Geometry shader primitive termination (`OUT.CUT` -> SPIR-V `OpEndPrimitive`).
+    EndPrimitive,
     LoadCbuf {
         binding: u32,
         byte_offset: u32,
@@ -797,10 +808,20 @@ pub struct ResourceInfo {
     pub bindless: BindlessMeta,
 }
 
+/// Geometry shader execution metadata extracted from Maxwell SPH + [`crate::TranslateConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GeometryInfo {
+    pub input_topology: GeometryInputTopology,
+    pub output_topology: GeometryOutputTopology,
+    pub max_output_vertices: u32,
+    pub invocations: u32,
+}
+
 /// Complete SSA IR program for a single shader entry point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrProgram {
     pub stage: ShaderStage,
+    pub geometry: Option<GeometryInfo>,
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
@@ -817,6 +838,7 @@ impl IrProgram {
     pub fn new(stage: ShaderStage) -> Self {
         Self {
             stage,
+            geometry: None,
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),

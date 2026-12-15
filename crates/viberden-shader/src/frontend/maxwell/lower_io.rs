@@ -15,6 +15,9 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
             detail: "unaligned attribute byte offset",
         });
     }
+    if byte_offset == 0x60 {
+        return Ok(AttrId::PrimitiveId);
+    }
     if byte_offset == 0x64 {
         return Ok(AttrId::Layer);
     }
@@ -363,103 +366,205 @@ impl LowerCtx<'_> {
         off: u32,
     ) -> Result<(), ShaderError> {
         match opcode {
-            MaxwellOpcode::Ald => {
-                let index_reg = reg_field(raw, 8);
-                let patch = ((raw >> 31) & 1) != 0;
-                let output_read = ((raw >> 32) & 1) != 0;
-                if usize::from(index_reg) != REG_RZ || patch || output_read {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "ALD indexed, patch, or output-read (.O) load",
-                    });
-                }
-                let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
-                let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
-                let dest = reg_field(raw, 0);
-                for e in 0..elems {
-                    let byte_off = base_off.saturating_add(e.saturating_mul(4));
-                    let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
-                    match byte_off {
-                        0x2F8 => {
-                            if self.header.stage != ShaderStage::Vertex {
-                                return Err(ShaderError::UnsupportedFeature {
-                                    offset: off,
-                                    detail: "ALD InstanceId only valid in vertex stage",
-                                });
-                            }
-                            let val = self
-                                .emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::InstanceIndex));
-                            self.write_u32(reg, val, guard);
-                        }
-                        0x2FC => {
-                            if self.header.stage != ShaderStage::Vertex {
-                                return Err(ShaderError::UnsupportedFeature {
-                                    offset: off,
-                                    detail: "ALD VertexId only valid in vertex stage",
-                                });
-                            }
-                            let val =
-                                self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
-                            self.write_u32(reg, val, guard);
-                        }
-                        _ => {
-                            let attr = attr_from_byte_offset(byte_off, off)?;
-                            match (self.header.stage, attr) {
-                                (ShaderStage::Vertex, AttrId::Position(_)) => {
-                                    return Err(ShaderError::UnsupportedFeature {
-                                        offset: off,
-                                        detail: "ALD Position not valid in vertex stage",
-                                    });
-                                }
-                                (ShaderStage::Vertex, AttrId::PointCoord(_)) => {
-                                    return Err(ShaderError::UnsupportedFeature {
-                                        offset: off,
-                                        detail: "ALD PointCoord not valid in vertex stage",
-                                    });
-                                }
-                                (
-                                    ShaderStage::Vertex,
-                                    AttrId::ClipDistance(_) | AttrId::Layer | AttrId::ViewportIndex,
-                                ) => {
-                                    return Err(ShaderError::UnsupportedFeature {
-                                        offset: off,
-                                        detail: "ALD ClipDistance/Layer/ViewportIndex not valid in vertex stage",
-                                    });
-                                }
-                                (_, AttrId::PointSize) => {
-                                    return Err(ShaderError::UnsupportedFeature {
-                                        offset: off,
-                                        detail: "ALD PointSize not valid as shader input",
-                                    });
-                                }
-                                (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
-                                    self.record_fragment_generic_imap(slot, comp, off)?;
-                                }
-                                _ => {}
-                            }
-                            if matches!(attr, AttrId::Layer | AttrId::ViewportIndex) {
-                                let val = self.emit(Some(IrType::U32), Inst::LoadAttr { attr });
-                                self.write_u32(reg, val, guard);
-                            } else {
-                                let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-                                self.write_f32(reg, val, guard);
-                            }
-                        }
-                    }
-                }
-            }
+            MaxwellOpcode::Ald => self.lower_ald(raw, guard, off)?,
             MaxwellOpcode::Ast => self.lower_ast(raw, guard, off)?,
             MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
+            MaxwellOpcode::OutReg | MaxwellOpcode::OutCbuf | MaxwellOpcode::OutImm => {
+                self.lower_out(opcode, raw, guard, off)?;
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn lower_ast(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
-        if self.header.stage != ShaderStage::Vertex {
+    fn lower_ald(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        let index_reg = reg_field(raw, 8);
+        let patch = ((raw >> 31) & 1) != 0;
+        let output_read = ((raw >> 32) & 1) != 0;
+        if (usize::from(index_reg) != REG_RZ && self.header.stage != ShaderStage::Geometry)
+            || patch
+            || output_read
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
-                detail: "AST only valid in vertex stage",
+                detail: "ALD indexed, patch, or output-read (.O) load",
+            });
+        }
+        let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
+        let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
+        let dest = reg_field(raw, 0);
+        for e in 0..elems {
+            let byte_off = base_off.saturating_add(e.saturating_mul(4));
+            let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
+            match byte_off {
+                0x2F8 => {
+                    if self.header.stage != ShaderStage::Vertex {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "ALD InstanceId only valid in vertex stage",
+                        });
+                    }
+                    let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::InstanceIndex));
+                    self.write_u32(reg, val, guard);
+                }
+                0x2FC => {
+                    if self.header.stage != ShaderStage::Vertex {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "ALD VertexId only valid in vertex stage",
+                        });
+                    }
+                    let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+                    self.write_u32(reg, val, guard);
+                }
+                _ => {
+                    let attr = attr_from_byte_offset(byte_off, off)?;
+                    match (self.header.stage, attr) {
+                        (ShaderStage::Vertex, AttrId::Position(_)) => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "ALD Position not valid in vertex stage",
+                            });
+                        }
+                        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::PointCoord(_)) => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "ALD PointCoord not valid in vertex/geometry stage",
+                            });
+                        }
+                        (
+                            ShaderStage::Vertex,
+                            AttrId::ClipDistance(_)
+                            | AttrId::Layer
+                            | AttrId::ViewportIndex
+                            | AttrId::PrimitiveId,
+                        )
+                        | (ShaderStage::Geometry, AttrId::Layer | AttrId::ViewportIndex) => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "ALD ClipDistance/Layer/ViewportIndex/PrimitiveId not valid in stage",
+                            });
+                        }
+                        (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::PointSize) => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "ALD PointSize not valid as shader input",
+                            });
+                        }
+                        (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
+                            self.record_fragment_generic_imap(slot, comp, off)?;
+                        }
+                        _ => {}
+                    }
+                    if matches!(
+                        attr,
+                        AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
+                    ) {
+                        let val = self.emit(Some(IrType::U32), Inst::LoadAttr { attr });
+                        self.write_u32(reg, val, guard);
+                    } else if self.header.stage == ShaderStage::Geometry {
+                        let vertex = if usize::from(index_reg) == REG_RZ {
+                            self.const_u32(0)
+                        } else {
+                            self.read_u32(index_reg)
+                        };
+                        let val =
+                            self.emit(Some(IrType::F32), Inst::LoadAttrVertex { attr, vertex });
+                        self.write_f32(reg, val, guard);
+                    } else {
+                        let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                        self.write_f32(reg, val, guard);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_out(
+        &mut self,
+        opcode: MaxwellOpcode,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Geometry {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "OUT only valid in geometry stage",
+            });
+        }
+        match opcode {
+            MaxwellOpcode::OutImm => {
+                if ((raw >> 20) & 3) != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "OUT non-zero stream not supported",
+                    });
+                }
+            }
+            MaxwellOpcode::OutReg => {
+                if usize::from(reg_field(raw, 20)) != REG_RZ {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "OUT non-zero or dynamic stream not supported",
+                    });
+                }
+            }
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "OUT cbuf stream not supported",
+                });
+            }
+        }
+        let emit = ((raw >> 39) & 1) != 0;
+        let cut = ((raw >> 40) & 1) != 0;
+        if emit || cut {
+            if let Some(cond) = guard {
+                let then_blk = self.program.new_block();
+                let merge_blk = self.program.reserve_block_id();
+                self.emit(
+                    None,
+                    Inst::CondBranch {
+                        cond,
+                        true_block: then_blk,
+                        false_block: merge_blk,
+                        merge_block: merge_blk,
+                    },
+                );
+                self.cur_block = then_blk;
+                if emit {
+                    self.emit(None, Inst::EmitVertex);
+                }
+                if cut {
+                    self.emit(None, Inst::EndPrimitive);
+                }
+                self.emit(None, Inst::Branch(merge_blk));
+                self.program.push_block(merge_blk);
+                self.cur_block = merge_blk;
+            } else {
+                if emit {
+                    self.emit(None, Inst::EmitVertex);
+                }
+                if cut {
+                    self.emit(None, Inst::EndPrimitive);
+                }
+            }
+        }
+        let zero = self.const_u32(0);
+        self.write_u32(reg_field(raw, 0), zero, guard);
+        Ok(())
+    }
+
+    fn lower_ast(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        if !matches!(
+            self.header.stage,
+            ShaderStage::Vertex | ShaderStage::Geometry
+        ) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "AST only valid in vertex or geometry stage",
             });
         }
         let index_reg = reg_field(raw, 8);
@@ -482,7 +587,14 @@ impl LowerCtx<'_> {
                     detail: "AST PointCoord not valid as vertex output",
                 });
             }
+            if attr == AttrId::PrimitiveId && self.header.stage == ShaderStage::Vertex {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "AST PrimitiveId not valid in vertex stage",
+                });
+            }
             if matches!(attr, AttrId::Layer | AttrId::ViewportIndex)
+                && self.header.stage == ShaderStage::Vertex
                 && !self.device_caps.supports_shader_viewport_index_layer
             {
                 return Err(ShaderError::UnsupportedFeature {
@@ -491,7 +603,10 @@ impl LowerCtx<'_> {
                 });
             }
             let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
-            let val = if matches!(attr, AttrId::Layer | AttrId::ViewportIndex) {
+            let val = if matches!(
+                attr,
+                AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
+            ) {
                 self.read_u32(reg)
             } else {
                 self.read_f32(reg)
@@ -558,11 +673,11 @@ impl LowerCtx<'_> {
         let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
         if matches!(
             attr,
-            AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex
+            AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
         ) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
-                detail: "IPA PointSize/Layer/ViewportIndex not valid in fragment stage",
+                detail: "IPA PointSize/Layer/ViewportIndex/PrimitiveId not valid in fragment stage",
             });
         }
         let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });

@@ -188,7 +188,7 @@ pub fn collect_resources(
                 | Inst::SampleTexGrad { .. } => {
                     record_tex_inst(&node.inst, &mut tex_keys)?;
                 }
-                Inst::LoadAttr { attr } => {
+                Inst::LoadAttr { attr } | Inst::LoadAttrVertex { attr, .. } => {
                     inputs.insert(attr);
                 }
                 Inst::StoreAttr { attr, .. } => {

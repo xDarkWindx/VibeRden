@@ -20,7 +20,8 @@ pub use backend::spirv::{
 pub use contract::{
     AlphaTestConfig, AlphaTestFunc, BINDING_PLAN_VERSION, BindingClass, BindingPlan,
     BindingPlanEntry, COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType, DeviceCaps,
-    MAX_COLOR_OUTPUT_TARGETS, MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,
+    GeometryInputTopology, GeometryOutputTopology, MAX_COLOR_OUTPUT_TARGETS,
+    MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,
     MAX_STORAGE_IMAGES_PER_STAGE, MAX_TEXTURES_PER_STAGE, MAX_UBOS_PER_STAGE,
     PUSH_CONSTANT_ABI_VERSION, PushConstantField, ResourceAccess, SSBO_BINDING_BASE,
     STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE, ShaderCacheKey, ShaderError, ShaderStage,

@@ -380,4 +380,130 @@ mod tests {
         assert!(translate_maxwell_to_spirv(&shfl_stream, &cfg32).is_ok());
         assert!(translate_maxwell_to_spirv(&shfl_stream, &cfg64).is_ok());
     }
+
+    #[test]
+    fn w24b_geometry_shader_header_out_and_cache_key_edges() {
+        use crate::backend::spirv::emit_spirv_with_config;
+        use crate::contract::{
+            GeometryInputTopology, GeometryOutputTopology, ShaderCacheKey, ShaderStage,
+        };
+        use crate::ir::{AttrId, BlockId, IrProgram};
+
+        let enc_out_imm = |emit: bool, cut: bool, stream: u64, pred: u64| -> u64 {
+            (0xF6E0u64 << 48)
+                | (u64::from(cut) << 40)
+                | (u64::from(emit) << 39)
+                | ((stream & 0xF_FFFF) << 20)
+                | (pred << 16)
+                | (255u64 << 8)
+                | 255
+        };
+        let build_gs = |hdr: [u8; 80], insns: &[u64]| -> Vec<u8> {
+            let mut out = hdr.to_vec();
+            for chunk in insns.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for j in 0..3 {
+                    let w = chunk.get(j).copied().unwrap_or(0x50B0_0000_0000_0000);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        // Header invocations: 0 -> 1, 3 -> 3; max_output_vertices 1024 ok, 1025 err.
+        let hdr0 = MaxwellHeader::synthetic_geometry(GeometryOutputTopology::Points, 1024, 0, 0xF);
+        assert_eq!(MaxwellHeader::parse(&hdr0).unwrap().gs_invocations(), 1);
+        let hdr3 = MaxwellHeader::synthetic_geometry(GeometryOutputTopology::Points, 1025, 3, 0xF);
+        assert_eq!(MaxwellHeader::parse(&hdr3).unwrap().gs_invocations(), 3);
+        let cfg = TranslateConfig::default();
+        assert!(translate_maxwell_to_spirv(&build_gs(hdr0, &[enc_exit()]), &cfg).is_ok());
+        assert!(translate_maxwell_to_spirv(&build_gs(hdr3, &[enc_exit()]), &cfg).is_err());
+
+        // ShaderCacheKey distinguishes all 5 GeometryInputTopology variants on Geometry stage.
+        let keys: Vec<ShaderCacheKey> = [
+            GeometryInputTopology::Points,
+            GeometryInputTopology::Lines,
+            GeometryInputTopology::LinesAdjacency,
+            GeometryInputTopology::Triangles,
+            GeometryInputTopology::TrianglesAdjacency,
+        ]
+        .into_iter()
+        .map(|topo| {
+            let c = TranslateConfig {
+                geometry_input_topology: topo,
+                ..TranslateConfig::default()
+            };
+            ShaderCacheKey::compute_for_config(&[0u8; 32], ShaderStage::Geometry, &hdr0, &c)
+        })
+        .collect();
+        for i in 0..keys.len() {
+            for j in i.saturating_add(1)..keys.len() {
+                assert_ne!(keys[i], keys[j]);
+            }
+        }
+
+        // OUT.REG (RZ ok, R1 err), OUT.CBUF (err), predicated OUT.IMM (emit+cut), cut-only, nop-out.
+        let out_reg_rz = (0xFBE0u64 << 48) | (1u64 << 39) | (255u64 << 20) | PRED_PT | 255;
+        let out_reg_nonzero = (0xFBE0u64 << 48) | (1u64 << 39) | (1u64 << 20) | PRED_PT | 255;
+        let out_cbuf = (0xEBE0u64 << 48) | (1u64 << 39) | PRED_PT | 255;
+        let isetp_p0 = (0x5B60u64 << 48)
+            | (5u64 << 49)
+            | (7u64 << 39)
+            | (255u64 << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | 7u64;
+        let gs_pred_out = build_gs(
+            hdr0,
+            &[
+                isetp_p0,
+                out_reg_rz,
+                enc_out_imm(true, true, 0, 0),
+                enc_out_imm(false, true, 0, 7),
+                enc_out_imm(false, false, 0, 7),
+                enc_exit(),
+            ],
+        );
+        assert!(translate_maxwell_to_spirv(&gs_pred_out, &cfg).is_ok());
+        assert!(
+            translate_maxwell_to_spirv(&build_gs(hdr0, &[out_reg_nonzero, enc_exit()]), &cfg)
+                .is_err()
+        );
+        assert!(
+            translate_maxwell_to_spirv(&build_gs(hdr0, &[out_cbuf, enc_exit()]), &cfg).is_err()
+        );
+
+        // GS ALD fail-closed: PointCoord (0x2E0), Layer (0x64), ViewportIndex (0x68);
+        // FS IPA of PrimitiveId (0x60) fails closed; GS AST of PointCoord fails closed.
+        for bad_off in [0x2E0u64, 0x64u64, 0x68u64] {
+            let ald = (0xEFD8u64 << 48) | (bad_off << 20) | PRED_PT | (255u64 << 8);
+            assert!(translate_maxwell_to_spirv(&build_gs(hdr0, &[ald, enc_exit()]), &cfg).is_err());
+        }
+        let gs_ast_pc = (0xEFF0u64 << 48) | (0x2E0u64 << 20) | PRED_PT | (255u64 << 8);
+        assert!(
+            translate_maxwell_to_spirv(&build_gs(hdr0, &[gs_ast_pc, enc_exit()]), &cfg).is_err()
+        );
+        let fs_ipa_prim = (0xE000u64 << 48) | ((0x60u64 / 4) << 30) | PRED_PT;
+        assert!(translate_maxwell_to_spirv(&build_fs(&[fs_ipa_prim, enc_exit()]), &cfg).is_err());
+
+        // Direct emit_spirv_with_config guards: Geometry missing GeometryInfo & LoadAttrVertex in VS.
+        let mut gs_no_info = IrProgram::new(ShaderStage::Geometry);
+        gs_no_info.push_block(BlockId(0));
+        gs_no_info.emit(BlockId(0), None, Inst::Return);
+        assert!(emit_spirv_with_config(&gs_no_info, &cfg.device_caps, &cfg).is_err());
+
+        let mut vs_bad_v = IrProgram::new(ShaderStage::Vertex);
+        vs_bad_v.push_block(BlockId(0));
+        let z = vs_bad_v.emit(BlockId(0), Some(IrType::U32), Inst::ConstU32(0));
+        vs_bad_v.emit(
+            BlockId(0),
+            Some(IrType::F32),
+            Inst::LoadAttrVertex {
+                attr: AttrId::Position(0),
+                vertex: z,
+            },
+        );
+        vs_bad_v.emit(BlockId(0), None, Inst::Return);
+        assert!(emit_spirv_with_config(&vs_bad_v, &cfg.device_caps, &cfg).is_err());
+    }
 }

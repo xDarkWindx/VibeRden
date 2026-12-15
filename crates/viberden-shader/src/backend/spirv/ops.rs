@@ -116,6 +116,7 @@ pub(super) const OP_BRANCH_CONDITIONAL: u16 = 250;
 pub(super) const OP_SWITCH: u16 = 251;
 pub(super) const OP_KILL: u16 = 252;
 pub(super) const OP_RETURN: u16 = 253;
+pub(super) const OP_ARRAY_LENGTH: u16 = 68;
 pub(super) const OP_ATOMIC_FADD_EXT: u16 = 6035;
 
 // Storage classes, capabilities, decorations, and GLSL.std.450 opcodes.

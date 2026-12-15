@@ -378,6 +378,14 @@ pub enum Inst {
     ControlBarrier,
     /// Memory-only barrier (`MEMBAR` -> `OpMemoryBarrier`).
     MemoryBarrier(BarrierScope),
+    /// Full-width SSBO bounds predicate (`eff = byte_offset + sub_off`, no prefix wrap,
+    /// `width_bytes <= physical_bytes`, and `eff <= physical_bytes - width_bytes`; `#249/#253`).
+    SsboInBounds {
+        cbuf_binding: u32,
+        cbuf_byte_offset: u32,
+        byte_offset: ValueId,
+        width_bytes: u32,
+    },
 }
 
 impl Inst {

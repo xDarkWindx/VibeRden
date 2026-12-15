@@ -75,6 +75,7 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_ARRAY_LENGTH: u16 = 68;
 
 fn result_id_offset(opcode: u16) -> Option<usize> {
     match opcode {
@@ -131,6 +132,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_ATOMIC_AND
         | OP_ATOMIC_OR
         | OP_ATOMIC_XOR
+        | OP_ARRAY_LENGTH
         | OP_ATOMIC_FADD_EXT => Some(2),
         _ => None,
     }

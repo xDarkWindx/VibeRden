@@ -7,12 +7,13 @@ use crate::backend::spirv::emit::SpirvBuilder;
 use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET,
-    OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE,
-    OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN,
-    OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH,
-    OP_BRANCH_CONDITIONAL, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_LABEL, OP_LOAD,
-    OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL,
-    OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_ULESS_THAN, OP_VARIABLE, SCOPE_DEVICE,
+    OP_ACCESS_CHAIN, OP_ARRAY_LENGTH, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE,
+    OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD, OP_ATOMIC_OR, OP_ATOMIC_SMAX,
+    OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND,
+    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_ISUB, OP_LABEL,
+    OP_LOAD, OP_LOGICAL_AND, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT,
+    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE,
     SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE,
     STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_WORKGROUP, push_op,
 };
@@ -212,14 +213,18 @@ impl SpirvBuilder<'_> {
     }
 }
 
-/// Computes `word_idx = (byte_offset + (low_u32(cbuf_addr) & (align - 1))) >> 2` directly in the
-/// shader (`#239 [B1]`, consuming 0 bytes of push constants).
-fn emit_ssbo_word_index(
+/// Computes `word_idx = (byte_offset + sub_off) >> 2` and a full-width prefix + upper-bound
+/// guard using `OpArrayLength`:
+/// `in_bounds = (eff >= sub_off) && (width <= physical_bytes) && (eff <= physical_bytes - width)`
+/// (`#239 [B1]`, `#249 [B1]`, `#253`, consuming 0 bytes of push constants).
+fn emit_ssbo_word_index_checked(
     b: &mut SpirvBuilder<'_>,
+    ssbo_var: u32,
     cbuf_binding: u32,
     cbuf_byte_offset: u32,
     byte_offset_id: u32,
-) -> Result<u32, ShaderError> {
+    width_bytes: u32,
+) -> Result<(u32, u32), ShaderError> {
     let (cbuf_var_id, _) =
         b.cbuf_vars
             .get(&cbuf_binding)
@@ -264,14 +269,117 @@ fn emit_ssbo_word_index(
         OP_IADD,
         &[b.ty_u32, eff_byte_off, byte_offset_id, sub_off],
     );
+    let no_wrap_prefix = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_UGREATER_THAN_EQUAL,
+        &[b.ty_bool, no_wrap_prefix, eff_byte_off, sub_off],
+    );
+
     let shift_two = b.const_u32(2);
+    let phys_words = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ARRAY_LENGTH,
+        &[b.ty_u32, phys_words, ssbo_var, 0],
+    );
+    let phys_bytes = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SHIFT_LEFT_LOGICAL,
+        &[b.ty_u32, phys_bytes, phys_words, shift_two],
+    );
+    let width_id = b.const_u32(width_bytes);
+    let has_room = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ULESS_THAN_EQUAL,
+        &[b.ty_bool, has_room, width_id, phys_bytes],
+    );
+    let max_eff = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ISUB,
+        &[b.ty_u32, max_eff, phys_bytes, width_id],
+    );
+    let within_upper = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ULESS_THAN_EQUAL,
+        &[b.ty_bool, within_upper, eff_byte_off, max_eff],
+    );
+    let upper_ok = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_LOGICAL_AND,
+        &[b.ty_bool, upper_ok, has_room, within_upper],
+    );
+    let in_bounds = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_LOGICAL_AND,
+        &[b.ty_bool, in_bounds, no_wrap_prefix, upper_ok],
+    );
+
     let word_idx = b.alloc_id();
     push_op(
         &mut b.body,
         OP_SHIFT_RIGHT_LOGICAL,
         &[b.ty_u32, word_idx, eff_byte_off, shift_two],
     );
-    Ok(word_idx)
+    Ok((word_idx, in_bounds))
+}
+
+fn emit_guarded_u32<F>(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    cond: u32,
+    emit_body: F,
+) -> u32
+where
+    F: FnOnce(&mut SpirvBuilder<'_>) -> u32,
+{
+    let pre_lbl = *cur_label;
+    let then_lbl = b.alloc_id();
+    let merge_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[cond, then_lbl, merge_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[then_lbl]);
+    let val = emit_body(b);
+    push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
+    let zero_id = b.const_u32(0);
+    let res = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[b.ty_u32, res, val, then_lbl, zero_id, pre_lbl],
+    );
+    *cur_label = merge_lbl;
+    res
+}
+
+fn emit_guarded_void<F>(b: &mut SpirvBuilder<'_>, cur_label: &mut u32, cond: u32, emit_body: F)
+where
+    F: FnOnce(&mut SpirvBuilder<'_>),
+{
+    let then_lbl = b.alloc_id();
+    let merge_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[cond, then_lbl, merge_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[then_lbl]);
+    emit_body(b);
+    push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
+    *cur_label = merge_lbl;
 }
 
 /// Emits a bounds-checked read or atomic on a fixed-size `Private` or `Workgroup` u32 array.
@@ -390,6 +498,7 @@ fn atomic_u32_opcode(op: AtomicOp) -> Option<u16> {
 
 fn emit_global_atomic_u32(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     cbuf_binding: u32,
     cbuf_byte_offset: u32,
     byte_offset_id: u32,
@@ -403,26 +512,35 @@ fn emit_global_atomic_u32(
                 word_offset: 0,
                 reason: "undeclared SSBO binding (run collect_resources first)",
             })?;
-    let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, byte_offset_id)?;
+    let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
+        b,
+        ssbo_var,
+        cbuf_binding,
+        cbuf_byte_offset,
+        byte_offset_id,
+        4,
+    )?;
     let zero_id = b.const_u32(0);
     let scope_id = b.const_u32(SCOPE_DEVICE);
     let sem_id = b.const_u32(SEMANTICS_NONE);
 
     if let Some(spv_op) = atomic_u32_opcode(op) {
         let (_, ptr_elem) = b.ensure_ssbo_u32_types();
-        let elem_ptr = b.alloc_id();
-        push_op(
-            &mut b.body,
-            OP_ACCESS_CHAIN,
-            &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-        );
-        let res = b.alloc_id();
-        push_op(
-            &mut b.body,
-            spv_op,
-            &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
-        );
-        return Ok(res);
+        return Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
+            let elem_ptr = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+            );
+            let res = b.alloc_id();
+            push_op(
+                &mut b.body,
+                spv_op,
+                &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
+            );
+            res
+        }));
     }
 
     // AtomicOp::F32Add requires VK_EXT_shader_atomic_float::shaderBufferFloat32AtomicAdd.
@@ -436,23 +554,66 @@ fn emit_global_atomic_u32(
         .enable(SpvCapabilities::ATOMIC_FLOAT32_ADD_EXT);
     let f32_var = b.declare_ssbo_f32_alias(cbuf_binding, cbuf_byte_offset, binding);
     let (_, ptr_elem_f32) = b.ensure_ssbo_f32_types();
-    let elem_ptr = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_ACCESS_CHAIN,
-        &[ptr_elem_f32, elem_ptr, f32_var, zero_id, word_idx],
-    );
-    let val_f32 = b.alloc_id();
-    push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, val_f32, val_id]);
-    let res_f32 = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_ATOMIC_FADD_EXT,
-        &[b.ty_f32, res_f32, elem_ptr, scope_id, sem_id, val_f32],
-    );
-    let bits_u32 = b.alloc_id();
-    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bits_u32, res_f32]);
-    Ok(bits_u32)
+    Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
+        let elem_ptr = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_elem_f32, elem_ptr, f32_var, zero_id, word_idx],
+        );
+        let val_f32 = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, val_f32, val_id]);
+        let res_f32 = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ATOMIC_FADD_EXT,
+            &[b.ty_f32, res_f32, elem_ptr, scope_id, sem_id, val_f32],
+        );
+        let bits_u32 = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bits_u32, res_f32]);
+        bits_u32
+    }))
+}
+
+fn emit_global_cas_u32(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    cbuf_binding: u32,
+    cbuf_byte_offset: u32,
+    off_id: u32,
+    cmp_id: u32,
+    val_id: u32,
+) -> Result<u32, ShaderError> {
+    let &(ssbo_var, _) =
+        b.ssbo_vars
+            .get(&(cbuf_binding, cbuf_byte_offset))
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared SSBO binding (run collect_resources first)",
+            })?;
+    let (word_idx, in_bounds) =
+        emit_ssbo_word_index_checked(b, ssbo_var, cbuf_binding, cbuf_byte_offset, off_id, 4)?;
+    let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+    let zero_id = b.const_u32(0);
+    let scope_id = b.const_u32(SCOPE_DEVICE);
+    let sem_id = b.const_u32(SEMANTICS_NONE);
+    Ok(emit_guarded_u32(b, cur_label, in_bounds, |b| {
+        let elem_ptr = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+        );
+        let v = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_ATOMIC_COMPARE_EXCHANGE,
+            &[
+                b.ty_u32, v, elem_ptr, scope_id, sem_id, sem_id, val_id, cmp_id,
+            ],
+        );
+        v
+    }))
 }
 
 /// Dispatch outcome for [`emit_mem_inst`].
@@ -464,6 +625,7 @@ pub(super) enum MemEmitOutcome {
 
 fn emit_global_mem_inst(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
@@ -480,17 +642,27 @@ fn emit_global_mem_inst(
                 },
             )?;
             let off_id = lookup_val(byte_offset, val_map)?;
-            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
+            let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
+                b,
+                ssbo_var,
+                cbuf_binding,
+                cbuf_byte_offset,
+                off_id,
+                4,
+            )?;
             let (_, ptr_elem) = b.ensure_ssbo_u32_types();
             let zero_id = b.const_u32(0);
-            let elem_ptr = b.alloc_id();
-            let res = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-            );
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, res, elem_ptr]);
+            let res = emit_guarded_u32(b, cur_label, in_bounds, |b| {
+                let elem_ptr = b.alloc_id();
+                let v = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+                );
+                push_op(&mut b.body, OP_LOAD, &[b.ty_u32, v, elem_ptr]);
+                v
+            });
             Ok(MemEmitOutcome::HandledValue(res))
         }
         Inst::StoreGlobalU32 {
@@ -507,16 +679,25 @@ fn emit_global_mem_inst(
             )?;
             let off_id = lookup_val(byte_offset, val_map)?;
             let val_id = lookup_val(value, val_map)?;
-            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
+            let (word_idx, in_bounds) = emit_ssbo_word_index_checked(
+                b,
+                ssbo_var,
+                cbuf_binding,
+                cbuf_byte_offset,
+                off_id,
+                4,
+            )?;
             let (_, ptr_elem) = b.ensure_ssbo_u32_types();
             let zero_id = b.const_u32(0);
-            let elem_ptr = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-            );
-            push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
+            emit_guarded_void(b, cur_label, in_bounds, |b| {
+                let elem_ptr = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+                );
+                push_op(&mut b.body, OP_STORE, &[elem_ptr, val_id]);
+            });
             Ok(MemEmitOutcome::HandledVoid)
         }
         Inst::AtomicGlobalU32 {
@@ -528,8 +709,15 @@ fn emit_global_mem_inst(
         } => {
             let off_id = lookup_val(byte_offset, val_map)?;
             let val_id = lookup_val(value, val_map)?;
-            let res =
-                emit_global_atomic_u32(b, cbuf_binding, cbuf_byte_offset, off_id, op, val_id)?;
+            let res = emit_global_atomic_u32(
+                b,
+                cur_label,
+                cbuf_binding,
+                cbuf_byte_offset,
+                off_id,
+                op,
+                val_id,
+            )?;
             Ok(MemEmitOutcome::HandledValue(res))
         }
         Inst::AtomicGlobalCasU32 {
@@ -539,6 +727,26 @@ fn emit_global_mem_inst(
             cmp,
             swap,
         } => {
+            let off_id = lookup_val(byte_offset, val_map)?;
+            let cmp_id = lookup_val(cmp, val_map)?;
+            let val_id = lookup_val(swap, val_map)?;
+            let res = emit_global_cas_u32(
+                b,
+                cur_label,
+                cbuf_binding,
+                cbuf_byte_offset,
+                off_id,
+                cmp_id,
+                val_id,
+            )?;
+            Ok(MemEmitOutcome::HandledValue(res))
+        }
+        Inst::SsboInBounds {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            width_bytes,
+        } => {
             let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
                 ShaderError::InvalidSpirv {
                     word_offset: 0,
@@ -546,28 +754,15 @@ fn emit_global_mem_inst(
                 },
             )?;
             let off_id = lookup_val(byte_offset, val_map)?;
-            let cmp_id = lookup_val(cmp, val_map)?;
-            let val_id = lookup_val(swap, val_map)?;
-            let word_idx = emit_ssbo_word_index(b, cbuf_binding, cbuf_byte_offset, off_id)?;
-            let (_, ptr_elem) = b.ensure_ssbo_u32_types();
-            let zero_id = b.const_u32(0);
-            let elem_ptr = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
-            );
-            let scope_id = b.const_u32(SCOPE_DEVICE);
-            let sem_id = b.const_u32(SEMANTICS_NONE);
-            let res = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ATOMIC_COMPARE_EXCHANGE,
-                &[
-                    b.ty_u32, res, elem_ptr, scope_id, sem_id, sem_id, val_id, cmp_id,
-                ],
-            );
-            Ok(MemEmitOutcome::HandledValue(res))
+            let (_, in_bounds) = emit_ssbo_word_index_checked(
+                b,
+                ssbo_var,
+                cbuf_binding,
+                cbuf_byte_offset,
+                off_id,
+                width_bytes,
+            )?;
+            Ok(MemEmitOutcome::HandledValue(in_bounds))
         }
         _ => Ok(MemEmitOutcome::NotMem),
     }
@@ -804,7 +999,7 @@ pub(super) fn emit_mem_inst(
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
-    match emit_global_mem_inst(b, inst, val_map)? {
+    match emit_global_mem_inst(b, cur_label, inst, val_map)? {
         MemEmitOutcome::NotMem => emit_local_shared_barrier_inst(b, cur_label, inst, val_map),
         handled => Ok(handled),
     }
@@ -890,7 +1085,19 @@ mod tests {
         assert_eq!(count_op(&res16.spirv, OP_ATOMIC_IADD), 2);
         assert_eq!(count_op(&res16.spirv, OP_ATOMIC_COMPARE_EXCHANGE), 1);
         assert_eq!(count_op(&res16.spirv, 29), 1); // OP_TYPE_RUNTIME_ARRAY (u32 SSBO)
+        assert_eq!(count_op(&res16.spirv, OP_ARRAY_LENGTH), 5); // RED x2 + LDG + STG + ATOM.CAS
+        assert_eq!(count_op(&res16.spirv, OP_UGREATER_THAN_EQUAL), 5);
+        assert_eq!(count_op(&res16.spirv, OP_SELECTION_MERGE), 5);
         assert!(!has_decorate(&res16.spirv, DEC_NON_WRITABLE));
+
+        // Multi-word LDG.64 + STG.64 emit Inst::SsboInBounds with width=8 (OpArrayLength + guard).
+        let ldg64 = (0xEED0u64 << 48) | (5u64 << 48) | (1u64 << 45) | pred_pt | (4u64 << 20) | 4;
+        let stg64 = (0xEED8u64 << 48) | (5u64 << 48) | (1u64 << 45) | pred_pt | (4u64 << 20) | 4;
+        let mw_code = pack_words(&[ldc64_r0, ldg64, stg64, exit]);
+        let mw_res = translate_maxwell_parts(&hdr, &mw_code, &cfg16).unwrap();
+        assert!(validate_spirv_structure(&mw_res.spirv).is_ok());
+        assert_eq!(count_op(&mw_res.spirv, OP_ARRAY_LENGTH), 6); // 1 SsboInBounds + 2 lanes each x2
+        assert!(mw_res.spirv.contains(&8)); // width_bytes = 8 constant
 
         // Read-only SSBO (LDG only) sets NonWritable, !uses_ssbo_writes, and cbuf_byte_offset=0x18 -> (1, 2).
         let ro_code = pack_words(&[ldc64_r0, ldg_r3, exit]);

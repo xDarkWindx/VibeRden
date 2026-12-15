@@ -241,15 +241,37 @@ impl LowerCtx<'_> {
                         detail: "unaligned LDG multi-word destination register",
                     });
                 }
+                // Full-width SSBO bounds check before any lane (#249 [B1], #253):
+                // prevents lane wrap at -4 and partial upper-bound reads at +4 on size=8.
+                let total_bytes = u32::from(words).saturating_mul(4);
+                let multi_ok = self.emit(
+                    Some(IrType::U1),
+                    Inst::SsboInBounds {
+                        cbuf_binding,
+                        cbuf_byte_offset,
+                        byte_offset,
+                        width_bytes: total_bytes,
+                    },
+                );
+                let zero = self.const_u32(0);
                 for lane in 0..words {
                     let lane_off =
                         self.add_byte_delta(byte_offset, u32::from(lane).saturating_mul(4));
-                    let val = self.emit(
+                    let raw_val = self.emit(
                         Some(IrType::U32),
                         Inst::LoadGlobalU32 {
                             cbuf_binding,
                             cbuf_byte_offset,
                             byte_offset: lane_off,
+                        },
+                    );
+                    let val = self.emit(
+                        Some(IrType::U32),
+                        Inst::Select {
+                            ty: IrType::U32,
+                            cond: multi_ok,
+                            if_true: raw_val,
+                            if_false: zero,
                         },
                     );
                     self.write_u32(desc.dest_reg.saturating_add(lane), val, guard);
@@ -291,7 +313,27 @@ impl LowerCtx<'_> {
                 *slot = self.read_u32(desc.data_reg.saturating_add(lane));
             }
         }
-        self.emit_predicated_side_effect(guard, |ctx| {
+        let effective_guard = if words > 1 {
+            // Full-width SSBO bounds check before any lane (#249 [B1], #253):
+            // skips ALL lanes of STG.64/STG.128 on prefix wrap or upper-bound straddle.
+            let total_bytes = u32::from(words).saturating_mul(4);
+            let multi_ok = self.emit(
+                Some(IrType::U1),
+                Inst::SsboInBounds {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    width_bytes: total_bytes,
+                },
+            );
+            match guard {
+                Some(g) => Some(self.emit(Some(IrType::U1), Inst::LogicalAnd(g, multi_ok))),
+                None => Some(multi_ok),
+            }
+        } else {
+            guard
+        };
+        self.emit_predicated_side_effect(effective_guard, |ctx| {
             for lane in 0..words {
                 let lane_off = ctx.add_byte_delta(byte_offset, u32::from(lane).saturating_mul(4));
                 let value = vals.get(usize::from(lane)).copied().unwrap_or(ValueId(0));
@@ -943,6 +985,35 @@ mod tests {
         for bad in [ldg_sz(5, 3, 0, 0), stg_sz(5, 3, 0, 0), stg_sz(6, 2, 0, 0)] {
             assert!(lower_frag(&[ldc64_r0, bad, EXIT], &cfg).is_err());
         }
+        // Predicated STG.64 combines guard with SsboInBounds via LogicalAnd (#249/#253),
+        // and B64/B128 emit SsboInBounds with width_bytes = 8 and 16.
+        let isetp_ne_p0 =
+            (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (4u64 << 8) | (7u64 << 3);
+        let pred_stg64 = stg_sz(5, 8, 0, 8) & !(0xFu64 << 16);
+        let p_pred_stg64 = lower_frag(
+            &[
+                ldc64_r0,
+                mov32i(4, 1),
+                isetp_ne_p0,
+                ldg_sz(5, 8, 0, 0),
+                ldg_sz(6, 12, 0, 0),
+                pred_stg64,
+                stg_sz(6, 12, 0, 16),
+                EXIT,
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let mw_insts = collect_insts(&p_pred_stg64);
+        assert!(mw_insts.iter().any(|i| matches!(i, Inst::LogicalAnd(..))));
+        let bounds_widths: Vec<u32> = mw_insts
+            .iter()
+            .filter_map(|i| match *i {
+                Inst::SsboInBounds { width_bytes, .. } => Some(width_bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds_widths, vec![8, 16, 8, 16]);
 
         // [B3] Verify LDG.U8 bit_off includes LoadCbuf(cbuf_binding, cbuf_byte_offset) + IAdd.
         let p_u8 = lower_frag(&[ldc64_r0, ldg_sz(0, 8, 0, 0), EXIT], &cfg).unwrap();

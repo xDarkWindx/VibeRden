@@ -524,8 +524,7 @@ impl Maxwell3dDeviceLimits {
             supports_shader_viewport_index_layer: false,
             supports_storage_image_read_without_format: self.storage_image_read_without_format,
             supports_storage_image_write_without_format: self.storage_image_write_without_format,
-            // Fail-closed per #292 [B3] until user_clip_enable/user_clip_op is wired.
-            supports_shader_clip_distance: false,
+            supports_shader_clip_distance: self.shader_clip_distance,
             supports_geometry_shader: self.geometry_shader,
             // Fail-closed until TCS/TES stages are wired in 3D pipelines.
             supports_tessellation_shader: false,
@@ -2116,6 +2115,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         viewport_swizzle: rasterizer_state.viewport_swizzle,
         convert_depth_mode_minus_one_to_one: rasterizer_state.convert_depth_mode_minus_one_to_one,
         unnormalized_tex_mask: rasterizer_state.vs_unnormalized_tex_mask,
+        user_clip_enable: rasterizer_state.user_clip_enable,
         ..*translate_config
     };
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
@@ -2145,6 +2145,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
+    fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
@@ -2529,6 +2530,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             .rasterizer_state
             .convert_depth_mode_minus_one_to_one,
         unnormalized_tex_mask: inputs.rasterizer_state.vs_unnormalized_tex_mask,
+        user_clip_enable: inputs.rasterizer_state.user_clip_enable,
         ..*inputs.translate_config
     };
     let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
@@ -2551,6 +2553,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.lower_left_frag_coord_height_bits =
         inputs.rasterizer_state.lower_left_frag_coord_height_bits;
     fs_cfg.mandated_early_z = inputs.rasterizer_state.mandated_early_z;
+    fs_cfg.user_clip_enable = inputs.rasterizer_state.user_clip_enable;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -12042,9 +12045,12 @@ mod tests {
         let caps = lim.to_shader_device_caps();
         assert!(caps.supports_image_cube_array);
         assert!(caps.supports_image_gather_extended);
+        assert_eq!(caps.supports_shader_clip_distance, lim.shader_clip_distance);
         assert!(!caps.supports_shader_clip_distance);
         assert!(!caps.supports_geometry_shader);
         assert!(!caps.supports_multi_viewport);
+        lim.shader_clip_distance = true;
+        assert!(lim.to_shader_device_caps().supports_shader_clip_distance);
     }
 
     #[test]
@@ -14646,20 +14652,22 @@ mod tests {
         lim.shader_viewport_index_layer = true;
         lim.storage_image_read_without_format = true;
         lim.storage_image_write_without_format = true;
+        lim.shader_clip_distance = true;
         lim.geometry_shader = true;
         lim.multi_viewport = true;
         let caps = lim.to_shader_device_caps();
-        // Fail-closed per #298 [B1] and #292 [B3] even when device features are queried true.
+        // Layer/ViewportIndex stay fail-closed per #298 [B1]; shader_clip_distance propagates live (#303 [B1]).
         assert!(!caps.supports_shader_viewport_index_layer);
         assert!(caps.supports_storage_image_read_without_format);
         assert!(caps.supports_storage_image_write_without_format);
         assert!(caps.supports_geometry_shader);
         assert!(caps.supports_multi_viewport);
-        assert!(!caps.supports_shader_clip_distance);
+        assert!(caps.supports_shader_clip_distance);
 
         lim.shader_viewport_index_layer = false;
         lim.storage_image_read_without_format = false;
         lim.storage_image_write_without_format = false;
+        lim.shader_clip_distance = false;
         lim.geometry_shader = false;
         lim.multi_viewport = false;
         let caps_off = lim.to_shader_device_caps();
@@ -14695,7 +14703,11 @@ mod tests {
         assert!(limits.shader_clip_distance);
         assert!(limits.geometry_shader);
         assert!(limits.multi_viewport);
-        assert!(!caps.supports_shader_clip_distance);
+        assert_eq!(
+            caps.supports_shader_clip_distance,
+            limits.shader_clip_distance
+        );
+        assert!(caps.supports_shader_clip_distance);
 
         let vs_layer = build_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
@@ -14760,10 +14772,8 @@ mod tests {
                 "expected UnsupportedFeature fail-closed for VS {label}, got {err:?}"
             );
         }
-        // Wave 25B (#295 [D1]): with default user_clip_enable == 0, VS writes to ClipDistance[0]
-        // (-1.0) are discarded without emitting OpCapability ClipDistance, so the draw renders
-        // green cleanly with 0 VL errors. When user_clip_enable != 0 and supports_shader_clip_distance
-        // is false (#292 [B3]), translation still fails closed with UnsupportedFeature.
+        // Wave 25 Delta-1 (#303 [B1]):
+        // 1. user_clip_enable == 0: VS writes to ClipDistance[0] (-1.0) are discarded -> draws green.
         let clip_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs_clip,
             ..base_desc
@@ -14773,8 +14783,26 @@ mod tests {
         for px in rgba.as_chunks::<4>().0 {
             assert_eq!(px, &[0, 255, 0, 255]);
         }
+        // 2. user_clip_enable == 0x01 on real RX 9070 XT: hardware clips the triangle -> clear color.
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        let clip_on_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_clip,
+            rasterizer_state: RasterizerState {
+                user_clip_enable: 0x01,
+                ..RasterizerState::default()
+            },
+            ..base_desc
+        };
+        session.draw_arrays(&clip_on_desc, 3, 0).unwrap();
+        let rgba_clipped = session.readback_rgba().unwrap();
+        for px in rgba_clipped.as_chunks::<4>().0 {
+            assert_eq!(px, &[0, 0, 0, 0]);
+        }
+        // 3. When supports_shader_clip_distance is false + user_clip_enable != 0 -> fail closed.
+        let mut caps_no_clip = caps;
+        caps_no_clip.supports_shader_clip_distance = false;
         let clip_enabled_cfg = viberden_shader::TranslateConfig {
-            device_caps: caps,
+            device_caps: caps_no_clip,
             user_clip_enable: 0x01,
             ..viberden_shader::TranslateConfig::default()
         };
@@ -14783,6 +14811,47 @@ mod tests {
             Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
         ));
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w25_delta1_pipeline_key_vs_cache_key_tracks_user_clip_enable() {
+        let mut lim = test_device_limits();
+        lim.shader_clip_distance = true;
+        let tcfg = viberden_shader::TranslateConfig {
+            device_caps: lim.to_shader_device_caps(),
+            ..viberden_shader::TranslateConfig::default()
+        };
+        let vs = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let make_key = |mask: u8| {
+            super::compute_pipeline_key(
+                &vs,
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default()],
+                RasterizerState {
+                    user_clip_enable: mask,
+                    ..RasterizerState::default()
+                },
+                &lim,
+                &tcfg,
+            )
+            .unwrap()
+        };
+        let k0 = make_key(0x00);
+        let k1 = make_key(0x01);
+        let k5 = make_key(0x05);
+        assert_ne!(k0.vs_cache_key, k1.vs_cache_key);
+        assert_ne!(k1.vs_cache_key, k5.vs_cache_key);
     }
 
     #[test]

@@ -265,6 +265,10 @@ pub struct Maxwell3dDrawSnapshot {
     pub logic_op: Maxwell3dLogicOpState,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
     pub mandated_early_z: bool,
+    /// Enabled user clip-distance planes (`USER_CLIP_ENABLE`, `0x0544`, bits `[7:0]`).
+    pub user_clip_enable: u8,
+    /// Packed 8-plane `USER_CLIP_OP` (`0x0650`) non-clip/cull mask (bit `i` set iff nibble `i != 0`).
+    pub user_clip_op: u8,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -432,6 +436,11 @@ fn build_draw_snapshot_common(
             op: "maxwell3d_optional_shader_stages",
         });
     }
+    if state.user_clip_enable != 0 && state.user_clip_op != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_user_clip_op",
+        });
+    }
     let vertex_program = resolve_shader_program(state.program_region, state.shader_offsets[1])?;
     let fragment_program = resolve_shader_program(state.program_region, state.shader_offsets[5])?;
     let rt0 = state.render_target_slots.first().copied().flatten();
@@ -499,6 +508,8 @@ fn build_draw_snapshot_common(
         primitive_restart: state.primitive_restart,
         logic_op: state.logic_op,
         mandated_early_z: state.mandated_early_z,
+        user_clip_enable: state.user_clip_enable,
+        user_clip_op: state.user_clip_op,
     })
 }
 
@@ -2080,6 +2091,65 @@ mod tests {
                     "stage reg 0x{opt_reg:04x} indexed={indexed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn user_clip_enable_propagates_and_user_clip_op_fails_closed() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let run = |bus: &mut SparseBus, clip_en: u32, clip_op: u32| {
+            let mut words = Vec::new();
+            bind_3d(&mut words);
+            push_one(&mut words, 0, maxwell3d_reg::PROGRAM_REGION_BASE, 0);
+            push_one(
+                &mut words,
+                0,
+                maxwell3d_reg::PROGRAM_REGION_BASE + 1,
+                0x0030_0000,
+            );
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x10, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x11, 0x100);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x50, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x51, 0x200);
+            push_one(&mut words, 0, maxwell3d_reg::USER_CLIP_ENABLE, clip_en);
+            push_one(&mut words, 0, maxwell3d_reg::USER_CLIP_OP, clip_op);
+            push_one(&mut words, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut words, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut words, 0, maxwell3d_reg::DRAW_END, 0);
+            bus.write_words(pb_va, &words);
+            let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+            let mut sink = Recording3dSink::default();
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                bus,
+                &mut sink,
+            )
+            .map(|_| sink.draws)
+        };
+
+        // USER_CLIP_ENABLE = 0x05, USER_CLIP_OP = 0 -> succeeds and propagates mask.
+        let draws = run(&mut bus, 0x05, 0).unwrap();
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].user_clip_enable, 0x05);
+        assert_eq!(draws[0].user_clip_op, 0);
+
+        // USER_CLIP_ENABLE = 0, USER_CLIP_OP != 0 -> ignored (succeeds, preserves packed op mask).
+        let draws_disabled = run(&mut bus, 0, 1 << 28).unwrap();
+        assert_eq!(draws_disabled.len(), 1);
+        assert_eq!(draws_disabled[0].user_clip_enable, 0);
+        assert_eq!(draws_disabled[0].user_clip_op, 0x80);
+
+        // USER_CLIP_ENABLE != 0 && USER_CLIP_OP != 0 -> fails closed BEFORE drawing (both plane 0 and plane 7).
+        for op_raw in [0x01_u32, 1_u32 << 28] {
+            let err = run(&mut bus, 0x01, op_raw).unwrap_err();
+            assert_eq!(
+                err,
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_user_clip_op",
+                }
+            );
         }
     }
 }

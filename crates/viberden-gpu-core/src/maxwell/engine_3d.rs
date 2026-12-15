@@ -821,6 +821,22 @@ pub fn validate_indirect_draw_range(
     )
 }
 
+/// Packs the 8-plane `USER_CLIP_OP` (`0x0650`) 4-bit-per-plane nibbles into an 8-bit mask
+/// where bit `plane` is set iff nibble `plane` is non-zero (`0 = Clip`, non-zero = `Cull`/other).
+const fn pack_user_clip_op_mask(raw: u32) -> u8 {
+    let mut mask = 0_u8;
+    let mut plane = 0_u32;
+    let mut shift = 0_u32;
+    while plane < 8 {
+        if (raw.wrapping_shr(shift) & 0xF) != 0 {
+            mask |= 1_u8 << plane;
+        }
+        plane = plane.wrapping_add(1);
+        shift = shift.wrapping_add(4);
+    }
+    mask
+}
+
 /// Decoded Maxwell 3D `USER_CLIP_ENABLE` (`0x0544`) and `USER_CLIP_OP` (`0x0650`) state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Maxwell3dUserClipState {
@@ -1108,6 +1124,10 @@ pub struct Maxwell3dDrawState {
     pub logic_op: Maxwell3dLogicOpState,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210 / 4 = 0x0084`).
     pub mandated_early_z: bool,
+    /// Enabled user clip-distance planes (`USER_CLIP_ENABLE`, `0x0544`, bits `[7:0]`).
+    pub user_clip_enable: u8,
+    /// Packed 8-plane `USER_CLIP_OP` (`0x0650`) non-clip/cull mask (bit `i` set iff nibble `i != 0`).
+    pub user_clip_op: u8,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -2227,6 +2247,8 @@ impl Maxwell3dEngine {
                 index: self.regs.read(maxwell3d_reg::PRIMITIVE_RESTART_INDEX),
             },
             mandated_early_z: self.regs.read(maxwell3d_reg::MANDATED_EARLY_Z) != 0,
+            user_clip_enable: self.user_clip_enable(),
+            user_clip_op: pack_user_clip_op_mask(self.user_clip_op()),
             logic_op: Maxwell3dLogicOpState {
                 enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
                 op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),

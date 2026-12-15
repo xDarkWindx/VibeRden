@@ -227,6 +227,8 @@ pub struct RasterizerState {
     pub vs_unnormalized_tex_mask: u128,
     /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
     pub fs_unnormalized_tex_mask: u128,
+    /// Enabled user clip-distance planes (`USER_CLIP_ENABLE`, `0x0544`, bits `[7:0]`).
+    pub user_clip_enable: u8,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -2078,6 +2080,7 @@ mod tests {
                 mandated_early_z: false,
                 vs_unnormalized_tex_mask: 0,
                 fs_unnormalized_tex_mask: 0,
+                user_clip_enable: 0,
             }
         );
         let d_off_a = super::DepthState {

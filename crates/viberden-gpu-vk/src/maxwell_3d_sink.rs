@@ -3072,10 +3072,10 @@ impl VkMaxwell3dSink {
             Ok(tr) => Ok(tr),
             Err(_)
                 if !self.device_caps_synced
-                    && self
-                        .last_vk_error
-                        .as_deref()
-                        .is_some_and(|m| m.contains("shaderBufferFloat32AtomicAdd")) =>
+                    && self.last_vk_error.as_deref().is_some_and(|m| {
+                        m.contains("shaderBufferFloat32AtomicAdd")
+                            || m.contains("unsupported shader feature")
+                    }) =>
             {
                 self.sync_device_caps(target_key)?;
                 self.translate_stage_shader(bytecode, &build_cfg(&self.translate_config), err_tag)
@@ -3115,6 +3115,7 @@ impl VkMaxwell3dSink {
                 c.viewport_swizzle =
                     viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
                 c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
+                c.user_clip_enable = cmd.user_clip_enable;
                 c
             },
         )?;
@@ -3127,6 +3128,7 @@ impl VkMaxwell3dSink {
                 c.invert_point_coord_y = invert_point_coord_y;
                 c.alpha_test = alpha_test;
                 c.mandated_early_z = cmd.mandated_early_z;
+                c.user_clip_enable = cmd.user_clip_enable;
                 c
             },
         )?;
@@ -4222,6 +4224,7 @@ fn resolve_draw_rasterizer_and_bias(
             logic_op,
             lower_left_frag_coord_height_bits,
             mandated_early_z: cmd.mandated_early_z,
+            user_clip_enable: cmd.user_clip_enable,
             ..base
         },
         depth_bias,
@@ -4398,7 +4401,7 @@ fn fetch_all_draw_storage_images(
 }
 
 fn check_cross_class_storage_image_aliases(
-    storage_img_ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    storage_img_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     ssbo_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     textures_2d: &[DecodedTexture2d],
     rts: &[Maxwell3dRenderTarget],
@@ -4409,23 +4412,35 @@ fn check_cross_class_storage_image_aliases(
     if storage_img_ranges.is_empty() {
         return Ok(());
     }
-    let mut all_ranges = storage_img_ranges;
-    all_ranges.extend_from_slice(ssbo_ranges);
+    record_ssbo_alias_reject(
+        reject_overlapping_writable_ssbos(storage_img_ranges, bus),
+        alias_rejects,
+    )?;
+    let mut other_ranges = ssbo_ranges.to_vec();
     for tex in textures_2d {
         if let Some(r) = tex.guest_range {
-            all_ranges.push((r, false));
+            other_ranges.push((r, false));
         }
     }
     for rt in rts {
-        all_ranges.push((rt.range, true));
+        other_ranges.push((rt.range, true));
     }
     if let Some(z) = active_zeta {
-        all_ranges.push((z.range, true));
+        other_ranges.push((z.range, true));
     }
-    record_ssbo_alias_reject(
-        reject_overlapping_writable_ssbos(&all_ranges, bus),
-        alias_rejects,
-    )
+    for &(img_r, img_w) in storage_img_ranges {
+        for &(other_r, other_w) in &other_ranges {
+            if (img_w || other_w) && gpu_ranges_alias(img_r, other_r, bus)? {
+                return record_ssbo_alias_reject(
+                    Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell3d_ssbo_overlapping_writable_alias",
+                    }),
+                    alias_rejects,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 type InitialZetaState = (
@@ -4927,7 +4942,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
         check_cross_class_storage_image_aliases(
-            storage_img_ranges,
+            &storage_img_ranges,
             &fetched_ssbos.ranges,
             &textures_2d,
             &ctx.rts,
@@ -6189,6 +6204,8 @@ mod tests {
                 op: 0x1503,
             },
             mandated_early_z: false,
+            user_clip_enable: 0,
+            user_clip_op: 0,
         }
     }
 
@@ -17880,7 +17897,7 @@ mod tests {
         let mut alias_rejects = 0u64;
         assert!(
             super::check_cross_class_storage_image_aliases(
-                ranges.clone(),
+                &ranges,
                 &[],
                 &fetched_tex,
                 &[],
@@ -17909,7 +17926,7 @@ mod tests {
         let mut alias_rejects = 0u64;
         assert!(
             super::check_cross_class_storage_image_aliases(
-                ranges.clone(),
+                &ranges,
                 &[ro_ssbo_range],
                 &[],
                 &[],
@@ -17932,7 +17949,7 @@ mod tests {
         };
         assert!(
             super::check_cross_class_storage_image_aliases(
-                ranges.clone(),
+                &ranges,
                 &[],
                 &[],
                 &[overlap_rt],
@@ -17955,7 +17972,7 @@ mod tests {
         };
         assert!(
             super::check_cross_class_storage_image_aliases(
-                ranges,
+                &ranges,
                 &[],
                 &[],
                 &[],
@@ -18054,5 +18071,262 @@ mod tests {
         let decoded = super::read_tic_texture_data(&tic, &mut bus).unwrap();
         assert_eq!(decoded.pixels.len(), 16);
         assert_eq!(decoded.guest_footprint, 512);
+    }
+
+    #[test]
+    fn w25_delta1_d4_disjoint_ro_storage_image_allows_ro_ssbo_rt_overlap() {
+        let mut bus = SparseBus::default();
+        let img_va = 0x0070_0000_u64;
+        let shared_va = 0x0080_0000_u64;
+        bus.map_zero(img_va, 64);
+        bus.map_zero(shared_va, 64);
+        let img_range =
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(img_va), ByteLen::new(64)).unwrap();
+        let shared_range =
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(shared_va), ByteLen::new(64))
+                .unwrap();
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(shared_va),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            range: shared_range,
+        };
+        let mut alias_rejects = 0_u64;
+        // Disjoint RO storage image + RO SSBO overlapping RT must PASS (#304 [D4]).
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                &[(img_range, false)],
+                &[(shared_range, false)],
+                &[],
+                &[rt],
+                None,
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_ok()
+        );
+        assert_eq!(alias_rejects, 0);
+        // Overlapping writable storage image pair still fails closed.
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                &[(img_range, true), (img_range, false)],
+                &[],
+                &[],
+                &[],
+                None,
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_err()
+        );
+        assert_eq!(alias_rejects, 1);
+    }
+
+    fn build_user_clip_test_pb(
+        vas: [u32; 3],
+        dims: (u32, u32),
+        clip_en: u32,
+        clip_op: u32,
+        do_clear: bool,
+    ) -> Vec<u32> {
+        let [rt_va, vb_va, prog_va] = vas;
+        let (w, h) = dims;
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        let pitch = w.wrapping_mul(4);
+        push_bind_rt0(&mut pb, u64::from(rt_va), pitch, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                1.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                0.0_f32.to_bits(),
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        push_inc(&mut pb, maxwell3d_reg::SCISSOR_BASE, &[1, w << 16, h << 16]);
+        push_programs_and_vb(
+            &mut pb,
+            u64::from(prog_va),
+            0,
+            0x1000,
+            u64::from(vb_va),
+            48,
+            16,
+        );
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        if do_clear {
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::CLEAR_COLOR_BASE,
+                &[0, 0, 1.0_f32.to_bits(), 1.0_f32.to_bits()],
+            );
+            push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        }
+        push_one(&mut pb, maxwell3d_reg::USER_CLIP_ENABLE, clip_en);
+        push_one(&mut pb, maxwell3d_reg::USER_CLIP_OP, clip_op);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        pb
+    }
+
+    #[test]
+    fn rtx_w25_delta1_user_clip_enable_live_draw() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+
+        // Same VS writes -1.0_f32 to ClipDistance[0] (0x2C0).
+        let vs_clip = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(5, (-1.0_f32).to_bits()),
+                enc_ast(5, 0x2C0, 0),
+                enc_exit(),
+            ],
+        );
+        let fs_green = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs_clip);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs_green);
+
+        let build_pb = |clip_en: u32, clip_op: u32, do_clear: bool| {
+            build_user_clip_test_pb([rt_va, vb_va, prog_va], (w, h), clip_en, clip_op, do_clear)
+        };
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        // 1. USER_CLIP_ENABLE = 0 -> draws green [0, 255, 0, 255].
+        let pb0 = build_pb(0, 0, true);
+        bus.write_words(cmd_va, &pb0);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb0.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 255, 0, 255]);
+
+        // 2. USER_CLIP_ENABLE = 0x01, USER_CLIP_OP = 0 -> clips triangle, leaving blue clear [0, 0, 255, 255].
+        let pb1 = build_pb(0x01, 0, true);
+        bus.write_words(cmd_va, &pb1);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(cmd_va, pb1.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+
+        // 3. USER_CLIP_ENABLE = 0x01, USER_CLIP_OP = 0x01 -> fails closed BEFORE draw; target stays intact.
+        let mut pb2 = Vec::new();
+        push_one(&mut pb2, maxwell3d_reg::USER_CLIP_ENABLE, 0x01);
+        push_one(&mut pb2, maxwell3d_reg::USER_CLIP_OP, 0x01);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(cmd_va, &pb2);
+        let err = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(3),
+                &[make_gpfifo_entry(cmd_va, pb2.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_user_clip_op"
+            }
+        );
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+
+        // 4. supports_shader_clip_distance = false + user_clip_enable = 0x01 -> fails closed with UnsupportedFeature.
+        let cfg_no_clip = viberden_shader::TranslateConfig {
+            user_clip_enable: 0x01,
+            ..viberden_shader::TranslateConfig::default()
+        };
+        assert!(matches!(
+            viberden_shader::translate_maxwell_to_spirv(&vs_clip, &cfg_no_clip),
+            Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+        ));
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+
+        // 5. Cold sink (no prior ClearSurface or worker spawn): first draw has USER_CLIP_ENABLE = 0x01
+        //    so translate_stage_with_device_caps_sync must lazily sync real device caps on UnsupportedFeature.
+        bus.write_bytes(u64::from(rt_va), &[0, 0, 255, 255].repeat((w * h) as usize));
+        let pb_cold = build_pb(0x01, 0, false);
+        bus.write_words(cmd_va, &pb_cold);
+        let mut cold_exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(2, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut cold_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        cold_exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb_cold.len())],
+                &mut bus,
+                &mut cold_sink,
+            )
+            .unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
+        assert_eq!(cold_sink.finish().unwrap().error_count, 0);
     }
 }

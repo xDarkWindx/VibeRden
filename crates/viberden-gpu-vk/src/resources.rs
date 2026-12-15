@@ -235,6 +235,24 @@ pub(crate) fn create_2d_image_and_mem(
     vk_format: vk::Format,
     usage: vk::ImageUsageFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    create_2d_image_and_mem_with_samples(
+        ctx,
+        width,
+        height,
+        vk_format,
+        usage,
+        vk::SampleCountFlags::TYPE_1,
+    )
+}
+
+pub(crate) fn create_2d_image_and_mem_with_samples(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    vk_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    samples: vk::SampleCountFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
@@ -249,7 +267,7 @@ pub(crate) fn create_2d_image_and_mem(
         })
         .mip_levels(1)
         .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)

@@ -23,7 +23,7 @@ use crate::maxwell_3d::{
     compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
 };
 use crate::maxwell_3d_state::{
-    BlendState, DepthState, MaxwellDepthFormat, RasterizerState, StencilState,
+    BlendState, DepthState, Maxwell3dSampleCount, MaxwellDepthFormat, RasterizerState, StencilState,
 };
 
 type Res<T> = Result<T, E>;
@@ -191,6 +191,7 @@ struct PoolShared {
     device_limits: Maxwell3dDeviceLimits,
     translate_config: TranslateConfig,
     depth_d24_early_z: DepthD24EarlyZMode,
+    sample_count: Maxwell3dSampleCount,
     max_queue_depth: usize,
     max_compiled_pipelines: usize,
     cache: Mutex<CacheState>,
@@ -285,6 +286,7 @@ impl PoolShared {
                     device_limits: &self.device_limits,
                     translate_config: &self.translate_config,
                     depth_d24_early_z: self.depth_d24_early_z,
+                    sample_count: self.sample_count,
                 },
             );
             let _ = self.finish_slot(&job.key, &job.slot, compiled, true);
@@ -309,6 +311,7 @@ impl PipelineCompilePool {
         device_limits: Maxwell3dDeviceLimits,
         translate_config: TranslateConfig,
         depth_d24_early_z: DepthD24EarlyZMode,
+        sample_count: Maxwell3dSampleCount,
         mode: AsyncPipelineCompileMode,
         requested_workers: usize,
         max_queue_depth: usize,
@@ -323,6 +326,7 @@ impl PipelineCompilePool {
             device_limits,
             translate_config,
             depth_d24_early_z,
+            sample_count,
             max_queue_depth,
             max_compiled_pipelines,
             cache: Mutex::new(CacheState::new()),
@@ -453,6 +457,7 @@ impl PipelineCompilePool {
             &self.shared.device_limits,
             &self.shared.translate_config,
             self.shared.depth_d24_early_z,
+            self.shared.sample_count,
         )?;
         if self.mode == AsyncPipelineCompileMode::Off {
             return Ok(());
@@ -553,6 +558,7 @@ impl PipelineCompilePool {
             &self.shared.device_limits,
             &self.shared.translate_config,
             self.shared.depth_d24_early_z,
+            self.shared.sample_count,
         )?;
         let (action, retired_to_destroy) = {
             let mut guard = self
@@ -614,6 +620,7 @@ impl PipelineCompilePool {
                         device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
                         depth_d24_early_z: self.shared.depth_d24_early_z,
+                        sample_count: self.shared.sample_count,
                     },
                 );
                 self.shared.finish_slot(&key, &slot, compiled, false)

@@ -51,8 +51,9 @@ use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
     DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
     Maxwell3dBorderColor, Maxwell3dFilter, Maxwell3dMipCopyRegion, Maxwell3dMipmapMode,
-    Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat, PolygonMode,
-    PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState, f32_to_z24,
+    Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dTextureUpload, MaxwellDepthFormat,
+    PolygonMode, PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
+    f32_to_z24,
 };
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -3634,6 +3635,29 @@ fn validate_zeta_capabilities(
     Ok(fmt)
 }
 
+/// Classifies whether ZETA `(z_width, z_height)` matches RT `(rt_width, rt_height)` directly
+/// (`S1`) or under a valid Maxwell MSAA surface scale (`2x1`, `2x2`, `4x2`).
+pub(crate) fn classify_zeta_msaa_scale(
+    z_width: u32,
+    z_height: u32,
+    rt_width: u32,
+    rt_height: u32,
+) -> Option<Maxwell3dSampleCount> {
+    for sc in [
+        Maxwell3dSampleCount::S1,
+        Maxwell3dSampleCount::S2,
+        Maxwell3dSampleCount::S4,
+        Maxwell3dSampleCount::S8,
+    ] {
+        let (sx, sy) = sc.scale_factors();
+        if rt_width.checked_mul(sx) == Some(z_width) && rt_height.checked_mul(sy) == Some(z_height)
+        {
+            return Some(sc);
+        }
+    }
+    None
+}
+
 fn validate_zeta_matches(
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     width: u32,
@@ -3645,8 +3669,16 @@ fn validate_zeta_matches(
 ) -> Result<MaxwellZetaFormat, GpuExecError> {
     let z = zeta.ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
     let fmt = validate_zeta_capabilities(z.format, need_depth, need_stencil)?;
-    if z.width != width || z.height != height {
-        return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
+    match classify_zeta_msaa_scale(z.width, z.height, width, height) {
+        Some(Maxwell3dSampleCount::S1) => {}
+        Some(_) => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_msaa_mismatch",
+            });
+        }
+        None => {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
+        }
     }
     if gpu_ranges_alias(rt_range, z.range, bus)? {
         return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
@@ -17329,6 +17361,38 @@ mod tests {
         assert!(
             matches!(err, GpuExecError::LimitExceeded { .. }),
             "expected pre-decode LimitExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn w25a_zeta_msaa_mismatch_fails_closed() {
+        let bus = SparseBus::default();
+        let rt_range =
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap();
+        let mk_zeta = |w: u32, h: u32| viberden_gpu_core::Maxwell3dZetaTarget {
+            address: GpuVAddr::new(0x4000),
+            width: w,
+            height: h,
+            depth: 1,
+            format: 0x0A,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            block_height_log2: 0,
+            range: viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(0x4000), ByteLen::new(64))
+                .unwrap(),
+        };
+        assert_eq!(
+            super::validate_zeta_matches(Some(mk_zeta(4, 4)), 4, 4, rt_range, true, false, &bus),
+            Ok(MaxwellZetaFormat::Z32Float)
+        );
+        assert_eq!(
+            super::validate_zeta_matches(Some(mk_zeta(8, 8)), 4, 4, rt_range, true, false, &bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_msaa_mismatch"
+            })
+        );
+        assert_eq!(
+            super::validate_zeta_matches(Some(mk_zeta(6, 4)), 4, 4, rt_range, true, false, &bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"))
         );
     }
 }

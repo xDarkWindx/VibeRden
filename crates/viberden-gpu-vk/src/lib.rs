@@ -56,8 +56,8 @@ pub use maxwell_3d_sink::{
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
     DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
-    Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, MaxwellDepthFormat, PolygonMode,
-    PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
+    Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, MaxwellDepthFormat,
+    PolygonMode, PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
 };
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{

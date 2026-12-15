@@ -15,7 +15,9 @@ use crate::VkBackendError as E;
 use crate::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d::map_target_format;
-use crate::resources::{create_2d_image_and_mem, dev_handles};
+use crate::resources::{
+    create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
+};
 
 type Res<T> = Result<T, E>;
 
@@ -957,6 +959,61 @@ pub(crate) fn resolve_host_depth_vk_format(
     }
 }
 
+/// Supported MSAA sample counts for Maxwell 3D render targets (`1x`, `2x`, `4x`, `8x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Maxwell3dSampleCount {
+    /// Single-sample (`1x`, no MSAA).
+    #[default]
+    S1,
+    /// `2x` MSAA (`2x1` sample grid on Maxwell).
+    S2,
+    /// `4x` MSAA (`2x2` sample grid on Maxwell).
+    S4,
+    /// `8x` MSAA (`4x2` sample grid on Maxwell).
+    S8,
+}
+
+impl Maxwell3dSampleCount {
+    /// Converts to `VkSampleCountFlagBits`.
+    #[must_use]
+    pub const fn to_vk(self) -> vk::SampleCountFlags {
+        match self {
+            Self::S1 => vk::SampleCountFlags::TYPE_1,
+            Self::S2 => vk::SampleCountFlags::TYPE_2,
+            Self::S4 => vk::SampleCountFlags::TYPE_4,
+            Self::S8 => vk::SampleCountFlags::TYPE_8,
+        }
+    }
+
+    /// Numeric sample count (`1`, `2`, `4`, or `8`).
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        match self {
+            Self::S1 => 1,
+            Self::S2 => 2,
+            Self::S4 => 4,
+            Self::S8 => 8,
+        }
+    }
+
+    /// Maxwell MSAA `(width_scale, height_scale)` surface multipliers.
+    #[must_use]
+    pub const fn scale_factors(self) -> (u32, u32) {
+        match self {
+            Self::S1 => (1, 1),
+            Self::S2 => (2, 1),
+            Self::S4 => (2, 2),
+            Self::S8 => (4, 2),
+        }
+    }
+
+    /// Returns `true` for multisampled targets (`2x`, `4x`, `8x`).
+    #[must_use]
+    pub const fn is_multisampled(self) -> bool {
+        !matches!(self, Self::S1)
+    }
+}
+
 /// Offscreen depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
 pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
@@ -978,6 +1035,7 @@ impl MaxwellDepthTarget {
         width: u32,
         height: u32,
         format: MaxwellDepthFormat,
+        sample_count: Maxwell3dSampleCount,
     ) -> Res<Self> {
         let (vk_format, emulated_d24_via_d32) = resolve_host_depth_vk_format(
             format,
@@ -987,7 +1045,14 @@ impl MaxwellDepthTarget {
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
-        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
+        let (image, memory) = create_2d_image_and_mem_with_samples(
+            ctx,
+            width,
+            height,
+            vk_format,
+            usage,
+            sample_count.to_vk(),
+        )?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)

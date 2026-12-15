@@ -39,15 +39,18 @@ use crate::maxwell_3d_pool::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthBiasMode, DepthBiasParams, DepthState,
-    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dTexture2dUpload,
-    Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, PolygonMode,
-    PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS, StencilState, Tex2dBindingSpec,
-    cmd_depth_barrier, cmd_depth_barrier_to_attachment, cmd_image_barrier_range,
-    cmd_tex_to_shader_read_range, cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops,
-    f32_to_z24, merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
+    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSampleCount,
+    Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget,
+    MaxwellTexture2d, PolygonMode, PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS,
+    StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    cmd_image_barrier_range, cmd_tex_to_shader_read_range,
+    cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
+    merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
     validate_texture_2d_upload, z24_to_f32,
 };
-use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
+use crate::resources::{
+    VkBufferEntry, create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
+};
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
@@ -317,6 +320,10 @@ pub struct Maxwell3dDeviceLimits {
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
     pub max_texel_gather_offset: u32,
+    /// Raw `VkPhysicalDeviceLimits::framebufferColorSampleCounts` bitmask.
+    pub framebuffer_color_sample_counts: u32,
+    /// Raw `VkPhysicalDeviceLimits::framebufferDepthSampleCounts` bitmask.
+    pub framebuffer_depth_sample_counts: u32,
     /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`, `bit 4 = textureCompressionBC`, `bit 5 = samplerAnisotropy`, `bit 6 = imageCubeArray`, `bit 7 = shaderImageGatherExtended`).
     pub extra_features: u8,
     /// Physical-device `VkPhysicalDeviceSubgroupProperties::subgroupSize` (`32` on NVIDIA, `64` on AMD RDNA Wave64).
@@ -343,6 +350,23 @@ impl Maxwell3dDeviceLimits {
     pub const FEAT_IMAGE_CUBE_ARRAY: u8 = 0x40;
     pub const FEAT_SHADER_IMAGE_GATHER_EXTENDED: u8 = 0x80;
     pub const FEAT_ALL_EXTRA: u8 = 0xFF;
+
+    /// Returns `true` when the device supports `sample_count` for color attachments (and depth
+    /// attachments when `with_depth_stencil` is `true`).
+    #[must_use]
+    pub const fn supports_sample_count(
+        &self,
+        sample_count: Maxwell3dSampleCount,
+        with_depth_stencil: bool,
+    ) -> bool {
+        let bit = sample_count.to_vk().as_raw();
+        let color_ok = (self.framebuffer_color_sample_counts & bit) != 0;
+        if with_depth_stencil {
+            color_ok && (self.framebuffer_depth_sample_counts & bit) != 0
+        } else {
+            color_ok
+        }
+    }
 
     #[must_use]
     pub const fn fill_mode_non_solid(&self) -> bool {
@@ -441,6 +465,8 @@ impl Maxwell3dDeviceLimits {
             multi_viewport: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
+            framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
+            framebuffer_depth_sample_counts: limits.framebuffer_depth_sample_counts.as_raw(),
             extra_features,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
@@ -1215,6 +1241,7 @@ pub struct Maxwell3dPipelineKey {
     pub stencil_state: StencilState,
     pub blend_states: Vec<BlendState>,
     pub rasterizer_state: RasterizerState,
+    pub sample_count: Maxwell3dSampleCount,
 }
 
 /// Owned compilation request suitable for synchronous or background pipeline compilation.
@@ -1258,6 +1285,7 @@ pub struct Maxwell3dSessionConfig {
     pub rt_format: Option<MaxwellRtFormat>,
     pub depth_format: MaxwellDepthFormat,
     pub depth_d24_early_z: DepthD24EarlyZMode,
+    pub sample_count: Maxwell3dSampleCount,
     pub translate_config: TranslateConfig,
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
@@ -1282,6 +1310,7 @@ impl Maxwell3dSessionConfig {
             rt_format: None,
             depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
             depth_d24_early_z: policies.depth_d24_early_z_mode(),
+            sample_count: Maxwell3dSampleCount::S1,
             translate_config: TranslateConfig::from_policy_set(
                 policies,
                 ShaderDeviceCaps::default(),
@@ -1305,6 +1334,13 @@ impl Maxwell3dSessionConfig {
         let mut cfg = Self::from_policy_set(width, height, PixelFormat::Rgba8Unorm, policies);
         cfg.rt_format = Some(rt_format);
         cfg
+    }
+
+    /// Overrides the MSAA sample count for all session color and depth/stencil attachments.
+    #[must_use]
+    pub const fn with_sample_count(mut self, sample_count: Maxwell3dSampleCount) -> Self {
+        self.sample_count = sample_count;
+        self
     }
 }
 
@@ -1366,6 +1402,7 @@ struct MaxwellColorTarget {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    resolve_image: Option<(vk::Image, vk::DeviceMemory)>,
     width: u32,
     height: u32,
     rt_format: MaxwellRtFormat,
@@ -1441,13 +1478,24 @@ impl MaxwellColorTarget {
         width: u32,
         height: u32,
         rt_format: MaxwellRtFormat,
+        sample_count: Maxwell3dSampleCount,
     ) -> Res<Self> {
+        if sample_count.is_multisampled() && rt_format.numeric().is_integer() {
+            return Err(E::UnsupportedPacket("unsupported_maxwell_msaa_integer_rt"));
+        }
         let vk_format = map_rt_format_to_vk(rt_format);
         let supports_blend = verify_color_target_format_supported(ctx, vk_format)?;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
-        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
+        let (image, memory) = create_2d_image_and_mem_with_samples(
+            ctx,
+            width,
+            height,
+            vk_format,
+            usage,
+            sample_count.to_vk(),
+        )?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
@@ -1465,10 +1513,29 @@ impl MaxwellColorTarget {
                 return Err(vk_err("vkCreateImageView", e));
             }
         };
+        let resolve_image = if sample_count.is_multisampled() {
+            let resolve_usage =
+                vk::ImageUsageFlags::TRANSFER_SRC.bitor(vk::ImageUsageFlags::TRANSFER_DST);
+            match create_2d_image_and_mem(ctx, width, height, vk_format, resolve_usage) {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    // SAFETY: Resolve target creation failed; roll back `view`, `image`, `memory`.
+                    unsafe { dev.destroy_image_view(view, None) };
+                    // SAFETY: `view` is destroyed; `image` is unreferenced.
+                    unsafe { dev.destroy_image(image, None) };
+                    // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                    unsafe { dev.free_memory(memory, None) };
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             image,
             memory,
             view,
+            resolve_image,
             width,
             height,
             rt_format,
@@ -1480,6 +1547,12 @@ impl MaxwellColorTarget {
     }
 
     fn destroy(self, dev: &ash::Device) {
+        if let Some((res_img, res_mem)) = self.resolve_image {
+            // SAFETY: Caller ensures GPU work referencing `res_img` has completed.
+            unsafe { dev.destroy_image(res_img, None) };
+            // SAFETY: `res_img` is destroyed and `res_mem` belongs to `dev`.
+            unsafe { dev.free_memory(res_mem, None) };
+        }
         // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
         unsafe { dev.destroy_image_view(self.view, None) };
         // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
@@ -1908,6 +1981,7 @@ pub(crate) fn compute_pipeline_key(
         device_limits,
         translate_config,
         DepthD24EarlyZMode::EarlyZPreserved,
+        Maxwell3dSampleCount::S1,
     )
 }
 
@@ -1929,6 +2003,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
     depth_d24_early_z: DepthD24EarlyZMode,
+    sample_count: Maxwell3dSampleCount,
 ) -> Res<Maxwell3dPipelineKey> {
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
@@ -1978,6 +2053,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
             polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
             ..rasterizer_state
         },
+        sample_count,
     })
 }
 
@@ -2002,6 +2078,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
     pub(crate) translate_config: &'a TranslateConfig,
     pub(crate) depth_d24_early_z: DepthD24EarlyZMode,
+    pub(crate) sample_count: Maxwell3dSampleCount,
 }
 
 fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -2258,6 +2335,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.stencil_state,
         inputs.blend_states,
         inputs.rasterizer_state,
+        inputs.sample_count,
     );
     // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
     unsafe { dev.destroy_shader_module(frag_mod, None) };
@@ -2315,6 +2393,7 @@ fn build_graphics_pipeline(
     stencil_state: StencilState,
     blend_states: &[BlendState],
     rasterizer_state: RasterizerState,
+    sample_count: Maxwell3dSampleCount,
 ) -> Res<vk::Pipeline> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -2371,7 +2450,7 @@ fn build_graphics_pipeline(
         .depth_bias_enable(rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled)
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        .rasterization_samples(sample_count.to_vk());
     let depth_state = depth_state.normalized_for_key();
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(depth_state.test_enable)
@@ -3228,6 +3307,7 @@ pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
+    sample_count: Maxwell3dSampleCount,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     textures_2d: BTreeMap<(u8, u32), MaxwellTexture2d>,
@@ -3347,17 +3427,29 @@ impl Maxwell3dVkSession {
         }
         let device_limits = Maxwell3dDeviceLimits::from_context(&context)?;
         device_limits.validate_target_dimensions(config.width, config.height)?;
+        if !device_limits.supports_sample_count(config.sample_count, true) {
+            return Err(E::UnsupportedPacket(
+                "unsupported_maxwell_msaa_sample_count",
+            ));
+        }
         let rt_format = match config.rt_format {
             Some(rt) => rt,
             None => pixel_format_to_maxwell_rt(config.format)?,
         };
-        let target = MaxwellColorTarget::create(&context, config.width, config.height, rt_format)?;
+        let target = MaxwellColorTarget::create(
+            &context,
+            config.width,
+            config.height,
+            rt_format,
+            config.sample_count,
+        )?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(
             &context,
             config.width,
             config.height,
             config.depth_format,
+            config.sample_count,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -3382,6 +3474,7 @@ impl Maxwell3dVkSession {
             device_limits,
             translate_config,
             config.depth_d24_early_z,
+            config.sample_count,
             config.async_compile,
             config.worker_threads,
             config.max_prefetch_queue_depth,
@@ -3407,6 +3500,7 @@ impl Maxwell3dVkSession {
             context: Some(context),
             targets: vec![target],
             depth_target: Some(depth_target),
+            sample_count: config.sample_count,
             vk_pipeline_cache,
             device_limits,
             textures_2d: BTreeMap::new(),
@@ -3421,6 +3515,11 @@ impl Maxwell3dVkSession {
             depth_bias: DepthBiasParams::default(),
             _not_send_or_sync: PhantomData,
         })
+    }
+
+    #[must_use]
+    pub const fn sample_count(&self) -> Maxwell3dSampleCount {
+        self.sample_count
     }
 
     #[must_use]
@@ -3615,7 +3714,7 @@ impl Maxwell3dVkSession {
         if color_changed {
             let mut created = Vec::with_capacity(formats.len());
             for &fmt in formats {
-                match MaxwellColorTarget::create(ctx, width, height, fmt) {
+                match MaxwellColorTarget::create(ctx, width, height, fmt, self.sample_count) {
                     Ok(t) => created.push(t),
                     Err(e) => {
                         for t in created {
@@ -3628,7 +3727,13 @@ impl Maxwell3dVkSession {
             new_targets = Some(created);
         }
         let new_depth = if depth_changed {
-            match MaxwellDepthTarget::create(ctx, width, height, desired_depth_fmt) {
+            match MaxwellDepthTarget::create(
+                ctx,
+                width,
+                height,
+                desired_depth_fmt,
+                self.sample_count,
+            ) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     if let Some(targets) = new_targets {
@@ -4062,6 +4167,9 @@ impl Maxwell3dVkSession {
         attachment_index: usize,
         pixels: &[u8],
     ) -> Res<()> {
+        if self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
         let (old_layout, image, width, height, bpp) = {
             let t = self
                 .targets
@@ -4185,6 +4293,9 @@ impl Maxwell3dVkSession {
         expected_format: MaxwellDepthFormat,
         bytes: &[u8],
     ) -> Res<()> {
+        if self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
         let (old_layout, image, width, height, expected_u64) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             let expected_u64 = validate_depth_upload_bytes(d, expected_format, bytes.len())?;
@@ -4223,6 +4334,9 @@ impl Maxwell3dVkSession {
     /// Uploads raw tightly-packed `S8_UINT` stencil bytes (`width * height` bytes) into the
     /// offscreen depth/stencil target so guest RAM remains the source of truth for stencil.
     pub fn upload_stencil_target_u8(&mut self, bytes: &[u8]) -> Res<()> {
+        if self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
         let (old_layout, image, width, height) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (d.layout, d.image, d.width, d.height)
@@ -4334,6 +4448,9 @@ impl Maxwell3dVkSession {
     }
 
     fn readback_depth_aspect_4b(&mut self, expected_format: MaxwellDepthFormat) -> Res<Vec<u8>> {
+        if self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
         let (old_layout, initialized, image, width, height, format) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (
@@ -4391,6 +4508,9 @@ impl Maxwell3dVkSession {
     /// Reads back the offscreen `S8_UINT` stencil aspect as tightly packed `u8` bytes
     /// (`width * height`).
     pub fn readback_stencil_u8(&mut self) -> Res<Vec<u8>> {
+        if self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
         let (old_layout, initialized, image, width, height) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (d.layout, d.stencil_initialized, d.image, d.width, d.height)
@@ -5196,7 +5316,7 @@ impl Maxwell3dVkSession {
     /// Reads back offscreen color target `attachment_index` in its native Vulkan format byte order
     /// (`width * height * bpp` bytes, no channel swizzling).
     pub fn readback_color_raw_at(&mut self, attachment_index: usize) -> Res<Vec<u8>> {
-        let (old_layout, initialized, image, width, height, bpp) = {
+        let (old_layout, initialized, image, resolve_image, width, height, bpp) = {
             let t = self
                 .targets
                 .get(attachment_index)
@@ -5205,6 +5325,7 @@ impl Maxwell3dVkSession {
                 t.layout,
                 t.initialized,
                 t.image,
+                t.resolve_image.map(|(img, _)| img),
                 t.width,
                 t.height,
                 t.rt_format.bytes_per_pixel(),
@@ -5225,8 +5346,15 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
         };
-        let copy_res =
-            self.record_and_submit_readback(image, old_layout, width, height, &staging, rb_u64);
+        let copy_res = self.record_and_submit_readback(
+            image,
+            resolve_image,
+            old_layout,
+            width,
+            height,
+            &staging,
+            rb_u64,
+        );
         let read_res = match copy_res {
             Ok(()) => {
                 if let Some(t) = self.targets.get_mut(attachment_index) {
@@ -5251,9 +5379,14 @@ impl Maxwell3dVkSession {
         Ok(bytes)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal readback helper groups source, optional MSAA resolve image, dimensions, and staging buffer"
+    )]
     fn record_and_submit_readback(
         &mut self,
         image: vk::Image,
+        resolve_image: Option<vk::Image>,
         old_layout: Lay,
         width: u32,
         height: u32,
@@ -5265,6 +5398,42 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             cmd_image_barrier(dev, cb, image, old_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
+            let copy_src = if let Some(res_img) = resolve_image {
+                cmd_image_barrier(dev, cb, res_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
+                let region = [vk::ImageResolve {
+                    src_subresource: COLOR_LAYERS,
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: COLOR_LAYERS,
+                    dst_offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    },
+                }];
+                // SAFETY: `image` is multisampled in `TRANSFER_SRC_OPTIMAL` and `res_img` is
+                // single-sample with identical format and extent in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_resolve_image(
+                        cb,
+                        image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        res_img,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                cmd_image_barrier(
+                    dev,
+                    cb,
+                    res_img,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                )?;
+                res_img
+            } else {
+                image
+            };
             let copy = [vk::BufferImageCopy {
                 image_subresource: COLOR_LAYERS,
                 image_extent: vk::Extent3D {
@@ -5274,11 +5443,11 @@ impl Maxwell3dVkSession {
                 },
                 ..Default::default()
             }];
-            // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
+            // SAFETY: `copy_src` is single-sample in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
             unsafe {
                 dev.cmd_copy_image_to_buffer(
                     cb,
-                    image,
+                    copy_src,
                     Lay::TRANSFER_SRC_OPTIMAL,
                     staging.buffer,
                     &copy,
@@ -6387,6 +6556,8 @@ mod tests {
             max_sampler_lod_bias: 15.0,
             min_texel_gather_offset: -32,
             max_texel_gather_offset: 31,
+            framebuffer_color_sample_counts: 0x0F,
+            framebuffer_depth_sample_counts: 0x0F,
             sampler_mirror_clamp_to_edge: true,
             shader_viewport_index_layer: true,
             storage_image_read_without_format: true,
@@ -13820,5 +13991,164 @@ mod tests {
                 "cap {cap} must pass with {flag:?}"
             );
         }
+    }
+
+    #[test]
+    fn w25a_msaa_sample_count_limits_and_zeta_scale_guards() {
+        use crate::Maxwell3dSampleCount;
+        use crate::maxwell_3d_sink::classify_zeta_msaa_scale;
+
+        assert_eq!(
+            Maxwell3dSampleCount::S1.to_vk(),
+            vk::SampleCountFlags::TYPE_1
+        );
+        assert_eq!(
+            Maxwell3dSampleCount::S2.to_vk(),
+            vk::SampleCountFlags::TYPE_2
+        );
+        assert_eq!(
+            Maxwell3dSampleCount::S4.to_vk(),
+            vk::SampleCountFlags::TYPE_4
+        );
+        assert_eq!(
+            Maxwell3dSampleCount::S8.to_vk(),
+            vk::SampleCountFlags::TYPE_8
+        );
+        assert_eq!(Maxwell3dSampleCount::S1.count(), 1);
+        assert_eq!(Maxwell3dSampleCount::S2.count(), 2);
+        assert_eq!(Maxwell3dSampleCount::S4.count(), 4);
+        assert_eq!(Maxwell3dSampleCount::S8.count(), 8);
+        assert!(!Maxwell3dSampleCount::S1.is_multisampled());
+        assert!(Maxwell3dSampleCount::S2.is_multisampled());
+        assert!(Maxwell3dSampleCount::S4.is_multisampled());
+        assert!(Maxwell3dSampleCount::S8.is_multisampled());
+        assert_eq!(Maxwell3dSampleCount::S1.scale_factors(), (1, 1));
+        assert_eq!(Maxwell3dSampleCount::S2.scale_factors(), (2, 1));
+        assert_eq!(Maxwell3dSampleCount::S4.scale_factors(), (2, 2));
+        assert_eq!(Maxwell3dSampleCount::S8.scale_factors(), (4, 2));
+
+        let lim = Maxwell3dDeviceLimits {
+            framebuffer_color_sample_counts: 0x05, // 1x | 4x
+            framebuffer_depth_sample_counts: 0x01, // 1x only
+            ..test_device_limits()
+        };
+        assert!(lim.supports_sample_count(Maxwell3dSampleCount::S1, true));
+        assert!(lim.supports_sample_count(Maxwell3dSampleCount::S4, false));
+        assert!(!lim.supports_sample_count(Maxwell3dSampleCount::S4, true));
+        assert!(!lim.supports_sample_count(Maxwell3dSampleCount::S2, false));
+
+        assert_eq!(
+            classify_zeta_msaa_scale(16, 16, 16, 16),
+            Some(Maxwell3dSampleCount::S1)
+        );
+        assert_eq!(
+            classify_zeta_msaa_scale(32, 16, 16, 16),
+            Some(Maxwell3dSampleCount::S2)
+        );
+        assert_eq!(
+            classify_zeta_msaa_scale(32, 32, 16, 16),
+            Some(Maxwell3dSampleCount::S4)
+        );
+        assert_eq!(
+            classify_zeta_msaa_scale(64, 32, 16, 16),
+            Some(Maxwell3dSampleCount::S8)
+        );
+        assert_eq!(classify_zeta_msaa_scale(24, 16, 16, 16), None);
+        assert_eq!(classify_zeta_msaa_scale(16, 32, 16, 16), None);
+    }
+
+    #[test]
+    fn rtx_w25a_msaa_4x_draw_and_resolve() {
+        use crate::Maxwell3dSampleCount;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set(8, 8, PixelFormat::Rgba8Unorm, &policies)
+            .with_sample_count(Maxwell3dSampleCount::S4);
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        assert_eq!(session.sample_count(), Maxwell3dSampleCount::S4);
+
+        // Direct buffer-to-MSAA transfers fail closed per Vulkan VUID.
+        assert_eq!(
+            session.upload_color_target_raw(&[0u8; 8 * 8 * 4]),
+            Err(VkBackendError::UnsupportedPacket(
+                "msaa_direct_transfer_unsupported"
+            ))
+        );
+        assert_eq!(
+            session.upload_depth_target_f32(&[0u8; 8 * 8 * 4]),
+            Err(VkBackendError::UnsupportedPacket(
+                "msaa_direct_transfer_unsupported"
+            ))
+        );
+        assert_eq!(
+            session.upload_stencil_target_u8(&[0u8; 8 * 8]),
+            Err(VkBackendError::UnsupportedPacket(
+                "msaa_direct_transfer_unsupported"
+            ))
+        );
+        assert_eq!(
+            session.readback_depth_f32(),
+            Err(VkBackendError::UnsupportedPacket(
+                "msaa_direct_transfer_unsupported"
+            ))
+        );
+        assert_eq!(
+            session.readback_stencil_u8(),
+            Err(VkBackendError::UnsupportedPacket(
+                "msaa_direct_transfer_unsupported"
+            ))
+        );
+
+        // Draw a diagonal half-screen white triangle onto a black 8x8 4x MSAA target:
+        // (-1, -1) -> (1, 1) diagonal bisects every diagonal pixel (x == y) with partial coverage.
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 1.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts: Vec<u8> = [
+            -1.0_f32, -1.0, 0.0, 1.0, // top-left
+            1.0, 1.0, 0.0, 1.0, // bottom-right
+            -1.0, 1.0, 0.0, 1.0, // bottom-left
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(8, 8).unwrap(),
+            scissor: Maxwell3dScissor::full_target(8, 8),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        session
+            .clear_target(Some([0.0, 0.0, 0.0, 1.0]), None)
+            .unwrap();
+        session.draw_arrays(&desc, 3, 0).unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        // Fully covered interior pixel (1, 6) = pure white; uncovered pixel (6, 1) = pure black.
+        assert_eq!(pixel_at(&rgba, 8, 1, 6), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&rgba, 8, 6, 1), [0, 0, 0, 255]);
+        // Diagonal edge pixel (4, 4) has partial 4x MSAA coverage -> intermediate resolved value!
+        let diag = pixel_at(&rgba, 8, 4, 4);
+        assert!(
+            diag[0] > 0 && diag[0] < 255,
+            "expected anti-aliased intermediate MSAA value on diagonal (4, 4), got {diag:?}"
+        );
+        assert_eq!(diag[0], diag[1]);
+        assert_eq!(diag[1], diag[2]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

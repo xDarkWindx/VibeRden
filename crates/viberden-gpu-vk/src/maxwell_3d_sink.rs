@@ -1161,6 +1161,7 @@ pub(crate) struct TicDecodedData {
     pub(crate) mip_levels: u32,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub(crate) guest_footprint: u64,
     pub(crate) pixels: Vec<u8>,
 }
 
@@ -1207,6 +1208,8 @@ fn read_tic_pitch_data(
     Ok(linear)
 }
 
+type BlockLinearChainDecoded = (Vec<u8>, Vec<Maxwell3dMipCopyRegion>, u64);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "decodes Tegra X1 block-linear mipmap chain across layers and 3D slices"
@@ -1223,7 +1226,7 @@ fn read_tic_block_linear_chain(
     max_mip: u32,
     total_mips: u32,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
+) -> Result<BlockLinearChainDecoded, GpuExecError> {
     let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
         tic.width,
         tic.height,
@@ -1242,6 +1245,7 @@ fn read_tic_block_linear_chain(
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     let mut out_bytes = Vec::new();
     let mut regions = Vec::new();
+    let mut max_guest_end = 0u64;
     for m in min_mip..=max_mip {
         let m_idx = usize::try_from(m).unwrap_or(0);
         let mip = *mip_offsets
@@ -1270,14 +1274,25 @@ fn read_tic_block_linear_chain(
         let mut linear_slice = vec![0u8; slice_usize];
         for layer in 0..array_layers {
             let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
-            let src_va = abs_layer
+            let rel_off = abs_layer
                 .checked_mul(layer_stride)
                 .and_then(|lo| lo.checked_add(mip.offset))
-                .and_then(|o| tic.address.get().checked_add(o))
                 .ok_or(GpuExecError::UnmappedGpuVa {
                     gpu_va: tic.address,
                     len: ByteLen::new(mip.footprint),
                 })?;
+            let rel_end = rel_off
+                .checked_add(mip.footprint)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            max_guest_end = max_guest_end.max(rel_end);
+            let src_va =
+                tic.address
+                    .get()
+                    .checked_add(rel_off)
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: tic.address,
+                        len: ByteLen::new(mip.footprint),
+                    })?;
             bus.read_gpu(GpuVAddr::new(src_va), &mut tiled)?;
             for z in 0..mip.depth {
                 let rect = BlockLinearSubrect {
@@ -1311,7 +1326,7 @@ fn read_tic_block_linear_chain(
             buffer_image_height: 0,
         });
     }
-    Ok((out_bytes, regions))
+    Ok((out_bytes, regions, max_guest_end))
 }
 
 fn decode_astc_2d_mip_chain(
@@ -1470,7 +1485,7 @@ pub(crate) fn read_tic_texture_data(
     )
     .map_err(GpuExecError::InvalidSurface)?;
 
-    let (raw_pixels, raw_regions) = match tic.header_version {
+    let (raw_pixels, raw_regions, guest_footprint) = match tic.header_version {
         TicHeaderVersion::Pitch => {
             if mip_levels > 1 || array_layers > 1 || is_3d {
                 return Err(GpuExecError::UnsupportedOp {
@@ -1483,6 +1498,9 @@ pub(crate) fn read_tic_texture_data(
                 .checked_mul(fmt_info.bytes_per_block)
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
             let data = read_tic_pitch_data(tic, row_bytes, by, bus)?;
+            let pitch_foot = u64::from(tic.pitch_bytes)
+                .checked_mul(u64::from(by))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
             let regions = vec![Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: tic.width,
@@ -1492,7 +1510,7 @@ pub(crate) fn read_tic_texture_data(
                 buffer_row_length: 0,
                 buffer_image_height: 0,
             }];
-            (data, regions)
+            (data, regions, pitch_foot)
         }
         TicHeaderVersion::BlockLinear => read_tic_block_linear_chain(
             tic,
@@ -1537,6 +1555,7 @@ pub(crate) fn read_tic_texture_data(
         mip_levels,
         swizzle,
         mip_regions,
+        guest_footprint,
         pixels,
     })
 }
@@ -1616,11 +1635,11 @@ pub fn fetch_maxwell_textures_2d(
             ));
         }
         let sampler = build_sampler_from_tsc(&tsc)?;
-        let guest_range = u64::try_from(decoded.pixels.len().max(1))
-            .ok()
-            .and_then(|len| {
-                viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(len)).ok()
-            });
+        let guest_range = viberden_gpu_core::GpuVAddrRange::new(
+            tic.address,
+            ByteLen::new(decoded.guest_footprint),
+        )
+        .ok();
         out.push(DecodedTexture2d {
             stage,
             slot,
@@ -2227,6 +2246,7 @@ enum WorkerDrawKind {
     },
 }
 
+#[derive(Debug)]
 struct WorkerStorageImage {
     stage: ShaderStage,
     binding: u32,
@@ -3527,12 +3547,15 @@ pub(crate) fn record_ssbo_alias_reject<T>(
     res
 }
 
-type FetchedDrawSsbos = (
-    Vec<(ShaderStage, u32, Vec<u8>)>,
-    Vec<SsboWritebackEntry>,
-    bool,
-    u64,
-);
+#[derive(Debug, PartialEq)]
+struct FetchedDrawSsbos {
+    slices: Vec<(ShaderStage, u32, Vec<u8>)>,
+    writebacks: Vec<SsboWritebackEntry>,
+    ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    any_cap_hit: bool,
+    #[cfg(test)]
+    probed_bytes: u64,
+}
 
 fn fetch_all_draw_ssbos_recorded(
     vs_ssbos: &[SsboBinding],
@@ -3570,13 +3593,23 @@ fn fetch_all_draw_ssbos_recorded(
         reject_overlapping_writable_ssbos(&acc.ranges, bus),
         alias_rejects,
     )?;
-    Ok((
-        acc.slices,
-        acc.writebacks,
-        acc.any_cap_hit,
-        acc.probed_bytes,
-    ))
+    Ok(FetchedDrawSsbos {
+        slices: acc.slices,
+        writebacks: acc.writebacks,
+        ranges: acc.ranges,
+        any_cap_hit: acc.any_cap_hit,
+        #[cfg(test)]
+        probed_bytes: acc.probed_bytes,
+    })
 }
+
+#[cfg(test)]
+type LegacyFetchedDrawSsbos = (
+    Vec<(ShaderStage, u32, Vec<u8>)>,
+    Vec<SsboWritebackEntry>,
+    bool,
+    u64,
+);
 
 #[cfg(test)]
 fn fetch_all_draw_ssbos(
@@ -3585,10 +3618,10 @@ fn fetch_all_draw_ssbos(
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     effective_align: u32,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<FetchedDrawSsbos, GpuExecError> {
+) -> Result<LegacyFetchedDrawSsbos, GpuExecError> {
     let mut probed = 0u64;
     let mut rejects = 0u64;
-    fetch_all_draw_ssbos_recorded(
+    let res = fetch_all_draw_ssbos_recorded(
         vs_ssbos,
         fs_ssbos,
         cbufs,
@@ -3596,7 +3629,13 @@ fn fetch_all_draw_ssbos(
         bus,
         &mut probed,
         &mut rejects,
-    )
+    )?;
+    Ok((
+        res.slices,
+        res.writebacks,
+        res.any_cap_hit,
+        res.probed_bytes,
+    ))
 }
 
 fn read_bounded_gpu_buffer(
@@ -4251,6 +4290,16 @@ fn fetch_stage_graphics_storage_images(
         let cb = stage_cbufs.get(cb_slot_idx).and_then(|opt| *opt).ok_or(
             GpuExecError::InvalidSurface("maxwell3d_storage_image_unbound_cbuf"),
         )?;
+        let handle_end = u64::from(img.handle.cbuf_byte_offset)
+            .checked_add(4)
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_storage_image_cbuf_oob",
+            ))?;
+        if handle_end > u64::from(cb.size) {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_storage_image_cbuf_oob",
+            ));
+        }
         let mut word_bytes = [0u8; 4];
         let handle_va = cb
             .address
@@ -4350,8 +4399,10 @@ fn fetch_all_draw_storage_images(
 
 fn check_cross_class_storage_image_aliases(
     storage_img_ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
-    ssbo_writebacks: &[SsboWritebackEntry],
+    ssbo_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     textures_2d: &[DecodedTexture2d],
+    rts: &[Maxwell3dRenderTarget],
+    active_zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     bus: &dyn GpuMemoryBus,
     alias_rejects: &mut u64,
 ) -> Result<(), GpuExecError> {
@@ -4359,17 +4410,17 @@ fn check_cross_class_storage_image_aliases(
         return Ok(());
     }
     let mut all_ranges = storage_img_ranges;
-    for wb in ssbo_writebacks {
-        if let Ok(len) = u64::try_from(wb.upload_logical.len().max(1))
-            && let Ok(r) = viberden_gpu_core::GpuVAddrRange::new(wb.guest_va, ByteLen::new(len))
-        {
-            all_ranges.push((r, true));
-        }
-    }
+    all_ranges.extend_from_slice(ssbo_ranges);
     for tex in textures_2d {
         if let Some(r) = tex.guest_range {
             all_ranges.push((r, false));
         }
+    }
+    for rt in rts {
+        all_ranges.push((rt.range, true));
+    }
+    if let Some(z) = active_zeta {
+        all_ranges.push((z.range, true));
     }
     record_ssbo_alias_reject(
         reject_overlapping_writable_ssbos(&all_ranges, bus),
@@ -4848,18 +4899,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut cbufs,
         )?;
 
-        let (ssbos, ssbo_writebacks, ssbo_cap_hit, _) = self.fetch_draw_ssbos_recorded(
+        let fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             &cbufs,
             bus,
         )?;
         record_ssbo_bind_range_cap_hit(
-            ssbo_cap_hit,
+            fetched_ssbos.any_cap_hit,
             &mut self.ssbo_bind_range_cap_hits,
             &mut self.ssbo_cap_logs,
         );
-
         let (storage_images, storage_img_writebacks, storage_img_ranges) =
             fetch_all_draw_storage_images(
                 &vs_tr.resources.storage_images,
@@ -4867,7 +4917,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 cmd,
                 bus,
             )?;
-
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
             &fs_tr.resources.textures_2d,
@@ -4875,21 +4924,22 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.via_header_index,
             bus,
         )?;
+        let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
+            fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
         check_cross_class_storage_image_aliases(
             storage_img_ranges,
-            &ssbo_writebacks,
+            &fetched_ssbos.ranges,
             &textures_2d,
+            &ctx.rts,
+            zeta_state.as_ref().map(|(z, _, _)| *z),
             bus,
             &mut self.ssbo_alias_rejects,
         )?;
+        let (ssbos, ssbo_writebacks) = (fetched_ssbos.slices, fetched_ssbos.writebacks);
 
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
-
         let kind = resolve_worker_draw_kind(cmd, bus)?;
-
         let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
-        let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
-            fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
@@ -16719,7 +16769,7 @@ mod tests {
         }
 
         // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
-        let (_, wb_ro, _, probed_ro) = sink
+        let ro_fetched = sink
             .fetch_draw_ssbos_recorded(
                 &[],
                 &ssbo_pair(false, false),
@@ -16727,14 +16777,14 @@ mod tests {
                 &mut bus,
             )
             .unwrap();
-        assert_eq!(wb_ro.len(), 0);
-        assert_eq!(probed_ro, 128);
+        assert_eq!(ro_fetched.writebacks.len(), 0);
+        assert_eq!(ro_fetched.probed_bytes, 128);
         assert_eq!(sink.ssbo_alias_rejects(), 3);
         assert_eq!(sink.ssbo_probed_bytes(), 512);
 
         // 3) Disjoint RW+RW (64 B + 32 B) succeeds and streams changed spans cleanly to guest RAM.
         let both_writable = ssbo_pair(true, true);
-        let (slices, writebacks, _, probed) = sink
+        let disjoint_fetched = sink
             .fetch_draw_ssbos_recorded(
                 &[],
                 &both_writable,
@@ -16742,6 +16792,11 @@ mod tests {
                 &mut bus,
             )
             .unwrap();
+        let (slices, writebacks, probed) = (
+            disjoint_fetched.slices,
+            disjoint_fetched.writebacks,
+            disjoint_fetched.probed_bytes,
+        );
         assert_eq!(probed, 96);
         assert_eq!(sink.ssbo_alias_rejects(), 3);
         assert_eq!(sink.ssbo_probed_bytes(), 608);
@@ -17768,7 +17823,7 @@ mod tests {
             .unwrap();
         assert_eq!(bus.read_bytes(img_va, 8), [0x11; 8]);
 
-        // Dim3D and TIC index > limit both fail closed.
+        // Dim3D, TIC index > limit, and cbuf_byte_offset + 4 > cb.size all fail closed.
         let bad_dim = StorageImageBinding {
             dim: StorageImageDim::Dim3D,
             ..img_b
@@ -17777,9 +17832,26 @@ mod tests {
         let mut oob_cmd = cmd.clone();
         oob_cmd.tic_pool.limit = 0;
         assert!(super::fetch_all_draw_storage_images(&[], &[img_b], &oob_cmd, &mut bus).is_err());
+        let mut oob_cb_cmd = cmd.clone();
+        oob_cb_cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT][0] =
+            Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb_va),
+                size: 3, // < cbuf_byte_offset(0) + 4
+            });
+        assert_eq!(
+            super::fetch_all_draw_storage_images(&[], &[img_b], &oob_cb_cmd, &mut bus).unwrap_err(),
+            GpuExecError::InvalidSurface("maxwell3d_storage_image_cbuf_oob")
+        );
+        // Exact boundary size == 4 passes (kills `>` -> `>=` mutant).
+        oob_cb_cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT][0] =
+            Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb_va),
+                size: 4,
+            });
+        assert!(super::fetch_all_draw_storage_images(&[], &[img_b], &oob_cb_cmd, &mut bus).is_ok());
 
-        // 2) fetch_maxwell_textures_2d populates guest_range, and check_cross_class_storage_image_aliases
-        //    rejects a sampled texture aliasing a writable storage image.
+        // 2) fetch_maxwell_textures_2d populates guest_range using real pitch footprint (32 * 2 = 64 B,
+        //    NOT pixels.len() == 16 B!), and BlockLinear uses full 512 B GOB footprint.
         let tex_b = Texture2dBinding {
             binding: viberden_shader::texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
             cbuf_binding: None,
@@ -17802,19 +17874,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fetched_tex.len(), 1);
-        assert!(fetched_tex[0].guest_range.is_some());
+        assert_eq!(fetched_tex[0].guest_range.unwrap().len(), ByteLen::new(64));
+
+        // Cross-class aliasing: sampled tex, RO SSBO, RT, and active ZETA vs RW storage image.
         let mut alias_rejects = 0u64;
         assert!(
             super::check_cross_class_storage_image_aliases(
-                ranges,
+                ranges.clone(),
                 &[],
                 &fetched_tex,
+                &[],
+                None,
                 &bus,
                 &mut alias_rejects,
             )
             .is_err()
         );
         assert_eq!(alias_rejects, 1);
+    }
+
+    #[test]
+    fn w25a_b2_cross_class_ro_ssbo_rt_and_zeta_aliases() {
+        let bus = SparseBus::default();
+        let img_va = 0x0030_0000u64;
+        let ranges = vec![(
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(img_va), ByteLen::new(64)).unwrap(),
+            true,
+        )];
+        let ro_ssbo_range = (
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(img_va + 48), ByteLen::new(16))
+                .unwrap(),
+            false,
+        );
+        let mut alias_rejects = 0u64;
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                ranges.clone(),
+                &[ro_ssbo_range],
+                &[],
+                &[],
+                None,
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_err()
+        );
+        assert_eq!(alias_rejects, 1);
+        let overlap_rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(img_va + 48),
+            width: 8,
+            height: 2,
+            depth: 1,
+            format: 0xD5,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            range: ro_ssbo_range.0,
+        };
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                ranges.clone(),
+                &[],
+                &[],
+                &[overlap_rt],
+                None,
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_err()
+        );
+        assert_eq!(alias_rejects, 2);
+        let overlap_zeta = viberden_gpu_core::Maxwell3dZetaTarget {
+            address: GpuVAddr::new(img_va + 48),
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: 0x0A,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: ro_ssbo_range.0,
+        };
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                ranges,
+                &[],
+                &[],
+                &[],
+                Some(overlap_zeta),
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_err()
+        );
+        assert_eq!(alias_rejects, 3);
     }
 
     #[test]
@@ -17891,5 +18042,17 @@ mod tests {
         // 4) VkMaxwell3dSink::draw fails closed on missing RT0 (kills `draw -> Ok(())` mutant).
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
         assert!(sink.draw(&cmd, &mut bus).is_err());
+    }
+
+    #[test]
+    fn w25a_b2_block_linear_guest_footprint() {
+        let mut bus = SparseBus::default();
+        let img_va = 0x0060_0000u64;
+        bus.map_zero(img_va, 512);
+        let bl_w = make_tic_a8b8g8r8(img_va, 2, 2, true, 0, 1);
+        let tic = viberden_hw_spec::maxwell::TicDescriptor::decode(bl_w).unwrap();
+        let decoded = super::read_tic_texture_data(&tic, &mut bus).unwrap();
+        assert_eq!(decoded.pixels.len(), 16);
+        assert_eq!(decoded.guest_footprint, 512);
     }
 }

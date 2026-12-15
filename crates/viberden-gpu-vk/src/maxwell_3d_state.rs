@@ -844,7 +844,10 @@ pub(crate) fn validate_texture_2d_upload(
     upload: &Maxwell3dTexture2dUpload<'_>,
     max_dim: u32,
 ) -> Res<(vk::Format, u64)> {
-    if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+    if !matches!(
+        stage,
+        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+    ) {
         return Err(E::RecorderStateViolation("unsupported_texture_2d_stage"));
     }
     if slot >= MAX_TEXTURE_2D_SLOTS {
@@ -1029,6 +1032,37 @@ impl Maxwell3dSampleCount {
     }
 }
 
+/// Verifies per-format MSAA sample-count support (`VUID-VkImageCreateInfo-samples-02258`).
+pub(crate) fn verify_msaa_image_format_sample_count(
+    ctx: &VkHeadlessContext,
+    vk_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    sample_count: Maxwell3dSampleCount,
+) -> Res<()> {
+    if !sample_count.is_multisampled() {
+        return Ok(());
+    }
+    let (h, _) = dev_handles(ctx)?;
+    // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+    let props = unsafe {
+        h.instance.get_physical_device_image_format_properties(
+            h.physical_device,
+            vk_format,
+            vk::ImageType::TYPE_2D,
+            vk::ImageTiling::OPTIMAL,
+            usage,
+            vk::ImageCreateFlags::empty(),
+        )
+    }
+    .map_err(|_| E::UnsupportedPacket("unsupported_maxwell_msaa_sample_count"))?;
+    if !props.sample_counts.contains(sample_count.to_vk()) {
+        return Err(E::UnsupportedPacket(
+            "unsupported_maxwell_msaa_sample_count",
+        ));
+    }
+    Ok(())
+}
+
 /// Offscreen depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
 pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
@@ -1060,6 +1094,7 @@ impl MaxwellDepthTarget {
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
+        verify_msaa_image_format_sample_count(ctx, vk_format, usage, sample_count)?;
         let (image, memory) = create_2d_image_and_mem_with_samples(
             ctx,
             width,
@@ -1217,13 +1252,12 @@ pub(crate) fn cmd_tex_to_shader_read_range(
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .subresource_range(range)];
-    let dst_stages = Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER);
     // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
     unsafe {
         dev.cmd_pipeline_barrier(
             cb,
             Stg::TRANSFER,
-            dst_stages,
+            Stg::ALL_GRAPHICS,
             vk::DependencyFlags::empty(),
             &[],
             &[],
@@ -1249,10 +1283,7 @@ pub(crate) fn image_barrier_range_sync(old_layout: Lay, new_layout: Lay) -> (Stg
     };
     let (dst_stage, dst_access) = match new_layout {
         Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
-        Lay::SHADER_READ_ONLY_OPTIMAL => (
-            Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER),
-            Acc::SHADER_READ,
-        ),
+        Lay::SHADER_READ_ONLY_OPTIMAL => (Stg::ALL_GRAPHICS, Acc::SHADER_READ),
         _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
     };
     (src_stage, src_access, dst_stage, dst_access)
@@ -2300,7 +2331,7 @@ mod tests {
             (
                 vk::PipelineStageFlags::TRANSFER,
                 vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::ALL_GRAPHICS,
                 vk::AccessFlags::SHADER_READ,
             )
         );

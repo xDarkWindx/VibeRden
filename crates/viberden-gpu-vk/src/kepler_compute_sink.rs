@@ -3219,6 +3219,7 @@ mod tests {
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             mip_regions: Vec::new(),
+            guest_footprint: 16,
             pixels: vec![0u8; 16],
         };
         let base_decoded = make_decoded();

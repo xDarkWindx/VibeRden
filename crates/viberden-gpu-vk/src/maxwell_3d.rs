@@ -47,7 +47,7 @@ use crate::maxwell_3d_state::{
     cmd_image_barrier_range, cmd_tex_to_shader_read_range,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
     merge_tex2d_bindings_with_gs, resolve_host_depth_vk_format, validate_clear_depth,
-    validate_texture_2d_upload, z24_to_f32,
+    validate_texture_2d_upload, verify_msaa_image_format_sample_count, z24_to_f32,
 };
 use crate::resources::{
     VkBufferEntry, create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
@@ -338,6 +338,8 @@ pub struct Maxwell3dDeviceLimits {
     pub framebuffer_color_sample_counts: u32,
     /// Raw `VkPhysicalDeviceLimits::framebufferDepthSampleCounts` bitmask.
     pub framebuffer_depth_sample_counts: u32,
+    /// Raw `VkPhysicalDeviceLimits::framebufferStencilSampleCounts` bitmask.
+    pub framebuffer_stencil_sample_counts: u32,
     /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`, `bit 4 = textureCompressionBC`, `bit 5 = samplerAnisotropy`, `bit 6 = imageCubeArray`, `bit 7 = shaderImageGatherExtended`).
     pub extra_features: u8,
     /// Physical-device `VkPhysicalDeviceSubgroupProperties::subgroupSize` (`32` on NVIDIA, `64` on AMD RDNA Wave64).
@@ -365,8 +367,8 @@ impl Maxwell3dDeviceLimits {
     pub const FEAT_SHADER_IMAGE_GATHER_EXTENDED: u8 = 0x80;
     pub const FEAT_ALL_EXTRA: u8 = 0xFF;
 
-    /// Returns `true` when the device supports `sample_count` for color attachments (and depth
-    /// attachments when `with_depth_stencil` is `true`).
+    /// Returns `true` when the device supports `sample_count` for color attachments (and both
+    /// depth and stencil attachments when `with_depth_stencil` is `true`).
     #[must_use]
     pub const fn supports_sample_count(
         &self,
@@ -376,7 +378,9 @@ impl Maxwell3dDeviceLimits {
         let bit = sample_count.to_vk().as_raw();
         let color_ok = (self.framebuffer_color_sample_counts & bit) != 0;
         if with_depth_stencil {
-            color_ok && (self.framebuffer_depth_sample_counts & bit) != 0
+            color_ok
+                && (self.framebuffer_depth_sample_counts & bit) != 0
+                && (self.framebuffer_stencil_sample_counts & bit) != 0
         } else {
             color_ok
         }
@@ -481,6 +485,7 @@ impl Maxwell3dDeviceLimits {
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
             framebuffer_depth_sample_counts: limits.framebuffer_depth_sample_counts.as_raw(),
+            framebuffer_stencil_sample_counts: limits.framebuffer_stencil_sample_counts.as_raw(),
             extra_features,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
@@ -1528,6 +1533,7 @@ impl MaxwellColorTarget {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
+        verify_msaa_image_format_sample_count(ctx, vk_format, usage, sample_count)?;
         let (image, memory) = create_2d_image_and_mem_with_samples(
             ctx,
             width,
@@ -3037,7 +3043,10 @@ fn validate_and_index_cbufs<'a>(
 ) -> Res<BTreeMap<(u8, u32), &'a [u8]>> {
     let mut provided = BTreeMap::new();
     for &(stage, slot, bytes) in cbufs {
-        if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+        if !matches!(
+            stage,
+            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+        ) {
             return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
         }
         if provided.insert((stage.as_u8(), slot), bytes).is_some() {
@@ -3114,6 +3123,12 @@ fn prepare_graphics_storage_images(
     const IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_000B);
     // TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) = 0x3
     const STAGING_USAGE: BufUse = BufUse::from_raw(0x0000_0003);
+    let mut seen_inputs = std::collections::BTreeSet::new();
+    for input in inputs {
+        if !seen_inputs.insert((input.stage.as_u8(), input.descriptor_binding)) {
+            return Err(E::RecorderStateViolation("duplicate_storage_image_binding"));
+        }
+    }
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         let input = inputs
@@ -4395,8 +4410,10 @@ impl Maxwell3dVkSession {
         upload: &Maxwell3dTextureUpload<'_>,
         limits: &Maxwell3dDeviceLimits,
     ) -> Res<()> {
-        if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
-            || slot >= MAX_TEXTURE_2D_SLOTS
+        if !matches!(
+            stage,
+            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+        ) || slot >= MAX_TEXTURE_2D_SLOTS
             || upload.data.is_empty()
             || upload.mip_regions.is_empty()
         {
@@ -7229,6 +7246,7 @@ mod tests {
             max_texel_gather_offset: 31,
             framebuffer_color_sample_counts: 0x0F,
             framebuffer_depth_sample_counts: 0x0F,
+            framebuffer_stencil_sample_counts: 0x0F,
             sampler_mirror_clamp_to_edge: true,
             shader_viewport_index_layer: true,
             storage_image_read_without_format: true,
@@ -14594,6 +14612,23 @@ mod tests {
             .unwrap();
         assert_eq!(ro_rb.len(), 0);
 
+        // Duplicate (stage, descriptor_binding) fails closed ([D2]).
+        assert_eq!(
+            session
+                .draw_arrays_instanced_mrt_with_resources(
+                    &desc,
+                    &[],
+                    &[],
+                    &[si_input, si_input],
+                    3,
+                    1,
+                    0,
+                    0,
+                )
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("duplicate_storage_image_binding")
+        );
+
         let (ssbo_rb, img_rb) = session
             .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[si_input], 3, 1, 0, 0)
             .unwrap();
@@ -14923,14 +14958,21 @@ mod tests {
         assert_eq!(Maxwell3dSampleCount::S8.scale_factors(), (4, 2));
 
         let lim = Maxwell3dDeviceLimits {
-            framebuffer_color_sample_counts: 0x05, // 1x | 4x
-            framebuffer_depth_sample_counts: 0x01, // 1x only
+            framebuffer_color_sample_counts: 0x05,   // 1x | 4x
+            framebuffer_depth_sample_counts: 0x05,   // 1x | 4x
+            framebuffer_stencil_sample_counts: 0x01, // 1x only
             ..test_device_limits()
         };
         assert!(lim.supports_sample_count(Maxwell3dSampleCount::S1, true));
         assert!(lim.supports_sample_count(Maxwell3dSampleCount::S4, false));
         assert!(!lim.supports_sample_count(Maxwell3dSampleCount::S4, true));
         assert!(!lim.supports_sample_count(Maxwell3dSampleCount::S2, false));
+        let lim_no_depth = Maxwell3dDeviceLimits {
+            framebuffer_depth_sample_counts: 0x01,
+            framebuffer_stencil_sample_counts: 0x05,
+            ..lim
+        };
+        assert!(!lim_no_depth.supports_sample_count(Maxwell3dSampleCount::S4, true));
 
         assert_eq!(
             classify_zeta_msaa_scale(16, 16, 16, 16),
@@ -14962,6 +15004,25 @@ mod tests {
             extra_device_extensions: Vec::new(),
         })
         .unwrap();
+        // Per-format MSAA check skips 1x and rejects unsupported format for 4x ([B3]).
+        assert!(
+            crate::maxwell_3d_state::verify_msaa_image_format_sample_count(
+                &ctx,
+                vk::Format::UNDEFINED,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                Maxwell3dSampleCount::S1,
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::maxwell_3d_state::verify_msaa_image_format_sample_count(
+                &ctx,
+                vk::Format::UNDEFINED,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                Maxwell3dSampleCount::S4,
+            )
+            .is_err()
+        );
         let policies = PolicySet::resolve(&[], None).effective;
         let cfg = Maxwell3dSessionConfig::from_policy_set(8, 8, PixelFormat::Rgba8Unorm, &policies)
             .with_sample_count(Maxwell3dSampleCount::S4);
@@ -15170,6 +15231,80 @@ mod tests {
         assert!(k_none.gs_cache_key.is_none());
         assert!(k_pts.gs_cache_key.is_some());
         assert_ne!(k_pts.gs_cache_key, k_tris.gs_cache_key);
+    }
+
+    #[test]
+    fn w25a_b1_geometry_stage_cbuf_texture_and_barrier() {
+        let lim_gs = test_device_limits();
+        assert!(super::validate_and_index_cbufs(&[(ShaderStage::Geometry, 0, &[0u8; 16])]).is_ok());
+        let tex2d = Maxwell3dTexture2dUpload {
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba8Unorm,
+            pixels: &[0u8; 4],
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        assert!(
+            crate::maxwell_3d_state::validate_texture_2d_upload(
+                ShaderStage::Geometry,
+                0,
+                &tex2d,
+                4096,
+            )
+            .is_ok()
+        );
+        let tex_up = Maxwell3dTextureUpload {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: viberden_shader::TexTarget::Color2D,
+            width: 1,
+            height: 1,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: vec![crate::maxwell_3d_state::Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 1,
+                height: 1,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }],
+            data: &[0u8; 4],
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        assert!(
+            Maxwell3dVkSession::validate_texture_upload(
+                ShaderStage::Geometry,
+                0,
+                &tex_up,
+                &lim_gs,
+            )
+            .is_ok()
+        );
+        assert!(
+            Maxwell3dVkSession::validate_texture_upload(ShaderStage::Compute, 0, &tex_up, &lim_gs,)
+                .is_err()
+        );
+        assert_eq!(
+            crate::maxwell_3d_state::image_barrier_range_sync(
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+            .2,
+            vk::PipelineStageFlags::TRANSFER
+        );
+        assert_eq!(
+            crate::maxwell_3d_state::image_barrier_range_sync(
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+            .2,
+            vk::PipelineStageFlags::ALL_GRAPHICS
+        );
     }
 
     #[test]

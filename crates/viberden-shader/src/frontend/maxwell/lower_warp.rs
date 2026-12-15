@@ -804,4 +804,122 @@ mod tests {
         assert!(!used_as_bitand_lhs(&ir_sr, 4));
         assert!(!used_as_bitand_lhs(&ir_sr, 5));
     }
+
+    #[test]
+    fn w26d_isberd_passthrough_skew_and_fail_closed() {
+        use crate::contract::{DeviceCaps, GeometryOutputTopology};
+
+        const PRED_PT: u64 = 7u64 << 16;
+        let enc_mov32i = |dst: u64, imm: u32| -> u64 {
+            (0x0100u64 << 48) | (u64::from(imm) << 20) | PRED_PT | (0xFu64 << 12) | dst
+        };
+        let enc_exit = || -> u64 { (0xE300u64 << 48) | PRED_PT | 0xF };
+        let enc_isberd = |dst: u64, src: u64, skew: bool, o_glob: bool, mode: u64| -> u64 {
+            (0xEFD0u64 << 48)
+                | ((mode & 3) << 33)
+                | (u64::from(o_glob) << 32)
+                | (u64::from(skew) << 31)
+                | PRED_PT
+                | (src << 8)
+                | dst
+        };
+        let gs_hdr_bytes =
+            MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0xF);
+        let gs_hdr = MaxwellHeader::parse(&gs_hdr_bytes).unwrap();
+        let build_gs = |insns: &[u64]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for chunk in insns.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for i in 0..3 {
+                    let w = chunk.get(i).copied().unwrap_or(0x50B0_0000_0007_0000);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+        let cfg32 = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_geometry_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let ald_r10 = (0xEFD8u64 << 48) | (10u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+
+        // 1. Default ISBERD pass-through (`Rd = Ra`) feeds GS ALD vertex_reg.
+        let gs_copy = build_gs(&[
+            enc_mov32i(4, 2),
+            enc_isberd(10, 4, false, false, 0),
+            ald_r10,
+            enc_exit(),
+        ]);
+        let ir_copy = lower_maxwell(&gs_hdr, &gs_copy, &cfg32).unwrap().program;
+        let verts: Vec<Option<u32>> = ir_copy
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i.inst {
+                Inst::LoadAttrVertex { vertex, .. } => match ir_copy.get_inst(vertex)?.inst {
+                    Inst::ConstU32(v) => Some(Some(v)),
+                    _ => Some(None),
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verts, vec![Some(2)]);
+
+        // 2. ISBERD.SKEW adds LaneId (unmasked on Wave32, `& 31` on Wave64).
+        let gs_skew = build_gs(&[
+            enc_mov32i(4, 1),
+            enc_isberd(10, 4, true, false, 0),
+            ald_r10,
+            enc_exit(),
+        ]);
+        let ir_skew32 = lower_maxwell(&gs_hdr, &gs_skew, &cfg32).unwrap().program;
+        assert!(
+            ir_skew32
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId)))
+        );
+        assert!(
+            ir_skew32
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::IAdd(_, _)))
+        );
+        assert!(
+            !ir_skew32
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::BitAnd(_, _)))
+        );
+        let mut cfg64 = cfg32;
+        cfg64.device_caps.subgroup_size = 64;
+        let ir_skew64 = lower_maxwell(&gs_hdr, &gs_skew, &cfg64).unwrap().program;
+        assert!(
+            ir_skew64
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::BitAnd(_, _)))
+        );
+
+        // 3. Fail-closed on .O global load (bit 32) and non-default modes (bits 33..=34 != 0).
+        for bad in [
+            enc_isberd(10, 4, false, true, 0),
+            enc_isberd(10, 4, false, false, 1),
+            enc_isberd(10, 4, false, false, 2),
+            enc_isberd(10, 4, false, false, 3),
+        ] {
+            let gs_bad = build_gs(&[enc_mov32i(4, 0), bad, enc_exit()]);
+            assert!(matches!(
+                lower_maxwell(&gs_hdr, &gs_bad, &cfg32),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+    }
 }

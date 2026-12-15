@@ -4830,6 +4830,35 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
         translate_maxwell_to_spirv(&gs_indexed_ald, &fs_geom_cfg),
         Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
     ));
+
+    // 3b. ISBERD (0xEFD0) pass-through and .SKEW in GS validate cleanly with spirv-val (#298 [D6]).
+    let enc_isberd = |dst: u64, src: u64, skew: bool| -> u64 {
+        (0xEFD0u64 << 48) | (u64::from(skew) << 31) | PRED_PT | (src << 8) | dst
+    };
+    let gs_isberd = build_stream(
+        gs_hdr,
+        &[
+            enc_mov32i(4, 0),
+            enc_isberd(10, 4, false),
+            enc_isberd(11, 4, true),
+            enc_ald_v(0, 10, 0x70, 3),
+            enc_ald_v(4, 11, 0x80, 3),
+            enc_ast(0, 0x70, 3),
+            enc_ast(4, 0x80, 3),
+            enc_out_imm(true, true, 0),
+            enc_exit(),
+        ],
+    );
+    let mut gs_isberd_cfg = TranslateConfig {
+        geometry_input_topology: GeometryInputTopology::Triangles,
+        ..TranslateConfig::default()
+    };
+    gs_isberd_cfg.device_caps.supports_geometry_shader = true;
+    let res_isberd32 = translate_maxwell_to_spirv(&gs_isberd, &gs_isberd_cfg).unwrap();
+    assert_spirv_val_ok("w26d_gs_isberd_wave32", &res_isberd32.spirv);
+    gs_isberd_cfg.device_caps.subgroup_size = 64;
+    let res_isberd64 = translate_maxwell_to_spirv(&gs_isberd, &gs_isberd_cfg).unwrap();
+    assert_spirv_val_ok("w26d_gs_isberd_wave64", &res_isberd64.spirv);
     let gs_bad_stream = build_stream(gs_hdr, &[enc_out_imm(true, false, 1), enc_exit()]);
     assert!(translate_maxwell_to_spirv(&gs_bad_stream, &fs_geom_cfg).is_err());
     let fs_out = build_stream(fs_hdr, &[enc_out_imm(true, false, 0), enc_exit()]);

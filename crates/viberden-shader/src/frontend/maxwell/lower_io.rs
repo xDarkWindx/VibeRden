@@ -401,6 +401,7 @@ impl LowerCtx<'_> {
         match opcode {
             MaxwellOpcode::Ald => self.lower_ald(raw, guard, off)?,
             MaxwellOpcode::Ast => self.lower_ast(raw, guard, off)?,
+            MaxwellOpcode::Isberd => self.lower_isberd(raw, guard, off)?,
             MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
             MaxwellOpcode::OutReg | MaxwellOpcode::OutCbuf | MaxwellOpcode::OutImm => {
                 self.lower_out(opcode, raw, guard, off)?;
@@ -544,6 +545,47 @@ impl LowerCtx<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Lowers Maxwell `ISBERD` (`0xEFD0`, `Vibeden internal_stage_buffer_entry_read.cpp`).
+    ///
+    /// Default mode (`o == 0, mode == 0`) copies the vertex/stage-buffer handle (`Rd = Ra`),
+    /// or with `.SKEW` (`bit 31`) adds the warp lane ID (`Rd = Ra + LaneId`). Global (`.O`)
+    /// and non-default modes (`Patch`/`Prim`/`Attr`) fail closed.
+    fn lower_isberd(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        let skew = ((raw >> 31) & 1) != 0;
+        let o_global = ((raw >> 32) & 1) != 0;
+        let mode = (raw >> 33) & 3;
+        if o_global || mode != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "ISBERD non-default mode or .O global load not supported",
+            });
+        }
+        let dst = reg_field(raw, 0);
+        let src_val = self.read_u32(reg_field(raw, 8));
+        let out = if skew {
+            let raw_lane = self.emit(
+                Some(IrType::U32),
+                Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+            );
+            let lane = if self.device_caps.subgroup_size > 32 {
+                let mask = self.const_u32(31);
+                self.emit(Some(IrType::U32), Inst::BitAnd(raw_lane, mask))
+            } else {
+                raw_lane
+            };
+            self.emit(Some(IrType::U32), Inst::IAdd(src_val, lane))
+        } else {
+            src_val
+        };
+        self.write_u32(dst, out, guard);
         Ok(())
     }
 

@@ -952,6 +952,7 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::Ldc => self.lower_mov_or_ldc(opcode, raw, guard, off),
             MaxwellOpcode::Ald
             | MaxwellOpcode::Ast
+            | MaxwellOpcode::Isberd
             | MaxwellOpcode::Ipa
             | MaxwellOpcode::OutReg
             | MaxwellOpcode::OutCbuf

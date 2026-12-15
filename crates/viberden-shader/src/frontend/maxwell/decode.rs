@@ -65,6 +65,7 @@ pub enum MaxwellOpcode {
     Ldc,
     Ald,
     Ast,
+    Isberd,
     Ipa,
     OutReg,
     OutCbuf,
@@ -271,6 +272,7 @@ pub struct MaxwellInsn {
 /// Encoding table ordered from most-specific bitmask to least-specific (matching `maxwell.inc`).
 const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     // 13-bit prefix masks (bits 63..51)
+    (0xFFF8, 0xEFD0, MaxwellOpcode::Isberd),
     (0xFFF8, 0xEFD8, MaxwellOpcode::Ald),
     (0xFFF8, 0xEFF0, MaxwellOpcode::Ast),
     (0xFFF8, 0x4C00, MaxwellOpcode::BfeCbuf),

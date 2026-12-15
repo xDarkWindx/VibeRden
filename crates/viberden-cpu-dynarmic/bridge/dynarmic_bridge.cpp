@@ -1228,6 +1228,11 @@ bool ValidateA32Cpsr(uint32_t cpsr) noexcept {
     return true;
 }
 
+bool ValidateA32PcAlignment(uint32_t pc, uint32_t cpsr) noexcept {
+    const bool is_thumb = ((cpsr >> 5u) & 1u) != 0u;
+    return is_thumb ? ((pc & 1u) == 0u) : ((pc & 3u) == 0u);
+}
+
 uint32_t PackCp15Key(Dynarmic::A32::CoprocReg crn,
                      Dynarmic::A32::CoprocReg crm,
                      unsigned opc1,
@@ -2136,8 +2141,9 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         handle->tpidr_urw = 0u;
         handle->tpidr_uro = 0u;
 
-        // Validate normative initial state (#245 [B2], [D7]).
-        if (handle->jit->Cpsr() != kA32InitialCpsr || handle->jit->Fpscr() != 0u) {
+        // Validate normative initial state (#245 [B2], [D7], D-A32W1-3).
+        if (handle->jit->Cpsr() != kA32InitialCpsr || handle->jit->Fpscr() != 0u ||
+            !ValidateA32PcAlignment(handle->jit->Regs()[15], handle->jit->Cpsr())) {
             return VIBERDEN_STATUS_INTERNAL_ERROR;
         }
         for (uint32_t reg : handle->jit->Regs()) {
@@ -2227,7 +2233,8 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_set_context(
     if (context_a32_size != sizeof(ViberdenCpuContextA32)) {
         return VIBERDEN_STATUS_SIZE_MISMATCH;
     }
-    if (ctx->_reserved != 0 || !ValidateA32Cpsr(ctx->cpsr)) {
+    if (ctx->_reserved != 0 || !ValidateA32Cpsr(ctx->cpsr) ||
+        !ValidateA32PcAlignment(ctx->r[15], ctx->cpsr)) {
         return VIBERDEN_STATUS_INVALID_ARGUMENT;
     }
     std::memcpy(handle->jit->Regs().data(), ctx->r, sizeof(ctx->r));

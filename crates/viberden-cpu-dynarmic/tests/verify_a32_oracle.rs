@@ -1201,3 +1201,61 @@ fn a32_active_it_state_dynarmic_and_interp_fail_closed() {
         assert_eq!(&interp_env.data[0..4], &sentinel);
     }
 }
+
+/// `D-A32W1-3`: A32 PC alignment validation — `DynarmicA32::set_context` fails closed
+/// on misaligned ARM (`pc & 3 != 0`) and Thumb (`pc & 1 != 0`) PCs without mutating
+/// prior state, while `InterpA32::step` faults with `MemoryFaultKind::Alignment`.
+#[test]
+fn a32_pc_alignment_rejected_in_dynarmic_and_faults_in_interp() {
+    let (_mon, mut jit) = make_dynarmic_a32(false);
+    let mut interp = InterpA32::<FlatA32Env>::new();
+    let mut env = FlatA32Env::new(16);
+
+    // Valid ARM and Thumb contexts succeed on DynarmicA32.
+    let mut valid_arm = CpuContextA32 {
+        cpsr: Cpsr::from_raw(0x0000_0010),
+        ..CpuContextA32::default()
+    };
+    valid_arm.set_pc(CODE_BASE + 4);
+    jit.set_context(&valid_arm).expect("valid ARM pc");
+    assert_eq!(jit.context().expect("read ARM"), valid_arm);
+
+    let mut valid_thumb = CpuContextA32 {
+        cpsr: Cpsr::from_raw(0x0000_0030),
+        ..CpuContextA32::default()
+    };
+    valid_thumb.set_pc(CODE_BASE + 2);
+    jit.set_context(&valid_thumb).expect("valid Thumb pc");
+    assert_eq!(jit.context().expect("read Thumb"), valid_thumb);
+
+    // Misaligned ARM (pc & 3 != 0) and Thumb (pc & 1 != 0) fail closed on DynarmicA32
+    // and trigger Execute Alignment MemoryFault on InterpA32.
+    for (cpsr_raw, bad_pc, expected_size) in [
+        (0x0000_0010_u32, CODE_BASE + 2, 4_u64),
+        (0x0000_0010_u32, CODE_BASE + 1, 4_u64),
+        (0x0000_0030_u32, CODE_BASE + 1, 2_u64),
+    ] {
+        let mut bad = CpuContextA32 {
+            cpsr: Cpsr::from_raw(cpsr_raw),
+            ..CpuContextA32::default()
+        };
+        bad.set_pc(bad_pc);
+
+        assert!(jit.set_context(&bad).is_err());
+        assert_eq!(jit.context().expect("jit preserved"), valid_thumb);
+
+        interp.set_context(&bad).expect("interp set_context");
+        assert_eq!(
+            interp.step(&mut env),
+            HaltReason::MemoryFault {
+                pc: GuestVAddr::new(u64::from(bad_pc)),
+                fault: CpuMemoryFault {
+                    addr: GuestVAddr::new(u64::from(bad_pc)),
+                    size: ByteLen::new(expected_size),
+                    access: MemoryAccessKind::Execute,
+                    kind: MemoryFaultKind::Alignment,
+                },
+            }
+        );
+    }
+}

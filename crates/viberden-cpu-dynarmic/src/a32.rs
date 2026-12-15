@@ -38,6 +38,18 @@ const FORBIDDEN_A32_CONFIG_FLAGS: [u32; 3] = [
     CONFIG_FLAG_ENABLE_PAUTH_RETURNS,
 ];
 
+/// Validates A32 architectural PC alignment for the given CPSR execution state:
+/// - Thumb (`CPSR.T == 1`, bit 5): 2-byte aligned (`pc & 1 == 0`)
+/// - ARM (`CPSR.T == 0`, bit 5): 4-byte aligned (`pc & 3 == 0`)
+#[must_use]
+pub(crate) const fn is_a32_pc_aligned(pc: u32, cpsr: u32) -> bool {
+    if (cpsr & (1 << 5)) != 0 {
+        pc.trailing_zeros() >= 1
+    } else {
+        pc.trailing_zeros() >= 2
+    }
+}
+
 /// Dynarmic A32 CPU backend over the additive C ABI v1 A32 symbols (`dynarmic-base`).
 ///
 /// Intentionally `Send + !Sync` so non-thread-safe handle queries (`get_context`, `set_context`)
@@ -337,7 +349,7 @@ impl<E: CpuEnv> DynarmicA32<E> {
     /// Replaces the raw C ABI A32 context state.
     pub fn set_context_raw(&mut self, ctx: &ViberdenCpuContextA32) -> Result<(), CpuStateError> {
         let handle = self.wake_state.raw_handle();
-        if handle.is_null() {
+        if handle.is_null() || !is_a32_pc_aligned(ctx.r[15], ctx.cpsr) {
             self.record_state_failure();
             return Err(CpuStateError::InvalidState);
         }
@@ -1236,5 +1248,106 @@ mod tests {
         assert!(!wake_ref.raw_handle().is_null());
         drop(core);
         assert!(wake_ref.raw_handle().is_null());
+    }
+
+    #[test]
+    fn a32_pc_alignment_helper_and_set_context_fail_closed() {
+        // Pure helper coverage: ARM (T=0, bit 5 clear) requires 4-byte alignment;
+        // Thumb (T=1, bit 5 set) requires 2-byte alignment, independent of other CPSR bits.
+        for arm_cpsr in [0x0000_0010_u32, 0x4000_0010_u32, 0xF000_0010_u32] {
+            assert!(is_a32_pc_aligned(0x0000_0000, arm_cpsr));
+            assert!(is_a32_pc_aligned(0x0001_0004, arm_cpsr));
+            assert!(is_a32_pc_aligned(0xFFFF_FFFC, arm_cpsr));
+            assert!(!is_a32_pc_aligned(0x0001_0001, arm_cpsr));
+            assert!(!is_a32_pc_aligned(0x0001_0002, arm_cpsr));
+            assert!(!is_a32_pc_aligned(0x0001_0003, arm_cpsr));
+        }
+        for thumb_cpsr in [0x0000_0030_u32, 0x4000_0030_u32, 0xF000_0030_u32] {
+            assert!(is_a32_pc_aligned(0x0000_0000, thumb_cpsr));
+            assert!(is_a32_pc_aligned(0x0001_0002, thumb_cpsr));
+            assert!(is_a32_pc_aligned(0xFFFF_FFFE, thumb_cpsr));
+            assert!(!is_a32_pc_aligned(0x0001_0001, thumb_cpsr));
+            assert!(!is_a32_pc_aligned(0x0001_0003, thumb_cpsr));
+        }
+
+        let reg = ImageRegistry::new();
+        let image = reg
+            .load_from_path(DynarmicImageKind::Base, base_library_path())
+            .expect("load base library");
+        let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+        let cfg = base_a32_config(&monitor);
+        let mut core =
+            DynarmicA32::<DummyA32Env>::new(image, &monitor, &cfg, CoreExecutionMode::Exact)
+                .expect("create DynarmicA32");
+
+        // Normative create state has aligned ARM PC = 0.
+        let initial = core.context().expect("initial ctx");
+        assert!(is_a32_pc_aligned(initial.pc(), initial.cpsr.raw()));
+
+        // Valid ARM PC (4-byte aligned) succeeds.
+        let mut arm_ctx = CpuContextA32::default();
+        arm_ctx.r[0] = 0x1111_2222;
+        arm_ctx.cpsr = Cpsr::from_raw(0x0000_0010);
+        arm_ctx.set_pc(0x0001_0004);
+        core.set_context(&arm_ctx).expect("aligned ARM pc");
+        assert_eq!(core.context().expect("read ARM ctx"), arm_ctx);
+
+        // Misaligned ARM PCs (+1, +2, +3) fail closed without mutating prior context.
+        let mut expected_failures = 0_u64;
+        for bad_arm_pc in [0x0001_0001_u32, 0x0001_0002, 0x0001_0003] {
+            let mut bad = arm_ctx;
+            bad.r[0] = 0xDEAD_BEEF;
+            bad.set_pc(bad_arm_pc);
+            assert_eq!(core.set_context(&bad), Err(CpuStateError::InvalidState));
+            expected_failures = expected_failures.saturating_add(1);
+            assert_eq!(core.state_op_failures(), expected_failures);
+            assert_eq!(core.context().expect("ARM ctx preserved"), arm_ctx);
+        }
+
+        // Valid Thumb PC (2-byte aligned, not 4-byte aligned) succeeds.
+        let mut thumb_ctx = CpuContextA32::default();
+        thumb_ctx.r[1] = 0x3333_4444;
+        thumb_ctx.cpsr = Cpsr::from_raw(0x0000_0030);
+        thumb_ctx.set_pc(0x0001_0002);
+        core.set_context(&thumb_ctx).expect("aligned Thumb pc");
+        assert_eq!(core.context().expect("read Thumb ctx"), thumb_ctx);
+
+        // Misaligned Thumb PCs (+1, +3) fail closed without mutating prior context.
+        for bad_thumb_pc in [0x0001_0001_u32, 0x0001_0003] {
+            let mut bad = thumb_ctx;
+            bad.r[1] = 0xCAFE_BABE;
+            bad.set_pc(bad_thumb_pc);
+            assert_eq!(core.set_context(&bad), Err(CpuStateError::InvalidState));
+            expected_failures = expected_failures.saturating_add(1);
+            assert_eq!(core.state_op_failures(), expected_failures);
+            assert_eq!(core.context().expect("Thumb ctx preserved"), thumb_ctx);
+        }
+
+        // Direct C ABI vtable.set_context also enforces ARM/Thumb PC alignment fail-closed.
+        let handle = core.wake_state.raw_handle();
+        let mut raw_bad_arm = ViberdenCpuContextA32::from(&arm_ctx);
+        raw_bad_arm.r[15] = 0x0001_0002;
+        // SAFETY: `handle` is live and `raw_bad_arm` is a valid initialized struct.
+        let st_arm = unsafe {
+            (core.vtable.set_context)(
+                handle,
+                size_of::<ViberdenCpuContextA32>(),
+                &raw const raw_bad_arm,
+            )
+        };
+        assert_eq!(st_arm, VIBERDEN_STATUS_INVALID_ARGUMENT);
+
+        let mut raw_bad_thumb = ViberdenCpuContextA32::from(&thumb_ctx);
+        raw_bad_thumb.r[15] = 0x0001_0001;
+        // SAFETY: `handle` is live and `raw_bad_thumb` is a valid initialized struct.
+        let st_thumb = unsafe {
+            (core.vtable.set_context)(
+                handle,
+                size_of::<ViberdenCpuContextA32>(),
+                &raw const raw_bad_thumb,
+            )
+        };
+        assert_eq!(st_thumb, VIBERDEN_STATUS_INVALID_ARGUMENT);
+        assert_eq!(core.context().expect("C ABI preserved"), thumb_ctx);
     }
 }

@@ -225,10 +225,18 @@ pub struct RasterizerState {
     pub mandated_early_z: bool,
     /// Bitmask of Vertex texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
     pub vs_unnormalized_tex_mask: u128,
+    /// Bitmask of `TessControl` texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
+    pub tcs_unnormalized_tex_mask: u128,
+    /// Bitmask of `TessEval` texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
+    pub tes_unnormalized_tex_mask: u128,
+    /// Bitmask of Geometry texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
+    pub gs_unnormalized_tex_mask: u128,
     /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
     pub fs_unnormalized_tex_mask: u128,
-    /// Enabled user clip-distance planes (`USER_CLIP_ENABLE`, `0x0544`, bits `[7:0]`).
+    /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#292 [B3]`).
     pub user_clip_enable: u8,
+    /// Tessellation patch control points (`PATCH_VERTICES`, `1..=32` when tessellation is active).
+    pub patch_control_points: u32,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -785,29 +793,25 @@ pub(crate) fn merge_tex2d_bindings(
     fs_tex: &[Texture2dBinding],
     max_per_stage_textures: u32,
 ) -> Res<Vec<Tex2dBindingSpec>> {
-    merge_tex2d_bindings_with_gs(vs_tex, &[], fs_tex, max_per_stage_textures)
+    merge_tex2d_bindings_stages(
+        &[
+            (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex),
+            (
+                ShaderStage::Fragment,
+                vk::ShaderStageFlags::FRAGMENT,
+                fs_tex,
+            ),
+        ],
+        max_per_stage_textures,
+    )
 }
 
-pub(crate) fn merge_tex2d_bindings_with_gs(
-    vs_tex: &[Texture2dBinding],
-    gs_tex: &[Texture2dBinding],
-    fs_tex: &[Texture2dBinding],
+pub(crate) fn merge_tex2d_bindings_stages(
+    stage_lists: &[(ShaderStage, vk::ShaderStageFlags, &[Texture2dBinding])],
     max_per_stage_textures: u32,
 ) -> Res<Vec<Tex2dBindingSpec>> {
     let mut merged: BTreeMap<u32, Tex2dBindingSpec> = BTreeMap::new();
-    for (stage, stage_flags, texs) in [
-        (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex),
-        (
-            ShaderStage::Geometry,
-            vk::ShaderStageFlags::GEOMETRY,
-            gs_tex,
-        ),
-        (
-            ShaderStage::Fragment,
-            vk::ShaderStageFlags::FRAGMENT,
-            fs_tex,
-        ),
-    ] {
+    for &(stage, stage_flags, texs) in stage_lists {
         let count = u32::try_from(texs.len())
             .map_err(|_| E::RecorderStateViolation("texture_2d_exceeds_device_limit"))?;
         if count > max_per_stage_textures {
@@ -848,7 +852,11 @@ pub(crate) fn validate_texture_2d_upload(
 ) -> Res<(vk::Format, u64)> {
     if !matches!(
         stage,
-        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+        ShaderStage::Vertex
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval
+            | ShaderStage::Geometry
+            | ShaderStage::Fragment
     ) {
         return Err(E::RecorderStateViolation("unsupported_texture_2d_stage"));
     }
@@ -2079,8 +2087,12 @@ mod tests {
                 lower_left_frag_coord_height_bits: None,
                 mandated_early_z: false,
                 vs_unnormalized_tex_mask: 0,
+                tcs_unnormalized_tex_mask: 0,
+                tes_unnormalized_tex_mask: 0,
+                gs_unnormalized_tex_mask: 0,
                 fs_unnormalized_tex_mask: 0,
                 user_clip_enable: 0,
+                patch_control_points: 0,
             }
         );
         let d_off_a = super::DepthState {

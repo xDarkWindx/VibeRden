@@ -274,6 +274,8 @@ impl PoolShared {
                 self.vk_pipeline_cache,
                 &CompilePipelineInputs {
                     vs_bytecode: &job.req.vs_bytecode,
+                    tcs_bytecode: None,
+                    tes_bytecode: None,
                     gs_bytecode: job.req.gs_bytecode.as_deref(),
                     fs_bytecode: &job.req.fs_bytecode,
                     target_formats: &[job.req.target_format],
@@ -446,6 +448,8 @@ impl PipelineCompilePool {
     pub(crate) fn prefetch(&self, req: PipelineCompileRequest) -> Res<()> {
         let key = compute_pipeline_key_with_depth_policy(
             &req.vs_bytecode,
+            None,
+            None,
             req.gs_bytecode.as_deref(),
             &req.fs_bytecode,
             &[req.target_format],
@@ -531,6 +535,8 @@ impl PipelineCompilePool {
     pub(crate) fn get_or_compile(
         &self,
         vs_bytecode: &[u8],
+        ctrl_bytecode: Option<&[u8]>,
+        eval_bytecode: Option<&[u8]>,
         gs_bytecode: Option<&[u8]>,
         fs_bytecode: &[u8],
         target_formats: &[MaxwellRtFormat],
@@ -549,6 +555,8 @@ impl PipelineCompilePool {
         }
         let key = compute_pipeline_key_with_depth_policy(
             vs_bytecode,
+            ctrl_bytecode,
+            eval_bytecode,
             gs_bytecode,
             fs_bytecode,
             target_formats,
@@ -612,6 +620,8 @@ impl PipelineCompilePool {
                     self.shared.vk_pipeline_cache,
                     &CompilePipelineInputs {
                         vs_bytecode,
+                        tcs_bytecode: ctrl_bytecode,
+                        tes_bytecode: eval_bytecode,
                         gs_bytecode,
                         fs_bytecode,
                         target_formats,

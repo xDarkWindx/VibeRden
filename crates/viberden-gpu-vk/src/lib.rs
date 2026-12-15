@@ -42,8 +42,8 @@ pub use kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
 pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,
-    Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTopology,
-    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
+    Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
+    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
     Maxwell3dVkSession, PipelineCacheIdentity, PipelineCompileRequest, color_output_type_for_rt,
     decode_pipeline_cache_blob, encode_pipeline_cache_blob, load_pipeline_cache_from_disk,
@@ -56,7 +56,8 @@ pub use maxwell_3d_sink::{
     map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face, map_maxwell_front_face,
     map_maxwell_rt_format, map_maxwell_stencil_op, map_maxwell_topology, map_maxwell_vertex_format,
     map_maxwell_vertex_layout, map_maxwell_viewport, read_rt_pixels_from_bus,
-    read_zeta_d32_from_bus, write_rt_readback_to_bus, write_zeta_d32_to_bus,
+    read_zeta_d32_from_bus, resolve_msaa_sample_count, write_rt_readback_to_bus,
+    write_zeta_d32_to_bus,
 };
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,

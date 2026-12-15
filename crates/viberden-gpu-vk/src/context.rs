@@ -411,7 +411,8 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_CLIP_DISTANCE: u32 = 0x10_0000;
     const GEOMETRY_SHADER: u32 = 0x20_0000;
     const MULTI_VIEWPORT: u32 = 0x40_0000;
-    const ALL: Self = Self(0x7F_FFFF);
+    const TESSELLATION_SHADER: u32 = 0x80_0000;
+    const ALL: Self = Self(0xFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -534,6 +535,12 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::GEOMETRY_SHADER;
         en10 = en10.geometry_shader(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
+        && supported_10.tessellation_shader == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::TESSELLATION_SHADER;
+        en10 = en10.tessellation_shader(true);
     }
     if allow_features.contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
         && supported_10.multi_viewport == vk::TRUE
@@ -1183,6 +1190,13 @@ impl VkHeadlessContext {
     pub const fn geometry_shader_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::GEOMETRY_SHADER)
+    }
+
+    /// Returns `true` if Vulkan 1.0 `tessellationShader` was enabled on the logical device.
+    #[must_use]
+    pub const fn tessellation_shader_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::TESSELLATION_SHADER)
     }
 
     /// Returns whether Vulkan 1.0 `multiViewport` was enabled.
@@ -2045,12 +2059,14 @@ mod tests {
             .shader_storage_image_write_without_format(true)
             .shader_clip_distance(true)
             .geometry_shader(true)
+            .tessellation_shader(true)
             .multi_viewport(true);
         for bit in [
             F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
             F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
             F::SHADER_CLIP_DISTANCE,
             F::GEOMETRY_SHADER,
+            F::TESSELLATION_SHADER,
             F::MULTI_VIEWPORT,
         ] {
             let (only, _) = select_enabled_10_features(F(bit), &sup);
@@ -2066,6 +2082,7 @@ mod tests {
         assert!(ctx_on.shader_storage_image_write_without_format_enabled());
         assert!(ctx_on.shader_clip_distance_enabled());
         assert!(ctx_on.geometry_shader_enabled());
+        assert!(ctx_on.tessellation_shader_enabled());
         assert!(ctx_on.multi_viewport_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
@@ -2075,6 +2092,7 @@ mod tests {
         assert!(!ctx_off.shader_storage_image_write_without_format_enabled());
         assert!(!ctx_off.shader_clip_distance_enabled());
         assert!(!ctx_off.geometry_shader_enabled());
+        assert!(!ctx_off.tessellation_shader_enabled());
         assert!(!ctx_off.multi_viewport_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
     }

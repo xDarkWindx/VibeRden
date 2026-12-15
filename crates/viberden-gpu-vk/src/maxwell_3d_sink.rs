@@ -46,10 +46,11 @@ use crate::kepler_compute_sink::{
 use crate::maxwell_3d::{
     MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType,
     Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
-    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    is_astc_2d_tic_format, is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth,
-    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
+    Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
+    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_astc_2d_tic_format,
+    is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
+    translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -300,7 +301,9 @@ fn resolve_draw_depth_bias(
     let enabled = match topology {
         Maxwell3dTopology::PointList => offset.point_enable,
         Maxwell3dTopology::LineList | Maxwell3dTopology::LineStrip => offset.line_enable,
-        Maxwell3dTopology::TriangleList | Maxwell3dTopology::TriangleStrip => match polygon_mode {
+        Maxwell3dTopology::TriangleList
+        | Maxwell3dTopology::TriangleStrip
+        | Maxwell3dTopology::Patches => match polygon_mode {
             PolygonMode::Point => offset.point_enable,
             PolygonMode::Line => offset.line_enable,
             PolygonMode::Fill => offset.fill_enable,
@@ -381,6 +384,7 @@ pub const fn map_maxwell_topology(raw: u32) -> Result<Maxwell3dTopology, GpuExec
         3 => Ok(Maxwell3dTopology::LineStrip),
         4 => Ok(Maxwell3dTopology::TriangleList),
         5 => Ok(Maxwell3dTopology::TriangleStrip),
+        0xE => Ok(Maxwell3dTopology::Patches),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_topology",
         }),
@@ -2376,6 +2380,7 @@ struct ActiveSessionKey {
     /// `None` preserves the active session's current depth format (defaulting to `D32SfloatS8Uint`
     /// when creating the initial session) so color-only clears never recreate a live D24 target.
     depth_format: Option<MaxwellDepthFormat>,
+    sample_count: Maxwell3dSampleCount,
 }
 
 enum WorkerDrawKind {
@@ -2423,6 +2428,66 @@ fn map_worker_shared_ssbos(groups: &[OwnedSharedSsboGroup]) -> Vec<Maxwell3dShar
         .collect()
 }
 
+fn worker_tess_stages(req: &WorkerDrawReq) -> Option<Maxwell3dTessellationStages<'_>> {
+    match (req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref()) {
+        (Some(ctrl), Some(eval)) => Some(Maxwell3dTessellationStages {
+            tcs_bytecode: ctrl,
+            tes_bytecode: eval,
+        }),
+        _ => None,
+    }
+}
+
+fn dispatch_worker_draw_call(
+    session: &mut Maxwell3dVkSession,
+    desc: &Maxwell3dDrawDesc<'_>,
+    extra_blends: &[BlendState],
+    ssbo_refs: &[(ShaderStage, u32, &[u8])],
+    shared_ssbo_refs: &[Maxwell3dSharedSsboGroup<'_>],
+    si_refs: &[Maxwell3dStorageImageInput<'_>],
+    req: &WorkerDrawReq,
+) -> Result<crate::maxwell_3d::Maxwell3dResourceReadbacks, VkBackendError> {
+    let tess = worker_tess_stages(req);
+    match &req.kind {
+        WorkerDrawKind::Arrays {
+            vertex_count,
+            first_vertex,
+        } => session.draw_arrays_instanced_mrt_with_shared_and_tess(
+            desc,
+            tess,
+            extra_blends,
+            ssbo_refs,
+            shared_ssbo_refs,
+            si_refs,
+            *vertex_count,
+            req.instance_count,
+            *first_vertex,
+            req.first_instance,
+        ),
+        WorkerDrawKind::Indexed {
+            indices,
+            index_type,
+            index_count,
+            first_index,
+            vertex_offset,
+        } => session.draw_indexed_instanced_mrt_with_shared_and_tess(
+            desc,
+            tess,
+            extra_blends,
+            ssbo_refs,
+            shared_ssbo_refs,
+            si_refs,
+            indices,
+            *index_type,
+            *index_count,
+            req.instance_count,
+            *first_index,
+            *vertex_offset,
+            req.first_instance,
+        ),
+    }
+}
+
 struct WorkerDrawReq {
     target: ActiveSessionKey,
     initial_rt_pixels: Vec<Vec<u8>>,
@@ -2431,6 +2496,9 @@ struct WorkerDrawReq {
     readback_depth: bool,
     readback_stencil: bool,
     vs_bytecode: Vec<u8>,
+    tcs_bytecode: Option<Vec<u8>>,
+    tes_bytecode: Option<Vec<u8>>,
+    gs_bytecode: Option<Vec<u8>>,
     fs_bytecode: Vec<u8>,
     topology: Maxwell3dTopology,
     vertex_layout: Maxwell3dVertexLayout,
@@ -2525,6 +2593,14 @@ impl WorkerState {
             .formats
             .first()
             .ok_or(VkBackendError::RecorderStateViolation("invalid_mrt_count"))?;
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.sample_count() != target.sample_count)
+            && let Some(old) = self.session.take()
+        {
+            let _ = old.finish()?;
+        }
         if self.session.is_none() {
             let vk_cfg = VkHeadlessConfig {
                 require_validation: self.config.validation,
@@ -2544,6 +2620,7 @@ impl WorkerState {
             session_cfg.depth_format = target
                 .depth_format
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
+            session_cfg.sample_count = target.sample_count;
             let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             *self
                 .synced_device_caps
@@ -2653,7 +2730,7 @@ impl WorkerState {
         let extra_blends = req.blend_states.get(1..).unwrap_or(&[]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &req.vs_bytecode,
-            gs_bytecode: None,
+            gs_bytecode: req.gs_bytecode.as_deref(),
             fs_bytecode: &req.fs_bytecode,
             topology: req.topology,
             vertex_layout: &req.vertex_layout,
@@ -2675,42 +2752,15 @@ impl WorkerState {
         let si_refs = map_worker_storage_images(&req.storage_images);
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
-        let (ssbo_readbacks, storage_image_readbacks) = match &req.kind {
-            WorkerDrawKind::Arrays {
-                vertex_count,
-                first_vertex,
-            } => session.draw_arrays_instanced_mrt_with_shared_resources(
-                &desc,
-                extra_blends,
-                &ssbo_refs,
-                &shared_ssbo_refs,
-                &si_refs,
-                *vertex_count,
-                req.instance_count,
-                *first_vertex,
-                req.first_instance,
-            )?,
-            WorkerDrawKind::Indexed {
-                indices,
-                index_type,
-                index_count,
-                first_index,
-                vertex_offset,
-            } => session.draw_indexed_instanced_mrt_with_shared_resources(
-                &desc,
-                extra_blends,
-                &ssbo_refs,
-                &shared_ssbo_refs,
-                &si_refs,
-                indices,
-                *index_type,
-                *index_count,
-                req.instance_count,
-                *first_index,
-                *vertex_offset,
-                req.first_instance,
-            )?,
-        };
+        let (ssbo_readbacks, storage_image_readbacks) = dispatch_worker_draw_call(
+            session,
+            &desc,
+            extra_blends,
+            &ssbo_refs,
+            &shared_ssbo_refs,
+            &si_refs,
+            req,
+        )?;
         let mut color_raw = Vec::with_capacity(req.target.formats.len());
         for idx in 0..req.target.formats.len() {
             color_raw.push(session.readback_color_raw_at(idx)?);
@@ -3289,6 +3339,7 @@ impl VkMaxwell3dSink {
             height: ctx.height,
             formats: ctx.formats.clone(),
             depth_format: None,
+            sample_count: Maxwell3dSampleCount::S1,
         };
         let vs_tr = self.translate_stage_with_device_caps_sync(
             vs_bytecode,
@@ -4029,6 +4080,37 @@ fn validate_zeta_capabilities(
 
 /// Classifies whether ZETA `(z_width, z_height)` matches RT `(rt_width, rt_height)` directly
 /// (`S1`) or under a valid Maxwell MSAA surface scale (`2x1`, `2x2`, `4x2`).
+/// Decodes Maxwell `ANTI_ALIAS_SAMPLES_MODE` into [`Maxwell3dSampleCount`], rejecting reserved
+/// mode `7` (`#304 [D3]`) and multisampled integer render targets fail-closed.
+pub fn resolve_msaa_sample_count(
+    raw_msaa_mode: u32,
+    formats: &[MaxwellRtFormat],
+) -> Result<Maxwell3dSampleCount, GpuExecError> {
+    use viberden_gpu_core::Maxwell3dMsaaMode;
+
+    let mode =
+        Maxwell3dMsaaMode::from_raw(raw_msaa_mode).map_err(|_| GpuExecError::UnsupportedOp {
+            op: "maxwell3d_msaa_mode_reserved",
+        })?;
+    let sc = match mode {
+        Maxwell3dMsaaMode::Ms1x1 => Maxwell3dSampleCount::S1,
+        Maxwell3dMsaaMode::Ms2x1 => Maxwell3dSampleCount::S2,
+        Maxwell3dMsaaMode::Ms2x2 => Maxwell3dSampleCount::S4,
+        Maxwell3dMsaaMode::Ms4x2 => Maxwell3dSampleCount::S8,
+        Maxwell3dMsaaMode::Ms4x4 => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_16x_unsupported",
+            });
+        }
+    };
+    if sc.is_multisampled() && formats.iter().any(|f| f.numeric().is_integer()) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_msaa_integer_rt",
+        });
+    }
+    Ok(sc)
+}
+
 pub(crate) fn classify_zeta_msaa_scale(
     z_width: u32,
     z_height: u32,
@@ -5157,6 +5239,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 height: rt.height,
                 formats: vec![format],
                 depth_format: None,
+                sample_count: Maxwell3dSampleCount::S1,
             };
             let all_channels = effective_mask == physical_mask;
             let native_pixels = if all_channels && is_full_target_rect(rect, pixel_width, rt.height)
@@ -5278,6 +5361,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             height: ctx.height,
             formats: ctx.formats,
             depth_format: Some(depth_format),
+            sample_count: Maxwell3dSampleCount::S1,
         };
         let (mut rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
             cmd,
@@ -5299,6 +5383,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             readback_depth: depth_state.write_enable,
             readback_stencil: ctx.stencil_state.enable,
             vs_bytecode,
+            tcs_bytecode: None,
+            tes_bytecode: None,
+            gs_bytecode: None,
             fs_bytecode,
             topology,
             vertex_layout,
@@ -16948,15 +17035,11 @@ mod tests {
                 },
             ]
         };
-        // Same page / cross-VA physical alias: RW+RW, RW+RO, and RO+RW all fail closed pre-draw (#285 [B1])!
+        // Cross-VA physical alias (distinct GPU VAs mapping to the same physical page):
+        // RW+RW, RW+RO, and RO+RW all fail closed pre-draw (#285 [B1], #286(a))!
         for (a, b, w0, w1) in [
-            (0x1_0000u64, 0x1_0000u64, true, true), // Same GPU VA RW+RW
-            (0x1_0000, 0x1_0004, true, true),       // Same page RW+RW
-            (0x1_0004, 0x1_0000, true, true),       // Same page RW+RW reversed
-            (0x1_0000, 0x5_0000, true, true),       // Cross-VA physical alias RW+RW
+            (0x1_0000u64, 0x5_0000u64, true, true), // Cross-VA physical alias RW+RW
             (0x5_0000, 0x1_0000, true, true),       // Cross-VA physical alias RW+RW reversed
-            (0x1_0000, 0x1_0004, true, false),      // Same page RW+RO
-            (0x1_0000, 0x1_0004, false, true),      // Same page RO+RW
             (0x1_0000, 0x5_0000, true, false),      // Cross-VA physical alias RW+RO
             (0x5_0000, 0x1_0000, false, true),      // Cross-VA physical alias RO+RW
         ] {
@@ -16968,6 +17051,21 @@ mod tests {
                     op: "maxwell3d_ssbo_overlapping_writable_alias"
                 })
             );
+            assert_eq!(bus.inner.read_bytes(0x1_0000, 64), initial_page);
+        }
+        // Same/overlapping GPU VA RW+RW, RW+RO, RO+RW coalesce into a single shared backing (#286(a)).
+        for (a, b, w0, w1) in [
+            (0x1_0000u64, 0x1_0000u64, true, true),
+            (0x1_0000, 0x1_0004, true, true),
+            (0x1_0004, 0x1_0000, true, true),
+            (0x1_0000, 0x1_0004, true, false),
+            (0x1_0000, 0x1_0004, false, true),
+        ] {
+            let cbufs = make_cbuf(a, b);
+            let ssbos = ssbo_pair(w0, w1);
+            let (_, writebacks, _, _) =
+                fetch_all_draw_ssbos(&[], &ssbos, &cbufs, 16, &mut bus).unwrap();
+            assert_eq!(writebacks.len(), 1);
             assert_eq!(bus.inner.read_bytes(0x1_0000, 64), initial_page);
         }
         // RO+RO overlapping (same-VA and cross-VA) and physically disjoint RW+RW are allowed.
@@ -17246,6 +17344,44 @@ mod tests {
         assert_eq!(cache.misses, 2);
         assert_eq!(cache.hits, 1);
         assert_eq!(&third.pixels[0..4], &[200, 150, 100, 255]);
+    }
+
+    #[test]
+    fn w26a1_d3_msaa_mode_and_patches_topology_guards() {
+        use super::resolve_msaa_sample_count;
+        use crate::Maxwell3dSampleCount;
+
+        assert_eq!(map_maxwell_topology(0xE), Ok(Maxwell3dTopology::Patches));
+        assert_eq!(
+            resolve_msaa_sample_count(0, &[MaxwellRtFormat::A8B8G8R8Unorm]),
+            Ok(Maxwell3dSampleCount::S1)
+        );
+        assert_eq!(
+            resolve_msaa_sample_count(1, &[MaxwellRtFormat::A8B8G8R8Unorm]),
+            Ok(Maxwell3dSampleCount::S2)
+        );
+        assert_eq!(
+            resolve_msaa_sample_count(2, &[MaxwellRtFormat::A8B8G8R8Unorm]),
+            Ok(Maxwell3dSampleCount::S4)
+        );
+        assert_eq!(
+            resolve_msaa_sample_count(4, &[MaxwellRtFormat::A8B8G8R8Unorm]),
+            Ok(Maxwell3dSampleCount::S8)
+        );
+        // Reserved MSAA mode 7 fails closed (#304 [D3]).
+        assert_eq!(
+            resolve_msaa_sample_count(7, &[MaxwellRtFormat::A8B8G8R8Unorm]),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_mode_reserved"
+            })
+        );
+        // Multisampled integer RT fails closed.
+        assert_eq!(
+            resolve_msaa_sample_count(2, &[MaxwellRtFormat::R32Uint]),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_msaa_integer_rt"
+            })
+        );
     }
 
     #[test]
@@ -18084,12 +18220,12 @@ mod tests {
         assert_eq!(stride_bc1, 0x2000);
 
         // [B5] Pre-decode surface limit rejects oversized ASTC 12x12 BEFORE reading/decoding blocks:
-        // 4096x2049 RGBA8 = 33_570_816 B > 32 MiB (compressed is < 1 MiB); passing empty raw_bytes
-        // proves LimitExceeded fires before any slice lookup or decode_astc_2d_surface call.
+        // 8192x4097 RGBA8 = 134_250_496 B > 128 MiB MAX_ASTC_DECODED_SURFACE_BYTES (Wave 26A1);
+        // passing empty raw_bytes proves LimitExceeded fires before any slice lookup or decode call.
         let oversized_region = [Maxwell3dMipCopyRegion {
             mip_level: 0,
-            width: 4096,
-            height: 2049,
+            width: 8192,
+            height: 4097,
             depth: 1,
             buffer_offset: 0,
             buffer_row_length: 0,

@@ -46,7 +46,7 @@ use crate::maxwell_3d_state::{
     StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_image_barrier_range, cmd_tex_to_shader_read_range,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
-    merge_tex2d_bindings_with_gs, resolve_host_depth_vk_format, validate_clear_depth,
+    merge_tex2d_bindings_stages, resolve_host_depth_vk_format, validate_clear_depth,
     validate_texture_2d_upload, verify_msaa_image_format_sample_count, z24_to_f32,
 };
 use crate::resources::{
@@ -108,6 +108,7 @@ pub enum Maxwell3dTopology {
     LineStrip,
     TriangleList,
     TriangleStrip,
+    Patches,
 }
 
 impl Maxwell3dTopology {
@@ -119,6 +120,7 @@ impl Maxwell3dTopology {
             0x3 => Ok(Self::LineStrip),
             0x4 => Ok(Self::TriangleList),
             0x5 => Ok(Self::TriangleStrip),
+            0xE => Ok(Self::Patches),
             _ => Err(E::UnsupportedPacket("unsupported_maxwell_topology")),
         }
     }
@@ -130,6 +132,7 @@ impl Maxwell3dTopology {
             Self::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
             Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
             Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+            Self::Patches => vk::PrimitiveTopology::PATCH_LIST,
         }
     }
 
@@ -139,7 +142,9 @@ impl Maxwell3dTopology {
         match self {
             Self::PointList => GeometryInputTopology::Points,
             Self::LineList | Self::LineStrip => GeometryInputTopology::Lines,
-            Self::TriangleList | Self::TriangleStrip => GeometryInputTopology::Triangles,
+            Self::TriangleList | Self::TriangleStrip | Self::Patches => {
+                GeometryInputTopology::Triangles
+            }
         }
     }
 }
@@ -328,6 +333,8 @@ pub struct Maxwell3dDeviceLimits {
     pub shader_clip_distance: bool,
     /// Whether Vulkan 1.0 `geometryShader` is enabled.
     pub geometry_shader: bool,
+    /// Whether Vulkan 1.0 `tessellationShader` is enabled.
+    pub tessellation_shader: bool,
     /// Whether Vulkan 1.0 `multiViewport` is enabled.
     pub multi_viewport: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
@@ -483,6 +490,7 @@ impl Maxwell3dDeviceLimits {
             storage_image_write_without_format: false,
             shader_clip_distance: false,
             geometry_shader: false,
+            tessellation_shader: false,
             multi_viewport: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
@@ -530,8 +538,7 @@ impl Maxwell3dDeviceLimits {
             supports_storage_image_write_without_format: self.storage_image_write_without_format,
             supports_shader_clip_distance: self.shader_clip_distance,
             supports_geometry_shader: self.geometry_shader,
-            // Fail-closed until TCS/TES stages are wired in 3D pipelines.
-            supports_tessellation_shader: false,
+            supports_tessellation_shader: self.tessellation_shader,
             supports_multi_viewport: self.multi_viewport,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
@@ -623,6 +630,7 @@ impl Maxwell3dDeviceLimits {
             context.shader_storage_image_write_without_format_enabled();
         out.shader_clip_distance = context.shader_clip_distance_enabled();
         out.geometry_shader = context.geometry_shader_enabled();
+        out.tessellation_shader = context.tessellation_shader_enabled();
         out.multi_viewport = context.multi_viewport_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
@@ -1262,11 +1270,20 @@ pub const fn pixel_format_to_maxwell_rt(format: PixelFormat) -> Res<MaxwellRtFor
     }
 }
 
+/// Borrowed Tessellation Control (TCS) + Tessellation Evaluation (TES) shader bytecodes.
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dTessellationStages<'a> {
+    pub tcs_bytecode: &'a [u8],
+    pub tes_bytecode: &'a [u8],
+}
+
 /// Content-addressed pipeline cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Maxwell3dPipelineKey {
     pub binding_plan_version: u32,
     pub vs_cache_key: ShaderCacheKey,
+    pub tcs_cache_key: Option<ShaderCacheKey>,
+    pub tes_cache_key: Option<ShaderCacheKey>,
     pub gs_cache_key: Option<ShaderCacheKey>,
     pub fs_cache_key: ShaderCacheKey,
     pub target_formats: Vec<MaxwellRtFormat>,
@@ -1877,28 +1894,21 @@ pub(crate) fn merge_cbuf_bindings(
     vs_cbufs: &[CbufBinding],
     fs_cbufs: &[CbufBinding],
 ) -> Res<Vec<CbufBindingSpec>> {
-    merge_cbuf_bindings_with_gs(vs_cbufs, &[], fs_cbufs)
-}
-
-fn merge_cbuf_bindings_with_gs(
-    vs_cbufs: &[CbufBinding],
-    gs_cbufs: &[CbufBinding],
-    fs_cbufs: &[CbufBinding],
-) -> Res<Vec<CbufBindingSpec>> {
-    let mut merged: BTreeMap<u32, CbufBindingSpec> = BTreeMap::new();
-    for (stage, stage_flags, cbufs) in [
+    merge_cbuf_bindings_stages(&[
         (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_cbufs),
-        (
-            ShaderStage::Geometry,
-            vk::ShaderStageFlags::GEOMETRY,
-            gs_cbufs,
-        ),
         (
             ShaderStage::Fragment,
             vk::ShaderStageFlags::FRAGMENT,
             fs_cbufs,
         ),
-    ] {
+    ])
+}
+
+fn merge_cbuf_bindings_stages(
+    stage_lists: &[(ShaderStage, vk::ShaderStageFlags, &[CbufBinding])],
+) -> Res<Vec<CbufBindingSpec>> {
+    let mut merged: BTreeMap<u32, CbufBindingSpec> = BTreeMap::new();
+    for &(stage, stage_flags, cbufs) in stage_lists {
         for c in cbufs {
             let expected_binding = resolve_descriptor_binding(stage, BindingClass::Ubo, c.binding)
                 .map_err(E::Shader)?;
@@ -2157,7 +2167,9 @@ const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) 
         Maxwell3dTopology::PointList
         | Maxwell3dTopology::LineList
         | Maxwell3dTopology::LineStrip => PolygonMode::Fill,
-        Maxwell3dTopology::TriangleList | Maxwell3dTopology::TriangleStrip => mode,
+        Maxwell3dTopology::TriangleList
+        | Maxwell3dTopology::TriangleStrip
+        | Maxwell3dTopology::Patches => mode,
     }
 }
 
@@ -2240,6 +2252,8 @@ pub(crate) fn compute_pipeline_key(
     compute_pipeline_key_with_depth_policy(
         vs_bytecode,
         None,
+        None,
+        None,
         fs_bytecode,
         target_formats,
         depth_format,
@@ -2256,12 +2270,96 @@ pub(crate) fn compute_pipeline_key(
     )
 }
 
+/// Resolves the last pre-rasterization geometry stage (`GS` if active, else `TES` if active,
+/// else `VS`) so clip-space adjustments (`convert_depth_mode_minus_one_to_one`, `viewport_swizzle`,
+/// `fixed_state_point_size`, `user_clip_enable`) apply ONLY to the final geometry stage (`#304 [D2]`).
+pub(crate) const fn resolve_last_geometry_stage(has_tes: bool, has_gs: bool) -> ShaderStage {
+    if has_gs {
+        ShaderStage::Geometry
+    } else if has_tes {
+        ShaderStage::TessEval
+    } else {
+        ShaderStage::Vertex
+    }
+}
+
+/// Builds a per-stage [`TranslateConfig`] for Vertex, `TessControl`, `TessEval`, or Geometry stages,
+/// applying last-geometry-stage clip/depth/swizzle/point-size adjustments ONLY when
+/// `stage == last_geo_stage` (`#304 [D2]`).
+pub(crate) fn stage_translate_config(
+    base: &TranslateConfig,
+    stage: ShaderStage,
+    last_geo_stage: ShaderStage,
+    rast: RasterizerState,
+    topology: Maxwell3dTopology,
+) -> TranslateConfig {
+    let mut cfg = *base;
+    cfg.unnormalized_tex_mask = match stage {
+        ShaderStage::Vertex => rast.vs_unnormalized_tex_mask,
+        ShaderStage::TessControl => rast.tcs_unnormalized_tex_mask,
+        ShaderStage::TessEval => rast.tes_unnormalized_tex_mask,
+        ShaderStage::Geometry => rast.gs_unnormalized_tex_mask,
+        _ => 0,
+    };
+    if stage == ShaderStage::Geometry {
+        cfg.geometry_input_topology = topology.to_geometry_input_topology();
+    }
+    if stage == last_geo_stage {
+        cfg.fixed_state_point_size = rast.fixed_point_size_bits;
+        cfg.viewport_swizzle = rast.viewport_swizzle;
+        cfg.convert_depth_mode_minus_one_to_one = rast.convert_depth_mode_minus_one_to_one;
+        cfg.user_clip_enable = rast.user_clip_enable;
+    } else {
+        cfg.fixed_state_point_size = None;
+        cfg.viewport_swizzle = viberden_shader::ViewportSwizzle::IDENTITY;
+        cfg.convert_depth_mode_minus_one_to_one = false;
+        cfg.user_clip_enable = 0;
+    }
+    cfg
+}
+
+fn validate_tessellation_pair(
+    ctrl_bytecode: Option<&[u8]>,
+    eval_bytecode: Option<&[u8]>,
+    topology: Maxwell3dTopology,
+    patch_control_points: u32,
+    device_limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    if ctrl_bytecode.is_none() && eval_bytecode.is_none() {
+        if topology == Maxwell3dTopology::Patches {
+            return Err(E::RecorderStateViolation("patches_without_tessellation"));
+        }
+        return Ok(());
+    }
+    if ctrl_bytecode.is_none() || eval_bytecode.is_none() {
+        return Err(E::RecorderStateViolation(
+            "tessellation_requires_both_tcs_and_tes",
+        ));
+    }
+    if !device_limits.tessellation_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 tessellationShader required for TCS/TES stages",
+        ));
+    }
+    if topology != Maxwell3dTopology::Patches {
+        return Err(E::RecorderStateViolation(
+            "tessellation_requires_patch_list_topology",
+        ));
+    }
+    if patch_control_points == 0 || patch_control_points > 32 {
+        return Err(E::RecorderStateViolation("invalid_patch_control_points"));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline key builder groups all content-addressed state fields"
+    reason = "computes content-addressed pipeline key from all active stages and graphics state"
 )]
 pub(crate) fn compute_pipeline_key_with_depth_policy(
     vs_bytecode: &[u8],
+    ctrl_bytecode: Option<&[u8]>,
+    eval_bytecode: Option<&[u8]>,
     gs_bytecode: Option<&[u8]>,
     fs_bytecode: &[u8],
     target_formats: &[MaxwellRtFormat],
@@ -2280,6 +2378,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
     validate_depth_bounds(depth_state, device_limits)?;
+    validate_tessellation_pair(
+        ctrl_bytecode,
+        eval_bytecode,
+        topology,
+        rasterizer_state.patch_control_points,
+        device_limits,
+    )?;
     let (_depth_vk_format, depth_emulated_via_d32, quantize_frag_depth_unorm24) =
         resolve_pipeline_depth_contract(
             depth_format,
@@ -2290,15 +2395,49 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         )?;
     validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
-    let vs_cfg = TranslateConfig {
-        fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
-        viewport_swizzle: rasterizer_state.viewport_swizzle,
-        convert_depth_mode_minus_one_to_one: rasterizer_state.convert_depth_mode_minus_one_to_one,
-        unnormalized_tex_mask: rasterizer_state.vs_unnormalized_tex_mask,
-        user_clip_enable: rasterizer_state.user_clip_enable,
-        ..*translate_config
-    };
+    let last_geo = resolve_last_geometry_stage(eval_bytecode.is_some(), gs_bytecode.is_some());
+    let vs_cfg = stage_translate_config(
+        translate_config,
+        ShaderStage::Vertex,
+        last_geo,
+        rasterizer_state,
+        topology,
+    );
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
+    let ctrl_cache_key = match ctrl_bytecode {
+        Some(ctrl_bytes) => {
+            let ctrl_cfg = stage_translate_config(
+                translate_config,
+                ShaderStage::TessControl,
+                last_geo,
+                rasterizer_state,
+                topology,
+            );
+            Some(compute_shader_cache_key(
+                ctrl_bytes,
+                ShaderStage::TessControl,
+                &ctrl_cfg,
+            )?)
+        }
+        None => None,
+    };
+    let eval_cache_key = match eval_bytecode {
+        Some(eval_bytes) => {
+            let eval_cfg = stage_translate_config(
+                translate_config,
+                ShaderStage::TessEval,
+                last_geo,
+                rasterizer_state,
+                topology,
+            );
+            Some(compute_shader_cache_key(
+                eval_bytes,
+                ShaderStage::TessEval,
+                &eval_cfg,
+            )?)
+        }
+        None => None,
+    };
     let gs_cache_key = match gs_bytecode {
         Some(gs_bytes) => {
             if !device_limits.geometry_shader {
@@ -2306,10 +2445,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
                     "Vulkan 1.0 geometryShader required for Geometry stage",
                 ));
             }
-            let gs_cfg = TranslateConfig {
-                geometry_input_topology: topology.to_geometry_input_topology(),
-                ..*translate_config
-            };
+            let gs_cfg = stage_translate_config(
+                translate_config,
+                ShaderStage::Geometry,
+                last_geo,
+                rasterizer_state,
+                topology,
+            );
             Some(compute_shader_cache_key(
                 gs_bytes,
                 ShaderStage::Geometry,
@@ -2330,6 +2472,8 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
         vs_cache_key,
+        tcs_cache_key: ctrl_cache_key,
+        tes_cache_key: eval_cache_key,
         gs_cache_key,
         fs_cache_key,
         target_formats: target_formats.to_vec(),
@@ -2360,6 +2504,8 @@ fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModul
 
 pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vs_bytecode: &'a [u8],
+    pub(crate) tcs_bytecode: Option<&'a [u8]>,
+    pub(crate) tes_bytecode: Option<&'a [u8]>,
     pub(crate) gs_bytecode: Option<&'a [u8]>,
     pub(crate) fs_bytecode: &'a [u8],
     pub(crate) target_formats: &'a [MaxwellRtFormat],
@@ -2389,22 +2535,9 @@ fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
     }
 }
 
-fn merge_ssbo_bindings(
-    vs_ssbos: &[SsboBinding],
-    gs_ssbos: &[SsboBinding],
-    fs_ssbos: &[SsboBinding],
-) -> Res<Vec<SsboBindingSpec>> {
-    let mut out = Vec::with_capacity(
-        vs_ssbos
-            .len()
-            .saturating_add(gs_ssbos.len())
-            .saturating_add(fs_ssbos.len()),
-    );
-    for (stage, list) in [
-        (ShaderStage::Vertex, vs_ssbos),
-        (ShaderStage::Geometry, gs_ssbos),
-        (ShaderStage::Fragment, fs_ssbos),
-    ] {
+fn merge_ssbo_bindings(stage_lists: &[(ShaderStage, &[SsboBinding])]) -> Res<Vec<SsboBindingSpec>> {
+    let mut out = Vec::new();
+    for &(stage, list) in stage_lists {
         for (idx, ssbo) in list.iter().enumerate() {
             let slot =
                 u32::try_from(idx).map_err(|_| E::RecorderStateViolation("ssbo_slot_overflow"))?;
@@ -2556,6 +2689,29 @@ fn create_set0_descriptor_layout(
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
 }
 
+struct StageSpirvSet<'a> {
+    vs: &'a [u32],
+    tcs: Option<&'a [u32]>,
+    tes: Option<&'a [u32]>,
+    gs: Option<&'a [u32]>,
+    fs: &'a [u32],
+}
+
+fn destroy_shader_modules(dev: &ash::Device, mods: &[vk::ShaderModule]) {
+    for &m in mods {
+        // SAFETY: Shader module is owned by this builder and unreferenced by any live pipeline.
+        unsafe { dev.destroy_shader_module(m, None) };
+    }
+}
+
+type GraphicsStageModules = (
+    vk::ShaderModule,
+    Option<vk::ShaderModule>,
+    Option<vk::ShaderModule>,
+    Option<vk::ShaderModule>,
+    vk::ShaderModule,
+);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal shader-module + pipeline creation helper with deterministic rollback"
@@ -2565,51 +2721,48 @@ fn create_modules_and_build_pipeline(
     vk_pipeline_cache: vk::PipelineCache,
     pipeline_layout: vk::PipelineLayout,
     desc_set_layout: vk::DescriptorSetLayout,
-    vs_spirv: &[u32],
-    gs_spirv: Option<&[u32]>,
-    fs_spirv: &[u32],
+    spirv: &StageSpirvSet<'_>,
     vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
     inputs: &CompilePipelineInputs<'_>,
 ) -> Res<vk::Pipeline> {
-    let vert_mod = match create_shader_module(dev, vs_spirv) {
+    let mut created = Vec::with_capacity(5);
+    let mut create_stage = |words: &[u32]| -> Res<vk::ShaderModule> {
+        let m = create_shader_module(dev, words)?;
+        created.push(m);
+        Ok(m)
+    };
+    let build_mods = (|| -> Res<GraphicsStageModules> {
+        let vert_mod = create_stage(spirv.vs)?;
+        let ctrl_mod = match spirv.tcs {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let eval_mod = match spirv.tes {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let geom_mod = match spirv.gs {
+            Some(w) => Some(create_stage(w)?),
+            None => None,
+        };
+        let frag_mod = create_stage(spirv.fs)?;
+        Ok((vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod))
+    })();
+    let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = match build_mods {
         Ok(m) => m,
         Err(e) => {
+            destroy_shader_modules(dev, &created);
             destroy_layouts(dev, pipeline_layout, desc_set_layout);
             return Err(e);
         }
-    };
-    let frag_mod = match create_shader_module(dev, fs_spirv) {
-        Ok(m) => m,
-        Err(e) => {
-            // SAFETY: Fragment shader creation failed; `vert_mod` is unreferenced.
-            unsafe { dev.destroy_shader_module(vert_mod, None) };
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
-            return Err(e);
-        }
-    };
-    let geom_mod = match gs_spirv {
-        Some(words) => match create_shader_module(dev, words) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                // SAFETY: Geometry shader creation failed; roll back `frag_mod` and `vert_mod`.
-                unsafe { dev.destroy_shader_module(frag_mod, None) };
-                // SAFETY: `frag_mod` is destroyed; `vert_mod` is unreferenced.
-                unsafe { dev.destroy_shader_module(vert_mod, None) };
-                destroy_layouts(dev, pipeline_layout, desc_set_layout);
-                return Err(e);
-            }
-        },
-        None => None,
     };
 
     let pipe_res = build_graphics_pipeline(
         dev,
         vk_pipeline_cache,
         pipeline_layout,
-        vert_mod,
-        geom_mod,
-        frag_mod,
+        (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod),
         vk_formats,
         depth_vk_format,
         inputs.topology,
@@ -2620,14 +2773,7 @@ fn create_modules_and_build_pipeline(
         inputs.rasterizer_state,
         inputs.sample_count,
     );
-    if let Some(gm) = geom_mod {
-        // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
-        unsafe { dev.destroy_shader_module(gm, None) };
-    }
-    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
-    unsafe { dev.destroy_shader_module(frag_mod, None) };
-    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
-    unsafe { dev.destroy_shader_module(vert_mod, None) };
+    destroy_shader_modules(dev, &created);
 
     match pipe_res {
         Ok(p) => Ok(p),
@@ -2638,34 +2784,188 @@ fn create_modules_and_build_pipeline(
     }
 }
 
-fn translate_optional_gs(
-    gs_bytecode: Option<&[u8]>,
-    topology: Maxwell3dTopology,
-    device_limits: &Maxwell3dDeviceLimits,
-    translate_config: &TranslateConfig,
+fn translate_optional_stage(
+    bytecode: Option<&[u8]>,
+    expected_stage: ShaderStage,
+    cfg: &TranslateConfig,
 ) -> Res<Option<viberden_shader::TranslateResult>> {
-    let Some(gs_bytes) = gs_bytecode else {
+    let Some(bytes) = bytecode else {
         return Ok(None);
     };
-    if !device_limits.geometry_shader {
-        return Err(E::MissingBaselineFeature(
-            "Vulkan 1.0 geometryShader required for Geometry stage",
-        ));
+    let res = translate_maxwell_to_spirv(bytes, cfg).map_err(E::Shader)?;
+    if res.stage != expected_stage {
+        return Err(E::Shader(ShaderError::UnsupportedStage(res.stage)));
     }
-    let gs_cfg = TranslateConfig {
-        geometry_input_topology: topology.to_geometry_input_topology(),
-        ..*translate_config
-    };
-    let gs_res = translate_maxwell_to_spirv(gs_bytes, &gs_cfg).map_err(E::Shader)?;
-    if gs_res.stage != ShaderStage::Geometry {
-        return Err(E::Shader(ShaderError::UnsupportedStage(gs_res.stage)));
-    }
-    validate_spirv_structure(&gs_res.spirv).map_err(E::Shader)?;
-    Ok(Some(gs_res))
+    validate_spirv_structure(&res.spirv).map_err(E::Shader)?;
+    Ok(Some(res))
 }
 
-/// Compiles Maxwell VS (+ optional GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan graphics
-/// pipeline completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
+struct MergedStageBindings {
+    cbuf: Vec<CbufBindingSpec>,
+    ssbo: Vec<SsboBindingSpec>,
+    storage_img: Vec<StorageImageBindingSpec>,
+    tex2d: Vec<Tex2dBindingSpec>,
+}
+
+fn merge_all_graphics_stage_bindings(
+    vs_r: &viberden_shader::ResourceInfo,
+    ctrl_r: Option<&viberden_shader::ResourceInfo>,
+    eval_r: Option<&viberden_shader::ResourceInfo>,
+    gs_r: Option<&viberden_shader::ResourceInfo>,
+    fs_r: &viberden_shader::ResourceInfo,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<MergedStageBindings> {
+    let cbuf = merge_cbuf_bindings_stages(&[
+        (
+            ShaderStage::Vertex,
+            vk::ShaderStageFlags::VERTEX,
+            &vs_r.cbufs,
+        ),
+        (
+            ShaderStage::TessControl,
+            vk::ShaderStageFlags::TESSELLATION_CONTROL,
+            ctrl_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::TessEval,
+            vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+            eval_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::Geometry,
+            vk::ShaderStageFlags::GEOMETRY,
+            gs_r.map_or(&[][..], |r| &r.cbufs),
+        ),
+        (
+            ShaderStage::Fragment,
+            vk::ShaderStageFlags::FRAGMENT,
+            &fs_r.cbufs,
+        ),
+    ])?;
+    let ssbo = merge_ssbo_bindings(&[
+        (ShaderStage::Vertex, &vs_r.ssbos),
+        (
+            ShaderStage::TessControl,
+            ctrl_r.map_or(&[][..], |r| &r.ssbos),
+        ),
+        (ShaderStage::TessEval, eval_r.map_or(&[][..], |r| &r.ssbos)),
+        (ShaderStage::Geometry, gs_r.map_or(&[][..], |r| &r.ssbos)),
+        (ShaderStage::Fragment, &fs_r.ssbos),
+    ])?;
+    validate_ssbo_feature_gates(&ssbo, limits)?;
+    let storage_img = merge_storage_image_bindings(&[
+        (ShaderStage::Vertex, &vs_r.storage_images),
+        (
+            ShaderStage::TessControl,
+            ctrl_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (
+            ShaderStage::TessEval,
+            eval_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (
+            ShaderStage::Geometry,
+            gs_r.map_or(&[][..], |r| &r.storage_images),
+        ),
+        (ShaderStage::Fragment, &fs_r.storage_images),
+    ])?;
+    validate_storage_image_feature_gates(&storage_img, limits)?;
+    let tex2d = merge_tex2d_bindings_stages(
+        &[
+            (
+                ShaderStage::Vertex,
+                vk::ShaderStageFlags::VERTEX,
+                &vs_r.textures_2d,
+            ),
+            (
+                ShaderStage::TessControl,
+                vk::ShaderStageFlags::TESSELLATION_CONTROL,
+                ctrl_r.map_or(&[][..], |r| &r.textures_2d),
+            ),
+            (
+                ShaderStage::TessEval,
+                vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+                eval_r.map_or(&[][..], |r| &r.textures_2d),
+            ),
+            (
+                ShaderStage::Geometry,
+                vk::ShaderStageFlags::GEOMETRY,
+                gs_r.map_or(&[][..], |r| &r.textures_2d),
+            ),
+            (
+                ShaderStage::Fragment,
+                vk::ShaderStageFlags::FRAGMENT,
+                &fs_r.textures_2d,
+            ),
+        ],
+        limits.max_per_stage_combined_image_samplers(),
+    )?;
+    Ok(MergedStageBindings {
+        cbuf,
+        ssbo,
+        storage_img,
+        tex2d,
+    })
+}
+
+struct TranslatedPreFragStages {
+    vs: viberden_shader::TranslateResult,
+    ctrl: Option<viberden_shader::TranslateResult>,
+    eval: Option<viberden_shader::TranslateResult>,
+    gs: Option<viberden_shader::TranslateResult>,
+}
+
+fn translate_pre_frag_stages(
+    inputs: &CompilePipelineInputs<'_>,
+    last_geo: ShaderStage,
+) -> Res<TranslatedPreFragStages> {
+    let vs_cfg = stage_translate_config(
+        inputs.translate_config,
+        ShaderStage::Vertex,
+        last_geo,
+        inputs.rasterizer_state,
+        inputs.topology,
+    );
+    let vs = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
+    if vs.stage != ShaderStage::Vertex {
+        return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
+    }
+    validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
+    validate_programmable_point_size(
+        inputs.topology,
+        inputs.rasterizer_state.fixed_point_size_bits,
+        &vs.resources.output_attrs,
+        inputs.device_limits,
+    )?;
+    let ctrl_cfg = stage_translate_config(
+        inputs.translate_config,
+        ShaderStage::TessControl,
+        last_geo,
+        inputs.rasterizer_state,
+        inputs.topology,
+    );
+    let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg)?;
+    let eval_cfg = stage_translate_config(
+        inputs.translate_config,
+        ShaderStage::TessEval,
+        last_geo,
+        inputs.rasterizer_state,
+        inputs.topology,
+    );
+    let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
+    let gs_cfg = stage_translate_config(
+        inputs.translate_config,
+        ShaderStage::Geometry,
+        last_geo,
+        inputs.rasterizer_state,
+        inputs.topology,
+    );
+    let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
+    Ok(TranslatedPreFragStages { vs, ctrl, eval, gs })
+}
+
+/// Compiles Maxwell VS (+ optional TCS/TES/GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan
+/// graphics pipeline completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
 pub(crate) fn compile_maxwell_pipeline_unlocked(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
@@ -2681,6 +2981,18 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.device_limits,
     )?;
     validate_depth_bounds(inputs.depth_state, inputs.device_limits)?;
+    validate_tessellation_pair(
+        inputs.tcs_bytecode,
+        inputs.tes_bytecode,
+        inputs.topology,
+        inputs.rasterizer_state.patch_control_points,
+        inputs.device_limits,
+    )?;
+    if inputs.gs_bytecode.is_some() && !inputs.device_limits.geometry_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 geometryShader required for Geometry stage",
+        ));
+    }
     let (depth_vk_format, _depth_emulated_via_d32, quantize_frag_depth_unorm24) =
         resolve_pipeline_depth_contract(
             inputs.depth_format,
@@ -2703,27 +3015,9 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         .vertex_layout
         .validate_against(inputs.device_limits)?;
 
-    let vs_cfg = TranslateConfig {
-        fixed_state_point_size: inputs.rasterizer_state.fixed_point_size_bits,
-        viewport_swizzle: inputs.rasterizer_state.viewport_swizzle,
-        convert_depth_mode_minus_one_to_one: inputs
-            .rasterizer_state
-            .convert_depth_mode_minus_one_to_one,
-        unnormalized_tex_mask: inputs.rasterizer_state.vs_unnormalized_tex_mask,
-        user_clip_enable: inputs.rasterizer_state.user_clip_enable,
-        ..*inputs.translate_config
-    };
-    let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
-    if vs_res.stage != ShaderStage::Vertex {
-        return Err(E::Shader(ShaderError::UnsupportedStage(vs_res.stage)));
-    }
-    validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
-    validate_programmable_point_size(
-        inputs.topology,
-        inputs.rasterizer_state.fixed_point_size_bits,
-        &vs_res.resources.output_attrs,
-        inputs.device_limits,
-    )?;
+    let last_geo =
+        resolve_last_geometry_stage(inputs.tes_bytecode.is_some(), inputs.gs_bytecode.is_some());
+    let pre = translate_pre_frag_stages(inputs, last_geo)?;
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
     fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
@@ -2739,47 +3033,30 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
-    validate_graphics_subgroup_caps(&vs_res.spirv, &fs_res.spirv, inputs.device_limits)?;
+    let spirv_set = StageSpirvSet {
+        vs: &pre.vs.spirv,
+        tcs: pre.ctrl.as_ref().map(|r| r.spirv.as_slice()),
+        tes: pre.eval.as_ref().map(|r| r.spirv.as_slice()),
+        gs: pre.gs.as_ref().map(|r| r.spirv.as_slice()),
+        fs: &fs_res.spirv,
+    };
+    validate_graphics_subgroup_caps(&spirv_set, inputs.device_limits)?;
+    validate_vs_inputs_against_layout(&pre.vs.resources.input_attrs, inputs.vertex_layout)?;
 
-    let gs_res = translate_optional_gs(
-        inputs.gs_bytecode,
-        inputs.topology,
+    let merged = merge_all_graphics_stage_bindings(
+        &pre.vs.resources,
+        pre.ctrl.as_ref().map(|r| &r.resources),
+        pre.eval.as_ref().map(|r| &r.resources),
+        pre.gs.as_ref().map(|r| &r.resources),
+        &fs_res.resources,
         inputs.device_limits,
-        inputs.translate_config,
-    )?;
-    validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
-
-    let gs_cbufs = gs_res.as_ref().map_or(&[][..], |r| &r.resources.cbufs);
-    let gs_ssbos = gs_res.as_ref().map_or(&[][..], |r| &r.resources.ssbos);
-    let gs_imgs = gs_res
-        .as_ref()
-        .map_or(&[][..], |r| &r.resources.storage_images);
-    let gs_texs = gs_res
-        .as_ref()
-        .map_or(&[][..], |r| &r.resources.textures_2d);
-    let cbuf_bindings =
-        merge_cbuf_bindings_with_gs(&vs_res.resources.cbufs, gs_cbufs, &fs_res.resources.cbufs)?;
-    let ssbo_bindings =
-        merge_ssbo_bindings(&vs_res.resources.ssbos, gs_ssbos, &fs_res.resources.ssbos)?;
-    validate_ssbo_feature_gates(&ssbo_bindings, inputs.device_limits)?;
-    let storage_image_bindings = merge_storage_image_bindings(&[
-        (ShaderStage::Vertex, &vs_res.resources.storage_images),
-        (ShaderStage::Geometry, gs_imgs),
-        (ShaderStage::Fragment, &fs_res.resources.storage_images),
-    ])?;
-    validate_storage_image_feature_gates(&storage_image_bindings, inputs.device_limits)?;
-    let tex2d_bindings = merge_tex2d_bindings_with_gs(
-        &vs_res.resources.textures_2d,
-        gs_texs,
-        &fs_res.resources.textures_2d,
-        inputs.device_limits.max_per_stage_combined_image_samplers(),
     )?;
     let desc_set_layout = create_set0_descriptor_layout(
         dev,
-        &cbuf_bindings,
-        &ssbo_bindings,
-        &tex2d_bindings,
-        &storage_image_bindings,
+        &merged.cbuf,
+        &merged.ssbo,
+        &merged.tex2d,
+        &merged.storage_img,
     )?;
 
     let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
@@ -2805,9 +3082,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         vk_pipeline_cache,
         pipeline_layout,
         desc_set_layout,
-        &vs_res.spirv,
-        gs_res.as_ref().map(|r| r.spirv.as_slice()),
-        &fs_res.spirv,
+        &spirv_set,
         &vk_formats,
         depth_vk_format,
         inputs,
@@ -2817,10 +3092,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pipeline,
         pipeline_layout,
         descriptor_set_layout: desc_set_layout,
-        cbuf_bindings,
-        ssbo_bindings,
-        tex2d_bindings,
-        storage_image_bindings,
+        cbuf_bindings: merged.cbuf,
+        ssbo_bindings: merged.ssbo,
+        tex2d_bindings: merged.tex2d,
+        storage_image_bindings: merged.storage_img,
     })
 }
 
@@ -2847,9 +3122,13 @@ fn build_graphics_pipeline(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
-    vert_mod: vk::ShaderModule,
-    geom_mod: Option<vk::ShaderModule>,
-    frag_mod: vk::ShaderModule,
+    mods: (
+        vk::ShaderModule,
+        Option<vk::ShaderModule>,
+        Option<vk::ShaderModule>,
+        Option<vk::ShaderModule>,
+        vk::ShaderModule,
+    ),
     color_vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
     topology: Maxwell3dTopology,
@@ -2860,13 +3139,30 @@ fn build_graphics_pipeline(
     rasterizer_state: RasterizerState,
     sample_count: Maxwell3dSampleCount,
 ) -> Res<vk::Pipeline> {
-    let mut stages = Vec::with_capacity(3);
+    let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = mods;
+    let mut stages = Vec::with_capacity(5);
     stages.push(
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
             .name(c"main"),
     );
+    if let Some(tc) = ctrl_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_CONTROL)
+                .module(tc)
+                .name(c"main"),
+        );
+    }
+    if let Some(te) = eval_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+                .module(te)
+                .name(c"main"),
+        );
+    }
     if let Some(gm) = geom_mod {
         stages.push(
             vk::PipelineShaderStageCreateInfo::default()
@@ -2875,12 +3171,15 @@ fn build_graphics_pipeline(
                 .name(c"main"),
         );
     }
-    stages.push(
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(frag_mod)
-            .name(c"main"),
-    );
+    // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
+    if !rasterizer_state.rasterizer_discard_enable {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(c"main"),
+        );
+    }
     let bindings: Vec<vk::VertexInputBindingDescription> = if vertex_layout.attributes.is_empty() {
         Vec::new()
     } else {
@@ -2957,14 +3256,10 @@ fn build_graphics_pipeline(
         .color_attachment_formats(color_vk_formats)
         .depth_attachment_format(depth_vk_format)
         .stencil_attachment_format(depth_vk_format);
-    // VUID-VkGraphicsPipelineCreateInfo-pStages-06894: omit FRAGMENT stage when rasterizerDiscardEnable is true.
-    let active_stages = if rasterizer_state.rasterizer_discard_enable {
-        stages.get(..1).unwrap_or(&stages)
-    } else {
-        &stages
-    };
-    let gp = vk::GraphicsPipelineCreateInfo::default()
-        .stages(active_stages)
+    let tess_state = vk::PipelineTessellationStateCreateInfo::default()
+        .patch_control_points(rasterizer_state.patch_control_points);
+    let mut gp = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
         .vertex_input_state(&vi)
         .input_assembly_state(&ia)
         .viewport_state(&vp)
@@ -2975,6 +3270,9 @@ fn build_graphics_pipeline(
         .dynamic_state(&ds)
         .layout(layout)
         .push_next(&mut rendering);
+    if eval_mod.is_some() {
+        gp = gp.tessellation_state(&tess_state);
+    }
     // SAFETY: `dev` has `dynamicRendering` enabled, `vk_pipeline_cache` is internally synchronized
     // per Vulkan 1.3 spec, and all referenced slices/structs live across `vkCreateGraphicsPipelines`.
     let pipes = unsafe {
@@ -3228,7 +3526,11 @@ fn validate_and_index_cbufs<'a>(
     for &(stage, slot, bytes) in cbufs {
         if !matches!(
             stage,
-            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+            ShaderStage::Vertex
+                | ShaderStage::TessControl
+                | ShaderStage::TessEval
+                | ShaderStage::Geometry
+                | ShaderStage::Fragment
         ) {
             return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
         }
@@ -3878,6 +4180,9 @@ pub(crate) fn validate_spirv_subgroup_caps(
     }
     let stage_flag = match stage {
         ShaderStage::Vertex => vk::ShaderStageFlags::VERTEX,
+        ShaderStage::TessControl => vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        ShaderStage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        ShaderStage::Geometry => vk::ShaderStageFlags::GEOMETRY,
         ShaderStage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         ShaderStage::Compute => vk::ShaderStageFlags::COMPUTE,
         _ => vk::ShaderStageFlags::empty(),
@@ -3896,26 +4201,28 @@ pub(crate) fn validate_spirv_subgroup_caps(
 }
 
 fn validate_graphics_subgroup_caps(
-    vs_spirv: &[u32],
-    fs_spirv: &[u32],
+    spirv: &StageSpirvSet<'_>,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
-    validate_spirv_subgroup_caps(
-        vs_spirv,
-        ShaderStage::Vertex,
-        limits.min_subgroup_size,
-        limits.subgroup_size,
-        limits.subgroup_supported_operations,
-        limits.subgroup_supported_stages,
-    )?;
-    validate_spirv_subgroup_caps(
-        fs_spirv,
-        ShaderStage::Fragment,
-        limits.min_subgroup_size,
-        limits.subgroup_size,
-        limits.subgroup_supported_operations,
-        limits.subgroup_supported_stages,
-    )
+    for (stage, words_opt) in [
+        (ShaderStage::Vertex, Some(spirv.vs)),
+        (ShaderStage::TessControl, spirv.tcs),
+        (ShaderStage::TessEval, spirv.tes),
+        (ShaderStage::Geometry, spirv.gs),
+        (ShaderStage::Fragment, Some(spirv.fs)),
+    ] {
+        if let Some(words) = words_opt {
+            validate_spirv_subgroup_caps(
+                words,
+                stage,
+                limits.min_subgroup_size,
+                limits.subgroup_size,
+                limits.subgroup_supported_operations,
+                limits.subgroup_supported_stages,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_storage_image_feature_gates(
@@ -4620,11 +4927,12 @@ impl Maxwell3dVkSession {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal lookup passes all pipeline key components directly"
+        reason = "internal pipeline lookup takes all optional shader stages and rasterizer state"
     )]
     fn get_or_compile_pipeline(
         &mut self,
         vs_bytecode: &[u8],
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
         gs_bytecode: Option<&[u8]>,
         fs_bytecode: &[u8],
         topology: Maxwell3dTopology,
@@ -4651,6 +4959,8 @@ impl Maxwell3dVkSession {
         let emulated_d24 = depth_ref.emulated_d24_via_d32;
         let pipe = self.pool.get_or_compile(
             vs_bytecode,
+            tessellation.map(|t| t.tcs_bytecode),
+            tessellation.map(|t| t.tes_bytecode),
             gs_bytecode,
             fs_bytecode,
             &target_formats,
@@ -4682,7 +4992,11 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         if !matches!(
             stage,
-            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment
+            ShaderStage::Vertex
+                | ShaderStage::TessControl
+                | ShaderStage::TessEval
+                | ShaderStage::Geometry
+                | ShaderStage::Fragment
         ) || slot >= MAX_TEXTURE_2D_SLOTS
             || upload.data.is_empty()
             || upload.mip_regions.is_empty()
@@ -5803,8 +6117,42 @@ impl Maxwell3dVkSession {
         first_vertex: u32,
         first_instance: u32,
     ) -> Res<Maxwell3dResourceReadbacks> {
+        self.draw_arrays_instanced_mrt_with_shared_and_tess(
+            desc,
+            None,
+            extra_blend_states,
+            ssbos,
+            shared_ssbos,
+            storage_images,
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced non-indexed Maxwell 3D draw with optional TCS/TES tessellation,
+    /// individual/shared SSBOs, and 2D storage images.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDraw parameters plus tessellation, MRT blends, SSBOs, and storage images"
+    )]
+    pub fn draw_arrays_instanced_mrt_with_shared_and_tess(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
+            tessellation,
             extra_blend_states,
             ssbos,
             shared_ssbos,
@@ -5995,8 +6343,48 @@ impl Maxwell3dVkSession {
         vertex_offset: i32,
         first_instance: u32,
     ) -> Res<Maxwell3dResourceReadbacks> {
+        self.draw_indexed_instanced_mrt_with_shared_and_tess(
+            desc,
+            None,
+            extra_blend_states,
+            ssbos,
+            shared_ssbos,
+            storage_images,
+            indices,
+            index_type,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced indexed Maxwell 3D draw with optional TCS/TES tessellation,
+    /// individual/shared SSBOs, and 2D storage images.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDrawIndexed parameters plus tessellation, MRT blends, SSBOs, and storage images"
+    )]
+    pub fn draw_indexed_instanced_mrt_with_shared_and_tess(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
+            tessellation,
             extra_blend_states,
             ssbos,
             shared_ssbos,
@@ -6013,9 +6401,14 @@ impl Maxwell3dVkSession {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal draw dispatch receives tessellation, MRT blends, SSBOs, and storage images"
+    )]
     fn draw_common(
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
         extra_blend_states: &[BlendState],
         ssbos: &[(ShaderStage, u32, &[u8])],
         shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
@@ -6082,6 +6475,7 @@ impl Maxwell3dVkSession {
         blend_states.extend_from_slice(extra_blend_states);
         let pipe = self.get_or_compile_pipeline(
             desc.vs_bytecode,
+            tessellation,
             desc.gs_bytecode,
             desc.fs_bytecode,
             desc.topology,
@@ -7597,6 +7991,7 @@ mod tests {
             storage_image_write_without_format: true,
             shader_clip_distance: true,
             geometry_shader: true,
+            tessellation_shader: true,
             multi_viewport: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
@@ -8691,6 +9086,7 @@ mod tests {
         let pipe = session
             .get_or_compile_pipeline(
                 &vs,
+                None,
                 None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
@@ -12857,7 +13253,11 @@ mod tests {
             writable: true,
             min_byte_range: 8,
         };
-        let merged = merge_ssbo_bindings(&[vs_s], &[], &[fs_s]).unwrap();
+        let merged = merge_ssbo_bindings(&[
+            (ShaderStage::Vertex, &[vs_s]),
+            (ShaderStage::Fragment, &[fs_s]),
+        ])
+        .unwrap();
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].stage, ShaderStage::Vertex);
         assert!(!merged[0].writable);
@@ -12867,7 +13267,7 @@ mod tests {
             binding: fs_s.binding + 1,
             ..fs_s
         };
-        assert!(merge_ssbo_bindings(&[], &[], &[bad_s]).is_err());
+        assert!(merge_ssbo_bindings(&[(ShaderStage::Fragment, &[bad_s])]).is_err());
     }
 
     fn w22b_fullscreen_tri_at_z(z: f32) -> Vec<u8> {
@@ -13598,6 +13998,7 @@ mod tests {
             .get_or_compile_pipeline(
                 &vs,
                 None,
+                None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
                 &layout,
@@ -13610,6 +14011,7 @@ mod tests {
         let _ = session
             .get_or_compile_pipeline(
                 &vs,
+                None,
                 None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
@@ -14996,13 +15398,17 @@ mod tests {
         lim.storage_image_write_without_format = true;
         lim.shader_clip_distance = true;
         lim.geometry_shader = true;
+        lim.tessellation_shader = true;
         lim.multi_viewport = true;
+        lim.shader_clip_distance = true;
         let caps = lim.to_shader_device_caps();
-        // Layer/ViewportIndex stay fail-closed per #298 [B1]; shader_clip_distance propagates live (#303 [B1]).
+        // Layer/ViewportIndex stays fail-closed per #298 [B1]; ClipDistance & Tessellation
+        // propagate from enabled Vulkan device features (Wave 25 Delta-1 + Wave 26A1).
         assert!(!caps.supports_shader_viewport_index_layer);
         assert!(caps.supports_storage_image_read_without_format);
         assert!(caps.supports_storage_image_write_without_format);
         assert!(caps.supports_geometry_shader);
+        assert!(caps.supports_tessellation_shader);
         assert!(caps.supports_multi_viewport);
         assert!(caps.supports_shader_clip_distance);
 
@@ -15011,12 +15417,15 @@ mod tests {
         lim.storage_image_write_without_format = false;
         lim.shader_clip_distance = false;
         lim.geometry_shader = false;
+        lim.tessellation_shader = false;
         lim.multi_viewport = false;
+        lim.shader_clip_distance = false;
         let caps_off = lim.to_shader_device_caps();
         assert!(!caps_off.supports_shader_viewport_index_layer);
         assert!(!caps_off.supports_storage_image_read_without_format);
         assert!(!caps_off.supports_storage_image_write_without_format);
         assert!(!caps_off.supports_geometry_shader);
+        assert!(!caps_off.supports_tessellation_shader);
         assert!(!caps_off.supports_multi_viewport);
         assert!(!caps_off.supports_shader_clip_distance);
     }
@@ -15044,12 +15453,14 @@ mod tests {
         );
         assert!(limits.shader_clip_distance);
         assert!(limits.geometry_shader);
+        assert!(limits.tessellation_shader);
         assert!(limits.multi_viewport);
         assert_eq!(
             caps.supports_shader_clip_distance,
             limits.shader_clip_distance
         );
         assert!(caps.supports_shader_clip_distance);
+        assert!(caps.supports_tessellation_shader);
 
         let vs_layer = build_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
@@ -15140,16 +15551,22 @@ mod tests {
         for px in rgba_clipped.as_chunks::<4>().0 {
             assert_eq!(px, &[0, 0, 0, 0]);
         }
-        // 3. When supports_shader_clip_distance is false + user_clip_enable != 0 -> fail closed.
+        // 3. When supports_shader_clip_distance is true -> Ok; when false -> fail closed.
+        let clip_enabled_cfg = viberden_shader::TranslateConfig {
+            device_caps: caps,
+            user_clip_enable: 0x01,
+            ..viberden_shader::TranslateConfig::default()
+        };
+        assert!(viberden_shader::translate_maxwell_to_spirv(&vs_clip, &clip_enabled_cfg).is_ok());
         let mut caps_no_clip = caps;
         caps_no_clip.supports_shader_clip_distance = false;
-        let clip_enabled_cfg = viberden_shader::TranslateConfig {
+        let clip_disabled_caps_cfg = viberden_shader::TranslateConfig {
             device_caps: caps_no_clip,
             user_clip_enable: 0x01,
             ..viberden_shader::TranslateConfig::default()
         };
         assert!(matches!(
-            viberden_shader::translate_maxwell_to_spirv(&vs_clip, &clip_enabled_cfg),
+            viberden_shader::translate_maxwell_to_spirv(&vs_clip, &clip_disabled_caps_cfg),
             Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
         ));
         assert_eq!(session.finish().unwrap().error_count, 0);
@@ -15321,15 +15738,8 @@ mod tests {
             assert!(validate_spirv_subgroup_caps(&sg_basic, stage, 32, 32, all_ops, flag).is_ok());
         }
         assert!(
-            validate_spirv_subgroup_caps(
-                &sg_basic,
-                ShaderStage::Geometry,
-                32,
-                32,
-                all_ops,
-                all_stages
-            )
-            .is_err()
+            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Mesh, 32, 32, all_ops, all_stages)
+                .is_err()
         );
 
         // 5. Missing any required subgroup operation flag fails closed individually.
@@ -15673,6 +16083,8 @@ mod tests {
         assert!(matches!(
             compute_pipeline_key_with_depth_policy(
                 &vs,
+                None,
+                None,
                 Some(&gs),
                 &fs,
                 &[MaxwellRtFormat::A8B8G8R8Unorm],
@@ -15696,6 +16108,8 @@ mod tests {
         let k_none = compute_pipeline_key_with_depth_policy(
             &vs,
             None,
+            None,
+            None,
             &fs,
             &[MaxwellRtFormat::A8B8G8R8Unorm],
             MaxwellDepthFormat::D32SfloatS8Uint,
@@ -15713,6 +16127,8 @@ mod tests {
         .unwrap();
         let k_pts = compute_pipeline_key_with_depth_policy(
             &vs,
+            None,
+            None,
             Some(&gs),
             &fs,
             &[MaxwellRtFormat::A8B8G8R8Unorm],
@@ -15731,6 +16147,8 @@ mod tests {
         .unwrap();
         let k_tris = compute_pipeline_key_with_depth_policy(
             &vs,
+            None,
+            None,
             Some(&gs),
             &fs,
             &[MaxwellRtFormat::A8B8G8R8Unorm],
@@ -16153,6 +16571,351 @@ mod tests {
         assert!(diag.is_none());
         let _ = std::fs::remove_file(&cache_path);
 
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w26a1_d2_last_geo_stage_and_tess_validation() {
+        use super::{resolve_last_geometry_stage, stage_translate_config};
+        use viberden_shader::{GeometryInputTopology, TranslateConfig};
+
+        // 1) Last active pre-rasterization geometry stage selection (#304 [D2]).
+        assert_eq!(
+            resolve_last_geometry_stage(false, false),
+            ShaderStage::Vertex
+        );
+        assert_eq!(
+            resolve_last_geometry_stage(true, false),
+            ShaderStage::TessEval
+        );
+        assert_eq!(
+            resolve_last_geometry_stage(false, true),
+            ShaderStage::Geometry
+        );
+        assert_eq!(
+            resolve_last_geometry_stage(true, true),
+            ShaderStage::Geometry
+        );
+
+        // 2) Clip-space adjustments + user_clip_enable route ONLY to last_geo_stage, while
+        //    per-stage unnormalized_tex_mask stays isolated per stage.
+        let base = TranslateConfig::default();
+        let rast = RasterizerState {
+            fixed_point_size_bits: Some(4.0_f32.to_bits()),
+            convert_depth_mode_minus_one_to_one: true,
+            user_clip_enable: 0x05,
+            vs_unnormalized_tex_mask: 0x01,
+            tcs_unnormalized_tex_mask: 0x02,
+            tes_unnormalized_tex_mask: 0x04,
+            gs_unnormalized_tex_mask: 0x08,
+            ..RasterizerState::default()
+        };
+        let vs_with_gs = stage_translate_config(
+            &base,
+            ShaderStage::Vertex,
+            ShaderStage::Geometry,
+            rast,
+            Maxwell3dTopology::PointList,
+        );
+        assert_eq!(vs_with_gs.unnormalized_tex_mask, 0x01);
+        assert_eq!(vs_with_gs.fixed_state_point_size, None);
+        assert!(!vs_with_gs.convert_depth_mode_minus_one_to_one);
+        assert_eq!(vs_with_gs.user_clip_enable, 0);
+
+        let gs_last = stage_translate_config(
+            &base,
+            ShaderStage::Geometry,
+            ShaderStage::Geometry,
+            rast,
+            Maxwell3dTopology::PointList,
+        );
+        assert_eq!(gs_last.unnormalized_tex_mask, 0x08);
+        assert_eq!(gs_last.fixed_state_point_size, Some(4.0_f32.to_bits()));
+        assert!(gs_last.convert_depth_mode_minus_one_to_one);
+        assert_eq!(gs_last.user_clip_enable, 0x05);
+        assert_eq!(
+            gs_last.geometry_input_topology,
+            GeometryInputTopology::Points
+        );
+
+        let tes_last = stage_translate_config(
+            &base,
+            ShaderStage::TessEval,
+            ShaderStage::TessEval,
+            rast,
+            Maxwell3dTopology::Patches,
+        );
+        assert_eq!(tes_last.unnormalized_tex_mask, 0x04);
+        assert_eq!(tes_last.user_clip_enable, 0x05);
+        assert!(tes_last.convert_depth_mode_minus_one_to_one);
+
+        let tcs_mid = stage_translate_config(
+            &base,
+            ShaderStage::TessControl,
+            ShaderStage::TessEval,
+            rast,
+            Maxwell3dTopology::Patches,
+        );
+        assert_eq!(tcs_mid.unnormalized_tex_mask, 0x02);
+        assert_eq!(tcs_mid.user_clip_enable, 0);
+        assert!(!tcs_mid.convert_depth_mode_minus_one_to_one);
+    }
+
+    #[test]
+    fn w26a1_d2_tess_and_subgroup_stage_validation() {
+        use super::validate_tessellation_pair;
+
+        // 3) Tessellation pair + topology + control points + device feature fail-closed gates.
+        let mut lim = test_device_limits();
+        let dummy = &[0u8; 80];
+        assert!(
+            validate_tessellation_pair(None, None, Maxwell3dTopology::TriangleList, 0, &lim)
+                .is_ok()
+        );
+        assert!(
+            validate_tessellation_pair(None, None, Maxwell3dTopology::Patches, 3, &lim).is_err()
+        );
+        assert!(
+            validate_tessellation_pair(Some(dummy), None, Maxwell3dTopology::Patches, 3, &lim)
+                .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::TriangleList,
+                3,
+                &lim
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::Patches,
+                0,
+                &lim
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::Patches,
+                33,
+                &lim
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::Patches,
+                3,
+                &lim
+            )
+            .is_ok()
+        );
+        lim.tessellation_shader = false;
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::Patches,
+                3,
+                &lim
+            )
+            .is_err()
+        );
+
+        // 4) TCS/TES/GS subgroup stage validation (#304 [D2]).
+        let sg_basic = [0x0723_0203u32, 0x0001_0300, 0, 1, 0, (2 << 16) | 0x0011, 61];
+        for (stage, flag) in [
+            (
+                ShaderStage::TessControl,
+                vk::ShaderStageFlags::TESSELLATION_CONTROL,
+            ),
+            (
+                ShaderStage::TessEval,
+                vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+            ),
+            (ShaderStage::Geometry, vk::ShaderStageFlags::GEOMETRY),
+        ] {
+            assert!(
+                super::validate_spirv_subgroup_caps(
+                    &sg_basic,
+                    stage,
+                    32,
+                    32,
+                    vk::SubgroupFeatureFlags::BASIC,
+                    vk::ShaderStageFlags::VERTEX,
+                )
+                .is_err()
+            );
+            assert!(
+                super::validate_spirv_subgroup_caps(
+                    &sg_basic,
+                    stage,
+                    32,
+                    32,
+                    vk::SubgroupFeatureFlags::BASIC,
+                    flag,
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn rtx_w26a1_tessellation_tcs_tes_and_clip_distance() {
+        use super::Maxwell3dTessellationStages;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set(4, 2, PixelFormat::Rgba8Unorm, &policies);
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+
+        // Part A: Live ClipDistance[0] = pos.x with user_clip_enable = 0x01 clips left half (x < 0)
+        // and renders right half (x > 0) green with 0 VL errors.
+        let vs_clip = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),  // R0..R3 = attr0 (x, y, z, w)
+                enc_ast(0, 0x70, 3),  // Position = R0..R3
+                enc_ast(0, 0x2C0, 0), // ClipDistance[0] = R0 (pos.x)
+                enc_exit(),
+            ],
+        );
+        let fs_green = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let clip_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_clip,
+            gs_bytecode: None,
+            fs_bytecode: &fs_green,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState {
+                user_clip_enable: 0x01,
+                ..RasterizerState::default()
+            },
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        session.draw_arrays(&clip_desc, 3, 0).unwrap();
+        let rgba_clip = session.readback_rgba().unwrap();
+        // Left half (x=0,1) clipped -> black [0,0,0,0]; right half (x=2,3) -> green [0,255,0,255].
+        assert_eq!(pixel_at(&rgba_clip, 4, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&rgba_clip, 4, 1, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&rgba_clip, 4, 2, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rgba_clip, 4, 3, 0), [0, 255, 0, 255]);
+
+        // Part B: Live VS + TCS + TES + FS tessellation draw on Patches (patch_control_points = 3).
+        // TCS sets Outer[0..3] = 1.0 and Inner[0] = 1.0 (patch offsets 0x000..0x010).
+        // TES evaluates fullscreen triangle directly from TessCoord (u = 0x2F0, v = 0x2F4):
+        // x = -1.0 + 4.0 * u, y = -1.0 + 4.0 * v, z = 0.0, w = 1.0.
+        let enc_ast_patch = |reg: u8, off: u16| -> u64 { enc_ast(reg, off, 0) | (1u64 << 31) };
+        let tcs = build_stream(
+            MaxwellHeader::synthetic_tess_control(3),
+            &[
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_ast_patch(0, 0x000), // TessLevelOuter[0]
+                enc_ast_patch(0, 0x004), // TessLevelOuter[1]
+                enc_ast_patch(0, 0x008), // TessLevelOuter[2]
+                enc_ast_patch(0, 0x010), // TessLevelInner[0]
+                enc_exit(),
+            ],
+        );
+        let enc_ffma32i_or_fadd = |dest: u8, src: u8, scale: f32, bias: f32| -> [u64; 3] {
+            let fm = (0x5C68u64 << 48)
+                | PRED_PT
+                | (u64::from(src) << 8)
+                | (u64::from(10u8) << 20)
+                | u64::from(dest);
+            let fa = (0x5C58u64 << 48)
+                | PRED_PT
+                | (u64::from(dest) << 8)
+                | (u64::from(11u8) << 20)
+                | u64::from(dest);
+            let _ = (scale, bias);
+            [enc_mov32i(10, scale.to_bits()), fm, fa]
+        };
+        let [m_scale, mul_x, add_x] = enc_ffma32i_or_fadd(0, 0, 4.0, -1.0);
+        let [_, mul_y, add_y] = enc_ffma32i_or_fadd(1, 1, 4.0, -1.0);
+        let tes = build_stream(
+            MaxwellHeader::synthetic_tess_eval(0xF),
+            &[
+                enc_ald(0, 0x2F0, 1),                 // R0 = TessCoord.x, R1 = TessCoord.y
+                m_scale,                              // R10 = 4.0
+                enc_mov32i(11, (-1.0_f32).to_bits()), // R11 = -1.0
+                mul_x,                                // R0 = R0 * 4.0
+                add_x,                                // R0 = R0 - 1.0
+                mul_y,                                // R1 = R1 * 4.0
+                add_y,                                // R1 = R1 - 1.0
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_ast(0, 0x70, 3), // Position = (R0, R1, 0, 1)
+                enc_exit(),
+            ],
+        );
+        let fs_blue = fs_solid_color(0.0, 0.0, 1.0, 1.0);
+        let vs_pass = vs_passthrough_pos();
+        let tess_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_pass,
+            gs_bytecode: None,
+            fs_bytecode: &fs_blue,
+            topology: Maxwell3dTopology::Patches,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState {
+                patch_control_points: 3,
+                ..RasterizerState::default()
+            },
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        let _ = session
+            .draw_arrays_instanced_mrt_with_shared_and_tess(
+                &tess_desc,
+                Some(Maxwell3dTessellationStages {
+                    tcs_bytecode: &tcs,
+                    tes_bytecode: &tes,
+                }),
+                &[],
+                &[],
+                &[],
+                &[],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        let rgba_tess = session.readback_rgba().unwrap();
+        for y in 0..2 {
+            for x in 0..4 {
+                assert_eq!(pixel_at(&rgba_tess, 4, x, y), [0, 0, 255, 255]);
+            }
+        }
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

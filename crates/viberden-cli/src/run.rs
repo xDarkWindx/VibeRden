@@ -1187,6 +1187,14 @@ struct CliGpuExecDiagnostics {
     last_failed_shader_dump_error: Option<String>,
     ssbo_probed_bytes: u64,
     ssbo_alias_rejects: u64,
+    /// Monotonic count of NVDEC submit attempts (`NvDrvState::nvdec_submits`).
+    nvdec_submits: u64,
+    /// Monotonic count of failed NVDEC submits (`NvDrvState::nvdec_errors`).
+    nvdec_errors: u64,
+    /// Monotonic count of completed VIC submits (`NvDrvState::vic_submits`).
+    vic_submits: u64,
+    /// Monotonic count of failed VIC submits (`NvDrvState::vic_errors`).
+    vic_errors: u64,
     exec_errors: BTreeMap<String, u64>,
     exec_errors_overflow: u64,
 }
@@ -1311,6 +1319,20 @@ fn format_gpu_exec_error_label(
 
 fn snapshot_gpu_exec_diag(diag: &Arc<Mutex<CliGpuExecDiagnostics>>) -> CliGpuExecDiagnostics {
     diag.lock().map_or_default(|g| g.clone())
+}
+
+fn snapshot_gpu_exec_diag_with_nvdrv(
+    diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+) -> CliGpuExecDiagnostics {
+    let mut snap = snapshot_gpu_exec_diag(diag);
+    if let Ok(nv) = nvdrv_state.lock() {
+        snap.nvdec_submits = nv.nvdec_submits();
+        snap.nvdec_errors = nv.nvdec_errors();
+        snap.vic_submits = nv.vic_submits();
+        snap.vic_errors = nv.vic_errors();
+    }
+    snap
 }
 
 /// Concrete Phase 1 `nvdrv` GPU command-channel backend backed by [`MaxwellChannelExecutor`]
@@ -3313,11 +3335,147 @@ where
 
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
+/// Returns `true` when `display` configures a post-processing filter, anti-aliasing pass,
+/// non-default FSR sharpness, or non-16:9 aspect ratio that requires [`PresentPassExecutor`].
+fn display_uses_present_pass_chain(display: &viberden_session::DisplayConfig) -> bool {
+    !matches!(
+        display.present_filter,
+        viberden_policy::PresentFilterMode::Bilinear | viberden_policy::PresentFilterMode::Nearest
+    ) || display.present_aa != viberden_session::PresentAaMode::None
+        || display.aspect_ratio != viberden_session::AspectRatioMode::Default16x9
+        || display.fsr_sharpness_percent != viberden_session::DEFAULT_FSR_SHARPNESS_PERCENT
+}
+
+struct PresentFrameReq {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
+}
+
+/// Safe `Send` handle to a dedicated single-owner Vulkan thread executing
+/// [`viberden_gpu_vk::PresentPassExecutor`] for `--frame-tcp` output frames.
+struct FrameStreamPresentPipeline {
+    tx: Option<std::sync::mpsc::SyncSender<PresentFrameReq>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    worker_alive: Arc<AtomicBool>,
+}
+
+impl FrameStreamPresentPipeline {
+    fn open(
+        gpu_adapter: Option<String>,
+        display: viberden_session::DisplayConfig,
+    ) -> Result<Self, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PresentFrameReq>(2);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        #[cfg(test)]
+        let worker_alive = Arc::new(AtomicBool::new(true));
+        #[cfg(test)]
+        let worker_alive_bg = Arc::clone(&worker_alive);
+        let join = std::thread::Builder::new()
+            .name(String::from("viberden-present-pass"))
+            .spawn(move || {
+                let ctx = match viberden_gpu_vk::VkHeadlessContext::new(
+                    &viberden_gpu_vk::VkHeadlessConfig {
+                        require_validation: false,
+                        extra_instance_extensions: Vec::new(),
+                        extra_device_extensions: Vec::new(),
+                        device_name_filter: gpu_adapter,
+                    },
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        #[cfg(test)]
+                        worker_alive_bg.store(false, Ordering::Release);
+                        let _ = init_tx.send(Err(format!(
+                            "failed to open Vulkan context for present passes: {err}"
+                        )));
+                        return;
+                    }
+                };
+                let mut exec = match viberden_gpu_vk::PresentPassExecutor::new(&ctx) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let _ = ctx.finish();
+                        #[cfg(test)]
+                        worker_alive_bg.store(false, Ordering::Release);
+                        let _ = init_tx
+                            .send(Err(format!("failed to create PresentPassExecutor: {err}")));
+                        return;
+                    }
+                };
+                let _ = init_tx.send(Ok(()));
+                while let Ok(req) = rx.recv() {
+                    let res = exec
+                        .execute_rgba8(
+                            &ctx, &req.rgba, req.width, req.height, req.width, req.height, &display,
+                        )
+                        .map_err(|err| format!("PresentPassExecutor failed: {err}"));
+                    let _ = req.reply.send(res);
+                }
+                if let Err((_exec, err)) = exec.destroy(&ctx) {
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!("[Log] present_pass_teardown_error={err}\n"),
+                    );
+                }
+                let _ = ctx.finish();
+                #[cfg(test)]
+                worker_alive_bg.store(false, Ordering::Release);
+            })
+            .map_err(|err| format!("failed to spawn present-pass thread: {err}"))?;
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(tx),
+                join: Some(join),
+                #[cfg(test)]
+                worker_alive,
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(String::from("present-pass thread terminated during init"))
+            }
+        }
+    }
+
+    fn process_rgba8(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(String::from("present_pipeline_closed"));
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(PresentFrameReq {
+            rgba: rgba.to_vec(),
+            width,
+            height,
+            reply: reply_tx,
+        })
+        .map_err(|_| String::from("present_pipeline_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| String::from("present_pipeline_reply_dropped"))?
+    }
+}
+
+impl Drop for FrameStreamPresentPipeline {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 struct LiveInputHub {
     gamepad: crate::gamepad::GamepadSelection,
     layout: crate::gamepad::GamepadLayout,
     xinput: Option<crate::gamepad::XInputPoller>,
     frame_client: Option<crate::frame_stream::FrameStreamClient>,
+    present_pipeline: Option<FrameStreamPresentPipeline>,
     decode_scratch: crate::frame_stream::FrameDecodeScratch,
     publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
@@ -3335,6 +3493,15 @@ impl LiveInputHub {
         if gamepad == crate::gamepad::GamepadSelection::Off && frame_client.is_none() {
             return Ok(None);
         }
+        let present_pipeline =
+            if frame_client.is_some() && display_uses_present_pass_chain(&log_args.display) {
+                Some(FrameStreamPresentPipeline::open(
+                    log_args.gpu.clone(),
+                    log_args.display,
+                )?)
+            } else {
+                None
+            };
         let xinput = if gamepad == crate::gamepad::GamepadSelection::Off {
             None
         } else {
@@ -3345,6 +3512,7 @@ impl LiveInputHub {
             layout: log_args.gamepad_layout,
             xinput,
             frame_client,
+            present_pipeline,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
@@ -3516,6 +3684,17 @@ impl LiveInputHub {
             draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
             clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
         };
+        if let Some(pipeline) = self.present_pipeline.as_mut() {
+            match pipeline.process_rgba8(rgba, width, height) {
+                Ok(processed) => {
+                    let _ = client.send_frame(hdr, &processed);
+                }
+                Err(_) => {
+                    self.frame_decode_errors = self.frame_decode_errors.saturating_add(1);
+                }
+            }
+            return;
+        }
         let _ = client.send_frame(hdr, rgba);
     }
 }
@@ -3763,7 +3942,11 @@ where
         return Err(err);
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
-    Ok((report, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
+    Ok((
+        report,
+        snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
+        service_diag,
+    ))
 }
 
 #[cfg(test)]
@@ -3934,7 +4117,11 @@ where
         return Err(err);
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
-    Ok((report, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
+    Ok((
+        report,
+        snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
+        service_diag,
+    ))
 }
 
 fn run_with_single_host<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
@@ -5107,7 +5294,11 @@ where
         }
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
-    Ok((outcome, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
+    Ok((
+        outcome,
+        snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
+        service_diag,
+    ))
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
@@ -5696,7 +5887,7 @@ fn format_run_report_text(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -5714,6 +5905,10 @@ fn format_run_report_text(
                 diag.failed_shader_dump_errors,
                 diag.ssbo_probed_bytes,
                 diag.ssbo_alias_rejects,
+                diag.nvdec_submits,
+                diag.nvdec_errors,
+                diag.vic_submits,
+                diag.vic_errors,
                 diag.exec_errors_overflow
             );
             if diag.shader_watchdog_reports > 0
@@ -5896,7 +6091,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -5909,7 +6104,11 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.shader_watchdog_reports,
         diag.failed_shader_dump_errors,
         diag.ssbo_probed_bytes,
-        diag.ssbo_alias_rejects
+        diag.ssbo_alias_rejects,
+        diag.nvdec_submits,
+        diag.nvdec_errors,
+        diag.vic_submits,
+        diag.vic_errors
     );
     if diag.shader_watchdog_reports > 0
         && let Some(ref last) = diag.last_shader_watchdog
@@ -6021,35 +6220,38 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
             display.resolution_scale
         ));
     }
-    if display.present_filter != viberden_policy::PresentFilterMode::Bilinear {
-        return Err(format!(
-            "`--present-filter {}` is not yet wired to `present_pipeline` in headless CLI execution",
-            display.present_filter
-        ));
-    }
-    if display.present_aa != viberden_session::PresentAaMode::None {
-        return Err(format!(
-            "`--present-aa {}` is not yet wired to `present_pipeline` in headless CLI execution",
-            display.present_aa
-        ));
-    }
-    if args.log.fsr_sharpness_explicit
-        || display.fsr_sharpness_percent != viberden_session::DEFAULT_FSR_SHARPNESS_PERCENT
-    {
-        return Err(String::from(
-            "`--fsr-sharpness` is not yet wired to `present_pipeline` in headless CLI execution",
-        ));
+    let has_frame_stream = args.log.frame_tcp.is_some();
+    if !has_frame_stream {
+        if display.present_filter != viberden_policy::PresentFilterMode::Bilinear {
+            return Err(format!(
+                "`--present-filter {}` is not yet wired to `present_pipeline` in headless CLI execution",
+                display.present_filter
+            ));
+        }
+        if display.present_aa != viberden_session::PresentAaMode::None {
+            return Err(format!(
+                "`--present-aa {}` is not yet wired to `present_pipeline` in headless CLI execution",
+                display.present_aa
+            ));
+        }
+        if args.log.fsr_sharpness_explicit
+            || display.fsr_sharpness_percent != viberden_session::DEFAULT_FSR_SHARPNESS_PERCENT
+        {
+            return Err(String::from(
+                "`--fsr-sharpness` is not yet wired to `present_pipeline` in headless CLI execution",
+            ));
+        }
+        if display.aspect_ratio != viberden_session::AspectRatioMode::Default16x9 {
+            return Err(format!(
+                "`--aspect-ratio {}` is not yet wired to `present_pipeline` in headless CLI execution",
+                display.aspect_ratio
+            ));
+        }
     }
     if display.vsync != viberden_session::VSyncMode::Fifo {
         return Err(format!(
             "`--vsync {}` is not yet wired to `present_pipeline` in headless CLI execution",
             display.vsync
-        ));
-    }
-    if display.aspect_ratio != viberden_session::AspectRatioMode::Default16x9 {
-        return Err(format!(
-            "`--aspect-ratio {}` is not yet wired to `present_pipeline` in headless CLI execution",
-            display.aspect_ratio
         ));
     }
     if args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100 {
@@ -9985,6 +10187,10 @@ mod tests {
             Some(String::from("pass=lower elapsed_ms=250 ir_nodes=9000"));
         gpu_diag.ssbo_probed_bytes = 512;
         gpu_diag.ssbo_alias_rejects = 3;
+        gpu_diag.nvdec_submits = 4;
+        gpu_diag.nvdec_errors = 1;
+        gpu_diag.vic_submits = 5;
+        gpu_diag.vic_errors = 2;
         gpu_diag.record_err(String::from("err_a\"quote\\slash"));
         gpu_diag.record_err(String::from("err_b"));
         gpu_diag.record_err(String::from("err_b"));
@@ -10016,7 +10222,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -10030,7 +10236,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
@@ -16657,6 +16863,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            present_pipeline: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
@@ -16938,6 +17145,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            present_pipeline: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
@@ -17592,6 +17800,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            present_pipeline: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
@@ -17958,6 +18167,7 @@ mod tests {
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
             frame_client: None,
+            present_pipeline: None,
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
@@ -21067,5 +21277,152 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn w27c_frame_stream_present_pass_executor_and_nvdec_vic_telemetry() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        // 1. Pure display_uses_present_pass_chain classification across all 4 triggers.
+        let base_disp = viberden_session::DisplayConfig::default();
+        assert!(!super::display_uses_present_pass_chain(&base_disp));
+        let mut d_near = base_disp;
+        d_near.present_filter = viberden_policy::PresentFilterMode::Nearest;
+        assert!(!super::display_uses_present_pass_chain(&d_near));
+        let mut d_fsr = base_disp;
+        d_fsr.present_filter = viberden_policy::PresentFilterMode::Fsr1;
+        assert!(super::display_uses_present_pass_chain(&d_fsr));
+        let mut d_aa = base_disp;
+        d_aa.present_aa = viberden_session::PresentAaMode::Fxaa;
+        assert!(super::display_uses_present_pass_chain(&d_aa));
+        let mut d_aspect = base_disp;
+        d_aspect.aspect_ratio = viberden_session::AspectRatioMode::Force4x3;
+        assert!(super::display_uses_present_pass_chain(&d_aspect));
+        let mut d_sharp = base_disp;
+        d_sharp.fsr_sharpness_percent = 50;
+        assert!(super::display_uses_present_pass_chain(&d_sharp));
+
+        // 2. validate_headless_run_options unlocks filter/AA/sharpness/aspect ONLY when --frame-tcp is active.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stream_run = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(10).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                frame_tcp: Some(addr),
+                fsr_sharpness_explicit: true,
+                display: viberden_session::DisplayConfig {
+                    present_filter: viberden_policy::PresentFilterMode::Fsr1,
+                    present_aa: viberden_session::PresentAaMode::Fxaa,
+                    fsr_sharpness_percent: 60,
+                    aspect_ratio: viberden_session::AspectRatioMode::Force4x3,
+                    ..viberden_session::DisplayConfig::default()
+                },
+                ..RunLogArgs::default()
+            },
+        };
+        assert!(super::validate_headless_run_options(&stream_run).is_ok());
+        // Even with --frame-tcp, unconsumed --vsync stays fail-closed.
+        stream_run.log.display.vsync = viberden_session::VSyncMode::Immediate;
+        assert!(super::validate_headless_run_options(&stream_run).is_err());
+        stream_run.log.display.vsync = viberden_session::VSyncMode::Fifo;
+
+        // 3. Live Vulkan PresentPassExecutor wired into LiveInputHub::send_present_frame.
+        //    Without --frame-tcp, LiveInputHub::open must NOT spawn PresentPassExecutor.
+        let no_tcp_hub = super::LiveInputHub::open(&RunLogArgs {
+            gamepad: Some(crate::gamepad::GamepadSelection::Auto),
+            display: d_fsr,
+            ..RunLogArgs::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert!(no_tcp_hub.present_pipeline.is_none());
+
+        let accept_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut hdr_buf = [0u8; crate::frame_stream::VRFR_HEADER_SIZE];
+            sock.read_exact(&mut hdr_buf)?;
+            let mut payload = vec![0u8; 16 * 16 * 4];
+            sock.read_exact(&mut payload)?;
+            Ok::<Vec<u8>, std::io::Error>(payload)
+        });
+        let mut hub = super::LiveInputHub::open(&stream_run.log).unwrap().unwrap();
+        let worker_alive = std::sync::Arc::clone(
+            &hub.present_pipeline
+                .as_ref()
+                .expect("present_pipeline active")
+                .worker_alive,
+        );
+        assert!(worker_alive.load(Ordering::Acquire));
+        let white_16x16 = vec![255u8; 16 * 16 * 4];
+        hub.send_present_frame(16, 16, &white_16x16, 1, 10, 1, 1);
+        let received = accept_thread.join().unwrap().unwrap();
+        let diag = hub.frame_stream_diagnostics();
+        assert_eq!(diag.frames_sent, 1);
+        assert_eq!(diag.frame_decode_errors, 0);
+        let center_off = (8 * 16 + 8) * 4;
+        assert!(received[center_off] > 200 && received[center_off + 3] == 255);
+        drop(hub);
+        assert!(!worker_alive.load(Ordering::Acquire));
+
+        // 4. snapshot_gpu_exec_diag_with_nvdrv forwards GPU + NVDEC/VIC counters from NvDrvState.
+        let nvdrv_state = std::sync::Arc::new(std::sync::Mutex::new(
+            viberden_hos::services::nvdrv::NvDrvState::new(),
+        ));
+        let gpu_diag = std::sync::Arc::new(std::sync::Mutex::new(
+            super::CliGpuExecDiagnostics::new(false),
+        ));
+        gpu_diag.lock().unwrap().draws_3d = 7;
+        let snap0 = super::snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &nvdrv_state);
+        assert_eq!(snap0.draws_3d, 7);
+        assert_eq!(
+            (
+                snap0.nvdec_submits,
+                snap0.nvdec_errors,
+                snap0.vic_submits,
+                snap0.vic_errors
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn w27c_replay_resolution_scale_and_gpu_filter() {
+        let replay_tmp = RunTempDir::new("w27c_replay_opts");
+        let base_replay = crate::args::ReplayArgs {
+            input: crate::args::TraceInput::SyntheticClearQuad {
+                frames: std::num::NonZeroU32::new(1).unwrap(),
+                width: std::num::NonZeroU32::new(16).unwrap(),
+                height: std::num::NonZeroU32::new(16).unwrap(),
+            },
+            out_dir: replay_tmp.0.join("out_ok"),
+            frame_limit: None,
+            validation: false,
+            record: None,
+            gpu: None,
+            resolution_scale: viberden_session::ResolutionScale::Native,
+        };
+        let ok_rep = crate::replay::run_replay(&base_replay, Ok(None)).unwrap();
+        assert!(ok_rep.contains("frames: 1"), "rep={ok_rep}");
+        let mut bad_scale = base_replay.clone();
+        bad_scale.out_dir = replay_tmp.0.join("out_scale");
+        bad_scale.resolution_scale = viberden_session::ResolutionScale::Double;
+        assert!(
+            crate::replay::run_replay(&bad_scale, Ok(None))
+                .unwrap_err()
+                .contains("--resolution-scale 2x")
+        );
+        let mut bad_gpu = base_replay;
+        bad_gpu.out_dir = replay_tmp.0.join("out_gpu");
+        bad_gpu.gpu = Some(String::from("NonExistentGpuAdapter9999"));
+        assert!(crate::replay::run_replay(&bad_gpu, Ok(None)).is_err());
     }
 }

@@ -14,6 +14,9 @@ houver). Nunca leia `Vibeden/docs/_archive/`.
   reporte com `arquivo:linha`.
 - Se uma tarefa mecânica ou localizada descobrir novo cruzamento entre threads, novo dono ou novo
   lifetime, **pare**: ela virou tarefa de contrato.
+- **Causa raiz, nunca *quickfix*:** não mascare sintomas nem contorne falhas localmente (nem afrouxe
+  testes/asserções para "ficar verde"); encontre e corrija a causa raiz real no ponto onde nasce. Se
+  a causa raiz exigir mudança de contrato fora do escopo, pare e reporte com `arquivo:linha`.
 - **Guardas inegociáveis no código:**
   - Crates da Camada 1 mantêm `#![forbid(unsafe_code)]`.
   - Todo bloco `unsafe` na Camada 2 leva comentário `// SAFETY:` nomeando a invariante exata.

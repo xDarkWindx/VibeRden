@@ -24,6 +24,13 @@ ambiente alvo estiver disponível. Trate procedimentos como guias dependentes de
 nunca relaxa são as guardas firmes de `PRINCIPLES.md` (zero `if` por jogo, nada falha em silêncio,
 o log diz o que rodou, dados do guest nunca disparam `panic!`/`unwrap()`).
 
+**Causa raiz, nunca remendo (*quickfix*):** ao investigar bugs, falhas de teste, divergências ou
+regressões, identifique e corrija sempre a **causa raiz** no ponto onde o defeito nasce (contrato,
+estado, decodificação, sincronização ou arquitetura). É proibido mascarar sintoma com gambiarra
+local, contorno silencioso, relaxamento de asserção ou *workaround* temporário sem autorização
+explícita; se a causa raiz exigir mudança de contrato ou arquitetura fora do escopo atual, pare,
+documente (`arquivo:linha`) e alinhe o desenho em vez de aplicar remendo.
+
 Aplique isso de forma proporcional à complexidade da tarefa, sem criar burocracia, verbosidade ou
 atraso desnecessários.
 

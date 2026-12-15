@@ -31,7 +31,7 @@ use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
-use crate::maxwell_3d::Maxwell3dDeviceLimits;
+use crate::maxwell_3d::{Maxwell3dDeviceLimits, validate_spirv_subgroup_caps};
 use crate::maxwell_3d_sink::{
     SsboWritebackEntry, StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
     fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span,
@@ -98,6 +98,9 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) work_group_invocations: u32,
     pub(crate) shared_memory_size: u32,
     pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) subgroup_size: u32,
+    pub(crate) subgroup_supported_operations: vk::SubgroupFeatureFlags,
+    pub(crate) subgroup_supported_stages: vk::ShaderStageFlags,
 }
 
 impl Default for ComputeDeviceLimits {
@@ -109,6 +112,13 @@ impl Default for ComputeDeviceLimits {
             work_group_invocations: 128,
             shared_memory_size: 16_384,
             sampler_mirror_clamp_to_edge: false,
+            subgroup_size: 32,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE
+                | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE,
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
         }
     }
 }
@@ -117,6 +127,9 @@ impl ComputeDeviceLimits {
     fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
+        subgroup_size: u32,
+        subgroup_supported_operations: vk::SubgroupFeatureFlags,
+        subgroup_supported_stages: vk::ShaderStageFlags,
     ) -> Self {
         Self {
             work_group_count: limits.max_compute_work_group_count,
@@ -124,6 +137,9 @@ impl ComputeDeviceLimits {
             work_group_invocations: limits.max_compute_work_group_invocations,
             shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_mirror_clamp_to_edge,
+            subgroup_size,
+            subgroup_supported_operations,
+            subgroup_supported_stages,
         }
     }
 }
@@ -598,6 +614,11 @@ fn fetch_compute_textures_2d(
     let mut ranges = Vec::with_capacity(bindings.len());
     let via_header = snapshot.qmd.sampler_index == QmdSamplerIndex::ViaHeaderIndex;
     for tex in bindings {
+        if tex.target != TexTarget::Color2D {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_sampled_texture_target",
+            });
+        }
         let cb_slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
         let handle_word = read_u32_from_cbufs(cbufs, cb_slot, tex.cbuf_byte_offset)?;
         let tic_index = handle_word & 0x000F_FFFF;
@@ -1801,6 +1822,9 @@ impl VkKeplerComputeSink {
                                 ComputeDeviceLimits::from_vk_limits(
                                     &props.limits,
                                     lim.sampler_mirror_clamp_to_edge,
+                                    lim.subgroup_size,
+                                    lim.subgroup_supported_operations,
+                                    lim.subgroup_supported_stages,
                                 ),
                             ))
                         });
@@ -1919,6 +1943,18 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 ));
             }
         };
+        if let Err(e) = validate_spirv_subgroup_caps(
+            &tr.spirv,
+            ShaderStage::Compute,
+            self.compute_limits.subgroup_size,
+            self.compute_limits.subgroup_supported_operations,
+            self.compute_limits.subgroup_supported_stages,
+        ) {
+            self.last_vk_error = Some(e.to_string());
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_subgroup_unsupported",
+            });
+        }
         patch_spirv_compute_local_size(&mut tr.spirv, snapshot.qmd.cta_thread_dim)?;
         validate_compute_shader_resources(
             &tr.resources,
@@ -2745,12 +2781,23 @@ mod tests {
             max_compute_shared_memory_size: 49_152,
             ..vk::PhysicalDeviceLimits::default()
         };
-        let lim = ComputeDeviceLimits::from_vk_limits(&vk_lim, true);
-        assert_eq!(lim.work_group_count, [100, 200, 300]);
-        assert_eq!(lim.work_group_size, [64, 32, 16]);
-        assert_eq!(lim.work_group_invocations, 512);
-        assert_eq!(lim.shared_memory_size, 49_152);
-        assert!(lim.sampler_mirror_clamp_to_edge);
+        let lim = ComputeDeviceLimits::from_vk_limits(
+            &vk_lim,
+            true,
+            64,
+            vk::SubgroupFeatureFlags::BASIC,
+            vk::ShaderStageFlags::COMPUTE,
+        );
+        assert_eq!(
+            (
+                lim.work_group_count,
+                lim.work_group_size,
+                lim.work_group_invocations,
+                lim.shared_memory_size,
+                lim.sampler_mirror_clamp_to_edge
+            ),
+            ([100, 200, 300], [64, 32, 16], 512, 49_152, true)
+        );
 
         // 2) Exact-boundary equality passes; +2 over max fails (kills >= and == mutants).
         assert!(
@@ -2766,7 +2813,10 @@ mod tests {
         assert!(
             validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [66, 1, 1], 0), &lim).is_err()
         );
+    }
 
+    #[test]
+    fn w24a_compute_pool_and_patch_mutant_guards() {
         // 3) patch_spirv_compute_local_size skips non-LocalSize ExecutionMode & other 6-word ops,
         //    and rejects word_count == 0.
         let mut spv_zero_wc = vec![0x0723_0203, 0x0001_0300, 0, 10, 0, 0];
@@ -3565,5 +3615,178 @@ mod tests {
                 op: "kepler_compute_sampled_texture_target"
             }
         );
+    }
+
+    #[test]
+    fn w24_delta1_b2_fetch_compute_textures_rejects_non_2d_shader_targets() {
+        let mut bus = SparseBus::default();
+        let (header_va, sampler_va, tex_va) = (0x1_0000u64, 0x2_0000u64, 0x3_0000u64);
+        bus.map_zero(tex_va, 64);
+        let header_words = make_pitch_rgba8_tic(tex_va, 2, 2, 32);
+        let mut header_bytes = [0u8; 32];
+        for (i, w) in header_words.iter().enumerate() {
+            header_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(header_va, &header_bytes);
+        let mut sampler_words = [0u32; 8];
+        sampler_words[1] = 1 | (1 << 4) | (1 << 6); // Nearest, mip=None
+        let mut sampler_bytes = [0u8; 32];
+        for (i, w) in sampler_words.iter().enumerate() {
+            sampler_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(sampler_va, &sampler_bytes);
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 1,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(sampler_va),
+                limit: 1,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        let limits = ComputeDeviceLimits::default();
+
+        // Shader declaring 3D or Array2D with a 2D TIC must fail closed BEFORE view creation.
+        for bad_target in [TexTarget::Color3D, TexTarget::ColorArray2D] {
+            let tex = Texture2dBinding {
+                binding: 96,
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: bad_target,
+            };
+            assert_eq!(
+                fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap_err(),
+                GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_sampled_texture_target"
+                },
+                "shader target {bad_target:?} must fail closed"
+            );
+        }
+
+        // Control: shader declaring Color2D with a 2D TIC succeeds.
+        let ok_tex = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let (reqs, _) = fetch_compute_textures_2d(&[ok_tex], &cb0, &snap, &limits, &mut bus)
+            .expect("Color2D shader + 2D TIC control must succeed");
+        assert_eq!(reqs.len(), 1);
+    }
+
+    #[test]
+    fn rtx_w24_delta1_subgroup_vote_and_shfl() {
+        // Live RX 9070 XT Wave64 compute dispatch (cta_thread_dim = [64, 1, 1]):
+        // - Warp 0 (lanes 0..31): all P0 = (tid < 48) are true -> VOTE.ALL = true, ballot = 0xFFFF_FFFF,
+        //   SHFL.IDX(tid, idx=5, mask=0x1F) = 5.
+        // - Warp 1 (lanes 32..63): mixed P0 (32..47 true, 48..63 false) -> VOTE.ALL = false,
+        //   ballot = 0x0000_FFFF, SHFL.IDX(tid, idx=5, mask=0x1F) = 37 (32 + 5).
+        // Fails if subgroup_size is hardcoded to 32 on AMD Wave64 hardware!
+        let mut bus = SparseBus::default();
+        let (prog_va, cb_va, ssbo_va) = (0x0010_0000u64, 0x0020_0000u64, 0x0030_0000u64);
+        let pred_pt: u64 = 7u64 << 16;
+        let enc_s2r = |dst: u64, sr: u64| (0xF0C8u64 << 48) | (sr << 20) | pred_pt | dst;
+        let enc_isetp_imm = |pt: u64, pf: u64, src_a: u64, cmp_op: u64, imm19: u64| {
+            (0x3660u64 << 48)
+                | ((cmp_op & 7) << 49)
+                | (7u64 << 39)
+                | ((imm19 & 0x7_FFFF) << 20)
+                | pred_pt
+                | (src_a << 8)
+                | ((pt & 7) << 3)
+                | (pf & 7)
+        };
+        let enc_vote_all = |dst: u64, pb: u64, pa: u64| {
+            (0x50D8u64 << 48) | (pb << 45) | (pa << 39) | pred_pt | dst
+        };
+        let enc_shfl_idx = |dst: u64, src: u64, idx: u64, mask: u64| {
+            (0xEF10u64 << 48)
+                | (7u64 << 48)
+                | (1u64 << 29)
+                | ((mask & 0x1FFF) << 34)
+                | (1u64 << 28)
+                | ((idx & 0x1F) << 20)
+                | pred_pt
+                | (src << 8)
+                | dst
+        };
+        let enc_sel = |dst: u64, a: u64, b: u64, p: u64| {
+            (0x5CA0u64 << 48) | ((p & 7) << 39) | (b << 20) | pred_pt | (a << 8) | dst
+        };
+        let enc_stg_pred = |pred: u64, src: u8, addr: u8, off: i32| {
+            (enc_stg_e_u32(src, addr, off) & !(0xFu64 << 16)) | ((pred & 7) << 16)
+        };
+
+        let code = pack_bundles(&[
+            enc_s2r(0, 33),                // R0 = SR_TID.X (0..63)
+            enc_isetp_imm(0, 7, 0, 1, 48), // P0 = (R0 < 48)
+            enc_vote_all(4, 1, 0),         // P1 = VOTE.ALL(P0), R4 = ballot(P0)
+            enc_shfl_idx(5, 0, 5, 0x1F),   // R5 = SHFL.IDX(R0, 5, 0x1F)
+            enc_mov32i(6, 1),              // R6 = 1
+            enc_mov32i(7, 0),              // R7 = 0
+            enc_sel(8, 6, 7, 1),           // R8 = P1 ? 1 : 0
+            enc_ldc64(2, 0, 0),            // R2..R3 = ssbo_va
+            enc_isetp_imm(2, 7, 0, 2, 0),  // P2 = (R0 == 0)
+            enc_stg_pred(2, 8, 2, 0),      // @P2 SSBO[0] = warp0_all (1)
+            enc_stg_pred(2, 4, 2, 4),      // @P2 SSBO[1] = warp0_ballot (0xFFFF_FFFF)
+            enc_stg_pred(2, 5, 2, 8),      // @P2 SSBO[2] = warp0_shfl (5)
+            enc_isetp_imm(3, 7, 0, 2, 32), // P3 = (R0 == 32)
+            enc_stg_pred(3, 8, 2, 12),     // @P3 SSBO[3] = warp1_all (0)
+            enc_stg_pred(3, 4, 2, 16),     // @P3 SSBO[4] = warp1_ballot (0x0000_FFFF)
+            enc_stg_pred(3, 5, 2, 20),     // @P3 SSBO[5] = warp1_shfl (37)
+            enc_exit(),
+        ]);
+        bus.write_bytes(prog_va, &code);
+        bus.map_zero(ssbo_va, 64);
+        let mut cb_bytes = [0u8; 32];
+        cb_bytes[0..8].copy_from_slice(&ssbo_va.to_le_bytes());
+        bus.write_bytes(cb_va, &cb_bytes);
+
+        let mut qmd = sample_qmd([1, 1, 1], [64, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(cb_va),
+            size: 32,
+            valid: true,
+        };
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_va),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.dispatch(&snap, &mut bus).unwrap();
+        let mut out_bytes = [0u8; 24];
+        bus.read_gpu(GpuVAddr::new(ssbo_va), &mut out_bytes)
+            .unwrap();
+        let words: Vec<u32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            words,
+            vec![1, 0xFFFF_FFFF, 5, 0, 0x0000_FFFF, 37],
+            "warp 0 (0..31) and warp 1 (32..63) VOTE.ALL/ballot/SHFL.IDX must stay isolated"
+        );
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
     }
 }

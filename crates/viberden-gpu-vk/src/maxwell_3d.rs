@@ -319,6 +319,12 @@ pub struct Maxwell3dDeviceLimits {
     pub max_texel_gather_offset: u32,
     /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`, `bit 4 = textureCompressionBC`, `bit 5 = samplerAnisotropy`, `bit 6 = imageCubeArray`, `bit 7 = shaderImageGatherExtended`).
     pub extra_features: u8,
+    /// Physical-device `VkPhysicalDeviceSubgroupProperties::subgroupSize` (`32` on NVIDIA, `64` on AMD RDNA Wave64).
+    pub subgroup_size: u32,
+    /// Physical-device `VkPhysicalDeviceSubgroupProperties::supportedOperations`.
+    pub subgroup_supported_operations: vk::SubgroupFeatureFlags,
+    /// Physical-device `VkPhysicalDeviceSubgroupProperties::supportedStages`.
+    pub subgroup_supported_stages: vk::ShaderStageFlags,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -436,6 +442,19 @@ impl Maxwell3dDeviceLimits {
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
+            subgroup_size: 32,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::from_raw(
+                vk::SubgroupFeatureFlags::BASIC.as_raw()
+                    | vk::SubgroupFeatureFlags::VOTE.as_raw()
+                    | vk::SubgroupFeatureFlags::BALLOT.as_raw()
+                    | vk::SubgroupFeatureFlags::SHUFFLE.as_raw()
+                    | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE.as_raw(),
+            ),
+            subgroup_supported_stages: vk::ShaderStageFlags::from_raw(
+                vk::ShaderStageFlags::VERTEX.as_raw()
+                    | vk::ShaderStageFlags::FRAGMENT.as_raw()
+                    | vk::ShaderStageFlags::COMPUTE.as_raw(),
+            ),
         }
     }
 
@@ -474,14 +493,21 @@ impl Maxwell3dDeviceLimits {
             supports_geometry_shader: self.geometry_shader,
             supports_multi_viewport: self.multi_viewport,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
-            subgroup_size: 32,
+            subgroup_size: self.subgroup_size,
         }
     }
 
     pub(crate) fn from_context(context: &VkHeadlessContext) -> Res<Self> {
         let (h, _) = dev_handles(context)?;
-        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
-        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.1+ handles and `props2`
+        // points to valid stack-allocated `subgroup_props` for the duration of the call.
+        unsafe {
+            h.instance
+                .get_physical_device_properties2(h.physical_device, &mut props2);
+        }
+        let props = props2.properties;
         let mut extra = 0u8;
         if context.fill_mode_non_solid_enabled() {
             extra |= Self::FEAT_FILL_MODE_NON_SOLID;
@@ -533,6 +559,9 @@ impl Maxwell3dDeviceLimits {
         out.shader_clip_distance = context.shader_clip_distance_enabled();
         out.geometry_shader = context.geometry_shader_enabled();
         out.multi_viewport = context.multi_viewport_enabled();
+        out.subgroup_size = subgroup_props.subgroup_size;
+        out.subgroup_supported_operations = subgroup_props.supported_operations;
+        out.subgroup_supported_stages = subgroup_props.supported_stages;
         Ok(out)
     }
 
@@ -2152,6 +2181,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
+    validate_graphics_subgroup_caps(&vs_res.spirv, &fs_res.spirv, inputs.device_limits)?;
 
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
     validate_no_graphics_storage_images(
@@ -2897,6 +2927,105 @@ fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemo
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .buffer(buffer)
         .size(size)
+}
+
+/// Validates that every SPIR-V `GroupNonUniform*` subgroup capability declared in `spirv` is
+/// supported by the physical device's `VkPhysicalDeviceSubgroupProperties` for `stage`.
+pub(crate) fn validate_spirv_subgroup_caps(
+    spirv: &[u32],
+    stage: ShaderStage,
+    subgroup_size: u32,
+    supported_ops: vk::SubgroupFeatureFlags,
+    supported_stages: vk::ShaderStageFlags,
+) -> Res<()> {
+    const OP_CAPABILITY: u32 = 17;
+    const CAP_GROUP_NON_UNIFORM: u32 = 61;
+    const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+    const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+    const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+    const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+    const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
+    const CAP_GROUP_NON_UNIFORM_CLUSTERED: u32 = 67;
+    const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+
+    let mut required_ops = vk::SubgroupFeatureFlags::empty();
+    let mut pos = 5usize;
+    while pos < spirv.len() {
+        let header = spirv.get(pos).copied().unwrap_or(0);
+        let wc = usize::try_from(header >> 16).unwrap_or(0);
+        if wc == 0 {
+            break;
+        }
+        if (header & 0xFFFF) == OP_CAPABILITY
+            && wc >= 2
+            && let Some(&cap) = spirv.get(pos.saturating_add(1))
+        {
+            match cap {
+                CAP_GROUP_NON_UNIFORM => required_ops |= vk::SubgroupFeatureFlags::BASIC,
+                CAP_GROUP_NON_UNIFORM_VOTE => required_ops |= vk::SubgroupFeatureFlags::VOTE,
+                CAP_GROUP_NON_UNIFORM_ARITHMETIC => {
+                    required_ops |= vk::SubgroupFeatureFlags::ARITHMETIC;
+                }
+                CAP_GROUP_NON_UNIFORM_BALLOT => required_ops |= vk::SubgroupFeatureFlags::BALLOT,
+                CAP_GROUP_NON_UNIFORM_SHUFFLE => required_ops |= vk::SubgroupFeatureFlags::SHUFFLE,
+                CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE => {
+                    required_ops |= vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE;
+                }
+                CAP_GROUP_NON_UNIFORM_CLUSTERED => {
+                    required_ops |= vk::SubgroupFeatureFlags::CLUSTERED;
+                }
+                CAP_GROUP_NON_UNIFORM_QUAD => required_ops |= vk::SubgroupFeatureFlags::QUAD,
+                _ => {}
+            }
+        }
+        pos = pos.saturating_add(wc);
+    }
+    if required_ops.is_empty() {
+        return Ok(());
+    }
+    if subgroup_size < 32 || !subgroup_size.is_power_of_two() {
+        return Err(E::MissingBaselineFeature(
+            "VkPhysicalDeviceSubgroupProperties::subgroupSize must be a power of two >= 32",
+        ));
+    }
+    let stage_flag = match stage {
+        ShaderStage::Vertex => vk::ShaderStageFlags::VERTEX,
+        ShaderStage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        ShaderStage::Compute => vk::ShaderStageFlags::COMPUTE,
+        _ => vk::ShaderStageFlags::empty(),
+    };
+    if stage_flag.is_empty() || !supported_stages.contains(stage_flag) {
+        return Err(E::MissingBaselineFeature(
+            "VkPhysicalDeviceSubgroupProperties::supportedStages lacks active shader stage",
+        ));
+    }
+    if !supported_ops.contains(required_ops) {
+        return Err(E::MissingBaselineFeature(
+            "VkPhysicalDeviceSubgroupProperties::supportedOperations lacks required subgroup ops",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_graphics_subgroup_caps(
+    vs_spirv: &[u32],
+    fs_spirv: &[u32],
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<()> {
+    validate_spirv_subgroup_caps(
+        vs_spirv,
+        ShaderStage::Vertex,
+        limits.subgroup_size,
+        limits.subgroup_supported_operations,
+        limits.subgroup_supported_stages,
+    )?;
+    validate_spirv_subgroup_caps(
+        fs_spirv,
+        ShaderStage::Fragment,
+        limits.subgroup_size,
+        limits.subgroup_supported_operations,
+        limits.subgroup_supported_stages,
+    )
 }
 
 fn validate_no_graphics_storage_images(
@@ -6260,6 +6389,15 @@ mod tests {
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
+            subgroup_size: 32,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE
+                | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE,
+            subgroup_supported_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE,
         }
     }
 
@@ -13503,5 +13641,111 @@ mod tests {
             "expected UnsupportedFeature fail-closed for ClipDistance, got {clip_err:?}"
         );
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w24_delta1_b1_subgroup_caps_propagation_and_validation() {
+        use super::validate_spirv_subgroup_caps;
+
+        // 1. Real subgroup_size propagates into ShaderDeviceCaps (Wave64 vs Wave32).
+        let mut lim = test_device_limits();
+        assert_eq!(lim.to_shader_device_caps().subgroup_size, 32);
+        lim.subgroup_size = 64;
+        assert_eq!(lim.to_shader_device_caps().subgroup_size, 64);
+
+        let all_ops = vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::VOTE
+            | vk::SubgroupFeatureFlags::ARITHMETIC
+            | vk::SubgroupFeatureFlags::BALLOT
+            | vk::SubgroupFeatureFlags::SHUFFLE
+            | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+            | vk::SubgroupFeatureFlags::CLUSTERED
+            | vk::SubgroupFeatureFlags::QUAD;
+        let all_stages = vk::ShaderStageFlags::VERTEX
+            | vk::ShaderStageFlags::FRAGMENT
+            | vk::ShaderStageFlags::COMPUTE;
+        let make_cap_spv = |caps: &[u32]| -> Vec<u32> {
+            let mut words = vec![0x0723_0203, 0x0001_0300, 0, 1, 0];
+            for &cap in caps {
+                words.push((2u32 << 16) | 0x0011_u32);
+                words.push(cap);
+            }
+            words
+        };
+
+        // 2. Shader without subgroup capabilities passes even with empty ops/stages/size 16.
+        let no_sg = make_cap_spv(&[1]); // Shader capability only
+        assert!(
+            validate_spirv_subgroup_caps(
+                &no_sg,
+                ShaderStage::Compute,
+                16,
+                vk::SubgroupFeatureFlags::empty(),
+                vk::ShaderStageFlags::empty(),
+            )
+            .is_ok()
+        );
+
+        // 3. Invalid subgroup_size (< 32 or non-power-of-two) fails closed.
+        let sg_basic = make_cap_spv(&[61]);
+        assert!(
+            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 16, all_ops, all_stages)
+                .is_err()
+        );
+        assert!(
+            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 48, all_ops, all_stages)
+                .is_err()
+        );
+        assert!(
+            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 64, all_ops, all_stages)
+                .is_ok()
+        );
+
+        // 4. Missing stage flag fails closed for Vertex, Fragment, Compute, and unsupported stage.
+        for (stage, flag) in [
+            (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX),
+            (ShaderStage::Fragment, vk::ShaderStageFlags::FRAGMENT),
+            (ShaderStage::Compute, vk::ShaderStageFlags::COMPUTE),
+        ] {
+            assert!(
+                validate_spirv_subgroup_caps(&sg_basic, stage, 32, all_ops, all_stages & !flag)
+                    .is_err()
+            );
+            assert!(validate_spirv_subgroup_caps(&sg_basic, stage, 32, all_ops, flag).is_ok());
+        }
+        assert!(
+            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Geometry, 32, all_ops, all_stages)
+                .is_err()
+        );
+
+        // 5. Missing any required subgroup operation flag fails closed individually.
+        for (cap, flag) in [
+            (61u32, vk::SubgroupFeatureFlags::BASIC),
+            (62, vk::SubgroupFeatureFlags::VOTE),
+            (63, vk::SubgroupFeatureFlags::ARITHMETIC),
+            (64, vk::SubgroupFeatureFlags::BALLOT),
+            (65, vk::SubgroupFeatureFlags::SHUFFLE),
+            (66, vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE),
+            (67, vk::SubgroupFeatureFlags::CLUSTERED),
+            (68, vk::SubgroupFeatureFlags::QUAD),
+        ] {
+            let spv = make_cap_spv(&[cap]);
+            assert!(
+                validate_spirv_subgroup_caps(
+                    &spv,
+                    ShaderStage::Compute,
+                    64,
+                    all_ops & !flag,
+                    all_stages,
+                )
+                .is_err(),
+                "cap {cap} must fail without {flag:?}"
+            );
+            assert!(
+                validate_spirv_subgroup_caps(&spv, ShaderStage::Compute, 64, flag, all_stages)
+                    .is_ok(),
+                "cap {cap} must pass with {flag:?}"
+            );
+        }
     }
 }

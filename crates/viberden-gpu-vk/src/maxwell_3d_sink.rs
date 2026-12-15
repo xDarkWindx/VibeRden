@@ -127,7 +127,7 @@ pub struct DecodedTexture2d {
     pub mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pub normalized_coords: bool,
     pub guest_range: Option<viberden_gpu_core::GpuVAddrRange>,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
     pub sampler: Maxwell3dSamplerConfig,
 }
 
@@ -1192,14 +1192,14 @@ pub(crate) struct TicDecodedData {
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pub(crate) guest_footprint: u64,
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) pixels: Arc<[u8]>,
 }
 
 fn read_tic_pitch_data(
     tic: &TicDescriptor,
     row_bytes: u32,
     blocks_y: u32,
-    bus: &mut dyn GpuMemoryBus,
+    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<Vec<u8>, GpuExecError> {
     if tic.pitch_bytes < row_bytes {
         return Err(GpuExecError::InvalidSurface(
@@ -1233,7 +1233,7 @@ fn read_tic_pitch_data(
         let dst_row = linear
             .get_mut(dst_start..dst_end)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        bus.read_gpu(GpuVAddr::new(src_off), dst_row)?;
+        read_gpu(GpuVAddr::new(src_off), dst_row)?;
     }
     Ok(linear)
 }
@@ -1255,7 +1255,7 @@ fn read_tic_block_linear_chain(
     min_mip: u32,
     max_mip: u32,
     total_mips: u32,
-    bus: &mut dyn GpuMemoryBus,
+    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<BlockLinearChainDecoded, GpuExecError> {
     let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
         tic.width,
@@ -1323,7 +1323,7 @@ fn read_tic_block_linear_chain(
                         gpu_va: tic.address,
                         len: ByteLen::new(mip.footprint),
                     })?;
-            bus.read_gpu(GpuVAddr::new(src_va), &mut tiled)?;
+            read_gpu(GpuVAddr::new(src_va), &mut tiled)?;
             for z in 0..mip.depth {
                 let rect = BlockLinearSubrect {
                     surface: BlockLinearSurfaceDesc {
@@ -1437,6 +1437,13 @@ pub(crate) fn read_tic_texture_data(
     tic: &TicDescriptor,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<TicDecodedData, GpuExecError> {
+    read_tic_texture_data_with_reader(tic, &mut |va, dst| bus.read_gpu(va, dst))
+}
+
+fn read_tic_texture_data_with_reader(
+    tic: &TicDescriptor,
+    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
         map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).map_err(|_| {
             GpuExecError::UnsupportedOp {
@@ -1527,7 +1534,7 @@ pub(crate) fn read_tic_texture_data(
             let row_bytes = bx
                 .checked_mul(fmt_info.bytes_per_block)
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-            let data = read_tic_pitch_data(tic, row_bytes, by, bus)?;
+            let data = read_tic_pitch_data(tic, row_bytes, by, read_gpu)?;
             let pitch_foot = u64::from(tic.pitch_bytes)
                 .checked_mul(u64::from(by))
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
@@ -1553,7 +1560,7 @@ pub(crate) fn read_tic_texture_data(
             min_mip,
             max_mip,
             total_mips,
-            bus,
+            read_gpu,
         )?,
         _ => {
             return Err(GpuExecError::UnsupportedOp {
@@ -1586,8 +1593,107 @@ pub(crate) fn read_tic_texture_data(
         swizzle,
         mip_regions,
         guest_footprint,
-        pixels,
+        pixels: Arc::from(pixels),
     })
+}
+
+fn read_from_snapshot(
+    base: u64,
+    snapshot: &[u8],
+    gpu_va: GpuVAddr,
+    dst: &mut [u8],
+) -> Result<(), GpuExecError> {
+    let len_u64 = u64::try_from(dst.len()).unwrap_or(u64::MAX);
+    let rel = gpu_va
+        .get()
+        .checked_sub(base)
+        .and_then(|o| usize::try_from(o).ok())
+        .ok_or(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(len_u64),
+        })?;
+    let end = rel
+        .checked_add(dst.len())
+        .ok_or(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(len_u64),
+        })?;
+    let slice = snapshot.get(rel..end).ok_or(GpuExecError::UnmappedGpuVa {
+        gpu_va,
+        len: ByteLen::new(len_u64),
+    })?;
+    dst.copy_from_slice(slice);
+    Ok(())
+}
+
+fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
+    let fmt_info = tic.format.format_info()?;
+    let target = map_tic_texture_type(tic.texture_type).ok()?;
+    let (depth, array_layers) = match target {
+        TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
+        TexTarget::ColorArray1D | TexTarget::ColorArray2D => (1, tic.depth.max(1)),
+        TexTarget::Color3D => (tic.depth.max(1), 1),
+        TexTarget::ColorCube => (1, 6),
+        TexTarget::ColorArrayCube => (1, tic.depth.max(1).saturating_mul(6)),
+    };
+    let is_1d = matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D);
+    let is_3d = target == TexTarget::Color3D;
+    let (min_mip, max_mip, total_mips) = if tic.texture_type == TextureType::Texture2DNoMipmap {
+        (0u32, 0u32, 1u32)
+    } else {
+        if tic.res_min_mip_level > tic.max_mip_level {
+            return None;
+        }
+        let min_m = u32::from(tic.res_min_mip_level);
+        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
+            u32::from(tic.res_max_mip_level.min(tic.max_mip_level))
+        } else {
+            u32::from(tic.max_mip_level)
+        };
+        let total = u32::from(tic.max_mip_level).saturating_add(1);
+        (min_m, max_m, total)
+    };
+    let view_h = if is_1d {
+        1
+    } else {
+        (tic.height >> min_mip).max(1)
+    };
+    match tic.header_version {
+        TicHeaderVersion::Pitch => {
+            let by = ceil_div_u32(view_h, u32::from(fmt_info.block_h));
+            u64::from(tic.pitch_bytes).checked_mul(u64::from(by))
+        }
+        TicHeaderVersion::BlockLinear => {
+            let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
+                tic.width,
+                tic.height,
+                depth,
+                u32::from(fmt_info.block_w),
+                u32::from(fmt_info.block_h),
+                fmt_info.bytes_per_block,
+                tic.block_size_log2[1],
+                tic.block_size_log2[2],
+                is_1d,
+                is_3d,
+                total_mips,
+            )
+            .ok()?;
+            let mut max_end = 0u64;
+            for m in min_mip..=max_mip {
+                let mip = *mip_offsets.get(usize::try_from(m).ok()?)?;
+                for layer in 0..array_layers {
+                    let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
+                    let rel_end = abs_layer
+                        .checked_mul(layer_stride)?
+                        .checked_add(mip.offset)?
+                        .checked_add(mip.footprint)?;
+                    max_end = max_end.max(rel_end);
+                }
+            }
+            Some(max_end)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1617,18 +1723,60 @@ const fn is_cacheable_texture_footprint(len: usize) -> bool {
 }
 
 impl TextureDecodeCache {
-    fn hash_guest_bytes(
+    fn read_and_hash_guest_bytes(
         address: GpuVAddr,
         footprint: u64,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Option<u64> {
+    ) -> Option<(Vec<u8>, u64)> {
         let len = usize::try_from(footprint).ok()?;
         if !is_cacheable_texture_footprint(len) {
             return None;
         }
         let mut raw = vec![0u8; len];
         bus.read_gpu(address, &mut raw).ok()?;
-        Some(crate::maxwell_3d::fnv1a_64(&raw))
+        let hash = crate::maxwell_3d::fnv1a_64(&raw);
+        Some((raw, hash))
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: TextureDecodeCacheKey,
+        seq: u64,
+        footprint: u64,
+        content_hash: u64,
+        decoded: TicDecodedData,
+    ) {
+        let entry_bytes = decoded.pixels.len();
+        if entry_bytes > MAX_TEXTURE_DECODE_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.decoded.pixels.len());
+        }
+        while (self.entries.len() >= MAX_TEXTURE_DECODE_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > MAX_TEXTURE_DECODE_CACHE_BYTES)
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+        {
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.decoded.pixels.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(
+            key,
+            TextureDecodeCacheEntry {
+                last_used: seq,
+                footprint,
+                content_hash,
+                decoded,
+            },
+        );
     }
 
     fn get_or_decode(
@@ -1643,48 +1791,32 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        if let Some(entry) = self.entries.get_mut(&key)
-            && Self::hash_guest_bytes(tic.address, entry.footprint, bus) == Some(entry.content_hash)
+        // Read and hash the raw guest texture bytes ONCE before decoding so:
+        // 1) Cache hits avoid re-decoding and return an O(1) `Arc<[u8]>` clone (`#310 [D]`, `#312 [D3]/[D4]`);
+        // 2) Cache misses decode from the exact same buffer that was hashed, eliminating both
+        //    redundant guest RAM reads and stale-pixel TOCTOU races (`#316 [D3]`).
+        if let Some(footprint) = compute_tic_cache_footprint(tic)
+            && let Some((raw_guest, content_hash)) =
+                Self::read_and_hash_guest_bytes(tic.address, footprint, bus)
         {
-            entry.last_used = seq;
-            self.hits = self.hits.saturating_add(1);
-            return Ok(entry.decoded.clone());
+            if let Some(entry) = self.entries.get_mut(&key)
+                && entry.footprint == footprint
+                && entry.content_hash == content_hash
+            {
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                return Ok(entry.decoded.clone());
+            }
+            let base = tic.address.get();
+            let decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
+                read_from_snapshot(base, &raw_guest, va, dst)
+            })?;
+            self.misses = self.misses.saturating_add(1);
+            self.insert_entry(key, seq, footprint, content_hash, decoded.clone());
+            return Ok(decoded);
         }
         let decoded = read_tic_texture_data(tic, bus)?;
         self.misses = self.misses.saturating_add(1);
-        let entry_bytes = decoded.pixels.len();
-        if entry_bytes <= MAX_TEXTURE_DECODE_CACHE_BYTES
-            && let Some(content_hash) =
-                Self::hash_guest_bytes(tic.address, decoded.guest_footprint, bus)
-        {
-            if let Some(prev) = self.entries.remove(&key) {
-                self.total_bytes = self.total_bytes.saturating_sub(prev.decoded.pixels.len());
-            }
-            while (self.entries.len() >= MAX_TEXTURE_DECODE_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(entry_bytes) > MAX_TEXTURE_DECODE_CACHE_BYTES)
-                && let Some(evict_key) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| *k)
-            {
-                if let Some(removed) = self.entries.remove(&evict_key) {
-                    self.total_bytes = self
-                        .total_bytes
-                        .saturating_sub(removed.decoded.pixels.len());
-                }
-            }
-            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-            self.entries.insert(
-                key,
-                TextureDecodeCacheEntry {
-                    last_used: seq,
-                    footprint: decoded.guest_footprint,
-                    content_hash,
-                    decoded: decoded.clone(),
-                },
-            );
-        }
         Ok(decoded)
     }
 }
@@ -4779,7 +4911,7 @@ fn fetch_stage_graphics_storage_images(
             width: decoded.width,
             height: decoded.height,
             writable: img.writable,
-            pixels: decoded.pixels,
+            pixels: decoded.pixels.to_vec(),
         });
     }
     Ok(())
@@ -6445,7 +6577,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].slot, 0);
-        assert_eq!(decoded[0].pixels, px);
+        assert_eq!(&*decoded[0].pixels, px.as_slice());
         assert_eq!(
             decoded[0].sampler,
             Maxwell3dSamplerConfig {
@@ -6459,7 +6591,7 @@ mod tests {
             }
         );
         assert_eq!(decoded[1].slot, 1);
-        assert_eq!(decoded[1].pixels, px);
+        assert_eq!(&*decoded[1].pixels, px.as_slice());
         assert_eq!(
             decoded[1].sampler,
             Maxwell3dSamplerConfig {
@@ -17344,6 +17476,25 @@ mod tests {
     fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
         use super::{MAX_ASTC_DECODED_SURFACE_BYTES, TextureDecodeCache, check_astc_decoded_limit};
         use viberden_hw_spec::maxwell::TicDescriptor;
+        struct CountingBus<'a> {
+            inner: &'a mut SparseBus,
+            reads: u64,
+        }
+        impl GpuMemoryBus for CountingBus<'_> {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.reads = self.reads.saturating_add(1);
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+        }
 
         // 4K RGBA8 = 4096 * 4096 * 4 = 64 MiB fits within 128 MiB ASTC decode budget (#292 [D1]).
         assert_eq!(MAX_ASTC_DECODED_SURFACE_BYTES, 128 * 1024 * 1024);
@@ -17368,25 +17519,37 @@ mod tests {
         let tic = TicDescriptor::decode(header_words).unwrap();
 
         let mut cache = TextureDecodeCache::default();
-        let first = cache.get_or_decode(&tic, header_words, &mut bus).unwrap();
+        // Wrap SparseBus to count read_gpu calls: miss, hit, and invalidation MUST each issue
+        // exactly 1 guest RAM read (zero redundant read, zero TOCTOU stale-pixel race).
+        let mut cbus = CountingBus {
+            inner: &mut bus,
+            reads: 0,
+        };
+        let first = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        assert_eq!(cbus.reads, 1);
         assert_eq!(cache.misses, 1);
         assert_eq!(cache.hits, 0);
         assert_eq!(&first.pixels[0..4], &[10, 20, 30, 255]);
 
-        let second = cache.get_or_decode(&tic, header_words, &mut bus).unwrap();
+        let second = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        assert_eq!(cbus.reads, 2);
         assert_eq!(cache.misses, 1);
         assert_eq!(cache.hits, 1);
+        assert!(std::sync::Arc::ptr_eq(&second.pixels, &first.pixels));
         assert_eq!(second.pixels, first.pixels);
 
-        // Mutate guest RAM at tex_va -> cache MUST detect content_hash change (zero stale data!).
-        raw_pixels[0..4].copy_from_slice(&[200, 150, 100, 255]);
-        bus.write_bytes(tex_va, &raw_pixels);
-        let third = cache.get_or_decode(&tic, header_words, &mut bus).unwrap();
+        // Mutate 1 single byte in guest RAM -> cache MUST detect content_hash change on the
+        // single read and decode fresh pixels (zero stale data, zero second read!).
+        raw_pixels[0] = 200;
+        cbus.inner.write_bytes(tex_va, &raw_pixels);
+        let third = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        assert_eq!(cbus.reads, 3);
         assert_eq!(cache.misses, 2);
         assert_eq!(cache.hits, 1);
-        assert_eq!(&third.pixels[0..4], &[200, 150, 100, 255]);
+        assert!(!std::sync::Arc::ptr_eq(&third.pixels, &first.pixels));
+        assert_eq!(&third.pixels[0..4], &[200, 20, 30, 255]);
 
-        // Constant + footprint/hash_guest_bytes boundary + entry/byte-budget eviction guards.
+        // Constant + footprint/read_and_hash_guest_bytes boundary + entry/byte-budget eviction guards.
         assert_eq!(super::MAX_TEXTURE_DECODE_CACHE_BYTES, 128 * 1024 * 1024);
         assert!(!super::is_cacheable_texture_footprint(0));
         assert!(super::is_cacheable_texture_footprint(
@@ -17404,16 +17567,26 @@ mod tests {
             crate::Maxwell3dSampleCount::S4
         ));
         assert_eq!(
-            TextureDecodeCache::hash_guest_bytes(GpuVAddr::new(tex_va), 0, &mut bus),
+            TextureDecodeCache::read_and_hash_guest_bytes(GpuVAddr::new(tex_va), 0, &mut bus),
             None
         );
         assert_eq!(
-            TextureDecodeCache::hash_guest_bytes(
+            TextureDecodeCache::read_and_hash_guest_bytes(
                 GpuVAddr::new(tex_va),
                 (super::MAX_TEXTURE_DECODE_CACHE_BYTES as u64) + 1,
                 &mut bus
             ),
             None
+        );
+        // Snapshot reader OOB bounds fail closed.
+        let mut oob_dst = [0u8; 4];
+        assert!(
+            super::read_from_snapshot(0x1000, &[0u8; 8], GpuVAddr::new(0x0FF8), &mut oob_dst)
+                .is_err()
+        );
+        assert!(
+            super::read_from_snapshot(0x1000, &[0u8; 8], GpuVAddr::new(0x1006), &mut oob_dst)
+                .is_err()
         );
         // Byte-budget eviction: pre-bias total_bytes to exact cap so inserting a 32-byte entry
         // evicts the existing entry (kills `>` vs `<`/`==`/`>=` and `||` vs `&&` mutants).
@@ -18215,7 +18388,7 @@ mod tests {
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             sampler: Maxwell3dSamplerConfig::default(),
             mip_regions: Vec::new(),
-            pixels: Vec::new(),
+            pixels: std::sync::Arc::from([]),
             guest_range: None,
             normalized_coords,
         };

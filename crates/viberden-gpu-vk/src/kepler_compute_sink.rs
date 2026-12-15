@@ -605,7 +605,7 @@ fn fetch_compute_storage_images(
             width: decoded.width,
             height: decoded.height,
             writable: img.writable,
-            pixels: decoded.pixels,
+            pixels: decoded.pixels.to_vec(),
         });
     }
     Ok((reqs, writebacks, ranges))
@@ -689,7 +689,7 @@ fn fetch_compute_textures_2d(
             width: decoded.width,
             height: decoded.height,
             swizzle: decoded.swizzle,
-            pixels: decoded.pixels,
+            pixels: decoded.pixels.to_vec(),
             sampler,
         });
     }
@@ -3527,7 +3527,7 @@ mod tests {
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             mip_regions: Vec::new(),
             guest_footprint: 16,
-            pixels: vec![0u8; 16],
+            pixels: Arc::from(vec![0u8; 16]),
         };
         let base_decoded = make_decoded();
         assert!(validate_compute_tic_view(&base_tic, &base_decoded).is_ok());

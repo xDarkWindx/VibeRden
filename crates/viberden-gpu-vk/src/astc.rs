@@ -819,9 +819,9 @@ fn infill_weights(
                 let w10 = ft.saturating_sub(w11);
                 let w01 = fs.saturating_sub(w11);
                 let w00 = 16u32
+                    .saturating_add(w11)
                     .saturating_sub(fs)
-                    .saturating_sub(ft)
-                    .saturating_add(w11);
+                    .saturating_sub(ft);
                 let v0 = js.saturating_add(jt.saturating_mul(gw_u));
                 let sample = |idx: usize| -> u32 {
                     src_plane
@@ -2018,5 +2018,24 @@ mod tests {
         assert_eq!(out[0], [129, 129, 129, 128]);
         decode_astc_2d_block(&blk_srgb, 4, 4, false, &mut out);
         assert_eq!(out[0], [128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn astc_b1_292_infill_w00_no_early_clamp_4x4_3x3_grid() {
+        // #292 [B1]: 4x4 linear ASTC block with 3x3 weight grid where fs + ft > 16 at (1, 1);
+        // adding w11 before subtracting fs and ft prevents early saturation to 0 (138, not 127).
+        let block: [u8; 16] = [
+            0xBF, 0x03, 0x90, 0x45, 0x3C, 0x14, 0x08, 0xA3, 0x78, 0x2C, 0x9C, 0x01, 0x6F, 0x31,
+            0xA2, 0xA7,
+        ];
+        let mut out = [[0u8; 4]; 144];
+        decode_astc_2d_block(&block, 4, 4, false, &mut out);
+        let red: Vec<u8> = out[..16].iter().map(|px| px[0]).collect();
+        assert_eq!(
+            red,
+            vec![
+                174, 138, 117, 107, 101, 138, 125, 70, 107, 135, 120, 57, 184, 135, 96, 65
+            ]
+        );
     }
 }

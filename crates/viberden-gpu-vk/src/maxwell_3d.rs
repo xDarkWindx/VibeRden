@@ -2127,6 +2127,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
 
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
+    validate_no_graphics_storage_images(
+        &vs_res.resources.storage_images,
+        &fs_res.resources.storage_images,
+    )?;
 
     let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
     let ssbo_bindings = merge_ssbo_bindings(&vs_res.resources.ssbos, &fs_res.resources.ssbos)?;
@@ -2866,6 +2870,19 @@ fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemo
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .buffer(buffer)
         .size(size)
+}
+
+fn validate_no_graphics_storage_images(
+    vs_storage_images: &[viberden_shader::ir::StorageImageBinding],
+    fs_storage_images: &[viberden_shader::ir::StorageImageBinding],
+) -> Res<()> {
+    if !vs_storage_images.is_empty() || !fs_storage_images.is_empty() {
+        return Err(E::Shader(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "graphics storage images (SULD/SUST/SUATOM) are not yet wired to Maxwell 3D descriptor set 0",
+        }));
+    }
+    Ok(())
 }
 
 fn validate_ssbo_feature_gates(
@@ -13274,5 +13291,73 @@ mod tests {
                 Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
             );
         }
+    }
+
+    #[test]
+    fn w23_b5_validate_no_graphics_storage_images_rejects_vs_and_fs() {
+        use super::validate_no_graphics_storage_images;
+        use viberden_shader::ir::{
+            StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
+        };
+
+        let sample = StorageImageBinding {
+            binding: 1248,
+            handle: StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::R32ui,
+            writable: true,
+            readable: false,
+        };
+        assert!(validate_no_graphics_storage_images(&[], &[]).is_ok());
+        assert!(validate_no_graphics_storage_images(&[sample], &[]).is_err());
+        assert!(validate_no_graphics_storage_images(&[], &[sample]).is_err());
+    }
+
+    #[test]
+    fn rtx_w23_b5_sust_d_fails_closed_without_vl_errors() {
+        // #292 [B5]: A fragment shader using typed bound SUST.D (R32ui, 2D) translates cleanly
+        // under default DeviceCaps, and MUST fail closed in Maxwell3dVkSession BEFORE
+        // vkCreateGraphicsPipelines with 0 Vulkan Validation Layer errors.
+        let mut session = w22c_open_2x2_rgba_session();
+        let vs = vs_passthrough_pos();
+        let sust_d = (0xEB20u64 << 48)
+            | (1u64 << 52)
+            | (1u64 << 51)
+            | (3u64 << 33)
+            | (4u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_sust = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_mov32i(4, 0), enc_mov32i(5, 0), sust_d, enc_exit()],
+        );
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_sust,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let err = session.draw_arrays(&desc, 3, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
+            ),
+            "expected UnsupportedFeature fail-closed for SUST.D, got {err:?}"
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

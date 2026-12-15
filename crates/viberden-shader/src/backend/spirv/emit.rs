@@ -795,7 +795,10 @@ impl<'a> SpirvBuilder<'a> {
     }
 
     pub(super) fn is_tex_unnormalized(&self, rank: u32) -> bool {
-        rank < 128 && ((self.config.unnormalized_tex_mask >> rank) & 1) != 0
+        self.config
+            .unnormalized_tex_mask
+            .checked_shr(rank)
+            .is_some_and(|v| (v & 1) != 0)
     }
 
     pub(super) fn declare_cbuf(

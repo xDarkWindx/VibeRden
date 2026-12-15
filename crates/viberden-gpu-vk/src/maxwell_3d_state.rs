@@ -1153,14 +1153,7 @@ pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
     cmd_tex_to_shader_read_range(dev, cb, image, COLOR_RANGE);
 }
 
-pub(crate) fn cmd_image_barrier_range(
-    dev: &ash::Device,
-    cb: vk::CommandBuffer,
-    image: vk::Image,
-    range: vk::ImageSubresourceRange,
-    old_layout: Lay,
-    new_layout: Lay,
-) {
+pub(crate) fn image_barrier_range_sync(old_layout: Lay, new_layout: Lay) -> (Stg, Acc, Stg, Acc) {
     let (src_stage, src_access) = match old_layout {
         Lay::UNDEFINED => (Stg::TOP_OF_PIPE, Acc::empty()),
         Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
@@ -1174,6 +1167,19 @@ pub(crate) fn cmd_image_barrier_range(
         ),
         _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
     };
+    (src_stage, src_access, dst_stage, dst_access)
+}
+
+pub(crate) fn cmd_image_barrier_range(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    old_layout: Lay,
+    new_layout: Lay,
+) {
+    let (src_stage, src_access, dst_stage, dst_access) =
+        image_barrier_range_sync(old_layout, new_layout);
     let bar = [vk::ImageMemoryBarrier::default()
         .src_access_mask(src_access)
         .dst_access_mask(dst_access)
@@ -2135,6 +2141,45 @@ mod tests {
         assert_eq!(
             def_ci.border_color,
             vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        );
+        // max_anisotropy == 1.0 keeps anisotropy_enable == FALSE even when supported.
+        let one_aniso = Maxwell3dSamplerConfig {
+            max_anisotropy_bits: 1.0_f32.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        assert_eq!(
+            one_aniso.to_vk_create_info(true, 16.0).anisotropy_enable,
+            vk::FALSE
+        );
+
+        // image_barrier_range_sync covers all transition pairs.
+        assert_eq!(
+            super::image_barrier_range_sync(
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            ),
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+            )
+        );
+        assert_eq!(
+            super::image_barrier_range_sync(
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            ),
+            (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            )
+        );
+        assert_eq!(
+            super::image_barrier_range_sync(vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL).0,
+            vk::PipelineStageFlags::ALL_COMMANDS
         );
 
         let full = Maxwell3dSamplerConfig {

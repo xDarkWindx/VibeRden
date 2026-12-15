@@ -1776,5 +1776,28 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_both);
         assert_ne!(vert_swiz, vert_both);
         assert_ne!(vert_depth, vert_both);
+
+        // unnormalized_tex_mask low and high 64-bit halves both perturb the cache key.
+        let mut cfg_unnorm_lo = cfg_float;
+        cfg_unnorm_lo.unnormalized_tex_mask = 1u128 << 5;
+        let k_lo =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_unnorm_lo);
+        let mut cfg_unnorm_hi = cfg_float;
+        cfg_unnorm_hi.unnormalized_tex_mask = 1u128 << 70;
+        let k_hi =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_unnorm_hi);
+        let mut cfg_unnorm_both = cfg_float;
+        cfg_unnorm_both.unnormalized_tex_mask = (1u128 << 5) | (1u128 << 70);
+        let k_both = ShaderCacheKey::compute_for_config(
+            &code,
+            ShaderStage::Fragment,
+            &hdr,
+            &cfg_unnorm_both,
+        );
+        assert_ne!(k_lo, frag_float);
+        assert_ne!(k_hi, frag_float);
+        assert_ne!(k_lo, k_hi);
+        assert_ne!(k_both, k_lo);
+        assert_ne!(k_both, k_hi);
     }
 }

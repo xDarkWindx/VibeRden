@@ -1424,5 +1424,44 @@ mod tests {
         assert!(!p_ib.resources.ssbos[0].writable);
         assert_eq!(p_ib.resources.ssbos[0].min_byte_range, 12);
         assert!(p_ib.resources.cbufs[0].max_byte_offset >= 16);
+
+        // 4. Conflicting texture targets on the same handle fail closed.
+        let mut p_conflict = IrProgram::new(ShaderStage::Fragment);
+        let blk = p_conflict.new_block();
+        let zero = p_conflict.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        p_conflict.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: crate::ir::TexTarget::Color2D,
+                coords: [Some(zero), Some(zero), None, None],
+                lod: crate::ir::TexLodMode::Implicit,
+                dref: None,
+                offset: [None; 3],
+            },
+        );
+        p_conflict.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: crate::ir::TexTarget::Color3D,
+                coords: [Some(zero), Some(zero), Some(zero), None],
+                lod: crate::ir::TexLodMode::Implicit,
+                dref: None,
+                offset: [None; 3],
+            },
+        );
+        p_conflict.emit(blk, None, Inst::Return);
+        assert!(matches!(
+            collect_resources(&mut p_conflict, &mut budget),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "conflicting texture target types on same handle",
+                ..
+            })
+        ));
     }
 }

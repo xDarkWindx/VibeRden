@@ -332,5 +332,26 @@ mod tests {
         assert_eq!(entries_a, entries_b);
         assert_eq!(entries_a.len(), 8);
         assert_eq!(ids_a[1], ids_a[8]);
+
+        // Verify W22C capability bit constants are distinct and emitted in fixed order.
+        let mut w22c_caps = SpvCapabilities::new();
+        w22c_caps.enable(SpvCapabilities::IMAGE_GATHER_EXTENDED);
+        w22c_caps.enable(SpvCapabilities::SAMPLED_CUBE_ARRAY);
+        w22c_caps.enable(SpvCapabilities::SAMPLED_1D);
+        let mut cap_words = Vec::new();
+        w22c_caps.emit_into(&mut cap_words);
+        assert_eq!(
+            cap_words,
+            vec![
+                (2 << 16) | 0x0011,
+                CAP_SHADER,
+                (2 << 16) | 0x0011,
+                CAP_SAMPLED_1D,
+                (2 << 16) | 0x0011,
+                CAP_SAMPLED_CUBE_ARRAY,
+                (2 << 16) | 0x0011,
+                CAP_IMAGE_GATHER_EXTENDED,
+            ]
+        );
     }
 }

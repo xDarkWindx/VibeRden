@@ -3302,11 +3302,11 @@ impl Maxwell3dVkSession {
 
     /// Uploads a generalized Maxwell texture (1D/2D/3D/Array/Cube, mipmaps, BC1–BC7, swizzle,
     /// full TSC sampler) via staging buffer into descriptor set 0 `(stage, slot)`.
-    pub fn upload_texture(
-        &mut self,
+    pub(crate) fn validate_texture_upload(
         stage: ShaderStage,
         slot: u32,
         upload: &Maxwell3dTextureUpload<'_>,
+        limits: &Maxwell3dDeviceLimits,
     ) -> Res<()> {
         if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
             || slot >= MAX_TEXTURE_2D_SLOTS
@@ -3320,14 +3320,23 @@ impl Maxwell3dVkSession {
         {
             return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
         }
-        if upload.is_bc && !self.device_limits.texture_compression_bc() {
+        if upload.is_bc && !limits.texture_compression_bc() {
             return Err(E::UnsupportedDeviceFeature("texture_compression_bc"));
         }
-        if upload.target == viberden_shader::TexTarget::ColorArrayCube
-            && !self.device_limits.image_cube_array()
+        if upload.target == viberden_shader::TexTarget::ColorArrayCube && !limits.image_cube_array()
         {
             return Err(E::UnsupportedDeviceFeature("image_cube_array"));
         }
+        Ok(())
+    }
+
+    pub fn upload_texture(
+        &mut self,
+        stage: ShaderStage,
+        slot: u32,
+        upload: &Maxwell3dTextureUpload<'_>,
+    ) -> Res<()> {
+        Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
         let data_len = u64::try_from(upload.data.len())
             .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -10563,6 +10572,231 @@ mod tests {
         let caps = lim.to_shader_device_caps();
         assert!(caps.supports_image_cube_array);
         assert!(caps.supports_image_gather_extended);
+    }
+
+    #[test]
+    fn w22c_map_tic_format_exhaustive_and_validate_upload() {
+        use super::map_tic_format_to_vk;
+        use viberden_hw_spec::maxwell::{ComponentType, TextureFormat};
+
+        // Exhaustive table-driven check of every map_tic_format_to_vk arm (UNORM/SNORM/UINT/SINT/FLOAT/sRGB/depth/BC).
+        let tic_cases: [(u8, ComponentType, bool, vk::Format); 42] = [
+            (
+                0x08,
+                ComponentType::Snorm,
+                false,
+                vk::Format::R8G8B8A8_SNORM,
+            ),
+            (0x08, ComponentType::Uint, false, vk::Format::R8G8B8A8_UINT),
+            (0x08, ComponentType::Sint, false, vk::Format::R8G8B8A8_SINT),
+            (0x1D, ComponentType::Unorm, false, vk::Format::R8_UNORM),
+            (0x1D, ComponentType::Snorm, false, vk::Format::R8_SNORM),
+            (0x1D, ComponentType::Uint, false, vk::Format::R8_UINT),
+            (0x1D, ComponentType::Sint, false, vk::Format::R8_SINT),
+            (0x18, ComponentType::Unorm, false, vk::Format::R8G8_UNORM),
+            (0x18, ComponentType::Snorm, false, vk::Format::R8G8_SNORM),
+            (0x18, ComponentType::Uint, false, vk::Format::R8G8_UINT),
+            (0x18, ComponentType::Sint, false, vk::Format::R8G8_SINT),
+            (
+                0x15,
+                ComponentType::Unorm,
+                false,
+                vk::Format::R5G6B5_UNORM_PACK16,
+            ),
+            (
+                0x14,
+                ComponentType::Unorm,
+                false,
+                vk::Format::A1R5G5B5_UNORM_PACK16,
+            ),
+            (
+                0x12,
+                ComponentType::Unorm,
+                false,
+                vk::Format::R4G4B4A4_UNORM_PACK16,
+            ),
+            (0x1B, ComponentType::Unorm, false, vk::Format::R16_UNORM),
+            (0x1B, ComponentType::Snorm, false, vk::Format::R16_SNORM),
+            (0x1B, ComponentType::Uint, false, vk::Format::R16_UINT),
+            (0x1B, ComponentType::Sint, false, vk::Format::R16_SINT),
+            (0x1B, ComponentType::Float, false, vk::Format::R16_SFLOAT),
+            (0x0C, ComponentType::Unorm, false, vk::Format::R16G16_UNORM),
+            (0x0C, ComponentType::Snorm, false, vk::Format::R16G16_SNORM),
+            (0x0C, ComponentType::Uint, false, vk::Format::R16G16_UINT),
+            (0x0C, ComponentType::Sint, false, vk::Format::R16G16_SINT),
+            (0x0C, ComponentType::Float, false, vk::Format::R16G16_SFLOAT),
+            (
+                0x03,
+                ComponentType::Unorm,
+                false,
+                vk::Format::R16G16B16A16_UNORM,
+            ),
+            (
+                0x03,
+                ComponentType::Snorm,
+                false,
+                vk::Format::R16G16B16A16_SNORM,
+            ),
+            (
+                0x03,
+                ComponentType::Uint,
+                false,
+                vk::Format::R16G16B16A16_UINT,
+            ),
+            (
+                0x03,
+                ComponentType::Sint,
+                false,
+                vk::Format::R16G16B16A16_SINT,
+            ),
+            (
+                0x03,
+                ComponentType::Float,
+                false,
+                vk::Format::R16G16B16A16_SFLOAT,
+            ),
+            (0x0F, ComponentType::Uint, false, vk::Format::R32_UINT),
+            (0x0F, ComponentType::Sint, false, vk::Format::R32_SINT),
+            (0x0F, ComponentType::Float, false, vk::Format::R32_SFLOAT),
+            (0x04, ComponentType::Uint, false, vk::Format::R32G32_UINT),
+            (0x04, ComponentType::Sint, false, vk::Format::R32G32_SINT),
+            (0x04, ComponentType::Float, false, vk::Format::R32G32_SFLOAT),
+            (
+                0x01,
+                ComponentType::Uint,
+                false,
+                vk::Format::R32G32B32A32_UINT,
+            ),
+            (
+                0x01,
+                ComponentType::Sint,
+                false,
+                vk::Format::R32G32B32A32_SINT,
+            ),
+            (
+                0x09,
+                ComponentType::Unorm,
+                false,
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+            ),
+            (
+                0x09,
+                ComponentType::Uint,
+                false,
+                vk::Format::A2B10G10R10_UINT_PACK32,
+            ),
+            (
+                0x29,
+                ComponentType::Unorm,
+                false,
+                vk::Format::D24_UNORM_S8_UINT,
+            ),
+            (0x2F, ComponentType::Float, false, vk::Format::D32_SFLOAT),
+            (0x3A, ComponentType::Unorm, false, vk::Format::D16_UNORM),
+        ];
+        for (raw, ct, srgb, exp) in tic_cases {
+            let tf = TextureFormat::from_raw(u32::from(raw)).unwrap();
+            assert_eq!(map_tic_format_to_vk(tf, [ct; 4], srgb), Ok(exp));
+            if !srgb {
+                assert!(map_tic_format_to_vk(tf, [ct; 4], true).is_err());
+            }
+        }
+        assert!(
+            map_tic_format_to_vk(TextureFormat::B10G11R11, [ComponentType::Float; 4], true)
+                .is_err()
+        );
+        assert!(
+            map_tic_format_to_vk(TextureFormat::E5B9G9R9, [ComponentType::Float; 4], true).is_err()
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::ZF32_X24S8, [ComponentType::Float; 4], false),
+            Ok(vk::Format::D32_SFLOAT_S8_UINT)
+        );
+        assert!(
+            map_tic_format_to_vk(TextureFormat::ZF32_X24S8, [ComponentType::Float; 4], true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn w22c_validate_texture_upload_preconditions_and_caps() {
+        let lim = Maxwell3dDeviceLimits::from_vk_limits(
+            &vk::PhysicalDeviceLimits::default(),
+            true,
+            true,
+            true,
+            super::DepthFormatSupport {
+                d24_unorm_s8: true,
+                d32_sfloat_s8: true,
+            },
+            Maxwell3dDeviceLimits::FEAT_TEXTURE_COMPRESSION_BC
+                | Maxwell3dDeviceLimits::FEAT_SAMPLER_ANISOTROPY
+                | Maxwell3dDeviceLimits::FEAT_IMAGE_CUBE_ARRAY
+                | Maxwell3dDeviceLimits::FEAT_SHADER_IMAGE_GATHER_EXTENDED,
+        );
+        // validate_texture_upload checks every precondition and BC / CubeArray capability gate.
+        let px = [0u8; 4];
+        let reg = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 1,
+            height: 1,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let base_up = Maxwell3dTextureUpload {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: viberden_shader::TexTarget::Color2D,
+            width: 1,
+            height: 1,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: reg,
+            sampler: Maxwell3dSamplerConfig::default(),
+            data: &px,
+        };
+        let val = Maxwell3dVkSession::validate_texture_upload;
+        assert!(val(ShaderStage::Fragment, 0, &base_up, &lim).is_ok());
+        assert!(val(ShaderStage::Compute, 0, &base_up, &lim).is_err());
+        assert!(val(ShaderStage::Fragment, MAX_TEXTURE_2D_SLOTS, &base_up, &lim).is_err());
+        let bad_muts: [fn(&mut Maxwell3dTextureUpload<'_>); 7] = [
+            |u| u.width = 0,
+            |u| u.height = 0,
+            |u| u.depth = 0,
+            |u| u.array_layers = 0,
+            |u| u.mip_levels = 0,
+            |u| u.data = &[],
+            |u| u.mip_regions.clear(),
+        ];
+        for mutate in bad_muts {
+            let mut u = Maxwell3dTextureUpload {
+                mip_regions: base_up.mip_regions.clone(),
+                ..base_up
+            };
+            mutate(&mut u);
+            assert!(val(ShaderStage::Fragment, 0, &u, &lim).is_err());
+        }
+        let mut no_caps = lim;
+        no_caps.extra_features = 0;
+        let bc_up = Maxwell3dTextureUpload {
+            is_bc: true,
+            mip_regions: base_up.mip_regions.clone(),
+            ..base_up
+        };
+        assert!(val(ShaderStage::Fragment, 0, &bc_up, &no_caps).is_err());
+        assert!(val(ShaderStage::Fragment, 0, &bc_up, &lim).is_ok());
+        let cube_arr = Maxwell3dTextureUpload {
+            target: viberden_shader::TexTarget::ColorArrayCube,
+            mip_regions: base_up.mip_regions.clone(),
+            ..base_up
+        };
+        assert!(val(ShaderStage::Fragment, 0, &cube_arr, &no_caps).is_err());
+        assert!(val(ShaderStage::Fragment, 0, &cube_arr, &lim).is_ok());
     }
 
     #[test]

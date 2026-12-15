@@ -562,7 +562,7 @@ fn try_eval_const_i32(program: &IrProgram, id: ValueId) -> Option<i32> {
             } else {
                 (b >> off) & ((1u32 << cnt).saturating_sub(1))
             };
-            if *signed && cnt < 32 {
+            if *signed {
                 let shift = 32u32.saturating_sub(cnt);
                 Some((raw.cast_signed() << shift) >> shift)
             } else {
@@ -727,9 +727,6 @@ fn emit_aoffi_operand(
         let s_id = b.alloc_id();
         push_op(&mut b.body, OP_BITCAST, &[ty_i32, s_id, u_id]);
         *slot = s_id;
-    }
-    if dims == 1 {
-        return Ok(Some((IMAGE_OPERAND_OFFSET, i32_ids[0])));
     }
     let vec_ty = b.ty_vec_i32(u32::try_from(dims).unwrap_or(2));
     let vec_id = b.alloc_id();
@@ -1442,4 +1439,401 @@ pub(super) fn emit_frag_depth_unorm24_prologue(
     push_op(&mut b.body, OP_LOAD, &[b.ty_f32, raw_z, ptr_z]);
     let quantized = emit_quantize_unorm24_value(b, raw_z);
     push_op(&mut b.body, OP_STORE, &[frag_depth_var, quantized]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_eval_const_i32;
+    use crate::backend::spirv::emit::emit_spirv_with_config;
+    use crate::backend::spirv::ops::{
+        IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_OFFSET, OP_IADD, OP_IMAGE_GATHER,
+        OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_TYPE_IMAGE,
+    };
+    use crate::contract::{ShaderError, ShaderStage, TranslateConfig};
+    use crate::ir::pass::{IrPassBudget, collect_resources};
+    use crate::ir::{Inst, IrProgram, IrType, TexLodMode, TexTarget};
+
+    fn has_opcode(words: &[u32], target_op: u16) -> bool {
+        let target = u32::from(target_op);
+        let mut idx = 5usize;
+        while idx < words.len() {
+            let wc = (words[idx] >> 16) as usize;
+            let op = words[idx] & 0xFFFF;
+            if wc == 0 || idx.saturating_add(wc) > words.len() {
+                break;
+            }
+            if op == target {
+                return true;
+            }
+            idx = idx.saturating_add(wc);
+        }
+        false
+    }
+
+    #[test]
+    fn try_eval_const_i32_and_aoffi_unnorm_ms_gather_emission() {
+        // 1. Direct unit tests on try_eval_const_i32 (ConstU32 + BitFieldExtract signed/unsigned/invalid).
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let c_val = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0x0000_3F05));
+        let off0 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let off8 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(8));
+        let w6 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(6));
+        let w4 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let w0 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let w32 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(32));
+        let w33 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(33));
+        let bfe_pos6 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off0,
+                count: w6,
+                signed: true,
+            },
+        );
+        let bfe_neg6 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off8,
+                count: w6,
+                signed: true,
+            },
+        );
+        let bfe_neg4 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off8,
+                count: w4,
+                signed: true,
+            },
+        );
+        let bfe_uns6 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off8,
+                count: w6,
+                signed: false,
+            },
+        );
+        let bfe_w0 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off0,
+                count: w0,
+                signed: true,
+            },
+        );
+        let bfe_w32 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off0,
+                count: w32,
+                signed: true,
+            },
+        );
+        let bfe_w33 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off0,
+                count: w33,
+                signed: true,
+            },
+        );
+        let bfe_w32_off8 = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: c_val,
+                offset: off8,
+                count: w32,
+                signed: true,
+            },
+        );
+        assert_eq!(try_eval_const_i32(&prog, c_val), Some(0x3F05));
+        assert_eq!(try_eval_const_i32(&prog, bfe_pos6), Some(5));
+        assert_eq!(try_eval_const_i32(&prog, bfe_neg6), Some(-1));
+        assert_eq!(try_eval_const_i32(&prog, bfe_neg4), Some(-1));
+        assert_eq!(try_eval_const_i32(&prog, bfe_uns6), Some(0x3F));
+        assert_eq!(try_eval_const_i32(&prog, bfe_w0), None);
+        assert_eq!(try_eval_const_i32(&prog, bfe_w32), Some(0x3F05));
+        assert_eq!(try_eval_const_i32(&prog, bfe_w32_off8), Some(0x3F));
+        assert_eq!(try_eval_const_i32(&prog, bfe_w33), None);
+    }
+
+    #[test]
+    fn emit_io_aoffi_unnorm_ms_and_gather_emission() {
+        let mut budget = IrPassBudget::new(256);
+        let mut sample_const = IrProgram::new(ShaderStage::Fragment);
+        let blk_sc = sample_const.new_block();
+        let f05 = sample_const.emit(blk_sc, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        let ox = sample_const.emit(blk_sc, Some(IrType::U32), Inst::ConstU32(1));
+        let oy = sample_const.emit(blk_sc, Some(IrType::U32), Inst::ConstU32(2));
+        sample_const.emit(
+            blk_sc,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+                coords: [Some(f05), Some(f05), None, None],
+                lod: TexLodMode::Implicit,
+                dref: None,
+                offset: [Some(ox), Some(oy), None],
+            },
+        );
+        sample_const.emit(blk_sc, None, Inst::Return);
+        collect_resources(&mut sample_const, &mut budget).unwrap();
+        let cfg_norm = TranslateConfig::default();
+        let spv_norm =
+            emit_spirv_with_config(&sample_const, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        assert!(!has_opcode(&spv_norm, OP_IMAGE_QUERY_SIZE_LOD));
+        let mut found_const_off = false;
+        let mut pos = 5usize;
+        while pos < spv_norm.len() {
+            let wc = (spv_norm[pos] >> 16) as usize;
+            if (spv_norm[pos] & 0xFFFF) == u32::from(OP_IMAGE_SAMPLE_IMPLICIT_LOD)
+                && wc >= 7
+                && (spv_norm[pos + 5] & IMAGE_OPERAND_CONST_OFFSET) != 0
+            {
+                found_const_off = true;
+            }
+            pos += wc.max(1);
+        }
+        assert!(found_const_off);
+
+        let mut cfg_u0 = cfg_norm;
+        cfg_u0.unnormalized_tex_mask = 1u128;
+        let spv_u0 = emit_spirv_with_config(&sample_const, &cfg_u0.device_caps, &cfg_u0).unwrap();
+        assert!(has_opcode(&spv_u0, OP_IMAGE_QUERY_SIZE_LOD));
+        let mut cfg_u1 = cfg_norm;
+        cfg_u1.unnormalized_tex_mask = 2u128;
+        let spv_u1 = emit_spirv_with_config(&sample_const, &cfg_u1.device_caps, &cfg_u1).unwrap();
+        assert!(!has_opcode(&spv_u1, OP_IMAGE_QUERY_SIZE_LOD));
+        // Color2D must NOT emit CAP_SAMPLED_CUBE_ARRAY (34).
+        let has_cube_arr_cap = spv_norm
+            .windows(2)
+            .any(|w| w[0] == ((2 << 16) | 0x0011) && w[1] == 34);
+        assert!(!has_cube_arr_cap);
+        // Two textures: rank 1 with mask 2u128 emits OpImageQuerySizeLod (kills >> -> <<).
+        let mut two_tex = IrProgram::new(ShaderStage::Fragment);
+        let blk_t = two_tex.new_block();
+        let f05 = two_tex.emit(blk_t, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        for off in [0u32, 4] {
+            two_tex.emit(
+                blk_t,
+                Some(IrType::Vec4F32),
+                Inst::SampleTex {
+                    cbuf_binding: None,
+                    cbuf_byte_offset: off,
+                    target: TexTarget::Color2D,
+                    coords: [Some(f05), Some(f05), None, None],
+                    lod: TexLodMode::Implicit,
+                    dref: None,
+                    offset: [None; 3],
+                },
+            );
+        }
+        two_tex.emit(blk_t, None, Inst::Return);
+        collect_resources(&mut two_tex, &mut budget).unwrap();
+        let spv_rank1 = emit_spirv_with_config(&two_tex, &cfg_u1.device_caps, &cfg_u1).unwrap();
+        assert!(has_opcode(&spv_rank1, OP_IMAGE_QUERY_SIZE_LOD));
+    }
+
+    #[test]
+    fn emit_io_dynamic_aoffi_gather_and_fetch_ms_emission() {
+        let mut budget = IrPassBudget::new(256);
+        let cfg_norm = TranslateConfig::default();
+        // 3. Runtime AOFFI on SampleTex fails closed; on GatherTex requires supports_image_gather_extended.
+        let mut sample_dyn = IrProgram::new(ShaderStage::Fragment);
+        let blk_dyn = sample_dyn.new_block();
+        let f05 = sample_dyn.emit(
+            blk_dyn,
+            Some(IrType::F32),
+            Inst::ConstF32(0.5_f32.to_bits()),
+        );
+        let dyn_x = sample_dyn.emit(
+            blk_dyn,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
+        let dyn_y = sample_dyn.emit(
+            blk_dyn,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 4,
+            },
+        );
+        sample_dyn.emit(
+            blk_dyn,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+                coords: [Some(f05), Some(f05), None, None],
+                lod: TexLodMode::Implicit,
+                dref: None,
+                offset: [Some(dyn_x), Some(dyn_y), None],
+            },
+        );
+        sample_dyn.emit(blk_dyn, None, Inst::Return);
+        collect_resources(&mut sample_dyn, &mut budget).unwrap();
+        assert!(matches!(
+            emit_spirv_with_config(&sample_dyn, &cfg_norm.device_caps, &cfg_norm),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        let mut gather_dyn = IrProgram::new(ShaderStage::Fragment);
+        let blk_gd = gather_dyn.new_block();
+        let f05 = gather_dyn.emit(blk_gd, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        let dyn_x = gather_dyn.emit(
+            blk_gd,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
+        let dyn_y = gather_dyn.emit(
+            blk_gd,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 4,
+            },
+        );
+        gather_dyn.emit(
+            blk_gd,
+            Some(IrType::Vec4F32),
+            Inst::GatherTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+                coords: [Some(f05), Some(f05), None, None],
+                component: 2,
+                dref: None,
+                offset: [Some(dyn_x), Some(dyn_y), None],
+            },
+        );
+        gather_dyn.emit(blk_gd, None, Inst::Return);
+        collect_resources(&mut gather_dyn, &mut budget).unwrap();
+        assert!(matches!(
+            emit_spirv_with_config(&gather_dyn, &cfg_norm.device_caps, &cfg_norm),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        let mut cfg_ext = cfg_norm;
+        cfg_ext.device_caps.supports_image_gather_extended = true;
+        let spv_g = emit_spirv_with_config(&gather_dyn, &cfg_ext.device_caps, &cfg_ext).unwrap();
+        let mut found_dyn_off = false;
+        let mut gather_comp_id = 0u32;
+        let mut const_u32_map = std::collections::BTreeMap::new();
+        let mut pos_g = 5usize;
+        while pos_g < spv_g.len() {
+            let wc = (spv_g[pos_g] >> 16) as usize;
+            let op = spv_g[pos_g] & 0xFFFF;
+            if op == 43 && wc == 4 {
+                const_u32_map.insert(spv_g[pos_g + 2], spv_g[pos_g + 3]);
+            }
+            if op == u32::from(OP_IMAGE_GATHER) && wc >= 8 {
+                gather_comp_id = spv_g[pos_g + 5];
+                if (spv_g[pos_g + 6] & IMAGE_OPERAND_OFFSET) != 0 {
+                    found_dyn_off = true;
+                }
+            }
+            pos_g += wc.max(1);
+        }
+        assert!(found_dyn_off);
+        assert_eq!(const_u32_map.get(&gather_comp_id).copied(), Some(2));
+    }
+
+    #[test]
+    fn emit_io_fetch_ms_and_array_aoffi() {
+        let mut budget = IrPassBudget::new(256);
+        let cfg_norm = TranslateConfig::default();
+        // 4. FetchTex with Color2DMs emits OpTypeImage with ms=1, and FetchTex with AOFFI emits OpIAdd.
+        let mut fetch_ms = IrProgram::new(ShaderStage::Fragment);
+        let blk_fm = fetch_ms.new_block();
+        let zero_u = fetch_ms.emit(blk_fm, Some(IrType::U32), Inst::ConstU32(0));
+        let one_u = fetch_ms.emit(blk_fm, Some(IrType::U32), Inst::ConstU32(1));
+        fetch_ms.emit(
+            blk_fm,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2DMs,
+                coords: [Some(zero_u), Some(zero_u), None, None],
+                lod: zero_u,
+                sample_index: Some(zero_u),
+                offset: [Some(one_u), Some(one_u), None],
+            },
+        );
+        fetch_ms.emit(blk_fm, None, Inst::Return);
+        collect_resources(&mut fetch_ms, &mut budget).unwrap();
+        let spv_f = emit_spirv_with_config(&fetch_ms, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        assert!(has_opcode(&spv_f, OP_IADD));
+        let mut found_ms1 = false;
+        let mut pos_f = 5usize;
+        while pos_f < spv_f.len() {
+            let wc = (spv_f[pos_f] >> 16) as usize;
+            if (spv_f[pos_f] & 0xFFFF) == u32::from(OP_TYPE_IMAGE)
+                && wc >= 7
+                && spv_f[pos_f + 6] == 1
+            {
+                found_ms1 = true;
+            }
+            pos_f += wc.max(1);
+        }
+        assert!(found_ms1);
+
+        // FetchTex on ColorArray2D with 3 offsets only adds AOFFI to the 2 spatial dims (OP_IADD count == 2).
+        let mut fetch_arr = IrProgram::new(ShaderStage::Fragment);
+        let arr_blk = fetch_arr.new_block();
+        let zu = fetch_arr.emit(arr_blk, Some(IrType::U32), Inst::ConstU32(0));
+        let ou = fetch_arr.emit(arr_blk, Some(IrType::U32), Inst::ConstU32(1));
+        fetch_arr.emit(
+            arr_blk,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::ColorArray2D,
+                coords: [Some(zu), Some(zu), Some(zu), None],
+                lod: zu,
+                sample_index: None,
+                offset: [Some(ou), Some(ou), Some(ou)],
+            },
+        );
+        fetch_arr.emit(arr_blk, None, Inst::Return);
+        collect_resources(&mut fetch_arr, &mut budget).unwrap();
+        let spv_fa = emit_spirv_with_config(&fetch_arr, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        let mut iadd_cnt = 0usize;
+        let mut pos_fa = 5usize;
+        while pos_fa < spv_fa.len() {
+            let wc = (spv_fa[pos_fa] >> 16) as usize;
+            if (spv_fa[pos_fa] & 0xFFFF) == u32::from(OP_IADD) {
+                iadd_cnt = iadd_cnt.saturating_add(1);
+            }
+            pos_fa += wc.max(1);
+        }
+        assert_eq!(iadd_cnt, 2);
+    }
 }

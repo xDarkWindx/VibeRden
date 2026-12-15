@@ -1800,6 +1800,10 @@ mod tests {
         assert!(ctx_on.vertex_pipeline_stores_and_atomics_enabled());
         assert!(ctx_on.shader_buffer_f32_atomic_add_enabled());
         assert!(ctx_on.shader_buffer_i64_atomics_enabled());
+        assert!(ctx_on.texture_compression_bc_enabled());
+        assert!(ctx_on.sampler_anisotropy_enabled());
+        assert!(ctx_on.image_cube_array_enabled());
+        assert!(ctx_on.shader_image_gather_extended_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
         let ctx_off = VkHeadlessContext::new_with_robust_buffer_access2(&cfg, false).unwrap();
@@ -1819,6 +1823,10 @@ mod tests {
         assert!(!ctx_none.vertex_pipeline_stores_and_atomics_enabled());
         assert!(!ctx_none.shader_buffer_f32_atomic_add_enabled());
         assert!(!ctx_none.shader_buffer_i64_atomics_enabled());
+        assert!(!ctx_none.texture_compression_bc_enabled());
+        assert!(!ctx_none.sampler_anisotropy_enabled());
+        assert!(!ctx_none.image_cube_array_enabled());
+        assert!(!ctx_none.shader_image_gather_extended_enabled());
         assert_eq!(ctx_none.finish().unwrap().error_count, 0);
     }
 }

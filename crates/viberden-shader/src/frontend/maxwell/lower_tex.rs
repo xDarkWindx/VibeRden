@@ -1984,4 +1984,498 @@ mod tests {
             prog.resources.textures_2d[1].binding
         );
     }
+
+    fn lower_fs_ir(insns: &[u64]) -> crate::ir::IrProgram {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x000F, false)).unwrap();
+        let mut all = insns.to_vec();
+        all.push(EXIT);
+        lower_maxwell(&hdr, &pack_bundles(&all), &TranslateConfig::default())
+            .unwrap()
+            .program
+    }
+
+    #[test]
+    fn w22c_lower_texs_and_tlds_exact_ir() {
+        use crate::ir::{TexLodMode, TexTarget};
+        const PT: u64 = 7u64 << 16;
+
+        let lod_kind = |m: TexLodMode| -> u8 {
+            match m {
+                TexLodMode::Implicit => 0,
+                TexLodMode::Bias(_) => 1,
+                TexLodMode::ExplicitLod(_) => 2,
+            }
+        };
+
+        // 1. TEXS: all 14 modes with cbuf_off=4 (byte 0x10), F32, RGBA (mask_idx=4, dst_a=0, dst_b=2).
+        let texs_cases: [(u64, TexTarget, u8, bool); 14] = [
+            (0, TexTarget::Color1D, 2, false),
+            (1, TexTarget::Color2D, 0, false),
+            (2, TexTarget::Color2D, 2, false),
+            (3, TexTarget::Color2D, 2, false),
+            (4, TexTarget::Color2D, 0, true),
+            (5, TexTarget::Color2D, 2, true),
+            (6, TexTarget::Color2D, 2, true),
+            (7, TexTarget::ColorArray2D, 0, false),
+            (8, TexTarget::ColorArray2D, 2, false),
+            (9, TexTarget::ColorArray2D, 2, true),
+            (10, TexTarget::Color3D, 0, false),
+            (11, TexTarget::Color3D, 2, false),
+            (12, TexTarget::ColorCube, 0, false),
+            (13, TexTarget::ColorCube, 2, false),
+        ];
+        let mov_r6_1f =
+            (0x0100u64 << 48) | (u64::from(1.0_f32.to_bits()) << 20) | PT | (0xFu64 << 12) | 6;
+        for (mode, exp_target, exp_lod, exp_dc) in texs_cases {
+            let insn = (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (mode << 53)
+                | (4u64 << 50)
+                | (4u64 << 36)
+                | (2u64 << 28)
+                | (6u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[mov_r6_1f, insn]);
+            let insts = &prog.blocks[0].insts;
+            let found = insts.iter().any(|n| match n.inst {
+                Inst::SampleTex {
+                    cbuf_byte_offset,
+                    target,
+                    lod,
+                    dref,
+                    ..
+                } => {
+                    cbuf_byte_offset == 0x10
+                        && target == exp_target
+                        && lod_kind(lod) == exp_lod
+                        && dref.is_some() == exp_dc
+                        && (mode != 5
+                            || matches!(
+                                lod,
+                                TexLodMode::ExplicitLod(lv)
+                                    if prog.get_inst(lv).is_none_or(|v| v.inst != Inst::ConstF32(0))
+                            ))
+                        && (mode != 6
+                            || matches!(
+                                lod,
+                                TexLodMode::ExplicitLod(lv)
+                                    if prog.get_inst(lv).is_some_and(|v| v.inst == Inst::ConstF32(0))
+                            ))
+                }
+                Inst::SampleTex2d {
+                    cbuf_byte_offset, ..
+                } => cbuf_byte_offset == 0x10 && exp_target == TexTarget::Color2D && !exp_dc,
+                _ => false,
+            });
+            assert!(found, "TEXS mode={mode} missing expected sample inst");
+            if exp_dc {
+                // Shadow DC emits ConstF32(1.0) ONLY once (for comp 3; mutating == to != emits 3 times!).
+                let one_count = insts
+                    .iter()
+                    .filter(|n| n.inst == Inst::ConstF32(1.0_f32.to_bits()))
+                    .count();
+                assert_eq!(
+                    one_count, 1,
+                    "TEXS mode={mode} DC should emit exactly 1 ConstF32(1.0)"
+                );
+            }
+            if mode == 7 {
+                assert!(insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::SampleTex {
+                        lod: TexLodMode::Implicit,
+                        ..
+                    }
+                )));
+            }
+            if mode == 11 {
+                assert!(insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::SampleTex {
+                        target: TexTarget::Color3D,
+                        lod: TexLodMode::ExplicitLod(lv),
+                        ..
+                    } if prog.get_inst(lv).is_some_and(|v| v.inst == Inst::ConstF32(0))
+                )));
+            }
+        }
+        // TEXS F16 (bit 59 = 0) across 1-, 2-, 3-, and 4-component masks emits 1 or 2 PackHalf2x16 ops.
+        for (mask_idx, dest_b, exp_packs) in
+            [(0u64, 255u64, 1usize), (4, 255, 1), (0, 2, 2), (4, 2, 2)]
+        {
+            let insn = (0xD000u64 << 48)
+                | (3u64 << 53)
+                | (mask_idx << 50)
+                | (dest_b << 28)
+                | (6u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog_f16 = lower_fs_ir(&[insn]);
+            let pack_count = prog_f16.blocks[0]
+                .insts
+                .iter()
+                .filter(|n| matches!(n.inst, Inst::PackHalf2x16(..)))
+                .count();
+            assert_eq!(
+                pack_count, exp_packs,
+                "F16 mask_idx={mask_idx} dest_b={dest_b}"
+            );
+        }
+    }
+
+    #[test]
+    fn w22c_lower_tlds_exact_ir() {
+        use crate::ir::TexTarget;
+        const PT: u64 = 7u64 << 16;
+
+        // 2. TLDS: all 9 encodings with cbuf_off=4 (byte 0x10).
+        let tlds_cases: [(u64, TexTarget, bool, bool, bool); 9] = [
+            (0, TexTarget::Color1D, false, false, false),
+            (1, TexTarget::Color1D, true, false, false),
+            (2, TexTarget::Color2D, false, false, false),
+            (4, TexTarget::Color2D, false, true, false),
+            (5, TexTarget::Color2D, true, false, false),
+            (6, TexTarget::Color2DMs, false, false, true),
+            (7, TexTarget::Color3D, false, false, false),
+            (8, TexTarget::ColorArray2D, false, false, false),
+            (12, TexTarget::Color2D, true, true, false),
+        ];
+        let mov32i_r6_2 = (0x0100u64 << 48) | (2u64 << 20) | PT | (0xFu64 << 12) | 6;
+        let mov32i_r7_2 = (0x0100u64 << 48) | (2u64 << 20) | PT | (0xFu64 << 12) | 7;
+        for (enc, exp_target, exp_lod, exp_aoffi, exp_ms) in tlds_cases {
+            let insn = (0xD200u64 << 48)
+                | (1u64 << 59)
+                | (enc << 53)
+                | (4u64 << 50)
+                | (4u64 << 36)
+                | (2u64 << 28)
+                | (6u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[mov32i_r6_2, mov32i_r7_2, insn]);
+            let insts = &prog.blocks[0].insts;
+            let matched = insts.iter().any(|n| match n.inst {
+                Inst::FetchTex {
+                    cbuf_byte_offset: 0x10,
+                    target,
+                    lod,
+                    sample_index,
+                    offset,
+                    ..
+                } => {
+                    let lod_is_zero = prog
+                        .get_inst(lod)
+                        .is_some_and(|v| v.inst == Inst::ConstU32(0));
+                    target == exp_target
+                        && lod_is_zero != exp_lod
+                        && sample_index.is_some() == exp_ms
+                        && offset[0].is_some() == exp_aoffi
+                }
+                Inst::FetchTex2d {
+                    cbuf_byte_offset: 0x10,
+                    ..
+                } => exp_target == TexTarget::Color2D && !exp_aoffi && !exp_ms,
+                _ => false,
+            });
+            assert!(matched, "TLDS enc={enc} mismatch");
+        }
+        // TLDS F16 (bit 59 = 0) with enc=5 (2D.LL, bypasses F32 FetchTex2d fast path) emits PackHalf2x16 + no AOFFI.
+        let tlds_f16_enc5 = (0xD200u64 << 48)
+            | (5u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let prog_tf16 = lower_fs_ir(&[mov32i_r6_2, tlds_f16_enc5]);
+        assert!(
+            prog_tf16.blocks[0]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::PackHalf2x16(..)))
+        );
+        assert!(prog_tf16.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::FetchTex {
+                target: TexTarget::Color2D,
+                offset: [None, None, None],
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn w22c_lower_tex_tld_txd_exact_ir() {
+        use crate::ir::{TexLodMode, TexTarget};
+        const PT: u64 = 7u64 << 16;
+
+        let lod_kind = |m: TexLodMode| -> u8 {
+            match m {
+                TexLodMode::Implicit => 0,
+                TexLodMode::Bias(_) => 1,
+                TexLodMode::ExplicitLod(_) => 2,
+            }
+        };
+
+        // 1. TEX: blod 0..7 with write_mask = 0x3 (2 outputs, kills mask bit mutants) + DC-only (no aoffi).
+        for (blod, exp_mode) in [(0u64, 0u8), (1, 2), (2, 1), (3, 2), (6, 1), (7, 2)] {
+            let insn = (0xC000u64 << 48)
+                | (blod << 55)
+                | (1u64 << 54) // aoffi
+                | (7u64 << 51)
+                | (1u64 << 50) // dc
+                | (4u64 << 36) // cbuf_off = 4 -> 0x10
+                | (0x3u64 << 31) // write_mask = RG (2 components)
+                | (2u64 << 28) // 2D
+                | (6u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[insn]);
+            assert!(
+                prog.blocks[0].insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::SampleTex {
+                        cbuf_byte_offset: 0x10,
+                        target: TexTarget::Color2D,
+                        lod,
+                        dref: Some(_),
+                        offset: [Some(_), Some(_), None],
+                        ..
+                    } if lod_kind(lod) == exp_mode
+                        && (blod != 1
+                            || matches!(
+                                lod,
+                                TexLodMode::ExplicitLod(lv)
+                                    if prog.get_inst(lv).is_some_and(|v| v.inst == Inst::ConstF32(0))
+                            ))
+                )),
+                "TEX blod={blod} mismatch"
+            );
+            let ext_cnt = prog.blocks[0]
+                .insts
+                .iter()
+                .filter(|n| matches!(n.inst, Inst::Vec4ExtractF32 { .. }))
+                .count();
+            assert_eq!(ext_cnt, 0, "DC TEX should not ExtractVec4");
+        }
+        // TEX 2D with dc=false, aoffi=true, blod=0, write_mask=0x1 (1 component -> kills & -> ^).
+        let tex_aoffi_only = (0xC000u64 << 48)
+            | (1u64 << 54)
+            | (7u64 << 51)
+            | (0x1u64 << 31)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let prog_ao = lower_fs_ir(&[tex_aoffi_only]);
+        assert!(prog_ao.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::SampleTex {
+                offset: [Some(_), Some(_), None],
+                ..
+            }
+        )));
+        assert_eq!(
+            prog_ao.blocks[0]
+                .insts
+                .iter()
+                .filter(|n| matches!(n.inst, Inst::Vec4ExtractF32 { .. }))
+                .count(),
+            1
+        );
+
+        // 2. TLD: 2D with AOFFI + write_mask=0x1 + cbuf_off=4 -> FetchTex with non-None coords & 1 Vec4ExtractF32.
+        let tld_2d_aoffi = (0xDC00u64 << 48)
+            | (7u64 << 51) // sparse_pred = PT
+            | (4u64 << 36)
+            | (1u64 << 35) // aoffi
+            | (0x1u64 << 31)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let prog_tld = lower_fs_ir(&[tld_2d_aoffi]);
+        assert!(prog_tld.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::FetchTex {
+                cbuf_byte_offset: 0x10,
+                target: TexTarget::Color2D,
+                coords: [Some(_), Some(_), None, None],
+                offset: [Some(_), Some(_), None],
+                ..
+            }
+        )));
+        assert_eq!(
+            prog_tld.blocks[0]
+                .insts
+                .iter()
+                .filter(|n| matches!(n.inst, Inst::Vec4ExtractF32 { .. }))
+                .count(),
+            1
+        );
+
+        // 3. TXD: 1D (0), Array1D (1), 2D (2), Array2D (3) + AOFFI + write_mask=0x1 + cbuf_off=4.
+        for (dim, exp_target, exp_coords, exp_grads) in [
+            (0u64, TexTarget::Color1D, 1usize, 1usize),
+            (1, TexTarget::ColorArray1D, 2, 1),
+            (2, TexTarget::Color2D, 2, 2),
+            (3, TexTarget::ColorArray2D, 3, 2),
+        ] {
+            let insn = (0xDE00u64 << 48)
+                | (7u64 << 51)
+                | (4u64 << 36)
+                | (1u64 << 35) // aoffi
+                | (0x1u64 << 31)
+                | (dim << 28)
+                | (8u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[insn]);
+            assert!(
+                prog.blocks[0].insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::SampleTexGrad {
+                        cbuf_byte_offset: 0x10,
+                        target,
+                        coords,
+                        ddx,
+                        offset,
+                        ..
+                    } if target == exp_target
+                        && coords.iter().filter(|c| c.is_some()).count() == exp_coords
+                        && ddx.iter().filter(|g| g.is_some()).count() == exp_grads
+                        && offset[0].is_some()
+                )),
+                "TXD dim={dim} mismatch"
+            );
+            assert_eq!(
+                prog.blocks[0]
+                    .insts
+                    .iter()
+                    .filter(|n| matches!(n.inst, Inst::Vec4ExtractF32 { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn w22c_lower_tld4_and_tld4s_exact_ir() {
+        use crate::ir::TexTarget;
+        const PT: u64 = 7u64 << 16;
+
+        // 1. TLD4: component 0..=3, aoffi, dc, cbuf_off=4, write_mask=0x3, target 2D (2) & Array2D (3).
+        for (comp, aoffi, dc, dim, exp_target) in [
+            (0u64, false, false, 2u64, TexTarget::Color2D),
+            (1, true, false, 2, TexTarget::Color2D),
+            (2, false, true, 3, TexTarget::ColorArray2D),
+            (3, true, true, 2, TexTarget::Color2D),
+        ] {
+            let insn = (0xC800u64 << 48)
+                | (comp << 56)
+                | (u64::from(aoffi) << 54)
+                | (7u64 << 51)
+                | (u64::from(dc) << 50)
+                | (4u64 << 36)
+                | (0x1u64 << 31)
+                | (dim << 28)
+                | (8u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[insn]);
+            assert!(
+                prog.blocks[0].insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::GatherTex {
+                        cbuf_byte_offset: 0x10,
+                        target,
+                        component,
+                        dref,
+                        offset,
+                        ..
+                    } if target == exp_target
+                        && u64::from(component) == comp
+                        && dref.is_some() == dc
+                        && offset[0].is_some() == aoffi
+                )),
+                "TLD4 comp={comp} aoffi={aoffi} dc={dc} mismatch"
+            );
+            assert_eq!(
+                prog.blocks[0]
+                    .insts
+                    .iter()
+                    .filter(|n| matches!(n.inst, Inst::Vec4ExtractF32 { .. }))
+                    .count(),
+                1
+            );
+        }
+        // TLD4_b (bindless): component=2 at bits 39:38, offset_type=1 (aoffi) at bits 37:36, handle from c[1][0x08].
+        let ldc_r8 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (1u64 << 36) | (8u64 << 20) | PT | (255u64 << 8) | 8;
+        let tld4_b = (0xDEC0u64 << 48)
+            | (7u64 << 51)
+            | (2u64 << 38) // component = 2
+            | (1u64 << 36) // offset_type = 1 (aoffi)
+            | (0x3u64 << 31)
+            | (2u64 << 28)
+            | (8u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let prog_b = lower_fs_ir(&[ldc_r8, tld4_b]);
+        assert!(prog_b.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::GatherTex {
+                cbuf_binding: Some(1),
+                cbuf_byte_offset: 8,
+                component: 2,
+                offset: [Some(_), Some(_), None],
+                ..
+            }
+        )));
+
+        // 2. TLD4S: inverted bit 55 (0=F32, 1=F16), component 0..=3, aoffi, dc, cbuf_off=4.
+        for (is_f16, comp, aoffi, dc) in [
+            (false, 0u64, false, false),
+            (false, 1, true, false),
+            (false, 2, false, true),
+            (true, 3, true, true),
+        ] {
+            let insn = (0xDF00u64 << 48)
+                | (u64::from(is_f16) << 55)
+                | (comp << 52)
+                | (u64::from(aoffi) << 51)
+                | (u64::from(dc) << 50)
+                | (4u64 << 36)
+                | (2u64 << 28)
+                | (6u64 << 20)
+                | PT
+                | (4u64 << 8);
+            let prog = lower_fs_ir(&[insn]);
+            let insts = &prog.blocks[0].insts;
+            assert!(
+                insts.iter().any(|n| matches!(
+                    n.inst,
+                    Inst::GatherTex {
+                        cbuf_byte_offset: 0x10,
+                        target: TexTarget::Color2D,
+                        component,
+                        dref,
+                        offset,
+                        ..
+                    } if u64::from(component) == comp
+                        && dref.is_some() == dc
+                        && offset[0].is_some() == aoffi
+                )),
+                "TLD4S f16={is_f16} comp={comp} aoffi={aoffi} dc={dc} mismatch"
+            );
+            assert_eq!(
+                insts
+                    .iter()
+                    .any(|n| matches!(n.inst, Inst::PackHalf2x16 { .. })),
+                is_f16
+            );
+        }
+    }
 }

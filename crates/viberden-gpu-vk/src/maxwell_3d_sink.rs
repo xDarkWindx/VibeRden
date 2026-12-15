@@ -909,10 +909,27 @@ const fn ceil_div_u32(n: u32, d: u32) -> u32 {
 }
 
 const fn shrink_block_height_log2(mut bh: u8, blocks_y: u32) -> u8 {
-    while bh > 0 && (1u32 << (bh.saturating_add(3))) > blocks_y {
+    let mut step = 0u8;
+    while step < 8 {
+        if bh == 0 || (1u32 << (bh.saturating_add(3))) <= blocks_y {
+            break;
+        }
         bh = bh.saturating_sub(1);
+        step = step.saturating_add(1);
     }
     bh
+}
+
+const fn shrink_block_depth_log2(mut bd: u8, depth: u32) -> u8 {
+    let mut step = 0u8;
+    while step < 8 {
+        if bd == 0 || (1u32 << bd) <= depth {
+            break;
+        }
+        bd = bd.saturating_sub(1);
+        step = step.saturating_add(1);
+    }
+    bd
 }
 
 fn read_descriptor_words(
@@ -1043,11 +1060,7 @@ fn read_tic_block_linear_chain(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
         let mip_height_log2 = shrink_block_height_log2(base_height_log2, by);
         let mip_depth_log2 = if is_3d {
-            let mut depth_log2 = base_depth_log2;
-            while depth_log2 > 0 && (1u32 << depth_log2) > md {
-                depth_log2 = depth_log2.saturating_sub(1);
-            }
-            depth_log2
+            shrink_block_depth_log2(base_depth_log2, md)
         } else {
             0
         };
@@ -15935,7 +15948,7 @@ mod tests {
 
     #[test]
     fn w22c_tsc_full_sampler_and_custom_border_fail_closed() {
-        use viberden_hw_spec::maxwell::TscDescriptor;
+        use viberden_hw_spec::maxwell::{DepthCompareFunc, TscDescriptor};
 
         // Full TSC: address_u=Border(3), address_v=MirrorOnceClampToEdge(6), address_w=Wrap(0),
         // compare_enable=1, compare_op=Less(1), max_aniso=3 (8x), mag=Linear(2), min=Linear(2),
@@ -15991,6 +16004,66 @@ mod tests {
                 op: "maxwell3d_tsc_custom_border_color"
             }
         );
+
+        // Cover all 8 map_tsc_compare_op variants and all 6 map_tsc_max_anisotropy encodings.
+        let cmp_pairs = [
+            (
+                DepthCompareFunc::Never,
+                crate::maxwell_3d_state::CompareOp::Never,
+            ),
+            (
+                DepthCompareFunc::Less,
+                crate::maxwell_3d_state::CompareOp::Less,
+            ),
+            (
+                DepthCompareFunc::Equal,
+                crate::maxwell_3d_state::CompareOp::Equal,
+            ),
+            (
+                DepthCompareFunc::LessEqual,
+                crate::maxwell_3d_state::CompareOp::LessOrEqual,
+            ),
+            (
+                DepthCompareFunc::Greater,
+                crate::maxwell_3d_state::CompareOp::Greater,
+            ),
+            (
+                DepthCompareFunc::NotEqual,
+                crate::maxwell_3d_state::CompareOp::NotEqual,
+            ),
+            (
+                DepthCompareFunc::GreaterEqual,
+                crate::maxwell_3d_state::CompareOp::GreaterOrEqual,
+            ),
+            (
+                DepthCompareFunc::Always,
+                crate::maxwell_3d_state::CompareOp::Always,
+            ),
+        ];
+        for (func, exp) in cmp_pairs {
+            assert_eq!(super::map_tsc_compare_op(func), exp);
+        }
+        for (raw, exp) in [
+            (0u8, 1.0_f32),
+            (1, 2.0),
+            (2, 4.0),
+            (3, 8.0),
+            (4, 10.0),
+            (5, 12.0),
+            (6, 16.0),
+        ] {
+            assert_eq!(super::map_tsc_max_anisotropy(raw).to_bits(), exp.to_bits());
+        }
+        // Border mode on address_w alone triggers custom border validation; min_lod > 0 with max_lod == 0 preserves 0.0.
+        let mut w_bw = [0u32; 8];
+        w_bw[0] = 3 << 6; // address_w = Border
+        w_bw[1] = 1 | (1 << 4) | (2 << 6); // mipmap = Nearest
+        w_bw[2] = 256; // min_lod = 1.0, max_lod = 0.0
+        w_bw[4] = 0.25_f32.to_bits();
+        assert!(super::build_sampler_from_tsc(&TscDescriptor::decode(w_bw).unwrap()).is_err());
+        w_bw[4] = 0;
+        let cfg_bw = super::build_sampler_from_tsc(&TscDescriptor::decode(w_bw).unwrap()).unwrap();
+        assert_eq!(cfg_bw.max_lod_bits, 1.0_f32.to_bits());
     }
 
     #[test]
@@ -16002,6 +16075,9 @@ mod tests {
         assert_eq!(super::ceil_div_u32(7, 1), 7);
         assert_eq!(super::shrink_block_height_log2(4, 1), 0);
         assert_eq!(super::shrink_block_height_log2(4, 16), 1);
+        assert_eq!(super::shrink_block_depth_log2(3, 1), 0);
+        assert_eq!(super::shrink_block_depth_log2(3, 4), 2);
+        assert_eq!(super::shrink_block_depth_log2(0, 4), 0);
 
         // Block-linear BC1 (DXT1, fmt=0x24) 8x8 with 2 mip levels (8x8 = 2x2 blocks, 4x4 = 1x1 block)
         // + swizzle [G, B, A, One] + normalized_coords = false.
@@ -16060,6 +16136,62 @@ mod tests {
         assert_eq!(cube_dec.target, TexTarget::ColorCube);
         assert_eq!(cube_dec.array_layers, 6);
         assert_eq!(cube_dec.pixels.len(), 6 * 8);
+
+        // 3D texture (tex_type=2, 4x4x4 RGBA8, 2 mips, res_min_mip=1, res_max_mip=1) -> 2x2x2 = 32 bytes.
+        let mut tex3d_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 2);
+        tex3d_w[3] |= (1 << 28) | (1 << 6); // max_mip_level=1, block_depth_log2=1
+        tex3d_w[5] = (4 - 1) | ((4 - 1) << 16) | (1 << 31); // height=4, depth=4
+        tex3d_w[7] = 1 | (1 << 4); // res_min_mip=1, res_max_mip=1
+        let d3 = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(tex3d_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(d3.target, TexTarget::Color3D);
+        assert_eq!((d3.width, d3.height, d3.depth), (2, 2, 2));
+        assert_eq!(d3.pixels.len(), 2 * 2 * 2 * 4);
+
+        // Multi-layer Array2D (block_height_log2=2 -> gob_block=2048, mip0 foot=512 -> layer_stride=2048):
+        // layer 0 has 0xAA, layer 1 at +2048 has 0xBB. Tests both array_layers > 1 and base_layer > 0!
+        bus.write_bytes(tex_va, &[0xAAu8; 4]);
+        bus.write_bytes(tex_va + 2048, &[0xBBu8; 4]);
+        let mut arr_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 2, 5); // TwoDArray (5), block_h=2
+        arr_w[5] = (4 - 1) | ((2 - 1) << 16) | (1 << 31); // height=4, depth(layers)=2
+        let arr_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(arr_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(arr_dec.array_layers, 2);
+        assert_eq!(arr_dec.pixels[0], 0xAA);
+        assert_eq!(arr_dec.pixels[64], 0xBB);
+
+        // Single-layer view with base_layer=1 (w4[18:16] = 1) reads directly from +2048 (0xBB).
+        let mut bl1_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 2, 5);
+        bl1_w[4] |= 1 << 16; // base_layer = 1
+        bl1_w[5] = (4 - 1) | (1 << 31); // depth(layers)=1
+        let bl1_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(bl1_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bl1_dec.array_layers, 1);
+        assert_eq!(bl1_dec.pixels[0], 0xBB);
+
+        // Pitch texture with mip_levels > 1 fails closed with maxwell3d_tic_layout.
+        let mut pitch_mip = make_tic_a8b8g8r8(tex_va, 4, 4, false, 32, 1);
+        pitch_mip[3] |= 1 << 28; // max_mip_level = 1
+        pitch_mip[7] = 1 << 4; // res_max_mip_level = 1
+        assert_eq!(
+            super::read_tic_texture_data(
+                &viberden_hw_spec::maxwell::TicDescriptor::decode(pitch_mip).unwrap(),
+                &mut bus,
+            )
+            .err(),
+            Some(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_layout"
+            })
+        );
 
         // compute_unnormalized_tex_masks tracks VS/FS bits and ignores normalized / slot >= 128.
         let make_tex = |stage, slot, normalized_coords| super::DecodedTexture2d {

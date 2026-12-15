@@ -2570,8 +2570,13 @@ impl VkMaxwell3dSink {
             .translate_config
             .device_caps
             .effective_ssbo_offset_align();
-        record_ssbo_alias_reject(
-            fetch_all_draw_ssbos(vs_ssbos, fs_ssbos, cbufs, align, bus),
+        fetch_all_draw_ssbos_recorded(
+            vs_ssbos,
+            fs_ssbos,
+            cbufs,
+            align,
+            bus,
+            &mut self.ssbo_probed_bytes,
             &mut self.ssbo_alias_rejects,
         )
     }
@@ -3246,15 +3251,17 @@ fn fetch_stage_ssbos(
     Ok(())
 }
 
-/// Pre-draw SSBO alias check: rejects RW+RO overlapping bindings fail-closed while allowing
-/// RW+RW shared-pool bindings to proceed to post-draw diff-based span collision checks (`D-W22P1-6`).
+/// Conservative pre-draw SSBO alias check (`docs/architecture.md:1322-1324`, `#285 [B1]`):
+/// rejects any physically overlapping pair where at least one binding is writable (`RW+RW` or
+/// `RW+RO`, whether same GPU VA or distinct GPU VAs aliasing the same physical backing) fail-closed
+/// before the draw so independent per-binding snapshots can never tear atomic/writeback state.
 fn reject_overlapping_writable_ssbos(
     mut ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     bus: &dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     while let Some((&(range_i, writable_i), rest)) = ranges.split_first() {
         for &(range_j, writable_j) in rest {
-            if writable_i != writable_j && gpu_ranges_alias(range_i, range_j, bus)? {
+            if (writable_i || writable_j) && gpu_ranges_alias(range_i, range_j, bus)? {
                 return Err(GpuExecError::UnsupportedOp {
                     op: "maxwell3d_ssbo_overlapping_writable_alias",
                 });
@@ -3334,6 +3341,51 @@ type FetchedDrawSsbos = (
     u64,
 );
 
+fn fetch_all_draw_ssbos_recorded(
+    vs_ssbos: &[SsboBinding],
+    fs_ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+    probed_bytes: &mut u64,
+    alias_rejects: &mut u64,
+) -> Result<FetchedDrawSsbos, GpuExecError> {
+    let mut acc = StageSsboAcc::default();
+    let fetch_res = fetch_stage_ssbos(
+        ShaderStage::Vertex,
+        vs_ssbos,
+        cbufs,
+        effective_align,
+        bus,
+        &mut acc,
+    )
+    .and_then(|()| {
+        fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            fs_ssbos,
+            cbufs,
+            effective_align,
+            bus,
+            &mut acc,
+        )
+    });
+    // #286 [D2]: Always account for bytes already probed from guest memory, even if a later
+    // binding fails or the draw is subsequently rejected for overlapping writable SSBO aliases.
+    *probed_bytes = probed_bytes.saturating_add(acc.probed_bytes);
+    fetch_res?;
+    record_ssbo_alias_reject(
+        reject_overlapping_writable_ssbos(&acc.ranges, bus),
+        alias_rejects,
+    )?;
+    Ok((
+        acc.slices,
+        acc.writebacks,
+        acc.any_cap_hit,
+        acc.probed_bytes,
+    ))
+}
+
+#[cfg(test)]
 fn fetch_all_draw_ssbos(
     vs_ssbos: &[SsboBinding],
     fs_ssbos: &[SsboBinding],
@@ -3341,30 +3393,17 @@ fn fetch_all_draw_ssbos(
     effective_align: u32,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
-    let mut acc = StageSsboAcc::default();
-    fetch_stage_ssbos(
-        ShaderStage::Vertex,
+    let mut probed = 0u64;
+    let mut rejects = 0u64;
+    fetch_all_draw_ssbos_recorded(
         vs_ssbos,
-        cbufs,
-        effective_align,
-        bus,
-        &mut acc,
-    )?;
-    fetch_stage_ssbos(
-        ShaderStage::Fragment,
         fs_ssbos,
         cbufs,
         effective_align,
         bus,
-        &mut acc,
-    )?;
-    reject_overlapping_writable_ssbos(&acc.ranges, bus)?;
-    Ok((
-        acc.slices,
-        acc.writebacks,
-        acc.any_cap_hit,
-        acc.probed_bytes,
-    ))
+        &mut probed,
+        &mut rejects,
+    )
 }
 
 fn read_bounded_gpu_buffer(
@@ -4370,13 +4409,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut cbufs,
         )?;
 
-        let (ssbos, ssbo_writebacks, ssbo_cap_hit, ssbo_probed) = self.fetch_draw_ssbos_recorded(
+        let (ssbos, ssbo_writebacks, ssbo_cap_hit, _) = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             &cbufs,
             bus,
         )?;
-        self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_probed);
         record_ssbo_bind_range_cap_hit(
             ssbo_cap_hit,
             &mut self.ssbo_bind_range_cap_hits,
@@ -4471,10 +4509,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let reply = self.finish_worker_reply(reply_rx.recv())?;
-        record_ssbo_alias_reject(
-            write_draw_readbacks_to_bus(&ctx.rts, zeta_state, &ssbo_writebacks, reply, bus),
-            &mut self.ssbo_alias_rejects,
-        )
+        write_draw_readbacks_to_bus(&ctx.rts, zeta_state, &ssbo_writebacks, reply, bus)
     }
 }
 
@@ -4492,43 +4527,6 @@ fn span_to_gpu_range(
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
     viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(dst_va), ByteLen::new(span_len))
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
-}
-
-fn reject_colliding_writable_ssbo_diffs(
-    ssbo_writebacks: &[SsboWritebackEntry],
-    mut ssbo_readbacks: &[(u32, Vec<u8>)],
-    bus: &dyn GpuMemoryBus,
-) -> Result<(), GpuExecError> {
-    while let Some(((binding_i, bytes_i), rest)) = ssbo_readbacks.split_first() {
-        ssbo_readbacks = rest;
-        let Some(entry_i) = ssbo_writebacks.iter().find(|e| e.binding == *binding_i) else {
-            continue;
-        };
-        let logical_i = bytes_i
-            .get(entry_i.sub_offset..)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
-        for (binding_j, bytes_j) in rest {
-            let Some(entry_j) = ssbo_writebacks.iter().find(|e| e.binding == *binding_j) else {
-                continue;
-            };
-            let logical_j = bytes_j
-                .get(entry_j.sub_offset..)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
-            for_each_changed_byte_span(&entry_i.upload_logical, logical_i, |span_i| {
-                let range_i = span_to_gpu_range(entry_i.guest_va, &span_i)?;
-                for_each_changed_byte_span(&entry_j.upload_logical, logical_j, |span_j| {
-                    let range_j = span_to_gpu_range(entry_j.guest_va, &span_j)?;
-                    if gpu_ranges_alias(range_i, range_j, bus)? {
-                        return Err(GpuExecError::UnsupportedOp {
-                            op: "maxwell3d_ssbo_overlapping_writable_alias",
-                        });
-                    }
-                    Ok(())
-                })
-            })?;
-        }
-    }
-    Ok(())
 }
 
 type DrawReplyPayload = (
@@ -4549,9 +4547,6 @@ fn write_draw_readbacks_to_bus(
     (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks): DrawReplyPayload,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
-    // D-W22P1-6: Validate that no two writable SSBOs modified aliasing spans before publishing
-    // any bytes to guest RAM (allows shared-pool RW+RW bindings writing disjoint sub-ranges).
-    reject_colliding_writable_ssbo_diffs(ssbo_writebacks, &ssbo_readbacks, bus)?;
     for (binding, bytes) in ssbo_readbacks {
         if let Some(entry) = ssbo_writebacks.iter().find(|e| e.binding == binding) {
             // Publish ONLY changed spans inside [sub_offset..] relative to the upload snapshot:
@@ -16121,12 +16116,17 @@ mod tests {
                 },
             ]
         };
-        // Same page / cross-VA physical alias: RW+RO and RO+RW fail closed pre-draw!
+        // Same page / cross-VA physical alias: RW+RW, RW+RO, and RO+RW all fail closed pre-draw (#285 [B1])!
         for (a, b, w0, w1) in [
-            (0x1_0000u64, 0x1_0004u64, true, false),
-            (0x1_0000, 0x1_0004, false, true),
-            (0x1_0000, 0x5_0000, true, false), // Cross-VA physical alias!
-            (0x5_0000, 0x1_0000, false, true), // Cross-VA physical alias reversed!
+            (0x1_0000u64, 0x1_0000u64, true, true), // Same GPU VA RW+RW
+            (0x1_0000, 0x1_0004, true, true),       // Same page RW+RW
+            (0x1_0004, 0x1_0000, true, true),       // Same page RW+RW reversed
+            (0x1_0000, 0x5_0000, true, true),       // Cross-VA physical alias RW+RW
+            (0x5_0000, 0x1_0000, true, true),       // Cross-VA physical alias RW+RW reversed
+            (0x1_0000, 0x1_0004, true, false),      // Same page RW+RO
+            (0x1_0000, 0x1_0004, false, true),      // Same page RO+RW
+            (0x1_0000, 0x5_0000, true, false),      // Cross-VA physical alias RW+RO
+            (0x5_0000, 0x1_0000, false, true),      // Cross-VA physical alias RO+RW
         ] {
             let cbufs = make_cbuf(a, b);
             let ssbos = ssbo_pair(w0, w1);
@@ -16138,14 +16138,11 @@ mod tests {
             );
             assert_eq!(bus.inner.read_bytes(0x1_0000, 64), initial_page);
         }
-        // RO+RO overlapping, disjoint RW+RW, and shared-pool RW+RW (checked diff-based post-draw)
-        // are allowed through pre-draw fetch.
+        // RO+RO overlapping (same-VA and cross-VA) and physically disjoint RW+RW are allowed.
         for (a, b, w0, w1) in [
             (0x1_0000u64, 0x1_0004u64, false, false),
             (0x1_0000, 0x5_0000, false, false),
             (0x1_0000, 0x2_0000, true, true),
-            (0x1_0000, 0x1_0004, true, true),
-            (0x1_0004, 0x1_0000, true, true),
         ] {
             let cbufs = make_cbuf(a, b);
             let ssbos = ssbo_pair(w0, w1);
@@ -16205,18 +16202,21 @@ mod tests {
     }
 
     #[test]
-    fn w22_ssbo_diff_based_rw_alias_rejects_and_probed_bytes_counters() {
-        use super::{fetch_all_draw_ssbos, record_ssbo_alias_reject, write_draw_readbacks_to_bus};
+    fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
+        use super::{record_ssbo_alias_reject, write_draw_readbacks_to_bus};
         use viberden_shader::SsboBinding;
 
-        let sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
         assert_eq!(sink.ssbo_alias_rejects(), 0);
         assert_eq!(sink.ssbo_probed_bytes(), 0);
 
-        // Shared heap pool at 0x1_0000 (64 B) with cross-VA physical alias at 0x5_0000.
         let mut inner = SparseBus::default();
         inner.map_zero(0x1_0000, 64);
-        let initial_page = [0xA5u8; 64];
+        inner.map_zero(0x2_0000, 32);
+        // #286 [B1] stale-read setup: word0 = 0xAA, word1 = 0x00, rest 0xA5.
+        let mut initial_page = [0xA5u8; 64];
+        initial_page[0..4].copy_from_slice(&0xAAu32.to_le_bytes());
+        initial_page[4..8].copy_from_slice(&0x00u32.to_le_bytes());
         inner.write_bytes(0x1_0000, &initial_page);
         let mut bus = AliasingBus {
             inner,
@@ -16224,206 +16224,81 @@ mod tests {
             target_va: 0x1_0000,
             alias_len: 64,
         };
-        let ssbos = [
-            SsboBinding {
-                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
-                cbuf_binding: 0,
-                cbuf_byte_offset: 0,
-                writable: true,
-                min_byte_range: 4,
-            },
-            SsboBinding {
-                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
-                cbuf_binding: 0,
-                cbuf_byte_offset: 8,
-                writable: true,
-                min_byte_range: 4,
-            },
-        ];
         let make_cbuf = |a: u64, b: u64| {
             let mut buf = vec![0u8; 16];
             buf[0..8].copy_from_slice(&a.to_le_bytes());
             buf[8..16].copy_from_slice(&b.to_le_bytes());
             vec![(ShaderStage::Fragment, 0u32, buf)]
         };
+        let ssbo_pair = |w0: bool, w1: bool| {
+            [
+                SsboBinding {
+                    binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+                    cbuf_binding: 0,
+                    cbuf_byte_offset: 0,
+                    writable: w0,
+                    min_byte_range: 4,
+                },
+                SsboBinding {
+                    binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
+                    cbuf_binding: 0,
+                    cbuf_byte_offset: 8,
+                    writable: w1,
+                    min_byte_range: 4,
+                },
+            ]
+        };
 
-        // 1) Shared-pool RW+RW (0x1_0000 and 0x1_0004) writing DISJOINT spans succeeds!
-        let cbufs = make_cbuf(0x1_0000, 0x1_0004);
-        let (slices, writebacks, _, probed) =
-            fetch_all_draw_ssbos(&[], &ssbos, &cbufs, 16, &mut bus).unwrap();
-        assert_eq!(probed, 128);
-        let mut rb0 = slices[0].2.clone();
-        let mut rb1 = slices[1].2.clone();
-        rb0[0..4].copy_from_slice(&0x1111_2222u32.to_le_bytes()); // VA 0x1_0000..0x1_0004
-        rb1[20..24].copy_from_slice(&0x3333_4444u32.to_le_bytes()); // VA 0x1_0014..0x1_0018
-        let mut rejects = 0u64;
-        record_ssbo_alias_reject(
-            write_draw_readbacks_to_bus(
+        // 1) Same GPU VA RW+RW (#285 [B1] / #286 [B1] stale-read & atomic-tear setup),
+        //    cross-VA RW+RW, and RW+RO all fail closed pre-draw, incrementing BOTH
+        //    ssbo_alias_rejects() and ssbo_probed_bytes() (#286 [D2]) while leaving guest RAM untouched.
+        for (expected_rejects, expected_probed, a, b, w0, w1) in [
+            (1u64, 128u64, 0x1_0000u64, 0x1_0000u64, true, true), // Same GPU VA RW+RW
+            (2, 256, 0x1_0000, 0x5_0000, true, true), // Distinct GPU VAs aliasing same phys word
+            (3, 384, 0x1_0000, 0x1_0004, true, false), // RW+RO physical alias
+        ] {
+            let err =
+                sink.fetch_draw_ssbos_recorded(&[], &ssbo_pair(w0, w1), &make_cbuf(a, b), &mut bus);
+            assert_eq!(
+                err,
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_ssbo_overlapping_writable_alias"
+                })
+            );
+            assert_eq!(sink.ssbo_alias_rejects(), expected_rejects);
+            assert_eq!(sink.ssbo_probed_bytes(), expected_probed);
+            assert_eq!(bus.inner.read_bytes(0x1_0000, 64), initial_page);
+            assert_eq!(bus.inner.read_bytes(0x1_0000, 4), 0xAAu32.to_le_bytes());
+            assert_eq!(bus.inner.read_bytes(0x1_0004, 4), 0x00u32.to_le_bytes());
+        }
+
+        // 2) Physically aliased RO+RO succeeds without incrementing ssbo_alias_rejects.
+        let (_, wb_ro, _, probed_ro) = sink
+            .fetch_draw_ssbos_recorded(
                 &[],
-                None,
-                &writebacks,
-                (
-                    Vec::new(),
-                    None,
-                    None,
-                    vec![(ssbos[0].binding, rb0), (ssbos[1].binding, rb1)],
-                ),
+                &ssbo_pair(false, false),
+                &make_cbuf(0x1_0000, 0x5_0000),
                 &mut bus,
-            ),
-            &mut rejects,
-        )
-        .unwrap();
-        assert_eq!(rejects, 0);
-        assert_eq!(
-            bus.inner.read_bytes(0x1_0000, 4),
-            0x1111_2222u32.to_le_bytes()
-        );
-        assert_eq!(
-            bus.inner.read_bytes(0x1_0014, 4),
-            0x3333_4444u32.to_le_bytes()
-        );
+            )
+            .unwrap();
+        assert_eq!(wb_ro.len(), 0);
+        assert_eq!(probed_ro, 128);
+        assert_eq!(sink.ssbo_alias_rejects(), 3);
+        assert_eq!(sink.ssbo_probed_bytes(), 512);
 
-        // 2) Shared-pool RW+RW writing COLLIDING spans (both touch 0x1_0008..0x1_000C) fails closed
-        //    before mutating guest RAM and increments ssbo_alias_rejects!
-        let snapshot_before = bus.inner.read_bytes(0x1_0000, 64);
-        let (slices_c, wb_c, _, _) =
-            fetch_all_draw_ssbos(&[], &ssbos, &cbufs, 16, &mut bus).unwrap();
-        let mut rb0_c = slices_c[0].2.clone();
-        let mut rb1_c = slices_c[1].2.clone();
-        rb0_c[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
-        rb0_c[8..12].copy_from_slice(&0xAAAA_0001u32.to_le_bytes());
-        rb1_c[8..12].copy_from_slice(&0xBBBB_0002u32.to_le_bytes());
-        let err = record_ssbo_alias_reject(
-            write_draw_readbacks_to_bus(
+        // 3) Disjoint RW+RW (64 B + 32 B) succeeds and streams changed spans cleanly to guest RAM.
+        let both_writable = ssbo_pair(true, true);
+        let (slices, writebacks, _, probed) = sink
+            .fetch_draw_ssbos_recorded(
                 &[],
-                None,
-                &wb_c,
-                (
-                    Vec::new(),
-                    None,
-                    None,
-                    vec![(ssbos[0].binding, rb0_c), (ssbos[1].binding, rb1_c)],
-                ),
+                &both_writable,
+                &make_cbuf(0x1_0000, 0x2_0000),
                 &mut bus,
-            ),
-            &mut rejects,
-        );
-        assert_eq!(
-            err,
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_ssbo_overlapping_writable_alias"
-            })
-        );
-        assert_eq!(rejects, 1);
-        assert_eq!(
-            bus.inner.read_bytes(0x1_0000, 64),
-            snapshot_before,
-            "colliding RW+RW writeback must fail before writing any span"
-        );
-
-        // 3) Cross-VA physical alias (0x1_0000 vs 0x5_0000) colliding on offset 12..16 fails closed!
-        let cbufs_xva = make_cbuf(0x1_0000, 0x5_0000);
-        let (slices_x, wb_x, _, _) =
-            fetch_all_draw_ssbos(&[], &ssbos, &cbufs_xva, 16, &mut bus).unwrap();
-        let mut rb0_x = slices_x[0].2.clone();
-        let mut rb1_x = slices_x[1].2.clone();
-        rb0_x[12..16].copy_from_slice(&0xCAFE_0001u32.to_le_bytes());
-        rb1_x[12..16].copy_from_slice(&0xCAFE_0002u32.to_le_bytes());
-        let err_x = record_ssbo_alias_reject(
-            write_draw_readbacks_to_bus(
-                &[],
-                None,
-                &wb_x,
-                (
-                    Vec::new(),
-                    None,
-                    None,
-                    vec![(ssbos[0].binding, rb0_x), (ssbos[1].binding, rb1_x)],
-                ),
-                &mut bus,
-            ),
-            &mut rejects,
-        );
-        assert_eq!(
-            err_x,
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_ssbo_overlapping_writable_alias"
-            })
-        );
-        assert_eq!(rejects, 2);
-        assert_eq!(bus.inner.read_bytes(0x1_0000, 64), snapshot_before);
-
-        // Other errors do NOT increment ssbo_alias_rejects.
-        let other_err: Result<(), GpuExecError> =
-            Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"));
-        assert!(record_ssbo_alias_reject(other_err, &mut rejects).is_err());
-        assert_eq!(rejects, 2);
-    }
-
-    #[test]
-    fn w22_ssbo_sink_alias_reject_getter_and_distinct_length_diff_match() {
-        use super::{fetch_all_draw_ssbos, write_draw_readbacks_to_bus};
-        use viberden_shader::SsboBinding;
-
-        // 1) Exercise VkMaxwell3dSink::fetch_draw_ssbos_recorded + ssbo_alias_rejects() > 0.
-        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
-        let mut bus = SparseBus::default();
-        bus.map_zero(0x1_0000, 64);
-        bus.map_zero(0x2_0000, 32);
-        let mut cbuf_overlap = vec![0u8; 16];
-        cbuf_overlap[0..8].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        cbuf_overlap[8..16].copy_from_slice(&0x1_0004u64.to_le_bytes());
-        let rw_ro = [
-            SsboBinding {
-                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
-                cbuf_binding: 0,
-                cbuf_byte_offset: 0,
-                writable: true,
-                min_byte_range: 4,
-            },
-            SsboBinding {
-                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
-                cbuf_binding: 0,
-                cbuf_byte_offset: 8,
-                writable: false,
-                min_byte_range: 4,
-            },
-        ];
-        let err = sink.fetch_draw_ssbos_recorded(
-            &[],
-            &rw_ro,
-            &[(ShaderStage::Fragment, 0, cbuf_overlap)],
-            &mut bus,
-        );
-        assert_eq!(
-            err,
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_ssbo_overlapping_writable_alias"
-            })
-        );
-        assert_eq!(sink.ssbo_alias_rejects(), 1);
-
-        // 2) Distinct-length writable SSBOs (64 B vs 32 B) prove exact binding matching in
-        //    reject_colliding_writable_ssbo_diffs (swapping binding lookup fails length check).
-        let mut cbuf_disjoint = vec![0u8; 16];
-        cbuf_disjoint[0..8].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        cbuf_disjoint[8..16].copy_from_slice(&0x2_0000u64.to_le_bytes());
-        let both_writable = [
-            rw_ro[0],
-            SsboBinding {
-                writable: true,
-                ..rw_ro[1]
-            },
-        ];
-        let (slices, writebacks, _, probed) = fetch_all_draw_ssbos(
-            &[],
-            &both_writable,
-            &[(ShaderStage::Fragment, 0, cbuf_disjoint)],
-            16,
-            &mut bus,
-        )
-        .unwrap();
+            )
+            .unwrap();
         assert_eq!(probed, 96);
+        assert_eq!(sink.ssbo_alias_rejects(), 3);
+        assert_eq!(sink.ssbo_probed_bytes(), 608);
         let mut rb0 = slices[0].2.clone();
         let mut rb1 = slices[1].2.clone();
         rb0[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
@@ -16444,8 +16319,21 @@ mod tests {
             &mut bus,
         )
         .unwrap();
-        assert_eq!(bus.read_bytes(0x1_0000, 4), 0x1122_3344u32.to_le_bytes());
-        assert_eq!(bus.read_bytes(0x2_0000, 4), 0x5566_7788u32.to_le_bytes());
+        assert_eq!(
+            bus.inner.read_bytes(0x1_0000, 4),
+            0x1122_3344u32.to_le_bytes()
+        );
+        assert_eq!(
+            bus.inner.read_bytes(0x2_0000, 4),
+            0x5566_7788u32.to_le_bytes()
+        );
+
+        // 4) Non-alias errors do NOT increment ssbo_alias_rejects.
+        let mut rejects = 3u64;
+        let other_err: Result<(), GpuExecError> =
+            Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"));
+        assert!(record_ssbo_alias_reject(other_err, &mut rejects).is_err());
+        assert_eq!(rejects, 3);
     }
 
     #[test]

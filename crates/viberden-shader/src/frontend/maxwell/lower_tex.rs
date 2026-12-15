@@ -82,7 +82,16 @@ impl LowerCtx<'_> {
                 });
             }
         };
-        let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(sv));
+        let raw_val = self.emit(Some(IrType::U32), Inst::LoadSysVal(sv));
+        let val = if sv == SysVal::SubgroupLocalInvocationId && self.device_caps.subgroup_size > 32
+        {
+            // 580152dd [D1]: mask Maxwell SR_LANEID to 0..31 on Wave64+ hosts while keeping
+            // IR SysVal::SubgroupLocalInvocationId raw for SHFL partition math (`raw & !31`).
+            let mask31 = self.const_u32(31);
+            self.emit(Some(IrType::U32), Inst::BitAnd(raw_val, mask31))
+        } else {
+            raw_val
+        };
         self.write_u32(dest, val, guard);
         Ok(())
     }
@@ -2553,5 +2562,66 @@ mod tests {
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }
+    }
+
+    #[test]
+    fn w25b_s2r_laneid_masked_only_on_wave64() {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x000F, false)).unwrap();
+        let s2r_laneid = (0xF0C8u64 << 48) | PT; // S2R R0, SR_LANEID (sysreg 0)
+        let s2r_eqmask = (0xF0C8u64 << 48) | (56u64 << 20) | PT; // S2R R0, SR_EQMASK
+        let code_lane = pack_bundles(&[s2r_laneid, EXIT]);
+        let code_mask = pack_bundles(&[s2r_eqmask, EXIT]);
+
+        let cfg32 = TranslateConfig {
+            device_caps: crate::contract::DeviceCaps {
+                subgroup_size: 32,
+                ..crate::contract::DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let cfg64 = TranslateConfig {
+            device_caps: crate::contract::DeviceCaps {
+                subgroup_size: 64,
+                ..crate::contract::DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+
+        let insts_32: Vec<Inst> = lower_maxwell(&hdr, &code_lane, &cfg32)
+            .unwrap()
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect();
+        let insts_64: Vec<Inst> = lower_maxwell(&hdr, &code_lane, &cfg64)
+            .unwrap()
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect();
+        let insts_eq64: Vec<Inst> = lower_maxwell(&hdr, &code_mask, &cfg64)
+            .unwrap()
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect();
+
+        assert!(
+            !insts_32.iter().any(|i| matches!(i, Inst::BitAnd(_, _))),
+            "Wave32 SR_LANEID must not emit extra & 31 mask"
+        );
+        assert!(
+            insts_64.contains(&Inst::ConstU32(31))
+                && insts_64.iter().any(|i| matches!(i, Inst::BitAnd(_, _))),
+            "Wave64 SR_LANEID must mask with & 31"
+        );
+        assert!(
+            !insts_eq64.iter().any(|i| matches!(i, Inst::BitAnd(_, _))),
+            "non-SR_LANEID S2R must not emit & 31 mask on Wave64"
+        );
     }
 }

@@ -886,9 +886,12 @@ mod tests {
         let vs_bad = pack_bundles(&[ald_tess_coord, EXIT]);
         assert!(lower_maxwell(&vs_hdr, &vs_bad, &cfg).is_err());
 
-        // Vertex AST emits StoreAttr (NOT StoreAttrVertex), while TCS non-patch AST emits StoreAttrVertex.
-        let ast_pos = (0xEFF0u64 << 48) | (1u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
-        let vs_ast = pack_bundles(&[ast_pos, EXIT]);
+        // Vertex AST emits StoreAttr (NOT StoreAttrVertex), while TCS non-patch AST emits
+        // StoreAttrVertex using vertex_reg when != REG_RZ and ConstU32(0) when == REG_RZ.
+        let mov_r1_2 = (0x0100u64 << 48) | PRED_PT | (0xFu64 << 12) | (2u64 << 20) | 1;
+        let ast_pos_v1 =
+            (0xEFF0u64 << 48) | (1u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+        let vs_ast = pack_bundles(&[mov_r1_2, ast_pos_v1, EXIT]);
         let vs_prog = lower_maxwell(&vs_hdr, &vs_ast, &cfg).unwrap().program;
         assert!(vs_prog.blocks.iter().any(|b| {
             b.insts.iter().any(|n| {
@@ -907,16 +910,23 @@ mod tests {
                 .any(|n| matches!(n.inst, Inst::StoreAttrVertex { .. }))
         }));
         let tcs_prog = lower_maxwell(&tcs32_hdr, &vs_ast, &cfg).unwrap().program;
-        assert!(tcs_prog.blocks.iter().any(|b| {
-            b.insts.iter().any(|n| {
-                matches!(
-                    n.inst,
-                    Inst::StoreAttrVertex {
-                        attr: AttrId::Position(0),
-                        ..
-                    }
-                )
-            })
-        }));
+        let mut saw_v2 = false;
+        for b in &tcs_prog.blocks {
+            for n in &b.insts {
+                if let Inst::StoreAttrVertex {
+                    attr: AttrId::Position(0),
+                    vertex,
+                    ..
+                } = n.inst
+                {
+                    assert_eq!(
+                        tcs_prog.get_inst(vertex).map(|v| &v.inst),
+                        Some(&Inst::ConstU32(2))
+                    );
+                    saw_v2 = true;
+                }
+            }
+        }
+        assert!(saw_v2);
     }
 }

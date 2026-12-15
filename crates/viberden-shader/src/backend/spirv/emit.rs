@@ -24,13 +24,13 @@ use crate::backend::spirv::ops::{
     EXEC_MODE_OUTPUT_LINE_STRIP, EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
     EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
     EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
-    EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, OP_ACCESS_CHAIN, OP_BITCAST,
+    EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
     OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE,
-    OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT,
-    OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE,
-    OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT,
-    OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID,
-    OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
+    OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST,
+    OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD,
+    OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
+    OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR,
+    OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
@@ -1336,7 +1336,22 @@ fn emit_load_attr_vertex_inst(
         reason: "invalid per-vertex input attribute for stage",
     })?;
     let var_id = b.declare_io_var(key)?;
-    let v_id = lookup_val(vertex, val_map)?;
+    let raw_v_id = lookup_val(vertex, val_map)?;
+    // #298 [D6]: clamp dynamic vertex index to 0..vertex_count - 1 to prevent SPIR-V OOB UB.
+    let max_v = b
+        .per_vertex_input_count()?
+        .ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "LoadAttrVertex requires per-vertex input stage",
+        })?
+        .saturating_sub(1);
+    let max_v_id = b.const_u32(max_v);
+    let v_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[b.ty_u32, v_id, b.glsl_ext_id, GLSL_UMIN, raw_v_id, max_v_id],
+    );
     let ptr_id = b.alloc_id();
     let res_id = b.alloc_id();
     if key == VarKey::InputPointSize {

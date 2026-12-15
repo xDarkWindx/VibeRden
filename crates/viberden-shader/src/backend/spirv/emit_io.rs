@@ -2833,4 +2833,97 @@ mod tests {
         assert!(has_arr_len(&fs1_spv, 8));
         assert!(!has_arr_len(&fs1_spv, 1));
     }
+
+    #[test]
+    fn w25b_laneid_wave64_mask_and_load_attr_vertex_clamp() {
+        use crate::backend::spirv::ops::{OP_BITWISE_AND, OP_CONSTANT, OP_EXT_INST};
+        use crate::contract::DeviceCaps;
+        use crate::ir::{AttrId, SysVal, TessControlInfo};
+
+        let mut budget = IrPassBudget::new(1024);
+
+        // 580152dd [D1]: SR_LANEID masked with & 31 iff subgroup_size > 32.
+        let mut lane_prog = IrProgram::new(ShaderStage::Fragment);
+        let bl = lane_prog.new_block();
+        let lane = lane_prog.emit(
+            bl,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let lane_f = lane_prog.emit(bl, Some(IrType::F32), Inst::BitcastU32ToF32(lane));
+        lane_prog.emit(
+            bl,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: lane_f,
+            },
+        );
+        lane_prog.emit(bl, None, Inst::Return);
+        collect_resources(&mut lane_prog, &mut budget).unwrap();
+        let caps32 = DeviceCaps {
+            subgroup_size: 32,
+            ..DeviceCaps::default()
+        };
+        let caps64 = DeviceCaps {
+            subgroup_size: 64,
+            ..DeviceCaps::default()
+        };
+        // Raw IR SysVal::SubgroupLocalInvocationId stays unmasked on Wave64 so SHFL partition math
+        // (`raw & !31`) preserves warp_base; Maxwell S2R SR_LANEID masking lives in `lower_s2r`.
+        let spv32 =
+            emit_spirv_with_config(&lane_prog, &caps32, &TranslateConfig::default()).unwrap();
+        let spv64 =
+            emit_spirv_with_config(&lane_prog, &caps64, &TranslateConfig::default()).unwrap();
+        assert!(!has_opcode(&spv32, OP_BITWISE_AND));
+        assert!(!has_opcode(&spv64, OP_BITWISE_AND));
+
+        // #298 [D6]: LoadAttrVertex clamps dynamic vertex index via GLSL UMin(v, vertex_count - 1).
+        let tess_caps = DeviceCaps {
+            supports_tessellation_shader: true,
+            ..DeviceCaps::default()
+        };
+        let tess_cfg = TranslateConfig {
+            device_caps: tess_caps,
+            ..TranslateConfig::default()
+        };
+        let mut tcs_load = IrProgram::new(ShaderStage::TessControl);
+        tcs_load.tess_control = Some(TessControlInfo { output_vertices: 3 });
+        let btl = tcs_load.new_block();
+        let v_dyn = tcs_load.emit(btl, Some(IrType::U32), Inst::ConstU32(99));
+        let loaded = tcs_load.emit(
+            btl,
+            Some(IrType::F32),
+            Inst::LoadAttrVertex {
+                attr: AttrId::Position(0),
+                vertex: v_dyn,
+            },
+        );
+        tcs_load.emit(
+            btl,
+            None,
+            Inst::StoreAttrVertex {
+                attr: AttrId::Position(0),
+                vertex: v_dyn,
+                value: loaded,
+            },
+        );
+        tcs_load.emit(btl, None, Inst::Return);
+        collect_resources(&mut tcs_load, &mut budget).unwrap();
+        let tcs_load_spv = emit_spirv_with_config(&tcs_load, &tess_caps, &tess_cfg).unwrap();
+        assert!(has_opcode(&tcs_load_spv, OP_EXT_INST));
+        let mut has_const_31 = false;
+        let mut p = 5usize;
+        while p < tcs_load_spv.len() {
+            let wc = (tcs_load_spv[p] >> 16) as usize;
+            if (tcs_load_spv[p] & 0xFFFF) as u16 == OP_CONSTANT
+                && wc == 4
+                && tcs_load_spv[p.saturating_add(3)] == 31
+            {
+                has_const_31 = true;
+            }
+            p = p.saturating_add(wc.max(1));
+        }
+        assert!(has_const_31);
+    }
 }

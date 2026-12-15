@@ -218,6 +218,12 @@ pub(crate) fn compute_fermi2d_blit_regions(
     let top_s = fixed_32_32_to_i32_exact(src_row0, op.src.height)?;
     let right_s = fixed_32_32_to_i32_exact(src_col1, op.src.width)?;
     let bottom_s = fixed_32_32_to_i32_exact(src_row1, op.src.height)?;
+    let fixed_one = 1_i64 << 32;
+    if op.origin == Fermi2dOrigin::Corner && (op.du_dx != fixed_one || op.dv_dy != fixed_one) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_corner_scaled_unsupported",
+        });
+    }
     if left_s == right_s || top_s == bottom_s {
         return Err(GpuExecError::InvalidSurface("fermi2d_degenerate_src_rect"));
     }
@@ -1058,6 +1064,19 @@ impl Drop for VkFermi2dSink {
 }
 
 impl Fermi2dBlitSink for VkFermi2dSink {
+    fn can_execute_2d_blit(&self, op: &Maxwell2dBlitOp) -> bool {
+        let Ok((src_vk, _)) = map_fermi2d_format_to_vk(op.src.format) else {
+            return false;
+        };
+        let Ok((dst_vk, _)) = map_fermi2d_format_to_vk(op.dst.format) else {
+            return false;
+        };
+        if validate_fermi2d_format_class_pair(src_vk, dst_vk).is_err() {
+            return false;
+        }
+        compute_fermi2d_blit_regions(op).is_ok()
+    }
+
     fn blit_2d(
         &mut self,
         op: &Maxwell2dBlitOp,
@@ -1595,5 +1614,274 @@ mod tests {
         assert!(alive.load(std::sync::atomic::Ordering::Acquire));
         drop(sink_drop);
         assert!(!alive.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn rtx_w26_delta1_b1_fermi2d_corner_vs_center_and_linear_fallback() {
+        use viberden_gpu_core::maxwell::{
+            FailClosed3dSink, FailClosedComputeSink, MaxwellChannelExecutor, fermi2d_reg,
+        };
+        use viberden_types::WorkSeq;
+
+        let mut bus = TestGpuBus::default();
+        let src_va = 0x0010_0000_u64;
+        let dst_va = 0x0011_0000_u64;
+        let pb_va = 0x0012_0000_u64;
+        // 4x1 RGBA8 row with distinct red channel bytes [10, 20, 30, 40].
+        let src_row: [u8; 16] = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+        bus.write_bytes(src_va, &src_row);
+        bus.write_bytes(dst_va, &[0_u8; 16]);
+
+        let hdr_inc = |method: u16, count: u32| -> u32 {
+            (1_u32 << 29) | (count << 16) | (3_u32 << 13) | u32::from(method)
+        };
+        let build_blit_pb = |dst_w: u32,
+                             sample_mode: u32,
+                             du_dx_frac: u32,
+                             du_dx_int: u32,
+                             src_x0_int: u32,
+                             dst_block_linear: bool|
+         -> Vec<u32> {
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
+            pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                u32::from(!dst_block_linear),
+                0,
+                1,
+                0,
+                dst_w * 4,
+                dst_w,
+                1,
+                0,
+                u32::try_from(dst_va).unwrap(),
+            ]);
+            pb.push(hdr_inc(fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                16,
+                4,
+                1,
+                0,
+                u32::try_from(src_va).unwrap(),
+            ]);
+            pb.extend_from_slice(&[hdr_inc(fermi2d_reg::OPERATION, 1), 3]);
+            pb.extend_from_slice(&[
+                hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1),
+                sample_mode,
+            ]);
+            pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[
+                0, 0, dst_w, 1, du_dx_frac, du_dx_int, 0, 1, 0, src_x0_int, 0, 0,
+            ]);
+            pb
+        };
+        let gpfifo_entry = |va: u64, words: usize| -> u64 { (va & !0x3) | ((words as u64) << 42) };
+
+        let mut exec =
+            MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(1, 1).unwrap())
+                .unwrap();
+        let mut sink_3d = FailClosed3dSink;
+        let mut sink_compute = FailClosedComputeSink;
+        let mut sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        let mut seq = 1_u64;
+        let mut submit_pb = |pb: &[u32], bus: &mut TestGpuBus, sink_2d: &mut VkFermi2dSink| {
+            let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
+            bus.write_bytes(pb_va, &pb_bytes);
+            let res = exec.submit_gpfifo_with_all_sinks(
+                WorkSeq::new(seq),
+                &[gpfifo_entry(pb_va, pb.len())],
+                bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                sink_2d,
+            );
+            seq += 1;
+            res
+        };
+
+        // 1. Corner + Point 4->2 (origin=Corner=1<<0, du_dx=2.0): CPU fallback yields exact corners [10, 30], 0 Vk blits.
+        let pb_corner = build_blit_pb(2, 0x01, 0, 2, 0, false);
+        submit_pb(&pb_corner, &mut bus, &mut sink_2d).unwrap();
+        let out_corner = bus.read_bytes(dst_va, 8);
+        assert_eq!([out_corner[0], out_corner[4]], [10, 30]);
+        assert_eq!(sink_2d.blits_executed(), 0);
+
+        // 2. Center + Point 4->2 (origin=Center=0, du_dx=2.0): Vulkan blit yields centers [20, 40].
+        let pb_center = build_blit_pb(2, 0x00, 0, 2, 0, false);
+        submit_pb(&pb_center, &mut bus, &mut sink_2d).unwrap();
+        let out_center = bus.read_bytes(dst_va, 8);
+        assert_eq!([out_center[0], out_center[4]], [20, 40]);
+        assert_eq!(sink_2d.blits_executed(), 1);
+
+        // 3. Negative step (du_dx = -1.0, src_x0 = 3) on linear surfaces -> CPU fallback reverses row [40, 30, 20, 10].
+        let pb_neg = build_blit_pb(4, 0x01, 0, (-1_i32).cast_unsigned(), 3, false);
+        submit_pb(&pb_neg, &mut bus, &mut sink_2d).unwrap();
+        let out_neg = bus.read_bytes(dst_va, 16);
+        assert_eq!(
+            [out_neg[0], out_neg[4], out_neg[8], out_neg[12]],
+            [40, 30, 20, 10]
+        );
+
+        // 4. Fractional step (du_dx = 1.5) & Corner+Bilinear (0x11) on linear surfaces -> CPU fallback succeeds.
+        let pb_frac = build_blit_pb(2, 0x01, 0x8000_0000, 1, 0, false);
+        submit_pb(&pb_frac, &mut bus, &mut sink_2d).unwrap();
+        let pb_corner_lin = build_blit_pb(2, 0x11, 0, 2, 0, false);
+        submit_pb(&pb_corner_lin, &mut bus, &mut sink_2d).unwrap();
+
+        // 5. Corner scaled (du_dx = 2.0) onto BlockLinear fails closed explicitly with fermi2d_corner_scaled_unsupported.
+        let pb_bl_err = build_blit_pb(2, 0x01, 0, 2, 0, true);
+        assert_eq!(
+            submit_pb(&pb_bl_err, &mut bus, &mut sink_2d).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "fermi2d_corner_scaled_unsupported",
+            }
+        );
+
+        assert_eq!(sink_2d.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w26_delta1_b1_fermi2d_differential_vs_cpu_oracle() {
+        use viberden_gpu_core::maxwell::{
+            FailClosed3dSink, FailClosedComputeSink, MaxwellChannelExecutor, fermi2d_reg,
+        };
+        use viberden_types::WorkSeq;
+
+        let src_va = 0x0020_0000_u64;
+        let dst_va = 0x0021_0000_u64;
+        let pb_va = 0x0022_0000_u64;
+        // 12x1 RGBA8 ramp: red = (i * 10 + 1) => [1, 11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111].
+        let mut src_row = Vec::with_capacity(12 * 4);
+        for i in 0_u8..12 {
+            src_row.extend_from_slice(&[i * 10 + 1, i * 20, 0x80, 0xFF]);
+        }
+
+        let hdr_inc = |method: u16, count: u32| -> u32 {
+            (1_u32 << 29) | (count << 16) | (3_u32 << 13) | u32::from(method)
+        };
+        let gpfifo_entry = |va: u64, words: usize| -> u64 { (va & !0x3) | ((words as u64) << 42) };
+        let run_pair = |src_w: u32,
+                        dst_w: u32,
+                        sample_mode: u32,
+                        du_dx_frac: u32,
+                        du_dx_int: u32,
+                        src_x0_int: u32|
+         -> (Vec<u8>, Vec<u8>) {
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
+            pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                dst_w * 4,
+                dst_w,
+                1,
+                0,
+                u32::try_from(dst_va).unwrap(),
+            ]);
+            pb.push(hdr_inc(fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                src_w * 4,
+                src_w,
+                1,
+                0,
+                u32::try_from(src_va).unwrap(),
+            ]);
+            pb.extend_from_slice(&[hdr_inc(fermi2d_reg::OPERATION, 1), 3]);
+            pb.extend_from_slice(&[
+                hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1),
+                sample_mode,
+            ]);
+            pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[
+                0, 0, dst_w, 1, du_dx_frac, du_dx_int, 0, 1, 0, src_x0_int, 0, 0,
+            ]);
+            let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+            // Pure CPU oracle (`submit_gpfifo` without 2D sink).
+            let mut bus_cpu = TestGpuBus::default();
+            bus_cpu.write_bytes(src_va, &src_row[..(src_w as usize * 4)]);
+            bus_cpu.write_bytes(dst_va, &vec![0_u8; dst_w as usize * 4]);
+            bus_cpu.write_bytes(pb_va, &pb_bytes);
+            let mut exec_cpu =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(1, 1).unwrap())
+                    .unwrap();
+            exec_cpu
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_cpu,
+                )
+                .unwrap();
+
+            // Vulkan + CPU-fallback path (`submit_gpfifo_with_all_sinks`).
+            let mut bus_vk = TestGpuBus::default();
+            bus_vk.write_bytes(src_va, &src_row[..(src_w as usize * 4)]);
+            bus_vk.write_bytes(dst_va, &vec![0_u8; dst_w as usize * 4]);
+            bus_vk.write_bytes(pb_va, &pb_bytes);
+            let mut exec_vk =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(2, 1).unwrap())
+                    .unwrap();
+            let mut s3d = FailClosed3dSink;
+            let mut sc = FailClosedComputeSink;
+            let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+            exec_vk
+                .submit_gpfifo_with_all_sinks(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_vk,
+                    &mut s3d,
+                    &mut sc,
+                    &mut s2d,
+                )
+                .unwrap();
+            assert_eq!(s2d.finish().unwrap().error_count, 0);
+            (
+                bus_cpu.read_bytes(dst_va, dst_w as usize * 4),
+                bus_vk.read_bytes(dst_va, dst_w as usize * 4),
+            )
+        };
+
+        // 1. 4->6 Center/Point du_dx = 2/3 (0xAAAA_AAAA).
+        let (cpu_two_thirds, vk_two_thirds) = run_pair(4, 6, 0x00, 0xAAAA_AAAA, 0, 0);
+        assert_eq!(vk_two_thirds, cpu_two_thirds);
+
+        // 2. Mirrored du_dx = -1.
+        let (cpu_neg, vk_neg) = run_pair(4, 4, 0x01, 0, (-1_i32).cast_unsigned(), 3);
+        assert_eq!(vk_neg, cpu_neg);
+
+        // 3. Corner/Point 2x reduction -> red bytes [1, 21, 41, 61].
+        let (cpu_half, vk_half) = run_pair(8, 4, 0x01, 0, 2, 0);
+        assert_eq!(vk_half, cpu_half);
+        assert_eq!(
+            [vk_half[0], vk_half[4], vk_half[8], vk_half[12]],
+            [1, 21, 41, 61]
+        );
+
+        // 4. Corner/Point 3x reduction -> red bytes [1, 31, 61, 91].
+        let (cpu_third, vk_third) = run_pair(12, 4, 0x01, 0, 3, 0);
+        assert_eq!(vk_third, cpu_third);
+        assert_eq!(
+            [vk_third[0], vk_third[4], vk_third[8], vk_third[12]],
+            [1, 31, 61, 91]
+        );
+
+        // 5. Corner + Bilinear (0x11).
+        let (cpu_cb, vk_cb) = run_pair(8, 4, 0x11, 0, 2, 0);
+        assert_eq!(vk_cb, cpu_cb);
     }
 }

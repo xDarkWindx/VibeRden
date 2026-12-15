@@ -188,6 +188,14 @@ pub trait GpuMemoryBus {
 
 /// Pure Layer 1 execution sink for Fermi 2D (`0x902D`) blit operations.
 pub trait Fermi2dBlitSink {
+    /// Returns `true` if this sink can execute `op` with exact Maxwell semantics.
+    ///
+    /// When `false` and both surfaces are pitch-linear, [`MaxwellChannelExecutor`] falls back
+    /// to the exact Layer 1 CPU linear blitter; otherwise `blit_2d` is invoked to fail closed.
+    fn can_execute_2d_blit(&self, _op: &Maxwell2dBlitOp) -> bool {
+        true
+    }
+
     /// Executes or records a single validated Fermi 2D blit operation.
     fn blit_2d(
         &mut self,
@@ -873,7 +881,18 @@ impl MaxwellChannelExecutor {
                 MaxwellEngineClass::Fermi2d => {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
                         if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
-                            sink_2d.blit_2d(&blit, bus)?;
+                            let both_linear = matches!(
+                                (&blit.src.layout, &blit.dst.layout),
+                                (
+                                    Fermi2dSurfaceLayout::Linear { .. },
+                                    Fermi2dSurfaceLayout::Linear { .. }
+                                )
+                            );
+                            if sink_2d.can_execute_2d_blit(&blit) || !both_linear {
+                                sink_2d.blit_2d(&blit, bus)?;
+                            } else {
+                                self.execute_blit2d(&blit, bus)?;
+                            }
                         } else {
                             self.execute_blit2d(&blit, bus)?;
                         }
@@ -6534,5 +6553,104 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, GpuExecError::UnsupportedOp { op: "fermi2d_blit" });
+    }
+
+    #[test]
+    fn fermi2d_sink_can_execute_false_falls_back_to_cpu_for_linear_and_fails_closed_for_bl() {
+        use crate::maxwell::{FailClosedComputeSink, Maxwell2dBlitOp};
+
+        struct RejectFallback2dSink;
+        impl super::Fermi2dBlitSink for RejectFallback2dSink {
+            fn can_execute_2d_blit(&self, _op: &Maxwell2dBlitOp) -> bool {
+                false
+            }
+            fn blit_2d(
+                &mut self,
+                _op: &Maxwell2dBlitOp,
+                _bus: &mut dyn super::GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Err(GpuExecError::UnsupportedOp {
+                    op: "reject_fallback_2d_bl",
+                })
+            }
+        }
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x2_0000_u64;
+        let dst_va = 0x3_0000_u64;
+        let pb_va = 0x1_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+        bus.write_gpu(GpuVAddr::new(src_va), &[0xAA, 0xBB, 0xCC, 0xDD])
+            .unwrap();
+
+        let mut words = Vec::new();
+        push_one(&mut words, 3, 0x0000, MaxwellEngineClass::Fermi2d as u32);
+        for (base, va) in [
+            (fermi2d_reg::SRC_BASE, src_va),
+            (fermi2d_reg::DST_BASE, dst_va),
+        ] {
+            push_one(&mut words, 3, base, 0xD5);
+            push_one(&mut words, 3, base + 1, 1);
+            push_one(&mut words, 3, base + 3, 1);
+            push_one(&mut words, 3, base + 5, 16);
+            push_one(&mut words, 3, base + 6, 4);
+            push_one(&mut words, 3, base + 7, 4);
+            push_one(&mut words, 3, base + 8, 0);
+            push_one(&mut words, 3, base + 9, va as u32);
+        }
+        push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink_3d = super::FailClosed3dSink;
+        let mut sink_compute = FailClosedComputeSink;
+        let mut fb_sink = RejectFallback2dSink;
+        let stats_fb = exec
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut fb_sink,
+            )
+            .unwrap();
+        assert_eq!(stats_fb.blits_2d, 1);
+        let mut dst_px = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_px).unwrap();
+        assert_eq!(dst_px, [0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mut bl_words = Vec::new();
+        push_one(&mut bl_words, 3, fermi2d_reg::DST_BASE + 1, 0);
+        push_one(
+            &mut bl_words,
+            3,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT,
+            0,
+        );
+        bus.write_words(pb_va, &bl_words);
+        assert_eq!(
+            exec.submit_gpfifo_with_all_sinks(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb_va, bl_words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut fb_sink,
+            )
+            .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "reject_fallback_2d_bl",
+            }
+        );
     }
 }

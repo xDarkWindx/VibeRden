@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
 use viberden_policy::{MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
     AspectRatioMode, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_SPEED_PERCENT,
-    MIN_SPEED_PERCENT, PresentAaMode, SystemLanguage, SystemRegion, VSyncMode,
+    MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage, SystemRegion, VSyncMode,
 };
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
@@ -179,19 +179,49 @@ fn render_graphics_section(
             });
             ui.end_row();
 
-            ui.label("Modo VSync:");
-            egui::ComboBox::from_id_salt("cfg_vsync")
-                .selected_text(vsync_label(runtime.display.vsync))
+            ui.label("Escala de Resolução:");
+            egui::ComboBox::from_id_salt("cfg_resolution_scale")
+                .selected_text(runtime.display.resolution_scale.spec().display_name)
                 .show_ui(ui, |ui| {
-                    for &mode in VSyncMode::ALL {
+                    for spec in ResolutionScale::SPECS {
                         if ui
-                            .selectable_value(&mut runtime.display.vsync, mode, vsync_label(mode))
+                            .selectable_value(
+                                &mut runtime.display.resolution_scale,
+                                spec.scale,
+                                spec.display_name,
+                            )
                             .changed()
                         {
                             actions.save_settings = true;
                         }
                     }
                 });
+            ui.end_row();
+
+            ui.label("Modo VSync:");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("cfg_vsync")
+                    .selected_text(vsync_label(runtime.display.vsync))
+                    .show_ui(ui, |ui| {
+                        for &mode in VSyncMode::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut runtime.display.vsync,
+                                    mode,
+                                    vsync_label(mode),
+                                )
+                                .changed()
+                            {
+                                actions.save_settings = true;
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new("(em breve / CLI headless)")
+                        .small()
+                        .color(Color32::from_rgb(150, 155, 168)),
+                );
+            });
             ui.end_row();
 
             ui.label("Filtro de Apresentação:");
@@ -321,6 +351,11 @@ fn render_graphics_aa_fullscreen_speed_rows(
                 actions.save_settings = true;
             }
         });
+        ui.label(
+            RichText::new("(em breve / CLI headless)")
+                .small()
+                .color(Color32::from_rgb(150, 155, 168)),
+        );
     });
     ui.end_row();
 }
@@ -398,6 +433,11 @@ fn render_system_section(
                     runtime.locale.time_zone = String::from("Auto");
                     actions.save_settings = true;
                 }
+                ui.label(
+                    RichText::new("(em breve / CLI headless)")
+                        .small()
+                        .color(Color32::from_rgb(150, 155, 168)),
+                );
             });
             ui.end_row();
         });
@@ -442,7 +482,7 @@ fn render_filesystem_section(
         .show(ui, |ui| {
             render_dir_picker_row(
                 ui,
-                "Diretório NAND (--nand-dir):",
+                "Diretório NAND (em breve / CLI headless):",
                 &mut runtime.nand_dir,
                 actions,
             );
@@ -450,7 +490,13 @@ fn render_filesystem_section(
             render_dir_picker_row(ui, "Saves (--save-dir):", &mut runtime.save_dir, actions);
             render_dir_picker_row(
                 ui,
-                "Mods (--mod-dir, NSP/ExeFS):",
+                "Shared Fonts / Firmware (--shared-font-dir):",
+                &mut runtime.shared_font_dir,
+                actions,
+            );
+            render_dir_picker_row(
+                ui,
+                "Mods (--mod-dir, NSP/XCI/ExeFS):",
                 &mut runtime.mod_dir,
                 actions,
             );

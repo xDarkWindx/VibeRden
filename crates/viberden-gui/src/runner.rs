@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
-    AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, SystemLanguage,
-    SystemLocaleConfig, SystemRegion, VSyncMode,
+    AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
+    SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
 };
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
@@ -155,6 +155,8 @@ pub(crate) struct RuntimeSettings {
     pub(crate) save_dir: Option<String>,
     /// Optional host mod-load root directory (`--mod-dir`, omitted for `.nro`).
     pub(crate) mod_dir: Option<String>,
+    /// Optional host shared-font / firmware directory (`--shared-font-dir`).
+    pub(crate) shared_font_dir: Option<String>,
 }
 
 impl RuntimeSettings {
@@ -169,6 +171,11 @@ impl RuntimeSettings {
             self.display.present_filter.as_str()
         );
         let _ = writeln!(out, "present_aa={}", self.display.present_aa.as_str());
+        let _ = writeln!(
+            out,
+            "resolution_scale={}",
+            self.display.resolution_scale.as_str()
+        );
         let _ = writeln!(out, "fsr_sharpness={}", self.display.fsr_sharpness_percent);
         let _ = writeln!(out, "vsync={}", self.display.vsync.as_str());
         let _ = writeln!(out, "aspect_ratio={}", self.display.aspect_ratio.as_str());
@@ -197,6 +204,9 @@ impl RuntimeSettings {
         if let Some(ref d) = self.mod_dir {
             let _ = writeln!(out, "mod_dir={d}");
         }
+        if let Some(ref d) = self.shared_font_dir {
+            let _ = writeln!(out, "shared_font_dir={d}");
+        }
         out
     }
 
@@ -218,6 +228,9 @@ impl RuntimeSettings {
         }
         if let Some(ref d) = self.mod_dir {
             check_no_control_chars("mod_dir", d)?;
+        }
+        if let Some(ref d) = self.shared_font_dir {
+            check_no_control_chars("shared_font_dir", d)?;
         }
         Ok(())
     }
@@ -248,6 +261,10 @@ impl RuntimeSettings {
                 "present_aa" => {
                     cfg.display.present_aa = PresentAaMode::from_str(val)
                         .map_err(|e| format!("invalid present_aa: {e}"))?;
+                }
+                "resolution_scale" => {
+                    cfg.display.resolution_scale = ResolutionScale::from_str(val)
+                        .map_err(|e| format!("invalid resolution_scale: {e}"))?;
                 }
                 "fsr_sharpness" => {
                     cfg.display.fsr_sharpness_percent = val
@@ -302,6 +319,9 @@ impl RuntimeSettings {
                 }
                 "mod_dir" => {
                     cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "shared_font_dir" => {
+                    cfg.shared_font_dir = (!val.is_empty()).then(|| val.to_owned());
                 }
                 other => return Err(format!("unknown key `{other}`")),
             }
@@ -1102,7 +1122,12 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
-    append_runtime_cli_args(&mut args, runtime, supports_mods);
+    append_runtime_cli_args(
+        &mut args,
+        runtime,
+        supports_mods,
+        extras.frame_tcp.is_some(),
+    );
     if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
@@ -1142,29 +1167,26 @@ fn append_runtime_cli_args(
     args: &mut Vec<OsString>,
     runtime: &RuntimeSettings,
     supports_mods: bool,
+    has_frame_tcp: bool,
 ) {
     let gpu = runtime.gpu_filter.trim();
     if !gpu.is_empty() {
         args.push(OsString::from("--gpu"));
         args.push(OsString::from(gpu));
     }
+    args.push(OsString::from("--resolution-scale"));
+    args.push(OsString::from(runtime.display.resolution_scale.as_str()));
     args.push(OsString::from("--present-filter"));
     args.push(OsString::from(runtime.display.present_filter.as_str()));
     args.push(OsString::from("--present-aa"));
     args.push(OsString::from(runtime.display.present_aa.as_str()));
-    args.push(OsString::from("--fsr-sharpness"));
-    args.push(OsString::from(
-        runtime.display.fsr_sharpness_percent.to_string(),
-    ));
-    args.push(OsString::from("--vsync"));
-    args.push(OsString::from(runtime.display.vsync.as_str()));
-    args.push(OsString::from("--aspect-ratio"));
-    args.push(OsString::from(runtime.display.aspect_ratio.as_str()));
-    if runtime.display.speed_limiter.enabled {
-        args.push(OsString::from("--speed-limit"));
+    if has_frame_tcp {
+        args.push(OsString::from("--fsr-sharpness"));
         args.push(OsString::from(
-            runtime.display.speed_limiter.limit_percent.to_string(),
+            runtime.display.fsr_sharpness_percent.to_string(),
         ));
+        args.push(OsString::from("--aspect-ratio"));
+        args.push(OsString::from(runtime.display.aspect_ratio.as_str()));
     }
     args.push(OsString::from(match runtime.locale.docked_mode {
         DockedMode::Docked => "--docked",
@@ -1174,21 +1196,16 @@ fn append_runtime_cli_args(
     args.push(OsString::from(runtime.locale.language.as_str()));
     args.push(OsString::from("--region"));
     args.push(OsString::from(runtime.locale.region.as_str()));
-    let tz = runtime.locale.time_zone.trim();
-    if !tz.is_empty() {
-        args.push(OsString::from("--timezone"));
-        args.push(OsString::from(tz));
-    }
     if let Some(ref dir) = runtime.save_dir
         && !dir.trim().is_empty()
     {
         args.push(OsString::from("--save-dir"));
         args.push(OsString::from(dir.trim()));
     }
-    if let Some(ref dir) = runtime.nand_dir
+    if let Some(ref dir) = runtime.shared_font_dir
         && !dir.trim().is_empty()
     {
-        args.push(OsString::from("--nand-dir"));
+        args.push(OsString::from("--shared-font-dir"));
         args.push(OsString::from(dir.trim()));
     }
     if supports_mods
@@ -1402,25 +1419,21 @@ mod tests {
                 OsString::from("switch1"),
                 OsString::from("--sd-dir"),
                 OsString::from("D:/SD"),
+                OsString::from("--resolution-scale"),
+                OsString::from("1x"),
                 OsString::from("--present-filter"),
                 OsString::from("bilinear"),
                 OsString::from("--present-aa"),
                 OsString::from("none"),
                 OsString::from("--fsr-sharpness"),
                 OsString::from("88"),
-                OsString::from("--vsync"),
-                OsString::from("fifo"),
                 OsString::from("--aspect-ratio"),
                 OsString::from("default_16x9"),
-                OsString::from("--speed-limit"),
-                OsString::from("100"),
                 OsString::from("--docked"),
                 OsString::from("--language"),
                 OsString::from("american_english"),
                 OsString::from("--region"),
                 OsString::from("usa"),
-                OsString::from("--timezone"),
-                OsString::from("Auto"),
                 OsString::from("--max-steps"),
                 OsString::from("500000"),
                 OsString::from("--frame-tcp"),
@@ -1647,6 +1660,7 @@ mod tests {
         let mut rt = RuntimeSettings::default();
         rt.display.present_filter = PresentFilterMode::Fsr1;
         rt.display.present_aa = PresentAaMode::Smaa;
+        rt.display.resolution_scale = ResolutionScale::Double;
         rt.display.fsr_sharpness_percent = 72;
         rt.display.vsync = VSyncMode::Mailbox;
         rt.display.aspect_ratio = AspectRatioMode::Force4x3;
@@ -1661,62 +1675,91 @@ mod tests {
         rt.nand_dir = Some(String::from("D:/VibeRden/nand"));
         rt.save_dir = Some(String::from("D:/VibeRden/saves"));
         rt.mod_dir = Some(String::from("D:/VibeRden/mods"));
+        rt.shared_font_dir = Some(String::from("D:/VibeRden/fonts"));
 
         let serialized = rt.to_kv_string();
         let parsed = RuntimeSettings::from_kv_str(&serialized).unwrap();
         assert_eq!(parsed, rt);
 
-        // Fail-closed on invalid sharpness or unknown filter token.
+        // Fail-closed on invalid sharpness, filter, or resolution scale token.
         assert!(RuntimeSettings::from_kv_str("fsr_sharpness=101\n").is_err());
         assert!(RuntimeSettings::from_kv_str("present_filter=bogus\n").is_err());
+        assert!(RuntimeSettings::from_kv_str("resolution_scale=99x\n").is_err());
 
-        // NSP target receives --mod-dir, --nand-dir, --save-dir, --gpu, and all Wave 26C flags.
+        // XCI/NSP targets receive --keys, --mod-dir, --update, --dlc, --resolution-scale,
+        // --save-dir, --shared-font-dir, --gpu, and omit headless-gated flags
+        // (--speed-limit, --vsync, --timezone, --nand-dir).
         let dir = make_test_dir("w27d-args");
-        let nsp = dir.join("game.nsp");
+        let xci = dir.join("game.xci");
+        let upd = dir.join("game_upd.nsp");
+        let dlc = dir.join("game_dlc.nsp");
         let nro = dir.join("hb.nro");
-        fs::write(&nsp, b"PFS0").unwrap();
+        fs::write(&xci, b"HEAD").unwrap();
+        fs::write(&upd, b"PFS0").unwrap();
+        fs::write(&dlc, b"PFS0").unwrap();
         fs::write(&nro, b"NRO0").unwrap();
 
-        let nsp_args = build_cli_run_args(
-            &nsp,
-            &GuiSettings::default(),
-            &rt,
-            &CliLaunchExtras::default(),
-        );
+        let gui_with_keys = GuiSettings {
+            prod_keys_path: Some(String::from("D:/Keys/prod.keys")),
+            ..GuiSettings::default()
+        };
+        let extras_live = CliLaunchExtras {
+            frame_tcp: Some("127.0.0.1:45678".parse().unwrap()),
+            update_path: Some(upd.clone()),
+            dlc_path: Some(dlc.clone()),
+            ..CliLaunchExtras::default()
+        };
+        let xci_args = build_cli_run_args(&xci, &gui_with_keys, &rt, &extras_live);
         let has_pair = |args: &[OsString], flag: &str, val: &str| {
             args.windows(2).any(|w| w[0] == flag && w[1] == val)
         };
-        assert!(has_pair(&nsp_args, "--gpu", "Radeon"));
-        assert!(has_pair(&nsp_args, "--present-filter", "fsr1"));
-        assert!(has_pair(&nsp_args, "--present-aa", "smaa"));
-        assert!(has_pair(&nsp_args, "--fsr-sharpness", "72"));
-        assert!(has_pair(&nsp_args, "--vsync", "mailbox"));
-        assert!(has_pair(&nsp_args, "--aspect-ratio", "force_4x3"));
-        assert!(has_pair(&nsp_args, "--speed-limit", "150"));
-        assert!(nsp_args.contains(&OsString::from("--handheld")));
-        assert!(!nsp_args.contains(&OsString::from("--docked")));
-        assert!(has_pair(&nsp_args, "--language", "brazilian_portuguese"));
-        assert!(has_pair(&nsp_args, "--region", "europe"));
-        assert!(has_pair(&nsp_args, "--timezone", "America/Sao_Paulo"));
-        assert!(has_pair(&nsp_args, "--nand-dir", "D:/VibeRden/nand"));
-        assert!(has_pair(&nsp_args, "--save-dir", "D:/VibeRden/saves"));
-        assert!(has_pair(&nsp_args, "--mod-dir", "D:/VibeRden/mods"));
+        assert!(has_pair(&xci_args, "--keys", "D:/Keys/prod.keys"));
+        assert!(has_pair(&xci_args, "--update", upd.to_str().unwrap()));
+        assert!(has_pair(&xci_args, "--dlc", dlc.to_str().unwrap()));
+        assert!(has_pair(&xci_args, "--gpu", "Radeon"));
+        assert!(has_pair(&xci_args, "--resolution-scale", "2x"));
+        assert!(has_pair(&xci_args, "--present-filter", "fsr1"));
+        assert!(has_pair(&xci_args, "--present-aa", "smaa"));
+        assert!(has_pair(&xci_args, "--fsr-sharpness", "72"));
+        assert!(has_pair(&xci_args, "--aspect-ratio", "force_4x3"));
+        assert!(xci_args.contains(&OsString::from("--handheld")));
+        assert!(!xci_args.contains(&OsString::from("--docked")));
+        assert!(has_pair(&xci_args, "--language", "brazilian_portuguese"));
+        assert!(has_pair(&xci_args, "--region", "europe"));
+        assert!(has_pair(&xci_args, "--save-dir", "D:/VibeRden/saves"));
+        assert!(has_pair(
+            &xci_args,
+            "--shared-font-dir",
+            "D:/VibeRden/fonts"
+        ));
+        assert!(has_pair(&xci_args, "--mod-dir", "D:/VibeRden/mods"));
+        // Headless-gated flags MUST NOT be emitted by GUI launch.
+        assert!(!xci_args.contains(&OsString::from("--speed-limit")));
+        assert!(!xci_args.contains(&OsString::from("--vsync")));
+        assert!(!xci_args.contains(&OsString::from("--timezone")));
+        assert!(!xci_args.contains(&OsString::from("--nand-dir")));
 
-        // NRO target MUST omit `--mod-dir`, and empty GPU filter MUST omit `--gpu`.
+        // Without --frame-tcp, --fsr-sharpness and --aspect-ratio MUST be omitted;
+        // NRO target MUST also omit --mod-dir, --keys, --update, --dlc, and empty GPU omits --gpu.
         let mut rt_nro = rt.clone();
         rt_nro.gpu_filter.clear();
-        rt_nro.display.speed_limiter.enabled = false;
-        let nro_args = build_cli_run_args(
-            &nro,
-            &GuiSettings::default(),
-            &rt_nro,
-            &CliLaunchExtras::default(),
-        );
+        let nro_args =
+            build_cli_run_args(&nro, &gui_with_keys, &rt_nro, &CliLaunchExtras::default());
         assert!(!nro_args.contains(&OsString::from("--mod-dir")));
+        assert!(!nro_args.contains(&OsString::from("--keys")));
         assert!(!nro_args.contains(&OsString::from("--gpu")));
+        assert!(!nro_args.contains(&OsString::from("--fsr-sharpness")));
+        assert!(!nro_args.contains(&OsString::from("--aspect-ratio")));
         assert!(!nro_args.contains(&OsString::from("--speed-limit")));
-        assert!(has_pair(&nro_args, "--nand-dir", "D:/VibeRden/nand"));
+        assert!(!nro_args.contains(&OsString::from("--vsync")));
+        assert!(!nro_args.contains(&OsString::from("--timezone")));
+        assert!(!nro_args.contains(&OsString::from("--nand-dir")));
         assert!(has_pair(&nro_args, "--save-dir", "D:/VibeRden/saves"));
+        assert!(has_pair(
+            &nro_args,
+            "--shared-font-dir",
+            "D:/VibeRden/fonts"
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1857,10 +1900,25 @@ mod tests {
                 save_runtime_settings_to(&cfg_path, &rt_mod).is_err(),
                 "mod_dir control char must fail save: {bad:?}"
             );
+
+            let rt_font = RuntimeSettings {
+                shared_font_dir: Some(bad.to_owned()),
+                ..RuntimeSettings::default()
+            };
+            assert!(
+                save_runtime_settings_to(&cfg_path, &rt_font).is_err(),
+                "shared_font_dir control char must fail save: {bad:?}"
+            );
         }
 
         // Control chars embedded inside a single KV line (\0) must also fail from_kv_str.
-        for field in ["gpu_filter", "nand_dir", "save_dir", "mod_dir"] {
+        for field in [
+            "gpu_filter",
+            "nand_dir",
+            "save_dir",
+            "mod_dir",
+            "shared_font_dir",
+        ] {
             let kv = format!("{field}=abc\0def\n");
             let err = RuntimeSettings::from_kv_str(&kv)
                 .expect_err("NUL control char must fail from_kv_str");

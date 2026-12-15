@@ -13,6 +13,7 @@
 
 pub mod display;
 pub mod health;
+pub mod input;
 pub mod lifecycle;
 pub mod paths;
 pub mod runtime;
@@ -29,6 +30,11 @@ pub use display::{
 pub use health::{
     FrameLedger, FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
     benchmark_invalidation_reasons, is_benchmark_valid,
+};
+pub use input::{
+    ControllerStyle, ControllerStyleSpec, DEFAULT_DEADZONE_PERCENT, DEFAULT_RANGE_PERCENT,
+    InputConfig, InputConfigError, MAX_DEADZONE_PERCENT, MAX_PLAYER_SLOTS, MAX_RANGE_PERCENT,
+    MIN_RANGE_PERCENT, PlayerControllerConfig,
 };
 pub use lifecycle::{
     PhaseReport, SessionDiscard, SessionExitMarker, SessionId, SessionLifecycle, SessionState,

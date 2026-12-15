@@ -47,6 +47,28 @@ const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
 const SPIRV_OP_EXECUTION_MODE: u32 = 16;
 const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
+const HOST_VISIBLE_COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+const STAGING_BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+const STORAGE_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::STORAGE.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
+);
+const SAMPLED_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
+const POST_COMPUTE_DST_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::HOST_READ.as_raw() | vk::AccessFlags::TRANSFER_READ.as_raw(),
+);
+const POST_COMPUTE_DST_STAGE: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::HOST.as_raw() | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
 fn vk_err(op: &'static str, code: vk::Result) -> E {
     E::VulkanApi {
         op,
@@ -293,7 +315,7 @@ fn fetch_compute_cbufs(
                 "kepler_compute_unbound_const_buffer",
             ));
         }
-        let is_dynamic = slot < 32 && ((dynamic_mask >> slot) & 1) != 0;
+        let is_dynamic = ((dynamic_mask >> slot) & 1) != 0;
         let requested = if is_dynamic {
             cb.size
         } else {
@@ -866,12 +888,11 @@ fn create_transient_2d_image(
         None
     };
     let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
-    let host_mem = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let staging = match VkBufferEntry::create(
         ctx,
         staging_len,
-        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-        host_mem,
+        STAGING_BUF_USAGE,
+        HOST_VISIBLE_COHERENT,
         true,
     ) {
         Ok(b) => b,
@@ -1191,13 +1212,13 @@ impl ComputeWorker {
 
         let mem_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_READ);
+            .dst_access_mask(POST_COMPUTE_DST_ACCESS);
         // SAFETY: `cmd` is recording; synchronizes compute shader writes for host/transfer reads.
         unsafe {
             dev.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
+                POST_COMPUTE_DST_STAGE,
                 vk::DependencyFlags::empty(),
                 std::slice::from_ref(&mem_barrier),
                 &[],
@@ -1303,15 +1324,13 @@ impl ComputeWorker {
         set_layout: vk::DescriptorSetLayout,
         state: &mut TransientDispatchState,
     ) -> Result<vk::DescriptorSet, E> {
-        let host_mem =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         for (binding, data) in &req.ubos {
             let size = u64::try_from(data.len().max(16)).unwrap_or(16);
             let buf = VkBufferEntry::create(
                 &self.ctx,
                 size,
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
-                host_mem,
+                HOST_VISIBLE_COHERENT,
                 true,
             )?;
             buf.write_host(&self.ctx, data)?;
@@ -1323,7 +1342,7 @@ impl ComputeWorker {
                 &self.ctx,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
-                host_mem,
+                HOST_VISIBLE_COHERENT,
                 true,
             )?;
             buf.write_host(&self.ctx, data)?;
@@ -1342,9 +1361,7 @@ impl ComputeWorker {
                     vk_format: img.vk_format,
                     width: img.width,
                     height: img.height,
-                    usage: vk::ImageUsageFlags::STORAGE
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    usage: STORAGE_IMG_USAGE,
                     swizzle: id_swiz,
                     sampler_cfg: None,
                     pixels: &img.pixels,
@@ -1361,7 +1378,7 @@ impl ComputeWorker {
                     vk_format: tex.vk_format,
                     width: tex.width,
                     height: tex.height,
-                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    usage: SAMPLED_IMG_USAGE,
                     swizzle: tex.swizzle,
                     sampler_cfg: Some(tex.sampler),
                     pixels: &tex.pixels,
@@ -2522,5 +2539,334 @@ mod tests {
         let px = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         write_storage_image_readback_to_bus(&bl_wb, &px, &mut bus).unwrap();
         assert_eq!(bus.read_bytes(bl_va, 8), px[0..8]);
+    }
+
+    #[test]
+    fn w24a_compute_boundary_and_pool_mutant_guards() {
+        // 1) ComputeDeviceLimits::from_vk_limits copies actual Vulkan limits.
+        let vk_lim = vk::PhysicalDeviceLimits {
+            max_compute_work_group_count: [100, 200, 300],
+            max_compute_work_group_size: [64, 32, 16],
+            max_compute_work_group_invocations: 512,
+            max_compute_shared_memory_size: 49_152,
+            ..vk::PhysicalDeviceLimits::default()
+        };
+        let lim = ComputeDeviceLimits::from_vk_limits(&vk_lim);
+        assert_eq!(lim.work_group_count, [100, 200, 300]);
+        assert_eq!(lim.work_group_size, [64, 32, 16]);
+        assert_eq!(lim.work_group_invocations, 512);
+        assert_eq!(lim.shared_memory_size, 49_152);
+
+        // 2) Exact-boundary equality passes; +2 over max fails (kills >= and == mutants).
+        assert!(
+            validate_compute_dispatch_limits(
+                &sample_qmd([100, 200, 300], [64, 8, 1], 49_152),
+                &lim
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_compute_dispatch_limits(&sample_qmd([102, 1, 1], [1, 1, 1], 0), &lim).is_err()
+        );
+        assert!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [66, 1, 1], 0), &lim).is_err()
+        );
+
+        // 3) patch_spirv_compute_local_size skips non-LocalSize ExecutionMode & other 6-word ops,
+        //    and rejects word_count == 0.
+        let mut spv_zero_wc = vec![0x0723_0203, 0x0001_0300, 0, 10, 0, 0];
+        assert!(patch_spirv_compute_local_size(&mut spv_zero_wc, [1, 1, 1]).is_err());
+        let mut spv_mixed = vec![
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            10,
+            0,
+            (6u32 << 16) | 0x0063, // unrelated opcode with word_count == 6
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            9,
+            9,
+            9,
+            (3u32 << 16) | SPIRV_OP_EXECUTION_MODE, // ExecutionMode with word_count != 6
+            1,
+            7,
+            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE, // ExecutionMode with mode != 17
+            1,
+            99,
+            2,
+            2,
+            2,
+            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE, // Real LocalSize
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            1,
+            1,
+            1,
+        ];
+        patch_spirv_compute_local_size(&mut spv_mixed, [8, 4, 2]).unwrap();
+        assert_eq!(&spv_mixed[spv_mixed.len() - 3..], &[8, 4, 2]);
+        assert_eq!(spv_mixed[8], 9); // unrelated 6-word op untouched
+
+        // 4) collect_required_compute_cbuf_slots merges duplicate slots and keeps distinct slots.
+        let cbs = [
+            CbufBinding {
+                binding: 0,
+                descriptor_binding: 0,
+                max_byte_offset: 12,
+            },
+            CbufBinding {
+                binding: 2,
+                descriptor_binding: 2,
+                max_byte_offset: 28,
+            },
+            CbufBinding {
+                binding: 0,
+                descriptor_binding: 0,
+                max_byte_offset: 44,
+            },
+        ];
+        let slots = collect_required_compute_cbuf_slots(&cbs, &[], &[], &[], 0);
+        assert_eq!(slots, vec![(0, 48), (2, 32)]);
+
+        // 5) fetch_compute_cbufs: valid+addr=0, valid+size=0 fail; slot 1 dynamic reads full size.
+        let mut bus = SparseBus::default();
+        bus.write_bytes(0x1_0000, &[0xCC; 64]);
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(0),
+            size: 64,
+            valid: true,
+        };
+        let mut res = viberden_shader::ResourceInfo::default();
+        res.cbufs.push(cbs[0]);
+        assert!(fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).is_err());
+        qmd.constant_buffers[0].address = GpuVAddr::new(0x1_0000);
+        qmd.constant_buffers[0].size = 0;
+        assert!(fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).is_err());
+        qmd.constant_buffers[1] = QmdConstBuffer {
+            address: GpuVAddr::new(0x1_0000),
+            size: 64,
+            valid: true,
+        };
+        let mut res1 = viberden_shader::ResourceInfo::default();
+        res1.cbufs.push(CbufBinding {
+            binding: 1,
+            descriptor_binding: 1,
+            max_byte_offset: 12,
+        });
+        res1.dynamic_cbuf_mask = 1 << 1;
+        let dyn1 = fetch_compute_cbufs(&res1, 0, &qmd.constant_buffers, &mut bus).unwrap();
+        assert_eq!(dyn1[0].2.len(), 64);
+
+        // 6) read_u32_from_cbufs non-zero + read_pool_descriptor_words boundaries.
+        let cb_nz = vec![(
+            ShaderStage::Compute,
+            0u32,
+            0x1234_5678u32.to_le_bytes().to_vec(),
+        )];
+        assert_eq!(read_u32_from_cbufs(&cb_nz, 0, 0), Ok(0x1234_5678));
+        assert!(read_pool_descriptor_words(GpuVAddr::new(0), 2, 0, &mut bus).is_err());
+        bus.write_bytes(0x2_0000, &[0u8; 96]);
+        assert!(read_pool_descriptor_words(GpuVAddr::new(0x2_0000), 2, 2, &mut bus).is_ok());
+        assert!(read_pool_descriptor_words(GpuVAddr::new(0x2_0000), 2, 4, &mut bus).is_err());
+    }
+
+    #[test]
+    fn w24a_compute_pitch_ro_bc1_and_indep_sampler_guards() {
+        use viberden_shader::ir::{StorageImageFormat, StorageImageHandle};
+
+        let mut bus = SparseBus::default();
+        let qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        // Pitch == row_bytes succeeds; RO+RO overlapping storage images succeed; BC1 rejected;
+        // Independently sampler uses shifted tsc_index.
+        let img_va = 0x3_0000u64;
+        bus.map_zero(img_va, 64);
+        let tic_w = make_pitch_rgba8_tic(img_va, 2, 2, 32);
+        let mut exact_pitch_tic = TicDescriptor::decode(tic_w).unwrap();
+        exact_pitch_tic.pitch_bytes = 8; // == row_bytes (2 * 4)
+        let exact_wb = StorageImageWriteback {
+            binding: 224,
+            tic: exact_pitch_tic,
+            width: 2,
+            height: 2,
+            bpp: 4,
+        };
+        assert!(write_storage_image_readback_to_bus(&exact_wb, &[0x55; 16], &mut bus).is_ok());
+
+        let mut tic_bytes = [0u8; 32];
+        for (i, w) in tic_w.iter().enumerate() {
+            tic_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_0000, &tic_bytes);
+        // Slot 1 in TIC pool = BC1 (DXT1 = 0x24) -> rejected for both storage image & compute tex.
+        let mut bc1_w = tic_w;
+        bc1_w[0] = (bc1_w[0] & !0x7F) | 0x24;
+        let mut bc1_bytes = [0u8; 32];
+        for (i, w) in bc1_w.iter().enumerate() {
+            bc1_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_0020, &bc1_bytes);
+        let mut tsc_w0 = [0u32; 8];
+        tsc_w0[1] = 1 | (1 << 4) | (1 << 6); // Nearest
+        let mut tsc_w1 = [0u32; 8];
+        tsc_w1[1] = 2 | (2 << 4) | (1 << 6); // Linear
+        for (idx, tw) in [tsc_w0, tsc_w1].iter().enumerate() {
+            let mut buf = [0u8; 32];
+            for (i, w) in tw.iter().enumerate() {
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_bytes(0x2_1000 + (idx as u64) * 32, &buf);
+        }
+        let mut snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_0000),
+                limit: 2,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_1000),
+                limit: 2,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let ro_img = StorageImageBinding {
+            binding: 224,
+            handle: StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::Rgba8,
+            readable: true,
+            writable: false,
+        };
+        let ro_img2 = StorageImageBinding {
+            binding: 225,
+            ..ro_img
+        };
+        let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        assert!(fetch_compute_storage_images(&[ro_img, ro_img2], &cb0, &snap, &mut bus).is_ok());
+        let cb1 = vec![(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())];
+        assert!(fetch_compute_storage_images(&[ro_img], &cb1, &snap, &mut bus).is_err());
+
+        // Independently sampler index 1 selects Linear filter (vs Nearest at index 0).
+        snap.qmd.sampler_index = QmdSamplerIndex::Independently;
+        let tex_b = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let handle_tic0_tsc1: u32 = 1 << 20;
+        let cb_ind = vec![(
+            ShaderStage::Compute,
+            0u32,
+            handle_tic0_tsc1.to_le_bytes().to_vec(),
+        )];
+        let fetched = fetch_compute_textures_2d(&[tex_b], &cb_ind, &snap, &mut bus).unwrap();
+        assert_eq!(
+            fetched[0].sampler.mag_filter,
+            crate::maxwell_3d_state::Maxwell3dFilter::Linear
+        );
+        assert!(fetch_compute_textures_2d(&[tex_b], &cb1, &snap, &mut bus).is_err());
+    }
+
+    #[test]
+    fn w24a_compute_sink_lifecycle_cache_and_ro_ssbo() {
+        // 1) pipelines_cached() == 0 initially, 1 after shader A, 2 after shader B;
+        //    shader A uses a read-only SSBO + writable SSBO so `binding && writable` is tested.
+        let mut bus = SparseBus::default();
+        let (prog_a, prog_b, cb_va, src_ssbo, dst_ssbo) = (
+            0x0010_0000u64,
+            0x0011_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0031_0000u64,
+        );
+        let code_a = pack_bundles(&[
+            enc_ldc64(2, 0, 0),
+            enc_ldc64(4, 0, 8),
+            enc_ldg_e_u32(6, 2, 0),
+            enc_stg_e_u32(6, 4, 0),
+            enc_exit(),
+        ]);
+        let code_b = pack_bundles(&[
+            enc_ldc64(4, 0, 8),
+            enc_mov32i(6, 0x9999),
+            enc_stg_e_u32(6, 4, 0),
+            enc_exit(),
+        ]);
+        bus.write_bytes(prog_a, &code_a);
+        bus.write_bytes(prog_b, &code_b);
+        bus.map_zero(src_ssbo, 64);
+        bus.map_zero(dst_ssbo, 64);
+        bus.write_bytes(src_ssbo, &0x4242_4242u32.to_le_bytes());
+        let mut cb_bytes = [0u8; 32];
+        cb_bytes[0..8].copy_from_slice(&src_ssbo.to_le_bytes());
+        cb_bytes[8..16].copy_from_slice(&dst_ssbo.to_le_bytes());
+        bus.write_bytes(cb_va, &cb_bytes);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(cb_va),
+            size: 32,
+            valid: true,
+        };
+        let mut snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_a),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        assert_eq!(sink.pipelines_cached(), 0);
+        sink.dispatch(&snap, &mut bus).unwrap();
+        assert_eq!(sink.pipelines_cached(), 1);
+        assert_eq!(bus.read_bytes(dst_ssbo, 4), 0x4242_4242u32.to_le_bytes());
+
+        snap.program_address = GpuVAddr::new(prog_b);
+        sink.dispatch(&snap, &mut bus).unwrap();
+        assert_eq!(sink.pipelines_cached(), 2);
+        assert_eq!(bus.read_bytes(dst_ssbo, 4), 0x9999u32.to_le_bytes());
+
+        // Trigger a translate error (empty/invalid opcode) to verify last_vk_error() is Some.
+        let bad_prog = 0x0012_0000u64;
+        bus.write_bytes(
+            bad_prog,
+            &pack_bundles(&[0xDEAD_BEEF_0000_0000, enc_exit()]),
+        );
+        snap.program_address = GpuVAddr::new(bad_prog);
+        assert!(sink.dispatch(&snap, &mut bus).is_err());
+        assert!(sink.last_vk_error().is_some());
+
+        // Drop shuts down the worker cleanly (kills `Drop::drop -> ()` mutant).
+        let alive_flag = Arc::clone(&sink.worker.as_ref().unwrap().alive);
+        assert!(alive_flag.load(Ordering::Acquire));
+        drop(sink);
+        assert!(!alive_flag.load(Ordering::Acquire));
+
+        // Disconnected worker causes finish() to return Err (kills `finish -> Ok(Default)` mutant).
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let mut dead_sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        dead_sink.worker = Some(ComputeWorkerHandle {
+            tx,
+            join: None,
+            alive: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(dead_sink.finish().is_err());
     }
 }

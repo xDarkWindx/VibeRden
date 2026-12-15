@@ -16,7 +16,7 @@ Atualizado: 2026-12-15 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves
   - **22-VrTrace (`e6f4d53..6c52632`):** `LiveTraceRecorder` + `MaxwellTraceReplaySession` puros em `viberden-gpu-core`, `--record-trace`/`--record-from` no CLI e round-trip validado com hashes `XXH3-128` idênticos.
   - **22-HwSpec TIC (`d68f2bc`):** catálogo completo de 42 formatos TIC Maxwell (color/BCn/ASTC/depth-stencil) em `viberden-hw-spec`.
   - **22-CpuDynarmic (`83e45dd..11b65ee`):** 25 testes diferenciais ao vivo `DynarmicA64` vs `InterpA64` + `TBX` + `FRECPE`/`FRECPS`/`FRSQRTE`/`FRSQRTS` escalar/vetorial.
-  - **22-HosCommercial (`ffafa4b..ff9ce6a`):** `pl:u` (`ISharedFontManager` fail-closed `Option<GuestPAddr>`) e serviços offline determinísticos `sfdnsres`, `nsd:u` e `ssl` com contadores no `service_diag:`.
+  - **22-HosCommercial (`ffafa4b..ff9ce6a`):** `pl:u` (`ISharedFontManager` fail-closed `Option<GuestPAddr>`; backing de fonte compartilhada ainda não provisionado pelo CLI, `D-W22P1-4`) e serviços offline determinísticos `sfdnsres`, `nsd:u` e `ssl` com contadores no `service_diag:`.
   - **22B Global Memory + Early-Z + `#249 [B1]`/`#253` (`2893f6c..8efaeb5`):** plano determinístico de bindings `[B2]` (`STAGE_BINDING_STRIDE=256`, `TRANSLATOR_REVISION 11→13`, ABI push constants ≤ 128 B), `LDG`/`STG`/`ATOM`/`ATOM.CAS`/`RED`/`LDL`/`STL`/`LDS`/`STS`/`ATOMS`/`BAR`/`MEMBAR`, guarda integral de prefixo `[0..sub_off)` + limite superior via `OpArrayLength` (1/2/4/8/16 B) + writeback `&bytes[sub_offset..]` + diagnóstico de teto `16 MiB` (`[VkSsboCap]`), `MANDATED_EARLY_Z` (`0x0084`), `VK_EXT_robustness2` (`robustBufferAccess2`), `VkMemoryBarrier2`, `DeviceCaps` sincronizado no `VkMaxwell3dSink`, e omissão observável de `quantize_frag_depth_unorm24` sob `mandated_early_z` em D24 emulado (`[VkDepthFallback]`) — fechando **`stencil 56/56` PASS** na RX 9070 XT.
 - **Wave 21 (`89e01f0..a921d54`):**
   - **21A (`89e01f0..87667f9`, `viberden-hos`):** contadores observáveis (`D-W18-1` `offline_rejections` em `bsd`/`nifm`/`friend`, `D-W18-2` `bsd` `infinite_timeout_immediate_returns`, `D-W19-1` `AudioPcmSink::paces_buffer_release` + `audout_instant_releases`), `ServiceDiagnostics` em `ServiceSet`, e `IHidServer` stateful (`0x64`/`0x66`/`0x67`/`0x6d`) zerando todos os `service_gaps` do `amberlith` (`count=0`).
@@ -64,7 +64,7 @@ mesma base compartilhada.
 - [ ] Blocos coerentes completos de Maxwell/GPU/HOS + suporte **A32** rodando catálogo amplo de
       jogos Switch 1 com imagem certa em modo `exact` (Windows + Vulkan).
 - [x] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
-      (`replay --record --record-from N` com hashes `XXH3-128` idênticos e 0 erros de Validation Layers na RX 9070 XT, Wave 22-VrTrace `e6f4d53..6c52632`).
+      (replay × replay validado: `replay --record --record-from N` com hashes `XXH3-128` idênticos e 0 erros de Validation Layers na RX 9070 XT, Wave 22-VrTrace `e6f4d53..6c52632`; captura ao vivo com contador `trace_capture_drops` na Wave 22C).
 
 Fechando os itens acima → **Fase 2 (Switch 2 / NX2)** sobre a base madura compartilhada: famílias
 não-gráficas de `amberlith-ounce` (NPDM `0x300` + 12 GB + serviços NX2) → Pokopia → Ocarina → FE →

@@ -1310,12 +1310,19 @@ storage e extensões de amostragem (Wave 22B/22C).
      binding é **`physical_range = sub_offset.checked_add(logical_size)`** (soma verificada, validada
      contra o backing mapeado do guest e contra `MAX_SSBO_BIND_RANGE = 16 MiB` — jamais `range = size`
      sozinho, que cortaria offsets válidos em `addr % align != 0`); no writeback de `ReadWrite`, o
-     backend grava de volta na RAM do guest **apenas `&bytes[sub_offset..]` em `guest_va`**, nunca
-     sobrescrevendo o prefixo `[aligned_base .. guest_va)`. Quando o `cbuf` traz apenas um ponteiro
-     bruto sem tamanho explícito, o backend resolve a **faixa contígua mapeada** contendo
-     `aligned_base` até `MAX_SSBO_BIND_RANGE = 16 MiB`, distinguindo **estouro do teto de `16 MiB`**
-     (`maxwell3d_ssbo_exceeds_16mib_cap` + contador observável `ssbo_bind_range_cap_hits` / log
-     `[VkSsboCap]` quando memória mapeada continua além de `16 MiB`) de OOB real (`UnmappedGpuVa`).
+     backend grava de volta na RAM do guest **apenas os spans alterados dentro de `&bytes[sub_offset..]`
+     relativos ao snapshot enviado** (writeback por diff, preservando escritas concorrentes da CPU
+     em bytes não tocados pela GPU — escritas simultâneas de CPU e GPU no mesmo byte continuam sendo
+     corrida do guest — e nunca sobrescrevendo o prefixo `[aligned_base .. guest_va)`). Quando o
+     `cbuf` traz apenas um ponteiro bruto sem tamanho explícito, o backend resolve a **faixa contígua
+     mapeada** contendo `aligned_base` até `MAX_SSBO_BIND_RANGE = 16 MiB`, distinguindo **estouro do
+     teto de `16 MiB`** (`maxwell3d_ssbo_exceeds_16mib_cap` + contador observável
+     `ssbo_bind_range_cap_hits` / log `[VkSsboCap]` quando memória mapeada continua além de `16 MiB`)
+     de OOB real (`UnmappedGpuVa`). Hoje `viberden-gpu-vk` implementa o caminho de sondagem contígua
+     de ponteiro bruto e rejeita de forma fail-closed qualquer par de SSBOs sobrepostos/aliados no
+     mesmo draw em que ao menos um seja gravável (`maxwell3d_ssbo_overlapping_writable_alias`) até o
+     cache de buffers com backing compartilhado; o repasse de pares explícitos `(addr, logical_size)`
+     pelo sink fica planejado para quando metadados de descritor/API fornecerem limites explícitos.
      Se `aligned_base` não estiver mapeado ou uma faixa explícita cruzar páginas não mapeadas,
      **falha fechado** antes do draw. Em tempo de execução no shader, além do gate obrigatório
      **`VK_EXT_robustness2` (`robustBufferAccess2 = true`)** (verificado na RX 9070 XT com `4` B e na

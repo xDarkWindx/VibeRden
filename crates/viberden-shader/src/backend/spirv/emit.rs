@@ -10,19 +10,19 @@ use crate::backend::spirv::emit_io::{
 };
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
-    BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX, BUILTIN_LOCAL_INVOCATION_ID,
-    BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_SAMPLE_MASK,
-    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_VERTEX_INDEX, BUILTIN_WORKGROUP_ID,
-    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
-    DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING,
-    EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
-    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE,
-    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
-    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
-    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
-    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION,
-    STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
-    encode_literal_string, push_op,
+    BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX,
+    BUILTIN_LAYER, BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE,
+    BUILTIN_POSITION, BUILTIN_SAMPLE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
+    BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE,
+    DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION,
+    DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS,
+    EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_BITCAST, OP_CONSTANT,
+    OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
+    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END,
+    OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY,
+    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT,
+    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT,
+    STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -44,6 +44,12 @@ pub(super) enum VarKey {
     OutputColor(u8),
     OutputFragDepth,
     OutputSampleMask,
+    InputClipDistance,
+    OutputClipDistance,
+    InputLayer,
+    OutputLayer,
+    InputViewportIndex,
+    OutputViewportIndex,
     InputVertexIndex,
     InputInstanceIndex,
     InputSubgroupLocalInvocationId,
@@ -589,6 +595,86 @@ impl<'a> SpirvBuilder<'a> {
         self.emit_builtin_var(id, BUILTIN_SAMPLE_MASK, ptr_arr_ty, STORAGE_OUTPUT, false);
     }
 
+    fn declare_special_builtin_var(&mut self, key: VarKey, id: u32) -> Result<(), ShaderError> {
+        match key {
+            VarKey::OutputPointSize => {
+                self.emit_builtin_var(
+                    id,
+                    BUILTIN_POINT_SIZE,
+                    self.ty_ptr_out_f32,
+                    STORAGE_OUTPUT,
+                    false,
+                );
+            }
+            VarKey::InputPointCoord => {
+                let ptr_ty = self.ty_ptr_in_vec2_f32();
+                self.emit_builtin_var(id, BUILTIN_POINT_COORD, ptr_ty, STORAGE_INPUT, false);
+            }
+            VarKey::InputClipDistance | VarKey::OutputClipDistance => {
+                self.capabilities.enable(SpvCapabilities::CLIP_DISTANCE);
+                let len8 = self.const_u32(8);
+                let arr_ty = self.intern_type(SpvTypeKey::Array {
+                    elem: self.ty_f32,
+                    len_const: len8,
+                });
+                let storage = if key == VarKey::InputClipDistance {
+                    STORAGE_INPUT
+                } else {
+                    STORAGE_OUTPUT
+                };
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage,
+                    pointee: arr_ty,
+                });
+                self.emit_builtin_var(id, BUILTIN_CLIP_DISTANCE, ptr_ty, storage, false);
+            }
+            VarKey::InputLayer | VarKey::InputViewportIndex => {
+                let builtin = if key == VarKey::InputLayer {
+                    self.capabilities.enable(SpvCapabilities::GEOMETRY);
+                    BUILTIN_LAYER
+                } else {
+                    self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
+                    BUILTIN_VIEWPORT_INDEX
+                };
+                let ty_i32 = self.ty_i32();
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage: STORAGE_INPUT,
+                    pointee: ty_i32,
+                });
+                self.emit_builtin_var(
+                    id,
+                    builtin,
+                    ptr_ty,
+                    STORAGE_INPUT,
+                    self.stage == ShaderStage::Fragment,
+                );
+            }
+            VarKey::OutputLayer | VarKey::OutputViewportIndex => {
+                if !self.device_caps.supports_shader_viewport_index_layer {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "Layer/ViewportIndex output requires DeviceCaps::supports_shader_viewport_index_layer",
+                    });
+                }
+                self.capabilities
+                    .enable(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                let builtin = if key == VarKey::OutputLayer {
+                    BUILTIN_LAYER
+                } else {
+                    BUILTIN_VIEWPORT_INDEX
+                };
+                let ty_i32 = self.ty_i32();
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage: STORAGE_OUTPUT,
+                    pointee: ty_i32,
+                });
+                self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_OUTPUT, false);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -613,19 +699,14 @@ impl<'a> SpirvBuilder<'a> {
                     false,
                 );
             }
-            VarKey::OutputPointSize => {
-                self.emit_builtin_var(
-                    id,
-                    BUILTIN_POINT_SIZE,
-                    self.ty_ptr_out_f32,
-                    STORAGE_OUTPUT,
-                    false,
-                );
-            }
-            VarKey::InputPointCoord => {
-                let ptr_ty = self.ty_ptr_in_vec2_f32();
-                self.emit_builtin_var(id, BUILTIN_POINT_COORD, ptr_ty, STORAGE_INPUT, false);
-            }
+            VarKey::OutputPointSize
+            | VarKey::InputPointCoord
+            | VarKey::InputClipDistance
+            | VarKey::OutputClipDistance
+            | VarKey::InputLayer
+            | VarKey::OutputLayer
+            | VarKey::InputViewportIndex
+            | VarKey::OutputViewportIndex => self.declare_special_builtin_var(key, id)?,
             VarKey::InputGeneric(loc) => {
                 push_op(
                     &mut self.annotations,
@@ -860,6 +941,49 @@ impl<'a> SpirvBuilder<'a> {
     }
 }
 
+fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, ShaderError> {
+    let (key, comp) = input_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "invalid input attribute for stage",
+    })?;
+    let var_id = b.declare_io_var(key)?;
+    if matches!(key, VarKey::InputLayer | VarKey::InputViewportIndex) {
+        let ty_i32 = b.ty_i32();
+        let loaded = b.alloc_id();
+        let res_id = b.alloc_id();
+        push_op(&mut b.body, OP_LOAD, &[ty_i32, loaded, var_id]);
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, res_id, loaded]);
+        return Ok(res_id);
+    }
+    let idx_id = b.const_u32(comp);
+    let ptr_id = b.alloc_id();
+    let res_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ACCESS_CHAIN,
+        &[b.ty_ptr_in_f32, ptr_id, var_id, idx_id],
+    );
+    push_op(&mut b.body, OP_LOAD, &[b.ty_f32, res_id, ptr_id]);
+    if b.stage == ShaderStage::Fragment
+        && b.config.invert_point_coord_y
+        && attr == AttrId::PointCoord(1)
+    {
+        let one_id = b.const_f32(1.0_f32.to_bits());
+        let inv_id = b.alloc_id();
+        push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
+        return Ok(inv_id);
+    }
+    if attr == AttrId::Position(1)
+        && let Some(height_bits) = b.config.lower_left_frag_coord_height_bits
+    {
+        let height_id = b.const_f32(height_bits);
+        let inv_id = b.alloc_id();
+        push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, height_id, res_id]);
+        return Ok(inv_id);
+    }
+    Ok(res_id)
+}
+
 fn emit_block_inst(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
@@ -924,40 +1048,7 @@ fn emit_block_inst(
         &Inst::ConstU32(val) => Ok(Some(b.const_u32(val))),
         &Inst::ConstF32(bits) => Ok(Some(b.const_f32(bits))),
         &Inst::ConstBool(val) => Ok(Some(b.const_bool(val))),
-        &Inst::LoadAttr { attr } => {
-            let (key, comp) = input_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "invalid input attribute for stage",
-            })?;
-            let var_id = b.declare_io_var(key)?;
-            let idx_id = b.const_u32(comp);
-            let ptr_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(
-                &mut b.body,
-                OP_ACCESS_CHAIN,
-                &[b.ty_ptr_in_f32, ptr_id, var_id, idx_id],
-            );
-            push_op(&mut b.body, OP_LOAD, &[b.ty_f32, res_id, ptr_id]);
-            if b.stage == ShaderStage::Fragment
-                && b.config.invert_point_coord_y
-                && attr == AttrId::PointCoord(1)
-            {
-                let one_id = b.const_f32(1.0_f32.to_bits());
-                let inv_id = b.alloc_id();
-                push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, one_id, res_id]);
-                return Ok(Some(inv_id));
-            }
-            if attr == AttrId::Position(1)
-                && let Some(height_bits) = b.config.lower_left_frag_coord_height_bits
-            {
-                let height_id = b.const_f32(height_bits);
-                let inv_id = b.alloc_id();
-                push_op(&mut b.body, OP_FSUB, &[b.ty_f32, inv_id, height_id, res_id]);
-                return Ok(Some(inv_id));
-            }
-            Ok(Some(res_id))
-        }
+        &Inst::LoadAttr { attr } => Ok(Some(emit_load_attr_inst(b, attr)?)),
         &Inst::StoreAttr { attr, value } => {
             emit_store_attr_inst(b, attr, value, val_map)?;
             Ok(None)
@@ -1059,6 +1150,15 @@ fn assemble_spirv_module(
             &mut words,
             OP_EXTENSION,
             &encode_literal_string("SPV_EXT_shader_atomic_float_add"),
+        );
+    }
+    if b.capabilities
+        .contains(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT)
+    {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_shader_viewport_index_layer"),
         );
     }
 

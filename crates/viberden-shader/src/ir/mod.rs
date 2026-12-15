@@ -58,6 +58,12 @@ pub enum AttrId {
     FragDepth,
     /// Built-in fragment sample mask output (`gl_SampleMask[0]`, Maxwell SPH `ps.omap.sample_mask`).
     SampleMask,
+    /// Built-in clip distance (`gl_ClipDistance[0..8]`, Maxwell `0x2C0..=0x2DC`).
+    ClipDistance(u8),
+    /// Built-in render target array layer (`gl_Layer`, Maxwell `0x064`, 32-bit integer).
+    Layer,
+    /// Built-in viewport array index (`gl_ViewportIndex`, Maxwell `0x060`, 32-bit integer).
+    ViewportIndex,
 }
 
 /// Built-in integer system value (`ALD` system attributes and `S2R` special registers).

@@ -448,6 +448,7 @@ impl Maxwell3dDeviceLimits {
             supports_robust_buffer_access2: self.robust_buffer_access2,
             supports_image_cube_array: self.image_cube_array(),
             supports_image_gather_extended: self.shader_image_gather_extended(),
+            supports_shader_viewport_index_layer: false,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: 32,
         }

@@ -4378,3 +4378,67 @@ fn spirv_val_validates_w22c_predicated_aoffi_and_rejects_dynamic() {
         }
     ));
 }
+
+#[test]
+fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
+    let enc_ast = |src: u64, off: u64, elems_m1: u64| -> u64 {
+        (0xEFF0u64 << 48) | (elems_m1 << 47) | (off << 20) | PRED_PT | (255u64 << 8) | src
+    };
+    let enc_ald = |dst: u64, off: u64, elems_m1: u64| -> u64 {
+        (0xEFD8u64 << 48) | (elems_m1 << 47) | (off << 20) | PRED_PT | (255u64 << 8) | dst
+    };
+
+    // Vertex shader writing Position + ClipDistance[0..8] + Layer (0x64) + ViewportIndex (0x60).
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let vs_stream = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(0, 1.0_f32.to_bits()),
+            enc_mov32i(1, 0.5_f32.to_bits()),
+            enc_mov32i(2, 0.25_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_mov32i(4, 2),
+            enc_mov32i(5, 3),
+            enc_ast(0, 0x70, 3),  // Position xyzw
+            enc_ast(0, 0x2C0, 3), // ClipDistance[0..4]
+            enc_ast(0, 0x2D0, 3), // ClipDistance[4..8]
+            enc_ast(4, 0x64, 0),  // Layer
+            enc_ast(5, 0x60, 0),  // ViewportIndex
+            enc_exit(),
+        ],
+    );
+    // Must fail closed when DeviceCaps::supports_shader_viewport_index_layer == false.
+    assert!(translate_maxwell_to_spirv(&vs_stream, &TranslateConfig::default()).is_err());
+
+    let mut cfg = TranslateConfig::default();
+    cfg.device_caps.supports_shader_viewport_index_layer = true;
+    let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w23b_vs_clip_layer_viewport", &vs_res.spirv);
+
+    // Fragment shader reading ClipDistance[0], ClipDistance[7], Layer (0x64), and ViewportIndex (0x60).
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let fs_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_ald(0, 0x2C0, 0), // ClipDistance[0]
+            enc_ald(1, 0x2DC, 0), // ClipDistance[7]
+            enc_ald(2, 0x64, 0),  // Layer (u32)
+            enc_ald(3, 0x60, 0),  // ViewportIndex (u32)
+            enc_exit(),
+        ],
+    );
+    let fs_res = translate_maxwell_to_spirv(&fs_stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w23b_fs_clip_layer_viewport", &fs_res.spirv);
+
+    // VS ALD on ClipDistance / Layer / ViewportIndex and FS IPA on Layer / ViewportIndex must fail closed.
+    let vs_bad_ald = build_stream(vs_hdr, &[enc_ald(0, 0x2C0, 0), enc_exit()]);
+    assert!(translate_maxwell_to_spirv(&vs_bad_ald, &cfg).is_err());
+    let fs_bad_ipa = build_stream(
+        fs_hdr,
+        &[
+            (0xE000u64 << 48) | ((0x64u64 / 4) << 30) | PRED_PT,
+            enc_exit(),
+        ],
+    );
+    assert!(translate_maxwell_to_spirv(&fs_bad_ipa, &cfg).is_err());
+}

@@ -8,10 +8,11 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use crate::backend::spirv::ops::{
-    CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_GROUP_NON_UNIFORM, CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY,
-    CAP_SAMPLED_1D, CAP_SAMPLED_CUBE_ARRAY, CAP_SHADER, OP_CAPABILITY, OP_TYPE_ARRAY,
-    OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE,
-    OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+    CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_CLIP_DISTANCE, CAP_GEOMETRY, CAP_GROUP_NON_UNIFORM,
+    CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY, CAP_MULTI_VIEWPORT, CAP_SAMPLED_1D,
+    CAP_SAMPLED_CUBE_ARRAY, CAP_SHADER, CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT, OP_CAPABILITY,
+    OP_TYPE_ARRAY, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
+    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
 };
 
 /// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
@@ -26,8 +27,12 @@ impl SpvCapabilities {
     pub(super) const SAMPLED_1D: u64 = 1 << 4;
     pub(super) const SAMPLED_CUBE_ARRAY: u64 = 1 << 5;
     pub(super) const IMAGE_GATHER_EXTENDED: u64 = 1 << 6;
+    pub(super) const CLIP_DISTANCE: u64 = 1 << 7;
+    pub(super) const GEOMETRY: u64 = 1 << 8;
+    pub(super) const MULTI_VIEWPORT: u64 = 1 << 9;
+    pub(super) const SHADER_VIEWPORT_INDEX_LAYER_EXT: u64 = 1 << 10;
 
-    const ORDERED_CAPS: [(u64, u32); 7] = [
+    const ORDERED_CAPS: [(u64, u32); 11] = [
         (Self::SHADER, CAP_SHADER),
         (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
         (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
@@ -35,6 +40,13 @@ impl SpvCapabilities {
         (Self::SAMPLED_1D, CAP_SAMPLED_1D),
         (Self::SAMPLED_CUBE_ARRAY, CAP_SAMPLED_CUBE_ARRAY),
         (Self::IMAGE_GATHER_EXTENDED, CAP_IMAGE_GATHER_EXTENDED),
+        (Self::CLIP_DISTANCE, CAP_CLIP_DISTANCE),
+        (Self::GEOMETRY, CAP_GEOMETRY),
+        (Self::MULTI_VIEWPORT, CAP_MULTI_VIEWPORT),
+        (
+            Self::SHADER_VIEWPORT_INDEX_LAYER_EXT,
+            CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT,
+        ),
     ];
 
     #[must_use]

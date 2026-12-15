@@ -31,6 +31,11 @@ pub(super) fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey,
         (ShaderStage::Fragment, AttrId::PointCoord(c)) if c < 2 => {
             Some((VarKey::InputPointCoord, u32::from(c)))
         }
+        (ShaderStage::Fragment, AttrId::ClipDistance(c)) if c < 8 => {
+            Some((VarKey::InputClipDistance, u32::from(c)))
+        }
+        (ShaderStage::Fragment, AttrId::Layer) => Some((VarKey::InputLayer, 0)),
+        (ShaderStage::Fragment, AttrId::ViewportIndex) => Some((VarKey::InputViewportIndex, 0)),
         (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::Generic(loc, c)) if c < 4 => {
             Some((VarKey::InputGeneric(loc), u32::from(c)))
         }
@@ -44,6 +49,11 @@ pub(super) fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey
             Some((VarKey::OutputPosition, u32::from(c)))
         }
         (ShaderStage::Vertex, AttrId::PointSize) => Some((VarKey::OutputPointSize, 0)),
+        (ShaderStage::Vertex, AttrId::ClipDistance(c)) if c < 8 => {
+            Some((VarKey::OutputClipDistance, u32::from(c)))
+        }
+        (ShaderStage::Vertex, AttrId::Layer) => Some((VarKey::OutputLayer, 0)),
+        (ShaderStage::Vertex, AttrId::ViewportIndex) => Some((VarKey::OutputViewportIndex, 0)),
         (ShaderStage::Vertex, AttrId::Generic(loc, c)) if c < 4 => {
             Some((VarKey::OutputGeneric(loc), u32::from(c)))
         }
@@ -1319,6 +1329,15 @@ pub(super) fn emit_store_attr_inst(
             src_id
         };
         push_op(&mut b.body, OP_STORE, &[var_id, out_id]);
+        return Ok(());
+    }
+    if matches!(key, VarKey::OutputLayer | VarKey::OutputViewportIndex) {
+        let var_id = b.declare_io_var(key)?;
+        let src_id = lookup_val(value, val_map)?;
+        let ty_i32 = b.ty_i32();
+        let i32_id = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[ty_i32, i32_id, src_id]);
+        push_op(&mut b.body, OP_STORE, &[var_id, i32_id]);
         return Ok(());
     }
     if key == VarKey::OutputSampleMask {

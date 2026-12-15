@@ -15,6 +15,12 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
             detail: "unaligned attribute byte offset",
         });
     }
+    if byte_offset == 0x60 {
+        return Ok(AttrId::ViewportIndex);
+    }
+    if byte_offset == 0x64 {
+        return Ok(AttrId::Layer);
+    }
     if byte_offset == 0x6C {
         return Ok(AttrId::PointSize);
     }
@@ -27,6 +33,10 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
         let loc = u8::try_from(rel / 4).unwrap_or(0);
         let comp = u8::try_from(rel % 4).unwrap_or(0);
         return Ok(AttrId::Generic(loc, comp));
+    }
+    if (0x2C0..=0x2DC).contains(&byte_offset) {
+        let idx = u8::try_from(byte_offset.saturating_sub(0x2C0) / 4).unwrap_or(0);
+        return Ok(AttrId::ClipDistance(idx));
     }
     if byte_offset == 0x2E0 {
         return Ok(AttrId::PointCoord(0));
@@ -407,6 +417,15 @@ impl LowerCtx<'_> {
                                         detail: "ALD PointCoord not valid in vertex stage",
                                     });
                                 }
+                                (
+                                    ShaderStage::Vertex,
+                                    AttrId::ClipDistance(_) | AttrId::Layer | AttrId::ViewportIndex,
+                                ) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD ClipDistance/Layer/ViewportIndex not valid in vertex stage",
+                                    });
+                                }
                                 (_, AttrId::PointSize) => {
                                     return Err(ShaderError::UnsupportedFeature {
                                         offset: off,
@@ -418,71 +437,90 @@ impl LowerCtx<'_> {
                                 }
                                 _ => {}
                             }
-                            let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-                            self.write_f32(reg, val, guard);
+                            if matches!(attr, AttrId::Layer | AttrId::ViewportIndex) {
+                                let val = self.emit(Some(IrType::U32), Inst::LoadAttr { attr });
+                                self.write_u32(reg, val, guard);
+                            } else {
+                                let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                                self.write_f32(reg, val, guard);
+                            }
                         }
                     }
                 }
             }
-            MaxwellOpcode::Ast => {
-                if self.header.stage != ShaderStage::Vertex {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "AST only valid in vertex stage",
-                    });
-                }
-                let index_reg = reg_field(raw, 8);
-                let patch = ((raw >> 31) & 1) != 0;
-                if usize::from(index_reg) != REG_RZ || patch {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "AST indexed or patch store",
-                    });
-                }
-                let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
-                let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
-                let src = reg_field(raw, 0);
-                let mut stores = Vec::with_capacity(usize::try_from(elems).unwrap_or(1));
-                for e in 0..elems {
-                    let attr =
-                        attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
-                    if matches!(attr, AttrId::PointCoord(_)) {
-                        return Err(ShaderError::UnsupportedFeature {
-                            offset: off,
-                            detail: "AST PointCoord not valid as vertex output",
-                        });
-                    }
-                    let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
-                    let val = self.read_f32(reg);
-                    stores.push((attr, val));
-                }
-                if let Some(cond) = guard {
-                    let then_blk = self.program.new_block();
-                    let merge_blk = self.program.reserve_block_id();
-                    self.emit(
-                        None,
-                        Inst::CondBranch {
-                            cond,
-                            true_block: then_blk,
-                            false_block: merge_blk,
-                            merge_block: merge_blk,
-                        },
-                    );
-                    self.cur_block = then_blk;
-                    for (attr, val) in stores {
-                        self.emit(None, Inst::StoreAttr { attr, value: val });
-                    }
-                    self.emit(None, Inst::Branch(merge_blk));
-                    self.program.push_block(merge_blk);
-                    self.cur_block = merge_blk;
-                } else {
-                    for (attr, val) in stores {
-                        self.emit(None, Inst::StoreAttr { attr, value: val });
-                    }
-                }
-            }
+            MaxwellOpcode::Ast => self.lower_ast(raw, guard, off)?,
             MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn lower_ast(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Vertex {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "AST only valid in vertex stage",
+            });
+        }
+        let index_reg = reg_field(raw, 8);
+        let patch = ((raw >> 31) & 1) != 0;
+        if usize::from(index_reg) != REG_RZ || patch {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "AST indexed or patch store",
+            });
+        }
+        let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
+        let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
+        let src = reg_field(raw, 0);
+        let mut stores = Vec::with_capacity(usize::try_from(elems).unwrap_or(1));
+        for e in 0..elems {
+            let attr = attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
+            if matches!(attr, AttrId::PointCoord(_)) {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "AST PointCoord not valid as vertex output",
+                });
+            }
+            if matches!(attr, AttrId::Layer | AttrId::ViewportIndex)
+                && !self.device_caps.supports_shader_viewport_index_layer
+            {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "AST Layer/ViewportIndex requires DeviceCaps::supports_shader_viewport_index_layer",
+                });
+            }
+            let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
+            let val = if matches!(attr, AttrId::Layer | AttrId::ViewportIndex) {
+                self.read_u32(reg)
+            } else {
+                self.read_f32(reg)
+            };
+            stores.push((attr, val));
+        }
+        if let Some(cond) = guard {
+            let then_blk = self.program.new_block();
+            let merge_blk = self.program.reserve_block_id();
+            self.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: then_blk,
+                    false_block: merge_blk,
+                    merge_block: merge_blk,
+                },
+            );
+            self.cur_block = then_blk;
+            for (attr, val) in stores {
+                self.emit(None, Inst::StoreAttr { attr, value: val });
+            }
+            self.emit(None, Inst::Branch(merge_blk));
+            self.program.push_block(merge_blk);
+            self.cur_block = merge_blk;
+        } else {
+            for (attr, val) in stores {
+                self.emit(None, Inst::StoreAttr { attr, value: val });
+            }
         }
         Ok(())
     }
@@ -518,10 +556,13 @@ impl LowerCtx<'_> {
         }
         let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
         let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
-        if matches!(attr, AttrId::PointSize) {
+        if matches!(
+            attr,
+            AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex
+        ) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
-                detail: "IPA PointSize not valid in fragment stage",
+                detail: "IPA PointSize/Layer/ViewportIndex not valid in fragment stage",
             });
         }
         let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });

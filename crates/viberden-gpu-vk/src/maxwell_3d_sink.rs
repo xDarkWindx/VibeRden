@@ -17668,4 +17668,228 @@ mod tests {
             Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"))
         );
     }
+
+    #[test]
+    fn w25a_sink_storage_image_fetch_alias_zeta_and_writeback() {
+        use super::BIND_GROUP_STAGE_FRAGMENT;
+        use viberden_shader::ir::{
+            StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
+        };
+        use viberden_shader::{Texture2dBinding, storage_image_descriptor_binding};
+
+        let mut bus = SparseBus::default();
+        let (cb_va, header_pool_va, sampler_pool_va, img_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0021_0000u64,
+            0x0030_0000u64,
+        );
+        bus.map_zero(img_va, 64);
+        // Handle word has high bits (1 << 20) set to kill `& 0x000F_FFFF` -> `^`/`|` mutants,
+        // and selects TIC index 1 == pool.limit (kills `>` -> `>=`/`==`/`<` mutants).
+        let handle_tic1: u32 = 1 | (1 << 20);
+        bus.write_bytes(cb_va, &handle_tic1.to_le_bytes());
+
+        // Write valid Pitch RGBA8 TIC at slot 1 (offset 32) and a Nearest TSC at slot 1.
+        let header_w = make_tic_a8b8g8r8(img_va, 2, 2, false, 32, 1);
+        for (i, w) in header_w.iter().enumerate() {
+            bus.write_bytes(header_pool_va + 32 + (i as u64) * 4, &w.to_le_bytes());
+        }
+        let mut sampler_w = [0u32; 8];
+        sampler_w[1] = 1 | (1 << 4) | (1 << 6); // Nearest
+        for (i, w) in sampler_w.iter().enumerate() {
+            bus.write_bytes(sampler_pool_va + 32 + (i as u64) * 4, &w.to_le_bytes());
+        }
+
+        let dummy_rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x0050_0000),
+            width: 8,
+            height: 2,
+            depth: 1,
+            format: 0xD5,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            range: viberden_gpu_core::GpuVAddrRange::new(
+                GpuVAddr::new(0x0050_0000),
+                ByteLen::new(16),
+            )
+            .unwrap(),
+        };
+        let mut cmd = sample_draw_snapshot(dummy_rt);
+        cmd.rt0 = None;
+        cmd.render_targets.clear();
+        cmd.bindless_texture_cb_slot = 0;
+        cmd.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_pool_va),
+            limit: 1,
+        };
+        cmd.tsc_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_pool_va),
+            limit: 1,
+        };
+        cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT][0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 16,
+        });
+
+        let binding = storage_image_descriptor_binding(ShaderStage::Fragment, 0);
+        let img_b = StorageImageBinding {
+            binding,
+            handle: StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::Rgba8,
+            readable: false,
+            writable: true,
+        };
+
+        // 1) fetch_all_draw_storage_images + map_worker_storage_images + write_storage_image_readbacks_to_bus.
+        let (imgs, wbs, ranges) =
+            super::fetch_all_draw_storage_images(&[], &[img_b], &cmd, &mut bus).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(wbs.len(), 1);
+        assert_eq!(ranges.len(), 1);
+        let mapped = super::map_worker_storage_images(&imgs);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].descriptor_binding, binding);
+
+        // Non-matching binding is ignored; matching binding writes exact bytes to guest RAM.
+        let new_px = [0x11u8; 16];
+        super::write_storage_image_readbacks_to_bus(
+            &wbs,
+            &[(binding + 1, vec![0xEE; 16])],
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(img_va, 4), [0, 0, 0, 0]);
+        super::write_storage_image_readbacks_to_bus(&wbs, &[(binding, new_px.to_vec())], &mut bus)
+            .unwrap();
+        assert_eq!(bus.read_bytes(img_va, 8), [0x11; 8]);
+
+        // Dim3D and TIC index > limit both fail closed.
+        let bad_dim = StorageImageBinding {
+            dim: StorageImageDim::Dim3D,
+            ..img_b
+        };
+        assert!(super::fetch_all_draw_storage_images(&[], &[bad_dim], &cmd, &mut bus).is_err());
+        let mut oob_cmd = cmd.clone();
+        oob_cmd.tic_pool.limit = 0;
+        assert!(super::fetch_all_draw_storage_images(&[], &[img_b], &oob_cmd, &mut bus).is_err());
+
+        // 2) fetch_maxwell_textures_2d populates guest_range, and check_cross_class_storage_image_aliases
+        //    rejects a sampled texture aliasing a writable storage image.
+        let tex_b = Texture2dBinding {
+            binding: viberden_shader::texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let mut tex_pool = cmd.tic_pool;
+        tex_pool.limit = 2;
+        let mut sampler_pool = cmd.tsc_pool;
+        sampler_pool.limit = 2;
+        let fetched_tex = super::fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &[tex_b],
+            &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+            0,
+            false,
+            tex_pool,
+            sampler_pool,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(fetched_tex.len(), 1);
+        assert!(fetched_tex[0].guest_range.is_some());
+        let mut alias_rejects = 0u64;
+        assert!(
+            super::check_cross_class_storage_image_aliases(
+                ranges,
+                &[],
+                &fetched_tex,
+                &bus,
+                &mut alias_rejects,
+            )
+            .is_err()
+        );
+        assert_eq!(alias_rejects, 1);
+    }
+
+    #[test]
+    fn w25a_sink_initial_zeta_and_draw_guard() {
+        use crate::DepthState;
+
+        let mut bus = SparseBus::default();
+        let z_va = 0x0040_0000u64;
+        bus.map_zero(z_va, 64);
+        let dummy_rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x0050_0000),
+            width: 8,
+            height: 2,
+            depth: 1,
+            format: 0xD5,
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            range: viberden_gpu_core::GpuVAddrRange::new(
+                GpuVAddr::new(0x0050_0000),
+                ByteLen::new(16),
+            )
+            .unwrap(),
+        };
+        let mut cmd = sample_draw_snapshot(dummy_rt);
+        cmd.rt0 = None;
+        cmd.render_targets.clear();
+        cmd.zeta = Some(viberden_gpu_core::Maxwell3dZetaTarget {
+            address: GpuVAddr::new(z_va),
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: 0x0A, // Z32Float
+            layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(z_va), ByteLen::new(16))
+                .unwrap(),
+        });
+        let (none_z, _, _, _) =
+            super::fetch_initial_zeta_for_draw(&cmd, DepthState::default(), false, &mut bus)
+                .unwrap();
+        assert!(none_z.is_none());
+        for (ds, stencil) in [
+            (
+                DepthState {
+                    test_enable: true,
+                    ..DepthState::default()
+                },
+                false,
+            ),
+            (
+                DepthState {
+                    write_enable: true,
+                    ..DepthState::default()
+                },
+                false,
+            ),
+            (
+                DepthState {
+                    bounds_test_enable: true,
+                    ..DepthState::default()
+                },
+                false,
+            ),
+            (DepthState::default(), true),
+        ] {
+            if stencil {
+                cmd.zeta.as_mut().unwrap().format = MaxwellZetaFormat::S8Z24Unorm as u32;
+            }
+            let (some_z, _, _, _) =
+                super::fetch_initial_zeta_for_draw(&cmd, ds, stencil, &mut bus).unwrap();
+            assert!(some_z.is_some());
+        }
+
+        // 4) VkMaxwell3dSink::draw fails closed on missing RT0 (kills `draw -> Ok(())` mutant).
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert!(sink.draw(&cmd, &mut bus).is_err());
+    }
 }

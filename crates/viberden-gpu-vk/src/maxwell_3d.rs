@@ -3199,15 +3199,13 @@ fn record_storage_images_upload(
     const SHADER_RW: Acc = Acc::from_raw(0x0000_0060);
     for si in storage_images {
         cmd_image_barrier(dev, cb, si.image, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
-        let copy = [vk::BufferImageCopy {
-            image_subresource: COLOR_LAYERS,
-            image_extent: vk::Extent3D {
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(COLOR_LAYERS)
+            .image_extent(vk::Extent3D {
                 width: si.width,
                 height: si.height,
                 depth: 1,
-            },
-            ..Default::default()
-        }];
+            })];
         // SAFETY: `si.image` is in `TRANSFER_DST_OPTIMAL` and `si.staging` holds `si.byte_len`.
         unsafe {
             dev.cmd_copy_buffer_to_image(
@@ -3273,15 +3271,13 @@ fn record_storage_images_readback(
                 &to_src,
             );
         }
-        let copy = [vk::BufferImageCopy {
-            image_subresource: COLOR_LAYERS,
-            image_extent: vk::Extent3D {
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(COLOR_LAYERS)
+            .image_extent(vk::Extent3D {
                 width: si.width,
                 height: si.height,
                 depth: 1,
-            },
-            ..Default::default()
-        }];
+            })];
         // SAFETY: `si.image` is in `TRANSFER_SRC_OPTIMAL` and `si.staging` covers `si.byte_len`.
         unsafe {
             dev.cmd_copy_image_to_buffer(
@@ -6098,15 +6094,13 @@ impl Maxwell3dVkSession {
             } else {
                 image
             };
-            let copy = [vk::BufferImageCopy {
-                image_subresource: COLOR_LAYERS,
-                image_extent: vk::Extent3D {
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
                     width,
                     height,
                     depth: 1,
-                },
-                ..Default::default()
-            }];
+                })];
             // SAFETY: `copy_src` is single-sample in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
             unsafe {
                 dev.cmd_copy_image_to_buffer(
@@ -14367,11 +14361,14 @@ mod tests {
 
     #[test]
     fn w25a_graphics_storage_image_binding_and_feature_gates() {
-        use super::{merge_storage_image_bindings, validate_storage_image_feature_gates};
+        use super::{
+            SsboBindingSpec, merge_storage_image_bindings, validate_ssbo_feature_gates,
+            validate_storage_image_feature_gates,
+        };
         use viberden_shader::ir::{
             StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
         };
-        use viberden_shader::storage_image_descriptor_binding;
+        use viberden_shader::{ssbo_descriptor_binding, storage_image_descriptor_binding};
 
         let fs_b = StorageImageBinding {
             binding: storage_image_descriptor_binding(ShaderStage::Fragment, 0),
@@ -14401,31 +14398,82 @@ mod tests {
         bad_bind.binding = 999;
         assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_bind])]).is_err());
 
-        // Feature gates: fragmentStoresAndAtomics, vertexPipelineStoresAndAtomics,
-        // shaderStorageImageReadWithoutFormat, shaderStorageImageWriteWithoutFormat.
+        // Feature gates with positive + non-matching control cases (kills && -> || mutants).
         let mut lim = test_device_limits();
         assert!(validate_storage_image_feature_gates(&[], &lim).is_ok());
         assert!(validate_storage_image_feature_gates(&specs, &lim).is_ok());
+        // Read-only FS typed R32ui passes even when all 4 feature flags are false.
+        let fs_ro_typed = StorageImageBinding {
+            writable: false,
+            readable: true,
+            ..fs_b
+        };
+        let fs_ro_specs =
+            merge_storage_image_bindings(&[(ShaderStage::Fragment, &[fs_ro_typed])]).unwrap();
+        let lim_all_off = Maxwell3dDeviceLimits {
+            fragment_stores_and_atomics: false,
+            vertex_pipeline_stores_and_atomics: false,
+            storage_image_read_without_format: false,
+            storage_image_write_without_format: false,
+            ..test_device_limits()
+        };
+        assert!(validate_storage_image_feature_gates(&fs_ro_specs, &lim_all_off).is_ok());
+        // Writable FS typed R32ui fails ONLY on fragment_stores_and_atomics == false.
         lim.fragment_stores_and_atomics = false;
         assert!(validate_storage_image_feature_gates(&specs, &lim).is_err());
+        lim = test_device_limits();
+        lim.vertex_pipeline_stores_and_atomics = false;
+        lim.storage_image_read_without_format = false;
+        lim.storage_image_write_without_format = false;
+        assert!(validate_storage_image_feature_gates(&specs, &lim).is_ok());
 
-        let vs_b = StorageImageBinding {
+        // Formatless Unknown VS image: read-only vs write-only isolates each gate independently.
+        let vs_readonly_unk = StorageImageBinding {
             binding: storage_image_descriptor_binding(ShaderStage::Vertex, 0),
             format: StorageImageFormat::Unknown,
             readable: true,
-            writable: true,
+            writable: false,
             ..fs_b
         };
-        let vs_specs = merge_storage_image_bindings(&[(ShaderStage::Vertex, &[vs_b])]).unwrap();
+        let vs_writeonly_unk = StorageImageBinding {
+            readable: false,
+            writable: true,
+            ..vs_readonly_unk
+        };
+        let vs_readonly_specs =
+            merge_storage_image_bindings(&[(ShaderStage::Vertex, &[vs_readonly_unk])]).unwrap();
+        let vs_writeonly_specs =
+            merge_storage_image_bindings(&[(ShaderStage::Vertex, &[vs_writeonly_unk])]).unwrap();
         lim = test_device_limits();
         lim.vertex_pipeline_stores_and_atomics = false;
-        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
+        assert!(validate_storage_image_feature_gates(&vs_readonly_specs, &lim).is_ok());
+        assert!(validate_storage_image_feature_gates(&vs_writeonly_specs, &lim).is_err());
         lim = test_device_limits();
         lim.storage_image_read_without_format = false;
-        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
+        assert!(validate_storage_image_feature_gates(&vs_readonly_specs, &lim).is_err());
+        assert!(validate_storage_image_feature_gates(&vs_writeonly_specs, &lim).is_ok());
         lim = test_device_limits();
         lim.storage_image_write_without_format = false;
-        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
+        assert!(validate_storage_image_feature_gates(&vs_readonly_specs, &lim).is_ok());
+        assert!(validate_storage_image_feature_gates(&vs_writeonly_specs, &lim).is_err());
+
+        // SSBO vertex/geometry feature gate: RO passes without vertex_pipeline_stores_and_atomics,
+        // RW GS SSBO fails without it.
+        let gs_readonly_ssbo = SsboBindingSpec {
+            stage: ShaderStage::Geometry,
+            slot: 0,
+            descriptor_binding: ssbo_descriptor_binding(ShaderStage::Geometry, 0),
+            writable: false,
+            min_bytes: 16,
+        };
+        let gs_writable_ssbo = SsboBindingSpec {
+            writable: true,
+            ..gs_readonly_ssbo
+        };
+        lim = test_device_limits();
+        lim.vertex_pipeline_stores_and_atomics = false;
+        assert!(validate_ssbo_feature_gates(&[gs_readonly_ssbo], &lim).is_ok());
+        assert!(validate_ssbo_feature_gates(&[gs_writable_ssbo], &lim).is_err());
     }
 
     #[test]
@@ -14496,6 +14544,56 @@ mod tests {
             writable: true,
             pixels: &initial_img,
         };
+        // Stage mismatch, zero width, and zero height fail closed before submission.
+        let wrong_stage = Maxwell3dStorageImageInput {
+            stage: ShaderStage::Vertex,
+            ..si_input
+        };
+        assert_eq!(
+            session
+                .draw_arrays_instanced_mrt_with_resources(
+                    &desc,
+                    &[],
+                    &[],
+                    &[wrong_stage],
+                    3,
+                    1,
+                    0,
+                    0
+                )
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("missing_storage_image_binding")
+        );
+        let zero_w = Maxwell3dStorageImageInput {
+            width: 0,
+            ..si_input
+        };
+        assert_eq!(
+            session
+                .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[zero_w], 3, 1, 0, 0)
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("storage_image_zero_extent")
+        );
+        let zero_h = Maxwell3dStorageImageInput {
+            height: 0,
+            ..si_input
+        };
+        assert_eq!(
+            session
+                .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[zero_h], 3, 1, 0, 0)
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("storage_image_zero_extent")
+        );
+        // Non-writable input suppresses readback (kills `spec.writable && input.writable` -> `||`).
+        let ro_input = Maxwell3dStorageImageInput {
+            writable: false,
+            ..si_input
+        };
+        let (_, ro_rb) = session
+            .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[ro_input], 3, 1, 0, 0)
+            .unwrap();
+        assert_eq!(ro_rb.len(), 0);
+
         let (ssbo_rb, img_rb) = session
             .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[si_input], 3, 1, 0, 0)
             .unwrap();
@@ -15145,5 +15243,36 @@ mod tests {
             }
         }
         assert_eq!(session.finish().unwrap().error_count, 0);
+
+        // Also exercise PipelineCompilePool async worker_loop with gs_bytecode = Some(...).
+        let ctx_async = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let mut cfg_async =
+            Maxwell3dSessionConfig::from_policy_set(2, 2, PixelFormat::Rgba8Unorm, &policies);
+        cfg_async.async_compile = AsyncPipelineCompileMode::Graphics;
+        let mut async_session = Maxwell3dVkSession::new(ctx_async, &cfg_async).unwrap();
+        async_session
+            .prefetch_pipeline(PipelineCompileRequest {
+                vs_bytecode: vs.clone(),
+                gs_bytecode: Some(gs.clone()),
+                fs_bytecode: fs.clone(),
+                target_format: MaxwellRtFormat::A8B8G8R8Unorm,
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                topology: Maxwell3dTopology::PointList,
+                vertex_layout: layout.clone(),
+                depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
+                blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
+            })
+            .unwrap();
+        async_session.clear_target(Some([0.0; 4]), None).unwrap();
+        async_session.draw_arrays(&desc, 1, 0).unwrap();
+        assert_eq!(async_session.finish().unwrap().error_count, 0);
     }
 }

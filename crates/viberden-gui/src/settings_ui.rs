@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
-use viberden_policy::MemoryLayoutMode;
+use viberden_policy::{MemoryLayoutMode, PresentFilterMode};
+use viberden_session::{
+    AspectRatioMode, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_SPEED_PERCENT,
+    MIN_SPEED_PERCENT, PresentAaMode, SystemLanguage, SystemRegion, VSyncMode,
+};
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
     DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction,
@@ -16,13 +20,16 @@ use viberden_theme::{
 use viberden_types::Platform;
 
 use crate::gamepad::{capture_pressed_key, friendly_key_label};
-use crate::runner::{ControllerInputState, format_active_buttons};
+use crate::runner::{ControllerInputState, RuntimeSettings, format_active_buttons};
 
 /// Active tab inside the Settings window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     #[default]
     Appearance,
+    Graphics,
+    System,
+    Filesystem,
     Library,
     Controls,
     Emulation,
@@ -57,6 +64,7 @@ pub(crate) fn show_settings_window(
     open: &mut bool,
     tab: &mut SettingsTab,
     settings: &mut GuiSettings,
+    runtime: &mut RuntimeSettings,
     catalog: &ThemeCatalog,
     diagnostics: &[String],
     controls_preview: ControlsPreviewState,
@@ -71,11 +79,14 @@ pub(crate) fn show_settings_window(
     egui::Window::new("⚙ Ajustes do VibeRden")
         .open(open)
         .resizable(true)
-        .default_width(580.0)
-        .default_height(490.0)
+        .default_width(640.0)
+        .default_height(520.0)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(tab, SettingsTab::Appearance, "Aparência");
+                ui.selectable_value(tab, SettingsTab::Graphics, "Gráficos");
+                ui.selectable_value(tab, SettingsTab::System, "Sistema");
+                ui.selectable_value(tab, SettingsTab::Filesystem, "Arquivos");
                 ui.selectable_value(tab, SettingsTab::Library, "Biblioteca");
                 ui.selectable_value(tab, SettingsTab::Controls, "Controles");
                 ui.selectable_value(tab, SettingsTab::Emulation, "Emulação");
@@ -90,6 +101,21 @@ pub(crate) fn show_settings_window(
                     ui.heading("Aparência e Temas");
                     ui.add_space(4.0);
                     render_appearance_section(ui, settings, catalog, &mut actions);
+                }
+                SettingsTab::Graphics => {
+                    ui.heading("Gráficos e Apresentação (Vulkan 1.3)");
+                    ui.add_space(4.0);
+                    render_graphics_section(ui, runtime, &mut actions);
+                }
+                SettingsTab::System => {
+                    ui.heading("Sistema e Região (HOS)");
+                    ui.add_space(4.0);
+                    render_system_section(ui, runtime, &mut actions);
+                }
+                SettingsTab::Filesystem => {
+                    ui.heading("Diretórios do Sistema (NAND, SD, Saves e Mods)");
+                    ui.add_space(4.0);
+                    render_filesystem_section(ui, settings, runtime, &mut actions);
                 }
                 SettingsTab::Library => {
                     ui.heading("Biblioteca de Jogos");
@@ -121,6 +147,341 @@ pub(crate) fn show_settings_window(
         });
 
     actions
+}
+
+fn render_graphics_section(
+    ui: &mut egui::Ui,
+    runtime: &mut RuntimeSettings,
+    actions: &mut SettingsActions,
+) {
+    egui::Grid::new("settings_graphics_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("API Gráfica:");
+            ui.label(RichText::new("Vulkan 1.3").strong());
+            ui.end_row();
+
+            ui.label("GPU (filtro opcional):");
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut runtime.gpu_filter)
+                        .desired_width(220.0)
+                        .hint_text("Auto (padrão)"),
+                );
+                if resp.changed() {
+                    actions.save_settings = true;
+                }
+                if !runtime.gpu_filter.is_empty() && ui.button("Auto").clicked() {
+                    runtime.gpu_filter.clear();
+                    actions.save_settings = true;
+                }
+            });
+            ui.end_row();
+
+            ui.label("Modo VSync:");
+            egui::ComboBox::from_id_salt("cfg_vsync")
+                .selected_text(vsync_label(runtime.display.vsync))
+                .show_ui(ui, |ui| {
+                    for &mode in VSyncMode::ALL {
+                        if ui
+                            .selectable_value(&mut runtime.display.vsync, mode, vsync_label(mode))
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Filtro de Apresentação:");
+            egui::ComboBox::from_id_salt("cfg_present_filter")
+                .selected_text(runtime.display.present_filter.spec().display_name)
+                .show_ui(ui, |ui| {
+                    for spec in PresentFilterMode::SPECS {
+                        if ui
+                            .selectable_value(
+                                &mut runtime.display.present_filter,
+                                spec.mode,
+                                spec.display_name,
+                            )
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Nitidez FSR 1.0 (RCAS):");
+            ui.add_enabled_ui(
+                runtime.display.present_filter.spec().supports_sharpness,
+                |ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut runtime.display.fsr_sharpness_percent,
+                                0..=MAX_FSR_SHARPNESS_PERCENT,
+                            )
+                            .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        actions.save_settings = true;
+                    }
+                },
+            );
+            ui.end_row();
+
+            ui.label("Proporção (Aspect Ratio):");
+            egui::ComboBox::from_id_salt("cfg_aspect_ratio")
+                .selected_text(aspect_ratio_label(runtime.display.aspect_ratio))
+                .show_ui(ui, |ui| {
+                    for &mode in AspectRatioMode::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut runtime.display.aspect_ratio,
+                                mode,
+                                aspect_ratio_label(mode),
+                            )
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            render_graphics_aa_fullscreen_speed_rows(ui, runtime, actions);
+        });
+}
+
+fn render_graphics_aa_fullscreen_speed_rows(
+    ui: &mut egui::Ui,
+    runtime: &mut RuntimeSettings,
+    actions: &mut SettingsActions,
+) {
+    ui.label("Anti-Aliasing (Pós):");
+    egui::ComboBox::from_id_salt("cfg_present_aa")
+        .selected_text(runtime.display.present_aa.spec().display_name)
+        .show_ui(ui, |ui| {
+            for spec in PresentAaMode::SPECS {
+                if ui
+                    .selectable_value(
+                        &mut runtime.display.present_aa,
+                        spec.mode,
+                        spec.display_name,
+                    )
+                    .changed()
+                {
+                    actions.save_settings = true;
+                }
+            }
+        });
+    ui.end_row();
+
+    ui.label("Tela Cheia:");
+    egui::ComboBox::from_id_salt("cfg_fullscreen_mode")
+        .selected_text(fullscreen_label(runtime.display.fullscreen))
+        .show_ui(ui, |ui| {
+            for &mode in FullscreenMode::ALL {
+                if ui
+                    .selectable_value(
+                        &mut runtime.display.fullscreen,
+                        mode,
+                        fullscreen_label(mode),
+                    )
+                    .changed()
+                {
+                    actions.save_settings = true;
+                }
+            }
+        });
+    ui.end_row();
+
+    ui.label("Limitador de Velocidade:");
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut runtime.display.speed_limiter.enabled, "Ativar")
+            .changed()
+        {
+            actions.save_settings = true;
+        }
+        ui.add_enabled_ui(runtime.display.speed_limiter.enabled, |ui| {
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut runtime.display.speed_limiter.limit_percent,
+                        MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT,
+                    )
+                    .suffix("%"),
+                )
+                .changed()
+            {
+                actions.save_settings = true;
+            }
+        });
+    });
+    ui.end_row();
+}
+
+fn render_system_section(
+    ui: &mut egui::Ui,
+    runtime: &mut RuntimeSettings,
+    actions: &mut SettingsActions,
+) {
+    egui::Grid::new("settings_system_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Modo do Console:");
+            ui.horizontal(|ui| {
+                for &mode in DockedMode::ALL {
+                    let lbl = match mode {
+                        DockedMode::Docked => "Docked (1080p TV)",
+                        DockedMode::Handheld => "Handheld (720p Portátil)",
+                    };
+                    if ui
+                        .selectable_value(&mut runtime.locale.docked_mode, mode, lbl)
+                        .changed()
+                    {
+                        actions.save_settings = true;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Idioma do Sistema:");
+            egui::ComboBox::from_id_salt("cfg_system_language")
+                .selected_text(runtime.locale.language.as_str())
+                .show_ui(ui, |ui| {
+                    for &lang in SystemLanguage::ALL {
+                        if ui
+                            .selectable_value(&mut runtime.locale.language, lang, lang.as_str())
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Região:");
+            egui::ComboBox::from_id_salt("cfg_system_region")
+                .selected_text(runtime.locale.region.as_str())
+                .show_ui(ui, |ui| {
+                    for &reg in SystemRegion::ALL {
+                        if ui
+                            .selectable_value(&mut runtime.locale.region, reg, reg.as_str())
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Fuso Horário (IANA):");
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut runtime.locale.time_zone)
+                        .desired_width(220.0)
+                        .hint_text("Auto"),
+                );
+                if resp.changed() {
+                    if runtime.locale.time_zone.trim().is_empty() {
+                        runtime.locale.time_zone = String::from("Auto");
+                    }
+                    actions.save_settings = true;
+                }
+                if runtime.locale.time_zone != "Auto" && ui.button("Auto").clicked() {
+                    runtime.locale.time_zone = String::from("Auto");
+                    actions.save_settings = true;
+                }
+            });
+            ui.end_row();
+        });
+}
+
+fn render_dir_picker_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    slot: &mut Option<String>,
+    actions: &mut SettingsActions,
+) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        let display = slot
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("(padrão)");
+        ui.label(display);
+        if ui.button("Escolher...").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            *slot = Some(dir.to_string_lossy().into_owned());
+            actions.save_settings = true;
+        }
+        if slot.is_some() && ui.button("Limpar").clicked() {
+            *slot = None;
+            actions.save_settings = true;
+        }
+    });
+    ui.end_row();
+}
+
+fn render_filesystem_section(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    runtime: &mut RuntimeSettings,
+    actions: &mut SettingsActions,
+) {
+    egui::Grid::new("settings_fs_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            render_dir_picker_row(
+                ui,
+                "Diretório NAND (--nand-dir):",
+                &mut runtime.nand_dir,
+                actions,
+            );
+            render_dir_picker_row(ui, "Cartão SD (--sd-dir):", &mut settings.sd_dir, actions);
+            render_dir_picker_row(ui, "Saves (--save-dir):", &mut runtime.save_dir, actions);
+            render_dir_picker_row(
+                ui,
+                "Mods (--mod-dir, NSP/ExeFS):",
+                &mut runtime.mod_dir,
+                actions,
+            );
+        });
+}
+
+const fn vsync_label(mode: VSyncMode) -> &'static str {
+    match mode {
+        VSyncMode::Fifo => "FIFO (VSync Padrão)",
+        VSyncMode::FifoRelaxed => "FIFO Relaxed (Adaptativo)",
+        VSyncMode::Mailbox => "Mailbox (Baixa Latência)",
+        VSyncMode::Immediate => "Immediate (Sem VSync)",
+    }
+}
+
+const fn aspect_ratio_label(mode: AspectRatioMode) -> &'static str {
+    match mode {
+        AspectRatioMode::Default16x9 => "Padrão (16:9)",
+        AspectRatioMode::Stretch => "Esticar (Preencher Janela)",
+        AspectRatioMode::Force4x3 => "Forçar 4:3",
+        AspectRatioMode::Force21x9 => "Forçar 21:9 (Ultrawide)",
+        AspectRatioMode::Force16x10 => "Forçar 16:10",
+    }
+}
+
+const fn fullscreen_label(mode: FullscreenMode) -> &'static str {
+    match mode {
+        FullscreenMode::Windowed => "Janela",
+        FullscreenMode::BorderlessWindowed => "Sem Bordas (Borderless)",
+        FullscreenMode::ExclusiveFullscreen => "Tela Cheia Exclusiva",
+    }
 }
 
 fn render_appearance_section(

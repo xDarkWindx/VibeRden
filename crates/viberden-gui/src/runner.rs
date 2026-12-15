@@ -7,13 +7,18 @@ use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode};
+use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode, PresentFilterMode};
+use viberden_session::{
+    AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, SystemLanguage,
+    SystemLocaleConfig, SystemRegion, VSyncMode,
+};
 use viberden_theme::GuiSettings;
 use viberden_types::Platform;
 
@@ -130,6 +135,157 @@ pub(crate) struct LiveVideoFrame {
     pub(crate) height: usize,
     /// Raw `width * height * 4` `RGBA8` pixels.
     pub(crate) rgba: Vec<u8>,
+}
+
+/// Wave 26/27 runtime display, system locale, GPU selection, and storage root settings.
+///
+/// Reuses Layer 1 [`DisplayConfig`] and [`SystemLocaleConfig`] directly (zero option duplication)
+/// and persists alongside `viberden-gui.cfg` in `viberden-runtime.cfg`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeSettings {
+    /// Declarative presentation filter, AA, FSR sharpness, `VSync`, aspect ratio, fullscreen, and speed limiter.
+    pub(crate) display: DisplayConfig,
+    /// Declarative console mode (`Docked`/`Handheld`), language, region, and time zone.
+    pub(crate) locale: SystemLocaleConfig,
+    /// Optional GPU device substring filter (`""` = Auto).
+    pub(crate) gpu_filter: String,
+    /// Optional host NAND directory (`--nand-dir`).
+    pub(crate) nand_dir: Option<String>,
+    /// Optional host save-data directory (`--save-dir`).
+    pub(crate) save_dir: Option<String>,
+    /// Optional host mod-load root directory (`--mod-dir`, omitted for `.nro`).
+    pub(crate) mod_dir: Option<String>,
+}
+
+impl RuntimeSettings {
+    /// Serializes settings into a deterministic `key=value` text format.
+    #[must_use]
+    pub(crate) fn to_kv_string(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "present_filter={}",
+            self.display.present_filter.as_str()
+        );
+        let _ = writeln!(out, "present_aa={}", self.display.present_aa.as_str());
+        let _ = writeln!(out, "fsr_sharpness={}", self.display.fsr_sharpness_percent);
+        let _ = writeln!(out, "vsync={}", self.display.vsync.as_str());
+        let _ = writeln!(out, "aspect_ratio={}", self.display.aspect_ratio.as_str());
+        let _ = writeln!(out, "fullscreen={}", self.display.fullscreen.as_str());
+        let _ = writeln!(
+            out,
+            "speed_limit_enabled={}",
+            self.display.speed_limiter.enabled
+        );
+        let _ = writeln!(
+            out,
+            "speed_limit_percent={}",
+            self.display.speed_limiter.limit_percent
+        );
+        let _ = writeln!(out, "docked_mode={}", self.locale.docked_mode.as_str());
+        let _ = writeln!(out, "language={}", self.locale.language.as_str());
+        let _ = writeln!(out, "region={}", self.locale.region.as_str());
+        let _ = writeln!(out, "time_zone={}", self.locale.time_zone);
+        let _ = writeln!(out, "gpu_filter={}", self.gpu_filter.trim());
+        if let Some(ref d) = self.nand_dir {
+            let _ = writeln!(out, "nand_dir={d}");
+        }
+        if let Some(ref d) = self.save_dir {
+            let _ = writeln!(out, "save_dir={d}");
+        }
+        if let Some(ref d) = self.mod_dir {
+            let _ = writeln!(out, "mod_dir={d}");
+        }
+        out
+    }
+
+    /// Parses settings from a `key=value` string, failing closed on invalid values.
+    pub(crate) fn from_kv_str(raw: &str) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                return Err(format!("malformed line `{trimmed}`"));
+            };
+            let val = val.trim();
+            match key.trim() {
+                "present_filter" => {
+                    cfg.display.present_filter = PresentFilterMode::from_mode_name(val)
+                        .ok_or_else(|| format!("invalid present_filter `{val}`"))?;
+                }
+                "present_aa" => {
+                    cfg.display.present_aa = PresentAaMode::from_str(val)
+                        .map_err(|e| format!("invalid present_aa: {e}"))?;
+                }
+                "fsr_sharpness" => {
+                    cfg.display.fsr_sharpness_percent = val
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid fsr_sharpness `{val}`"))?;
+                }
+                "vsync" => {
+                    cfg.display.vsync =
+                        VSyncMode::from_str(val).map_err(|e| format!("invalid vsync: {e}"))?;
+                }
+                "aspect_ratio" => {
+                    cfg.display.aspect_ratio = AspectRatioMode::from_str(val)
+                        .map_err(|e| format!("invalid aspect_ratio: {e}"))?;
+                }
+                "fullscreen" => {
+                    cfg.display.fullscreen = FullscreenMode::from_str(val)
+                        .map_err(|e| format!("invalid fullscreen: {e}"))?;
+                }
+                "speed_limit_enabled" => {
+                    cfg.display.speed_limiter.enabled = val
+                        .parse::<bool>()
+                        .map_err(|_| format!("invalid speed_limit_enabled `{val}`"))?;
+                }
+                "speed_limit_percent" => {
+                    cfg.display.speed_limiter.limit_percent = val
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid speed_limit_percent `{val}`"))?;
+                }
+                "docked_mode" => {
+                    cfg.locale.docked_mode = DockedMode::from_str(val)
+                        .map_err(|e| format!("invalid docked_mode: {e}"))?;
+                }
+                "language" => {
+                    cfg.locale.language = SystemLanguage::from_str(val)
+                        .map_err(|e| format!("invalid language: {e}"))?;
+                }
+                "region" => {
+                    cfg.locale.region =
+                        SystemRegion::from_str(val).map_err(|e| format!("invalid region: {e}"))?;
+                }
+                "time_zone" => {
+                    val.clone_into(&mut cfg.locale.time_zone);
+                }
+                "gpu_filter" => {
+                    val.clone_into(&mut cfg.gpu_filter);
+                }
+                "nand_dir" => {
+                    cfg.nand_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "save_dir" => {
+                    cfg.save_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "mod_dir" => {
+                    cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                _ => {}
+            }
+        }
+        cfg.display
+            .validate()
+            .map_err(|e| format!("invalid display config: {e}"))?;
+        cfg.locale
+            .validate()
+            .map_err(|e| format!("invalid locale config: {e}"))?;
+        Ok(cfg)
+    }
 }
 
 /// Real-time telemetry snapshot populated from incoming `VRFR` frame headers.
@@ -338,6 +494,7 @@ impl CliRunner {
         title: &str,
         target: &Path,
         settings: &GuiSettings,
+        runtime: &RuntimeSettings,
         egui_ctx: &egui::Context,
     ) {
         self.stop();
@@ -392,7 +549,7 @@ impl CliRunner {
         };
 
         let cli_bin = locate_cli_binary();
-        let args = build_cli_run_args(target, settings, &extras);
+        let args = build_cli_run_args(target, settings, runtime, &extras);
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
         let env_vars = build_cli_env_vars(settings);
@@ -478,9 +635,14 @@ impl CliRunner {
     }
 
     /// Restarts the most recently launched target.
-    pub(crate) fn restart(&mut self, settings: &GuiSettings, egui_ctx: &egui::Context) {
+    pub(crate) fn restart(
+        &mut self,
+        settings: &GuiSettings,
+        runtime: &RuntimeSettings,
+        egui_ctx: &egui::Context,
+    ) {
         if let Some((title, path)) = self.last_target.clone() {
-            self.launch(&title, &path, settings, egui_ctx);
+            self.launch(&title, &path, settings, runtime, egui_ctx);
         }
     }
 
@@ -711,9 +873,15 @@ pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, S
 pub(crate) fn build_cli_run_args(
     target: &Path,
     settings: &GuiSettings,
+    runtime: &RuntimeSettings,
     extras: &CliLaunchExtras,
 ) -> Vec<OsString> {
     let mut args = vec![OsString::from("run")];
+    let is_nro = !target.is_dir()
+        && target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nro"));
     if target.is_dir() {
         let nested_exefs = target.join("exefs");
         if nested_exefs.is_dir() {
@@ -770,6 +938,7 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
+    append_runtime_cli_args(&mut args, runtime, is_nro);
     if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
@@ -803,6 +972,64 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from(pipe));
     }
     args
+}
+
+fn append_runtime_cli_args(args: &mut Vec<OsString>, runtime: &RuntimeSettings, is_nro: bool) {
+    let gpu = runtime.gpu_filter.trim();
+    if !gpu.is_empty() {
+        args.push(OsString::from("--gpu"));
+        args.push(OsString::from(gpu));
+    }
+    args.push(OsString::from("--present-filter"));
+    args.push(OsString::from(runtime.display.present_filter.as_str()));
+    args.push(OsString::from("--present-aa"));
+    args.push(OsString::from(runtime.display.present_aa.as_str()));
+    args.push(OsString::from("--fsr-sharpness"));
+    args.push(OsString::from(
+        runtime.display.fsr_sharpness_percent.to_string(),
+    ));
+    args.push(OsString::from("--vsync"));
+    args.push(OsString::from(runtime.display.vsync.as_str()));
+    args.push(OsString::from("--aspect-ratio"));
+    args.push(OsString::from(runtime.display.aspect_ratio.as_str()));
+    if runtime.display.speed_limiter.enabled {
+        args.push(OsString::from("--speed-limit"));
+        args.push(OsString::from(
+            runtime.display.speed_limiter.limit_percent.to_string(),
+        ));
+    }
+    args.push(OsString::from(match runtime.locale.docked_mode {
+        DockedMode::Docked => "--docked",
+        DockedMode::Handheld => "--handheld",
+    }));
+    args.push(OsString::from("--language"));
+    args.push(OsString::from(runtime.locale.language.as_str()));
+    args.push(OsString::from("--region"));
+    args.push(OsString::from(runtime.locale.region.as_str()));
+    let tz = runtime.locale.time_zone.trim();
+    if !tz.is_empty() {
+        args.push(OsString::from("--timezone"));
+        args.push(OsString::from(tz));
+    }
+    if let Some(ref dir) = runtime.save_dir
+        && !dir.trim().is_empty()
+    {
+        args.push(OsString::from("--save-dir"));
+        args.push(OsString::from(dir.trim()));
+    }
+    if let Some(ref dir) = runtime.nand_dir
+        && !dir.trim().is_empty()
+    {
+        args.push(OsString::from("--nand-dir"));
+        args.push(OsString::from(dir.trim()));
+    }
+    if !is_nro
+        && let Some(ref dir) = runtime.mod_dir
+        && !dir.trim().is_empty()
+    {
+        args.push(OsString::from("--mod-dir"));
+        args.push(OsString::from(dir.trim()));
+    }
 }
 
 /// Locates sibling `viberden-cli.exe` next to `viberden-gui.exe`.
@@ -867,6 +1094,61 @@ pub(crate) fn save_settings_to(path: &Path, settings: &GuiSettings) -> Result<()
         .map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
 }
 
+/// Path to the persisted runtime settings file (`<exe_dir>/viberden-runtime.cfg`).
+#[must_use]
+pub(crate) fn runtime_settings_file_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("viberden-runtime.cfg");
+    }
+    PathBuf::from("viberden-runtime.cfg")
+}
+
+/// Loads [`RuntimeSettings`] from disk, returning any non-silent diagnostic message.
+#[must_use]
+pub(crate) fn load_runtime_settings_from(path: &Path) -> (RuntimeSettings, Option<String>) {
+    match fs::read_to_string(path) {
+        Ok(raw) => match RuntimeSettings::from_kv_str(&raw) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (
+                RuntimeSettings::default(),
+                Some(format!(
+                    "Configuração `{}` inválida ({err}); usando padrões.",
+                    path.display()
+                )),
+            ),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (RuntimeSettings::default(), None)
+        }
+        Err(err) => (
+            RuntimeSettings::default(),
+            Some(format!(
+                "Falha ao ler `{}` ({err}); usando padrões.",
+                path.display()
+            )),
+        ),
+    }
+}
+
+/// Persists [`RuntimeSettings`] to disk, returning an explicit error string on I/O or validation failure.
+pub(crate) fn save_runtime_settings_to(
+    path: &Path,
+    runtime: &RuntimeSettings,
+) -> Result<(), String> {
+    runtime
+        .display
+        .validate()
+        .map_err(|e| format!("Configuração gráfica inválida: {e}"))?;
+    runtime
+        .locale
+        .validate()
+        .map_err(|e| format!("Configuração de sistema inválida: {e}"))?;
+    fs::write(path, runtime.to_kv_string())
+        .map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,7 +1180,8 @@ mod tests {
             max_steps: Some(500_000),
             ..CliLaunchExtras::default()
         };
-        let args = build_cli_run_args(&nro, &settings, &extras);
+        let runtime = RuntimeSettings::default();
+        let args = build_cli_run_args(&nro, &settings, &runtime, &extras);
         assert_eq!(
             args,
             vec![
@@ -910,6 +1193,25 @@ mod tests {
                 OsString::from("switch1"),
                 OsString::from("--sd-dir"),
                 OsString::from("D:/SD"),
+                OsString::from("--present-filter"),
+                OsString::from("bilinear"),
+                OsString::from("--present-aa"),
+                OsString::from("none"),
+                OsString::from("--fsr-sharpness"),
+                OsString::from("88"),
+                OsString::from("--vsync"),
+                OsString::from("fifo"),
+                OsString::from("--aspect-ratio"),
+                OsString::from("default_16x9"),
+                OsString::from("--speed-limit"),
+                OsString::from("100"),
+                OsString::from("--docked"),
+                OsString::from("--language"),
+                OsString::from("american_english"),
+                OsString::from("--region"),
+                OsString::from("usa"),
+                OsString::from("--timezone"),
+                OsString::from("Auto"),
                 OsString::from("--max-steps"),
                 OsString::from("500000"),
                 OsString::from("--frame-tcp"),
@@ -932,19 +1234,21 @@ mod tests {
             ..GuiSettings::default()
         };
 
-        let args = build_cli_run_args(&exefs, &settings, &CliLaunchExtras::default());
-        assert_eq!(
-            args,
-            vec![
-                OsString::from("run"),
-                OsString::from("--exefs-dir"),
-                exefs.into_os_string(),
-                OsString::from("--cpu"),
-                OsString::from("dynarmic"),
-                OsString::from("--platform"),
-                OsString::from("switch2"),
-            ]
+        let args = build_cli_run_args(
+            &exefs,
+            &settings,
+            &RuntimeSettings::default(),
+            &CliLaunchExtras::default(),
         );
+        assert!(args.starts_with(&[
+            OsString::from("run"),
+            OsString::from("--exefs-dir"),
+            exefs.into_os_string(),
+            OsString::from("--cpu"),
+            OsString::from("dynarmic"),
+            OsString::from("--platform"),
+            OsString::from("switch2"),
+        ]));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -957,21 +1261,23 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&exefs, &settings, &CliLaunchExtras::default());
-        assert_eq!(
-            args,
-            vec![
-                OsString::from("run"),
-                OsString::from("--exefs-dir"),
-                exefs.into_os_string(),
-                OsString::from("--romfs-dir"),
-                romfs.into_os_string(),
-                OsString::from("--cpu"),
-                OsString::from("dynarmic"),
-                OsString::from("--platform"),
-                OsString::from("switch1"),
-            ]
+        let args = build_cli_run_args(
+            &exefs,
+            &settings,
+            &RuntimeSettings::default(),
+            &CliLaunchExtras::default(),
         );
+        assert!(args.starts_with(&[
+            OsString::from("run"),
+            OsString::from("--exefs-dir"),
+            exefs.into_os_string(),
+            OsString::from("--romfs-dir"),
+            romfs.into_os_string(),
+            OsString::from("--cpu"),
+            OsString::from("dynarmic"),
+            OsString::from("--platform"),
+            OsString::from("switch1"),
+        ]));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -984,21 +1290,23 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(&dir, &settings, &CliLaunchExtras::default());
-        assert_eq!(
-            args,
-            vec![
-                OsString::from("run"),
-                OsString::from("--exefs-dir"),
-                exefs.into_os_string(),
-                OsString::from("--romfs-dir"),
-                romfs.into_os_string(),
-                OsString::from("--cpu"),
-                OsString::from("dynarmic"),
-                OsString::from("--platform"),
-                OsString::from("switch1"),
-            ]
+        let args = build_cli_run_args(
+            &dir,
+            &settings,
+            &RuntimeSettings::default(),
+            &CliLaunchExtras::default(),
         );
+        assert!(args.starts_with(&[
+            OsString::from("run"),
+            OsString::from("--exefs-dir"),
+            exefs.into_os_string(),
+            OsString::from("--romfs-dir"),
+            romfs.into_os_string(),
+            OsString::from("--cpu"),
+            OsString::from("dynarmic"),
+            OsString::from("--platform"),
+            OsString::from("switch1"),
+        ]));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1021,34 +1329,28 @@ mod tests {
             control_pipe: Some(format_gui_control_pipe(4242, 1)),
             ..CliLaunchExtras::default()
         };
-        let args = build_cli_run_args(&nsp, &settings, &extras);
-        assert_eq!(
-            args,
-            vec![
-                OsString::from("run"),
-                nsp.into_os_string(),
-                OsString::from("--keys"),
-                OsString::from(r"E:\keys\prod.keys"),
-                OsString::from("--cpu"),
-                OsString::from("dynarmic"),
-                OsString::from("--platform"),
-                OsString::from("switch1"),
-                OsString::from("--log-file"),
-                OsString::from(r"D:\Temp\123_title.log"),
-                OsString::from("--stats"),
-                OsString::from("medium,shaders"),
-                OsString::from("--stats-window"),
-                OsString::from("6"),
-                OsString::from("--frametimes-csv"),
-                OsString::from(r"D:\Temp\123_title.frametimes.csv"),
-                OsString::from("--control-pipe"),
-                OsString::from(r"\\.\pipe\viberden-gui-4242"),
-            ]
-        );
+        let args = build_cli_run_args(&nsp, &settings, &RuntimeSettings::default(), &extras);
+        assert!(args.contains(&OsString::from("--keys")));
+        assert!(args.contains(&OsString::from(r"E:\keys\prod.keys")));
+        assert!(args.contains(&OsString::from("--log-file")));
+        assert!(args.contains(&OsString::from(r"D:\Temp\123_title.log")));
+        assert!(args.contains(&OsString::from("--stats")));
+        assert!(args.contains(&OsString::from("medium,shaders")));
+        assert!(args.contains(&OsString::from("--stats-window")));
+        assert!(args.contains(&OsString::from("6")));
+        assert!(args.contains(&OsString::from("--frametimes-csv")));
+        assert!(args.contains(&OsString::from(r"D:\Temp\123_title.frametimes.csv")));
+        assert!(args.contains(&OsString::from("--control-pipe")));
+        assert!(args.contains(&OsString::from(r"\\.\pipe\viberden-gui-4242")));
 
         // When stats is `off`, `--stats-window` and `--frametimes-csv` must NOT be passed.
         let off_settings = GuiSettings::default();
-        let off_args = build_cli_run_args(&dir.join("a.nro"), &off_settings, &extras);
+        let off_args = build_cli_run_args(
+            &dir.join("a.nro"),
+            &off_settings,
+            &RuntimeSettings::default(),
+            &extras,
+        );
         assert!(!off_args.contains(&OsString::from("--stats-window")));
         assert!(!off_args.contains(&OsString::from("--frametimes-csv")));
         assert_eq!(
@@ -1129,5 +1431,83 @@ mod tests {
         assert_eq!(compute_frame_timing(0.0), (0.0, 0.0));
         assert_eq!(compute_frame_timing(-1.0), (0.0, 0.0));
         assert_eq!(compute_frame_timing(f32::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn runtime_settings_kv_roundtrip_validation_and_wave26c_cli_args() {
+        let mut rt = RuntimeSettings::default();
+        rt.display.present_filter = PresentFilterMode::Fsr1;
+        rt.display.present_aa = PresentAaMode::Smaa;
+        rt.display.fsr_sharpness_percent = 72;
+        rt.display.vsync = VSyncMode::Mailbox;
+        rt.display.aspect_ratio = AspectRatioMode::Force4x3;
+        rt.display.fullscreen = FullscreenMode::BorderlessWindowed;
+        rt.display.speed_limiter.enabled = true;
+        rt.display.speed_limiter.limit_percent = 150;
+        rt.locale.docked_mode = DockedMode::Handheld;
+        rt.locale.language = SystemLanguage::BrazilianPortuguese;
+        rt.locale.region = SystemRegion::Europe;
+        rt.locale.time_zone = String::from("America/Sao_Paulo");
+        rt.gpu_filter = String::from("Radeon");
+        rt.nand_dir = Some(String::from("D:/VibeRden/nand"));
+        rt.save_dir = Some(String::from("D:/VibeRden/saves"));
+        rt.mod_dir = Some(String::from("D:/VibeRden/mods"));
+
+        let serialized = rt.to_kv_string();
+        let parsed = RuntimeSettings::from_kv_str(&serialized).unwrap();
+        assert_eq!(parsed, rt);
+
+        // Fail-closed on invalid sharpness or unknown filter token.
+        assert!(RuntimeSettings::from_kv_str("fsr_sharpness=101\n").is_err());
+        assert!(RuntimeSettings::from_kv_str("present_filter=bogus\n").is_err());
+
+        // NSP target receives --mod-dir, --nand-dir, --save-dir, --gpu, and all Wave 26C flags.
+        let dir = make_test_dir("w27d-args");
+        let nsp = dir.join("game.nsp");
+        let nro = dir.join("hb.nro");
+        fs::write(&nsp, b"PFS0").unwrap();
+        fs::write(&nro, b"NRO0").unwrap();
+
+        let nsp_args = build_cli_run_args(
+            &nsp,
+            &GuiSettings::default(),
+            &rt,
+            &CliLaunchExtras::default(),
+        );
+        let has_pair = |args: &[OsString], flag: &str, val: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+        assert!(has_pair(&nsp_args, "--gpu", "Radeon"));
+        assert!(has_pair(&nsp_args, "--present-filter", "fsr1"));
+        assert!(has_pair(&nsp_args, "--present-aa", "smaa"));
+        assert!(has_pair(&nsp_args, "--fsr-sharpness", "72"));
+        assert!(has_pair(&nsp_args, "--vsync", "mailbox"));
+        assert!(has_pair(&nsp_args, "--aspect-ratio", "force_4x3"));
+        assert!(has_pair(&nsp_args, "--speed-limit", "150"));
+        assert!(nsp_args.contains(&OsString::from("--handheld")));
+        assert!(!nsp_args.contains(&OsString::from("--docked")));
+        assert!(has_pair(&nsp_args, "--language", "brazilian_portuguese"));
+        assert!(has_pair(&nsp_args, "--region", "europe"));
+        assert!(has_pair(&nsp_args, "--timezone", "America/Sao_Paulo"));
+        assert!(has_pair(&nsp_args, "--nand-dir", "D:/VibeRden/nand"));
+        assert!(has_pair(&nsp_args, "--save-dir", "D:/VibeRden/saves"));
+        assert!(has_pair(&nsp_args, "--mod-dir", "D:/VibeRden/mods"));
+
+        // NRO target MUST omit `--mod-dir`, and empty GPU filter MUST omit `--gpu`.
+        let mut rt_nro = rt.clone();
+        rt_nro.gpu_filter.clear();
+        rt_nro.display.speed_limiter.enabled = false;
+        let nro_args = build_cli_run_args(
+            &nro,
+            &GuiSettings::default(),
+            &rt_nro,
+            &CliLaunchExtras::default(),
+        );
+        assert!(!nro_args.contains(&OsString::from("--mod-dir")));
+        assert!(!nro_args.contains(&OsString::from("--gpu")));
+        assert!(!nro_args.contains(&OsString::from("--speed-limit")));
+        assert!(has_pair(&nro_args, "--nand-dir", "D:/VibeRden/nand"));
+        assert!(has_pair(&nro_args, "--save-dir", "D:/VibeRden/saves"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

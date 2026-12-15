@@ -2778,6 +2778,7 @@ dependencies = [
  "rfd",
  "viberden-build-info",
  "viberden-policy",
+ "viberden-session",
  "viberden-theme",
  "viberden-types",
 ]

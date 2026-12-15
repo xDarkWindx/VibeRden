@@ -18,7 +18,9 @@ use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
 use crate::runner::{
-    CliRunner, ControllerInputState, load_settings_from, save_settings_to, settings_file_path,
+    CliRunner, ControllerInputState, RuntimeSettings, load_runtime_settings_from,
+    load_settings_from, runtime_settings_file_path, save_runtime_settings_to, save_settings_to,
+    settings_file_path,
 };
 use crate::settings_ui::{
     ControlsPreviewState, SettingsTab, show_settings_window, sync_linked_layers, ui_palette_choices,
@@ -29,6 +31,8 @@ use crate::standard_view::{StandardCommand, show_standard_view};
 pub(crate) struct VibeRdenApp {
     settings: GuiSettings,
     settings_path: PathBuf,
+    runtime_settings: RuntimeSettings,
+    runtime_settings_path: PathBuf,
     catalog: ThemeCatalog,
     assets: ThemeAssetCache,
     games: Vec<GameEntry>,
@@ -66,6 +70,9 @@ impl VibeRdenApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings_path = settings_file_path();
         let (mut settings, load_err) = load_settings_from(&settings_path);
+        let runtime_settings_path = runtime_settings_file_path();
+        let (runtime_settings, runtime_load_err) =
+            load_runtime_settings_from(&runtime_settings_path);
         let catalog = load_theme_catalog(settings.custom_themes_dir.as_deref());
 
         // Fall back gracefully if a saved theme is no longer present.
@@ -94,6 +101,8 @@ impl VibeRdenApp {
         Self {
             settings,
             settings_path,
+            runtime_settings,
+            runtime_settings_path,
             catalog,
             assets,
             games,
@@ -111,13 +120,17 @@ impl VibeRdenApp {
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             fullscreen: false,
-            status_banner: load_err,
+            status_banner: load_err.or(runtime_load_err),
             diagnostics,
         }
     }
 
     fn persist_settings(&mut self) {
         if let Err(err) = save_settings_to(&self.settings_path, &self.settings) {
+            self.status_banner = Some(err);
+        } else if let Err(err) =
+            save_runtime_settings_to(&self.runtime_settings_path, &self.runtime_settings)
+        {
             self.status_banner = Some(err);
         } else {
             self.status_banner = None;
@@ -164,8 +177,13 @@ impl VibeRdenApp {
         self.status_banner = None;
         self.live_texture = None;
         self.show_console_log = false;
-        self.runner
-            .launch(&game.title, &game.path, &self.settings, ctx);
+        self.runner.launch(
+            &game.title,
+            &game.path,
+            &self.settings,
+            &self.runtime_settings,
+            ctx,
+        );
     }
 
     fn validate_prod_keys_for_nsp(&mut self) -> bool {
@@ -207,7 +225,8 @@ impl VibeRdenApp {
             self.persist_settings();
             self.live_texture = None;
             self.show_console_log = false;
-            self.runner.launch(&title, &path, &self.settings, ctx);
+            self.runner
+                .launch(&title, &path, &self.settings, &self.runtime_settings, ctx);
         }
     }
 
@@ -445,7 +464,8 @@ impl eframe::App for VibeRdenApp {
                     }
                     EmuAmpCommand::RestartGame => {
                         self.live_texture = None;
-                        self.runner.restart(&self.settings, ctx);
+                        self.runner
+                            .restart(&self.settings, &self.runtime_settings, ctx);
                     }
                     EmuAmpCommand::StopGame => {
                         self.live_texture = None;
@@ -490,7 +510,8 @@ impl eframe::App for VibeRdenApp {
                     }
                     StandardCommand::RestartGame => {
                         self.live_texture = None;
-                        self.runner.restart(&self.settings, ctx);
+                        self.runner
+                            .restart(&self.settings, &self.runtime_settings, ctx);
                     }
                     StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx),
                 }
@@ -515,6 +536,7 @@ impl eframe::App for VibeRdenApp {
             &mut self.settings_open,
             &mut self.settings_tab,
             &mut self.settings,
+            &mut self.runtime_settings,
             &self.catalog,
             &self.diagnostics,
             ControlsPreviewState {

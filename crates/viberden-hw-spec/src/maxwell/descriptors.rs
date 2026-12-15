@@ -526,6 +526,8 @@ pub struct TicDescriptor {
     /// Block-linear `[width, height, depth]` log2 sizes (`w3[0..9)`) for block-linear layouts;
     /// `[0, 0, 0]` otherwise.
     pub block_size_log2: [u8; 3],
+    /// Block-linear `tile_width_in_gobs` (`w3[10..13)`) for block-linear layouts; `0` otherwise.
+    pub tile_width_in_gobs: u8,
     /// sRGB conversion enabled (`w4[22]`).
     pub srgb: bool,
     /// Normalized coordinates (`w5[31]`).
@@ -580,17 +582,20 @@ impl TicDescriptor {
         } else {
             0
         };
-        let block_size_log2 = if matches!(
+        let (block_size_log2, tile_width_in_gobs) = if matches!(
             header_version,
             TicHeaderVersion::BlockLinear | TicHeaderVersion::BlockLinearColorKey
         ) {
-            [
-                u32_to_u8_masked(bits_u32::<0, 3>(w3)),
-                u32_to_u8_masked(bits_u32::<3, 3>(w3)),
-                u32_to_u8_masked(bits_u32::<6, 3>(w3)),
-            ]
+            (
+                [
+                    u32_to_u8_masked(bits_u32::<0, 3>(w3)),
+                    u32_to_u8_masked(bits_u32::<3, 3>(w3)),
+                    u32_to_u8_masked(bits_u32::<6, 3>(w3)),
+                ],
+                u32_to_u8_masked(bits_u32::<10, 3>(w3)),
+            )
         } else {
-            [0, 0, 0]
+            ([0, 0, 0], 0)
         };
         let base_layer = u32_to_u16_masked(
             bits_u32::<16, 3>(w4)
@@ -614,6 +619,7 @@ impl TicDescriptor {
             res_max_mip_level: u32_to_u8_masked(bits_u32::<4, 4>(w7)),
             pitch_bytes,
             block_size_log2,
+            tile_width_in_gobs,
             srgb: bits_u32::<22, 1>(w4) != 0,
             normalized_coords: bits_u32::<31, 1>(w5) != 0,
             is_sparse: bits_u32::<30, 1>(w5) != 0,
@@ -919,6 +925,7 @@ mod tests {
             res_max_mip_level: 8,
             pitch_bytes: 0,
             block_size_log2: [1, 4, 2],
+            tile_width_in_gobs: 0,
             srgb: true,
             normalized_coords: true,
             is_sparse: true,
@@ -953,12 +960,16 @@ mod tests {
             assert!(!desc.normalized_coords);
         }
 
-        // PitchColorKey also decodes pitch_bytes and zeroes block_size_log2.
-        let pck = TicDescriptor::decode([valid_tic_w0(), 0, 1 << 21, 0x001F, 0, 0, 0, 0]);
+        // PitchColorKey also decodes pitch_bytes and zeroes block_size_log2 / tile_width_in_gobs.
+        let pck =
+            TicDescriptor::decode([valid_tic_w0(), 0, 1 << 21, 0x001F | (5 << 10), 0, 0, 0, 0]);
         assert_eq!(
-            pck.map(|d| (d.pitch_bytes, d.block_size_log2)),
-            Ok((0x001F << 5, [0, 0, 0]))
+            pck.map(|d| (d.pitch_bytes, d.block_size_log2, d.tile_width_in_gobs)),
+            Ok(((0x001F | (5 << 10)) << 5, [0, 0, 0], 0))
         );
+        // BlockLinear decodes tile_width_in_gobs from w3[10..13).
+        let bl_tw = TicDescriptor::decode([valid_tic_w0(), 0, 3 << 21, 5 << 10, 0, 0, 0, 0]);
+        assert_eq!(bl_tw.map(|d| d.tile_width_in_gobs), Ok(5));
 
         // 3. OneDBuffer 32-bit width, zeroed pitch_bytes & block_size_log2, and u32::MAX overflow rejection.
         let buf_ok =

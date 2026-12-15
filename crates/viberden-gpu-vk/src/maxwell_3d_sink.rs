@@ -810,6 +810,8 @@ fn map_tsc_compare_op(func: DepthCompareFunc) -> CompareOp {
 
 fn map_tsc_border_color(
     bits: [u32; 4],
+    srgb_conversion: bool,
+    srgb_border_rgb: [u8; 3],
     uses_border: bool,
 ) -> Result<Maxwell3dBorderColor, GpuExecError> {
     if !uses_border {
@@ -817,21 +819,37 @@ fn map_tsc_border_color(
     }
     let zero = 0.0_f32.to_bits();
     let one = 1.0_f32.to_bits();
-    if bits == [zero, zero, zero, zero] {
-        Ok(Maxwell3dBorderColor::FloatTransparentBlack)
+    let color = if bits == [zero, zero, zero, zero] {
+        Maxwell3dBorderColor::FloatTransparentBlack
     } else if bits == [zero, zero, zero, one] {
-        Ok(Maxwell3dBorderColor::FloatOpaqueBlack)
+        Maxwell3dBorderColor::FloatOpaqueBlack
     } else if bits == [one, one, one, one] {
-        Ok(Maxwell3dBorderColor::FloatOpaqueWhite)
+        Maxwell3dBorderColor::FloatOpaqueWhite
     } else if bits == [0, 0, 0, 1] {
-        Ok(Maxwell3dBorderColor::IntOpaqueBlack)
+        Maxwell3dBorderColor::IntOpaqueBlack
     } else if bits == [1, 1, 1, 1] {
-        Ok(Maxwell3dBorderColor::IntOpaqueWhite)
+        Maxwell3dBorderColor::IntOpaqueWhite
     } else {
-        Err(GpuExecError::UnsupportedOp {
+        return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tsc_custom_border_color",
-        })
+        });
+    };
+    if srgb_conversion {
+        let srgb_ok = match color {
+            Maxwell3dBorderColor::FloatTransparentBlack
+            | Maxwell3dBorderColor::FloatOpaqueBlack => srgb_border_rgb == [0, 0, 0],
+            Maxwell3dBorderColor::FloatOpaqueWhite => srgb_border_rgb == [255, 255, 255],
+            Maxwell3dBorderColor::IntTransparentBlack
+            | Maxwell3dBorderColor::IntOpaqueBlack
+            | Maxwell3dBorderColor::IntOpaqueWhite => false,
+        };
+        if !srgb_ok {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tsc_custom_border_color",
+            });
+        }
     }
+    Ok(color)
 }
 
 /// Matches NVIDIA `g80_max_anisotropy` (`rnndb g80_defs.xml`, Mesa `nv50_state.c`).
@@ -862,7 +880,12 @@ fn build_sampler_from_tsc(tsc: &TscDescriptor) -> Result<Maxwell3dSamplerConfig,
     let uses_border = matches!(address_u, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_v, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_w, Maxwell3dAddressMode::ClampToBorder);
-    let border_color = map_tsc_border_color(tsc.border_color_bits, uses_border)?;
+    let border_color = map_tsc_border_color(
+        tsc.border_color_bits,
+        tsc.srgb_conversion,
+        tsc.srgb_border_rgb,
+        uses_border,
+    )?;
     let (min_lod, max_lod) = if tsc.mipmap_filter == TextureMipmapFilter::None {
         // Vulkan requires maxLod >= minLod; Tegra disables mipmapping by clamping
         // to [0.0, 0.25] regardless of min_lod_clamp (matches Vibeden vk_texture_cache.cpp).
@@ -941,15 +964,16 @@ fn adjust_tile_size(shift: u8, unit_factor: u32, dimension: u32) -> u8 {
     s
 }
 
-/// Matches Tegra X1 `AlignLayerSize` (`Vibeden util.cpp:306-318`).
+/// Matches Tegra X1 `AlignLayerSize` (`Vibeden util.cpp:306-318`, `tegra_swizzle`):
+/// uses **pixel height** (`base_height`), not block rows.
 fn align_layer_size(
     size_bytes: u64,
-    base_blocks_y: u32,
+    base_height: u32,
     base_depth: u32,
     base_height_log2: u8,
     base_depth_log2: u8,
 ) -> Result<u64, GpuExecError> {
-    let bh = adjust_tile_size(base_height_log2, 8, base_blocks_y);
+    let bh = adjust_tile_size(base_height_log2, 8, base_height);
     let bd = adjust_tile_size(base_depth_log2, 1, base_depth);
     let block_shift = 9u32
         .saturating_add(u32::from(bh))
@@ -1037,11 +1061,11 @@ fn compute_block_linear_mip_layout(
             .checked_add(foot)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     }
-    let base_by = mips.first().map_or(1, |m| m.blocks_y);
+    let base_h = if is_1d { 1 } else { height.max(1) };
     let base_d = if is_3d { depth.max(1) } else { 1 };
     let aligned_stride = align_layer_size(
         layer_stride,
-        base_by,
+        base_h,
         base_d,
         base_height_log2,
         if is_3d { base_depth_log2 } else { 0 },
@@ -1278,6 +1302,11 @@ fn read_tic_texture_data(
     if tic.is_sparse {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tic_sparse",
+        });
+    }
+    if tic.tile_width_in_gobs != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_tile_width_in_gobs_unsupported",
         });
     }
     if tic.address.get() == 0 {
@@ -16540,6 +16569,50 @@ mod tests {
             Some(GpuExecError::InvalidSurface(
                 "maxwell3d_tex_bc_on_1d_unsupported"
             ))
+        );
+        // 4) #280 [D3] Non-zero tile_width_in_gobs fails closed pre-read.
+        let mut tw_tic = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 1);
+        tw_tic[3] |= 1 << 10;
+        assert_eq!(
+            super::read_tic_texture_data(&TicDescriptor::decode(tw_tic).unwrap(), &mut empty_bus)
+                .err(),
+            Some(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_tile_width_in_gobs_unsupported"
+            })
+        );
+        // 5) #280 [D5] align_layer_size uses pixel height: BC1 64x64 7 mips bh=3 -> 0x2000.
+        let (_, bc1_64_stride) =
+            super::compute_block_linear_mip_layout(64, 64, 1, 4, 4, 8, 3, 0, false, false, 7)
+                .unwrap();
+        assert_eq!(bc1_64_stride, 0x2000);
+        // 6) #280 [D2] sRGB border color coherence: matching passes, mismatched/int fails closed.
+        let mut srgb_ok = base;
+        srgb_ok[0] = 3 | (1 << 13); // address_u=Border, srgb_conversion=1
+        srgb_ok[4..8].copy_from_slice(&[1.0_f32.to_bits(); 4]);
+        srgb_ok[2] |= 255 << 24; // srgb_r = 255
+        srgb_ok[3] |= (255 << 12) | (255 << 20); // srgb_g = 255, srgb_b = 255
+        assert!(super::build_sampler_from_tsc(&TscDescriptor::decode(srgb_ok).unwrap()).is_ok());
+        let mut srgb_black = base;
+        srgb_black[0] = 3 | (1 << 13);
+        srgb_black[7] = 1.0_f32.to_bits(); // FloatOpaqueBlack + srgb_rgb=[0,0,0]
+        assert!(super::build_sampler_from_tsc(&TscDescriptor::decode(srgb_black).unwrap()).is_ok());
+        let mut srgb_mismatch = srgb_ok;
+        srgb_mismatch[2] &= !(0xFF << 24); // srgb_r = 0 != 255
+        assert_eq!(
+            super::build_sampler_from_tsc(&TscDescriptor::decode(srgb_mismatch).unwrap())
+                .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tsc_custom_border_color"
+            }
+        );
+        let mut srgb_int = base;
+        srgb_int[0] = 3 | (1 << 13);
+        srgb_int[7] = 1; // IntOpaqueBlack with srgb_conversion=1 -> fails closed
+        assert_eq!(
+            super::build_sampler_from_tsc(&TscDescriptor::decode(srgb_int).unwrap()).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tsc_custom_border_color"
+            }
         );
     }
 

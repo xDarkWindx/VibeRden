@@ -3058,7 +3058,15 @@ pub(crate) fn validate_texture_view_geometry(
         return Err("maxwell3d_tex_mip_levels_exceed_extent");
     }
     match target {
-        viberden_shader::TexTarget::Color1D | viberden_shader::TexTarget::ColorArray1D => {
+        viberden_shader::TexTarget::Color1D => {
+            if is_bc {
+                return Err("maxwell3d_tex_bc_on_1d_unsupported");
+            }
+            if height != 1 || depth != 1 || array_layers != 1 {
+                return Err("maxwell3d_tex_1d_invalid_extent");
+            }
+        }
+        viberden_shader::TexTarget::ColorArray1D => {
             if is_bc {
                 return Err("maxwell3d_tex_bc_on_1d_unsupported");
             }
@@ -3066,14 +3074,22 @@ pub(crate) fn validate_texture_view_geometry(
                 return Err("maxwell3d_tex_1d_invalid_extent");
             }
         }
-        viberden_shader::TexTarget::Color2D
-        | viberden_shader::TexTarget::ColorArray2D
-        | viberden_shader::TexTarget::Color2DMs => {
+        viberden_shader::TexTarget::Color2D | viberden_shader::TexTarget::Color2DMs => {
+            if depth != 1 || array_layers != 1 {
+                return Err("maxwell3d_tex_2d_invalid_depth");
+            }
+        }
+        viberden_shader::TexTarget::ColorArray2D => {
             if depth != 1 {
                 return Err("maxwell3d_tex_2d_invalid_depth");
             }
         }
-        viberden_shader::TexTarget::ColorCube | viberden_shader::TexTarget::ColorArrayCube => {
+        viberden_shader::TexTarget::ColorCube => {
+            if width != height || depth != 1 || array_layers != 6 {
+                return Err("maxwell3d_tex_cube_invalid_geometry");
+            }
+        }
+        viberden_shader::TexTarget::ColorArrayCube => {
             if width != height || depth != 1 || !array_layers.is_multiple_of(6) {
                 return Err("maxwell3d_tex_cube_invalid_geometry");
             }
@@ -11307,14 +11323,20 @@ mod tests {
         let d1 = Err("maxwell3d_tex_1d_invalid_extent");
         assert_eq!(chk(T::Color1D, false, [4, 2, 1, 1, 1]), d1);
         assert_eq!(chk(T::Color1D, false, [4, 1, 2, 1, 1]), d1);
-        assert_eq!(
-            chk(T::Color2D, false, [4, 4, 2, 1, 1]),
-            Err("maxwell3d_tex_2d_invalid_depth")
-        );
+        assert_eq!(chk(T::Color1D, false, [4, 1, 1, 2, 1]), d1);
+        assert_eq!(chk(T::ColorArray1D, false, [4, 2, 1, 2, 1]), d1);
+        assert_eq!(chk(T::ColorArray1D, false, [4, 1, 2, 2, 1]), d1);
+        let d2 = Err("maxwell3d_tex_2d_invalid_depth");
+        assert_eq!(chk(T::Color2D, false, [4, 4, 2, 1, 1]), d2);
+        assert_eq!(chk(T::Color2D, false, [4, 4, 1, 2, 1]), d2);
+        assert_eq!(chk(T::ColorArray2D, false, [4, 4, 2, 2, 1]), d2);
         let cube = Err("maxwell3d_tex_cube_invalid_geometry");
         assert_eq!(chk(T::ColorCube, false, [4, 2, 1, 6, 1]), cube);
         assert_eq!(chk(T::ColorCube, false, [4, 4, 2, 6, 1]), cube);
         assert_eq!(chk(T::ColorCube, false, [4, 4, 1, 5, 1]), cube);
+        assert_eq!(chk(T::ColorCube, false, [4, 4, 1, 12, 1]), cube);
+        assert_eq!(chk(T::ColorArrayCube, false, [4, 2, 1, 12, 1]), cube);
+        assert_eq!(chk(T::ColorArrayCube, false, [4, 4, 2, 12, 1]), cube);
         assert_eq!(chk(T::ColorArrayCube, false, [4, 4, 1, 7, 1]), cube);
         assert_eq!(
             chk(T::Color3D, false, [4, 4, 4, 2, 1]),

@@ -7752,14 +7752,98 @@ fn finish_run_session_artifacts(
     Ok(())
 }
 
+fn sanitize_host_log_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() {
+                ' '
+            } else if c == '"' {
+                '\''
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn format_host_system_log_line(info: &viberden_host_mem::HostSystemInfo) -> String {
+    format!(
+        "[Host] os=\"{}\" cpu=\"{}\" cores={} ram_total_mib={} ram_avail_mib={}",
+        sanitize_host_log_field(&info.os_name),
+        sanitize_host_log_field(&info.cpu_name),
+        info.logical_cores,
+        info.ram_total_bytes >> 20,
+        info.ram_avail_bytes >> 20,
+    )
+}
+
+fn format_host_gpu_log_line(gpu: Result<&viberden_gpu_vk::VkAdapterSummary, &str>) -> String {
+    match gpu {
+        Ok(s) => format!(
+            "[Host] gpu=\"{}\" driver=\"{}\" api=\"{}.{}.{}\" vram_mib={}",
+            sanitize_host_log_field(&s.device_name),
+            sanitize_host_log_field(&s.driver_info),
+            s.api_version_major,
+            s.api_version_minor,
+            s.api_version_patch,
+            s.vram_bytes >> 20,
+        ),
+        Err(reason) => format!(
+            "[Host] gpu=unavailable reason=\"{}\"",
+            sanitize_host_log_field(reason),
+        ),
+    }
+}
+
+fn format_host_paths_log_line(
+    exe_path: &str,
+    target_display: &str,
+    update_path: Option<&str>,
+    romfs_path: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "[Host] exe=\"{}\" target=\"{}\"",
+        sanitize_host_log_field(exe_path),
+        sanitize_host_log_field(target_display),
+    );
+    if let Some(upd) = update_path {
+        let _ = write!(line, " update=\"{}\"", sanitize_host_log_field(upd));
+    }
+    if let Some(romfs) = romfs_path {
+        let _ = write!(line, " romfs=\"{}\"", sanitize_host_log_field(romfs));
+    }
+    line
+}
+
+fn run_target_host_paths(target: &RunTarget) -> (String, Option<String>) {
+    match target {
+        RunTarget::Nro(p) => (p.display().to_string(), None),
+        RunTarget::Nsp { nsp_path, .. } => (nsp_path.display().to_string(), None),
+        RunTarget::Xci { xci_path, .. } => (xci_path.display().to_string(), None),
+        RunTarget::Exefs {
+            exefs_dir,
+            romfs_dir,
+        } => (
+            exefs_dir.display().to_string(),
+            romfs_dir.as_deref().map(|p| p.display().to_string()),
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SessionLogContext<'a> {
+    vk_validation: bool,
+    guest_arch: GuestArch,
+    meta: RunSessionMeta,
+    host_gpu: Option<Result<&'a viberden_gpu_vk::VkAdapterSummary, &'a str>>,
+}
+
 fn open_run_session_log(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
     selection: viberden_policy::LogSelection,
     build_info: &viberden_build_info::BuildIdentity,
-    vk_validation: bool,
-    guest_arch: GuestArch,
-    meta: RunSessionMeta,
+    ctx: SessionLogContext<'_>,
 ) -> Result<Option<Arc<Mutex<SessionLogWriter>>>, String> {
     if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
         return Ok(None);
@@ -7773,12 +7857,12 @@ fn open_run_session_log(
         &format_build_info_line(),
         &resolved
             .policies
-            .format_effective_log_with_guest_arch(guest_arch_str(guest_arch)),
+            .format_effective_log_with_guest_arch(guest_arch_str(ctx.guest_arch)),
     )?;
     writer.write_runtime_flags(
         build_info.git_dirty,
         build_info.is_benchmark_clean(),
-        vk_validation,
+        ctx.vk_validation,
     )?;
     writer.write_pl_shared_font(pl_shared_font_label(args.log.shared_font_dir.is_some()))?;
     writer.write_config_line(&format_display_config_log(
@@ -7789,10 +7873,10 @@ fn open_run_session_log(
     if let Some(nand_dir) = args.log.nand_dir.as_deref() {
         writer.write_config_line(&format!("[Log] nand_dir={}", nand_dir.display()))?;
     }
-    if let Some(upd_tid) = meta.update_title_id {
+    if let Some(upd_tid) = ctx.meta.update_title_id {
         writer.write_config_line(&format!("[Log] update_title_id=0x{upd_tid:016X}"))?;
     }
-    if let Some(mod_rep) = meta.mod_report {
+    if let Some(mod_rep) = ctx.meta.mod_report {
         writer.write_config_line(&format!("[Log] mods: {mod_rep}"))?;
     }
     if args.log.frame_tcp.is_some() {
@@ -7803,6 +7887,20 @@ fn open_run_session_log(
             "frame_stream_active=true non_benchmark=true",
         )?;
     }
+    let host_sys = viberden_host_mem::probe_host_system_info();
+    writer.write_config_line(&format_host_system_log_line(&host_sys))?;
+    let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
+    writer.write_config_line(&format_host_gpu_log_line(gpu_res))?;
+    let exe_display = std::env::current_exe()
+        .map_or_else(|_| String::from("<unknown>"), |p| p.display().to_string());
+    let (target_display, romfs_display) = run_target_host_paths(&args.target);
+    let update_display = args.log.update.as_deref().map(|p| p.display().to_string());
+    writer.write_config_line(&format_host_paths_log_line(
+        &exe_display,
+        &target_display,
+        update_display.as_deref(),
+        romfs_display.as_deref(),
+    ))?;
     writer.flush()?;
     Ok(Some(Arc::new(Mutex::new(writer))))
 }
@@ -8183,14 +8281,24 @@ fn run_guest_image_with_meta(
         || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
     let guest_arch = detect_guest_arch(image)?;
     let build_info = crate::replay::build_identity();
+    let probed_gpu = args.log.log_file.as_ref().map(|_| {
+        viberden_gpu_vk::probe_selected_gpu_summary(args.log.gpu.as_deref())
+            .map_err(|err| err.to_string())
+    });
+    let host_gpu = probed_gpu
+        .as_ref()
+        .map(|res| res.as_ref().map_err(String::as_str));
     let session_log = open_run_session_log(
         args,
         resolved,
         selection,
         build_info,
-        vk_validation,
-        guest_arch,
-        meta,
+        SessionLogContext {
+            vk_validation,
+            guest_arch,
+            meta,
+            host_gpu,
+        },
     )?;
     let control_ctx = match spawn_run_control_server(
         args,
@@ -17947,9 +18055,12 @@ mod tests {
             &resolved,
             sel,
             &clean_build,
-            false,
-            viberden_types::GuestArch::A64,
-            super::RunSessionMeta::default(),
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: viberden_types::GuestArch::A64,
+                meta: super::RunSessionMeta::default(),
+                host_gpu: None,
+            },
         )
         .unwrap();
         super::finish_run_session_artifacts(&args_with_stream, log_arc.as_ref(), &summary).unwrap();
@@ -17974,9 +18085,12 @@ mod tests {
             &resolved,
             sel,
             &clean_build,
-            false,
-            viberden_types::GuestArch::A64,
-            super::RunSessionMeta::default(),
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: viberden_types::GuestArch::A64,
+                meta: super::RunSessionMeta::default(),
+                host_gpu: None,
+            },
         )
         .unwrap();
         super::finish_run_session_artifacts(&args_no_stream, log_arc_off.as_ref(), &summary)
@@ -22614,9 +22728,12 @@ mod tests {
             &resolved,
             viberden_policy::LogSelection::off(),
             build_info,
-            false,
-            GuestArch::A64,
-            RunSessionMeta::default(),
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: GuestArch::A64,
+                meta: RunSessionMeta::default(),
+                host_gpu: None,
+            },
         )
         .unwrap();
 
@@ -22716,9 +22833,12 @@ mod tests {
             &resolved,
             viberden_policy::LogSelection::off(),
             build_info,
-            false,
-            GuestArch::A64,
-            RunSessionMeta::default(),
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: GuestArch::A64,
+                meta: RunSessionMeta::default(),
+                host_gpu: None,
+            },
         )
         .unwrap();
         // Header must already be flushed to disk before `finish_run_session_artifacts`.
@@ -22758,9 +22878,12 @@ mod tests {
             &resolved,
             viberden_policy::LogSelection::off(),
             build_info,
-            false,
-            GuestArch::A64,
-            RunSessionMeta::default(),
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: GuestArch::A64,
+                meta: RunSessionMeta::default(),
+                host_gpu: None,
+            },
         )
         .unwrap();
         let clean_report = RunReport {
@@ -23035,5 +23158,176 @@ mod tests {
         )
         .unwrap_err();
         assert!(nsp_err.contains("booting `.nsp`"), "err={nsp_err}");
+    }
+
+    #[test]
+    fn host_info_format_helpers_and_sanitization() {
+        let sys = viberden_host_mem::HostSystemInfo {
+            os_name: String::from("Windows 10.0.26100 (x86_64)"),
+            cpu_name: String::from("AMD \"Ryzen\"\n9 9950X\r\t"),
+            logical_cores: 32,
+            ram_total_bytes: 64 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 40 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(
+            super::format_host_system_log_line(&sys),
+            "[Host] os=\"Windows 10.0.26100 (x86_64)\" cpu=\"AMD 'Ryzen' 9 9950X  \" cores=32 ram_total_mib=65536 ram_avail_mib=40960"
+        );
+
+        let gpu = viberden_gpu_vk::VkAdapterSummary {
+            device_name: String::from("AMD Radeon RX 9070 XT"),
+            vendor_id: 0x1002,
+            driver_id: 24,
+            driver_version_raw: 0x0080_0001,
+            driver_info: String::from("26.1.1 \"Adrenalin\"\n"),
+            api_version_major: 1,
+            api_version_minor: 4,
+            api_version_patch: 303,
+            vram_bytes: 16 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(
+            super::format_host_gpu_log_line(Ok(&gpu)),
+            "[Host] gpu=\"AMD Radeon RX 9070 XT\" driver=\"26.1.1 'Adrenalin' \" api=\"1.4.303\" vram_mib=16384"
+        );
+        assert_eq!(
+            super::format_host_gpu_log_line(Err("no \"icd\"\nfound")),
+            "[Host] gpu=unavailable reason=\"no 'icd' found\""
+        );
+
+        assert_eq!(
+            super::format_host_paths_log_line(
+                "E:\\VibeRden\\viberden-cli.exe",
+                "E:\\Games\\game.nsp",
+                None,
+                None,
+            ),
+            "[Host] exe=\"E:\\VibeRden\\viberden-cli.exe\" target=\"E:\\Games\\game.nsp\""
+        );
+        assert_eq!(
+            super::format_host_paths_log_line(
+                "E:\\VibeRden\\viberden-cli.exe",
+                "E:\\Games\\exefs",
+                Some("E:\\Games\\upd.nsp"),
+                Some("E:\\Games\\romfs"),
+            ),
+            "[Host] exe=\"E:\\VibeRden\\viberden-cli.exe\" target=\"E:\\Games\\exefs\" update=\"E:\\Games\\upd.nsp\" romfs=\"E:\\Games\\romfs\""
+        );
+    }
+
+    #[test]
+    fn host_info_run_target_paths_extracts_all_variants() {
+        assert_eq!(
+            super::run_target_host_paths(&RunTarget::Nro(PathBuf::from("a.nro"))),
+            (String::from("a.nro"), None)
+        );
+        assert_eq!(
+            super::run_target_host_paths(&RunTarget::Nsp {
+                nsp_path: PathBuf::from("b.nsp"),
+                keys_path: None,
+            }),
+            (String::from("b.nsp"), None)
+        );
+        assert_eq!(
+            super::run_target_host_paths(&RunTarget::Xci {
+                xci_path: PathBuf::from("c.xci"),
+                keys_path: None,
+            }),
+            (String::from("c.xci"), None)
+        );
+        assert_eq!(
+            super::run_target_host_paths(&RunTarget::Exefs {
+                exefs_dir: PathBuf::from("exefs"),
+                romfs_dir: Some(PathBuf::from("romfs")),
+            }),
+            (String::from("exefs"), Some(String::from("romfs")))
+        );
+    }
+
+    #[test]
+    fn host_info_open_run_session_log_emits_host_header_with_stats_off() {
+        let tmp = RunTempDir::new("host_info_log");
+        let log_ok_path = tmp.0.join("with_gpu.log");
+        let args = RunArgs {
+            target: RunTarget::Exefs {
+                exefs_dir: PathBuf::from("game_exefs"),
+                romfs_dir: Some(PathBuf::from("game_romfs")),
+            },
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(log_ok_path.clone()),
+                update: Some(PathBuf::from("game_upd.nsp")),
+                ..RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&args, Ok(None)).unwrap();
+        let build_info = crate::replay::build_identity();
+        let gpu = viberden_gpu_vk::VkAdapterSummary {
+            device_name: String::from("Synthetic Test GPU"),
+            vendor_id: 0x1002,
+            driver_id: 24,
+            driver_version_raw: 0x0102_0304,
+            driver_info: String::from("26.1.1"),
+            api_version_major: 1,
+            api_version_minor: 3,
+            api_version_patch: 280,
+            vram_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        let _log = super::open_run_session_log(
+            &args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: viberden_types::GuestArch::A64,
+                meta: super::RunSessionMeta::default(),
+                host_gpu: Some(Ok(&gpu)),
+            },
+        )
+        .unwrap();
+        let txt = fs::read_to_string(&log_ok_path).unwrap();
+        assert!(txt.contains("[Host] os=\""), "log={txt}");
+        assert!(
+            txt.contains(
+                "[Host] gpu=\"Synthetic Test GPU\" driver=\"26.1.1\" api=\"1.3.280\" vram_mib=8192"
+            ),
+            "log={txt}"
+        );
+        assert!(
+            txt.contains("target=\"game_exefs\" update=\"game_upd.nsp\" romfs=\"game_romfs\""),
+            "log={txt}"
+        );
+
+        let log_err_path = tmp.0.join("no_gpu.log");
+        let err_args = RunArgs {
+            log: RunLogArgs {
+                log_file: Some(log_err_path.clone()),
+                ..RunLogArgs::default()
+            },
+            ..args
+        };
+        let _err_log = super::open_run_session_log(
+            &err_args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: viberden_types::GuestArch::A64,
+                meta: super::RunSessionMeta::default(),
+                host_gpu: Some(Err("vulkan icd unavailable")),
+            },
+        )
+        .unwrap();
+        let err_txt = fs::read_to_string(&log_err_path).unwrap();
+        assert!(
+            err_txt.contains("[Host] gpu=unavailable reason=\"vulkan icd unavailable\""),
+            "log={err_txt}"
+        );
     }
 }

@@ -984,10 +984,16 @@ mod tests {
         }));
 
         // VS ALD of ClipDistance(0)/Layer/ViewportIndex must fail directly in lower_maxwell.
-        for attr_off in [0x2C0u64, 0x064u64, 0x060u64] {
+        for attr_off in [0x2C0u64, 0x064u64, 0x068u64] {
             let ald_vs = (0xEFD8u64 << 48) | (attr_off << 20) | PRED_PT | (255u64 << 8);
             assert!(lower_stream(&build_vs(&[ald_vs, enc_exit()]), &default_cfg).is_err());
         }
+        // PrimitiveId (0x060) is not yet modeled and must fail closed with UnsupportedFeature.
+        let ast_prim_id = (0xEFF0u64 << 48) | (0x060u64 << 20) | PRED_PT | (255u64 << 8);
+        assert!(matches!(
+            lower_stream(&build_vs(&[ast_prim_id, enc_exit()]), &default_cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
 
         // AST patch=1 (bit 31, index_reg=RZ) AND AST indexed (index_reg=R1, patch=0) must fail.
         let ast_patch = ast_clip1 | (1u64 << 31);

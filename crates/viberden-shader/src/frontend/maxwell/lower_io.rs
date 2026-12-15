@@ -15,11 +15,11 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
             detail: "unaligned attribute byte offset",
         });
     }
-    if byte_offset == 0x60 {
-        return Ok(AttrId::ViewportIndex);
-    }
     if byte_offset == 0x64 {
         return Ok(AttrId::Layer);
+    }
+    if byte_offset == 0x68 {
+        return Ok(AttrId::ViewportIndex);
     }
     if byte_offset == 0x6C {
         return Ok(AttrId::PointSize);

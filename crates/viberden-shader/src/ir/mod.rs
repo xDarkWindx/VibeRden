@@ -62,7 +62,7 @@ pub enum AttrId {
     ClipDistance(u8),
     /// Built-in render target array layer (`gl_Layer`, Maxwell `0x064`, 32-bit integer).
     Layer,
-    /// Built-in viewport array index (`gl_ViewportIndex`, Maxwell `0x060`, 32-bit integer).
+    /// Built-in viewport array index (`gl_ViewportIndex`, Maxwell `0x068`, 32-bit integer).
     ViewportIndex,
 }
 
@@ -199,7 +199,7 @@ impl StorageImageFormat {
         }
     }
 
-    /// True if SPIR-V 1.3 requires `Capability StorageImageExtendedFormats` (42).
+    /// True if SPIR-V 1.3 requires `Capability StorageImageExtendedFormats` (49).
     #[must_use]
     pub const fn needs_extended_formats(self) -> bool {
         matches!(

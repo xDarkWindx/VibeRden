@@ -4388,7 +4388,7 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
         (0xEFD8u64 << 48) | (elems_m1 << 47) | (off << 20) | PRED_PT | (255u64 << 8) | dst
     };
 
-    // Vertex shader writing Position + ClipDistance[0..8] + Layer (0x64) + ViewportIndex (0x60).
+    // Vertex shader writing Position + ClipDistance[0..8] + Layer (0x64) + ViewportIndex (0x68).
     let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
     let vs_stream = build_stream(
         vs_hdr,
@@ -4403,7 +4403,7 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
             enc_ast(0, 0x2C0, 3), // ClipDistance[0..4]
             enc_ast(0, 0x2D0, 3), // ClipDistance[4..8]
             enc_ast(4, 0x64, 0),  // Layer
-            enc_ast(5, 0x60, 0),  // ViewportIndex
+            enc_ast(5, 0x68, 0),  // ViewportIndex
             enc_exit(),
         ],
     );
@@ -4415,7 +4415,7 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
     let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
     assert_spirv_val_ok("w23b_vs_clip_layer_viewport", &vs_res.spirv);
 
-    // Fragment shader reading ClipDistance[0], ClipDistance[7], Layer (0x64), and ViewportIndex (0x60).
+    // Fragment shader reading ClipDistance[0], ClipDistance[7], Layer (0x64), and ViewportIndex (0x68).
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
     let fs_stream = build_stream(
         fs_hdr,
@@ -4423,12 +4423,19 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
             enc_ald(0, 0x2C0, 0), // ClipDistance[0]
             enc_ald(1, 0x2DC, 0), // ClipDistance[7]
             enc_ald(2, 0x64, 0),  // Layer (u32)
-            enc_ald(3, 0x60, 0),  // ViewportIndex (u32)
+            enc_ald(3, 0x68, 0),  // ViewportIndex (u32)
             enc_exit(),
         ],
     );
     let fs_res = translate_maxwell_to_spirv(&fs_stream, &TranslateConfig::default()).unwrap();
     assert_spirv_val_ok("w23b_fs_clip_layer_viewport", &fs_res.spirv);
+
+    // PrimitiveId (0x60) is not modeled and must fail closed with UnsupportedFeature.
+    let fs_prim_id = build_stream(fs_hdr, &[enc_ald(0, 0x60, 0), enc_exit()]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(&fs_prim_id, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
 
     // VS ALD on ClipDistance / Layer / ViewportIndex and FS IPA on Layer / ViewportIndex must fail closed.
     let vs_bad_ald = build_stream(vs_hdr, &[enc_ald(0, 0x2C0, 0), enc_exit()]);

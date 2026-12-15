@@ -604,12 +604,19 @@ fn replay_doc(
 fn render_outcome_digests(
     outcome: &ReplayOutcome,
     require_validation: bool,
+    gpu: Option<&str>,
+    resolution_scale: viberden_session::ResolutionScale,
 ) -> Result<RenderRunDigest, String> {
+    if resolution_scale != viberden_session::ResolutionScale::Native {
+        return Err(format!(
+            "`--resolution-scale {resolution_scale}` is not supported for non-Maxwell packet traces (only 1x is supported)"
+        ));
+    }
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation,
         extra_instance_extensions: Vec::new(),
         extra_device_extensions: Vec::new(),
-        device_name_filter: None,
+        device_name_filter: gpu.map(str::to_owned),
     })
     .map_err(|e| format_vulkan_init_error("Vulkan context", &e))?;
     let mut renderer = VkHeadlessRenderer::new(ctx).map_err(|e| err_ctx("Vulkan renderer", e))?;
@@ -653,14 +660,16 @@ fn replay_maxwell_doc(
     doc: &VrTraceDocument,
     policies: &PolicySet,
     require_validation: bool,
+    gpu: Option<&str>,
+    resolution_scale: viberden_session::ResolutionScale,
     from: Option<NonZeroU64>,
     frame_limit: Option<NonZeroU64>,
 ) -> Result<(RenderRunDigest, Option<VrTraceDocument>), String> {
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         policies: policies.clone(),
         validation: require_validation,
-        device_name_filter: None,
-        ..VkMaxwell3dSinkConfig::default()
+        device_name_filter: gpu.map(str::to_owned),
+        resolution_scale,
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;
@@ -728,6 +737,8 @@ pub(crate) fn run_replay(
             &doc_a,
             &policies,
             args.validation,
+            args.gpu.as_deref(),
+            args.resolution_scale,
             args.record.as_ref().map(|r| r.from_frame),
             args.frame_limit.map(NonZeroU64::from),
         )?;
@@ -744,7 +755,12 @@ pub(crate) fn run_replay(
         if outcome_a.frames.is_empty() {
             return Err(String::from("trace produced zero presented frames"));
         }
-        let run = render_outcome_digests(&outcome_a, args.validation)?;
+        let run = render_outcome_digests(
+            &outcome_a,
+            args.validation,
+            args.gpu.as_deref(),
+            args.resolution_scale,
+        )?;
         let rec = outcome_a.recorded_trace.take();
         drop(outcome_a);
         (run, rec)
@@ -759,12 +775,25 @@ pub(crate) fn run_replay(
             verify_and_publish_record_with(rec, &encoded, &run_a, |tmp_path| {
                 let doc_b = load_trace(tmp_path, &limits)?;
                 if is_maxwell_gpfifo_trace(&doc_b) {
-                    replay_maxwell_doc(&doc_b, &policies, args.validation, None, None)
-                        .map(|(run_b, _)| run_b)
+                    replay_maxwell_doc(
+                        &doc_b,
+                        &policies,
+                        args.validation,
+                        args.gpu.as_deref(),
+                        args.resolution_scale,
+                        None,
+                        None,
+                    )
+                    .map(|(run_b, _)| run_b)
                 } else {
                     let outcome_b = replay_doc(&doc_b, present_filter, None, None)?;
                     drop(doc_b);
-                    render_outcome_digests(&outcome_b, args.validation)
+                    render_outcome_digests(
+                        &outcome_b,
+                        args.validation,
+                        args.gpu.as_deref(),
+                        args.resolution_scale,
+                    )
                 }
             })?;
         run_a.validation_report = merged_report;

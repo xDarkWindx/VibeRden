@@ -9,8 +9,8 @@ use std::str::FromStr;
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
 use viberden_policy::{LogSelection, PresentFilterMode, parse_stats_spec};
 use viberden_session::{
-    AspectRatioMode, DisplayConfig, DockedMode, PresentAaMode, SessionStorageRoots, SystemLanguage,
-    SystemLocaleConfig, SystemRegion, VSyncMode,
+    AspectRatioMode, DisplayConfig, DockedMode, PresentAaMode, ResolutionScale,
+    SessionStorageRoots, SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
 };
 use viberden_shader::ShaderStage;
 use viberden_types::Platform;
@@ -197,6 +197,8 @@ pub(crate) struct ReplayArgs {
     pub(crate) frame_limit: Option<NonZeroU32>,
     pub(crate) validation: bool,
     pub(crate) record: Option<RecordArgs>,
+    pub(crate) gpu: Option<String>,
+    pub(crate) resolution_scale: ResolutionScale,
 }
 
 pub(crate) const fn usage() -> &'static str {
@@ -209,13 +211,15 @@ pub(crate) const fn usage() -> &'static str {
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
      [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--frame-tcp <ip:port>] \\\n    \
+     [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
      [--record-trace <path.vrtrace>] [--record-from <frame>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
      viberden-cli control --schema\n  \
      viberden-cli shader compile <file> [--stage vertex|fragment] [--dump-ir] [--dump-spirv] [--validate]\n  \
      viberden-cli shader sweep <dir> --out <dir> [--compare <prev.json>]\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
-     [--frames N] [--width W] [--height H] [--validation] \\\n    \
+     [--frames N] [--width W] [--height H] [--validation] [--gpu <substring>] \\\n    \
+     [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
      [--record <out.vrtrace>] [--record-from K]\n  \
      viberden-cli build-info\n  \
      viberden-cli --help\n"
@@ -417,9 +421,9 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             | "--dlc"
             | "--mod-dir"
             | "--nand-dir" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
-            "--gpu" | "--present-filter" | "--present-aa" | "--fsr-sharpness" | "--vsync"
-            | "--aspect-ratio" | "--speed-limit" | "--docked" | "--handheld" | "--language"
-            | "--region" | "--timezone" => {
+            "--gpu" | "--resolution-scale" | "--present-filter" | "--present-aa"
+            | "--fsr-sharpness" | "--vsync" | "--aspect-ratio" | "--speed-limit" | "--docked"
+            | "--handheld" | "--language" | "--region" | "--timezone" => {
                 parse_run_display_locale_flag(arg, &mut it, &mut disp_loc)?;
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
@@ -521,6 +525,7 @@ fn parse_run_log_path_flag(
 #[derive(Default)]
 struct DisplayLocaleScratch {
     gpu: Option<String>,
+    resolution_scale: Option<ResolutionScale>,
     present_filter: Option<PresentFilterMode>,
     present_aa: Option<PresentAaMode>,
     fsr_sharpness: Option<u8>,
@@ -548,6 +553,12 @@ fn parse_run_display_locale_flag(
                 return Err(format!("invalid `--gpu`: `{raw}`"));
             }
             set_once(&mut out.gpu, raw.to_owned(), flag)
+        }
+        "--resolution-scale" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = ResolutionScale::from_str(raw)
+                .map_err(|err| format!("invalid `--resolution-scale`: {err}"))?;
+            set_once(&mut out.resolution_scale, parsed, flag)
         }
         "--present-filter" => {
             let raw = next_arg(it, flag)?;
@@ -615,6 +626,9 @@ fn finalize_display_locale(
         return Err(String::from("cannot combine `--docked` and `--handheld`"));
     }
     log.gpu = scratch.gpu;
+    if let Some(rs) = scratch.resolution_scale {
+        log.display.resolution_scale = rs;
+    }
     if let Some(f) = scratch.present_filter {
         log.display.present_filter = f;
         log.present_filter_explicit = true;
@@ -812,6 +826,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     let (mut synthetic, mut validation) = (false, false);
     let (mut file, mut out, mut rec) = (None, None, None);
     let (mut frames, mut width, mut height, mut from) = (None, None, None, None);
+    let (mut gpu, mut resolution_scale) = (None, None);
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -823,6 +838,19 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             "--frames" => set_once(&mut frames, parse_num(next_arg(&mut it, arg)?, arg)?, arg)?,
             "--width" => set_once(&mut width, parse_dim(next_arg(&mut it, arg)?, arg)?, arg)?,
             "--height" => set_once(&mut height, parse_dim(next_arg(&mut it, arg)?, arg)?, arg)?,
+            "--gpu" => {
+                let raw = next_arg(&mut it, arg)?;
+                if raw.trim().is_empty() || raw != raw.trim() || raw.chars().any(char::is_control) {
+                    return Err(format!("invalid `--gpu`: `{raw}`"));
+                }
+                set_once(&mut gpu, raw.to_owned(), arg)?;
+            }
+            "--resolution-scale" => {
+                let raw = next_arg(&mut it, arg)?;
+                let parsed = ResolutionScale::from_str(raw)
+                    .map_err(|err| format!("invalid `--resolution-scale`: {err}"))?;
+                set_once(&mut resolution_scale, parsed, arg)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             pos => set_once(&mut file, parse_path(pos, "<trace>")?, "<trace>")?,
         }
@@ -879,6 +907,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         frame_limit,
         validation,
         record,
+        gpu,
+        resolution_scale: resolution_scale.unwrap_or_default(),
     }))
 }
 
@@ -980,6 +1010,7 @@ mod tests {
     use std::path::PathBuf;
 
     use viberden_gpu_core::MAX_TARGET_DIMENSION;
+    use viberden_session::ResolutionScale;
     use viberden_types::Platform;
 
     use super::{
@@ -1046,6 +1077,8 @@ mod tests {
                 frame_limit: None,
                 validation: false,
                 record: None,
+                gpu: None,
+                resolution_scale: ResolutionScale::Native,
             })
         );
 
@@ -1082,6 +1115,8 @@ mod tests {
                     out_trace: PathBuf::from("b.vrtrace"),
                     from_frame: NonZeroU64::new(u64::from(MAX_SYNTHETIC_FRAMES)).unwrap(),
                 }),
+                gpu: None,
+                resolution_scale: ResolutionScale::Native,
             })
         );
 
@@ -1102,6 +1137,8 @@ mod tests {
                 frame_limit: Some(NonZeroU32::new(100).unwrap()),
                 validation: false,
                 record: None,
+                gpu: None,
+                resolution_scale: ResolutionScale::Native,
             })
         );
 
@@ -1125,8 +1162,70 @@ mod tests {
                     out_trace: PathBuf::from("b.vrtrace"),
                     from_frame: NonZeroU64::new(1).unwrap(),
                 }),
+                gpu: None,
+                resolution_scale: ResolutionScale::Native,
             })
         );
+    }
+
+    #[test]
+    fn w27c_resolution_scale_and_replay_gpu_parsing() {
+        let replay_gpu = parse_args(&args(&[
+            "replay",
+            "a.vrtrace",
+            "--out",
+            "out",
+            "--gpu",
+            "Radeon",
+            "--resolution-scale",
+            "2x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            replay_gpu,
+            CliCommand::Replay(ReplayArgs {
+                input: TraceInput::File(PathBuf::from("a.vrtrace")),
+                out_dir: PathBuf::from("out"),
+                frame_limit: None,
+                validation: false,
+                record: None,
+                gpu: Some(String::from("Radeon")),
+                resolution_scale: ResolutionScale::Double,
+            })
+        );
+        for bad in [
+            &["replay", "a.vrtrace", "--out", "out", "--gpu", ""][..],
+            &["replay", "a.vrtrace", "--out", "out", "--gpu", " amd"][..],
+            &["replay", "a.vrtrace", "--out", "out", "--gpu", "a\nb"][..],
+            &[
+                "replay",
+                "a.vrtrace",
+                "--out",
+                "out",
+                "--resolution-scale",
+                "5x",
+            ][..],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");
+        }
+
+        // `run --resolution-scale` accepts all 7 tokens and rejects invalid tokens.
+        for (tok, expected) in [
+            ("0.5x", ResolutionScale::Half),
+            ("0.75x", ResolutionScale::ThreeQuarter),
+            ("1x", ResolutionScale::Native),
+            ("1.5x", ResolutionScale::OneAndHalf),
+            ("2x", ResolutionScale::Double),
+            ("3x", ResolutionScale::Triple),
+            ("4x", ResolutionScale::Quadruple),
+        ] {
+            let parsed = parse_args(&args(&["run", "a.nro", "--resolution-scale", tok])).unwrap();
+            let CliCommand::Run(r) = parsed else {
+                panic!("expected Run");
+            };
+            assert_eq!(r.log.display.resolution_scale, expected);
+        }
+        assert!(parse_args(&args(&["run", "a.nro", "--resolution-scale", "8x"])).is_err());
     }
 
     fn assert_bad_cases(cases: &[&[&str]]) {

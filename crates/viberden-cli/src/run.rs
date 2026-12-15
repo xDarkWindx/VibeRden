@@ -1335,10 +1335,16 @@ struct CliMaxwellGpuBackend {
 }
 
 impl CliMaxwellGpuBackend {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes host memories, policies, validation, GPU filter, resolution scale, dump dir, control, and recorder explicitly"
+    )]
     fn new_with_options(
         hosts: Vec<Arc<CliHostMemory>>,
         policies: PolicySet,
         vk_validation: bool,
+        gpu_adapter: Option<String>,
+        resolution_scale: viberden_session::ResolutionScale,
         failed_shader_dump_dir: Option<PathBuf>,
         live_control: Option<Arc<LiveControlMetrics>>,
         trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -1351,18 +1357,18 @@ impl CliMaxwellGpuBackend {
         let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             policies: policies.clone(),
             validation: vk_validation,
-            device_name_filter: None,
-            ..VkMaxwell3dSinkConfig::default()
+            device_name_filter: gpu_adapter.clone(),
+            resolution_scale,
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
             validation: vk_validation,
-            device_name_filter: None,
+            device_name_filter: gpu_adapter.clone(),
         });
         let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: vk_validation,
-            device_name_filter: None,
+            device_name_filter: gpu_adapter,
         });
         let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
             sink_3d.validation_enabled(),
@@ -1382,7 +1388,16 @@ impl CliMaxwellGpuBackend {
 
     #[cfg(test)]
     fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
-        Self::new_with_options(hosts, policies, cfg!(debug_assertions), None, None, None)
+        Self::new_with_options(
+            hosts,
+            policies,
+            cfg!(debug_assertions),
+            None,
+            viberden_session::ResolutionScale::Native,
+            None,
+            None,
+            None,
+        )
     }
 
     fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
@@ -1500,11 +1515,17 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 
 /// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
 /// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution, returning its shared execution diagnostics.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards nvdrv_state, host memories, policies, GPU options, and diagnostics handles explicitly"
+)]
 fn attach_maxwell_gpu_backend_with_options(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     hosts: Vec<Arc<CliHostMemory>>,
     policies: &PolicySet,
     vk_validation: bool,
+    gpu_adapter: Option<String>,
+    resolution_scale: viberden_session::ResolutionScale,
     failed_shader_dump_dir: Option<PathBuf>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -1513,6 +1534,8 @@ fn attach_maxwell_gpu_backend_with_options(
         hosts,
         policies.clone(),
         vk_validation,
+        gpu_adapter,
+        resolution_scale,
         failed_shader_dump_dir,
         live_control,
         trace_recorder,
@@ -1536,6 +1559,8 @@ fn attach_maxwell_gpu_backend(
         hosts,
         policies,
         cfg!(debug_assertions),
+        None,
+        viberden_session::ResolutionScale::Native,
         None,
         None,
         None,
@@ -2037,13 +2062,14 @@ fn format_display_config_log(
     effective_filter: viberden_policy::PresentFilterMode,
 ) -> String {
     format!(
-        "[Log] display: filter={} aa={} fsr_sharpness={} vsync={} aspect={} speed_limit={}",
+        "[Log] display: filter={} aa={} fsr_sharpness={} vsync={} aspect={} speed_limit={} scale={}",
         effective_filter,
         display.present_aa,
         display.fsr_sharpness_percent,
         display.vsync,
         display.aspect_ratio,
         display.speed_limiter.limit_percent,
+        display.resolution_scale,
     )
 }
 
@@ -3497,6 +3523,8 @@ impl LiveInputHub {
 /// Runs a guest image (`NRO` or `ExeFS`) on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
 struct SingleCpuRuntimeOptions<'a> {
     vk_validation: bool,
+    gpu_adapter: Option<String>,
+    resolution_scale: viberden_session::ResolutionScale,
     failed_shader_dump_dir: Option<PathBuf>,
     control: Option<(&'a Arc<LiveControlMetrics>, &'a Arc<AtomicBool>)>,
     session_log: Option<Arc<Mutex<SessionLogWriter>>>,
@@ -3544,6 +3572,8 @@ where
         sd_fs,
         SingleCpuRuntimeOptions {
             vk_validation: cfg!(debug_assertions),
+            gpu_adapter: None,
+            resolution_scale: viberden_session::ResolutionScale::Native,
             failed_shader_dump_dir: None,
             control: None,
             session_log: None,
@@ -3640,6 +3670,8 @@ where
         vec![Arc::clone(host)],
         policies,
         opts.vk_validation,
+        opts.gpu_adapter.clone(),
+        opts.resolution_scale,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -3809,6 +3841,8 @@ where
         vec![Arc::clone(host)],
         policies,
         opts.vk_validation,
+        opts.gpu_adapter.clone(),
+        opts.resolution_scale,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -4908,6 +4942,8 @@ where
         BootHostResources::default(),
         SingleCpuRuntimeOptions {
             vk_validation: cfg!(debug_assertions),
+            gpu_adapter: None,
+            resolution_scale: viberden_session::ResolutionScale::Native,
             failed_shader_dump_dir: None,
             control: None,
             session_log: None,
@@ -4965,6 +5001,8 @@ where
         vec![Arc::clone(host_a), Arc::clone(host_b)],
         policies,
         opts.vk_validation,
+        opts.gpu_adapter.clone(),
+        opts.resolution_scale,
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
@@ -5961,10 +5999,15 @@ impl VirtualStorage for NspRomFsStorage {
 }
 
 fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
-    if args.log.gpu.is_some() {
-        return Err(String::from(
-            "`--gpu` adapter selection is not yet wired to the Vulkan headless backend",
-        ));
+    if let Some(gpu_filter) = args.log.gpu.as_deref() {
+        let ctx = viberden_gpu_vk::VkHeadlessContext::new(&viberden_gpu_vk::VkHeadlessConfig {
+            require_validation: false,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: Some(gpu_filter.to_owned()),
+        })
+        .map_err(|err| format!("`--gpu {gpu_filter}` adapter selection failed: {err}"))?;
+        let _ = ctx.finish();
     }
     if args.log.nand_dir.is_some() {
         return Err(String::from(
@@ -5972,6 +6015,12 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
         ));
     }
     let display = &args.log.display;
+    if display.resolution_scale != viberden_session::ResolutionScale::Native {
+        return Err(format!(
+            "`--resolution-scale {}` requires scaled raw RT transfers in Maxwell3dVkSession (only 1x is currently supported in CLI)",
+            display.resolution_scale
+        ));
+    }
     if display.present_filter != viberden_policy::PresentFilterMode::Bilinear {
         return Err(format!(
             "`--present-filter {}` is not yet wired to `present_pipeline` in headless CLI execution",
@@ -7499,6 +7548,8 @@ fn run_guest_image_with_meta(
             dram_bytes: meta.dram_bytes,
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
+                gpu_adapter: args.log.gpu.clone(),
+                resolution_scale: args.log.display.resolution_scale,
                 failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
                 control: control_ref,
                 session_log: session_log.clone(),
@@ -14997,6 +15048,8 @@ mod tests {
             std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
         let opts_log = super::SingleCpuRuntimeOptions {
             vk_validation: false,
+            gpu_adapter: None,
+            resolution_scale: viberden_session::ResolutionScale::Native,
             failed_shader_dump_dir: None,
             control: None,
             session_log: Some(std::sync::Arc::clone(&writer)),
@@ -15072,14 +15125,9 @@ mod tests {
         let live = std::sync::Arc::new(crate::control_server::LiveControlMetrics::default());
         let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let opts_none = super::SingleCpuRuntimeOptions {
-            vk_validation: false,
-            failed_shader_dump_dir: None,
-            control: None,
             session_log: None,
             selection: viberden_policy::LogSelection::off(),
-            run_started: started,
-            live_input: None,
-            trace_recorder: None,
+            ..opts_log
         };
         assert!(opts_none.live_control().is_none());
         let opts_ctrl = super::SingleCpuRuntimeOptions {
@@ -15568,6 +15616,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_brk, &quit_brk)),
                     session_log: None,
@@ -15592,6 +15642,8 @@ mod tests {
             vec![std::sync::Arc::clone(&host)],
             policies,
             false,
+            None,
+            viberden_session::ResolutionScale::Native,
             None,
             Some(std::sync::Arc::clone(&live)),
             None,
@@ -15657,6 +15709,8 @@ mod tests {
                     super::BootHostResources::default(),
                     super::SingleCpuRuntimeOptions {
                         vk_validation: false,
+                        gpu_adapter: None,
+                        resolution_scale: viberden_session::ResolutionScale::Native,
                         failed_shader_dump_dir: None,
                         control: Some((&live, &quit)),
                         session_log: None,
@@ -15707,6 +15761,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_f1, &quit_f1)),
                     session_log: None,
@@ -15739,6 +15795,8 @@ mod tests {
                 super::BootHostResources::default(),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_f2, &quit_f2)),
                     session_log: None,
@@ -15979,6 +16037,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: None,
                     session_log: None,
@@ -16526,6 +16586,8 @@ mod tests {
             &gpu_diag_arc,
             &super::SingleCpuRuntimeOptions {
                 vk_validation: false,
+                gpu_adapter: None,
+                resolution_scale: viberden_session::ResolutionScale::Native,
                 failed_shader_dump_dir: None,
                 control: None,
                 session_log: None,
@@ -18362,6 +18424,8 @@ mod tests {
             &resolved.policies,
             false,
             None,
+            viberden_session::ResolutionScale::Native,
+            None,
             None,
             Some(std::sync::Arc::clone(&recorder)),
         )
@@ -18373,6 +18437,8 @@ mod tests {
             &gpu_diag,
             &super::SingleCpuRuntimeOptions {
                 vk_validation: false,
+                gpu_adapter: None,
+                resolution_scale: viberden_session::ResolutionScale::Native,
                 failed_shader_dump_dir: None,
                 control: None,
                 session_log: None,
@@ -18430,6 +18496,8 @@ mod tests {
                     out_trace: re_path.clone(),
                     from_frame: NonZeroU64::new(2).unwrap(),
                 }),
+                gpu: None,
+                resolution_scale: viberden_session::ResolutionScale::Native,
             },
             Ok(None),
         )
@@ -18575,6 +18643,8 @@ mod tests {
                 &resolved.policies,
                 false,
                 None,
+                viberden_session::ResolutionScale::Native,
+                None,
                 None,
                 Some(std::sync::Arc::clone(&recorder)),
             )?;
@@ -18673,6 +18743,8 @@ mod tests {
                     out_trace: re_path,
                     from_frame: NonZeroU64::new(1).unwrap(),
                 }),
+                gpu: None,
+                resolution_scale: viberden_session::ResolutionScale::Native,
             },
             Ok(None),
         )
@@ -19031,6 +19103,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_quit, &quit_flag)),
                     session_log: None,
@@ -19060,6 +19134,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_run, &no_quit)),
                     session_log: None,
@@ -19108,6 +19184,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: Some((&live_brk, &no_quit)),
                     session_log: None,
@@ -19163,6 +19241,8 @@ mod tests {
                 Box::new(MemorySdFs::new()),
                 super::SingleCpuRuntimeOptions {
                     vk_validation: false,
+                    gpu_adapter: None,
+                    resolution_scale: viberden_session::ResolutionScale::Native,
                     failed_shader_dump_dir: None,
                     control: None,
                     session_log: None,
@@ -20328,6 +20408,8 @@ mod tests {
                 &policies,
                 false,
                 None,
+                viberden_session::ResolutionScale::Native,
+                None,
                 None,
                 None,
             )?;
@@ -20508,6 +20590,7 @@ mod tests {
             viberden_policy::PresentFilterMode::Nearest,
         );
         assert!(disp_line.contains("filter=nearest"));
+        assert!(disp_line.contains("scale=1x"));
         let loc_line = super::format_locale_config_log(&locale_br_kr_hh);
         assert!(loc_line.contains("language=brazilian_portuguese"));
         assert!(loc_line.contains("region=korea"));
@@ -20704,9 +20787,23 @@ mod tests {
     }
 
     fn assert_unconsumed_headless_flags_fail_closed(base_run: &mut RunArgs, nand_root: PathBuf) {
-        base_run.log.gpu = Some(String::from("Radeon"));
-        assert!(run_nro(base_run, Ok(None)).unwrap_err().contains("--gpu"));
+        // `--gpu` with non-existent adapter fails closed via real Vulkan adapter enumeration.
+        base_run.log.gpu = Some(String::from("NonExistentGpuAdapter9999"));
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--gpu NonExistentGpuAdapter9999")
+        );
         base_run.log.gpu = None;
+
+        // Non-native `--resolution-scale` fails closed until scaled raw RT transfers land.
+        base_run.log.display.resolution_scale = viberden_session::ResolutionScale::Double;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--resolution-scale 2x")
+        );
+        base_run.log.display.resolution_scale = viberden_session::ResolutionScale::Native;
 
         base_run.log.nand_dir = Some(nand_root);
         assert!(
@@ -20861,6 +20958,8 @@ mod tests {
                 vec![Arc::clone(host)],
                 &policies,
                 false,
+                None,
+                viberden_session::ResolutionScale::Native,
                 None,
                 None,
                 None,

@@ -1677,6 +1677,22 @@ pub(crate) mod tests {
         romfs_payload: Option<&[u8]>,
         header_key: [u8; 32],
     ) -> Vec<u8> {
+        build_synthetic_nocrypto_nsp_with_title_id(
+            0x0100_0000_0000_0099,
+            npdm,
+            main_nso,
+            romfs_payload,
+            header_key,
+        )
+    }
+
+    pub(crate) fn build_synthetic_nocrypto_nsp_with_title_id(
+        title_id: u64,
+        npdm: &[u8],
+        main_nso: &[u8],
+        romfs_payload: Option<&[u8]>,
+        header_key: [u8; 32],
+    ) -> Vec<u8> {
         use viberden_hos::container::crypto::NintendoAes128Xts;
         use viberden_hos::container::{NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE, NcaContentType};
 
@@ -1708,7 +1724,7 @@ pub(crate) mod tests {
         hdr[0x200..0x204].copy_from_slice(b"NCA3");
         hdr[0x205] = NcaContentType::Program as u8;
         hdr[0x208..0x210].copy_from_slice(&nca_size.to_le_bytes());
-        hdr[0x210..0x218].copy_from_slice(&0x0100_0000_0000_0099_u64.to_le_bytes());
+        hdr[0x210..0x218].copy_from_slice(&title_id.to_le_bytes());
         // Section 0 (ExeFS): media_start, media_end
         hdr[0x240..0x244].copy_from_slice(&exefs_start_mu.to_le_bytes());
         hdr[0x244..0x248].copy_from_slice(&exefs_end_mu.to_le_bytes());

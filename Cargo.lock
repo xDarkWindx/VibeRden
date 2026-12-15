@@ -277,6 +277,7 @@ dependencies = [
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",
+ "viberden-session",
  "viberden-shader",
  "viberden-types",
 ]

@@ -7,7 +7,11 @@ use std::slice;
 use std::str::FromStr;
 
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
-use viberden_policy::{LogSelection, parse_stats_spec};
+use viberden_policy::{LogSelection, PresentFilterMode, parse_stats_spec};
+use viberden_session::{
+    AspectRatioMode, DisplayConfig, DockedMode, PresentAaMode, SessionStorageRoots, SystemLanguage,
+    SystemLocaleConfig, SystemRegion, VSyncMode,
+};
 use viberden_shader::ShaderStage;
 use viberden_types::Platform;
 
@@ -124,6 +128,11 @@ pub(crate) struct RunLogArgs {
     pub(crate) shared_font_dir: Option<PathBuf>,
     pub(crate) update: Option<PathBuf>,
     pub(crate) dlc: Option<PathBuf>,
+    pub(crate) mod_dir: Option<PathBuf>,
+    pub(crate) nand_dir: Option<PathBuf>,
+    pub(crate) gpu: Option<String>,
+    pub(crate) display: DisplayConfig,
+    pub(crate) locale: SystemLocaleConfig,
 }
 
 impl RunLogArgs {
@@ -335,6 +344,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let mut gamepad_layout = None;
     let mut record_trace_path = None;
     let mut record_from: Option<NonZeroU64> = None;
+    let mut disp_loc = DisplayLocaleScratch::default();
     let mut log = RunLogArgs::default();
     let mut json = false;
     let mut it = rest.iter();
@@ -397,7 +407,14 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             | "--dump-failed-shaders"
             | "--control-pipe"
             | "--update"
-            | "--dlc" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
+            | "--dlc"
+            | "--mod-dir"
+            | "--nand-dir" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
+            "--gpu" | "--present-filter" | "--present-aa" | "--fsr-sharpness" | "--vsync"
+            | "--aspect-ratio" | "--speed-limit" | "--docked" | "--handheld" | "--language"
+            | "--region" | "--timezone" => {
+                parse_run_display_locale_flag(arg, &mut it, &mut disp_loc)?;
+            }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--gamepad" => set_once(
                 &mut log.gamepad,
@@ -447,6 +464,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         log.dlc.is_some(),
     )?;
     log.gamepad_layout = gamepad_layout.unwrap_or_default();
+    finalize_display_locale(disp_loc, &mut log)?;
     Ok(CliCommand::Run(Box::new(RunArgs {
         target,
         cpu,
@@ -473,9 +491,162 @@ fn parse_run_log_path_flag(
         "--control-pipe" => &mut log.control_pipe,
         "--update" => &mut log.update,
         "--dlc" => &mut log.dlc,
+        "--mod-dir" => {
+            let root = val.to_string_lossy();
+            let _ = SessionStorageRoots::default_virtual()
+                .with_mod_load(root.as_ref())
+                .map_err(|err| format!("invalid `--mod-dir`: {err}"))?;
+            &mut log.mod_dir
+        }
+        "--nand-dir" => {
+            let root = val.to_string_lossy();
+            let _ = SessionStorageRoots::default_virtual()
+                .with_nand(root.as_ref())
+                .map_err(|err| format!("invalid `--nand-dir`: {err}"))?;
+            &mut log.nand_dir
+        }
         _ => return Err(format!("unknown flag `{flag}`")),
     };
     set_once(slot, val, flag)
+}
+
+#[derive(Default)]
+struct DisplayLocaleScratch {
+    gpu: Option<String>,
+    present_filter: Option<PresentFilterMode>,
+    present_aa: Option<PresentAaMode>,
+    fsr_sharpness: Option<u8>,
+    vsync: Option<VSyncMode>,
+    aspect_ratio: Option<AspectRatioMode>,
+    speed_limit: Option<u16>,
+    docked: bool,
+    handheld: bool,
+    language: Option<SystemLanguage>,
+    region: Option<SystemRegion>,
+    timezone: Option<String>,
+}
+
+fn parse_run_display_locale_flag(
+    flag: &str,
+    it: &mut slice::Iter<'_, String>,
+    out: &mut DisplayLocaleScratch,
+) -> Result<(), String> {
+    match flag {
+        "--docked" => set_bool(&mut out.docked, flag),
+        "--handheld" => set_bool(&mut out.handheld, flag),
+        "--gpu" => {
+            let raw = next_arg(it, flag)?;
+            if raw.trim().is_empty() || raw != raw.trim() || raw.chars().any(char::is_control) {
+                return Err(format!("invalid `--gpu`: `{raw}`"));
+            }
+            set_once(&mut out.gpu, raw.to_owned(), flag)
+        }
+        "--present-filter" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = PresentFilterMode::from_mode_name(raw)
+                .ok_or_else(|| format!("invalid `--present-filter`: `{raw}`"))?;
+            set_once(&mut out.present_filter, parsed, flag)
+        }
+        "--present-aa" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = PresentAaMode::from_str(raw)
+                .map_err(|err| format!("invalid `--present-aa`: {err}"))?;
+            set_once(&mut out.present_aa, parsed, flag)
+        }
+        "--fsr-sharpness" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = raw
+                .parse::<u8>()
+                .map_err(|_| format!("invalid `--fsr-sharpness`: `{raw}` (expected 0..=100)"))?;
+            set_once(&mut out.fsr_sharpness, parsed, flag)
+        }
+        "--vsync" => {
+            let raw = next_arg(it, flag)?;
+            let parsed =
+                VSyncMode::from_str(raw).map_err(|err| format!("invalid `--vsync`: {err}"))?;
+            set_once(&mut out.vsync, parsed, flag)
+        }
+        "--aspect-ratio" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = AspectRatioMode::from_str(raw)
+                .map_err(|err| format!("invalid `--aspect-ratio`: {err}"))?;
+            set_once(&mut out.aspect_ratio, parsed, flag)
+        }
+        "--speed-limit" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = raw
+                .parse::<u16>()
+                .map_err(|_| format!("invalid `--speed-limit`: `{raw}` (expected 1..=1000)"))?;
+            set_once(&mut out.speed_limit, parsed, flag)
+        }
+        "--language" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = SystemLanguage::from_str(raw)
+                .map_err(|err| format!("invalid `--language`: {err}"))?;
+            set_once(&mut out.language, parsed, flag)
+        }
+        "--region" => {
+            let raw = next_arg(it, flag)?;
+            let parsed =
+                SystemRegion::from_str(raw).map_err(|err| format!("invalid `--region`: {err}"))?;
+            set_once(&mut out.region, parsed, flag)
+        }
+        "--timezone" => {
+            let raw = next_arg(it, flag)?;
+            set_once(&mut out.timezone, raw.to_owned(), flag)
+        }
+        _ => Err(format!("unknown flag `{flag}`")),
+    }
+}
+
+fn finalize_display_locale(
+    scratch: DisplayLocaleScratch,
+    log: &mut RunLogArgs,
+) -> Result<(), String> {
+    if scratch.docked && scratch.handheld {
+        return Err(String::from("cannot combine `--docked` and `--handheld`"));
+    }
+    log.gpu = scratch.gpu;
+    if let Some(f) = scratch.present_filter {
+        log.display.present_filter = f;
+    }
+    if let Some(aa) = scratch.present_aa {
+        log.display.present_aa = aa;
+    }
+    if let Some(s) = scratch.fsr_sharpness {
+        log.display.fsr_sharpness_percent = s;
+    }
+    if let Some(v) = scratch.vsync {
+        log.display.vsync = v;
+    }
+    if let Some(ar) = scratch.aspect_ratio {
+        log.display.aspect_ratio = ar;
+    }
+    if let Some(sl) = scratch.speed_limit {
+        log.display.speed_limiter.limit_percent = sl;
+    }
+    log.display
+        .validate()
+        .map_err(|err| format!("invalid display configuration: {err}"))?;
+
+    if scratch.docked {
+        log.locale.docked_mode = DockedMode::Docked;
+    } else if scratch.handheld {
+        log.locale.docked_mode = DockedMode::Handheld;
+    }
+    if let Some(lang) = scratch.language {
+        log.locale.language = lang;
+    }
+    if let Some(reg) = scratch.region {
+        log.locale.region = reg;
+    }
+    if let Some(tz) = scratch.timezone {
+        log.locale.time_zone = tz;
+    }
+    log.locale
+        .validate()
+        .map_err(|err| format!("invalid locale configuration: {err}"))?;
+    Ok(())
 }
 
 fn resolve_run_target(
@@ -1823,5 +1994,105 @@ mod tests {
                 "2",
             ],
         ]);
+    }
+
+    #[test]
+    fn parse_run_display_locale_storage_and_mod_flags_roundtrip_and_reject_invalid() {
+        let CliCommand::Run(parsed) = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--mod-dir",
+            "mods_root",
+            "--nand-dir",
+            "nand_root",
+            "--gpu",
+            "Radeon",
+            "--present-filter",
+            "fsr1",
+            "--present-aa",
+            "smaa",
+            "--fsr-sharpness",
+            "75",
+            "--vsync",
+            "mailbox",
+            "--aspect-ratio",
+            "force_21x9",
+            "--speed-limit",
+            "150",
+            "--handheld",
+            "--language",
+            "brazilian_portuguese",
+            "--region",
+            "korea",
+            "--timezone",
+            "America/Sao_Paulo",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.log.mod_dir, Some(PathBuf::from("mods_root")));
+        assert_eq!(parsed.log.nand_dir, Some(PathBuf::from("nand_root")));
+        assert_eq!(parsed.log.gpu.as_deref(), Some("Radeon"));
+        assert_eq!(
+            parsed.log.display.present_filter,
+            viberden_policy::PresentFilterMode::Fsr1
+        );
+        assert_eq!(
+            parsed.log.display.present_aa,
+            viberden_session::PresentAaMode::Smaa
+        );
+        assert_eq!(parsed.log.display.fsr_sharpness_percent, 75);
+        assert_eq!(
+            parsed.log.display.vsync,
+            viberden_session::VSyncMode::Mailbox
+        );
+        assert_eq!(
+            parsed.log.display.aspect_ratio,
+            viberden_session::AspectRatioMode::Force21x9
+        );
+        assert_eq!(parsed.log.display.speed_limiter.limit_percent, 150);
+        assert_eq!(
+            parsed.log.locale.docked_mode,
+            viberden_session::DockedMode::Handheld
+        );
+        assert_eq!(
+            parsed.log.locale.language,
+            viberden_session::SystemLanguage::BrazilianPortuguese
+        );
+        assert_eq!(
+            parsed.log.locale.region,
+            viberden_session::SystemRegion::Korea
+        );
+        assert_eq!(parsed.log.locale.time_zone, "America/Sao_Paulo");
+
+        let CliCommand::Run(docked) = parse_args(&args(&["run", "app.nro", "--docked"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            docked.log.locale.docked_mode,
+            viberden_session::DockedMode::Docked
+        );
+
+        for bad in [
+            &["run", "app.nro", "--docked", "--handheld"][..],
+            &["run", "app.nro", "--mod-dir", "../escape"][..],
+            &["run", "app.nro", "--nand-dir", "../escape"][..],
+            &["run", "app.nro", "--gpu", "   "][..],
+            &["run", "app.nro", "--gpu", " Radeon"][..],
+            &["run", "app.nro", "--gpu", "bad\nctrl"][..],
+            &["run", "app.nro", "--present-filter", "bogus"][..],
+            &["run", "app.nro", "--present-aa", "bogus"][..],
+            &["run", "app.nro", "--fsr-sharpness", "101"][..],
+            &["run", "app.nro", "--vsync", "bogus"][..],
+            &["run", "app.nro", "--aspect-ratio", "bogus"][..],
+            &["run", "app.nro", "--speed-limit", "0"][..],
+            &["run", "app.nro", "--speed-limit", "1001"][..],
+            &["run", "app.nro", "--language", "klingon"][..],
+            &["run", "app.nro", "--region", "mars"][..],
+            &["run", "app.nro", "--timezone", "   "][..],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");
+        }
     }
 }

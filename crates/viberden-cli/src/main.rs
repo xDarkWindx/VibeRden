@@ -10,6 +10,7 @@ mod gamepad;
 mod host_romfs;
 pub(crate) mod host_sd_fs;
 mod inspect;
+mod mods;
 mod replay;
 mod run;
 mod session_log;

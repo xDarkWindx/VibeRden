@@ -255,6 +255,11 @@ impl SessionLogWriter {
         self.push_line(&line)
     }
 
+    /// Emits a structured session configuration line (display, locale, update, mods, storage).
+    pub(crate) fn write_config_line(&mut self, line: &str) -> Result<(), String> {
+        self.push_line(line)
+    }
+
     /// Records a single critical error or alarm.
     pub(crate) fn record_critical_error(
         &mut self,

@@ -74,7 +74,6 @@ use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
 use viberden_hos::services::{
     FileSystemProxy, HEADLESS_BUFFER_QUEUE_MODE, ServiceDiagnostics, ServiceSet, VirtualStorage,
-    register_default_services,
 };
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
@@ -1934,6 +1933,83 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
 struct BootHostResources<'a> {
     save_dir: Option<&'a Path>,
     shared_font_dir: Option<&'a Path>,
+    locale: Option<&'a viberden_session::SystemLocaleConfig>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RunSessionMeta {
+    dram_bytes: u64,
+    update_title_id: Option<u64>,
+    mod_report: Option<crate::mods::ModLoadReport>,
+}
+
+impl Default for RunSessionMeta {
+    fn default() -> Self {
+        Self {
+            dram_bytes: DEFAULT_CLI_DRAM_BYTES,
+            update_title_id: None,
+            mod_report: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JsonReportExtra<'a> {
+    pl_shared_font: &'a str,
+    update_title_id: Option<u64>,
+}
+
+fn apply_session_locale_to_services(
+    service_set: &mut ServiceSet,
+    locale: &viberden_session::SystemLocaleConfig,
+) {
+    let lang_idx = viberden_session::SystemLanguage::ALL
+        .iter()
+        .position(|&lang| lang == locale.language)
+        .unwrap_or(1);
+    let lang_code = viberden_hos::services::AVAILABLE_LANGUAGE_CODES
+        .get(lang_idx)
+        .copied()
+        .unwrap_or(viberden_hos::services::LANG_EN_US);
+    let region_code =
+        viberden_hos::services::SystemRegionCode::from_locale_name(locale.region.as_str())
+            .unwrap_or(viberden_hos::services::SystemRegionCode::Usa);
+    let op_mode = match locale.docked_mode {
+        viberden_session::DockedMode::Docked => viberden_hos::services::OperationMode::Docked,
+        viberden_session::DockedMode::Handheld => viberden_hos::services::OperationMode::Handheld,
+    };
+    service_set.set_locale(lang_code, region_code);
+    service_set.set_operation_mode(op_mode);
+}
+
+fn format_display_config_log(
+    display: &viberden_session::DisplayConfig,
+    gpu: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "[Log] display: filter={} aa={} fsr_sharpness={} vsync={} aspect={} speed_limit={}",
+        display.present_filter,
+        display.present_aa,
+        display.fsr_sharpness_percent,
+        display.vsync,
+        display.aspect_ratio,
+        display.speed_limiter.limit_percent,
+    );
+    if let Some(gpu_sub) = gpu {
+        let _ = write!(line, " gpu={gpu_sub}");
+    }
+    line
+}
+
+fn format_locale_config_log(locale: &viberden_session::SystemLocaleConfig) -> String {
+    format!(
+        "[Log] locale: language={} region={} timezone={} mode={}",
+        locale.language, locale.region, locale.time_zone, locale.docked_mode,
+    )
+}
+
+fn is_compatible_update_title_id(base_title_id: u64, update_title_id: u64) -> bool {
+    (base_title_id & !0xFFF) == (update_title_id & !0xFFF)
 }
 
 fn resolve_save_dir(save_dir: Option<&Path>, sd_dir: Option<&Path>) -> Option<PathBuf> {
@@ -2129,7 +2205,12 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .register_named_port("sm:", SM_MAX_SESSIONS)
         .map_err(|rc| format!("failed to register named port `sm:`: {rc}"))?;
     let mut registry = ServiceRegistry::new();
-    let service_set: ServiceSet = register_default_services(&mut registry)
+    let mut service_set = ServiceSet::new();
+    if let Some(locale) = resources.locale {
+        apply_session_locale_to_services(&mut service_set, locale);
+    }
+    service_set
+        .register_into(&mut registry)
         .map_err(|rc| format!("failed to register default HOS services: {rc}"))?;
     {
         let pl_arc = service_set.pl_state();
@@ -5580,7 +5661,7 @@ fn format_run_report_json(
     verify_ok: bool,
     gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
     romfs_diag: Option<&CliRomFsDiagnostics>,
-    pl_shared_font: &str,
+    extra: JsonReportExtra<'_>,
 ) -> String {
     let mut out = String::new();
     let build_line = format_build_info_line();
@@ -5691,8 +5772,11 @@ fn format_run_report_json(
     let _ = write!(
         out,
         ",\"pl_shared_font\":\"{}\"",
-        json_escape(pl_shared_font)
+        json_escape(extra.pl_shared_font)
     );
+    if let Some(upd_tid) = extra.update_title_id {
+        let _ = write!(out, ",\"update_title_id\":\"0x{upd_tid:016X}\"");
+    }
     out.push_str("}\n");
     out
 }
@@ -5861,6 +5945,10 @@ pub(crate) fn run_nro(
             romfs_dir,
         } => {
             let (npdm_bytes, modules) = read_exefs_dir(exefs_dir)?;
+            let mut exefs = viberden_hos::container::ExefsExtracted {
+                npdm_bytes,
+                modules,
+            };
             let host_romfs: Option<Arc<HostDirRomFsStorage>> = match romfs_dir.as_deref() {
                 Some(dir) => {
                     let storage = HostDirRomFsStorage::open(dir)
@@ -5869,21 +5957,39 @@ pub(crate) fn run_nro(
                 }
                 None => None,
             };
-            let romfs_storage: Option<Arc<dyn VirtualStorage>> = host_romfs
-                .as_ref()
-                .map(|s| Arc::clone(s) as Arc<dyn VirtualStorage>);
-            run_guest_image(
+            let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
+            if let Some(s) = host_romfs.as_ref() {
+                romfs_layers.push(Arc::clone(s) as Arc<dyn VirtualStorage>);
+            }
+            let mod_report = if let Some(mod_dir) = args.log.mod_dir.as_deref() {
+                let npdm = viberden_hos::loader::NpdmMetadata::parse(&exefs.npdm_bytes)
+                    .map_err(|err| format!("failed to parse main.npdm for --mod-dir: {err}"))?;
+                Some(crate::mods::apply_title_mods(
+                    mod_dir,
+                    npdm.aci.title_id,
+                    &mut exefs,
+                    &mut romfs_layers,
+                )?)
+            } else {
+                None
+            };
+            let romfs_storage = finalize_romfs_layers(romfs_layers)?;
+            run_guest_image_with_meta(
                 args,
                 &resolved,
                 &GuestImage::Exefs {
-                    npdm_bytes: &npdm_bytes,
-                    modules: &modules,
+                    npdm_bytes: &exefs.npdm_bytes,
+                    modules: &exefs.modules,
                     romfs_storage,
                 },
                 host_romfs.as_deref(),
                 sd_fs,
                 &sd_display,
-                DEFAULT_CLI_DRAM_BYTES,
+                RunSessionMeta {
+                    dram_bytes: DEFAULT_CLI_DRAM_BYTES,
+                    update_title_id: None,
+                    mod_report,
+                },
             )
         }
     }
@@ -5973,46 +6079,153 @@ fn extract_container_program_and_romfs(
     Ok((extracted, romfs_storage))
 }
 
+fn open_container_section_storage(
+    container_path: &Path,
+    region: &viberden_hos::container::NcaRomFsRegion,
+    nca_offset: u64,
+) -> Result<Arc<dyn VirtualStorage>, String> {
+    let section_file = File::open(container_path).map_err(|err| {
+        format!(
+            "failed to open `{}` for BKTR base section: {err}",
+            container_path.display()
+        )
+    })?;
+    let reader = region
+        .open_section_reader(section_file, nca_offset)
+        .map_err(|err| {
+            format!(
+                "failed to open base NCA section stream in `{}`: {err}",
+                container_path.display()
+            )
+        })?;
+    Ok(Arc::new(NspRomFsStorage {
+        size: region.section_size,
+        reader: Mutex::new(reader),
+    }))
+}
+
+fn finalize_romfs_layers(
+    mut romfs_layers: Vec<Arc<dyn VirtualStorage>>,
+) -> Result<Option<Arc<dyn VirtualStorage>>, String> {
+    match romfs_layers.len() {
+        0 => Ok(None),
+        1 => Ok(romfs_layers.pop()),
+        _ => {
+            let overlaid = viberden_hos::services::OverlayRomFsStorage::new(romfs_layers)
+                .map_err(|err| format!("failed to build RomFS overlay: {err}"))?;
+            Ok(Some(Arc::new(overlaid)))
+        }
+    }
+}
+
+struct ContainerOverlayInput<'a> {
+    base_title_id: u64,
+    base_container_path: &'a Path,
+    base_romfs_meta: Option<(u64, viberden_hos::container::NcaRomFsRegion)>,
+    update_path: Option<&'a Path>,
+    dlc_path: Option<&'a Path>,
+    mod_dir: Option<&'a Path>,
+}
+
+struct ContainerOverlayOutput {
+    exefs: viberden_hos::container::ExefsExtracted,
+    romfs: Option<Arc<dyn VirtualStorage>>,
+    meta: RunSessionMeta,
+}
+
 fn apply_update_and_dlc_overlays(
+    input: &ContainerOverlayInput<'_>,
     mut exefs: viberden_hos::container::ExefsExtracted,
     base_romfs: Option<Arc<dyn VirtualStorage>>,
-    update_path: Option<&Path>,
-    dlc_path: Option<&Path>,
     keys: &viberden_hos::container::KeySet,
-) -> Result<
-    (
-        viberden_hos::container::ExefsExtracted,
-        Option<Arc<dyn VirtualStorage>>,
-    ),
-    String,
-> {
+) -> Result<ContainerOverlayOutput, String> {
     let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
     if let Some(base) = base_romfs {
         romfs_layers.push(base);
     }
-    if let Some(upd) = update_path {
+    let mut update_title_id = None;
+    if let Some(upd) = input.update_path {
         let upd_is_xci = is_xci_container_file(upd);
-        let (upd_prog, upd_romfs) = extract_container_program_and_romfs(upd, upd_is_xci, keys)?;
+        let upd_kind = if upd_is_xci { ".xci" } else { ".nsp" };
+        let upd_file = File::open(upd)
+            .map_err(|err| format!("failed to open `{upd_kind}` `{}`: {err}", upd.display()))?;
+        let upd_prog = if upd_is_xci {
+            viberden_hos::container::XciProgramExtractor::extract(upd_file, keys)
+        } else {
+            viberden_hos::container::NspProgramExtractor::extract(upd_file, keys)
+        }
+        .map_err(|err| format!("failed to extract `{upd_kind}` `{}`: {err}", upd.display()))?;
+
+        if !is_compatible_update_title_id(input.base_title_id, upd_prog.title_id) {
+            return Err(format!(
+                "incompatible `--update` title_id 0x{:016X} for base title_id 0x{:016X}",
+                upd_prog.title_id, input.base_title_id
+            ));
+        }
+        update_title_id = Some(upd_prog.title_id);
         exefs = viberden_hos::container::overlay_exefs(&exefs, &upd_prog.exefs);
-        if let Some(r) = upd_romfs {
-            romfs_layers.push(r);
+
+        if let Some(upd_region) = upd_prog.romfs_region {
+            if upd_region.bktr.is_some() {
+                let (base_nca_off, base_region) = input.base_romfs_meta.ok_or_else(|| {
+                    String::from("BKTR update RomFS requires a base NCA with a RomFS section")
+                })?;
+                let base_section = open_container_section_storage(
+                    input.base_container_path,
+                    &base_region,
+                    base_nca_off,
+                )?;
+                let patch_file = File::open(upd).map_err(|err| {
+                    format!("failed to open BKTR update `{}`: {err}", upd.display())
+                })?;
+                let patched = viberden_hos::container::BktrPatchedRomFsStorage::open(
+                    base_section,
+                    patch_file,
+                    upd_prog.program_nca_offset,
+                    upd_region,
+                )
+                .map_err(|err| {
+                    format!(
+                        "failed to open BKTR patched RomFS in `{}`: {err}",
+                        upd.display()
+                    )
+                })?;
+                romfs_layers.clear();
+                romfs_layers.push(Arc::new(patched));
+            } else {
+                romfs_layers.push(open_container_romfs_storage(
+                    upd,
+                    &upd_region,
+                    upd_prog.program_nca_offset,
+                )?);
+            }
         }
     }
-    if dlc_path.is_some() {
+    if input.dlc_path.is_some() {
         return Err(String::from(
             "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
         ));
     }
-    let final_romfs: Option<Arc<dyn VirtualStorage>> = match romfs_layers.len() {
-        0 => None,
-        1 => romfs_layers.pop(),
-        _ => {
-            let overlaid = viberden_hos::services::OverlayRomFsStorage::new(romfs_layers)
-                .map_err(|err| format!("failed to build RomFS overlay: {err}"))?;
-            Some(Arc::new(overlaid))
-        }
+    let mod_report = if let Some(dir) = input.mod_dir {
+        Some(crate::mods::apply_title_mods(
+            dir,
+            input.base_title_id,
+            &mut exefs,
+            &mut romfs_layers,
+        )?)
+    } else {
+        None
     };
-    Ok((exefs, final_romfs))
+    let final_romfs = finalize_romfs_layers(romfs_layers)?;
+    Ok(ContainerOverlayOutput {
+        exefs,
+        romfs: final_romfs,
+        meta: RunSessionMeta {
+            dram_bytes: DEFAULT_CLI_DRAM_BYTES,
+            update_title_id,
+            mod_report,
+        },
+    })
 }
 
 fn run_container_target(
@@ -6034,25 +6247,34 @@ fn run_container_target(
     let keys = load_keyset_from_path(keys_file)?;
     let (extracted, base_romfs) =
         extract_container_program_and_romfs(container_path, is_xci, &keys)?;
-    let (exefs, romfs_storage) = apply_update_and_dlc_overlays(
+    let base_romfs_meta = extracted
+        .romfs_region
+        .map(|r| (extracted.program_nca_offset, r));
+    let overlaid = apply_update_and_dlc_overlays(
+        &ContainerOverlayInput {
+            base_title_id: extracted.title_id,
+            base_container_path: container_path,
+            base_romfs_meta,
+            update_path: args.log.update.as_deref(),
+            dlc_path: args.log.dlc.as_deref(),
+            mod_dir: args.log.mod_dir.as_deref(),
+        },
         extracted.exefs,
         base_romfs,
-        args.log.update.as_deref(),
-        args.log.dlc.as_deref(),
         &keys,
     )?;
-    run_guest_image(
+    run_guest_image_with_meta(
         args,
         resolved,
         &GuestImage::Exefs {
-            npdm_bytes: &exefs.npdm_bytes,
-            modules: &exefs.modules,
-            romfs_storage,
+            npdm_bytes: &overlaid.exefs.npdm_bytes,
+            modules: &overlaid.exefs.modules,
+            romfs_storage: overlaid.romfs,
         },
         None,
         sd_fs,
         sd_display,
-        DEFAULT_CLI_DRAM_BYTES,
+        overlaid.meta,
     )
 }
 
@@ -6663,6 +6885,7 @@ fn open_run_session_log(
     build_info: &viberden_build_info::BuildIdentity,
     vk_validation: bool,
     guest_arch: GuestArch,
+    meta: RunSessionMeta,
 ) -> Result<Option<Arc<Mutex<SessionLogWriter>>>, String> {
     if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
         return Ok(None);
@@ -6684,6 +6907,20 @@ fn open_run_session_log(
         vk_validation,
     )?;
     writer.write_pl_shared_font(pl_shared_font_label(args.log.shared_font_dir.is_some()))?;
+    writer.write_config_line(&format_display_config_log(
+        &args.log.display,
+        args.log.gpu.as_deref(),
+    ))?;
+    writer.write_config_line(&format_locale_config_log(&args.log.locale))?;
+    if let Some(nand_dir) = args.log.nand_dir.as_deref() {
+        writer.write_config_line(&format!("[Log] nand_dir={}", nand_dir.display()))?;
+    }
+    if let Some(upd_tid) = meta.update_title_id {
+        writer.write_config_line(&format!("[Log] update_title_id=0x{upd_tid:016X}"))?;
+    }
+    if let Some(mod_rep) = meta.mod_report {
+        writer.write_config_line(&format!("[Log] mods: {mod_rep}"))?;
+    }
     if args.log.frame_tcp.is_some() {
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Gpu,
@@ -6763,6 +7000,7 @@ fn execute_run_guest_backend_a32(
     let resources = BootHostResources {
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
+        locale: Some(&args.log.locale),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -6848,6 +7086,7 @@ fn execute_run_guest_backend(
     let resources = BootHostResources {
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
+        locale: Some(&args.log.locale),
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -7030,6 +7269,29 @@ fn run_guest_image(
     sd_display: &str,
     dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
+    run_guest_image_with_meta(
+        args,
+        resolved,
+        image,
+        host_romfs,
+        sd_fs,
+        sd_display,
+        RunSessionMeta {
+            dram_bytes,
+            ..RunSessionMeta::default()
+        },
+    )
+}
+
+fn run_guest_image_with_meta(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    image: &GuestImage<'_>,
+    host_romfs: Option<&HostDirRomFsStorage>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    sd_display: &str,
+    meta: RunSessionMeta,
+) -> Result<RunCommandOutput, String> {
     let run_started = Instant::now();
     // Resolve and validate `--stats` / `--stats-window` / `VIBERDEN_STATS` BEFORE booting guest.
     let selection = resolve_log_selection(
@@ -7053,6 +7315,7 @@ fn run_guest_image(
         build_info,
         vk_validation,
         guest_arch,
+        meta,
     )?;
     let control_ctx = match spawn_run_control_server(
         args,
@@ -7096,7 +7359,7 @@ fn run_guest_image(
             image,
             guest_arch,
             sd_display,
-            dram_bytes,
+            dram_bytes: meta.dram_bytes,
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
                 failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
@@ -7144,40 +7407,77 @@ fn run_guest_image(
         },
     )?;
     let exit_code = stop_reason_exit_code(report.stop_reason);
+    let text = format_final_run_output(
+        args,
+        resolved,
+        sd_display,
+        &report,
+        verify_ok,
+        &gpu_exec_diag,
+        romfs_diag.as_ref(),
+        &service_diag,
+        live_input_summary.as_ref(),
+        meta,
+    );
+    Ok(RunCommandOutput { text, exit_code })
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal run summary formatter")]
+fn format_final_run_output(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    sd_display: &str,
+    report: &RunReport,
+    verify_ok: bool,
+    gpu_exec_diag: &CliGpuExecDiagnostics,
+    romfs_diag: Option<&CliRomFsDiagnostics>,
+    service_diag: &ServiceDiagnostics,
+    live_input_summary: Option<&Arc<Mutex<LiveInputHub>>>,
+    meta: RunSessionMeta,
+) -> String {
     let pl_font_source = pl_shared_font_label(args.log.shared_font_dir.is_some());
     let mut text = if args.json {
         format_run_report_json(
             resolved,
             sd_display,
-            &report,
+            report,
             verify_ok,
-            Some(&gpu_exec_diag),
-            romfs_diag.as_ref(),
-            pl_font_source,
+            Some(gpu_exec_diag),
+            romfs_diag,
+            JsonReportExtra {
+                pl_shared_font: pl_font_source,
+                update_title_id: meta.update_title_id,
+            },
         )
     } else {
         format_run_report_text(
             resolved,
             sd_display,
-            &report,
+            report,
             verify_ok,
-            Some(&gpu_exec_diag),
-            romfs_diag.as_ref(),
+            Some(gpu_exec_diag),
+            romfs_diag,
         )
     };
     if !args.json {
-        text.push_str(&format_service_diag_summary_line(&service_diag));
+        text.push_str(&format_service_diag_summary_line(service_diag));
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
+        if let Some(upd_tid) = meta.update_title_id {
+            let _ = writeln!(text, "update_title_id=0x{upd_tid:016X}");
+        }
+        if let Some(mod_rep) = meta.mod_report {
+            let _ = writeln!(text, "mods: {mod_rep}");
+        }
     }
     if !args.json
         && args.log.frame_tcp.is_some()
-        && let Some(input_arc) = live_input_summary.as_ref()
+        && let Some(input_arc) = live_input_summary
         && let Ok(hub) = input_arc.lock()
     {
         let diag = hub.frame_stream_diagnostics();
         text.push_str(&format_frame_stream_summary_line(&diag));
     }
-    Ok(RunCommandOutput { text, exit_code })
+    text
 }
 
 #[cfg(test)]
@@ -9440,7 +9740,10 @@ mod tests {
             true,
             None,
             None,
-            "synthetic",
+            super::JsonReportExtra {
+                pl_shared_font: "synthetic",
+                update_title_id: None,
+            },
         );
         assert!(json.contains("\"pl_shared_font\":\"synthetic\""));
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
@@ -9505,9 +9808,13 @@ mod tests {
             false,
             Some(&gpu_diag),
             Some(&romfs_diag),
-            "host",
+            super::JsonReportExtra {
+                pl_shared_font: "host",
+                update_title_id: Some(0x0100_0000_0000_24C8),
+            },
         );
         assert!(json_diag.contains("\"pl_shared_font\":\"host\""));
+        assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains(
             "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
@@ -9591,7 +9898,10 @@ mod tests {
             false,
             Some(&zero_gpu),
             Some(&zero_romfs),
-            "synthetic",
+            super::JsonReportExtra {
+                pl_shared_font: "synthetic",
+                update_title_id: None,
+            },
         );
         assert!(json_zero.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":2,\"romfs_evictions\":0}"
@@ -14302,7 +14612,10 @@ mod tests {
             false,
             Some(&dump_err_diag),
             None,
-            "synthetic",
+            super::JsonReportExtra {
+                pl_shared_font: "synthetic",
+                update_title_id: None,
+            },
         );
         assert!(json_rep.contains("\"failed_shader_dump_errors\":2"));
         assert!(json_rep.contains("\"last_failed_shader_dump_error\":\"disk_full\""));
@@ -14326,7 +14639,10 @@ mod tests {
             false,
             Some(&zero_dump_diag),
             None,
-            "synthetic",
+            super::JsonReportExtra {
+                pl_shared_font: "synthetic",
+                update_title_id: None,
+            },
         );
         assert!(!json_zero.contains("last_failed_shader_dump_error"));
 
@@ -16577,6 +16893,7 @@ mod tests {
             &clean_build,
             false,
             viberden_types::GuestArch::A64,
+            super::RunSessionMeta::default(),
         )
         .unwrap();
         super::finish_run_session_artifacts(&args_with_stream, log_arc.as_ref(), &summary).unwrap();
@@ -16603,6 +16920,7 @@ mod tests {
             &clean_build,
             false,
             viberden_types::GuestArch::A64,
+            super::RunSessionMeta::default(),
         )
         .unwrap();
         super::finish_run_session_artifacts(&args_no_stream, log_arc_off.as_ref(), &summary)
@@ -18997,6 +19315,7 @@ mod tests {
                 super::BootHostResources {
                     save_dir: Some(&save_dir),
                     shared_font_dir: None,
+                    locale: None,
                 },
             )?;
             let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
@@ -19112,6 +19431,7 @@ mod tests {
                 super::BootHostResources {
                     save_dir: Some(save_dir),
                     shared_font_dir: None,
+                    locale: None,
                 },
             )?;
             let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
@@ -19295,6 +19615,7 @@ mod tests {
                     super::BootHostResources {
                         save_dir: None,
                         shared_font_dir: font_dir,
+                        locale: None,
                     },
                 )?;
                 let pl_sess = open_service_via_sm_on_host(host, &mut booted, "pl:u");
@@ -19555,11 +19876,21 @@ mod tests {
         assert!(!super::is_xci_container_file(&upd_path));
         let (base_prog, base_store) =
             super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+        let base_meta = base_prog
+            .romfs_region
+            .map(|r| (base_prog.program_nca_offset, r));
+        let mut inp = super::ContainerOverlayInput {
+            base_title_id: base_prog.title_id,
+            base_container_path: &xci_path,
+            base_romfs_meta: base_meta,
+            update_path: Some(&upd_path),
+            dlc_path: Some(&dlc_path),
+            mod_dir: None,
+        };
         let dlc_err = super::apply_update_and_dlc_overlays(
+            &inp,
             base_prog.exefs.clone(),
             base_store.clone(),
-            Some(&upd_path),
-            Some(&dlc_path),
             &keys,
         )
         .err()
@@ -19568,17 +19899,12 @@ mod tests {
             dlc_err.contains("OpenDataStorageByDataId"),
             "expected fail-closed --dlc error, got {dlc_err}"
         );
-
-        let (merged_exefs, merged_romfs) = super::apply_update_and_dlc_overlays(
-            base_prog.exefs,
-            base_store,
-            Some(&upd_path),
-            None,
-            &keys,
-        )
-        .unwrap();
-        assert_eq!(merged_exefs.modules[0].bytes, upd_nso);
-        let romfs = merged_romfs.unwrap();
+        inp.dlc_path = None;
+        let overlaid =
+            super::apply_update_and_dlc_overlays(&inp, base_prog.exefs, base_store, &keys).unwrap();
+        assert_eq!(overlaid.meta.update_title_id, Some(0x0100_0000_0000_0099));
+        assert_eq!(overlaid.exefs.modules[0].bytes, upd_nso);
+        let romfs = overlaid.romfs.unwrap();
         let mut raw_romfs = vec![0u8; usize::try_from(romfs.size()).unwrap()];
         romfs.read_at(0, &mut raw_romfs).unwrap();
         let view = RomFsView::parse(&raw_romfs).unwrap();
@@ -19587,13 +19913,21 @@ mod tests {
         assert_eq!(view.read_file("added.txt").unwrap(), Some(&b"PATCHED"[..]));
         assert_eq!(view.read_file("dlc/item.dat").unwrap(), None);
 
-        // E2E boot via `run_nro` with `.xci` + `--update` + `--json` + `--log-file` + `--stats`.
-        let log_path = tmp.0.join("session.log");
+        assert_w24c_e2e_xci_update_run(&tmp.0, xci_path, keys_path, upd_path);
+    }
+
+    fn assert_w24c_e2e_xci_update_run(
+        tmp_dir: &std::path::Path,
+        xci_path: PathBuf,
+        keys_path: PathBuf,
+        upd_path: PathBuf,
+    ) {
+        let log_path = tmp_dir.join("session.log");
         let out = run_nro(
             &RunArgs {
                 target: RunTarget::Xci {
-                    xci_path: xci_path.clone(),
-                    keys_path: Some(keys_path.clone()),
+                    xci_path,
+                    keys_path: Some(keys_path),
                 },
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
@@ -19613,13 +19947,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
-        assert!(out.text.contains("\"pl_shared_font\":\"synthetic\""));
-        assert!(out.text.contains("\"ssbo_probed_bytes\":0"));
-        assert!(out.text.contains("\"ssbo_alias_rejects\":0"));
-
+        for needle in [
+            "\"pl_shared_font\":\"synthetic\"",
+            "\"update_title_id\":\"0x0100000000000099\"",
+            "\"ssbo_probed_bytes\":0",
+            "\"ssbo_alias_rejects\":0",
+        ] {
+            assert!(out.text.contains(needle), "missing {needle}");
+        }
         let log_text = fs::read_to_string(&log_path).unwrap();
-        assert!(log_text.contains("[Log] pl_shared_font=synthetic"));
-        assert!(log_text.contains("ssbo_probed_bytes=0 ssbo_alias_rejects=0"));
+        for needle in [
+            "[Log] pl_shared_font=synthetic",
+            "[Log] update_title_id=0x0100000000000099",
+            "ssbo_probed_bytes=0 ssbo_alias_rejects=0",
+        ] {
+            assert!(log_text.contains(needle), "missing {needle}");
+        }
     }
 
     #[test]
@@ -19726,17 +20069,41 @@ mod tests {
             npdm_bytes: Vec::new(),
             modules: Vec::new(),
         };
-        let (_, none_romfs) =
-            super::apply_update_and_dlc_overlays(empty_exefs.clone(), None, None, None, &keys)
-                .unwrap();
+        let none_romfs = super::apply_update_and_dlc_overlays(
+            &super::ContainerOverlayInput {
+                base_title_id: 0x0100_0000_0000_24C0,
+                base_container_path: &plain_bin,
+                base_romfs_meta: None,
+                update_path: None,
+                dlc_path: None,
+                mod_dir: None,
+            },
+            empty_exefs.clone(),
+            None,
+            &keys,
+        )
+        .unwrap()
+        .romfs;
         assert!(none_romfs.is_none());
         let raw_single: std::sync::Arc<dyn viberden_hos::services::VirtualStorage> =
             std::sync::Arc::new(viberden_hos::services::romfs::MemoryStorage::new(
                 b"RAW".to_vec(),
             ));
-        let (_, single_romfs) =
-            super::apply_update_and_dlc_overlays(empty_exefs, Some(raw_single), None, None, &keys)
-                .unwrap();
+        let single_romfs = super::apply_update_and_dlc_overlays(
+            &super::ContainerOverlayInput {
+                base_title_id: 0x0100_0000_0000_24C0,
+                base_container_path: &plain_bin,
+                base_romfs_meta: None,
+                update_path: None,
+                dlc_path: None,
+                mod_dir: None,
+            },
+            empty_exefs,
+            Some(raw_single),
+            &keys,
+        )
+        .unwrap()
+        .romfs;
         assert_eq!(single_romfs.unwrap().size(), 3);
     }
 
@@ -19896,5 +20263,204 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn w26c_update_title_id_check_mod_dir_and_display_locale_propagation() {
+        use viberden_hos::services::{LANG_PT_BR, OperationMode, SystemRegionCode};
+        use viberden_session::{DockedMode, SystemLanguage, SystemLocaleConfig, SystemRegion};
+
+        // #298 D3: compatible title_id family check (low 12 bits differ; upper 52 bits match).
+        assert!(super::is_compatible_update_title_id(
+            0x0100_0000_0000_24C0,
+            0x0100_0000_0000_24C8
+        ));
+        assert!(!super::is_compatible_update_title_id(
+            0x0100_0000_0000_24C0,
+            0x0100_0000_0000_34C8
+        ));
+
+        // Locale propagation to ServiceSet (pt-BR, Korea -> HongKongTaiwanKorea, Docked/Handheld).
+        let mut sset = viberden_hos::services::ServiceSet::new();
+        let locale_br_kr_hh = SystemLocaleConfig {
+            language: SystemLanguage::BrazilianPortuguese,
+            region: SystemRegion::Korea,
+            time_zone: String::from("America/Sao_Paulo"),
+            device_name: String::from("VibeRden"),
+            docked_mode: DockedMode::Handheld,
+        };
+        super::apply_session_locale_to_services(&mut sset, &locale_br_kr_hh);
+        {
+            let app = sset.applet_state();
+            let g = app.lock().unwrap();
+            assert_eq!(g.desired_language, LANG_PT_BR);
+            assert_eq!(g.operation_mode, OperationMode::Handheld);
+        }
+        let locale_docked = SystemLocaleConfig {
+            docked_mode: DockedMode::Docked,
+            ..locale_br_kr_hh.clone()
+        };
+        super::apply_session_locale_to_services(&mut sset, &locale_docked);
+        {
+            let app = sset.applet_state();
+            let g = app.lock().unwrap();
+            assert_eq!(g.operation_mode, OperationMode::Docked);
+        }
+
+        // Formatters for display & locale log lines.
+        let disp_line = super::format_display_config_log(
+            &viberden_session::DisplayConfig::default(),
+            Some("AMD"),
+        );
+        assert!(disp_line.contains("filter=bilinear"));
+        assert!(disp_line.contains("gpu=AMD"));
+        let loc_line = super::format_locale_config_log(&locale_br_kr_hh);
+        assert!(loc_line.contains("language=brazilian_portuguese"));
+        assert!(loc_line.contains("region=korea"));
+        assert!(loc_line.contains("timezone=America/Sao_Paulo"));
+        assert!(loc_line.contains("mode=handheld"));
+
+        // Incompatible --update title_id fails closed in apply_update_and_dlc_overlays.
+        let tmp = RunTempDir::new("w26c_upd_mod");
+        let header_key = [0x11_u8; 32];
+        let keys_path = tmp.0.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "11".repeat(32),
+                "22".repeat(16)
+            ),
+        )
+        .unwrap();
+        let base_tid = 0x0100_0000_0000_0099_u64;
+        let bad_upd_tid = 0x0100_0000_0000_9998_u64;
+        let base_npdm = build_synthetic_npdm_64bit(base_tid, 0x20_0000);
+        let bad_upd_npdm = build_synthetic_npdm_64bit(bad_upd_tid, 0x20_0000);
+        let code: Vec<u8> = [0xD280_0000_u32, 0xD400_00E1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let nso = build_uncompressed_nso(&code, &[], &[], 0);
+        let base_xci = tmp.0.join("base.xci");
+        let bad_upd_nsp = tmp.0.join("bad_upd.nsp");
+        fs::write(
+            &base_xci,
+            crate::inspect::tests::build_synthetic_nocrypto_xci(&base_npdm, &nso, None, header_key),
+        )
+        .unwrap();
+        fs::write(
+            &bad_upd_nsp,
+            crate::inspect::tests::build_synthetic_nocrypto_nsp_with_title_id(
+                bad_upd_tid,
+                &bad_upd_npdm,
+                &nso,
+                None,
+                header_key,
+            ),
+        )
+        .unwrap();
+        let keys = super::load_keyset_from_path(&keys_path).unwrap();
+        let (base_prog, base_store) =
+            super::extract_container_program_and_romfs(&base_xci, true, &keys).unwrap();
+        let err = super::apply_update_and_dlc_overlays(
+            &super::ContainerOverlayInput {
+                base_title_id: base_prog.title_id,
+                base_container_path: &base_xci,
+                base_romfs_meta: None,
+                update_path: Some(&bad_upd_nsp),
+                dlc_path: None,
+                mod_dir: None,
+            },
+            base_prog.exefs,
+            base_store,
+            &keys,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("incompatible `--update` title_id"),
+            "err={err}"
+        );
+
+        // E2E run with --mod-dir + --nand-dir + --gpu + Display/Locale flags + --log-file.
+        let mod_root = tmp.0.join("mods");
+        let mod_exefs = mod_root
+            .join(format!("{base_tid:016X}"))
+            .join("01_nop")
+            .join("exefs");
+        fs::create_dir_all(&mod_exefs).unwrap();
+        fs::write(mod_exefs.join("main.pchtxt"), "@enabled\n").unwrap();
+        let nand_root = tmp.0.join("nand");
+        fs::create_dir_all(&nand_root).unwrap();
+        let log_path = tmp.0.join("w26c.log");
+        let out = run_nro(
+            &RunArgs {
+                target: RunTarget::Xci {
+                    xci_path: base_xci,
+                    keys_path: Some(keys_path),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    log_file: Some(log_path.clone()),
+                    mod_dir: Some(mod_root),
+                    nand_dir: Some(nand_root),
+                    gpu: Some(String::from("Radeon")),
+                    locale: locale_br_kr_hh,
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS);
+        assert!(out.text.contains("mods: mods_loaded=1"));
+        let log_txt = fs::read_to_string(&log_path).unwrap();
+        assert!(log_txt.contains("[Log] display:"));
+        assert!(log_txt.contains("gpu=Radeon"));
+        assert!(log_txt.contains("[Log] locale: language=brazilian_portuguese region=korea"));
+        assert!(log_txt.contains("[Log] nand_dir="));
+        assert!(log_txt.contains("[Log] mods: mods_loaded=1"));
+        let _ = SystemRegionCode::HongKongTaiwanKorea;
+    }
+
+    #[test]
+    fn w26c_run_guest_image_respects_custom_dram_bytes() {
+        let tiny_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("tiny.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(10).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs::default(),
+        };
+        let (tiny_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x26; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let tiny_res = resolve_run_config(&tiny_args, Ok(None)).unwrap();
+        assert!(
+            super::run_nro_bytes(
+                &tiny_args,
+                &tiny_res,
+                &tiny_nro,
+                Box::new(MemorySdFs::new()),
+                "<mem>",
+                0
+            )
+            .is_err()
+        );
     }
 }

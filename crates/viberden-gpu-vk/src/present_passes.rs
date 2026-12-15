@@ -143,15 +143,16 @@ pub fn background_clear_rgba_f32(rgba: [u8; 4]) -> [f32; 4] {
     ]
 }
 
-/// Validates present chain multiplicity, source/destination extents, and `target_rect` bounds.
-pub fn validate_chain_extents(
-    chain: &PresentPassChain,
+/// Validates present chain step count, `target_rect`, and source/destination extents.
+pub fn validate_present_bounds(
+    step_count: usize,
+    rect: PresentRect,
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
 ) -> Res<()> {
-    if chain.is_empty() || chain.len() > MAX_CHAIN_STEPS {
+    if step_count == 0 || step_count > MAX_CHAIN_STEPS {
         return Err(E::RecorderStateViolation("invalid_present_chain_len"));
     }
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
@@ -160,8 +161,7 @@ pub fn validate_chain_extents(
             height: dst_h,
         });
     }
-    let rect = chain.target_rect();
-    if rect.x < 0 || rect.y < 0 || rect.width == 0 || rect.height == 0 {
+    if rect.width == 0 || rect.height == 0 {
         return Err(E::RecorderStateViolation("invalid_present_target_rect"));
     }
     let rx = u32::try_from(rect.x)
@@ -178,6 +178,17 @@ pub fn validate_chain_extents(
         return Err(E::RecorderStateViolation("present_target_rect_oob"));
     }
     Ok(())
+}
+
+/// Validates present chain multiplicity, source/destination extents, and `target_rect` bounds.
+pub fn validate_chain_extents(
+    chain: &PresentPassChain,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Res<()> {
+    validate_present_bounds(chain.len(), chain.target_rect(), src_w, src_h, dst_w, dst_h)
 }
 
 /// Computes the intermediate output extent for non-final pass `step` (`PostAa` stays at `src`
@@ -313,6 +324,17 @@ fn transition_image(
     }
 }
 
+fn scratch_matches(
+    cur_w: u32,
+    cur_h: u32,
+    cur_fmt: vk::Format,
+    req_w: u32,
+    req_h: u32,
+    req_fmt: vk::Format,
+) -> bool {
+    cur_w == req_w && cur_h == req_h && cur_fmt == req_fmt
+}
+
 /// Cached Vulkan 1.3 fullscreen-pass executor for [`PresentPassChain`] presentation chains.
 ///
 /// Pipelines are compiled lazily and cached by `(PresentShaderKind, VkFormat)`. Intermediate
@@ -328,8 +350,7 @@ pub struct PresentPassExecutor {
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
     pipelines: HashMap<(PresentShaderKind, vk::Format), vk::Pipeline>,
-    scratch_a: Option<ScratchImage>,
-    scratch_b: Option<ScratchImage>,
+    scratches: [Option<ScratchImage>; 2],
 }
 
 impl PresentPassExecutor {
@@ -408,8 +429,7 @@ impl PresentPassExecutor {
             descriptor_pool,
             descriptor_sets,
             pipelines: HashMap::new(),
-            scratch_a: None,
-            scratch_b: None,
+            scratches: [None, None],
         })
     }
 
@@ -495,7 +515,7 @@ impl PresentPassExecutor {
     ) -> Res<(vk::Image, vk::ImageView)> {
         let reuse = slot
             .as_ref()
-            .is_some_and(|s| s.width == width && s.height == height && s.format == format);
+            .is_some_and(|s| scratch_matches(s.width, s.height, s.format, width, height, format));
         if !reuse {
             let (_, dev) = dev_handles(ctx)?;
             if let Some(old) = slot.take() {
@@ -713,11 +733,12 @@ impl PresentPassExecutor {
             } else {
                 let (out_w, out_h) =
                     intermediate_step_extent(step, src_w, src_h, chain.target_rect());
-                let (out_img, out_view) = if idx == 0 {
-                    Self::ensure_scratch(ctx, &mut self.scratch_a, out_w, out_h, dst_format)?
-                } else {
-                    Self::ensure_scratch(ctx, &mut self.scratch_b, out_w, out_h, dst_format)?
-                };
+                let slot = self
+                    .scratches
+                    .get_mut(idx)
+                    .ok_or(E::RecorderStateViolation("scratch_slot_oob"))?;
+                let (out_img, out_view) =
+                    Self::ensure_scratch(ctx, slot, out_w, out_h, dst_format)?;
                 transition_image(
                     dev,
                     cmd,
@@ -1021,11 +1042,10 @@ impl PresentPassExecutor {
     /// Destroys all cached Vulkan handles owned by this executor.
     pub fn destroy(mut self, ctx: &VkHeadlessContext) {
         if let Ok((_, dev)) = dev_handles(ctx) {
-            if let Some(s) = self.scratch_a.take() {
-                s.destroy(dev);
-            }
-            if let Some(s) = self.scratch_b.take() {
-                s.destroy(dev);
+            for slot in &mut self.scratches {
+                if let Some(s) = slot.take() {
+                    s.destroy(dev);
+                }
             }
             for (_, pipe) in self.pipelines.drain() {
                 // SAFETY: Caller ensures GPU work referencing `pipe` has completed.
@@ -1061,7 +1081,8 @@ mod tests {
 
     use super::{
         PresentPassRecipe, background_clear_rgba_f32, build_push_constants,
-        intermediate_step_extent, recipe_for_step, validate_chain_extents,
+        intermediate_step_extent, recipe_for_step, scratch_matches, validate_chain_extents,
+        validate_present_bounds,
     };
     use crate::VkBackendError;
     use crate::shaders::PresentShaderKind;
@@ -1192,7 +1213,13 @@ mod tests {
         assert!(validate_chain_extents(&chain, 0, 36, 160, 90).is_err());
         assert!(validate_chain_extents(&chain, 64, 0, 160, 90).is_err());
         assert!(validate_chain_extents(&chain, 64, 36, 0, 90).is_err());
-        assert!(validate_chain_extents(&chain, 64, 36, 160, 0).is_err());
+        assert_eq!(
+            validate_chain_extents(&chain, 64, 36, 160, 0),
+            Err(VkBackendError::InvalidSwapchainExtent {
+                width: 160,
+                height: 0,
+            })
+        );
         assert_eq!(
             validate_chain_extents(&chain, 64, 36, 100, 90),
             Err(VkBackendError::RecorderStateViolation(
@@ -1225,6 +1252,123 @@ mod tests {
             ),
             (120, 90)
         );
+    }
+
+    #[test]
+    fn present_bounds_and_scratch_matching_boundaries() {
+        let valid_rect = PresentRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 90,
+        };
+        assert_eq!(
+            validate_present_bounds(0, valid_rect, 64, 36, 160, 90),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_chain_len"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(4, valid_rect, 64, 36, 160, 90),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_chain_len"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                1,
+                PresentRect {
+                    x: -1,
+                    y: 0,
+                    width: 10,
+                    height: 10
+                },
+                64,
+                36,
+                160,
+                90
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_target_rect"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                1,
+                PresentRect {
+                    x: 0,
+                    y: -1,
+                    width: 10,
+                    height: 10
+                },
+                64,
+                36,
+                160,
+                90
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_target_rect"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                1,
+                PresentRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 10
+                },
+                64,
+                36,
+                160,
+                90
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_target_rect"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                1,
+                PresentRect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 0
+                },
+                64,
+                36,
+                160,
+                90
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_present_target_rect"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                1,
+                PresentRect {
+                    x: 10,
+                    y: 5,
+                    width: 10,
+                    height: 10
+                },
+                64,
+                36,
+                160,
+                90
+            ),
+            Ok(())
+        );
+
+        let rgba = ash::vk::Format::R8G8B8A8_UNORM;
+        let bgra = ash::vk::Format::B8G8R8A8_UNORM;
+        assert!(scratch_matches(64, 36, rgba, 64, 36, rgba));
+        assert!(!scratch_matches(64, 36, rgba, 32, 36, rgba));
+        assert!(!scratch_matches(64, 36, rgba, 64, 18, rgba));
+        assert!(!scratch_matches(64, 36, rgba, 64, 36, bgra));
     }
 
     fn build_high_contrast_test_image(w: u32, h: u32) -> Vec<u8> {

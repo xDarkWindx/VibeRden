@@ -1,0 +1,1229 @@
+//! Declarative Vulkan 1.3 present filter & post-AA pass chain executor (`unsafe-island`,
+//! `docs/architecture.md` §8.4).
+//!
+//! Executes any [`viberden_session::PresentPassChain`] planned by
+//! [`viberden_session::plan_present_chain`] (`Nearest`, `Bilinear`, `Bicubic`, `Lanczos`,
+//! `ScaleForce`, `FSR 1.0` EASU+RCAS with push-constant sharpness, `FXAA`, `SMAA`, and
+//! `AspectRatioMode` letterbox/pillarbox with `background_rgba` clear) without dynamic dispatch.
+//!
+//! Every `unsafe` block holds at most one Vulkan operation with an explicit `// SAFETY:` invariant.
+
+use std::collections::HashMap;
+use std::ops::BitOr;
+
+use ash::vk;
+use viberden_gpu_core::PresentFilterMode;
+use viberden_session::{
+    DisplayConfig, Extent2D, MAX_FSR_SHARPNESS_PERCENT, PresentAaMode, PresentPassChain,
+    PresentPassStep, PresentRect, plan_present_chain,
+};
+
+use crate::VkBackendError as E;
+use crate::context::VkHeadlessContext;
+use crate::context_probe::vk_err;
+use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
+use crate::shaders::{PRESENT_FULLSCREEN_VERT_SPV, PresentShaderKind, validate_spirv_words};
+
+type Res<T> = Result<T, E>;
+
+const MAX_CHAIN_STEPS: usize = 3;
+const PUSH_CONSTANT_BYTES: u32 = 16;
+
+const COLOR_SUBRESOURCE_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Declarative GPU execution recipe for a single [`PresentPassStep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentPassRecipe {
+    /// Pre-assembled SPIR-V 1.3 fragment shader kind.
+    pub shader: PresentShaderKind,
+    /// `true` to bind the linear clamp-to-edge sampler, `false` for nearest.
+    pub linear_sampler: bool,
+    /// Sharpness strength percentage (`0..=100`, non-zero only for `Sharpen`).
+    pub sharpness_percent: u8,
+}
+
+/// Maps a single [`PresentPassStep`] to its static [`PresentPassRecipe`] (zero dynamic dispatch).
+pub fn recipe_for_step(step: PresentPassStep) -> Res<PresentPassRecipe> {
+    match step {
+        PresentPassStep::PostAa(PresentAaMode::Fxaa) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Fxaa,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::PostAa(PresentAaMode::Smaa) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Smaa,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::PostAa(PresentAaMode::None) => {
+            Err(E::UnsupportedPacket("present_aa_none_step"))
+        }
+        PresentPassStep::ScaleFilter(PresentFilterMode::Nearest) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Copy,
+            linear_sampler: false,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::ScaleFilter(PresentFilterMode::Bilinear) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Copy,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::ScaleFilter(PresentFilterMode::Bicubic) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Bicubic,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::ScaleFilter(PresentFilterMode::Lanczos) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Lanczos,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::ScaleFilter(PresentFilterMode::ScaleForce) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::ScaleForce,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::ScaleFilter(PresentFilterMode::Fsr1) => Ok(PresentPassRecipe {
+            shader: PresentShaderKind::Fsr1Easu,
+            linear_sampler: true,
+            sharpness_percent: 0,
+        }),
+        PresentPassStep::Sharpen { sharpness_percent } => {
+            if sharpness_percent > MAX_FSR_SHARPNESS_PERCENT {
+                return Err(E::RecorderStateViolation("sharpness_percent_oob"));
+            }
+            Ok(PresentPassRecipe {
+                shader: PresentShaderKind::Fsr1Rcas,
+                linear_sampler: false,
+                sharpness_percent,
+            })
+        }
+    }
+}
+
+/// Encodes the 16-byte fragment push constant payload (`vec4(sharpness, inv_w, inv_h, 0.0)`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "present surface dimensions (<= 16384) fit losslessly in IEEE-754 f32 mantissa"
+)]
+pub fn build_push_constants(recipe: PresentPassRecipe, src_w: u32, src_h: u32) -> [u8; 16] {
+    let sharpness = f32::from(recipe.sharpness_percent) / f32::from(MAX_FSR_SHARPNESS_PERCENT);
+    let inv_w = if src_w > 0 {
+        1.0_f32 / (src_w as f32)
+    } else {
+        0.0
+    };
+    let inv_h = if src_h > 0 {
+        1.0_f32 / (src_h as f32)
+    } else {
+        0.0
+    };
+    let mut out = [0_u8; 16];
+    out[0..4].copy_from_slice(&sharpness.to_le_bytes());
+    out[4..8].copy_from_slice(&inv_w.to_le_bytes());
+    out[8..12].copy_from_slice(&inv_h.to_le_bytes());
+    out
+}
+
+/// Converts an `[R, G, B, A]` `u8` clear color into normalized Vulkan `f32` clear values.
+#[must_use]
+pub fn background_clear_rgba_f32(rgba: [u8; 4]) -> [f32; 4] {
+    [
+        f32::from(rgba[0]) / 255.0_f32,
+        f32::from(rgba[1]) / 255.0_f32,
+        f32::from(rgba[2]) / 255.0_f32,
+        f32::from(rgba[3]) / 255.0_f32,
+    ]
+}
+
+/// Validates present chain multiplicity, source/destination extents, and `target_rect` bounds.
+pub fn validate_chain_extents(
+    chain: &PresentPassChain,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Res<()> {
+    if chain.is_empty() || chain.len() > MAX_CHAIN_STEPS {
+        return Err(E::RecorderStateViolation("invalid_present_chain_len"));
+    }
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(E::InvalidSwapchainExtent {
+            width: dst_w,
+            height: dst_h,
+        });
+    }
+    let rect = chain.target_rect();
+    if rect.x < 0 || rect.y < 0 || rect.width == 0 || rect.height == 0 {
+        return Err(E::RecorderStateViolation("invalid_present_target_rect"));
+    }
+    let rx = u32::try_from(rect.x)
+        .map_err(|_| E::RecorderStateViolation("invalid_present_target_rect"))?;
+    let ry = u32::try_from(rect.y)
+        .map_err(|_| E::RecorderStateViolation("invalid_present_target_rect"))?;
+    let end_x = rx
+        .checked_add(rect.width)
+        .ok_or(E::RecorderStateViolation("invalid_present_target_rect"))?;
+    let end_y = ry
+        .checked_add(rect.height)
+        .ok_or(E::RecorderStateViolation("invalid_present_target_rect"))?;
+    if end_x > dst_w || end_y > dst_h {
+        return Err(E::RecorderStateViolation("present_target_rect_oob"));
+    }
+    Ok(())
+}
+
+/// Computes the intermediate output extent for non-final pass `step` (`PostAa` stays at `src`
+/// resolution; `ScaleFilter` renders at `target_rect` resolution before `Sharpen`).
+#[must_use]
+pub const fn intermediate_step_extent(
+    step: PresentPassStep,
+    src_w: u32,
+    src_h: u32,
+    target_rect: PresentRect,
+) -> (u32, u32) {
+    match step {
+        PresentPassStep::PostAa(_) => (src_w, src_h),
+        PresentPassStep::ScaleFilter(_) | PresentPassStep::Sharpen { .. } => {
+            (target_rect.width, target_rect.height)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScratchImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+}
+
+impl ScratchImage {
+    fn create(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        extra_usage: vk::ImageUsageFlags,
+    ) -> Res<Self> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::SAMPLED)
+            .bitor(extra_usage);
+        let (image, memory) = create_2d_image_and_mem(ctx, width, height, format, usage)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(COLOR_SUBRESOURCE_RANGE);
+        // SAFETY: `image` is live and bound to `memory` on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: `image` is unreferenced after view creation failure.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `memory` is unreferenced after `image` destruction.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            width,
+            height,
+            format,
+        })
+    }
+
+    fn destroy(self, dev: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+        unsafe { dev.destroy_image_view(self.view, None) };
+        // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+        unsafe { dev.destroy_image(self.image, None) };
+        // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+        unsafe { dev.free_memory(self.memory, None) };
+    }
+}
+
+fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModule> {
+    validate_spirv_words(words)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `dev` is live and `words` is a validated SPIR-V 1.3 word slice.
+    unsafe { dev.create_shader_module(&info, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))
+}
+
+fn create_sampler(dev: &ash::Device, filter: vk::Filter) -> Res<vk::Sampler> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(filter)
+        .min_filter(filter)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+    // SAFETY: `dev` is live and `info` has valid Vulkan 1.3 sampler parameters.
+    unsafe { dev.create_sampler(&info, None) }.map_err(|e| vk_err("vkCreateSampler", e))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-image Vulkan layout transition barrier helper"
+)]
+fn transition_image(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags,
+    src_access: vk::AccessFlags,
+    dst_stage: vk::PipelineStageFlags,
+    dst_access: vk::AccessFlags,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(COLOR_SUBRESOURCE_RANGE)
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access);
+    // SAFETY: `cmd` is recording on `dev` and `image` is live outside any dynamic render pass.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
+/// Cached Vulkan 1.3 fullscreen-pass executor for [`PresentPassChain`] presentation chains.
+///
+/// Pipelines are compiled lazily and cached by `(PresentShaderKind, VkFormat)`. Intermediate
+/// ping-pong scratch targets are allocated on demand when `chain.len() > 1`.
+#[derive(Debug)]
+pub struct PresentPassExecutor {
+    vert_module: vk::ShaderModule,
+    frag_modules: HashMap<PresentShaderKind, vk::ShaderModule>,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    linear_sampler: vk::Sampler,
+    nearest_sampler: vk::Sampler,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_sets: Vec<vk::DescriptorSet>,
+    pipelines: HashMap<(PresentShaderKind, vk::Format), vk::Pipeline>,
+    scratch_a: Option<ScratchImage>,
+    scratch_b: Option<ScratchImage>,
+}
+
+impl PresentPassExecutor {
+    /// Creates a new [`PresentPassExecutor`] with shared descriptor layout, samplers, and shader modules.
+    pub fn new(ctx: &VkHeadlessContext) -> Res<Self> {
+        let (_, dev) = dev_handles(ctx)?;
+        let vert_module = create_shader_module(dev, PRESENT_FULLSCREEN_VERT_SPV)?;
+        let mut frag_modules = HashMap::with_capacity(PresentShaderKind::ALL.len());
+        for &kind in PresentShaderKind::ALL {
+            match create_shader_module(dev, kind.fragment_spv()) {
+                Ok(m) => {
+                    frag_modules.insert(kind, m);
+                }
+                Err(e) => {
+                    for (_, m) in frag_modules {
+                        // SAFETY: Cleanup of freshly created shader module after failure.
+                        unsafe { dev.destroy_shader_module(m, None) };
+                    }
+                    // SAFETY: Cleanup of freshly created vertex shader module after failure.
+                    unsafe { dev.destroy_shader_module(vert_module, None) };
+                    return Err(e);
+                }
+            }
+        }
+
+        let binding = vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+        let dsl_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(std::slice::from_ref(&binding));
+        // SAFETY: `dev` is live and `dsl_info` describes Set 0 Binding 0 combined image sampler.
+        let descriptor_set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
+
+        let push_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(PUSH_CONSTANT_BYTES);
+        let pl_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&descriptor_set_layout))
+            .push_constant_ranges(std::slice::from_ref(&push_range));
+        // SAFETY: `dev` and `descriptor_set_layout` are live.
+        let pipeline_layout = unsafe { dev.create_pipeline_layout(&pl_info, None) }
+            .map_err(|e| vk_err("vkCreatePipelineLayout", e))?;
+
+        let linear_sampler = create_sampler(dev, vk::Filter::LINEAR)?;
+        let nearest_sampler = create_sampler(dev, vk::Filter::NEAREST)?;
+
+        let pool_size = vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(u32::try_from(MAX_CHAIN_STEPS).unwrap_or(3));
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(u32::try_from(MAX_CHAIN_STEPS).unwrap_or(3))
+            .pool_sizes(std::slice::from_ref(&pool_size));
+        // SAFETY: `dev` is live; creates pool for up to `MAX_CHAIN_STEPS` present sets.
+        let descriptor_pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
+
+        let layouts = [descriptor_set_layout; MAX_CHAIN_STEPS];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&layouts);
+        // SAFETY: `dev` and `descriptor_pool` are live with capacity `MAX_CHAIN_STEPS`.
+        let descriptor_sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
+            .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
+
+        Ok(Self {
+            vert_module,
+            frag_modules,
+            descriptor_set_layout,
+            pipeline_layout,
+            linear_sampler,
+            nearest_sampler,
+            descriptor_pool,
+            descriptor_sets,
+            pipelines: HashMap::new(),
+            scratch_a: None,
+            scratch_b: None,
+        })
+    }
+
+    /// Number of currently cached `(PresentShaderKind, VkFormat)` graphics pipelines.
+    #[must_use]
+    pub fn cached_pipeline_count(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    fn ensure_pipeline(
+        &mut self,
+        dev: &ash::Device,
+        shader: PresentShaderKind,
+        format: vk::Format,
+    ) -> Res<vk::Pipeline> {
+        if let Some(&pipe) = self.pipelines.get(&(shader, format)) {
+            return Ok(pipe);
+        }
+        let &frag_module = self
+            .frag_modules
+            .get(&shader)
+            .ok_or(E::UnsupportedPacket("missing_present_fragment_shader"))?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_module)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(c"main"),
+        ];
+        let vert_in = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let att = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let cb = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(std::slice::from_ref(&att));
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(std::slice::from_ref(&format));
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vert_in)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rast)
+            .multisample_state(&ms)
+            .color_blend_state(&cb)
+            .dynamic_state(&ds)
+            .layout(self.pipeline_layout)
+            .push_next(&mut rendering);
+        // SAFETY: `dev`, shader modules, and `pipeline_layout` are live with dynamic rendering enabled.
+        let created =
+            unsafe { dev.create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None) }
+                .map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
+        let pipe = created.first().copied().ok_or(E::VulkanApi {
+            op: "vkCreateGraphicsPipelines",
+            code: vk::Result::ERROR_UNKNOWN.as_raw(),
+        })?;
+        self.pipelines.insert((shader, format), pipe);
+        Ok(pipe)
+    }
+
+    fn ensure_scratch(
+        ctx: &VkHeadlessContext,
+        slot: &mut Option<ScratchImage>,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Res<(vk::Image, vk::ImageView)> {
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|s| s.width == width && s.height == height && s.format == format);
+        if !reuse {
+            let (_, dev) = dev_handles(ctx)?;
+            if let Some(old) = slot.take() {
+                old.destroy(dev);
+            }
+            *slot = Some(ScratchImage::create(
+                ctx,
+                width,
+                height,
+                format,
+                vk::ImageUsageFlags::empty(),
+            )?);
+        }
+        let s = slot
+            .as_ref()
+            .ok_or(E::RecorderStateViolation("scratch_image_missing"))?;
+        Ok((s.image, s.view))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        reason = "internal single-pass fullscreen draw helper binding descriptor, dynamic rendering, and push constants"
+    )]
+    fn record_single_pass(
+        &self,
+        dev: &ash::Device,
+        cmd: vk::CommandBuffer,
+        set_idx: usize,
+        pipeline: vk::Pipeline,
+        recipe: PresentPassRecipe,
+        src_view: vk::ImageView,
+        src_w: u32,
+        src_h: u32,
+        dst_view: vk::ImageView,
+        dst_w: u32,
+        dst_h: u32,
+        target_rect: PresentRect,
+        clear_rgba: [f32; 4],
+    ) -> Res<()> {
+        let ds = self
+            .descriptor_sets
+            .get(set_idx)
+            .copied()
+            .ok_or(E::RecorderStateViolation("present_descriptor_set_oob"))?;
+        let sampler = if recipe.linear_sampler {
+            self.linear_sampler
+        } else {
+            self.nearest_sampler
+        };
+        let img_info = vk::DescriptorImageInfo::default()
+            .sampler(sampler)
+            .image_view(src_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(ds)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(std::slice::from_ref(&img_info));
+        // SAFETY: `dev`, `ds`, `sampler`, and `src_view` are live and not in use by the GPU.
+        unsafe { dev.update_descriptor_sets(&[write], &[]) };
+
+        let color_att = vk::RenderingAttachmentInfo::default()
+            .image_view(dst_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: clear_rgba,
+                },
+            });
+        let render_area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: dst_w,
+                height: dst_h,
+            },
+        };
+        let ri = vk::RenderingInfo::default()
+            .render_area(render_area)
+            .layer_count(1)
+            .color_attachments(std::slice::from_ref(&color_att));
+        // SAFETY: `cmd` is recording on `dev` and `dst_view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+        unsafe { dev.cmd_begin_rendering(cmd, &ri) };
+
+        let vp = vk::Viewport {
+            x: target_rect.x as f32,
+            y: target_rect.y as f32,
+            width: target_rect.width as f32,
+            height: target_rect.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let sc = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: target_rect.x,
+                y: target_rect.y,
+            },
+            extent: vk::Extent2D {
+                width: target_rect.width,
+                height: target_rect.height,
+            },
+        };
+        // SAFETY: `cmd` is inside dynamic rendering with dynamic viewport state.
+        unsafe { dev.cmd_set_viewport(cmd, 0, &[vp]) };
+        // SAFETY: `cmd` is inside dynamic rendering with dynamic scissor state.
+        unsafe { dev.cmd_set_scissor(cmd, 0, &[sc]) };
+        // SAFETY: `pipeline` was created on `dev` matching `dst_view`'s format.
+        unsafe { dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline) };
+        // SAFETY: `ds` matches `self.pipeline_layout` Set 0.
+        unsafe {
+            dev.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[ds],
+                &[],
+            );
+        }
+        let pc_bytes = build_push_constants(recipe, src_w, src_h);
+        // SAFETY: `pc_bytes` is 16 bytes matching the `FRAGMENT` push constant range.
+        unsafe {
+            dev.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &pc_bytes,
+            );
+        }
+        // SAFETY: Fullscreen triangle draw (`gl_VertexIndex` 0..3) requires no vertex buffers.
+        unsafe { dev.cmd_draw(cmd, 3, 1, 0, 0) };
+        // SAFETY: Matches the `cmd_begin_rendering` call above.
+        unsafe { dev.cmd_end_rendering(cmd) };
+        Ok(())
+    }
+
+    /// Records the full [`PresentPassChain`] into `cmd`.
+    ///
+    /// Expects `src_view`'s backing image to already be in `SHADER_READ_ONLY_OPTIMAL`. Transitions
+    /// `dst_image` from `UNDEFINED` -> `COLOR_ATTACHMENT_OPTIMAL` for the final pass and leaves it
+    /// in `COLOR_ATTACHMENT_OPTIMAL` for the caller's final transfer/present barrier.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Vulkan present chain recorder taking explicit source/destination handles and display config"
+    )]
+    pub(crate) fn record_chain(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        cmd: vk::CommandBuffer,
+        chain: &PresentPassChain,
+        src_view: vk::ImageView,
+        src_w: u32,
+        src_h: u32,
+        dst_image: vk::Image,
+        dst_view: vk::ImageView,
+        dst_w: u32,
+        dst_h: u32,
+        dst_format: vk::Format,
+        background_rgba: [u8; 4],
+    ) -> Res<()> {
+        validate_chain_extents(chain, src_w, src_h, dst_w, dst_h)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let steps: Vec<PresentPassStep> = chain.iter().collect();
+        let mut recipes = Vec::with_capacity(steps.len());
+        let mut pipes = Vec::with_capacity(steps.len());
+        for &step in &steps {
+            let recipe = recipe_for_step(step)?;
+            let pipe = self.ensure_pipeline(dev, recipe.shader, dst_format)?;
+            recipes.push(recipe);
+            pipes.push(pipe);
+        }
+
+        let mut cur_view = src_view;
+        let mut cur_w = src_w;
+        let mut cur_h = src_h;
+        let last_idx = steps.len().saturating_sub(1);
+
+        for (idx, ((&step, &recipe), &pipe)) in steps
+            .iter()
+            .zip(recipes.iter())
+            .zip(pipes.iter())
+            .enumerate()
+        {
+            let is_last = idx == last_idx;
+            if is_last {
+                transition_image(
+                    dev,
+                    cmd,
+                    dst_image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                );
+                self.record_single_pass(
+                    dev,
+                    cmd,
+                    idx,
+                    pipe,
+                    recipe,
+                    cur_view,
+                    cur_w,
+                    cur_h,
+                    dst_view,
+                    dst_w,
+                    dst_h,
+                    chain.target_rect(),
+                    background_clear_rgba_f32(background_rgba),
+                )?;
+            } else {
+                let (out_w, out_h) =
+                    intermediate_step_extent(step, src_w, src_h, chain.target_rect());
+                let (out_img, out_view) = if idx == 0 {
+                    Self::ensure_scratch(ctx, &mut self.scratch_a, out_w, out_h, dst_format)?
+                } else {
+                    Self::ensure_scratch(ctx, &mut self.scratch_b, out_w, out_h, dst_format)?
+                };
+                transition_image(
+                    dev,
+                    cmd,
+                    out_img,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                );
+                let full_rect = PresentRect {
+                    x: 0,
+                    y: 0,
+                    width: out_w,
+                    height: out_h,
+                };
+                self.record_single_pass(
+                    dev,
+                    cmd,
+                    idx,
+                    pipe,
+                    recipe,
+                    cur_view,
+                    cur_w,
+                    cur_h,
+                    out_view,
+                    out_w,
+                    out_h,
+                    full_rect,
+                    [0.0, 0.0, 0.0, 1.0],
+                )?;
+                transition_image(
+                    dev,
+                    cmd,
+                    out_img,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::SHADER_READ,
+                );
+                cur_view = out_view;
+                cur_w = out_w;
+                cur_h = out_h;
+            }
+        }
+        Ok(())
+    }
+
+    /// Uploads `src_rgba` (`src_w * src_h * 4` bytes), executes the planned [`DisplayConfig`]
+    /// present pass chain on the GPU, and reads back the resulting `dst_w * dst_h * 4` RGBA8 image.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "high-level headless GPU present-chain runner taking source pixels, dimensions, and display config"
+    )]
+    pub fn execute_rgba8(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        config: &DisplayConfig,
+    ) -> Res<Vec<u8>> {
+        let chain = plan_present_chain(
+            Extent2D {
+                width: src_w,
+                height: src_h,
+            },
+            Extent2D {
+                width: dst_w,
+                height: dst_h,
+            },
+            config,
+        )
+        .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
+        let src_bytes = usize::try_from(
+            u64::from(src_w)
+                .saturating_mul(u64::from(src_h))
+                .saturating_mul(4),
+        )
+        .map_err(|_| E::ReadbackError(String::from("src_size_overflow")))?;
+        if src_rgba.len() != src_bytes {
+            return Err(E::ReadbackError(String::from("src_rgba_len_mismatch")));
+        }
+        let dst_bytes_u64 = u64::from(dst_w)
+            .saturating_mul(u64::from(dst_h))
+            .saturating_mul(4);
+        let dst_bytes = usize::try_from(dst_bytes_u64)
+            .map_err(|_| E::ReadbackError(String::from("dst_size_overflow")))?;
+
+        let host_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let upload_buf = VkBufferEntry::create(
+            ctx,
+            u64::try_from(src_bytes).unwrap_or(0),
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            host_flags,
+            false,
+        )?;
+        upload_buf.write_host(ctx, src_rgba)?;
+        let readback_buf = VkBufferEntry::create(
+            ctx,
+            dst_bytes_u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            host_flags,
+            false,
+        )?;
+        let src_img = ScratchImage::create(
+            ctx,
+            src_w,
+            src_h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let dst_img = ScratchImage::create(
+            ctx,
+            dst_w,
+            dst_h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+
+        let run_res = self.submit_and_readback(
+            ctx,
+            &chain,
+            &upload_buf,
+            &src_img,
+            &dst_img,
+            &readback_buf,
+            dst_bytes,
+            config.background_rgba,
+        );
+
+        let (_, dev) = dev_handles(ctx)?;
+        src_img.destroy(dev);
+        dst_img.destroy(dev);
+        upload_buf.destroy(ctx);
+        readback_buf.destroy(ctx);
+        run_res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "command buffer record, submit, fence wait, and readback helper"
+    )]
+    fn submit_and_readback(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        chain: &PresentPassChain,
+        upload_buf: &VkBufferEntry,
+        src_img: &ScratchImage,
+        dst_img: &ScratchImage,
+        readback_buf: &VkBufferEntry,
+        dst_bytes: usize,
+        background_rgba: [u8; 4],
+    ) -> Res<Vec<u8>> {
+        let (h, dev) = dev_handles(ctx)?;
+        let cmd_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(h.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `dev` and `h.command_pool` are live.
+        let cmds = unsafe { dev.allocate_command_buffers(&cmd_info) }
+            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
+        let cmd = cmds.first().copied().ok_or(E::VulkanApi {
+            op: "vkAllocateCommandBuffers",
+            code: vk::Result::ERROR_UNKNOWN.as_raw(),
+        })?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is freshly allocated on `dev`.
+        unsafe { dev.begin_command_buffer(cmd, &begin) }
+            .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+
+        transition_image(
+            dev,
+            cmd,
+            src_img.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
+        let copy_to_src = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: src_img.width,
+                height: src_img.height,
+                depth: 1,
+            });
+        // SAFETY: `upload_buf` holds `src_img` bytes and `src_img` is in `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            dev.cmd_copy_buffer_to_image(
+                cmd,
+                upload_buf.buffer,
+                src_img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[copy_to_src],
+            );
+        }
+        transition_image(
+            dev,
+            cmd,
+            src_img.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        );
+
+        self.record_chain(
+            ctx,
+            cmd,
+            chain,
+            src_img.view,
+            src_img.width,
+            src_img.height,
+            dst_img.image,
+            dst_img.view,
+            dst_img.width,
+            dst_img.height,
+            dst_img.format,
+            background_rgba,
+        )?;
+
+        transition_image(
+            dev,
+            cmd,
+            dst_img.image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        let copy_from_dst = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: dst_img.width,
+                height: dst_img.height,
+                depth: 1,
+            });
+        // SAFETY: `dst_img` is in `TRANSFER_SRC_OPTIMAL` and `readback_buf` has `dst_bytes` capacity.
+        unsafe {
+            dev.cmd_copy_image_to_buffer(
+                cmd,
+                dst_img.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback_buf.buffer,
+                &[copy_from_dst],
+            );
+        }
+        // SAFETY: `cmd` is recording on `dev`.
+        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+
+        // SAFETY: `dev` is live; creates unsignaled fence for bounded completion wait.
+        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| vk_err("vkCreateFence", e))?;
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        // SAFETY: `h.queue` and `cmd` are live; `fence` is unsignaled and owned by this call.
+        let sub_res = unsafe { dev.queue_submit(h.queue, &[submit], fence) }
+            .map_err(|e| vk_err("vkQueueSubmit", e));
+        if let Err(e) = sub_res {
+            // SAFETY: Submission failed; `fence` is idle.
+            unsafe { dev.destroy_fence(fence, None) };
+            // SAFETY: Submission failed; `cmds` are not in flight.
+            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+            return Err(e);
+        }
+        // SAFETY: `fence` was submitted above and belongs to `dev`.
+        let wait_res = unsafe { dev.wait_for_fences(&[fence], true, 5_000_000_000) }
+            .map_err(|e| vk_err("vkWaitForFences", e));
+        // SAFETY: Fence wait finished; destroy local fence.
+        unsafe { dev.destroy_fence(fence, None) };
+        // SAFETY: GPU execution finished; free one-time command buffer.
+        unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+        wait_res?;
+
+        readback_buf.read_host(ctx, dst_bytes)
+    }
+
+    /// Destroys all cached Vulkan handles owned by this executor.
+    pub fn destroy(mut self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            if let Some(s) = self.scratch_a.take() {
+                s.destroy(dev);
+            }
+            if let Some(s) = self.scratch_b.take() {
+                s.destroy(dev);
+            }
+            for (_, pipe) in self.pipelines.drain() {
+                // SAFETY: Caller ensures GPU work referencing `pipe` has completed.
+                unsafe { dev.destroy_pipeline(pipe, None) };
+            }
+            // SAFETY: All pipelines are destroyed and no GPU work references `descriptor_pool`.
+            unsafe { dev.destroy_descriptor_pool(self.descriptor_pool, None) };
+            // SAFETY: No descriptor sets reference `linear_sampler`.
+            unsafe { dev.destroy_sampler(self.linear_sampler, None) };
+            // SAFETY: No descriptor sets reference `nearest_sampler`.
+            unsafe { dev.destroy_sampler(self.nearest_sampler, None) };
+            // SAFETY: All pipelines referencing `pipeline_layout` are destroyed.
+            unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+            // SAFETY: `pipeline_layout` is destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
+            for (_, m) in self.frag_modules.drain() {
+                // SAFETY: All pipelines referencing `m` are destroyed.
+                unsafe { dev.destroy_shader_module(m, None) };
+            }
+            // SAFETY: All pipelines referencing `vert_module` are destroyed.
+            unsafe { dev.destroy_shader_module(self.vert_module, None) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_gpu_core::PresentFilterMode;
+    use viberden_session::{
+        AspectRatioMode, DisplayConfig, Extent2D, PresentAaMode, PresentPassStep, PresentRect,
+        plan_present_chain,
+    };
+
+    use super::{
+        PresentPassRecipe, background_clear_rgba_f32, build_push_constants,
+        intermediate_step_extent, recipe_for_step, validate_chain_extents,
+    };
+    use crate::VkBackendError;
+    use crate::shaders::PresentShaderKind;
+
+    #[test]
+    fn recipe_for_step_covers_all_filters_aa_and_sharpen_bounds() {
+        assert_eq!(
+            recipe_for_step(PresentPassStep::PostAa(PresentAaMode::Fxaa)),
+            Ok(PresentPassRecipe {
+                shader: PresentShaderKind::Fxaa,
+                linear_sampler: true,
+                sharpness_percent: 0,
+            })
+        );
+        assert_eq!(
+            recipe_for_step(PresentPassStep::PostAa(PresentAaMode::Smaa)),
+            Ok(PresentPassRecipe {
+                shader: PresentShaderKind::Smaa,
+                linear_sampler: true,
+                sharpness_percent: 0,
+            })
+        );
+        assert_eq!(
+            recipe_for_step(PresentPassStep::PostAa(PresentAaMode::None)),
+            Err(VkBackendError::UnsupportedPacket("present_aa_none_step"))
+        );
+
+        let expected_filters = [
+            (PresentFilterMode::Nearest, PresentShaderKind::Copy, false),
+            (PresentFilterMode::Bilinear, PresentShaderKind::Copy, true),
+            (PresentFilterMode::Bicubic, PresentShaderKind::Bicubic, true),
+            (PresentFilterMode::Lanczos, PresentShaderKind::Lanczos, true),
+            (
+                PresentFilterMode::ScaleForce,
+                PresentShaderKind::ScaleForce,
+                true,
+            ),
+            (PresentFilterMode::Fsr1, PresentShaderKind::Fsr1Easu, true),
+        ];
+        for (mode, shader, linear_sampler) in expected_filters {
+            assert_eq!(
+                recipe_for_step(PresentPassStep::ScaleFilter(mode)),
+                Ok(PresentPassRecipe {
+                    shader,
+                    linear_sampler,
+                    sharpness_percent: 0,
+                })
+            );
+        }
+
+        assert_eq!(
+            recipe_for_step(PresentPassStep::Sharpen {
+                sharpness_percent: 88
+            }),
+            Ok(PresentPassRecipe {
+                shader: PresentShaderKind::Fsr1Rcas,
+                linear_sampler: false,
+                sharpness_percent: 88,
+            })
+        );
+        assert_eq!(
+            recipe_for_step(PresentPassStep::Sharpen {
+                sharpness_percent: 100
+            }),
+            Ok(PresentPassRecipe {
+                shader: PresentShaderKind::Fsr1Rcas,
+                linear_sampler: false,
+                sharpness_percent: 100,
+            })
+        );
+        assert_eq!(
+            recipe_for_step(PresentPassStep::Sharpen {
+                sharpness_percent: 101
+            }),
+            Err(VkBackendError::RecorderStateViolation(
+                "sharpness_percent_oob"
+            ))
+        );
+    }
+
+    #[test]
+    fn push_constants_clear_color_and_chain_extent_validation() {
+        let r = recipe_for_step(PresentPassStep::Sharpen {
+            sharpness_percent: 50,
+        })
+        .unwrap();
+        let pc = build_push_constants(r, 4, 8);
+        assert_eq!(f32::from_le_bytes(pc[0..4].try_into().unwrap()), 0.5_f32);
+        assert_eq!(f32::from_le_bytes(pc[4..8].try_into().unwrap()), 0.25_f32);
+        assert_eq!(f32::from_le_bytes(pc[8..12].try_into().unwrap()), 0.125_f32);
+        assert_eq!(f32::from_le_bytes(pc[12..16].try_into().unwrap()), 0.0_f32);
+
+        let pc_zero = build_push_constants(r, 0, 0);
+        assert_eq!(
+            f32::from_le_bytes(pc_zero[4..8].try_into().unwrap()),
+            0.0_f32
+        );
+        assert_eq!(
+            f32::from_le_bytes(pc_zero[8..12].try_into().unwrap()),
+            0.0_f32
+        );
+
+        let clear = background_clear_rgba_f32([0, 255, 51, 255]);
+        assert!((clear[0] - 0.0).abs() < 1e-6);
+        assert!((clear[1] - 1.0).abs() < 1e-6);
+        assert!((clear[2] - 0.2).abs() < 1e-6);
+        assert!((clear[3] - 1.0).abs() < 1e-6);
+
+        let cfg = DisplayConfig {
+            present_filter: PresentFilterMode::Fsr1,
+            present_aa: PresentAaMode::Fxaa,
+            aspect_ratio: AspectRatioMode::Force4x3,
+            ..DisplayConfig::default()
+        };
+        let chain = plan_present_chain(
+            Extent2D {
+                width: 64,
+                height: 36,
+            },
+            Extent2D {
+                width: 160,
+                height: 90,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(validate_chain_extents(&chain, 64, 36, 160, 90), Ok(()));
+        assert!(validate_chain_extents(&chain, 0, 36, 160, 90).is_err());
+        assert!(validate_chain_extents(&chain, 64, 0, 160, 90).is_err());
+        assert!(validate_chain_extents(&chain, 64, 36, 0, 90).is_err());
+        assert!(validate_chain_extents(&chain, 64, 36, 160, 0).is_err());
+        assert_eq!(
+            validate_chain_extents(&chain, 64, 36, 100, 90),
+            Err(VkBackendError::RecorderStateViolation(
+                "present_target_rect_oob"
+            ))
+        );
+        assert_eq!(
+            validate_chain_extents(&chain, 64, 36, 160, 80),
+            Err(VkBackendError::RecorderStateViolation(
+                "present_target_rect_oob"
+            ))
+        );
+
+        let rect = PresentRect {
+            x: 20,
+            y: 0,
+            width: 120,
+            height: 90,
+        };
+        assert_eq!(
+            intermediate_step_extent(PresentPassStep::PostAa(PresentAaMode::Fxaa), 64, 36, rect),
+            (64, 36)
+        );
+        assert_eq!(
+            intermediate_step_extent(
+                PresentPassStep::ScaleFilter(PresentFilterMode::Fsr1),
+                64,
+                36,
+                rect
+            ),
+            (120, 90)
+        );
+    }
+}

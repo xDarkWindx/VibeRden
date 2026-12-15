@@ -14,6 +14,7 @@ pub mod maxwell_3d;
 pub(crate) mod maxwell_3d_pool;
 pub mod maxwell_3d_sink;
 pub mod maxwell_3d_state;
+pub mod present_passes;
 pub mod recorder;
 pub(crate) mod resources;
 pub mod seams;
@@ -59,6 +60,10 @@ pub use maxwell_3d_state::{
     Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, MaxwellDepthFormat,
     PolygonMode, PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
 };
+pub use present_passes::{
+    PresentPassExecutor, PresentPassRecipe, background_clear_rgba_f32, build_push_constants,
+    intermediate_step_extent, recipe_for_step, validate_chain_extents,
+};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,
@@ -67,7 +72,12 @@ pub use seams::{
     VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
     validate_swapchain_format,
 };
-pub use shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words};
+pub use shaders::{
+    PRESENT_BICUBIC_FRAG_SPV, PRESENT_COPY_FRAG_SPV, PRESENT_FSR1_EASU_FRAG_SPV,
+    PRESENT_FSR1_RCAS_FRAG_SPV, PRESENT_FULLSCREEN_VERT_SPV, PRESENT_FXAA_FRAG_SPV,
+    PRESENT_LANCZOS_FRAG_SPV, PRESENT_SCALEFORCE_FRAG_SPV, PRESENT_SMAA_FRAG_SPV,
+    PresentShaderKind, QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words,
+};
 pub use swapchain::PresentModeSelection;
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).

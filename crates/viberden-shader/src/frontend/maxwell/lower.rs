@@ -951,6 +951,15 @@ impl LowerCtx<'_> {
                 self.lower_attr_op(opcode, raw, guard, off)
             }
             MaxwellOpcode::S2r => self.lower_s2r(raw, guard, off),
+            MaxwellOpcode::Vote => self.lower_vote(raw, guard, off),
+            MaxwellOpcode::VoteVtg => Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "VOTE (vtg) not supported",
+            }),
+            MaxwellOpcode::Shfl => {
+                self.lower_shfl(raw, guard);
+                Ok(())
+            }
             MaxwellOpcode::Texs => self.lower_texs(raw, guard, off),
             MaxwellOpcode::Tex => self.lower_tex(raw, false, guard, off),
             MaxwellOpcode::TexB => self.lower_tex(raw, true, guard, off),

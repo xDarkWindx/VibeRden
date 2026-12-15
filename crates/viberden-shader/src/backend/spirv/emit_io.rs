@@ -11,8 +11,8 @@ use crate::backend::spirv::ops::{
     OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_F,
     OP_DECORATE, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL,
     OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL,
-    OP_FORD_NOT_EQUAL, OP_IADD, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
-    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_FORD_NOT_EQUAL, OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH,
+    OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
     OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_KILL, OP_LABEL, OP_LOAD,
     OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE,
@@ -483,6 +483,47 @@ pub(super) fn emit_load_cbuf_dynamic(
     Ok(res_id)
 }
 
+pub(super) fn emit_extract_u32_partition(
+    b: &mut SpirvBuilder,
+    vec4_u32: u32,
+) -> Result<u32, ShaderError> {
+    if b.device_caps.subgroup_size <= 32 {
+        let out = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_u32, out, vec4_u32, 0],
+        );
+        return Ok(out);
+    }
+    let lane_var = b.declare_io_var(VarKey::InputSubgroupLocalInvocationId)?;
+    let raw_lane = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, raw_lane, lane_var]);
+    let c5 = b.const_u32(5);
+    let part = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, part, raw_lane, c5],
+    );
+    let mut acc = b.const_u32(0);
+    for lane in 0u32..4u32 {
+        let elem = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_EXTRACT,
+            &[b.ty_u32, elem, vec4_u32, lane],
+        );
+        let c_lane = b.const_u32(lane);
+        let eq = b.alloc_id();
+        push_op(&mut b.body, OP_IEQUAL, &[b.ty_bool, eq, part, c_lane]);
+        let next = b.alloc_id();
+        push_op(&mut b.body, OP_SELECT, &[b.ty_u32, next, eq, elem, acc]);
+        acc = next;
+    }
+    Ok(acc)
+}
+
 pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError> {
     let res_id = match sv {
         SysVal::VertexIndex | SysVal::InstanceIndex => {
@@ -507,6 +548,23 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
             let id = b.alloc_id();
             push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
             id
+        }
+        SysVal::SubgroupEqMask
+        | SysVal::SubgroupLtMask
+        | SysVal::SubgroupLeMask
+        | SysVal::SubgroupGtMask
+        | SysVal::SubgroupGeMask => {
+            let key = match sv {
+                SysVal::SubgroupEqMask => VarKey::InputSubgroupEqMask,
+                SysVal::SubgroupLtMask => VarKey::InputSubgroupLtMask,
+                SysVal::SubgroupLeMask => VarKey::InputSubgroupLeMask,
+                SysVal::SubgroupGtMask => VarKey::InputSubgroupGtMask,
+                _ => VarKey::InputSubgroupGeMask,
+            };
+            let var_id = b.declare_io_var(key)?;
+            let mask_vec = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_u32, mask_vec, var_id]);
+            emit_extract_u32_partition(b, mask_vec)?
         }
         SysVal::LocalInvocationId(comp) | SysVal::WorkgroupId(comp) => {
             if b.stage != ShaderStage::Compute {

@@ -16,6 +16,7 @@ mod lower_mem;
 mod lower_stage2;
 mod lower_surface;
 mod lower_tex;
+mod lower_warp;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};
 pub use decode::{

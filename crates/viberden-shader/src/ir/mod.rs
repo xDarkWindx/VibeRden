@@ -75,6 +75,16 @@ pub enum SysVal {
     InstanceIndex,
     /// Subgroup lane index (`S2R SR_LANEID` -> SPIR-V `BuiltIn SubgroupLocalInvocationId`).
     SubgroupLocalInvocationId,
+    /// Subgroup lane equal mask (`S2R SR_EQMASK` -> SPIR-V `BuiltIn SubgroupEqMask`).
+    SubgroupEqMask,
+    /// Subgroup lane less-than mask (`S2R SR_LTMASK` -> SPIR-V `BuiltIn SubgroupLtMask`).
+    SubgroupLtMask,
+    /// Subgroup lane less-than-or-equal mask (`S2R SR_LEMASK` -> SPIR-V `BuiltIn SubgroupLeMask`).
+    SubgroupLeMask,
+    /// Subgroup lane greater-than mask (`S2R SR_GTMASK` -> SPIR-V `BuiltIn SubgroupGtMask`).
+    SubgroupGtMask,
+    /// Subgroup lane greater-than-or-equal mask (`S2R SR_GEMASK` -> SPIR-V `BuiltIn SubgroupGeMask`).
+    SubgroupGeMask,
     /// Compute local invocation ID component (`S2R SR_TID_X/Y/Z` -> `BuiltIn LocalInvocationId`, `0..3`).
     LocalInvocationId(u8),
     /// Compute workgroup ID component (`S2R SR_CTAID_X/Y/Z` -> `BuiltIn WorkgroupId`, `0..3`).
@@ -112,6 +122,23 @@ pub enum AtomicOp {
 pub enum BarrierScope {
     Workgroup,
     Device,
+}
+
+/// Subgroup vote predicate reduction (`VOTE.ALL`/`ANY`/`EQ`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VoteOp {
+    All,
+    Any,
+    Eq,
+}
+
+/// Subgroup shuffle addressing mode (`SHFL.IDX`/`UP`/`DOWN`/`BFLY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShuffleMode {
+    Idx,
+    Up,
+    Down,
+    Bfly,
 }
 
 /// Storage image descriptor handle (`SULD`/`SUST`/`SUATOM`).
@@ -455,6 +482,21 @@ pub enum Inst {
     StoreLocal {
         local: LocalId,
         value: ValueId,
+    },
+    /// Subgroup predicate vote (`VOTE.ALL`/`ANY`/`EQ` -> `OpGroupNonUniformAll`/`Any`/`AllEqual`).
+    SubgroupVote {
+        op: VoteOp,
+        pred: ValueId,
+    },
+    /// Subgroup 32-lane predicate ballot (`VOTE` -> `OpGroupNonUniformBallot`, 32-bit lane mask).
+    SubgroupBallot {
+        pred: ValueId,
+    },
+    /// Subgroup value shuffle (`SHFL.IDX`/`UP`/`DOWN`/`BFLY` -> `OpGroupNonUniformShuffle*`).
+    SubgroupShuffle {
+        mode: ShuffleMode,
+        value: ValueId,
+        lane_or_delta: ValueId,
     },
     /// Fragment discard (`KIL` -> SPIR-V `OpKill`; block terminator).
     Discard,

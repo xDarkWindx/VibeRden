@@ -4633,3 +4633,60 @@ fn spirv_val_validates_w23b_storage_images_suld_sust_suatom() {
         assert!(translate_maxwell_to_spirv(&s, &cfg).is_err());
     }
 }
+
+#[test]
+fn spirv_val_validates_w24b_subgroups_vote_shfl_and_s2r_masks() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let enc_s2r = |dst: u64, sr: u64| (0xF0C8u64 << 48) | (sr << 20) | PRED_PT | dst;
+    let enc_vote = |dst: u64, pb: u64, pa: u64, neg: bool, op: u64| {
+        (0x50D8u64 << 48)
+            | (op << 48)
+            | (pb << 45)
+            | (u64::from(neg) << 42)
+            | (pa << 39)
+            | PRED_PT
+            | dst
+    };
+    let enc_shfl = |dst: u64, src: u64, mode: u64, pred: u64, idx: u64, mask: u64| {
+        (0xEF10u64 << 48)
+            | (pred << 48)
+            | (mode << 30)
+            | (1u64 << 29)
+            | ((mask & 0x1FFF) << 34)
+            | (1u64 << 28)
+            | ((idx & 0x1F) << 20)
+            | PRED_PT
+            | (src << 8)
+            | dst
+    };
+
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_s2r(0, 0),  // SR_LANEID
+            enc_s2r(1, 56), // SR_EQMASK
+            enc_s2r(2, 57), // SR_LTMASK
+            enc_s2r(3, 58), // SR_LEMASK
+            enc_s2r(4, 59), // SR_GTMASK
+            enc_s2r(5, 60), // SR_GEMASK
+            enc_vote(6, 0, 7, false, 0),
+            enc_vote(7, 1, 0, true, 1),
+            enc_vote(8, 2, 1, false, 2),
+            enc_shfl(0, 6, 0, 0, 2, 0x1F),
+            enc_shfl(1, 7, 1, 1, 1, 0x00),
+            enc_shfl(2, 8, 2, 2, 1, 0x1F),
+            enc_shfl(3, 5, 3, 3, 1, 0x1F),
+            enc_exit(),
+        ],
+    );
+
+    // Validate both Wave32 (NVIDIA) and Wave64 (AMD) codegen with real spirv-val.
+    let cfg32 = TranslateConfig::default();
+    let res32 = translate_maxwell_to_spirv(&stream, &cfg32).unwrap();
+    assert_spirv_val_ok("w24b_subgroups_wave32", &res32.spirv);
+
+    let mut cfg64 = TranslateConfig::default();
+    cfg64.device_caps.subgroup_size = 64;
+    let res64 = translate_maxwell_to_spirv(&stream, &cfg64).unwrap();
+    assert_spirv_val_ok("w24b_subgroups_wave64", &res64.spirv);
+}

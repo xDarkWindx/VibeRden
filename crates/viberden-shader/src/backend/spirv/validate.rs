@@ -84,6 +84,14 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
 const OP_ARRAY_LENGTH: u16 = 68;
 
 fn result_id_offset(opcode: u16) -> Option<usize> {
@@ -150,6 +158,14 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_ATOMIC_OR
         | OP_ATOMIC_XOR
         | OP_ARRAY_LENGTH
+        | OP_GROUP_NON_UNIFORM_ALL
+        | OP_GROUP_NON_UNIFORM_ANY
+        | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+        | OP_GROUP_NON_UNIFORM_BALLOT
+        | OP_GROUP_NON_UNIFORM_SHUFFLE
+        | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+        | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+        | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
         | OP_ATOMIC_FADD_EXT => Some(2),
         _ => None,
     }
@@ -357,6 +373,14 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                         | OP_BITFIELD_U_EXTRACT
                         | OP_BIT_REVERSE
                         | OP_BIT_COUNT
+                        | OP_GROUP_NON_UNIFORM_ALL
+                        | OP_GROUP_NON_UNIFORM_ANY
+                        | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+                        | OP_GROUP_NON_UNIFORM_BALLOT
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                        | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
             )
         {
             let first_val_operand = if opcode == OP_STORE || opcode == OP_IMAGE_WRITE {

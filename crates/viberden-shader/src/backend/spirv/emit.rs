@@ -12,17 +12,19 @@ use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
     BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX,
     BUILTIN_LAYER, BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE,
-    BUILTIN_POSITION, BUILTIN_SAMPLE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
-    BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE,
-    DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION,
-    DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS,
-    EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_BITCAST, OP_CONSTANT,
-    OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
-    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END,
-    OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY,
-    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT,
-    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT,
-    STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
+    BUILTIN_POSITION, BUILTIN_SAMPLE_MASK, BUILTIN_SUBGROUP_EQ_MASK, BUILTIN_SUBGROUP_GE_MASK,
+    BUILTIN_SUBGROUP_GT_MASK, BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
+    BUILTIN_SUBGROUP_LT_MASK, BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID,
+    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
+    DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING,
+    EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
+    OP_ACCESS_CHAIN, OP_BITCAST, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE,
+    OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT,
+    OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE,
+    OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT,
+    OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID,
+    OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
+    STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -56,6 +58,11 @@ pub(super) enum VarKey {
     InputVertexIndex,
     InputInstanceIndex,
     InputSubgroupLocalInvocationId,
+    InputSubgroupEqMask,
+    InputSubgroupLtMask,
+    InputSubgroupLeMask,
+    InputSubgroupGtMask,
+    InputSubgroupGeMask,
     InputLocalInvocationId,
     InputWorkgroupId,
 }
@@ -430,6 +437,13 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
+    pub(super) fn ty_ptr_in_vec4_u32(&mut self) -> u32 {
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: self.ty_vec4_u32,
+        })
+    }
+
     pub(super) fn ty_vec_f32(&mut self, count: u32) -> u32 {
         if count == 4 {
             return self.ty_vec4_f32;
@@ -694,6 +708,29 @@ impl<'a> SpirvBuilder<'a> {
                 });
                 self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_OUTPUT, false);
             }
+            VarKey::InputSubgroupEqMask
+            | VarKey::InputSubgroupLtMask
+            | VarKey::InputSubgroupLeMask
+            | VarKey::InputSubgroupGtMask
+            | VarKey::InputSubgroupGeMask => {
+                self.capabilities
+                    .enable(SpvCapabilities::GROUP_NON_UNIFORM_BALLOT);
+                let builtin = match key {
+                    VarKey::InputSubgroupEqMask => BUILTIN_SUBGROUP_EQ_MASK,
+                    VarKey::InputSubgroupLtMask => BUILTIN_SUBGROUP_LT_MASK,
+                    VarKey::InputSubgroupLeMask => BUILTIN_SUBGROUP_LE_MASK,
+                    VarKey::InputSubgroupGtMask => BUILTIN_SUBGROUP_GT_MASK,
+                    _ => BUILTIN_SUBGROUP_GE_MASK,
+                };
+                let ptr_ty = self.ty_ptr_in_vec4_u32();
+                self.emit_builtin_var(
+                    id,
+                    builtin,
+                    ptr_ty,
+                    STORAGE_INPUT,
+                    self.stage == ShaderStage::Fragment,
+                );
+            }
             _ => {}
         }
         Ok(())
@@ -730,7 +767,12 @@ impl<'a> SpirvBuilder<'a> {
             | VarKey::InputLayer
             | VarKey::OutputLayer
             | VarKey::InputViewportIndex
-            | VarKey::OutputViewportIndex => self.declare_special_builtin_var(key, id)?,
+            | VarKey::OutputViewportIndex
+            | VarKey::InputSubgroupEqMask
+            | VarKey::InputSubgroupLtMask
+            | VarKey::InputSubgroupLeMask
+            | VarKey::InputSubgroupGtMask
+            | VarKey::InputSubgroupGeMask => self.declare_special_builtin_var(key, id)?,
             VarKey::InputGeneric(loc) => {
                 push_op(
                     &mut self.annotations,

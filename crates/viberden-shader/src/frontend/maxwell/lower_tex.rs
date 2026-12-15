@@ -42,6 +42,11 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let sv = match (raw >> 20) & 0xFF {
             0 => SysVal::SubgroupLocalInvocationId,
+            56 => SysVal::SubgroupEqMask,
+            57 => SysVal::SubgroupLtMask,
+            58 => SysVal::SubgroupLeMask,
+            59 => SysVal::SubgroupGtMask,
+            60 => SysVal::SubgroupGeMask,
             sr @ (33..=35 | 37..=39) => {
                 if self.header.stage != ShaderStage::Compute {
                     return Err(ShaderError::UnsupportedFeature {

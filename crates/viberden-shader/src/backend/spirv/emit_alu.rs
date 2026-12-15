@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::backend::spirv::emit::SpirvBuilder;
+use crate::backend::spirv::emit_io::emit_extract_u32_partition;
 use crate::backend::spirv::ops::{
     GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB, GLSL_FLOOR,
     GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS,
@@ -10,15 +11,19 @@ use crate::backend::spirv::ops::{
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
-    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_IADD, OP_IEQUAL,
-    OP_IMUL, OP_INOT_EQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_NOT_EQUAL,
-    OP_LOGICAL_OR, OP_NOT, OP_SELECT, OP_SGREATER_THAN, OP_SGREATER_THAN_EQUAL,
-    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN,
-    OP_SLESS_THAN_EQUAL, OP_SMUL_EXTENDED, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
-    OP_ULESS_THAN_EQUAL, OP_UMUL_EXTENDED, cmp_f32_opcode, push_op,
+    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_GROUP_NON_UNIFORM_ALL, OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY,
+    OP_GROUP_NON_UNIFORM_BALLOT, OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
+    OP_GROUP_NON_UNIFORM_SHUFFLE_UP, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, OP_IADD, OP_IEQUAL, OP_IMUL,
+    OP_INOT_EQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR,
+    OP_NOT, OP_SELECT, OP_SGREATER_THAN, OP_SGREATER_THAN_EQUAL, OP_SHIFT_LEFT_LOGICAL,
+    OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN, OP_SLESS_THAN_EQUAL,
+    OP_SMUL_EXTENDED, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
+    OP_UMUL_EXTENDED, SCOPE_SUBGROUP, cmp_f32_opcode, push_op,
 };
+use crate::backend::spirv::types::SpvCapabilities;
 use crate::contract::ShaderError;
-use crate::ir::{CmpOp, Inst, ValueId};
+use crate::ir::{CmpOp, Inst, ShuffleMode, ValueId, VoteOp};
 
 pub(super) fn lookup_val(v: ValueId, map: &BTreeMap<ValueId, u32>) -> Result<u32, ShaderError> {
     map.get(&v).copied().ok_or(ShaderError::InvalidSpirv {
@@ -246,26 +251,155 @@ pub(super) fn emit_alu_inst(
             signed,
             lhs,
             rhs,
-        } => {
-            let spv_op = match (op, signed) {
-                (CmpOp::Eq, _) => OP_IEQUAL,
-                (CmpOp::Ne, _) => OP_INOT_EQUAL,
-                (CmpOp::Lt, false) => OP_ULESS_THAN,
-                (CmpOp::Lt, true) => OP_SLESS_THAN,
-                (CmpOp::Le, false) => OP_ULESS_THAN_EQUAL,
-                (CmpOp::Le, true) => OP_SLESS_THAN_EQUAL,
-                (CmpOp::Gt, false) => OP_UGREATER_THAN,
-                (CmpOp::Gt, true) => OP_SGREATER_THAN,
-                (CmpOp::Ge, false) => OP_UGREATER_THAN_EQUAL,
-                (CmpOp::Ge, true) => OP_SGREATER_THAN_EQUAL,
-            };
-            emit_binary(b, spv_op, b.ty_bool, lhs, rhs, val_map)?
-        }
+        } => emit_cmp_u32(b, op, signed, lhs, rhs, val_map)?,
         Inst::BitcastU32ToF32(src) => emit_unary(b, OP_BITCAST, b.ty_f32, src, val_map)?,
         Inst::BitcastF32ToU32(src) => emit_unary(b, OP_BITCAST, b.ty_u32, src, val_map)?,
+        Inst::SubgroupVote { op, pred } => emit_subgroup_vote(b, op, pred, val_map)?,
+        Inst::SubgroupBallot { pred } => emit_subgroup_ballot(b, pred, val_map)?,
+        Inst::SubgroupShuffle {
+            mode,
+            value,
+            lane_or_delta,
+        } => emit_subgroup_shuffle(b, mode, value, lane_or_delta, val_map)?,
         _ => return Ok(None),
     };
     Ok(Some(res))
+}
+
+fn emit_cmp_u32(
+    b: &mut SpirvBuilder<'_>,
+    op: CmpOp,
+    signed: bool,
+    lhs: ValueId,
+    rhs: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let spv_op = match (op, signed) {
+        (CmpOp::Eq, _) => OP_IEQUAL,
+        (CmpOp::Ne, _) => OP_INOT_EQUAL,
+        (CmpOp::Lt, false) => OP_ULESS_THAN,
+        (CmpOp::Lt, true) => OP_SLESS_THAN,
+        (CmpOp::Le, false) => OP_ULESS_THAN_EQUAL,
+        (CmpOp::Le, true) => OP_SLESS_THAN_EQUAL,
+        (CmpOp::Gt, false) => OP_UGREATER_THAN,
+        (CmpOp::Gt, true) => OP_SGREATER_THAN,
+        (CmpOp::Ge, false) => OP_UGREATER_THAN_EQUAL,
+        (CmpOp::Ge, true) => OP_SGREATER_THAN_EQUAL,
+    };
+    emit_binary(b, spv_op, b.ty_bool, lhs, rhs, val_map)
+}
+
+fn emit_subgroup_vote(
+    b: &mut SpirvBuilder<'_>,
+    op: VoteOp,
+    pred: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let lp = lookup_val(pred, val_map)?;
+    let scope = b.const_u32(SCOPE_SUBGROUP);
+    if b.device_caps.subgroup_size <= 32 {
+        b.capabilities
+            .enable(SpvCapabilities::GROUP_NON_UNIFORM_VOTE);
+        let spv_op = match op {
+            VoteOp::All => OP_GROUP_NON_UNIFORM_ALL,
+            VoteOp::Any => OP_GROUP_NON_UNIFORM_ANY,
+            VoteOp::Eq => OP_GROUP_NON_UNIFORM_ALL_EQUAL,
+        };
+        let res = b.alloc_id();
+        push_op(&mut b.body, spv_op, &[b.ty_bool, res, scope, lp]);
+        return Ok(res);
+    }
+    // Wave64+: emulate 32-lane guest warp vote via partitioned ballot.
+    b.capabilities
+        .enable(SpvCapabilities::GROUP_NON_UNIFORM_BALLOT);
+    let true_id = b.const_bool(true);
+    let active_vec = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_BALLOT,
+        &[b.ty_vec4_u32, active_vec, scope, true_id],
+    );
+    let active_mask = emit_extract_u32_partition(b, active_vec)?;
+    let ballot_vec = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_BALLOT,
+        &[b.ty_vec4_u32, ballot_vec, scope, lp],
+    );
+    let vote_mask = emit_extract_u32_partition(b, ballot_vec)?;
+    let zero = b.const_u32(0);
+    let res = match op {
+        VoteOp::All => {
+            let masked = spv_bin(b, OP_BITWISE_AND, b.ty_u32, vote_mask, active_mask);
+            spv_bin(b, OP_IEQUAL, b.ty_bool, masked, active_mask)
+        }
+        VoteOp::Any => {
+            let masked = spv_bin(b, OP_BITWISE_AND, b.ty_u32, vote_mask, active_mask);
+            spv_bin(b, OP_INOT_EQUAL, b.ty_bool, masked, zero)
+        }
+        VoteOp::Eq => {
+            let diff = spv_bin(b, OP_BITWISE_XOR, b.ty_u32, vote_mask, active_mask);
+            let all_true = spv_bin(b, OP_IEQUAL, b.ty_bool, diff, zero);
+            let all_false = spv_bin(b, OP_IEQUAL, b.ty_bool, diff, active_mask);
+            spv_bin(b, OP_LOGICAL_OR, b.ty_bool, all_true, all_false)
+        }
+    };
+    Ok(res)
+}
+
+fn emit_subgroup_ballot(
+    b: &mut SpirvBuilder<'_>,
+    pred: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let lp = lookup_val(pred, val_map)?;
+    b.capabilities
+        .enable(SpvCapabilities::GROUP_NON_UNIFORM_BALLOT);
+    let scope = b.const_u32(SCOPE_SUBGROUP);
+    let ballot_vec = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_BALLOT,
+        &[b.ty_vec4_u32, ballot_vec, scope, lp],
+    );
+    emit_extract_u32_partition(b, ballot_vec)
+}
+
+fn emit_subgroup_shuffle(
+    b: &mut SpirvBuilder<'_>,
+    mode: ShuffleMode,
+    value: ValueId,
+    lane_or_delta: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let lv = lookup_val(value, val_map)?;
+    let la = lookup_val(lane_or_delta, val_map)?;
+    let scope = b.const_u32(SCOPE_SUBGROUP);
+    let spv_op = match mode {
+        ShuffleMode::Idx => {
+            b.capabilities
+                .enable(SpvCapabilities::GROUP_NON_UNIFORM_SHUFFLE);
+            OP_GROUP_NON_UNIFORM_SHUFFLE
+        }
+        ShuffleMode::Bfly => {
+            b.capabilities
+                .enable(SpvCapabilities::GROUP_NON_UNIFORM_SHUFFLE);
+            OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+        }
+        ShuffleMode::Up => {
+            b.capabilities
+                .enable(SpvCapabilities::GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
+            OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+        }
+        ShuffleMode::Down => {
+            b.capabilities
+                .enable(SpvCapabilities::GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
+            OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+        }
+    };
+    let res = b.alloc_id();
+    push_op(&mut b.body, spv_op, &[b.ty_u32, res, scope, lv, la]);
+    Ok(res)
 }
 
 fn spv_bin(b: &mut SpirvBuilder<'_>, op: u16, ty: u32, a: u32, c: u32) -> u32 {

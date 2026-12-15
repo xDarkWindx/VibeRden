@@ -10513,6 +10513,7 @@ mod tests {
             DepthFormatSupport, E, SsboBindingSpec, ssbo_write_memory_barrier,
             validate_ssbo_feature_gates, validate_ssbo_upload_slice,
         };
+        use viberden_shader::MAX_SSBO_BIND_RANGE;
         let base_limits = Maxwell3dDeviceLimits::from_vk_limits(
             &vk::PhysicalDeviceLimits::default(),
             true,
@@ -10578,10 +10579,46 @@ mod tests {
         assert!(matches!(
             validate_ssbo_upload_slice(
                 &[(
+                    ShaderStage::Vertex,
+                    frag_rw.descriptor_binding,
+                    &valid_bytes
+                )],
+                ShaderStage::Fragment,
+                frag_rw.descriptor_binding
+            ),
+            Err(E::RecorderStateViolation("missing_ssbo_binding"))
+        ));
+        assert!(matches!(
+            validate_ssbo_upload_slice(
+                &[(
                     ShaderStage::Fragment,
                     frag_rw.descriptor_binding,
                     &empty_bytes
                 )],
+                ShaderStage::Fragment,
+                frag_rw.descriptor_binding
+            ),
+            Err(E::RecorderStateViolation("ssbo_buffer_range_invalid"))
+        ));
+        let max_bytes = vec![0u8; usize::try_from(MAX_SSBO_BIND_RANGE).unwrap()];
+        assert_eq!(
+            validate_ssbo_upload_slice(
+                &[(
+                    ShaderStage::Fragment,
+                    frag_rw.descriptor_binding,
+                    &max_bytes
+                )],
+                ShaderStage::Fragment,
+                frag_rw.descriptor_binding
+            )
+            .unwrap()
+            .1,
+            MAX_SSBO_BIND_RANGE
+        );
+        let over_max = vec![0u8; usize::try_from(MAX_SSBO_BIND_RANGE).unwrap() + 1];
+        assert!(matches!(
+            validate_ssbo_upload_slice(
+                &[(ShaderStage::Fragment, frag_rw.descriptor_binding, &over_max)],
                 ShaderStage::Fragment,
                 frag_rw.descriptor_binding
             ),

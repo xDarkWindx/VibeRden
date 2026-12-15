@@ -14859,6 +14859,21 @@ mod tests {
             probe_contiguous_mapped_ssbo(0x9_0000, 16, &mut bus),
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(
+                0x2_0000,
+                viberden_shader::MAX_SSBO_BIND_RANGE + 1,
+                &mut bus
+            ),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        // 6-byte mapped region with min_bytes = 5 rounds up to 8 -> fails closed on unmapped bytes 6..8.
+        let mut bus6 = SparseBus::default();
+        bus6.write_bytes(0x3_0000, &[1, 2, 3, 4, 5, 6]);
+        assert!(matches!(
+            probe_contiguous_mapped_ssbo(0x3_0000, 5, &mut bus6),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
 
         // Contiguous probe finds exact 48-byte mapped region even from unaligned min_bytes = 5.
         let probed = probe_contiguous_mapped_ssbo(0x2_0000, 5, &mut bus).unwrap();
@@ -14939,7 +14954,19 @@ mod tests {
         )
         .unwrap();
         assert!(rast.mandated_early_z);
+    }
 
+    #[test]
+    fn w22b_b1_device_caps_propagation_and_12k_ssbo_probe() {
+        use super::{fetch_all_draw_ssbos, probe_contiguous_mapped_ssbo};
+        use viberden_shader::SsboBinding;
+        let ssbo = SsboBinding {
+            binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+            cbuf_binding: 0,
+            cbuf_byte_offset: 16,
+            writable: true,
+            min_byte_range: 8,
+        };
         // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
         // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());

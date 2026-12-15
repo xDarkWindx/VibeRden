@@ -1074,7 +1074,10 @@ impl RecordingGpuBus<'_> {
         };
         let mut cur_va = gpu_va.get();
         let mut off = 0_usize;
-        let mut rem = u64::try_from(data.len()).unwrap_or(0);
+        let Ok(mut rem) = u64::try_from(data.len()) else {
+            rec.record_capture_drop();
+            return;
+        };
         let mut phys_segs = Vec::new();
         while rem != 0 {
             let Some((guest_va, chunk_u64)) = self.inner.as_space.translate_gpu_va(cur_va, rem)
@@ -1093,7 +1096,10 @@ impl RecordingGpuBus<'_> {
             let mut seg_va = cur_va;
             for seg in &phys_segs {
                 let seg_len = seg.len.get();
-                let take = usize::try_from(seg_len).unwrap_or(0);
+                let Ok(take) = usize::try_from(seg_len) else {
+                    rec.record_capture_drop();
+                    return;
+                };
                 rec.sync_gpu_mapping(GpuVAddr::new(seg_va), seg.paddr, seg.len);
                 if let Some(slice) = data.get(off..off.saturating_add(take)) {
                     if is_gpu_write {
@@ -5765,6 +5771,28 @@ fn presented_frame_to_layer(
     })
 }
 
+fn sync_vi_present_segments(
+    rec: &mut LiveTraceRecorder,
+    phys_segs: &[viberden_host_mem::GuestMappedSegment],
+    raw: &[u8],
+) -> bool {
+    let mut off = 0_usize;
+    for seg in phys_segs {
+        let Ok(take) = usize::try_from(seg.len.get()) else {
+            rec.record_capture_drop();
+            return false;
+        };
+        if let Some(chunk) = raw.get(off..off.saturating_add(take)) {
+            rec.sync_cpu_bytes(seg.paddr, chunk);
+        } else {
+            rec.record_capture_drop();
+            return false;
+        }
+        off = off.saturating_add(take);
+    }
+    true
+}
+
 fn record_vi_present_for_trace(
     host: &CliHostMemory,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
@@ -5811,13 +5839,8 @@ fn record_vi_present_for_trace(
     let Some(rec) = rec_guard.as_mut() else {
         return;
     };
-    let mut off = 0_usize;
-    for seg in &phys_segs {
-        let take = usize::try_from(seg.len.get()).unwrap_or(0);
-        if let Some(chunk) = raw.get(off..off.saturating_add(take)) {
-            rec.sync_cpu_bytes(seg.paddr, chunk);
-        }
-        off = off.saturating_add(take);
+    if !sync_vi_present_segments(rec, &phys_segs, &raw) {
+        return;
     }
     let backing = if let [only] = phys_segs.as_slice() {
         SurfaceBacking::GuestPhysical { paddr: only.paddr }
@@ -18089,7 +18112,30 @@ mod tests {
             3
         );
 
-        // 4. finish_and_publish_live_trace fails closed when trace_capture_drops > 0.
+        // 4. sync_vi_present_segments copies full multi-segment payloads and records a
+        //    capture drop fail-closed when physical segments exceed the read buffer.
+        {
+            let mut guard = recorder.lock().unwrap();
+            let rec = guard.as_mut().unwrap();
+            let segs = [
+                viberden_host_mem::GuestMappedSegment {
+                    paddr: viberden_types::addr::GuestPAddr::new(0x1000),
+                    len: ByteLen::new(2),
+                    perms: viberden_host_mem::GuestPagePerms::READ_WRITE,
+                },
+                viberden_host_mem::GuestMappedSegment {
+                    paddr: viberden_types::addr::GuestPAddr::new(0x2000),
+                    len: ByteLen::new(2),
+                    perms: viberden_host_mem::GuestPagePerms::READ_WRITE,
+                },
+            ];
+            assert!(super::sync_vi_present_segments(rec, &segs, &[1, 2, 3, 4]));
+            assert_eq!(rec.trace_capture_drops(), 3);
+            assert!(!super::sync_vi_present_segments(rec, &segs, &[1, 2, 3]));
+            assert_eq!(rec.trace_capture_drops(), 4);
+        }
+
+        // 5. finish_and_publish_live_trace fails closed when trace_capture_drops > 0.
         let err =
             super::finish_and_publish_live_trace(Some(&rec_args), Some(recorder)).unwrap_err();
         assert!(err.contains("dropped"), "err={err}");

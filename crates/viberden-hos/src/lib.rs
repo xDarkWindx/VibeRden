@@ -76,10 +76,11 @@ pub use memory_types::{
     RegionBounds,
 };
 pub use page_table::{
-    DEFAULT_MAX_VM_REGIONS, FreshMapReservation, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT,
-    HOS_VA_BITS_39, HOS_VA_LIMIT_39, HeapGrowthError, HeapGrowthReservation, HeapResizeOutcome,
-    KPageTable, MapAliasOutcome, PageTableConfig, PageTableError, PageTableStats,
-    UnmapAliasOutcome, ZeroedPhysicalReceipt,
+    DEFAULT_MAX_VM_REGIONS, FreshMapReservation, HOS_ASLR_START_32, HOS_ASLR_START_39,
+    HOS_MAP_SMALL_END_32, HOS_REGION_ALIGNMENT, HOS_VA_BITS_32, HOS_VA_BITS_39, HOS_VA_LIMIT_32,
+    HOS_VA_LIMIT_39, HeapGrowthError, HeapGrowthReservation, HeapResizeOutcome, KPageTable,
+    MapAliasOutcome, PageTableConfig, PageTableError, PageTableStats, UnmapAliasOutcome,
+    ZeroedPhysicalReceipt,
 };
 pub use published_table::{
     MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate, VaTranslation,

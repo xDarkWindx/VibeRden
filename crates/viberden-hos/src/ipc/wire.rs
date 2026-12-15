@@ -437,15 +437,41 @@ pub struct BufferDescriptorC {
     pub size: u16,
 }
 
+/// Validates that `[address, address + size)` fits within `[0, address_limit)` in `u64` without
+/// overflow (`docs/architecture.md` §6.4.5, `#250 [D]`).
+pub const fn validate_buffer_address_range(
+    address: u64,
+    size: u64,
+    address_limit: u64,
+) -> Result<(), WireError> {
+    if address >= address_limit {
+        return Err(WireError::InvalidBufferAddress(address));
+    }
+    match address.checked_add(size) {
+        Some(end) if end <= address_limit => Ok(()),
+        _ => Err(WireError::InvalidBufferAddress(address)),
+    }
+}
+
 impl BufferDescriptorC {
     /// Decodes a `BufferDescriptorC` from two 32-bit little-endian words and validates against
     /// [`HOS_VA_LIMIT_39`].
     pub const fn decode(w0: u32, w1: u32) -> Result<Self, WireError> {
+        Self::decode_with_address_limit(w0, w1, HOS_VA_LIMIT_39)
+    }
+
+    /// Decodes a `BufferDescriptorC` from two 32-bit little-endian words and validates both base
+    /// and exclusive end against `address_limit` without overflow.
+    pub const fn decode_with_address_limit(
+        w0: u32,
+        w1: u32,
+        address_limit: u64,
+    ) -> Result<Self, WireError> {
         let addr_hi = (w1 & 0xFFFF) as u64;
         let address = (w0 as u64) | (addr_hi << 32);
         let size = (w1 >> 16) as u16;
-        if address >= HOS_VA_LIMIT_39 {
-            return Err(WireError::InvalidBufferAddress(address));
+        if let Err(err) = validate_buffer_address_range(address, size as u64, address_limit) {
+            return Err(err);
         }
         Ok(Self { address, size })
     }
@@ -709,6 +735,16 @@ pub fn preparse_descriptors(
     buf: &[u8; IPC_BUFFER_SIZE],
     counters: &mut WireCounters,
 ) -> Result<PreparsedDescriptors, WireError> {
+    preparse_descriptors_with_address_limit(buf, HOS_VA_LIMIT_39, counters)
+}
+
+/// Pre-parses command header, handle descriptor, and `X`/`A`/`B`/`C` buffer descriptors from a
+/// 256-byte guest TLS IPC buffer, validating all buffer descriptor ranges against `address_limit`.
+pub fn preparse_descriptors_with_address_limit(
+    buf: &[u8; IPC_BUFFER_SIZE],
+    address_limit: u64,
+    counters: &mut WireCounters,
+) -> Result<PreparsedDescriptors, WireError> {
     let w0 = read_u32_le(buf, 0)?;
     let w1 = read_u32_le(buf, 4)?;
     let header = match CommandHeader::decode(w0, w1) {
@@ -769,7 +805,7 @@ pub fn preparse_descriptors(
         }
     };
 
-    match preparse_body(buf, header, c_count) {
+    match preparse_body(buf, header, c_count, address_limit) {
         Ok(desc) => Ok(desc),
         Err(e) => {
             counters.malformed_messages = counters.malformed_messages.saturating_add(1);
@@ -782,6 +818,7 @@ fn preparse_body(
     buf: &[u8; IPC_BUFFER_SIZE],
     header: CommandHeader,
     c_count: usize,
+    address_limit: u64,
 ) -> Result<PreparsedDescriptors, WireError> {
     let mut word = 2usize;
 
@@ -793,9 +830,12 @@ fn preparse_body(
         None
     };
 
-    let (buffers_x, word) = parse_x_descriptors(buf, word, usize::from(header.num_buf_x))?;
-    let (buffers_a, word) = parse_abw_descriptors(buf, word, usize::from(header.num_buf_a))?;
-    let (buffers_b, word) = parse_abw_descriptors(buf, word, usize::from(header.num_buf_b))?;
+    let (buffers_x, word) =
+        parse_x_descriptors(buf, word, usize::from(header.num_buf_x), address_limit)?;
+    let (buffers_a, word) =
+        parse_abw_descriptors(buf, word, usize::from(header.num_buf_a), address_limit)?;
+    let (buffers_b, word) =
+        parse_abw_descriptors(buf, word, usize::from(header.num_buf_b), address_limit)?;
 
     let raw_section_unaligned_word = word;
     let buffer_c_offset_word = raw_section_unaligned_word
@@ -837,7 +877,11 @@ fn preparse_body(
                 .checked_add(1)
                 .ok_or(WireError::DescriptorOutOfBounds)?,
         )?;
-        buffers_c.push(BufferDescriptorC::decode(cw0, cw1)?);
+        buffers_c.push(BufferDescriptorC::decode_with_address_limit(
+            cw0,
+            cw1,
+            address_limit,
+        )?);
         c_cursor = c_cursor
             .checked_add(2)
             .ok_or(WireError::DescriptorOutOfBounds)?;
@@ -915,6 +959,7 @@ fn parse_x_descriptors(
     buf: &[u8; IPC_BUFFER_SIZE],
     start_word: usize,
     count: usize,
+    address_limit: u64,
 ) -> Result<(Vec<BufferDescriptorX>, usize), WireError> {
     let mut out = Vec::with_capacity(count);
     let mut cursor = start_word;
@@ -926,7 +971,9 @@ fn parse_x_descriptors(
                 .checked_add(1)
                 .ok_or(WireError::DescriptorOutOfBounds)?,
         )?;
-        out.push(BufferDescriptorX::decode(w0, w1));
+        let desc = BufferDescriptorX::decode(w0, w1);
+        validate_buffer_address_range(desc.address, u64::from(desc.size), address_limit)?;
+        out.push(desc);
         cursor = cursor
             .checked_add(2)
             .ok_or(WireError::DescriptorOutOfBounds)?;
@@ -938,6 +985,7 @@ fn parse_abw_descriptors(
     buf: &[u8; IPC_BUFFER_SIZE],
     start_word: usize,
     count: usize,
+    address_limit: u64,
 ) -> Result<(Vec<BufferDescriptorABW>, usize), WireError> {
     let mut out = Vec::with_capacity(count);
     let mut cursor = start_word;
@@ -955,7 +1003,9 @@ fn parse_abw_descriptors(
                 .checked_add(2)
                 .ok_or(WireError::DescriptorOutOfBounds)?,
         )?;
-        out.push(BufferDescriptorABW::decode(w0, w1, w2));
+        let desc = BufferDescriptorABW::decode(w0, w1, w2);
+        validate_buffer_address_range(desc.address, desc.size, address_limit)?;
+        out.push(desc);
         cursor = cursor
             .checked_add(3)
             .ok_or(WireError::DescriptorOutOfBounds)?;
@@ -963,7 +1013,7 @@ fn parse_abw_descriptors(
     Ok((out, cursor))
 }
 
-/// Parses a complete incoming HIPC / CMIF / TIPC message from `buf`.
+/// Parses a complete incoming HIPC / CMIF / TIPC message from `buf` against [`HOS_VA_LIMIT_39`].
 ///
 /// When `caller_pid_override` is `Some(pid)` and the request carries `send_pid == true`, the
 /// kernel-supplied PID replaces any value written by the guest.
@@ -973,7 +1023,24 @@ pub fn parse_request(
     caller_pid_override: Option<u64>,
     counters: &mut WireCounters,
 ) -> Result<ParsedIpcMessage, WireError> {
-    let mut descriptors = preparse_descriptors(buf, counters)?;
+    parse_request_with_address_limit(
+        buf,
+        is_domain,
+        caller_pid_override,
+        HOS_VA_LIMIT_39,
+        counters,
+    )
+}
+
+/// Parses a complete incoming HIPC / CMIF / TIPC message from `buf` against `address_limit`.
+pub fn parse_request_with_address_limit(
+    buf: &[u8; IPC_BUFFER_SIZE],
+    is_domain: bool,
+    caller_pid_override: Option<u64>,
+    address_limit: u64,
+    counters: &mut WireCounters,
+) -> Result<ParsedIpcMessage, WireError> {
+    let mut descriptors = preparse_descriptors_with_address_limit(buf, address_limit, counters)?;
     if let Some(ref mut hd) = descriptors.handle_descriptor
         && hd.send_pid
         && let Some(real_pid) = caller_pid_override
@@ -2311,5 +2378,85 @@ mod tests {
         })
         .unwrap();
         assert_eq!(read_words(&tipc_copy, 2, 2), vec![1 << 1, 0x88]);
+    }
+
+    #[test]
+    fn buffer_address_limit_32bit_validates_base_end_and_overflow() {
+        use super::{preparse_descriptors_with_address_limit, validate_buffer_address_range};
+        use crate::page_table::HOS_VA_LIMIT_32;
+
+        // Exact fit at 32-bit boundary: 0xFFFF_FFF0 + 16 == 4 GiB -> Ok.
+        assert_eq!(
+            validate_buffer_address_range(0xFFFF_FFF0, 16, HOS_VA_LIMIT_32),
+            Ok(())
+        );
+        // Crossing 32-bit boundary: 0xFFFF_FFF0 + 32 > 4 GiB -> InvalidBufferAddress.
+        assert_eq!(
+            validate_buffer_address_range(0xFFFF_FFF0, 32, HOS_VA_LIMIT_32),
+            Err(WireError::InvalidBufferAddress(0xFFFF_FFF0))
+        );
+        // Base at limit or u64 overflow -> InvalidBufferAddress.
+        assert_eq!(
+            validate_buffer_address_range(HOS_VA_LIMIT_32, 0, HOS_VA_LIMIT_32),
+            Err(WireError::InvalidBufferAddress(HOS_VA_LIMIT_32))
+        );
+        assert_eq!(
+            validate_buffer_address_range(u64::MAX - 8, 16, u64::MAX),
+            Err(WireError::InvalidBufferAddress(u64::MAX - 8))
+        );
+
+        // BufferDescriptorC respects address_limit (pass at +16, fail at +32).
+        let ok_c = BufferDescriptorC {
+            address: 0xFFFF_FFF0,
+            size: 16,
+        }
+        .encode();
+        assert!(BufferDescriptorC::decode_with_address_limit(ok_c[0], ok_c[1], HOS_VA_LIMIT_32).is_ok());
+        let bad_c = BufferDescriptorC {
+            address: 0xFFFF_FFF0,
+            size: 32,
+        }
+        .encode();
+        assert_eq!(
+            BufferDescriptorC::decode_with_address_limit(bad_c[0], bad_c[1], HOS_VA_LIMIT_32),
+            Err(WireError::InvalidBufferAddress(0xFFFF_FFF0))
+        );
+
+        // Full HIPC frame with X and A descriptors crossing HOS_VA_LIMIT_32 fails closed.
+        let mut frame = [0u8; IPC_BUFFER_SIZE];
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 1,
+            num_buf_a: 1,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 8,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        let x_ok = BufferDescriptorX {
+            counter: 0,
+            address: 0xFFFF_FFF0,
+            size: 16,
+        }
+        .encode();
+        let a_bad = BufferDescriptorABW {
+            address: 0xFFFF_FFF0,
+            size: 32,
+            flags: 0,
+        }
+        .encode();
+        let words = [hdr[0], hdr[1], x_ok[0], x_ok[1], a_bad[0], a_bad[1], a_bad[2]];
+        for (idx, w) in words.into_iter().enumerate() {
+            frame[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut counters = WireCounters::default();
+        assert_eq!(
+            preparse_descriptors_with_address_limit(&frame, HOS_VA_LIMIT_32, &mut counters),
+            Err(WireError::InvalidBufferAddress(0xFFFF_FFF0))
+        );
+        // Same frame fits under 39-bit limit!
+        assert!(preparse_descriptors_with_address_limit(&frame, HOS_VA_LIMIT_39, &mut counters).is_ok());
     }
 }

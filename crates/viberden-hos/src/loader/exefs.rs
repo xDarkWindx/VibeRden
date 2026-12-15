@@ -227,15 +227,14 @@ pub fn plan_exefs_load(
         .ok_or(LoaderError::Overflow)?;
 
     let npdm = NpdmMetadata::parse(npdm_bytes)?;
-    if !npdm.header.is_64_bit {
-        return Err(LoaderError::InvalidField(
-            "32-bit NPDM executable is unsupported",
-        ));
-    }
-    if npdm.header.address_space_kind != AddressSpaceKind::Bit64 {
-        return Err(LoaderError::InvalidField(
-            "unsupported NPDM address space kind",
-        ));
+    match (npdm.header.is_64_bit, npdm.header.address_space_kind) {
+        (true, AddressSpaceKind::Bit64)
+        | (false, AddressSpaceKind::Bit32 | AddressSpaceKind::Bit32WithoutAlias) => {}
+        _ => {
+            return Err(LoaderError::InvalidField(
+                "unsupported NPDM address space kind",
+            ));
+        }
     }
     if crate::validate_thread_priority(npdm.header.main_thread_priority).is_err() {
         return Err(LoaderError::InvalidField(
@@ -745,16 +744,41 @@ mod tests {
         assert_eq!(plan.modules.len(), 1);
         assert_eq!(plan.modules[0].name, "main");
 
-        // 32-bit NPDM fails closed.
+        // 32-bit NPDM with Bit64 address space mismatches and fails closed;
+        // 32-bit NPDM with Bit32 / Bit32WithoutAlias succeeds.
         assert!(matches!(
             plan_exefs_load(
-                GuestVAddr::new(0x0080_0000),
+                GuestVAddr::new(0x0020_0000),
                 ByteLen::new(0x0001_0000),
                 &npdm_32,
                 &main_only,
             ),
             Err(LoaderError::InvalidField(_))
         ));
+        let mut npdm_32_valid = npdm_32.clone();
+        npdm_32_valid[0x0C] = 0x00; // is_64_bit = false, AddressSpaceKind::Bit32 (0)
+        let plan_32 = plan_exefs_load(
+            GuestVAddr::new(0x0020_0000),
+            ByteLen::new(0x0001_0000),
+            &npdm_32_valid,
+            &main_only,
+        )
+        .unwrap();
+        assert!(!plan_32.npdm.header.is_64_bit);
+        assert_eq!(plan_32.npdm.header.address_space_kind, AddressSpaceKind::Bit32);
+        let mut npdm_32_no_alias = npdm_32.clone();
+        npdm_32_no_alias[0x0C] = 0x04; // is_64_bit = false, AddressSpaceKind::Bit32WithoutAlias (2 << 1)
+        let plan_32_na = plan_exefs_load(
+            GuestVAddr::new(0x0020_0000),
+            ByteLen::new(0x0001_0000),
+            &npdm_32_no_alias,
+            &main_only,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_32_na.npdm.header.address_space_kind,
+            AddressSpaceKind::Bit32WithoutAlias
+        );
 
         // Missing main fails closed.
         let rtld_only = vec![ExefsModuleInput {

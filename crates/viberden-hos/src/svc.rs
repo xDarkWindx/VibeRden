@@ -19,8 +19,7 @@ use crate::kernel_objects::{
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
 use crate::page_table::{
-    HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig,
-    PageTableError,
+    HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
 };
 use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 use crate::result::ResultCode;
@@ -1996,11 +1995,8 @@ impl KernelState {
                 self.page_table.current_heap_size().get()
             }
             InfoType::DebuggerAttached | InfoType::RandomEntropy => 0,
-            InfoType::AslrRegionAddress => HOS_ASLR_START_39,
-            InfoType::AslrRegionSize => self
-                .page_table
-                .address_limit()
-                .saturating_sub(HOS_ASLR_START_39),
+            InfoType::AslrRegionAddress => self.page_table.aslr_region().start.get(),
+            InfoType::AslrRegionSize => self.page_table.aslr_region().size.get(),
             InfoType::StackRegionAddress => self.page_table.stack_region().start.get(),
             InfoType::StackRegionSize => self.page_table.stack_region().size.get(),
             InfoType::ProgramId => self.program_id.get(),

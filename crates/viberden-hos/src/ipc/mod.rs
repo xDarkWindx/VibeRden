@@ -943,19 +943,36 @@ impl IpcRouter {
     }
 
     /// **Step 1 (outside `KernelLock`):** Reads the 256-byte TLS IPC frame, validates descriptor
-    /// bounds and `MAX_BUFFER_COPY_BYTES` before allocating, and pre-copies `X` and `A` buffers.
+    /// bounds against [`crate::page_table::HOS_VA_LIMIT_39`] and `MAX_BUFFER_COPY_BYTES` before
+    /// allocating, and pre-copies `X` and `A` buffers.
     pub fn step1_precopy(
         &mut self,
         tls_va: GuestVAddr,
         hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> Result<PrecopiedIpcRequest, ResultCode> {
+        self.step1_precopy_with_address_limit(tls_va, hle_mem, crate::page_table::HOS_VA_LIMIT_39)
+    }
+
+    /// **Step 1 (outside `KernelLock`):** Reads the 256-byte TLS IPC frame, validates descriptor
+    /// bounds against `address_limit` (`HOS_VA_LIMIT_39` for A64, `HOS_VA_LIMIT_32` for A32) and
+    /// `MAX_BUFFER_COPY_BYTES` before allocating, and pre-copies `X` and `A` buffers.
+    pub fn step1_precopy_with_address_limit(
+        &mut self,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        address_limit: u64,
     ) -> Result<PrecopiedIpcRequest, ResultCode> {
         let mut tls_in = [0u8; IPC_BUFFER_SIZE];
         hle_mem
             .read_bytes(tls_va, &mut tls_in)
             .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
 
-        let descriptors = wire::preparse_descriptors(&tls_in, &mut self.wire_counters)
-            .map_err(WireError::to_result_code)?;
+        let descriptors = wire::preparse_descriptors_with_address_limit(
+            &tls_in,
+            address_limit,
+            &mut self.wire_counters,
+        )
+        .map_err(WireError::to_result_code)?;
 
         // Bodyless fast-path for Close (2) and TipcClose (15) — zero buffer copies.
         if descriptors.header.command_type.is_close() {
@@ -1052,10 +1069,11 @@ impl IpcRouter {
         }
 
         let is_domain = matches!(session_mode, SessionMode::Domain(_));
-        let parsed = match wire::parse_request(
+        let parsed = match wire::parse_request_with_address_limit(
             &precopied.tls_in,
             is_domain,
             Some(kernel.process_id()),
+            kernel.page_table().address_limit(),
             &mut self.wire_counters,
         ) {
             Ok(msg) => msg,
@@ -2052,7 +2070,9 @@ impl IpcBridge for IpcRouter {
         session: KernelObjectHandle,
         hle_mem: &mut dyn GuestMemoryAccess,
     ) -> ResultCode {
-        let precopied = match self.step1_precopy(tls_va, hle_mem) {
+        let address_limit = kernel.page_table().address_limit();
+        let precopied = match self.step1_precopy_with_address_limit(tls_va, hle_mem, address_limit)
+        {
             Ok(p) => p,
             Err(rc) => return rc,
         };
@@ -2069,7 +2089,9 @@ impl IpcBridge for IpcRouter {
         hle_mem: &mut dyn GuestMemoryAccess,
         phys_writer: &mut dyn PhysicalMemoryWriter,
     ) -> ResultCode {
-        let precopied = match self.step1_precopy(tls_va, hle_mem) {
+        let address_limit = kernel.page_table().address_limit();
+        let precopied = match self.step1_precopy_with_address_limit(tls_va, hle_mem, address_limit)
+        {
             Ok(p) => p,
             Err(rc) => return rc,
         };

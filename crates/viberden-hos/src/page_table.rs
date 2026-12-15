@@ -38,17 +38,28 @@ pub const HOS_VA_BITS_39: u8 = 39;
 pub const HOS_VA_LIMIT_39: u64 = 1_u64 << 39;
 /// Base of the 39-bit ASLR/code space (`128 MiB`).
 pub const HOS_ASLR_START_39: u64 = 128 * 1024 * 1024;
+/// Architectural virtual address width in bits for 32-bit Horizon processes.
+pub const HOS_VA_BITS_32: u8 = 32;
+/// Exclusive upper bound of a 32-bit Horizon user address space (`4 GiB`).
+pub const HOS_VA_LIMIT_32: u64 = 1_u64 << 32;
+/// Base of the 32-bit `MapSmall`/code space (`2 MiB`).
+pub const HOS_ASLR_START_32: u64 = 2 * 1024 * 1024;
+/// Exclusive upper bound of the 32-bit `MapSmall` region (`1 GiB`); start of `MapLarge`.
+pub const HOS_MAP_SMALL_END_32: u64 = 1_u64 << 30;
 /// Required alignment for heap resizing and sub-region placement (`2 MiB`).
 pub const HOS_REGION_ALIGNMENT: u64 = 2 * 1024 * 1024;
 /// Default bounded cap on tracked VM regions in a single [`KPageTable`].
 pub const DEFAULT_MAX_VM_REGIONS: usize = 65_536;
 
 const GIB: u64 = 1_u64 << 30;
+const MIB: u64 = 1_u64 << 20;
 const MIN_HEAP_REGION_SIZE: u64 = 8 * GIB;
 const MAX_HEAP_REGION_SIZE: u64 = 32 * GIB;
 const MAX_ALIAS_REGION_SIZE: u64 = 128 * GIB;
 const STACK_REGION_SIZE_39: u64 = 2 * GIB;
 const KERNEL_MAP_REGION_SIZE_39: u64 = 64 * GIB;
+const STACK_REGION_SIZE_32: u64 = 256 * MIB;
+const KERNEL_MAP_REGION_SIZE_32: u64 = 256 * MIB;
 const ALLOWED_ATTR_MASK: u32 = 0x18; // UNCACHED (0x08) | PERMISSION_LOCKED (0x10)
 const ATTR_CHANGE_FORBIDDEN_ATTRS: u32 = 0x03; // LOCKED (0x01) | IPC_LOCKED (0x02)
 const HEAP_SHRINK_FORBIDDEN_ATTRS: u32 = 0x07; // LOCKED | IPC_LOCKED | DEVICE_SHARED
@@ -492,10 +503,12 @@ struct SubRun {
     region: VmRegion,
 }
 
-/// Horizon OS 39-bit A64 per-process page table (`KPageTable`).
+/// Horizon OS per-process page table (`KPageTable`), supporting 39-bit A64 (`Bit64`) and
+/// 32-bit A32 (`Bit32` / `Bit32WithoutAlias`) address spaces.
 #[derive(Debug, Clone)]
 pub struct KPageTable {
     clock: MappingEpochClock,
+    aslr_start: u64,
     address_limit: u64,
     code_region: RegionBounds,
     alias_region: RegionBounds,
@@ -511,10 +524,11 @@ pub struct KPageTable {
 }
 
 impl KPageTable {
-    /// Creates a 39-bit A64 page table, rejecting 36-bit (`Bit64Deprecated`), 32-bit, invalid
-    /// `(platform, dram_layout)`, `max_regions == 0`, and invalid `code_range` fail-closed.
+    /// Creates a 39-bit A64 (`Bit64`) or 32-bit A32 (`Bit32` / `Bit32WithoutAlias`) page table,
+    /// rejecting 36-bit (`Bit64Deprecated`), invalid `(platform, dram_layout)`, `max_regions == 0`,
+    /// and invalid `code_range` fail-closed.
     pub fn new(config: PageTableConfig, clock: MappingEpochClock) -> Result<Self, PageTableError> {
-        if config.address_space_kind != AddressSpaceKind::Bit64 {
+        if config.address_space_kind == AddressSpaceKind::Bit64Deprecated {
             return Err(PageTableError::UnsupportedAddressSpace {
                 kind: config.address_space_kind,
                 bits: config.address_space_kind.bits(),
@@ -546,6 +560,26 @@ impl KPageTable {
             None => platform_app_limit,
         };
 
+        let is_32_bit = matches!(
+            config.address_space_kind,
+            AddressSpaceKind::Bit32 | AddressSpaceKind::Bit32WithoutAlias
+        );
+        let aslr_start = if is_32_bit {
+            HOS_ASLR_START_32
+        } else {
+            HOS_ASLR_START_39
+        };
+        let address_limit = if is_32_bit {
+            HOS_VA_LIMIT_32
+        } else {
+            HOS_VA_LIMIT_39
+        };
+        let code_limit = if is_32_bit {
+            HOS_MAP_SMALL_END_32
+        } else {
+            HOS_VA_LIMIT_39
+        };
+
         let code_start = config.code_range.start.get();
         let code_size = config.code_range.size.get();
         let Some(code_end) = code_start.checked_add(code_size) else {
@@ -557,8 +591,8 @@ impl KPageTable {
         if code_size == 0
             || (code_start & GUEST_PAGE_MASK) != 0
             || (code_size & GUEST_PAGE_MASK) != 0
-            || code_start < HOS_ASLR_START_39
-            || code_end > HOS_VA_LIMIT_39
+            || code_start < aslr_start
+            || code_end > code_limit
         {
             return Err(PageTableError::InvalidCodeRange {
                 start: config.code_range.start,
@@ -566,28 +600,84 @@ impl KPageTable {
             });
         }
 
-        let dram_clamped = config
-            .dram_layout
-            .total_bytes()
-            .get()
-            .min(MAX_HEAP_REGION_SIZE);
-        let heap_size = ByteLen::new(dram_clamped)
-            .align_up(GIB)
-            .map_or(MAX_HEAP_REGION_SIZE, ByteLen::get)
-            .clamp(MIN_HEAP_REGION_SIZE, MAX_HEAP_REGION_SIZE);
-        let alias_size = heap_size.saturating_mul(8).min(MAX_ALIAS_REGION_SIZE);
+        let (alias_region, heap_region, stack_region, kernel_map_region) = if is_32_bit {
+            // 32-bit Horizon layout (docs/architecture.md §6.4.5):
+            // MapSmall = [2 MiB, 1 GiB): code_region, stack_region, kernel_map_region.
+            // MapLarge = [1 GiB, 4 GiB):
+            //   Bit32:             alias [1 GiB, 2 GiB) (1 GiB), heap [2 GiB, 3 GiB) (1 GiB).
+            //   Bit32WithoutAlias: alias empty (0),              heap [1 GiB, 3 GiB) (2 GiB).
+            let mut small_cursor = HOS_ASLR_START_32;
+            let stack_region = Self::place_region(
+                &mut small_cursor,
+                STACK_REGION_SIZE_32,
+                code_start,
+                code_end,
+                HOS_MAP_SMALL_END_32,
+            )?;
+            let kernel_map_region = Self::place_region(
+                &mut small_cursor,
+                KERNEL_MAP_REGION_SIZE_32,
+                code_start,
+                code_end,
+                HOS_MAP_SMALL_END_32,
+            )?;
+            let (alias_region, heap_region) =
+                if config.address_space_kind == AddressSpaceKind::Bit32 {
+                    (
+                        RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(GIB)),
+                        RegionBounds::new(
+                            GuestVAddr::new(HOS_MAP_SMALL_END_32.saturating_add(GIB)),
+                            ByteLen::new(GIB),
+                        ),
+                    )
+                } else {
+                    (
+                        RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::ZERO),
+                        RegionBounds::new(
+                            GuestVAddr::new(HOS_MAP_SMALL_END_32),
+                            ByteLen::new(2 * GIB),
+                        ),
+                    )
+                };
+            (alias_region, heap_region, stack_region, kernel_map_region)
+        } else {
+            let dram_clamped = config
+                .dram_layout
+                .total_bytes()
+                .get()
+                .min(MAX_HEAP_REGION_SIZE);
+            let heap_size = ByteLen::new(dram_clamped)
+                .align_up(GIB)
+                .map_or(MAX_HEAP_REGION_SIZE, ByteLen::get)
+                .clamp(MIN_HEAP_REGION_SIZE, MAX_HEAP_REGION_SIZE);
+            let alias_size = heap_size.saturating_mul(8).min(MAX_ALIAS_REGION_SIZE);
 
-        let mut cursor = HOS_ASLR_START_39;
-        let alias_region = Self::place_region(&mut cursor, alias_size, code_start, code_end)?;
-        let heap_region = Self::place_region(&mut cursor, heap_size, code_start, code_end)?;
-        let stack_region =
-            Self::place_region(&mut cursor, STACK_REGION_SIZE_39, code_start, code_end)?;
-        let kernel_map_region =
-            Self::place_region(&mut cursor, KERNEL_MAP_REGION_SIZE_39, code_start, code_end)?;
+            let mut cursor = HOS_ASLR_START_39;
+            let alias_region =
+                Self::place_region(&mut cursor, alias_size, code_start, code_end, HOS_VA_LIMIT_39)?;
+            let heap_region =
+                Self::place_region(&mut cursor, heap_size, code_start, code_end, HOS_VA_LIMIT_39)?;
+            let stack_region = Self::place_region(
+                &mut cursor,
+                STACK_REGION_SIZE_39,
+                code_start,
+                code_end,
+                HOS_VA_LIMIT_39,
+            )?;
+            let kernel_map_region = Self::place_region(
+                &mut cursor,
+                KERNEL_MAP_REGION_SIZE_39,
+                code_start,
+                code_end,
+                HOS_VA_LIMIT_39,
+            )?;
+            (alias_region, heap_region, stack_region, kernel_map_region)
+        };
 
         Ok(Self {
             clock,
-            address_limit: HOS_VA_LIMIT_39,
+            aslr_start,
+            address_limit,
             code_region: config.code_range,
             alias_region,
             heap_region,
@@ -602,10 +692,19 @@ impl KPageTable {
         })
     }
 
-    /// Returns the exclusive 39-bit virtual address limit (`512 GiB`).
+    /// Returns the exclusive virtual address limit (`512 GiB` for A64, `4 GiB` for A32).
     #[must_use]
     pub const fn address_limit(&self) -> u64 {
         self.address_limit
+    }
+
+    /// Returns the ASLR virtual address region (`[128 MiB, 512 GiB)` for A64, `[2 MiB, 4 GiB)` for A32).
+    #[must_use]
+    pub const fn aslr_region(&self) -> RegionBounds {
+        RegionBounds::new(
+            GuestVAddr::new(self.aslr_start),
+            ByteLen::new(self.address_limit.saturating_sub(self.aslr_start)),
+        )
     }
 
     /// Returns the configured process code region.
@@ -687,10 +786,7 @@ impl KPageTable {
     pub const fn can_contain(&self, addr: GuestVAddr, size: ByteLen, state: MemoryState) -> bool {
         let in_heap = overlaps_region(self.heap_region, addr, size);
         let in_alias = overlaps_region(self.alias_region, addr, size);
-        let aslr_region = RegionBounds::new(
-            GuestVAddr::new(HOS_ASLR_START_39),
-            ByteLen::new(self.address_limit.saturating_sub(HOS_ASLR_START_39)),
-        );
+        let aslr_region = self.aslr_region();
         match state {
             MemoryState::Normal => self.heap_region.contains_range(addr, size),
             MemoryState::Ipc | MemoryState::NonSecureIpc | MemoryState::NonDeviceIpc => {
@@ -1676,6 +1772,7 @@ impl KPageTable {
         size: u64,
         code_start: u64,
         code_end: u64,
+        limit: u64,
     ) -> Result<RegionBounds, PageTableError> {
         let Some(mut start) = ByteLen::new(*cursor)
             .align_up(HOS_REGION_ALIGNMENT)
@@ -1711,7 +1808,7 @@ impl KPageTable {
             };
             end = new_end;
         }
-        if end > HOS_VA_LIMIT_39 {
+        if end > limit {
             return Err(PageTableError::OutOfAddressSpace {
                 addr: GuestVAddr::new(start),
                 len: ByteLen::new(size),
@@ -1998,8 +2095,9 @@ mod tests {
     use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, Platform};
 
     use super::{
-        DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HOS_VA_BITS_39,
-        HOS_VA_LIMIT_39, HeapGrowthError, KPageTable, PageTableConfig, PageTableError,
+        DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
+        HOS_REGION_ALIGNMENT, HOS_VA_BITS_39, HOS_VA_LIMIT_32, HOS_VA_LIMIT_39, HeapGrowthError,
+        KPageTable, PageTableConfig, PageTableError,
         ZeroedPhysicalReceipt,
     };
     use crate::memory_types::{
@@ -2088,19 +2186,66 @@ mod tests {
         assert_eq!(s2.code_region().start, GuestVAddr::new(HOS_ASLR_START_39));
         assert_eq!(s2.clock().current(), MappingEpoch::ZERO);
 
-        // [D3] 36-bit A64 deprecated and 32-bit rejected fail-closed.
-        for (kind, bits) in [
-            (AddressSpaceKind::Bit64Deprecated, 36_u8),
-            (AddressSpaceKind::Bit32, 32),
-            (AddressSpaceKind::Bit32WithoutAlias, 32),
-        ] {
-            let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
-            cfg.address_space_kind = kind;
-            let err = KPageTable::new(cfg, clock.clone()).unwrap_err();
-            assert_eq!(err, PageTableError::UnsupportedAddressSpace { kind, bits });
-            assert_eq!(err.to_result_code(), ResultCode::KERNEL_INVALID_COMBINATION);
-            assert!(err.to_string().contains("unsupported address space"));
-        }
+        // [D3] 36-bit A64 deprecated remains rejected fail-closed.
+        let mut cfg_36 = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg_36.address_space_kind = AddressSpaceKind::Bit64Deprecated;
+        let err = KPageTable::new(cfg_36, clock.clone()).unwrap_err();
+        assert_eq!(
+            err,
+            PageTableError::UnsupportedAddressSpace {
+                kind: AddressSpaceKind::Bit64Deprecated,
+                bits: 36,
+            }
+        );
+        assert_eq!(err.to_result_code(), ResultCode::KERNEL_INVALID_COMBINATION);
+        assert!(err.to_string().contains("unsupported address space"));
+
+        // 32-bit Bit32 and Bit32WithoutAlias layouts (docs/architecture.md §6.4.5).
+        let mut cfg_32 = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg_32.address_space_kind = AddressSpaceKind::Bit32;
+        cfg_32.code_range = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_32),
+            ByteLen::new(16 * 1024 * 1024),
+        );
+        let pt32 = KPageTable::new(cfg_32, clock.clone()).unwrap();
+        assert_eq!(pt32.address_limit(), HOS_VA_LIMIT_32);
+        assert_eq!(pt32.aslr_region().start, GuestVAddr::new(HOS_ASLR_START_32));
+        assert_eq!(
+            pt32.aslr_region().size,
+            ByteLen::new(HOS_VA_LIMIT_32 - HOS_ASLR_START_32)
+        );
+        assert_eq!(pt32.alias_region().start, GuestVAddr::new(HOS_MAP_SMALL_END_32));
+        assert_eq!(pt32.alias_region().size, ByteLen::new(GIB));
+        assert_eq!(
+            pt32.heap_region().start,
+            GuestVAddr::new(HOS_MAP_SMALL_END_32 + GIB)
+        );
+        assert_eq!(pt32.heap_region().size, ByteLen::new(GIB));
+        assert!(pt32.stack_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
+        assert!(pt32.kernel_map_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
+        let (inacc32, _) = pt32.query_memory(GuestVAddr::new(HOS_VA_LIMIT_32));
+        assert_eq!(inacc32.state(), Some(MemoryState::Inaccessible));
+        assert_eq!(inacc32.base_address, GuestVAddr::new(HOS_VA_LIMIT_32));
+
+        let mut cfg_32_no_alias = cfg_32;
+        cfg_32_no_alias.address_space_kind = AddressSpaceKind::Bit32WithoutAlias;
+        let pt32_na = KPageTable::new(cfg_32_no_alias, clock.clone()).unwrap();
+        assert_eq!(pt32_na.alias_region().size, ByteLen::ZERO);
+        assert_eq!(
+            pt32_na.heap_region().start,
+            GuestVAddr::new(HOS_MAP_SMALL_END_32)
+        );
+        assert_eq!(pt32_na.heap_region().size, ByteLen::new(2 * GIB));
+        // Code range past MapSmall (1 GiB) fails closed for 32-bit.
+        let mut bad_code_32 = cfg_32;
+        bad_code_32.code_range = RegionBounds::new(
+            GuestVAddr::new(HOS_MAP_SMALL_END_32),
+            ByteLen::new(0x1000),
+        );
+        assert!(matches!(
+            KPageTable::new(bad_code_32, clock.clone()),
+            Err(PageTableError::InvalidCodeRange { .. })
+        ));
 
         // Invalid (Platform, DramLayout) pairs rejected fail-closed.
         let err_s1_12 = KPageTable::new(

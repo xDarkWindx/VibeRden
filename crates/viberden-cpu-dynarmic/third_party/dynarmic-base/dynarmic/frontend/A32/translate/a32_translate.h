@@ -7,9 +7,13 @@
  */
 #pragma once
 
+#include <array>
+#include <memory>
+
 #include "common/common_types.h"
 
 #include "dynarmic/interface/A32/arch_version.h"
+#include "dynarmic/interface/A32/coprocessor.h"
 
 namespace Dynarmic::IR {
 class Block;
@@ -32,6 +36,10 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// Optional pointer to the core's coprocessor table so unsupported coprocessor
+    /// instructions raise `Exception::UndefinedInstruction` at the exact faulting PC.
+    const std::array<std::shared_ptr<Coprocessor>, 16>* coprocessors = nullptr;
 };
 
 /**

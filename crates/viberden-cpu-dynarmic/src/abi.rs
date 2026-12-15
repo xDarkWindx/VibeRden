@@ -149,11 +149,6 @@ pub const CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS: u32 = 0x0000_0100;
 /// Bitmask of all known `ViberdenCpuConfig::config_flags` bits (`0..=8`).
 pub const CONFIG_FLAGS_ALL_KNOWN: u32 = 0x0000_01FF;
 
-/// `ViberdenDynarmicAbiInfo::flags` bit 0: image exports the 12 additive A32 symbols.
-pub const ABI_FLAG_SUPPORTS_A32: u32 = 0x0000_0001;
-/// Bitmask of all known `ViberdenDynarmicAbiInfo::flags` bits.
-pub const ABI_FLAGS_ALL_KNOWN: u32 = ABI_FLAG_SUPPORTS_A32;
-
 /// Dynamic library variant enforced under `PolicyBoundary::Process`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,7 +362,21 @@ pub struct ViberdenCpuContext {
     pub reserved: u32,
 }
 
-/// 2b. `ViberdenCpuContextA32` (344 bytes, align 8).
+/// 2b. `ViberdenDynarmicA32AbiInfo` (16 bytes, align 4) — returned by optional A32 discovery symbol.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ViberdenDynarmicA32AbiInfo {
+    /// Must equal [`VIBERDEN_DYNARMIC_ABI_VERSION`].
+    pub abi_version: u32,
+    /// Must equal `16`.
+    pub struct_size: u32,
+    /// Must equal `344` (`size_of::<ViberdenCpuContextA32>()`).
+    pub context_a32_struct_size: u32,
+    /// Explicit zero padding (`!= 0` rejected fail-closed).
+    pub reserved: u32,
+}
+
+/// 2c. `ViberdenCpuContextA32` (344 bytes, align 8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViberdenCpuContextA32 {
@@ -661,6 +670,13 @@ const _: () = {
     assert!(offset_of!(ViberdenCpuContext, fpsr) == 800);
     assert!(offset_of!(ViberdenCpuContext, reserved) == 804);
 
+    assert!(size_of::<ViberdenDynarmicA32AbiInfo>() == 16);
+    assert!(align_of::<ViberdenDynarmicA32AbiInfo>() == 4);
+    assert!(offset_of!(ViberdenDynarmicA32AbiInfo, abi_version) == 0);
+    assert!(offset_of!(ViberdenDynarmicA32AbiInfo, struct_size) == 4);
+    assert!(offset_of!(ViberdenDynarmicA32AbiInfo, context_a32_struct_size) == 8);
+    assert!(offset_of!(ViberdenDynarmicA32AbiInfo, reserved) == 12);
+
     assert!(size_of::<ViberdenCpuContextA32>() == 344);
     assert!(align_of::<ViberdenCpuContextA32>() == 8);
     assert!(offset_of!(ViberdenCpuContextA32, r) == 0);
@@ -797,7 +813,9 @@ pub type CoreClearCacheFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle) ->
 /// `viberden_dynarmic_clear_exclusive_state` symbol signature.
 pub type CoreClearExclusiveStateFn = unsafe extern "C" fn(*mut ViberdenDynarmicHandle) -> u32;
 
-// Additive A32 C ABI v1 function pointer typedefs (12 symbols).
+// Optional additive A32 C ABI v1 function pointer typedefs (13 symbols).
+/// `viberden_dynarmic_a32_query_abi` symbol signature.
+pub type A32QueryAbiFn = unsafe extern "C" fn(*mut ViberdenDynarmicA32AbiInfo) -> u32;
 /// `viberden_dynarmic_a32_create` symbol signature.
 pub type CoreA32CreateFn = unsafe extern "C" fn(
     *const ViberdenCpuConfig,
@@ -1049,7 +1067,7 @@ pub fn validate_abi_info(
         },
     )?;
 
-    if (info.flags & !ABI_FLAGS_ALL_KNOWN) != 0 {
+    if info.flags != 0 {
         return Err(AbiValidationError::NonZeroReserved { field: "flags" });
     }
     if (info.supported_config_flags & !CONFIG_FLAGS_ALL_KNOWN) != 0 {
@@ -1062,6 +1080,35 @@ pub fn validate_abi_info(
     }
 
     Ok(arch)
+}
+
+/// Validates `ViberdenDynarmicA32AbiInfo` returned by the optional `viberden_dynarmic_a32_query_abi`
+/// discovery symbol (`#250 [B1]`).
+pub fn validate_a32_abi_info(info: &ViberdenDynarmicA32AbiInfo) -> Result<(), AbiValidationError> {
+    if info.abi_version != VIBERDEN_DYNARMIC_ABI_VERSION {
+        return Err(AbiValidationError::AbiVersionMismatch {
+            expected: VIBERDEN_DYNARMIC_ABI_VERSION,
+            actual: info.abi_version,
+        });
+    }
+    if info.struct_size != 16 {
+        return Err(AbiValidationError::StructSizeMismatch {
+            struct_name: "ViberdenDynarmicA32AbiInfo",
+            expected: 16,
+            actual: info.struct_size,
+        });
+    }
+    if info.context_a32_struct_size != 344 {
+        return Err(AbiValidationError::StructSizeMismatch {
+            struct_name: "ViberdenCpuContextA32",
+            expected: 344,
+            actual: info.context_a32_struct_size,
+        });
+    }
+    if info.reserved != 0 {
+        return Err(AbiValidationError::NonZeroReserved { field: "reserved" });
+    }
+    Ok(())
 }
 
 const fn requires_regalloc_branch_guard(debug_build: bool, mode: CoreExecutionMode) -> bool {
@@ -1717,18 +1764,59 @@ mod tests {
             Err(AbiValidationError::UnknownBackendArch { actual: 99 })
         );
 
-        let mut with_a32 = base;
-        with_a32.flags = ABI_FLAG_SUPPORTS_A32;
-        assert_eq!(
-            validate_abi_info(&with_a32, DynarmicImageKind::Base),
-            Ok(DynarmicBackendArch::X86_64)
-        );
-
         let mut bad = base;
-        bad.flags = 2;
+        bad.flags = 1;
         assert_eq!(
             validate_abi_info(&bad, DynarmicImageKind::Base),
             Err(AbiValidationError::NonZeroReserved { field: "flags" })
+        );
+
+        // #250 [B1]: validate optional A32 discovery struct independently of v1 flags == 0.
+        let valid_a32 = ViberdenDynarmicA32AbiInfo {
+            abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
+            struct_size: 16,
+            context_a32_struct_size: 344,
+            reserved: 0,
+        };
+        assert_eq!(validate_a32_abi_info(&valid_a32), Ok(()));
+
+        let mut bad_a32 = valid_a32;
+        bad_a32.abi_version = 2;
+        assert_eq!(
+            validate_a32_abi_info(&bad_a32),
+            Err(AbiValidationError::AbiVersionMismatch {
+                expected: VIBERDEN_DYNARMIC_ABI_VERSION,
+                actual: 2,
+            })
+        );
+
+        let mut bad_a32 = valid_a32;
+        bad_a32.struct_size = 12;
+        assert_eq!(
+            validate_a32_abi_info(&bad_a32),
+            Err(AbiValidationError::StructSizeMismatch {
+                struct_name: "ViberdenDynarmicA32AbiInfo",
+                expected: 16,
+                actual: 12,
+            })
+        );
+
+        let mut bad_a32 = valid_a32;
+        bad_a32.context_a32_struct_size = 340;
+        assert_eq!(
+            validate_a32_abi_info(&bad_a32),
+            Err(AbiValidationError::StructSizeMismatch {
+                struct_name: "ViberdenCpuContextA32",
+                expected: 344,
+                actual: 340,
+            })
+        );
+
+        let mut bad_a32 = valid_a32;
+        bad_a32.reserved = 1;
+        assert_eq!(
+            validate_a32_abi_info(&bad_a32),
+            Err(AbiValidationError::NonZeroReserved { field: "reserved" })
         );
 
         let mut bad = base;

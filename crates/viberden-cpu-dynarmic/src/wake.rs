@@ -226,6 +226,11 @@ impl<S: WakeSync> WakeStateCore<S> {
         self.wake_failures.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_wake_failure_for_test(&self) {
+        self.wake_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Closes wake admission, waits for all in-flight `halt_execution` calls to complete, nulls
     /// `handle`, and destroys the underlying C handle exactly once.
     pub(crate) fn close_and_destroy(&self) {

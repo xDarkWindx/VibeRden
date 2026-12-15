@@ -21,6 +21,7 @@
 #pragma comment(linker, "/export:viberden_dynarmic_invalidate_cache_range")
 #pragma comment(linker, "/export:viberden_dynarmic_clear_cache")
 #pragma comment(linker, "/export:viberden_dynarmic_clear_exclusive_state")
+#pragma comment(linker, "/export:viberden_dynarmic_a32_query_abi")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_create")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_destroy")
 #pragma comment(linker, "/export:viberden_dynarmic_a32_run")
@@ -874,7 +875,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out_in
     out_info->context_struct_size = sizeof(ViberdenCpuContext);
     out_info->halt_info_struct_size = sizeof(ViberdenHaltInfo);
     out_info->memory_fault_out_struct_size = sizeof(ViberdenMemoryFaultOut);
-    out_info->flags = VIBERDEN_ABI_FLAG_SUPPORTS_A32;
+    out_info->flags = 0;
     out_info->supported_jit_off_mask = kSupportedJitOffMask;
     out_info->supported_host_feature_mask = Dynarmic::Backend::X64::BlockOfCode::SupportedHostFeatureMask();
 
@@ -1687,24 +1688,49 @@ struct ViberdenDynarmicA32Handle final : public Dynarmic::A32::UserCallbacks {
             return;
         case Ex::NoExecuteFault: {
             suppress_one_trap_tick = true;
-            uint32_t opcode = 0;
+            uint32_t word = 0;
             ViberdenMemoryFaultOut fault{};
-            const uint32_t st = cb.memory_read_code(active_user_data, static_cast<uint64_t>(pc & ~3u), &opcode, &fault);
+            const uint32_t st = cb.memory_read_code(active_user_data, static_cast<uint64_t>(pc & ~3u), &word, &fault);
             if (st == VIBERDEN_CB_FAULT) {
                 pending_halt.Record(kPriorityMemoryFault, MakeMemoryFaultInfo(static_cast<uint64_t>(pc), fault), false);
                 if (jit) {
                     jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
                 }
-            } else if (st == VIBERDEN_CB_PANIC) {
+                return;
+            }
+            if (st == VIBERDEN_CB_PANIC) {
                 SignalCallbackPanic(false);
-            } else {
-                pending_halt.Record(
-                    kPriorityBackendError,
-                    MakeInternalFaultInfo(VIBERDEN_INTERNAL_FAULT_INVALID_STATE),
-                    false);
-                if (jit) {
-                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+                return;
+            }
+            // In Thumb mode, a 32-bit instruction straddling a page boundary may fault on the
+            // second halfword at (pc + 2) & ~3u (`[B3]`).
+            const bool is_thumb = jit && ((jit->Cpsr() & (1u << 5)) != 0u);
+            if (is_thumb) {
+                const uint16_t hw1 = static_cast<uint16_t>((pc & 2u) != 0u ? (word >> 16) : (word & 0xFFFFu));
+                if (hw1 >= 0xE800u) {
+                    const uint32_t pc2 = pc + 2u;
+                    uint32_t word2 = 0;
+                    ViberdenMemoryFaultOut fault2{};
+                    const uint32_t st2 = cb.memory_read_code(active_user_data, static_cast<uint64_t>(pc2 & ~3u), &word2, &fault2);
+                    if (st2 == VIBERDEN_CB_FAULT) {
+                        pending_halt.Record(kPriorityMemoryFault, MakeMemoryFaultInfo(static_cast<uint64_t>(pc), fault2), false);
+                        if (jit) {
+                            jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
+                        }
+                        return;
+                    }
+                    if (st2 == VIBERDEN_CB_PANIC) {
+                        SignalCallbackPanic(false);
+                        return;
+                    }
                 }
+            }
+            pending_halt.Record(
+                kPriorityBackendError,
+                MakeInternalFaultInfo(VIBERDEN_INTERNAL_FAULT_INVALID_STATE),
+                false);
+            if (jit) {
+                jit->HaltExecution(Dynarmic::HaltReason::UserDefined4);
             }
             return;
         }
@@ -1728,9 +1754,33 @@ struct ViberdenDynarmicA32Handle final : public Dynarmic::A32::UserCallbacks {
                 return;
             }
             const bool is_thumb = jit && ((jit->Cpsr() & (1u << 5)) != 0u);
-            const uint32_t opcode = is_thumb
-                ? ((pc & 2u) != 0u ? (word >> 16) : (word & 0xFFFFu))
-                : word;
+            uint32_t opcode = word;
+            if (is_thumb) {
+                const uint16_t hw1 = static_cast<uint16_t>((pc & 2u) != 0u ? (word >> 16) : (word & 0xFFFFu));
+                if (hw1 >= 0xE800u) {
+                    const uint32_t pc2 = pc + 2u;
+                    uint32_t word2 = word;
+                    if ((pc2 & ~3u) != (pc & ~3u)) {
+                        ViberdenMemoryFaultOut fault2{};
+                        const uint32_t st2 = cb.memory_read_code(active_user_data, static_cast<uint64_t>(pc2 & ~3u), &word2, &fault2);
+                        if (st2 == VIBERDEN_CB_PANIC) {
+                            SignalCallbackPanic(false);
+                            return;
+                        }
+                        if (st2 == VIBERDEN_CB_FAULT) {
+                            pending_halt.Record(kPriorityMemoryFault, MakeMemoryFaultInfo(static_cast<uint64_t>(pc), fault2), false);
+                            if (jit) {
+                                jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
+                            }
+                            return;
+                        }
+                    }
+                    const uint16_t hw2 = static_cast<uint16_t>((pc2 & 2u) != 0u ? (word2 >> 16) : (word2 & 0xFFFFu));
+                    opcode = (static_cast<uint32_t>(hw1) << 16) | static_cast<uint32_t>(hw2);
+                } else {
+                    opcode = static_cast<uint32_t>(hw1);
+                }
+            }
             ViberdenHaltInfo info{};
             info.fault_pc = static_cast<uint64_t>(pc);
             if (exception == Ex::Breakpoint) {
@@ -1958,6 +2008,18 @@ uint32_t RunOrStepA32(ViberdenDynarmicA32Handle* handle,
 
 extern "C" {
 
+VIBERDEN_API uint32_t viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo* out_info) {
+    if (out_info == nullptr) {
+        return VIBERDEN_STATUS_NULL_POINTER;
+    }
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->abi_version = VIBERDEN_DYNARMIC_ABI_VERSION;
+    out_info->struct_size = static_cast<uint32_t>(sizeof(ViberdenDynarmicA32AbiInfo));
+    out_info->context_a32_struct_size = static_cast<uint32_t>(sizeof(ViberdenCpuContextA32));
+    out_info->_reserved = 0u;
+    return VIBERDEN_STATUS_OK;
+}
+
 VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
     const ViberdenCpuConfig* config,
     const ViberdenDynarmicCallbacks* callbacks,
@@ -1988,13 +2050,18 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         config->processor_id >= config->processor_count) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
-    if (config->address_space_bits < 12u || config->address_space_bits > 48u) {
+    if (config->address_space_bits < 12u || config->address_space_bits > 32u) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
-    if ((config->config_flags & ~kBaseSupportedConfigFlags) != 0) {
+    if (config->detect_misaligned_vaddr != 0) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
-    if ((config->config_flags & VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS) != 0) {
+    constexpr uint32_t kA32ForbiddenConfigFlags =
+        VIBERDEN_CFG_HOOK_DATA_CACHE_OPS |
+        VIBERDEN_CFG_ENABLE_PAUTH_RETURNS |
+        VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS;
+    if ((config->config_flags & ~kBaseSupportedConfigFlags) != 0 ||
+        (config->config_flags & kA32ForbiddenConfigFlags) != 0) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
     if ((config->cpu_jit_off_mask & ~kSupportedJitOffMask) != 0) {
@@ -2029,6 +2096,8 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         uc.unsafe_optimizations = false;
         uc.page_table = nullptr;
         uc.fastmem_exclusive_access = false;
+        uc.enable_regalloc_branch_guard = (config->config_flags & VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD) != 0;
+        uc.host_feature_mask = config->host_feature_mask;
         uc.coprocessors[15] = handle->cp15;
 
         if (config->fastmem_arena_ptr != nullptr) {
@@ -2067,9 +2136,14 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         handle->tpidr_urw = 0u;
         handle->tpidr_uro = 0u;
 
-        // Validate normative initial state (#245 [B2]).
+        // Validate normative initial state (#245 [B2], [D7]).
         if (handle->jit->Cpsr() != kA32InitialCpsr || handle->jit->Fpscr() != 0u) {
             return VIBERDEN_STATUS_INTERNAL_ERROR;
+        }
+        for (uint32_t reg : handle->jit->Regs()) {
+            if (reg != 0u) {
+                return VIBERDEN_STATUS_INTERNAL_ERROR;
+            }
         }
         for (uint32_t reg : handle->jit->ExtRegs()) {
             if (reg != 0u) {

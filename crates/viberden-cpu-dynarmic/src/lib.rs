@@ -32,13 +32,13 @@ use viberden_types::cpu::{
 
 pub use a32::DynarmicA32;
 pub use abi::{
-    ABI_FLAG_SUPPORTS_A32, AbiValidationError, CoreExecutionMode, DynarmicBackendArch,
-    DynarmicImageKind, FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
-    ViberdenCpuContext, ViberdenCpuContextA32, ViberdenDynarmicA32Handle,
+    AbiValidationError, CoreExecutionMode, DynarmicBackendArch, DynarmicImageKind,
+    FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, ViberdenCpuContext,
+    ViberdenCpuContextA32, ViberdenDynarmicA32AbiInfo, ViberdenDynarmicA32Handle,
     ViberdenDynarmicA32Vtable, ViberdenDynarmicAbiInfo, ViberdenDynarmicCallbacks,
     ViberdenDynarmicHandle, ViberdenDynarmicVtable, ViberdenExclusiveMonitorHandle,
-    ViberdenHaltInfo, ViberdenMemoryFaultOut, validate_abi_info, validate_callbacks,
-    validate_cpu_config,
+    ViberdenHaltInfo, ViberdenMemoryFaultOut, validate_a32_abi_info, validate_abi_info,
+    validate_callbacks, validate_cpu_config,
 };
 pub use convert::{
     AbiConversionError, RawHaltEvent, data_cache_op_from_raw, data_cache_op_to_raw, halt_priority,

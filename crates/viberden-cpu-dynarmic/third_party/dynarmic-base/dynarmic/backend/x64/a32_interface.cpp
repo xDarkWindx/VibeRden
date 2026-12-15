@@ -64,7 +64,7 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
 
 struct Jit::Impl {
     Impl(Jit* jit, A32::UserConfig conf) noexcept
-        : block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
+        : block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.host_feature_mask)
         , emitter(block_of_code, conf, jit)
         , polyfill_options(GenPolyfillOptions(block_of_code))
         , conf(std::move(conf))
@@ -73,10 +73,19 @@ struct Jit::Impl {
 
     ~Impl() = default;
 
+    struct ExecutingGuard {
+        bool& flag;
+        explicit ExecutingGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ExecutingGuard() noexcept { flag = false; }
+    };
+
     HaltReason Run() {
         ASSERT(!jit_interface->is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
-        jit_interface->is_executing = true;
+        if (const auto pre = static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)); pre != HaltReason{}) {
+            return pre;
+        }
+        ExecutingGuard guard{jit_interface->is_executing};
         const CodePtr current_codeptr = [this] {
             // RSB optimization
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A32JitState::RSB_PTR_MASK;
@@ -89,17 +98,18 @@ struct Jit::Impl {
         }();
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_codeptr);
         PerformRequestedCacheInvalidation(hr);
-        jit_interface->is_executing = false;
         return hr;
     }
 
     HaltReason Step() {
         ASSERT(!jit_interface->is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
-        jit_interface->is_executing = true;
+        if (const auto pre = static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)); pre != HaltReason{}) {
+            return pre;
+        }
+        ExecutingGuard guard{jit_interface->is_executing};
         const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
         PerformRequestedCacheInvalidation(hr);
-        jit_interface->is_executing = false;
         return hr;
     }
 
@@ -110,8 +120,17 @@ struct Jit::Impl {
     }
 
     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {
+        if (length == 0) {
+            return;
+        }
+        if (start_address == 0 && length >= 0x1'0000'0000ULL) {
+            ClearCache();
+            return;
+        }
+        const std::uint64_t end64 = std::uint64_t{start_address} + std::uint64_t{length} - 1ULL;
+        const std::uint32_t end32 = end64 >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<std::uint32_t>(end64);
         std::unique_lock lock{invalidation_mutex};
-        invalid_cache_ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, static_cast<u32>(start_address + length - 1)));
+        invalid_cache_ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, end32));
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
@@ -202,7 +221,7 @@ private:
         // LocationDescriptor ctor() does important ops (like tflags) do not skip
         auto const arch_descriptor = A32::LocationDescriptor{descriptor};
         ir_block.Reset(arch_descriptor);
-        A32::Translate(ir_block, arch_descriptor, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+        A32::Translate(ir_block, arch_descriptor, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, &conf.coprocessors});
         Optimization::Optimize(ir_block, conf, polyfill_options);
         return emitter.Emit(ir_block);
     }

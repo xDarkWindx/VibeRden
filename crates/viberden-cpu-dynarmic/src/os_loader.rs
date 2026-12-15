@@ -8,14 +8,14 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
-    AbiInfoFn, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn, CoreA32ClearHaltFn,
-    CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn, CoreA32HaltExecutionFn,
-    CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn, CoreA32SetTpidruroFn,
-    CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn,
-    CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn,
-    CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn, MonitorClearFn, MonitorClearProcessorFn,
-    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicA32Vtable,
-    ViberdenDynarmicVtable,
+    A32QueryAbiFn, AbiInfoFn, CoreA32ClearCacheFn, CoreA32ClearExclusiveStateFn,
+    CoreA32ClearHaltFn, CoreA32CreateFn, CoreA32DestroyFn, CoreA32GetContextFn,
+    CoreA32HaltExecutionFn, CoreA32InvalidateCacheRangeFn, CoreA32RunFn, CoreA32SetContextFn,
+    CoreA32SetTpidruroFn, CoreA32StepFn, CoreClearCacheFn, CoreClearExclusiveStateFn,
+    CoreClearHaltFn, CoreCreateFn, CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn,
+    CoreInvalidateCacheRangeFn, CoreRunFn, CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn,
+    MonitorClearFn, MonitorClearProcessorFn, MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn,
+    ViberdenDynarmicA32Vtable, ViberdenDynarmicVtable,
 };
 use crate::library::DynarmicLoadError;
 
@@ -60,6 +60,7 @@ const SYM_INVALIDATE_CACHE_RANGE: &CStr = c"viberden_dynarmic_invalidate_cache_r
 const SYM_CLEAR_CACHE: &CStr = c"viberden_dynarmic_clear_cache";
 const SYM_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_clear_exclusive_state";
 
+const SYM_A32_QUERY_ABI: &CStr = c"viberden_dynarmic_a32_query_abi";
 const SYM_A32_CREATE: &CStr = c"viberden_dynarmic_a32_create";
 const SYM_A32_DESTROY: &CStr = c"viberden_dynarmic_a32_destroy";
 const SYM_A32_RUN: &CStr = c"viberden_dynarmic_a32_run";
@@ -226,6 +227,17 @@ pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
         clear_cache,
         clear_exclusive_state,
     })
+}
+
+/// Probes the optional A32 discovery symbol `viberden_dynarmic_a32_query_abi` (`#250 [B1]`).
+///
+/// # Safety
+/// If present, the exported symbol must match [`A32QueryAbiFn`].
+pub(crate) unsafe fn resolve_a32_query_abi<R: SymbolResolver>(
+    resolver: &R,
+) -> Option<A32QueryAbiFn> {
+    // SAFETY: Caller guarantees the symbol signature matches `A32QueryAbiFn`.
+    unsafe { resolve_typed(resolver, SYM_A32_QUERY_ABI) }.ok()
 }
 
 /// Resolves all 12 additive A32 C ABI v1 symbols in deterministic order, failing closed on the

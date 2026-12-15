@@ -83,7 +83,7 @@ FP::FPCR A32EmitContext::FPCR(bool fpcr_controlled) const {
 
 A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_interface)
         : EmitX64(code), conf(std::move(conf)), jit_interface(jit_interface) {
-    if (this->conf.very_verbose_debugging_output) {
+    if (this->conf.enable_regalloc_branch_guard || this->conf.very_verbose_debugging_output) {
         code.SetOpenBranchGuard(true);
     }
     GenFastmemFallbacks();
@@ -91,7 +91,7 @@ A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_in
     code.PreludeComplete();
     ClearFastDispatchTable();
 
-    if (conf.fastmem_pointer.has_value()) {
+    if (this->conf.fastmem_pointer.has_value()) {
         exception_handler.SetFastmemCallback([this](u64 rip_) {
             return FastmemCallback(rip_);
         });
@@ -777,8 +777,8 @@ void A32EmitX64::EmitA32CallSupervisor(A32EmitContext& ctx, IR::Inst* inst) {
         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
-        code.SwitchMxcsrOnEntry();
     }
+    code.SwitchMxcsrOnEntry();
 }
 
 void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
@@ -805,8 +805,8 @@ void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
         Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(conf.callbacks).EmitCall(code);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], code.ABI_RETURN);
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
-        code.SwitchMxcsrOnEntry();
     }
+    code.SwitchMxcsrOnEntry();
 }
 
 static u32 GetFpscrImpl(A32JitState* jit_state) {
@@ -871,6 +871,7 @@ static void EmitCoprocessorException(BlockOfCode& code, A32EmitContext& ctx, con
         code.mov(param[0], pc);
         code.mov(param[1], static_cast<u64>(A32::Exception::UndefinedInstruction));
     });
+    code.SwitchMxcsrOnEntry();
     code.ForceReturnFromRunCode();
 }
 
@@ -1179,6 +1180,10 @@ bool EmitTerminalImpl(A32EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
         e.code.ReturnFromRunCode();
     } else {
         if (e.conf.enable_cycle_counting) {
+            // Check halt_reason before taking the linked block so UserDefined1..4 are never masked (`[D5]`).
+            Xbyak::Label force_exit;
+            e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A32JitState, halt_reason)], 0);
+            e.code.jne(force_exit);
             e.code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jg);
             if (const auto next_bb = e.GetBasicBlock(terminal.next)) {
@@ -1186,6 +1191,7 @@ bool EmitTerminalImpl(A32EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
             } else {
                 e.EmitPatchJg(terminal.next);
             }
+            e.code.L(force_exit);
         } else {
             e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A32JitState, halt_reason)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jz);
@@ -1203,6 +1209,12 @@ bool EmitTerminalImpl(A32EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
 }
 
 bool EmitTerminalImpl(A32EmitX64& e, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+    // Under cycle counting or backward branches, check halt_reason and cycle budget so tight
+    // `B .` loops cannot spin past the budget or mask PAUSE/STOP (`[D5]`).
+    if (e.conf.enable_cycle_counting ||
+        A32::LocationDescriptor{terminal.next}.PC() <= A32::LocationDescriptor{initial_location}.PC()) {
+        return EmitTerminalImpl(e, IR::Term::LinkBlock{terminal.next}, initial_location, is_single_step);
+    }
     e.EmitSetUpperLocationDescriptor(terminal.next, initial_location);
     if (!e.conf.HasOptimization(OptimizationFlag::BlockLinking) || is_single_step) {
         e.code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{terminal.next}.PC());

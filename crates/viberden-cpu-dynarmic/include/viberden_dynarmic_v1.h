@@ -128,10 +128,6 @@ typedef uint8_t ViberdenFastmemFaultSiteMode;
 #define VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS (1u << 8)
 #define VIBERDEN_CFG_ALL_KNOWN 0x000001FFu
 
-/* ViberdenDynarmicAbiInfo::flags bitmask (offset 36) */
-#define VIBERDEN_ABI_FLAG_SUPPORTS_A32 (1u << 0)
-#define VIBERDEN_ABI_FLAGS_ALL_KNOWN   VIBERDEN_ABI_FLAG_SUPPORTS_A32
-
 /* Opaque handles */
 typedef struct ViberdenDynarmicHandle ViberdenDynarmicHandle;
 typedef struct ViberdenDynarmicA32Handle ViberdenDynarmicA32Handle;
@@ -179,7 +175,19 @@ VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuContext) == 808, "ViberdenCpuContext si
 VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuContext) == 8, "ViberdenCpuContext align must be 8");
 VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContext, _reserved) == 804, "ViberdenCpuContext._reserved offset");
 
-/* 2b. ViberdenCpuContextA32 (344 bytes, align 8) */
+/* 2b. ViberdenDynarmicA32AbiInfo (16 bytes, align 4) — returned by optional A32 discovery symbol */
+typedef struct ViberdenDynarmicA32AbiInfo {
+    uint32_t abi_version;             /*  0: must equal VIBERDEN_DYNARMIC_ABI_VERSION (1) */
+    uint32_t struct_size;             /*  4: 16 */
+    uint32_t context_a32_struct_size; /*  8: 344 */
+    uint32_t _reserved;               /* 12: must be 0 */
+} ViberdenDynarmicA32AbiInfo;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicA32AbiInfo) == 16, "ViberdenDynarmicA32AbiInfo size must be 16");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenDynarmicA32AbiInfo) == 4, "ViberdenDynarmicA32AbiInfo align must be 4");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicA32AbiInfo, _reserved) == 12, "ViberdenDynarmicA32AbiInfo._reserved offset");
+
+/* 2c. ViberdenCpuContextA32 (344 bytes, align 8) */
 typedef struct ViberdenCpuContextA32 {
     uint32_t r[16];        /*   0: R0..R15 (R13=SP, R14=LR, R15=PC) */
     uint32_t ext_regs[64]; /*  64: VFP/NEON S0..S31 / D0..D31 / Q0..Q15 */
@@ -329,7 +337,8 @@ uint32_t viberden_dynarmic_invalidate_cache_range(ViberdenDynarmicHandle* handle
 uint32_t viberden_dynarmic_clear_cache(ViberdenDynarmicHandle* handle);
 uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHandle* handle);
 
-/* Additive A32 C ABI v1 functions (12 symbols; present iff VIBERDEN_ABI_FLAG_SUPPORTS_A32) */
+/* Optional additive A32 C ABI v1 functions (13 symbols; discovered lazily via query_abi) */
+uint32_t viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo* out_info);
 uint32_t viberden_dynarmic_a32_create(const ViberdenCpuConfig* config,
                                       const ViberdenDynarmicCallbacks* callbacks,
                                       size_t context_a32_size,

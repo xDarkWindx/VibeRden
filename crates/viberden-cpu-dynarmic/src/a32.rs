@@ -21,15 +21,22 @@ use viberden_types::cpu::{
 };
 
 use crate::abi::{
-    AbiValidationError, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS, CoreExecutionMode,
-    VIBERDEN_STATUS_OK, ViberdenCpuConfig, ViberdenCpuContextA32, ViberdenDynarmicA32Handle,
-    ViberdenDynarmicA32Vtable, ViberdenHaltInfo, validate_callbacks, validate_cpu_config,
+    AbiValidationError, CONFIG_FLAG_ENABLE_PAUTH_RETURNS, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, VIBERDEN_STATUS_OK, ViberdenCpuConfig,
+    ViberdenCpuContextA32, ViberdenDynarmicA32Handle, ViberdenDynarmicA32Vtable, ViberdenHaltInfo,
+    validate_callbacks, validate_cpu_config,
 };
 use crate::convert::RawHaltEvent;
 use crate::library::{ExclusiveMonitor, ExclusiveMonitorInner, LoadedDynarmicImage};
 use crate::trampoline::build_callbacks;
 use crate::wake::DynarmicA32WakeState;
 use crate::{DynarmicCoreError, FastmemArenaOwner, status_to_i32};
+
+const FORBIDDEN_A32_CONFIG_FLAGS: [u32; 3] = [
+    CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS,
+    CONFIG_FLAG_ENABLE_PAUTH_RETURNS,
+];
 
 /// Dynarmic A32 CPU backend over the additive C ABI v1 A32 symbols (`dynarmic-base`).
 ///
@@ -103,7 +110,7 @@ impl<E: CpuEnv> DynarmicA32<E> {
         mode: CoreExecutionMode,
         fastmem_arena: Option<Arc<dyn FastmemArenaOwner>>,
     ) -> Result<Self, DynarmicCoreError> {
-        let Some(&vtable) = image.a32_vtable() else {
+        let Ok(vtable) = image.resolve_a32_vtable() else {
             return Err(DynarmicCoreError::A32NotSupported {
                 image: image.kind(),
             });
@@ -117,10 +124,27 @@ impl<E: CpuEnv> DynarmicA32<E> {
         if config.exclusive_monitor != monitor.raw_ptr() {
             return Err(DynarmicCoreError::MonitorHandleMismatch);
         }
-        if (config.config_flags & CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS) != 0 {
+        if config.address_space_bits > 32 {
             return Err(DynarmicCoreError::Validation(
                 AbiValidationError::InvalidConfig {
-                    reason: "A32 does not allow fastmem_exclusive_access",
+                    reason: "A32 address_space_bits must be <= 32",
+                },
+            ));
+        }
+        if config.detect_misaligned_vaddr != 0 {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "A32 does not support detect_misaligned_vaddr",
+                },
+            ));
+        }
+        if FORBIDDEN_A32_CONFIG_FLAGS
+            .iter()
+            .any(|&flag| (config.config_flags & flag) != 0)
+        {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "config_flags contains flags unsupported by A32",
                 },
             ));
         }
@@ -255,9 +279,12 @@ impl<E: CpuEnv> DynarmicA32<E> {
 
             match RawHaltEvent::try_from(&halt_info) {
                 Ok(RawHaltEvent::Resolved(reason)) => {
-                    if (is_step && matches!(reason, HaltReason::TicksExhausted))
-                        || (!is_step && matches!(reason, HaltReason::StepComplete))
-                    {
+                    let mismatched = if is_step {
+                        matches!(reason, HaltReason::TicksExhausted)
+                    } else {
+                        matches!(reason, HaltReason::StepComplete)
+                    };
+                    if mismatched {
                         return HaltReason::InternalFault(InternalFaultKind::InvalidState);
                     }
                     return reason;
@@ -293,9 +320,8 @@ impl<E: CpuEnv> DynarmicA32<E> {
         }
         if raw_ctx.reserved != 0 {
             self.record_state_failure();
-            let low = u32::try_from(raw_ctx.reserved & 0xFFFF_FFFF).unwrap_or(u32::MAX);
             return Err(CpuStateError::InvalidAbiPayload {
-                reserved_bits: if low != 0 { low } else { u32::MAX },
+                reserved_bits: u32::try_from(raw_ctx.reserved).unwrap_or(u32::MAX),
             });
         }
         Ok(raw_ctx)
@@ -369,6 +395,9 @@ impl<E: CpuEnv> DynarmicA32<E> {
         let Ok(addr32) = u32::try_from(addr.get()) else {
             return Ok(());
         };
+        if addr32 == 0 && len.get() >= 0x1_0000_0000 {
+            return self.clear_cache_core();
+        }
         let max_len = u64::from(u32::MAX.saturating_sub(addr32)).saturating_add(1);
         let clamped_len = u32::try_from(len.get().min(max_len)).unwrap_or(u32::MAX);
         // SAFETY: `handle` is exclusively owned by `&mut self`.
@@ -457,9 +486,8 @@ impl TryFrom<&ViberdenCpuContextA32> for CpuContextA32 {
 
     fn try_from(raw: &ViberdenCpuContextA32) -> Result<Self, Self::Error> {
         if raw.reserved != 0 {
-            let low = u32::try_from(raw.reserved & 0xFFFF_FFFF).unwrap_or(u32::MAX);
             return Err(CpuStateError::InvalidAbiPayload {
-                reserved_bits: if low != 0 { low } else { u32::MAX },
+                reserved_bits: u32::try_from(raw.reserved).unwrap_or(u32::MAX),
             });
         }
         Ok(Self {
@@ -737,12 +765,14 @@ mod tests {
         let image = reg
             .load_from_path(DynarmicImageKind::Base, base_library_path())
             .expect("load base library");
+        // #250 [B1]: strict v1 A64 ABI info has flags == 0 while A32 is discovered lazily.
+        assert_eq!(image.abi_info().flags, 0);
         assert!(image.supports_a32());
         let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
         let cfg = base_a32_config(&monitor);
 
         // Size mismatch on raw a32_create must fail closed with VIBERDEN_STATUS_SIZE_MISMATCH.
-        let vtable = *image.a32_vtable().expect("a32 vtable");
+        let vtable = image.resolve_a32_vtable().expect("a32 vtable");
         let cbs = build_callbacks::<DummyA32Env>();
         let mut raw = ptr::null_mut();
         // SAFETY: Valid pointers, deliberately passing wrong context_a32_size.
@@ -812,5 +842,363 @@ mod tests {
                 image: DynarmicImageKind::Base,
             }
         );
+    }
+
+    #[derive(Debug)]
+    struct BadFastmemOwner {
+        bits: u32,
+        buf: Box<[u8; 64]>,
+    }
+
+    // SAFETY: Test-only owner whose pointer is non-null and never actually dereferenced because
+    // `new_with_fastmem` rejects `bits != 32` before calling into C++.
+    unsafe impl FastmemArenaOwner for BadFastmemOwner {
+        fn arena_ptr(&self) -> *mut c_void {
+            ptr::from_ref(self.buf.as_ref()).cast_mut().cast::<c_void>()
+        }
+        fn address_space_bits(&self) -> u32 {
+            self.bits
+        }
+        fn arena_size(&self) -> u64 {
+            1_u64 << self.bits
+        }
+    }
+
+    struct MiniA32Env {
+        code: [u32; 4],
+        ticks: u64,
+        clear_ex: u64,
+    }
+
+    impl CpuEnv for MiniA32Env {
+        fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            let idx = usize::try_from((addr.get().wrapping_sub(0x1000)) >> 2).unwrap_or(99);
+            self.code.get(idx).copied().ok_or(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u8(&mut self, addr: GuestVAddr, _: u8) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u16(&mut self, addr: GuestVAddr, _: u16) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u32(&mut self, addr: GuestVAddr, _: u32) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u64(&mut self, addr: GuestVAddr, _: u64) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u128(&mut self, addr: GuestVAddr, _: u128) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            self.read_u8(addr)
+        }
+        fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            self.read_u16(addr)
+        }
+        fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.read_u32(addr)
+        }
+        fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            self.read_u64(addr)
+        }
+        fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            self.read_u128(addr)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            addr: GuestVAddr,
+            _: u8,
+            _: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u8(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            addr: GuestVAddr,
+            _: u16,
+            _: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u16(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            addr: GuestVAddr,
+            _: u32,
+            _: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u32(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            addr: GuestVAddr,
+            _: u64,
+            _: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u64(addr, 0).map(|()| false)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            addr: GuestVAddr,
+            _: u128,
+            _: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u128(addr, 0).map(|()| false)
+        }
+        fn clear_exclusive(&mut self) {
+            self.clear_ex = self.clear_ex.saturating_add(1);
+        }
+        fn is_read_only_memory(&self, _: GuestVAddr) -> bool {
+            false
+        }
+        fn data_cache_op(&mut self, _: DataCacheOp, _: GuestVAddr) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _: InstructionCacheOp, _: GuestVAddr) {}
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks = self.ticks.saturating_sub(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            self.ticks
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+    }
+
+    #[test]
+    fn a32_wrapper_lifecycle_errors_control_ops_and_debug() {
+        let reg = ImageRegistry::new();
+        let image = reg
+            .load_from_path(DynarmicImageKind::Base, base_library_path())
+            .expect("load base");
+        let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+        let mut cfg = base_a32_config(&monitor);
+        cfg.address_space_bits = 28; // valid <= 32
+
+        let bad_owner = Arc::new(BadFastmemOwner {
+            bits: 36,
+            buf: Box::new([0; 64]),
+        });
+        assert_eq!(
+            DynarmicA32::<MiniA32Env>::new_with_fastmem(
+                image.clone(),
+                &monitor,
+                &cfg,
+                CoreExecutionMode::Exact,
+                bad_owner,
+            )
+            .unwrap_err(),
+            DynarmicCoreError::Validation(AbiValidationError::InvalidConfig {
+                reason: "A32 fastmem requires a 32-bit (4 GiB) address space",
+            })
+        );
+        assert!(
+            format!(
+                "{}",
+                DynarmicCoreError::A32NotSupported {
+                    image: DynarmicImageKind::Base,
+                }
+            )
+            .contains("A32")
+        );
+
+        let mut core =
+            DynarmicA32::<MiniA32Env>::new(image, &monitor, &cfg, CoreExecutionMode::Exact)
+                .expect("create A32");
+        assert_eq!(core.state_op_failures(), 0);
+        assert_eq!(core.control_op_failures(), 0);
+        assert_eq!(core.wake_failures(), 0);
+        core.wake_state.record_wake_failure_for_test();
+        assert_eq!(core.wake_failures(), 1);
+        assert!(format!("{core:?}").contains("DynarmicA32"));
+
+        // TryFrom<&ViberdenCpuContextA32> reserved checks.
+        let bad_low = ViberdenCpuContextA32 {
+            reserved: 0x1234,
+            ..ViberdenCpuContextA32::default()
+        };
+        assert_eq!(
+            CpuContextA32::try_from(&bad_low),
+            Err(CpuStateError::InvalidAbiPayload {
+                reserved_bits: 0x1234,
+            })
+        );
+        let bad_hi = ViberdenCpuContextA32 {
+            reserved: 1_u64 << 40,
+            ..ViberdenCpuContextA32::default()
+        };
+        assert_eq!(
+            CpuContextA32::try_from(&bad_hi),
+            Err(CpuStateError::InvalidAbiPayload {
+                reserved_bits: u32::MAX,
+            })
+        );
+
+        // State failure counter increments on bad set_context.
+        assert!(core.set_context_raw(&bad_low).is_err());
+        assert_eq!(core.state_op_failures(), 1);
+        assert!(core.set_context_raw(&bad_low).is_err());
+        assert_eq!(core.state_op_failures(), 2);
+
+        // set_tpidruro + take_interrupt + clear_exclusive_state.
+        core.set_tpidruro(0x55AA_1122).expect("set_tpidruro");
+        assert_eq!(core.context().expect("ctx").tpidr_uro, 0x55AA_1122);
+        core.interrupt_handle().request(InterruptMask::IRQ);
+        assert_eq!(
+            core.take_interrupt(InterruptMask::IRQ).expect("take"),
+            InterruptMask::IRQ
+        );
+
+        let mut env = MiniA32Env {
+            code: [0xE3A0_0001, 0xE3A0_0002, 0xEF00_0001, 0xEF00_0001],
+            ticks: 0,
+            clear_ex: 0,
+        };
+        core.clear_exclusive_state(&mut env).expect("clear_ex");
+        assert_eq!(env.clear_ex, 1);
+
+        // step() executes with ticks == 0 while run() returns TicksExhausted.
+        let mut ctx = CpuContextA32::default();
+        ctx.set_pc(0x1000);
+        core.set_context(&ctx).expect("set_ctx");
+        assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 1);
+
+        // SMC: modify instruction at 0x1000; invalidating unrelated 0x2000 must NOT clear 0x1000.
+        env.code[0] = 0xE3A0_0009; // MOV r0, #9
+        core.invalidate_cache_range(GuestVAddr::new(0x2000), ByteLen::new(4))
+            .expect("unrelated invalidate");
+        core.set_context(&ctx).expect("reset pc");
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 1);
+
+        // Invalidating [0x2000, 0x2000 + 4GiB) must NOT clear 0x1000 (kills addr32 == 0 -> != 0).
+        core.invalidate_cache_range(GuestVAddr::new(0x2000), ByteLen::new(0x1_0000_0000))
+            .expect("high 4GiB clamp");
+        core.set_context(&ctx).expect("reset pc");
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 1);
+
+        // Invalidating [0, 4) also must NOT clear 0x1000 (kills >= -> < and && -> ||).
+        core.invalidate_cache_range(GuestVAddr::new(0), ByteLen::new(4))
+            .expect("low invalidate");
+        core.set_context(&ctx).expect("reset pc");
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 1);
+
+        // Invalidating [0x1000, 0x1004) DOES recompile 0x1000.
+        core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(0))
+            .expect("zero len");
+        core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(4))
+            .expect("smc invalidate");
+        core.set_context(&ctx).expect("reset pc");
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 9);
+
+        // Invalidating full 4 GiB [0, 1<<32) clears cache and recompiles 0x1000.
+        env.code[0] = 0xE3A0_0007; // MOV r0, #7
+        core.invalidate_cache_range(GuestVAddr::new(0), ByteLen::new(0x1_0000_0000))
+            .expect("full 4GiB");
+        core.set_context(&ctx).expect("reset pc");
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().expect("ctx").r[0], 7);
+
+        // Poisoned core fails all control ops and run().
+        core.record_control_failure(InternalFaultKind::BackendError);
+        assert_eq!(core.control_op_failures(), 1);
+        assert_eq!(
+            core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(4)),
+            Err(CpuControlError::InvalidState)
+        );
+        assert_eq!(core.clear_cache(), Err(CpuControlError::InvalidState));
+        assert_eq!(
+            core.clear_exclusive_state(&mut env),
+            Err(CpuControlError::InvalidState)
+        );
+        assert_eq!(
+            core.run(&mut env),
+            HaltReason::InternalFault(InternalFaultKind::BackendError)
+        );
+
+        // Drop closes wake_state handle.
+        let wake_ref = Arc::clone(&core.wake_state);
+        assert!(!wake_ref.raw_handle().is_null());
+        drop(core);
+        assert!(wake_ref.raw_handle().is_null());
     }
 }

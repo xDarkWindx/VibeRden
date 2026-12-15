@@ -16,6 +16,12 @@ bool TranslatorVisitor::arm_CDP(Cond cond, size_t opc1, CoprocReg CRn, CoprocReg
     const bool two = cond == Cond::NV;
 
     if (two || ArmConditionPassed(cond)) {
+        if (options.coprocessors != nullptr) {
+            const auto& coproc = (*options.coprocessors)[coproc_no];
+            if (!coproc || !coproc->CompileInternalOperation(two, static_cast<unsigned>(opc1), CRd, CRn, CRm, static_cast<unsigned>(opc2))) {
+                return RaiseException(Exception::UndefinedInstruction);
+            }
+        }
         ir.CoprocInternalOperation(coproc_no, two, opc1, CRd, CRn, CRm, opc2);
     }
     return true;
@@ -65,6 +71,12 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
     const bool two = cond == Cond::NV;
 
     if (two || ArmConditionPassed(cond)) {
+        if (options.coprocessors != nullptr) {
+            const auto& coproc = (*options.coprocessors)[coproc_no];
+            if (!coproc || std::holds_alternative<std::monostate>(coproc->CompileSendOneWord(two, static_cast<unsigned>(opc1), CRn, CRm, static_cast<unsigned>(opc2)))) {
+                return RaiseException(Exception::UndefinedInstruction);
+            }
+        }
         ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
     }
     return true;
@@ -83,6 +95,12 @@ bool TranslatorVisitor::arm_MCRR(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
     const bool two = cond == Cond::NV;
 
     if (two || ArmConditionPassed(cond)) {
+        if (options.coprocessors != nullptr) {
+            const auto& coproc = (*options.coprocessors)[coproc_no];
+            if (!coproc || std::holds_alternative<std::monostate>(coproc->CompileSendTwoWords(two, static_cast<unsigned>(opc), CRm))) {
+                return RaiseException(Exception::UndefinedInstruction);
+            }
+        }
         ir.CoprocSendTwoWords(coproc_no, two, opc, CRm, ir.GetRegister(t), ir.GetRegister(t2));
     }
     return true;
@@ -97,6 +115,12 @@ bool TranslatorVisitor::arm_MRC(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
     const bool two = cond == Cond::NV;
 
     if (two || ArmConditionPassed(cond)) {
+        if (options.coprocessors != nullptr) {
+            const auto& coproc = (*options.coprocessors)[coproc_no];
+            if (!coproc || std::holds_alternative<std::monostate>(coproc->CompileGetOneWord(two, static_cast<unsigned>(opc1), CRn, CRm, static_cast<unsigned>(opc2)))) {
+                return RaiseException(Exception::UndefinedInstruction);
+            }
+        }
         const auto word = ir.CoprocGetOneWord(coproc_no, two, opc1, CRn, CRm, opc2);
         if (t != Reg::PC) {
             ir.SetRegister(t, word);
@@ -121,6 +145,12 @@ bool TranslatorVisitor::arm_MRRC(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
     const bool two = cond == Cond::NV;
 
     if (two || ArmConditionPassed(cond)) {
+        if (options.coprocessors != nullptr) {
+            const auto& coproc = (*options.coprocessors)[coproc_no];
+            if (!coproc || std::holds_alternative<std::monostate>(coproc->CompileGetTwoWords(two, static_cast<unsigned>(opc), CRm))) {
+                return RaiseException(Exception::UndefinedInstruction);
+            }
+        }
         const auto two_words = ir.CoprocGetTwoWords(coproc_no, two, opc, CRm);
         ir.SetRegister(t, ir.LeastSignificantWord(two_words));
         ir.SetRegister(t2, ir.MostSignificantWord(two_words).result);

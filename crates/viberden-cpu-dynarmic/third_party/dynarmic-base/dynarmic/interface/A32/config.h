@@ -274,6 +274,12 @@ struct UserConfig {
 
     /// Internal use only
     bool very_verbose_debugging_output = false;
+
+    /// Guard against open-branch register allocation bugs across instructions.
+    bool enable_regalloc_branch_guard = false;
+
+    /// Bitmask of host CPU features to disable (0 = use all detected host features).
+    std::uint64_t host_feature_mask = 0;
 };
 
 }  // namespace A32

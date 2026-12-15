@@ -483,119 +483,119 @@ fn fixture_f2i_s32_f32_trunc_neg() -> Vec<u8> {
     )
 }
 
-// Golden corpus digests pinned to TRANSLATOR_REVISION = 14.
+// Golden corpus digests pinned to TRANSLATOR_REVISION = 15.
 // Any change to emitted SPIR-V without bumping TRANSLATOR_REVISION fails this test (§8.3).
 const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 14] = [
     (
         "vertex_passthrough",
         [
-            0xd8, 0xa6, 0x2e, 0xe1, 0x01, 0x1d, 0x64, 0xbc, 0xc4, 0x51, 0x83, 0xe0, 0x10, 0xa2,
-            0xe2, 0x0b, 0xe7, 0xac, 0x4d, 0x55, 0x99, 0x60, 0x1a, 0x84, 0xe7, 0xf9, 0x51, 0xe8,
-            0x8d, 0xc4, 0x51, 0x10,
+            0xe9, 0x1b, 0x2a, 0x43, 0x66, 0x49, 0x8f, 0xd3, 0xc4, 0x31, 0x69, 0x20, 0xa0, 0x92,
+            0xfb, 0x7b, 0xe7, 0xac, 0x4d, 0x11, 0x19, 0xdb, 0xba, 0xce, 0xe7, 0xf9, 0x51, 0xe8,
+            0x0d, 0xf1, 0x33, 0xe7,
         ],
     ),
     (
         "vertex_cbuf_transform",
         [
-            0xf7, 0xee, 0x9b, 0x4b, 0x91, 0xfe, 0x9d, 0x83, 0x34, 0x11, 0x21, 0x05, 0x5e, 0x3e,
-            0x21, 0xf1, 0xf3, 0x56, 0xec, 0x12, 0x20, 0xff, 0x99, 0x79, 0x98, 0x64, 0x3b, 0xb8,
-            0x39, 0x07, 0x87, 0x98,
+            0x58, 0x2a, 0xf7, 0xa7, 0x3c, 0x5b, 0x1d, 0x03, 0x34, 0xb1, 0xfb, 0x28, 0x45, 0xa2,
+            0xe0, 0x2b, 0xf3, 0x56, 0xec, 0x96, 0xff, 0xb0, 0x69, 0xa1, 0x98, 0x64, 0x3b, 0xb8,
+            0xb9, 0x25, 0x8f, 0x12,
         ],
     ),
     (
         "fragment_solid_color",
         [
-            0x14, 0x34, 0xda, 0x94, 0x90, 0xed, 0x91, 0x00, 0xa4, 0x6f, 0x09, 0x48, 0xff, 0xce,
-            0x32, 0x46, 0x9f, 0x0a, 0x95, 0x46, 0x45, 0xb6, 0x76, 0xba, 0xb8, 0xbb, 0x14, 0x0f,
-            0x1a, 0xcf, 0x04, 0xec,
+            0x8d, 0xf5, 0x21, 0x6b, 0xaa, 0x46, 0xa5, 0xfb, 0xa4, 0x4f, 0xce, 0x11, 0x31, 0x96,
+            0x57, 0x15, 0x9f, 0x0a, 0x95, 0xb2, 0x1a, 0x57, 0x46, 0x89, 0xb8, 0xbb, 0x14, 0x0f,
+            0x9a, 0xa7, 0xfd, 0xfd,
         ],
     ),
     (
         "fragment_interpolated_kil",
         [
-            0x7c, 0x3d, 0x37, 0x2e, 0xb1, 0x4a, 0x70, 0xf9, 0xe4, 0x98, 0xf0, 0x27, 0xeb, 0xd7,
-            0x4f, 0x2f, 0xef, 0x3d, 0xec, 0x14, 0xaa, 0x56, 0x8a, 0x7c, 0xa8, 0x3f, 0xdf, 0x16,
-            0xcd, 0x0d, 0xef, 0xc5,
+            0x11, 0x58, 0x86, 0x25, 0x0d, 0x79, 0xa0, 0x6b, 0xe4, 0x78, 0x28, 0xb8, 0xc8, 0x7f,
+            0xd5, 0x0c, 0xef, 0x3d, 0xec, 0x70, 0xdf, 0xc2, 0xa1, 0xed, 0xa8, 0x3f, 0xdf, 0x16,
+            0x4d, 0x2e, 0xc9, 0xca,
         ],
     ),
     (
         "fragment_predicated_alu_and_bra",
         [
-            0x9d, 0x52, 0xb7, 0xd4, 0xd6, 0x7d, 0xb3, 0xb3, 0x54, 0x5f, 0x99, 0x09, 0xd7, 0x30,
-            0x22, 0xf6, 0x7b, 0x89, 0xe2, 0x38, 0xb1, 0x62, 0xa5, 0x23, 0x47, 0xc5, 0x60, 0xfa,
-            0x7f, 0xc8, 0x64, 0x00,
+            0xaa, 0x7f, 0xf7, 0x27, 0xb5, 0x33, 0xd5, 0x6b, 0x54, 0x7f, 0x2a, 0xd7, 0x41, 0x87,
+            0x87, 0x1f, 0x7b, 0x89, 0xe2, 0x1c, 0xe2, 0xe4, 0xea, 0x42, 0x47, 0xc5, 0x60, 0xfa,
+            0xff, 0x86, 0x30, 0x3d,
         ],
     ),
     (
         "comprehensive_fp_variants",
         [
-            0xed, 0x05, 0x5f, 0xa3, 0x7d, 0x16, 0x85, 0x5b, 0x54, 0x44, 0x9a, 0x0e, 0xce, 0x21,
-            0x7b, 0x39, 0xbb, 0xd0, 0x29, 0x04, 0xb1, 0x0f, 0xc9, 0x3e, 0xed, 0x76, 0x79, 0x58,
-            0x40, 0x8b, 0xd9, 0x6a,
+            0x7e, 0x17, 0x04, 0x1c, 0x13, 0x8d, 0x29, 0xbc, 0x54, 0xe4, 0xe2, 0x62, 0x26, 0x7e,
+            0x93, 0x95, 0xbb, 0xd0, 0x29, 0x28, 0x27, 0x0b, 0x5d, 0x98, 0xed, 0x76, 0x79, 0x58,
+            0xc0, 0x59, 0xb2, 0x36,
         ],
     ),
     (
         "comprehensive_int_and_pred_variants",
         [
-            0x35, 0x0c, 0xef, 0x62, 0x38, 0x74, 0x6f, 0x79, 0x24, 0xf1, 0x66, 0x86, 0xcc, 0x3b,
-            0x13, 0xab, 0xff, 0x12, 0x92, 0xaf, 0xfe, 0x3e, 0x19, 0x5b, 0x32, 0xa2, 0xc7, 0x76,
-            0x70, 0x47, 0xbc, 0x3e,
+            0x48, 0xe8, 0x1a, 0x97, 0x19, 0x5e, 0xf6, 0xf9, 0x24, 0x91, 0x83, 0x0c, 0x23, 0x2d,
+            0x7d, 0x16, 0xff, 0x12, 0x92, 0x83, 0x85, 0x75, 0x99, 0x0e, 0x32, 0xa2, 0xc7, 0x76,
+            0xf0, 0x4a, 0xe0, 0xff,
         ],
     ),
     (
         "fmul_ftz_d2",
         [
-            0x2b, 0x50, 0xd0, 0x65, 0x55, 0xbc, 0x3c, 0x85, 0x84, 0xfc, 0xe6, 0x7f, 0x7a, 0x96,
-            0xf2, 0x7a, 0x97, 0x19, 0xb3, 0xfc, 0xd4, 0x81, 0x97, 0x7c, 0x07, 0x6a, 0xab, 0x94,
-            0xc7, 0xa2, 0x9f, 0xcd,
+            0x9a, 0x1c, 0xae, 0x02, 0xba, 0x80, 0xbb, 0x1d, 0x84, 0x9c, 0x64, 0x0e, 0x2a, 0x4e,
+            0xf7, 0xed, 0x97, 0x19, 0xb3, 0xa0, 0xe2, 0xf6, 0x31, 0x42, 0x07, 0x6a, 0xab, 0x94,
+            0x47, 0x5a, 0xfa, 0x38,
         ],
     ),
     (
         "pred_falloff_bra",
         [
-            0xeb, 0x1d, 0x72, 0xfc, 0x5d, 0x32, 0x56, 0x57, 0x54, 0xa4, 0x19, 0x6e, 0xae, 0x0c,
-            0xb7, 0xcd, 0xbb, 0x98, 0x1f, 0xe1, 0xf0, 0x4e, 0x05, 0xc7, 0x71, 0x53, 0x65, 0xa5,
-            0x3b, 0x72, 0xfc, 0xce,
+            0xf0, 0xaa, 0x62, 0xe1, 0xd4, 0x7b, 0x96, 0x29, 0x54, 0x44, 0x92, 0x4b, 0xb2, 0x3e,
+            0x5c, 0x84, 0xbb, 0x98, 0x1f, 0x55, 0x56, 0x61, 0x18, 0x9e, 0x71, 0x53, 0x65, 0xa5,
+            0xbb, 0x6e, 0x76, 0xbb,
         ],
     ),
     (
         "bfe_brev_unsigned_and_signed",
         [
-            0x28, 0xe5, 0x46, 0x29, 0x07, 0x86, 0x15, 0xfb, 0x64, 0xe6, 0xdd, 0xc1, 0xa4, 0xc4,
-            0x5c, 0xbe, 0x4f, 0x45, 0x72, 0x84, 0xfe, 0x95, 0x06, 0xe7, 0xca, 0x71, 0xfd, 0x1a,
-            0xa1, 0x2c, 0x5f, 0x5f,
+            0x5d, 0x50, 0x18, 0xd0, 0x04, 0x17, 0xcb, 0x9f, 0x64, 0x46, 0xcf, 0xc0, 0xd6, 0x51,
+            0x42, 0x9c, 0x4f, 0x45, 0x72, 0x20, 0x82, 0xf8, 0x76, 0x9a, 0xca, 0x71, 0xfd, 0x1a,
+            0x21, 0x4d, 0x9e, 0xc4,
         ],
     ),
     (
         "i2f_s32_rn_neg",
         [
-            0xda, 0xc1, 0xbb, 0xb5, 0x7a, 0xf3, 0x67, 0x5a, 0x94, 0x8d, 0x14, 0x59, 0xd6, 0x15,
-            0x1f, 0xb9, 0x8b, 0x8d, 0x48, 0xb2, 0xfe, 0xee, 0xab, 0x50, 0xf1, 0xdc, 0xac, 0xe6,
-            0x1b, 0x3f, 0xf5, 0xd5,
+            0xf5, 0x67, 0xc5, 0x6f, 0xff, 0x65, 0x35, 0x0b, 0x94, 0xed, 0x71, 0x2c, 0xae, 0x8d,
+            0x0d, 0x8a, 0x8b, 0x8d, 0x48, 0x8e, 0xe7, 0x08, 0xf6, 0x83, 0xf1, 0xdc, 0xac, 0xe6,
+            0x9b, 0x72, 0x74, 0x18,
         ],
     ),
     (
         "f2i_s32_f32_trunc_neg",
         [
-            0xcd, 0xb6, 0x00, 0x10, 0xbb, 0xd2, 0x79, 0xed, 0x14, 0x0a, 0x72, 0x8d, 0x1f, 0x9a,
-            0x98, 0x90, 0xab, 0xff, 0x1c, 0x0f, 0x91, 0x42, 0x34, 0xeb, 0xc0, 0x75, 0x74, 0xed,
-            0x22, 0xa2, 0x5d, 0xf8,
+            0x46, 0xdb, 0x08, 0x15, 0x02, 0xd6, 0xf4, 0x1d, 0x14, 0xaa, 0x11, 0xa3, 0x35, 0xbc,
+            0x7d, 0x91, 0xab, 0xff, 0x1c, 0x03, 0x3b, 0x73, 0xdb, 0xbf, 0xc0, 0x75, 0x74, 0xed,
+            0xa2, 0x9e, 0xd5, 0xf0,
         ],
     ),
     (
         "dynamic_ldc_b32_b64",
         [
-            0xd5, 0x0b, 0x77, 0xd0, 0x1d, 0x11, 0x3c, 0xdb, 0xf4, 0xe7, 0xf8, 0x20, 0xef, 0x27,
-            0x67, 0x92, 0x23, 0x5f, 0x32, 0xc3, 0xd1, 0xeb, 0x81, 0x7a, 0x81, 0xe8, 0xa1, 0x20,
-            0x7e, 0x18, 0x14, 0xf2,
+            0x7e, 0x04, 0xc9, 0xf1, 0x10, 0x1a, 0x83, 0x6d, 0xf4, 0x07, 0xa4, 0x4a, 0xae, 0x32,
+            0xfe, 0xa1, 0x23, 0x5f, 0x32, 0xc7, 0xc0, 0xe8, 0x1d, 0x0a, 0x81, 0xe8, 0xa1, 0x20,
+            0xfe, 0xe8, 0x76, 0xeb,
         ],
     ),
     (
         "imad_hi_neg_ab",
         [
-            0x56, 0xfd, 0xb7, 0x53, 0x3c, 0x7f, 0xa2, 0x63, 0xf4, 0x58, 0x87, 0x0d, 0xf9, 0x10,
-            0xea, 0xd0, 0x63, 0x85, 0x50, 0x67, 0xea, 0x88, 0xd4, 0xdb, 0x01, 0xe3, 0x15, 0xb6,
-            0xa0, 0x63, 0xb2, 0xee,
+            0xe5, 0x46, 0xf2, 0xc9, 0x04, 0xa9, 0xf1, 0x5b, 0xf4, 0x38, 0x80, 0xb6, 0x42, 0x09,
+            0xe3, 0x8c, 0x63, 0x85, 0x50, 0x63, 0x86, 0xf2, 0x14, 0xa6, 0x01, 0xe3, 0x15, 0xb6,
+            0x20, 0xe7, 0x55, 0x67,
         ],
     ),
 ];
@@ -657,7 +657,7 @@ fn fixture_i2f_s32_rn_neg() -> Vec<u8> {
 
 #[test]
 fn golden_corpus_pins_emitted_spirv_to_translator_revision() {
-    assert_eq!(TRANSLATOR_REVISION, 14);
+    assert_eq!(TRANSLATOR_REVISION, 15);
     let cfg = TranslateConfig::default();
 
     let fixtures: [(&str, Vec<u8>); 14] = [
@@ -3556,4 +3556,433 @@ fn spirv_val_validates_w22a_fp16_vector_ops() {
     );
     let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
     assert_spirv_val_ok("w22a_fp16_vector_ops", &res.spirv);
+}
+
+fn f16_to_f32_bits(h: u16) -> u32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mut frac = u32::from(h & 0x03FF);
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        let mut e = 113u32;
+        while (frac & 0x0400) == 0 {
+            frac <<= 1;
+            e = e.saturating_sub(1);
+        }
+        return sign | (e << 23) | ((frac & 0x03FF) << 13);
+    }
+    if exp == 31 {
+        return if frac == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000 | (frac << 13)
+        };
+    }
+    sign | (exp.saturating_add(112) << 23) | (frac << 13)
+}
+
+#[derive(Clone, Copy)]
+enum SpvEvalVal {
+    Scalar(u32),
+    Bool(bool),
+    Vec2(u32, u32),
+    Vec4([u32; 4]),
+}
+
+impl SpvEvalVal {
+    fn as_u32(self) -> Result<u32, String> {
+        match self {
+            Self::Scalar(v) => Ok(v),
+            _ => Err("expected scalar u32".into()),
+        }
+    }
+
+    fn as_f32(self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.as_u32()?))
+    }
+
+    fn as_bool(self) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(b),
+            _ => Err("expected bool".into()),
+        }
+    }
+}
+
+type EvalMap = std::collections::BTreeMap<u32, SpvEvalVal>;
+
+fn ev_arg(args: &[u32], idx: usize) -> Result<u32, String> {
+    args.get(idx)
+        .copied()
+        .ok_or_else(|| format!("missing arg {idx}"))
+}
+
+fn ev_val(vals: &EvalMap, args: &[u32], idx: usize) -> Result<SpvEvalVal, String> {
+    let id = ev_arg(args, idx)?;
+    vals.get(&id)
+        .copied()
+        .ok_or_else(|| format!("missing SSA id {id}"))
+}
+
+fn eval_spv_ext_inst(args: &[u32], vals: &EvalMap) -> Result<SpvEvalVal, String> {
+    match ev_arg(args, 3)? {
+        4 => Ok(SpvEvalVal::Scalar(
+            ev_val(vals, args, 4)?.as_f32()?.abs().to_bits(),
+        )),
+        38 => Ok(SpvEvalVal::Scalar(
+            ev_val(vals, args, 4)?
+                .as_u32()?
+                .min(ev_val(vals, args, 5)?.as_u32()?),
+        )),
+        41 => Ok(SpvEvalVal::Scalar(
+            ev_val(vals, args, 4)?
+                .as_u32()?
+                .max(ev_val(vals, args, 5)?.as_u32()?),
+        )),
+        50 => {
+            let a = ev_val(vals, args, 4)?.as_f32()?;
+            let b = ev_val(vals, args, 5)?.as_f32()?;
+            let c = ev_val(vals, args, 6)?.as_f32()?;
+            Ok(SpvEvalVal::Scalar(a.mul_add(b, c).to_bits()))
+        }
+        62 => {
+            let packed = ev_val(vals, args, 4)?.as_u32()?;
+            let lo = u16::try_from(packed & 0xFFFF).unwrap_or(0);
+            let hi = u16::try_from(packed >> 16).unwrap_or(0);
+            Ok(SpvEvalVal::Vec2(f16_to_f32_bits(lo), f16_to_f32_bits(hi)))
+        }
+        other => Err(format!("unsupported GLSL ext inst {other}")),
+    }
+}
+
+fn eval_spv_alu(
+    op: u16,
+    args: &[u32],
+    vals: &EvalMap,
+    shifts_checked: &mut usize,
+) -> Result<Option<SpvEvalVal>, String> {
+    let val = match op {
+        41 => SpvEvalVal::Bool(true),
+        42 => SpvEvalVal::Bool(false),
+        43 => SpvEvalVal::Scalar(ev_arg(args, 2)?),
+        124 => ev_val(vals, args, 2)?,
+        12 => eval_spv_ext_inst(args, vals)?,
+        80 if args.len() == 6 => SpvEvalVal::Vec4([
+            ev_val(vals, args, 2)?.as_u32()?,
+            ev_val(vals, args, 3)?.as_u32()?,
+            ev_val(vals, args, 4)?.as_u32()?,
+            ev_val(vals, args, 5)?.as_u32()?,
+        ]),
+        81 => {
+            let idx = ev_arg(args, 3)?;
+            let comp = match ev_val(vals, args, 2)? {
+                SpvEvalVal::Vec2(lo, hi) => {
+                    if idx == 0 {
+                        lo
+                    } else {
+                        hi
+                    }
+                }
+                SpvEvalVal::Vec4(v) => *v.get(idx as usize).ok_or("oob vec4 extract")?,
+                _ => return Err("CompositeExtract on non-vector".into()),
+            };
+            SpvEvalVal::Scalar(comp)
+        }
+        127 => SpvEvalVal::Scalar((-ev_val(vals, args, 2)?.as_f32()?).to_bits()),
+        128 => SpvEvalVal::Scalar(
+            ev_val(vals, args, 2)?
+                .as_u32()?
+                .wrapping_add(ev_val(vals, args, 3)?.as_u32()?),
+        ),
+        129 => SpvEvalVal::Scalar(
+            (ev_val(vals, args, 2)?.as_f32()? + ev_val(vals, args, 3)?.as_f32()?).to_bits(),
+        ),
+        130 => SpvEvalVal::Scalar(
+            ev_val(vals, args, 2)?
+                .as_u32()?
+                .wrapping_sub(ev_val(vals, args, 3)?.as_u32()?),
+        ),
+        133 => SpvEvalVal::Scalar(
+            (ev_val(vals, args, 2)?.as_f32()? * ev_val(vals, args, 3)?.as_f32()?).to_bits(),
+        ),
+        166 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_bool()? || ev_val(vals, args, 3)?.as_bool()?)
+        }
+        167 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_bool()? && ev_val(vals, args, 3)?.as_bool()?)
+        }
+        168 => SpvEvalVal::Bool(!ev_val(vals, args, 2)?.as_bool()?),
+        169 => {
+            if ev_val(vals, args, 2)?.as_bool()? {
+                ev_val(vals, args, 3)?
+            } else {
+                ev_val(vals, args, 4)?
+            }
+        }
+        170 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? == ev_val(vals, args, 3)?.as_u32()?)
+        }
+        171 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? != ev_val(vals, args, 3)?.as_u32()?)
+        }
+        172 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? > ev_val(vals, args, 3)?.as_u32()?)
+        }
+        174 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? >= ev_val(vals, args, 3)?.as_u32()?)
+        }
+        176 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? < ev_val(vals, args, 3)?.as_u32()?)
+        }
+        178 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_u32()? <= ev_val(vals, args, 3)?.as_u32()?)
+        }
+        180 => SpvEvalVal::Bool(
+            ev_val(vals, args, 2)?
+                .as_f32()?
+                .partial_cmp(&ev_val(vals, args, 3)?.as_f32()?)
+                == Some(std::cmp::Ordering::Equal),
+        ),
+        184 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_f32()? < ev_val(vals, args, 3)?.as_f32()?)
+        }
+        186 => {
+            SpvEvalVal::Bool(ev_val(vals, args, 2)?.as_f32()? > ev_val(vals, args, 3)?.as_f32()?)
+        }
+        194 | 196 => {
+            let lhs = ev_val(vals, args, 2)?.as_u32()?;
+            let sh = ev_val(vals, args, 3)?.as_u32()?;
+            if sh >= 32 {
+                return Err(format!(
+                    "SPIR-V shift UB: shift operand {sh} >= 32 (op={op})"
+                ));
+            }
+            *shifts_checked = shifts_checked.saturating_add(1);
+            SpvEvalVal::Scalar(if op == 194 { lhs >> sh } else { lhs << sh })
+        }
+        197 => {
+            SpvEvalVal::Scalar(ev_val(vals, args, 2)?.as_u32()? | ev_val(vals, args, 3)?.as_u32()?)
+        }
+        199 => {
+            SpvEvalVal::Scalar(ev_val(vals, args, 2)?.as_u32()? & ev_val(vals, args, 3)?.as_u32()?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(val))
+}
+
+/// Deterministically executes a straight-line emitted SPIR-V fragment module and returns
+/// `(rt0_x_u32_bits, shift_ops_checked)`. Fails immediately if any shift operand is `>= 32`.
+fn eval_spirv_fragment_rt0_u32(words: &[u32]) -> Result<(u32, usize), String> {
+    let mut vals = EvalMap::new();
+    let mut loc0_ids = Vec::new();
+    let mut rt0_var = None;
+    let mut rt0_x_ptr = None;
+    let mut rt0_out = None;
+    let mut shifts_checked = 0usize;
+    let mut i = 5usize;
+    while let Some(&w) = words.get(i) {
+        let wc = (w >> 16) as usize;
+        let op = (w & 0xFFFF) as u16;
+        let start = i.saturating_add(1);
+        let end = i.saturating_add(wc);
+        let args = words
+            .get(start..end)
+            .ok_or("truncated SPIR-V instruction")?;
+        i = end;
+        match op {
+            71 if args.get(1) == Some(&30) && args.get(2) == Some(&0) => {
+                loc0_ids.push(ev_arg(args, 0)?);
+            }
+            59 if args.get(2) == Some(&3)
+                && args.get(1).is_some_and(|id| loc0_ids.contains(id)) =>
+            {
+                rt0_var = Some(ev_arg(args, 1)?);
+            }
+            65 if rt0_var == args.get(2).copied()
+                && args.len() >= 4
+                && ev_val(&vals, args, 3)?.as_u32()? == 0 =>
+            {
+                rt0_x_ptr = Some(ev_arg(args, 1)?);
+            }
+            62 if rt0_x_ptr == args.first().copied() => {
+                rt0_out = Some(ev_val(&vals, args, 1)?.as_u32()?);
+            }
+            62 if rt0_var == args.first().copied() => {
+                if let SpvEvalVal::Vec4(v) = ev_val(&vals, args, 1)? {
+                    rt0_out = Some(v[0]);
+                }
+            }
+            _ => {
+                if let Some(v) = eval_spv_alu(op, args, &vals, &mut shifts_checked)? {
+                    vals.insert(ev_arg(args, 1)?, v);
+                }
+            }
+        }
+    }
+    Ok((
+        rt0_out.ok_or("fragment shader did not store RT0")?,
+        shifts_checked,
+    ))
+}
+
+#[test]
+fn spirv_eval_validates_w22a_delta1_b1_b2_and_d() {
+    let run_fs = |insns: &[u64], tag: &str| -> (u32, usize) {
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let stream = build_stream(hdr, insns);
+        let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+        assert_spirv_val_ok(tag, &res.spirv);
+        eval_spirv_fragment_rt0_u32(&res.spirv).unwrap()
+    };
+
+    // [B1] HADD2_reg: 0x3C00 (1.0h) + 0x0C00 (2^-12), merge=F32 (1<<49), FTZ=0, SAT=0 -> 0x3F80_0000 (not 0x3F80_0800).
+    let hadd2_f32 = (0x5D10u64 << 48) | (1u64 << 49) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let (out_hadd, shifts) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_3C00),
+            enc_mov32i(2, 0x0000_0C00),
+            hadd2_f32,
+            enc_exit(),
+        ],
+        "w22a_d1_b1_hadd2_f32",
+    );
+    assert_eq!(out_hadd, 0x3F80_0000);
+    assert!(shifts > 0);
+
+    // [B1] HMUL2_reg: 0x3C01 * 0x3C01 = (1+2^-10)^2 -> rounds in FP16 to 0x3C02 -> widens to 0x3F80_4000 (not 0x3F80_4004).
+    let hmul2_f32 = (0x5D08u64 << 48) | (1u64 << 49) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let (out_hmul, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_3C01),
+            enc_mov32i(2, 0x0000_3C01),
+            hmul2_f32,
+            enc_exit(),
+        ],
+        "w22a_d1_b1_hmul2_f32",
+    );
+    assert_eq!(out_hmul, 0x3F80_4000);
+
+    // [B1] HFMA2_reg: 0x3C00 * 0x3C00 + 0x0C00, merge=F32 -> 0x3F80_0000.
+    let hfma2_f32 =
+        (0x5D00u64 << 48) | (1u64 << 49) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let (out_hfma, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_3C00),
+            enc_mov32i(2, 0x0000_3C00),
+            enc_mov32i(3, 0x0000_0C00),
+            hfma2_f32,
+            enc_exit(),
+        ],
+        "w22a_d1_b1_hfma2_f32",
+    );
+    assert_eq!(out_hfma, 0x3F80_0000);
+
+    // [B2] HADD2_reg half-domain FTZ: 0x0001 + 0x0000 -> FTZ=1 gives 0x0000, FTZ=0 gives 0x0001.
+    let hadd2_pack = (0x5D10u64 << 48) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let hadd2_pack_ftz = hadd2_pack | (1u64 << 39);
+    let (sub_in_ftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0001),
+            enc_mov32i(2, 0x0000_0000),
+            hadd2_pack_ftz,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_sub_in_ftz1",
+    );
+    assert_eq!(sub_in_ftz & 0xFFFF, 0x0000);
+    let (sub_in_noftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0001),
+            enc_mov32i(2, 0x0000_0000),
+            hadd2_pack,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_sub_in_ftz0",
+    );
+    assert_eq!(sub_in_noftz & 0xFFFF, 0x0001);
+
+    // [B2] Two normal halfs summing to half subnormal: 0x0401 + 0x8400 -> FTZ=1 gives 0x0000, FTZ=0 gives 0x0001.
+    let (sub_out_ftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0401),
+            enc_mov32i(2, 0x0000_8400),
+            hadd2_pack_ftz,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_sub_out_ftz1",
+    );
+    assert_eq!(sub_out_ftz & 0xFFFF, 0x0000);
+    let (sub_out_noftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0401),
+            enc_mov32i(2, 0x0000_8400),
+            hadd2_pack,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_sub_out_ftz0",
+    );
+    assert_eq!(sub_out_noftz & 0xFFFF, 0x0001);
+
+    // [B2] Promoted F32 operand distinction: HSET2_reg swz_a=H1_H0, swz_b=F32 (1<<28), cmp_op=LT (1<<35).
+    // 0.0 < 2^-149 (F32 subnormal 0x0000_0001): FTZ=0 -> true (0xFFFF_FFFF), FTZ=1 -> false (0x0000_0000).
+    let hset2_prom = (0x5D18u64 << 48)
+        | (7u64 << 39)
+        | (1u64 << 35)
+        | (1u64 << 28)
+        | (2u64 << 20)
+        | PRED_PT
+        | (1u64 << 8);
+    let (prom_noftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0000),
+            enc_mov32i(2, 0x0000_0001),
+            hset2_prom,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_prom_ftz0",
+    );
+    assert_eq!(prom_noftz, 0xFFFF_FFFF);
+    let (prom_ftz, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0000),
+            enc_mov32i(2, 0x0000_0001),
+            hset2_prom | (1u64 << 50),
+            enc_exit(),
+        ],
+        "w22a_d1_b2_prom_ftz1",
+    );
+    assert_eq!(prom_ftz, 0x0000_0000);
+    // Promoted HADD2 with FTZ=1 preserves widened half subnormal 0x0001 (2^-24) because F32 FTZ threshold is 2^-126.
+    let hadd2_prom_ftz = hadd2_pack_ftz | (1u64 << 28);
+    let (prom_half_sub, _) = run_fs(
+        &[
+            enc_mov32i(1, 0x0000_0001),
+            enc_mov32i(2, 0x0000_0000),
+            hadd2_prom_ftz,
+            enc_exit(),
+        ],
+        "w22a_d1_b2_prom_keeps_half_sub",
+    );
+    assert_eq!(prom_half_sub & 0xFFFF, 0x0001);
+
+    // [D] Verify zero shift >= 32 in emit_f32_to_f16_rn for 1.0, 0.0, subnormal, 65504.0, and NaN.
+    let f2f_f16_f32 = (0x5CA8u64 << 48) | (2u64 << 10) | (1u64 << 8) | PRED_PT | (1u64 << 20);
+    for (name, bits, expected_lo) in [
+        ("1.0", 0x3F80_0000u32, 0x3C00u32),
+        ("0.0", 0x0000_0000u32, 0x0000u32),
+        ("sub", 0x3380_0000u32, 0x0001u32),
+        ("65504", 0x477F_E000u32, 0x7BFFu32),
+        ("nan", 0x7FC0_0001u32, 0x7E00u32),
+    ] {
+        let (out, sh_cnt) = run_fs(&[enc_mov32i(1, bits), f2f_f16_f32, enc_exit()], name);
+        assert!(sh_cnt > 0);
+        if name == "nan" {
+            assert_eq!(out & 0x7E00, 0x7E00);
+        } else {
+            assert_eq!(out & 0xFFFF, expected_lo, "mismatch for {name}");
+        }
+    }
 }

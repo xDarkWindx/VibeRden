@@ -170,17 +170,54 @@ impl LowerCtx<'_> {
         }
     }
 
+    fn flush_half_subnormal_to_zero(&mut self, val: ValueId) -> ValueId {
+        let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
+        let abs_mask = self.const_u32(0x7FFF_FFFF);
+        let sign_mask = self.const_u32(0x8000_0000);
+        let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
+        let min_half_norm = self.const_u32(0x3880_0000); // 2^-14 in F32
+        let is_sub = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                lhs: abs_bits,
+                rhs: min_half_norm,
+            },
+        );
+        let signed_zero_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, sign_mask));
+        let signed_zero = self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(signed_zero_bits));
+        self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: is_sub,
+                if_true: signed_zero,
+                if_false: val,
+                ty: IrType::F32,
+            },
+        )
+    }
+
+    fn flush_half_or_f32(&mut self, val: ValueId, promoted: bool) -> ValueId {
+        if promoted {
+            self.flush_subnormal_f32(val)
+        } else {
+            self.flush_half_subnormal_to_zero(val)
+        }
+    }
+
     fn apply_half_mods(
         &mut self,
         (mut lo, mut hi): (ValueId, ValueId),
         mods: FpMods,
         ftz: bool,
+        promoted: bool,
     ) -> (ValueId, ValueId) {
         lo = self.apply_fp_mods(lo, mods);
         hi = self.apply_fp_mods(hi, mods);
         if ftz {
-            lo = self.flush_subnormal_f32(lo);
-            hi = self.flush_subnormal_f32(hi);
+            lo = self.flush_half_or_f32(lo, promoted);
+            hi = self.flush_half_or_f32(hi, promoted);
         }
         (lo, hi)
     }
@@ -225,7 +262,19 @@ impl LowerCtx<'_> {
     fn merge_half2(&mut self, dest: u8, lhs: ValueId, rhs: ValueId, merge: HalfMerge) -> ValueId {
         match merge {
             HalfMerge::H1H0 => self.emit(Some(IrType::U32), Inst::PackHalf2x16(lhs, rhs)),
-            HalfMerge::F32 => self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(lhs)),
+            HalfMerge::F32 => {
+                // Maxwell Merge::F32 widens the FP16-rounded low lane to F32 (#270 [B1]).
+                let zero = self.const_f32(0.0);
+                let packed = self.emit(Some(IrType::U32), Inst::PackHalf2x16(lhs, zero));
+                let rounded = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed,
+                        high: false,
+                    },
+                );
+                self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(rounded))
+            }
             HalfMerge::MrgH0 => {
                 let old = self.read_u32(dest);
                 let zero = self.const_f32(0.0);
@@ -259,15 +308,16 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let src_a = self.read_u32(reg_field(raw, 8));
         let ftz = cfg.prec.flushes_subnormals();
+        let promoted = cfg.swz_a == HalfSwizzle::F32 || cfg.swz_b == HalfSwizzle::F32;
         let a = self.extract_half2(src_a, cfg.swz_a);
         let b = self.extract_half2(src_b, cfg.swz_b);
-        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, ftz);
-        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, ftz);
+        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, ftz, promoted);
+        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, ftz, promoted);
         let mut lhs = self.emit(Some(IrType::F32), Inst::FAdd(la, lb));
         let mut rhs = self.emit(Some(IrType::F32), Inst::FAdd(ra, rb));
         if ftz {
-            lhs = self.flush_subnormal_f32(lhs);
-            rhs = self.flush_subnormal_f32(rhs);
+            lhs = self.flush_half_or_f32(lhs, promoted);
+            rhs = self.flush_half_or_f32(rhs, promoted);
         }
         if cfg.sat {
             lhs = self.apply_fp_sat(lhs);
@@ -287,10 +337,11 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let src_a = self.read_u32(reg_field(raw, 8));
         let ftz = cfg.prec.flushes_subnormals();
+        let promoted = cfg.swz_a == HalfSwizzle::F32 || cfg.swz_b == HalfSwizzle::F32;
         let a = self.extract_half2(src_a, cfg.swz_a);
         let b = self.extract_half2(src_b, cfg.swz_b);
-        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, ftz);
-        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, ftz);
+        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, ftz, promoted);
+        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, ftz, promoted);
         let mut lhs = self.emit(Some(IrType::F32), Inst::FMul(la, lb));
         let mut rhs = self.emit(Some(IrType::F32), Inst::FMul(ra, rb));
         if cfg.prec == HalfPrecision::Fmz && !cfg.sat {
@@ -299,8 +350,8 @@ impl LowerCtx<'_> {
             rhs = self.apply_half_fmz_zero((ra, rb), zero, rhs);
         }
         if ftz {
-            lhs = self.flush_subnormal_f32(lhs);
-            rhs = self.flush_subnormal_f32(rhs);
+            lhs = self.flush_half_or_f32(lhs, promoted);
+            rhs = self.flush_half_or_f32(rhs, promoted);
         }
         if cfg.sat {
             lhs = self.apply_fp_sat(lhs);
@@ -320,6 +371,9 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let src_a = self.read_u32(reg_field(raw, 8));
         let ftz = cfg.prec.flushes_subnormals();
+        let promoted = cfg.swz_a == HalfSwizzle::F32
+            || cfg.swz_b == HalfSwizzle::F32
+            || cfg.swz_c == HalfSwizzle::F32;
         let a = self.extract_half2(src_a, cfg.swz_a);
         let b = self.extract_half2(src_b, cfg.swz_b);
         let c = self.extract_half2(src_c, cfg.swz_c);
@@ -327,7 +381,7 @@ impl LowerCtx<'_> {
             abs: false,
             neg: false,
         };
-        let (la, ra) = self.apply_half_mods(a, no_mod, ftz);
+        let (la, ra) = self.apply_half_mods(a, no_mod, ftz, promoted);
         let (lb, rb) = self.apply_half_mods(
             b,
             FpMods {
@@ -335,6 +389,7 @@ impl LowerCtx<'_> {
                 neg: cfg.neg_b,
             },
             ftz,
+            promoted,
         );
         let (lc, rc) = self.apply_half_mods(
             c,
@@ -343,6 +398,7 @@ impl LowerCtx<'_> {
                 neg: cfg.neg_c,
             },
             ftz,
+            promoted,
         );
         let mut lhs = self.emit(Some(IrType::F32), Inst::FFma(la, lb, lc));
         let mut rhs = self.emit(Some(IrType::F32), Inst::FFma(ra, rb, rc));
@@ -351,8 +407,8 @@ impl LowerCtx<'_> {
             rhs = self.apply_half_fmz_zero((ra, rb), rc, rhs);
         }
         if ftz {
-            lhs = self.flush_subnormal_f32(lhs);
-            rhs = self.flush_subnormal_f32(rhs);
+            lhs = self.flush_half_or_f32(lhs, promoted);
+            rhs = self.flush_half_or_f32(rhs, promoted);
         }
         if cfg.sat {
             lhs = self.apply_fp_sat(lhs);
@@ -372,10 +428,11 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dest = reg_field(raw, 0);
         let src_a = self.read_u32(reg_field(raw, 8));
+        let promoted = cfg.swz_a == HalfSwizzle::F32 || cfg.swz_b == HalfSwizzle::F32;
         let a = self.extract_half2(src_a, cfg.swz_a);
         let b = self.extract_half2(src_b, cfg.swz_b);
-        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, cfg.ftz);
-        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, cfg.ftz);
+        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, cfg.ftz, promoted);
+        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, cfg.ftz, promoted);
         let cmp_lo = self.eval_fp_cmp(la, lb, cfg.cmp_op, offset)?;
         let cmp_hi = self.eval_fp_cmp(ra, rb, cfg.cmp_op, offset)?;
         let pred = self.read_pred_field(raw, 39, 42);
@@ -420,10 +477,11 @@ impl LowerCtx<'_> {
         let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
         let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
         let src_a = self.read_u32(reg_field(raw, 8));
+        let promoted = cfg.swz_a == HalfSwizzle::F32 || cfg.swz_b == HalfSwizzle::F32;
         let a = self.extract_half2(src_a, cfg.swz_a);
         let b = self.extract_half2(src_b, cfg.swz_b);
-        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, cfg.ftz);
-        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, cfg.ftz);
+        let (la, ra) = self.apply_half_mods(a, cfg.mods_a, cfg.ftz, promoted);
+        let (lb, rb) = self.apply_half_mods(b, cfg.mods_b, cfg.ftz, promoted);
         let cmp_lo = self.eval_fp_cmp(la, lb, cfg.cmp_op, offset)?;
         let cmp_hi = self.eval_fp_cmp(ra, rb, cfg.cmp_op, offset)?;
         // Horizontal H_AND and its complement precede the accumulator combine.
@@ -801,10 +859,17 @@ mod tests {
             .collect())
     }
 
-    fn count_subnorm(insts: &[Inst]) -> usize {
+    fn count_f32_subnorm(insts: &[Inst]) -> usize {
         insts
             .iter()
             .filter(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
+            .count()
+    }
+
+    fn count_half_subnorm(insts: &[Inst]) -> usize {
+        insts
+            .iter()
+            .filter(|i| matches!(i, Inst::ConstU32(0x3880_0000)))
             .count()
     }
 
@@ -847,7 +912,8 @@ mod tests {
         // Base HADD2 reg (H1_H0, no ftz, no sat, no mods).
         let base_reg = (0x5D10u64 << 48) | (2u64 << 20) | PT | (1u64 << 8);
         let ir0 = lower_fs(&[base_reg, EXIT]).unwrap();
-        assert_eq!(count_subnorm(&ir0), 0);
+        assert_eq!(count_half_subnorm(&ir0), 0);
+        assert_eq!(count_f32_subnorm(&ir0), 0);
         assert_eq!(count_sat(&ir0), 0);
         assert!(ir0.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
         assert!(!ir0.contains(&Inst::ConstU32(0xFFFF_0000)));
@@ -868,7 +934,8 @@ mod tests {
         let reg =
             base_reg | (2u64 << 49) | (2u64 << 47) | (1u64 << 39) | (1u64 << 32) | (3u64 << 28);
         let ir = lower_fs(&[reg, EXIT]).unwrap();
-        assert_eq!(count_subnorm(&ir), 6);
+        assert_eq!(count_half_subnorm(&ir), 6);
+        assert_eq!(count_f32_subnorm(&ir), 0);
         assert_eq!(count_sat(&ir), 2);
         assert!(ir.contains(&Inst::ConstU32(0xFFFF_0000)));
         assert_eq!(
@@ -884,7 +951,7 @@ mod tests {
             1
         );
 
-        // HADD2 cbuf (swz_b forced F32, Merge::F32 -> no PackHalf2x16, sat=52).
+        // HADD2 cbuf (swz_b forced F32, Merge::F32 -> PackHalf2x16 + UnpackHalf2x16(lo) + BitcastF32ToU32, sat=52).
         let cbuf =
             (0x7A80u64 << 48) | (1u64 << 52) | (1u64 << 49) | (4u64 << 20) | PT | (1u64 << 8);
         let ic = lower_fs(&[cbuf, EXIT]).unwrap();
@@ -895,7 +962,8 @@ mod tests {
                 byte_offset: 16
             }
         )));
-        assert!(!ic.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(ic.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(ic.iter().any(|i| matches!(i, Inst::BitcastF32ToU32(_))));
         assert_eq!(count_sat(&ic), 2);
         let ic_nosat = lower_fs(&[cbuf & !(1u64 << 52), EXIT]).unwrap();
         assert_eq!(count_sat(&ic_nosat), 0);
@@ -911,7 +979,8 @@ mod tests {
         // HADD2_32I: swz_a=F32 (1<<53), ftz=55, sat=52, neg_a=56 vs plain.
         let i32_plain = (0x2C00u64 << 48) | (0x3C00_3C00u64 << 20) | PT | (1u64 << 8);
         let i3p = lower_fs(&[i32_plain, EXIT]).unwrap();
-        assert_eq!(count_subnorm(&i3p), 0);
+        assert_eq!(count_half_subnorm(&i3p), 0);
+        assert_eq!(count_f32_subnorm(&i3p), 0);
         assert_eq!(count_sat(&i3p), 0);
         assert_eq!(
             i3p.iter()
@@ -921,7 +990,9 @@ mod tests {
         );
         let i32_full = i32_plain | (1u64 << 56) | (1u64 << 55) | (1u64 << 53) | (1u64 << 52);
         let i3f = lower_fs(&[i32_full, EXIT]).unwrap();
-        assert_eq!(count_subnorm(&i3f), 6);
+        // swz_a=F32 promotes to F32 domain -> F32 FTZ (0x0080_0000), not half FTZ.
+        assert_eq!(count_f32_subnorm(&i3f), 6);
+        assert_eq!(count_half_subnorm(&i3f), 0);
         assert_eq!(count_sat(&i3f), 2);
         assert_eq!(
             i3f.iter()
@@ -937,14 +1008,16 @@ mod tests {
         let hmul_reg = (0x5D08u64 << 48) | (2u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
         let im_fmz = lower_fs(&[hmul_reg, EXIT]).unwrap();
         assert!(im_fmz.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
-        assert_eq!(count_subnorm(&im_fmz), 6);
+        assert_eq!(count_half_subnorm(&im_fmz), 6);
+        assert_eq!(count_f32_subnorm(&im_fmz), 0);
         assert_eq!(count_sat(&im_fmz), 0);
         let im_sat = lower_fs(&[hmul_reg | (1u64 << 32), EXIT]).unwrap();
         assert!(!im_sat.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
         assert_eq!(count_sat(&im_sat), 2);
         let im_none = lower_fs(&[hmul_reg & !(3u64 << 39), EXIT]).unwrap();
         assert!(!im_none.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
-        assert_eq!(count_subnorm(&im_none), 0);
+        assert_eq!(count_half_subnorm(&im_none), 0);
+        assert_eq!(count_f32_subnorm(&im_none), 0);
         // HMUL2 reg abs_a (44) vs none; swz_b=F32 (1<<28), swz_a=F32 (1<<47), merge=F32 (1<<49).
         let im_abs = lower_fs(&[hmul_reg | (1u64 << 44) | (1u64 << 28), EXIT]).unwrap();
         assert_eq!(
@@ -958,18 +1031,19 @@ mod tests {
                 .count(),
             2
         );
+        assert_eq!(count_f32_subnorm(&im_abs), 6);
         assert_eq!(
             im_fmz.iter().filter(|i| matches!(i, Inst::FAbs(_))).count(),
             0
         );
         let im_f32 = lower_fs(&[hmul_reg | (1u64 << 49) | (1u64 << 47), EXIT]).unwrap();
-        assert!(!im_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(im_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
         assert_eq!(
             im_f32
                 .iter()
                 .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
                 .count(),
-            2
+            3 // 2 from src_b H1_H0 + 1 from Merge::F32 FP16 round-trip
         );
 
         // HMUL2 cbuf: abs_b=54, sat=52.
@@ -1046,14 +1120,21 @@ mod tests {
         let r_sat = lower_fs(&[reg | (2u64 << 37) | (1u64 << 32), EXIT]).unwrap();
         assert!(!r_sat.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
         assert_eq!(count_sat(&r_sat), 2);
+        assert_eq!(count_half_subnorm(&r_sat), 8);
+        assert_eq!(count_f32_subnorm(&r_sat), 0);
+        for prom_bit in [47u32, 28, 35] {
+            let rp = lower_fs(&[reg | (1u64 << 37) | (1u64 << prom_bit), EXIT]).unwrap();
+            assert_eq!(count_f32_subnorm(&rp), 8);
+            assert_eq!(count_half_subnorm(&rp), 0);
+        }
         let r_f32 = lower_fs(&[reg | (1u64 << 49) | (1u64 << 47), EXIT]).unwrap();
-        assert!(!r_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(r_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
         assert_eq!(
             r_f32
                 .iter()
                 .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
                 .count(),
-            4
+            5 // 4 from src_b/src_c H1_H0 + 1 from Merge::F32 FP16 round-trip
         );
 
         // HFMA2 rc (swz_b=53, neg_b=56, neg_c=51, sat=52, prec=57) and cr (swz_c=53, neg_b=56, neg_c=51, sat=52, prec=57).
@@ -1149,7 +1230,8 @@ mod tests {
             (0x5D18u64 << 48) | (7u64 << 39) | (4u64 << 35) | (2u64 << 20) | PT | (1u64 << 8);
         let hr0 = lower_fs(&[hset_reg, EXIT]).unwrap();
         assert!(hr0.contains(&Inst::ConstU32(0xFFFF)));
-        assert_eq!(count_subnorm(&hr0), 0);
+        assert_eq!(count_half_subnorm(&hr0), 0);
+        assert_eq!(count_f32_subnorm(&hr0), 0);
         assert!(hr0.iter().any(|i| matches!(i, Inst::LogicalAnd(_, _))));
         assert!(
             hr0.iter()
@@ -1170,7 +1252,9 @@ mod tests {
         .unwrap();
         assert!(hr1.contains(&Inst::ConstU32(0x3C00)));
         assert!(hr1.contains(&Inst::ConstU32(0x3C00 << 16)));
-        assert_eq!(count_subnorm(&hr1), 4);
+        // hr1 sets swz_b=F32 (1<<28) -> promoted to F32 FTZ.
+        assert_eq!(count_f32_subnorm(&hr1), 4);
+        assert_eq!(count_half_subnorm(&hr1), 0);
         assert!(hr1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
         assert_eq!(
             hr1.iter()
@@ -1191,10 +1275,12 @@ mod tests {
                 byte_offset: 16
             }
         )));
-        assert_eq!(count_subnorm(&hc0), 0);
+        assert_eq!(count_f32_subnorm(&hc0), 0);
+        assert_eq!(count_half_subnorm(&hc0), 0);
         let hc1 = lower_fs(&[hset_cbuf | (1u64 << 54) | (1u64 << 53), EXIT]).unwrap();
         assert!(hc1.contains(&Inst::ConstU32(0x3C00)));
-        assert_eq!(count_subnorm(&hc1), 4);
+        assert_eq!(count_f32_subnorm(&hc1), 4);
+        assert_eq!(count_half_subnorm(&hc1), 0);
         assert!(
             hc1.iter()
                 .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Eq, .. }))
@@ -1204,15 +1290,19 @@ mod tests {
             (0x7C00u64 << 48) | (1u64 << 49) | (7u64 << 39) | (0x0F0u64 << 20) | PT | (1u64 << 8);
         let hi0 = lower_fs(&[hset_imm, EXIT]).unwrap();
         assert!(hi0.contains(&Inst::ConstU32(0xFFFF)));
-        assert_eq!(count_subnorm(&hi0), 0);
+        assert_eq!(count_half_subnorm(&hi0), 0);
         let hi1 = lower_fs(&[hset_imm | (1u64 << 54) | (1u64 << 53), EXIT]).unwrap();
         assert!(hi1.contains(&Inst::ConstU32(0x3C00)));
-        assert_eq!(count_subnorm(&hi1), 4);
+        assert_eq!(count_half_subnorm(&hi1), 4);
+        assert_eq!(count_f32_subnorm(&hi1), 0);
         assert!(
             hi1.iter()
                 .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Lt, .. }))
         );
+    }
 
+    #[test]
+    fn hsetp2_all_forms_h_and_ftz_bop() {
         // HSETP2 reg: h_and=49, ftz=6, dest_a=P1 (1<<3), dest_b=P2 (2), bop=1 (OR at 45), swz_b=F32(28).
         let sel_p1 = (0x5CA0u64 << 48) | (1u64 << 39) | PT | (1u64 << 20);
         let sel_p2 = (0x5CA0u64 << 48) | (2u64 << 39) | PT | (1u64 << 20) | 1;
@@ -1236,8 +1326,9 @@ mod tests {
             hp0.iter()
                 .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Lt, .. }))
         );
-        assert_eq!(count_subnorm(&hp0), 0);
-        let pred_swz_a = lower_fs(&[hp_reg | (1u64 << 47), EXIT]).unwrap();
+        assert_eq!(count_half_subnorm(&hp0), 0);
+        assert_eq!(count_f32_subnorm(&hp0), 0);
+        let pred_swz_a = lower_fs(&[hp_reg | (1u64 << 47) | (1u64 << 6), EXIT]).unwrap();
         assert_eq!(
             pred_swz_a
                 .iter()
@@ -1245,6 +1336,11 @@ mod tests {
                 .count(),
             2
         );
+        assert_eq!(count_f32_subnorm(&pred_swz_a), 4);
+        assert_eq!(count_half_subnorm(&pred_swz_a), 0);
+        let pred_half_ftz = lower_fs(&[hp_reg | (1u64 << 6), EXIT]).unwrap();
+        assert_eq!(count_half_subnorm(&pred_half_ftz), 4);
+        assert_eq!(count_f32_subnorm(&pred_half_ftz), 0);
         let hp1 = lower_fs(&[
             hp_reg | (1u64 << 49) | (1u64 << 45) | (1u64 << 28) | (1u64 << 6),
             sel_p1,
@@ -1254,7 +1350,9 @@ mod tests {
         .unwrap();
         assert!(hp1.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
         assert!(hp1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
-        assert_eq!(count_subnorm(&hp1), 4);
+        // hp1 sets swz_b=F32 (1<<28) -> promoted to F32 FTZ.
+        assert_eq!(count_f32_subnorm(&hp1), 4);
+        assert_eq!(count_half_subnorm(&hp1), 0);
         assert_eq!(
             hp1.iter()
                 .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))

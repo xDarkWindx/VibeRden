@@ -7,7 +7,7 @@
 //! [`ResultCode::FS_PERMISSION_DENIED`] on any escape attempt (including symlinks pointing
 //! outside `--sd-dir`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ pub(crate) struct HostSdFs {
     max_open_files: usize,
     open_file_cap_rejections: u64,
     commit_count: u64,
+    closed_dirty_syncs: u64,
+    dirty_paths: BTreeSet<NormalizedSdPath>,
     current_posix_secs: i64,
     file_timestamps: BTreeMap<NormalizedSdPath, SdFileTimeStampRaw>,
 }
@@ -76,6 +78,8 @@ impl HostSdFs {
             max_open_files,
             open_file_cap_rejections: 0,
             commit_count: 0,
+            closed_dirty_syncs: 0,
+            dirty_paths: BTreeSet::new(),
             current_posix_secs: DEFAULT_BASE_POSIX_SECS,
             file_timestamps: BTreeMap::new(),
         })
@@ -103,6 +107,18 @@ impl HostSdFs {
     #[must_use]
     pub(crate) const fn commit_count(&self) -> u64 {
         self.commit_count
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn closed_dirty_syncs(&self) -> u64 {
+        self.closed_dirty_syncs
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn dirty_path_count(&self) -> usize {
+        self.dirty_paths.len()
     }
 
     fn ensure_contained(&self, resolved: &Path) -> Result<(), ResultCode> {
@@ -255,6 +271,7 @@ impl VirtualSdFs for HostSdFs {
             return Err(map_io_error(&err));
         }
         self.stamp_created(path);
+        let _ = self.dirty_paths.insert(path.clone());
         Ok(())
     }
 
@@ -272,6 +289,7 @@ impl VirtualSdFs for HostSdFs {
         }
         fs::remove_file(&target).map_err(|e| map_io_error(&e))?;
         let _ = self.file_timestamps.remove(path);
+        let _ = self.dirty_paths.remove(path);
         Ok(())
     }
 
@@ -395,6 +413,9 @@ impl VirtualSdFs for HostSdFs {
         fs::rename(&src, &dst).map_err(|e| map_io_error(&e))?;
         if let Some(ts) = self.file_timestamps.remove(old) {
             self.file_timestamps.insert(new.clone(), ts);
+        }
+        if self.dirty_paths.remove(old) {
+            let _ = self.dirty_paths.insert(new.clone());
         }
         Ok(())
     }
@@ -564,6 +585,7 @@ impl VirtualSdFs for HostSdFs {
         let entry_path = entry.path.clone();
         drop(file);
         self.stamp_modified(&entry_path);
+        let _ = self.dirty_paths.insert(entry_path);
         Ok(())
     }
 
@@ -600,6 +622,7 @@ impl VirtualSdFs for HostSdFs {
         let entry_path = entry.path.clone();
         drop(file);
         self.stamp_modified(&entry_path);
+        let _ = self.dirty_paths.insert(entry_path);
         Ok(())
     }
 
@@ -678,16 +701,35 @@ impl VirtualSdFs for HostSdFs {
     }
 
     fn commit(&mut self) -> Result<(), ResultCode> {
+        let mut synced_open = BTreeSet::new();
         for open in self.open_files.values() {
             let Ok(mut file) = open.file.lock() else {
                 return Err(ResultCode::KERNEL_INVALID_STATE);
             };
             if open.mode.can_write() {
                 file.sync_data().map_err(|err| map_io_error(&err))?;
+                let _ = synced_open.insert(open.path.clone());
             } else {
                 // Avoid `FlushFileBuffers` (`ERROR_ACCESS_DENIED`) on read-only Windows handles.
                 file.flush().map_err(|err| map_io_error(&err))?;
             }
+        }
+        let pending = std::mem::take(&mut self.dirty_paths);
+        for path in pending {
+            if synced_open.contains(&path) {
+                continue;
+            }
+            let target = match self.resolve_existing(&path) {
+                Ok(p) => p,
+                Err(ResultCode::FS_PATH_NOT_FOUND) => continue,
+                Err(err) => return Err(err),
+            };
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .map_err(|err| map_io_error(&err))?;
+            file.sync_data().map_err(|err| map_io_error(&err))?;
+            self.closed_dirty_syncs = self.closed_dirty_syncs.saturating_add(1);
         }
         self.commit_count = self.commit_count.saturating_add(1);
         Ok(())
@@ -1392,6 +1434,43 @@ mod tests {
         direct_fs.commit().unwrap();
         assert_eq!(direct_fs.commit_count(), 2);
         direct_fs.close_file(writable_fid);
+
+        // `#292 [D2]`: write -> close -> commit syncs closed dirty files and clears dirty_paths.
+        let closed_path = NormalizedSdPath::parse_str("/closed_dirty.bin").unwrap();
+        direct_fs.create_file(&closed_path, 4).unwrap();
+        assert_eq!(direct_fs.dirty_path_count(), 1);
+        let cfid = direct_fs.open_file(&closed_path, rw).unwrap();
+        direct_fs.write_file(cfid, 0, b"SYNC", false).unwrap();
+        direct_fs.close_file(cfid);
+        assert_eq!(direct_fs.closed_dirty_syncs(), 0);
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.closed_dirty_syncs(), 1);
+        assert_eq!(direct_fs.dirty_path_count(), 0);
+        // Second commit with no new writes does not re-sync closed files.
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.closed_dirty_syncs(), 1);
+
+        // Open writable handle already synced in commit() is not double-synced via dirty_paths.
+        let open_sync_fid = direct_fs.open_file(&closed_path, rw).unwrap();
+        direct_fs
+            .write_file(open_sync_fid, 0, b"OPEN", false)
+            .unwrap();
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.closed_dirty_syncs(), 1);
+        direct_fs.close_file(open_sync_fid);
+
+        // Renamed dirty file is tracked under its new path; deleted dirty file is skipped cleanly.
+        let renamed_path = NormalizedSdPath::parse_str("/renamed_dirty.bin").unwrap();
+        let rfid = direct_fs.open_file(&closed_path, rw).unwrap();
+        direct_fs.set_file_size(rfid, 8).unwrap();
+        direct_fs.close_file(rfid);
+        direct_fs.rename_file(&closed_path, &renamed_path).unwrap();
+        direct_fs.commit().unwrap();
+        assert_eq!(direct_fs.closed_dirty_syncs(), 2);
+        let del_path = NormalizedSdPath::parse_str("/deleted_dirty.bin").unwrap();
+        direct_fs.create_file(&del_path, 4).unwrap();
+        direct_fs.delete_file(&del_path).unwrap();
+        assert_eq!(direct_fs.dirty_path_count(), 0);
 
         // Non-directory path fails closed.
         let file_not_dir = tmp.0.join("not_a_dir");

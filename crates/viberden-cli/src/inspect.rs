@@ -13,7 +13,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use viberden_hos::container::{
-    KeySet, NspProgramExtractor, PFS0_MAGIC, XCI_MAGIC, XCI_MAGIC_OFFSET, XciProgramExtractor,
+    KeySet, NspProgramExtractor, PFS0_MAGIC, XCI_KEY_AREA_MAGIC_OFFSET, XCI_MAGIC,
+    XCI_MAGIC_OFFSET, XciProgramExtractor,
 };
 use viberden_hos::loader::{
     AcidLayout, EXEFS_NSO_LOAD_ORDER, ExefsModuleInput, LoaderError, Mod0Header, NpdmMetadata,
@@ -197,11 +198,10 @@ pub(crate) fn run_inspect<W: Write + ?Sized>(
     }
 
     let mut head = [0u8; 4];
-    let is_pfs0 = File::open(&args.path)
+    let has_head = File::open(&args.path)
         .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok()
-        && head == PFS0_MAGIC;
-    if is_pfs0 {
+        .is_ok();
+    if has_head && head == PFS0_MAGIC {
         let keys_path = args.keys.as_deref().ok_or_else(|| {
             format!(
                 "inspecting `.nsp` `{}` requires `--keys <prod.keys>`",
@@ -214,14 +214,19 @@ pub(crate) fn run_inspect<W: Write + ?Sized>(
             .map_err(|err| format!("failed to write inspect output: {err}"));
     }
 
-    let is_xci = File::open(&args.path)
-        .and_then(|mut f| {
-            f.seek(SeekFrom::Start(XCI_MAGIC_OFFSET as u64))?;
-            let mut magic = [0u8; 4];
-            f.read_exact(&mut magic)?;
-            Ok(magic == XCI_MAGIC)
-        })
-        .unwrap_or(false);
+    let is_known_non_xci = has_head && (head == META_MAGIC || head == NSO0_MAGIC);
+    let is_xci = !is_known_non_xci
+        && File::open(&args.path).is_ok_and(|mut f| {
+            for off in [XCI_MAGIC_OFFSET as u64, XCI_KEY_AREA_MAGIC_OFFSET as u64] {
+                if f.seek(SeekFrom::Start(off)).is_ok() {
+                    let mut magic = [0u8; 4];
+                    if f.read_exact(&mut magic).is_ok() && magic == XCI_MAGIC {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
     if is_xci {
         let keys_path = args.keys.as_deref().ok_or_else(|| {
             format!(
@@ -1988,7 +1993,7 @@ pub(crate) mod tests {
         run_inspect(
             &InspectArgs {
                 path: xci_path,
-                keys: Some(keys_path),
+                keys: Some(keys_path.clone()),
                 json: true,
             },
             &mut json_out,
@@ -1997,6 +2002,93 @@ pub(crate) mod tests {
         let json_s = String::from_utf8(json_out).unwrap();
         assert!(json_s.contains("\"format\":\"xci\""));
         assert!(json_s.contains("\"romfs_size\":14"));
+
+        // `24C [D2]`: 0x1000-byte Key Area prepended XCI is detected and inspected cleanly.
+        let mut ka_xci = vec![0xCCu8; viberden_hos::container::XCI_KEY_AREA_SIZE];
+        ka_xci.extend_from_slice(&xci_bytes);
+        let ka_path = dir.join("ka_cart.xci");
+        fs::write(&ka_path, &ka_xci).unwrap();
+        let mut ka_out = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: ka_path,
+                keys: Some(keys_path),
+                json: false,
+            },
+            &mut ka_out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(ka_out).unwrap().contains("format: xci\n"));
+
+        // `24C [D4]`: META or NSO0 files containing `HEAD` at 0x100 are NOT misclassified as XCI.
+        let mut nso_with_head = vec![0u8; NSO_HEADER_SIZE + 0x120];
+        nso_with_head[0..4].copy_from_slice(b"NSO0");
+        write_u32(
+            &mut nso_with_head,
+            0x10,
+            u32::try_from(NSO_HEADER_SIZE).unwrap(),
+        );
+        write_u32(&mut nso_with_head, 0x18, 0x120);
+        nso_with_head[0x100..0x104].copy_from_slice(b"HEAD");
+        let nso_head_path = dir.join("has_head.nso");
+        fs::write(&nso_head_path, &nso_with_head).unwrap();
+        let mut nso_out = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: nso_head_path,
+                keys: None,
+                json: false,
+            },
+            &mut nso_out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(nso_out)
+                .unwrap()
+                .contains("format: nso0\n")
+        );
+
+        let mut npdm_with_head = npdm;
+        if npdm_with_head.len() < 0x104 {
+            npdm_with_head.resize(0x104, 0);
+        }
+        npdm_with_head[0x100..0x104].copy_from_slice(b"HEAD");
+        let npdm_head_path = dir.join("has_head.npdm");
+        fs::write(&npdm_head_path, &npdm_with_head).unwrap();
+        let mut npdm_out = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: npdm_head_path,
+                keys: None,
+                json: false,
+            },
+            &mut npdm_out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(npdm_out)
+                .unwrap()
+                .contains("format: npdm\n")
+        );
+
+        // A 0x200-byte file with non-HEAD bytes at 0x100 is NOT classified as XCI (fails with
+        // unknown magic rather than asking for `--keys`).
+        let non_xci_bin = dir.join("random.bin");
+        fs::write(&non_xci_bin, vec![0x55u8; 0x200]).unwrap();
+        let mut sink2 = Vec::new();
+        let err = run_inspect(
+            &InspectArgs {
+                path: non_xci_bin,
+                keys: None,
+                json: false,
+            },
+            &mut sink2,
+        )
+        .unwrap_err();
+        assert!(
+            !err.contains("--keys"),
+            "must not misclassify random.bin as XCI: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

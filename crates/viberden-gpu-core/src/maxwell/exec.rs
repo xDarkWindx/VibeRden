@@ -880,19 +880,10 @@ impl MaxwellChannelExecutor {
             MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
                 MaxwellEngineClass::Fermi2d => {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
-                        if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
-                            let both_linear = matches!(
-                                (&blit.src.layout, &blit.dst.layout),
-                                (
-                                    Fermi2dSurfaceLayout::Linear { .. },
-                                    Fermi2dSurfaceLayout::Linear { .. }
-                                )
-                            );
-                            if sink_2d.can_execute_2d_blit(&blit) || !both_linear {
-                                sink_2d.blit_2d(&blit, bus)?;
-                            } else {
-                                self.execute_blit2d(&blit, bus)?;
-                            }
+                        if let Some(sink_2d) = sinks.sink_2d.as_deref_mut()
+                            && sink_2d.can_execute_2d_blit(&blit)
+                        {
+                            sink_2d.blit_2d(&blit, bus)?;
                         } else {
                             self.execute_blit2d(&blit, bus)?;
                         }

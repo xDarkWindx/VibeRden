@@ -1734,14 +1734,13 @@ mod tests {
         let pb_corner_lin = build_blit_pb(2, 0x11, 0, 2, 0, false);
         submit_pb(&pb_corner_lin, &mut bus, &mut sink_2d).unwrap();
 
-        // 5. Corner scaled (du_dx = 2.0) onto BlockLinear fails closed explicitly with fermi2d_corner_scaled_unsupported.
-        let pb_bl_err = build_blit_pb(2, 0x01, 0, 2, 0, true);
-        assert_eq!(
-            submit_pb(&pb_bl_err, &mut bus, &mut sink_2d).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "fermi2d_corner_scaled_unsupported",
-            }
-        );
+        // 5. Corner scaled (du_dx = 2.0) onto BlockLinear falls back cleanly to CPU `execute_blit2d`
+        // without invoking `sink_2d` (closing `#315 [B1]`).
+        let before_bl_blits = sink_2d.blits_executed();
+        bus.write_bytes(dst_va, &[0u8; 512]);
+        let pb_bl_fallback = build_blit_pb(2, 0x01, 0, 2, 0, true);
+        submit_pb(&pb_bl_fallback, &mut bus, &mut sink_2d).unwrap();
+        assert_eq!(sink_2d.blits_executed(), before_bl_blits);
 
         assert_eq!(sink_2d.finish().unwrap().error_count, 0);
     }
@@ -1890,5 +1889,134 @@ mod tests {
         // 5. Corner + Bilinear (0x11).
         let (cpu_cb, vk_cb, _) = run_pair(8, 4, 0x11, 0, 2, 0);
         assert_eq!(vk_cb, cpu_cb);
+    }
+
+    #[test]
+    fn rtx_w26_delta2_b1_fermi2d_blocklinear_corner_fallback_and_unsupported_error() {
+        use viberden_gpu_core::maxwell::{
+            FailClosed3dSink, FailClosedComputeSink, MaxwellChannelExecutor, fermi2d_reg,
+        };
+        use viberden_types::WorkSeq;
+
+        let src_va = 0x0030_0000_u64;
+        let dst_va = 0x0031_0000_u64;
+        let pb_va = 0x0032_0000_u64;
+        // 4x1 RGBA8 ramp: red = [10, 20, 30, 40].
+        let src_pixels: [u8; 16] = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+        // Pre-fill entire 512-byte GOB with a distinctive sentinel pattern to verify padding preservation.
+        let initial_gob: Vec<u8> = (0_usize..512)
+            .map(|i| u8::try_from((i.wrapping_mul(7).wrapping_add(0x5A)) & 0xFF).unwrap())
+            .collect();
+
+        let hdr_inc = |method: u16, count: u32| -> u32 {
+            (1_u32 << 29) | (count << 16) | (3_u32 << 13) | u32::from(method)
+        };
+        let gpfifo_entry = |va: u64, words: usize| -> u64 { (va & !0x3) | ((words as u64) << 42) };
+        let build_pb = |target_dst_va: u64| -> Vec<u8> {
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
+            // Destination: 2x1 BlockLinear (`linear=0`, `block_size=0`, `depth=1`, `layer=0`).
+            pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                0,
+                0,
+                1,
+                0,
+                0,
+                2,
+                1,
+                0,
+                u32::try_from(target_dst_va).unwrap(),
+            ]);
+            // Source: 4x1 Linear.
+            pb.push(hdr_inc(fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                16,
+                4,
+                1,
+                0,
+                u32::try_from(src_va).unwrap(),
+            ]);
+            pb.extend_from_slice(&[hdr_inc(fermi2d_reg::OPERATION, 1), 3]);
+            // Corner/Point (`0x01`), du_dx = 2.0 (4 -> 2 reduction).
+            pb.extend_from_slice(&[
+                hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1),
+                0x01,
+            ]);
+            pb.push(hdr_inc(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[0, 0, 2, 1, 0, 2, 0, 1, 0, 0, 0, 0]);
+            pb.iter().flat_map(|w| w.to_le_bytes()).collect()
+        };
+
+        // 1. Differential parity: Corner/Point 4->2 into BlockLinear via `submit_gpfifo_with_all_sinks`
+        // must match the pure CPU oracle byte-for-byte across both texels and all 512 GOB padding bytes.
+        let pb_ok = build_pb(dst_va);
+        let words_ok = pb_ok.len() / 4;
+
+        let mut bus_cpu = TestGpuBus::default();
+        bus_cpu.write_bytes(src_va, &src_pixels);
+        bus_cpu.write_bytes(dst_va, &initial_gob);
+        bus_cpu.write_bytes(pb_va, &pb_ok);
+        let mut exec_cpu =
+            MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(1, 1).unwrap())
+                .unwrap();
+        exec_cpu
+            .submit_gpfifo(
+                WorkSeq::new(1),
+                &[gpfifo_entry(pb_va, words_ok)],
+                &mut bus_cpu,
+            )
+            .unwrap();
+
+        let mut bus_vk = TestGpuBus::default();
+        bus_vk.write_bytes(src_va, &src_pixels);
+        bus_vk.write_bytes(dst_va, &initial_gob);
+        bus_vk.write_bytes(pb_va, &pb_ok);
+        let mut exec_vk =
+            MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(2, 1).unwrap())
+                .unwrap();
+        let mut s3d = FailClosed3dSink;
+        let mut sc = FailClosedComputeSink;
+        let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        exec_vk
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(1),
+                &[gpfifo_entry(pb_va, words_ok)],
+                &mut bus_vk,
+                &mut s3d,
+                &mut sc,
+                &mut s2d,
+            )
+            .unwrap();
+        assert_eq!(s2d.blits_executed(), 0);
+
+        let gob_cpu = bus_cpu.read_bytes(dst_va, 512);
+        let gob_vk = bus_vk.read_bytes(dst_va, 512);
+        assert_eq!(gob_vk, gob_cpu);
+        assert_eq!(&gob_vk[..8], &[10, 0, 0, 255, 30, 0, 0, 255]);
+        assert_eq!(&gob_vk[8..], &initial_gob[8..]);
+
+        // 2. Fallback path still fails closed with an explicit error when the BlockLinear target is unmapped.
+        let pb_bad = build_pb(0x0040_0000);
+        let words_bad = pb_bad.len() / 4;
+        bus_vk.write_bytes(pb_va, &pb_bad);
+        let err = exec_vk
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(2),
+                &[gpfifo_entry(pb_va, words_bad)],
+                &mut bus_vk,
+                &mut s3d,
+                &mut sc,
+                &mut s2d,
+            )
+            .unwrap_err();
+        assert!(matches!(err, GpuExecError::UnmappedGpuVa { .. }));
+        assert_eq!(s2d.finish().unwrap().error_count, 0);
     }
 }

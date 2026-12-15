@@ -1443,6 +1443,41 @@ pub fn decode_pipeline_cache_blob<'a>(
     Ok(payload)
 }
 
+fn is_symlink_or_reparse_point(path: &std::path::Path) -> Result<bool, std::io::Error> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reject_reparse_or_symlink_entry(path: &std::path::Path) -> Result<(), String> {
+    match is_symlink_or_reparse_point(path) {
+        Ok(true) => Err(String::from("pipeline_cache_reparse_or_symlink_rejected")),
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("pipeline_cache_metadata_error: {e}")),
+    }
+}
+
+fn reject_reparse_or_symlink_path_and_parent(path: &std::path::Path) -> Result<(), String> {
+    reject_reparse_or_symlink_entry(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        reject_reparse_or_symlink_entry(parent)?;
+    }
+    Ok(())
+}
+
 /// Atomically writes a validated `VkPipelineCache` blob to `path` (via unique sibling `.tmp` + rename).
 pub fn save_pipeline_cache_to_disk(
     path: &std::path::Path,
@@ -1464,6 +1499,7 @@ fn save_pipeline_cache_to_disk_with_limit(
             "pipeline_cache_exceeds_max_size",
         )));
     }
+    reject_reparse_or_symlink_path_and_parent(path).map_err(E::ReadbackError)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1507,6 +1543,15 @@ fn load_pipeline_cache_from_disk_with_limit(
 ) -> (Option<Vec<u8>>, Option<String>) {
     use std::io::Read as _;
 
+    if let Err(reason) = reject_reparse_or_symlink_path_and_parent(path) {
+        return (
+            None,
+            Some(format!(
+                "[VkPipelineCache] rebuild clean: rejected {} ({reason})",
+                path.display()
+            )),
+        );
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
@@ -17163,6 +17208,119 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w27_d2_pipeline_cache_rejects_reparse_point_or_symlink() {
+        use super::{
+            PipelineCacheIdentity, is_symlink_or_reparse_point, load_pipeline_cache_from_disk,
+            save_pipeline_cache_to_disk,
+        };
+
+        let id = PipelineCacheIdentity {
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            pipeline_cache_uuid: [0x5A; 16],
+        };
+        let root = std::env::temp_dir().join(format!(
+            "viberden-w27-d2-reparse-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real_target");
+        let missing_dir = root.join("missing_target");
+        let parent_link = root.join("parent_link");
+        let dangling_parent = root.join("dangling_parent");
+        let target_link = root.join("target_link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let make_link = |link: &std::path::Path, target: &std::path::Path| -> bool {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            }
+            #[cfg(not(windows))]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+        };
+        assert!(make_link(&parent_link, &real_dir));
+        assert!(make_link(&dangling_parent, &missing_dir));
+        assert!(make_link(&target_link, &real_dir));
+
+        assert!(!is_symlink_or_reparse_point(&real_dir).unwrap());
+        assert!(is_symlink_or_reparse_point(&parent_link).unwrap());
+        assert!(is_symlink_or_reparse_point(&dangling_parent).unwrap());
+        assert!(is_symlink_or_reparse_point(&target_link).unwrap());
+
+        // Save/load through a junction/symlink parent MUST fail closed before touching target_dir.
+        let via_parent = parent_link.join("maxwell3d.vkcache");
+        let err_save_parent = save_pipeline_cache_to_disk(&via_parent, &id, b"blob").unwrap_err();
+        assert!(
+            format!("{err_save_parent:?}").contains("pipeline_cache_reparse_or_symlink_rejected")
+        );
+        assert!(!real_dir.join("maxwell3d.vkcache").exists());
+        let (loaded_p, diag_p) = load_pipeline_cache_from_disk(&via_parent, &id);
+        assert!(loaded_p.is_none());
+        assert!(
+            diag_p
+                .as_deref()
+                .is_some_and(|s| s.contains("pipeline_cache_reparse_or_symlink_rejected"))
+        );
+
+        // Save/load through a dangling junction/symlink parent MUST fail closed.
+        let via_dangling = dangling_parent.join("maxwell3d.vkcache");
+        let err_save_dangling =
+            save_pipeline_cache_to_disk(&via_dangling, &id, b"blob").unwrap_err();
+        assert!(
+            format!("{err_save_dangling:?}").contains("pipeline_cache_reparse_or_symlink_rejected")
+        );
+        let (loaded_d, diag_d) = load_pipeline_cache_from_disk(&via_dangling, &id);
+        assert!(loaded_d.is_none());
+        assert!(
+            diag_d
+                .as_deref()
+                .is_some_and(|s| s.contains("pipeline_cache_reparse_or_symlink_rejected"))
+        );
+
+        // Save/load when the target path itself is a junction/symlink MUST fail closed.
+        let err_save_target = save_pipeline_cache_to_disk(&target_link, &id, b"blob").unwrap_err();
+        assert!(
+            format!("{err_save_target:?}").contains("pipeline_cache_reparse_or_symlink_rejected")
+        );
+        let (loaded_t, diag_t) = load_pipeline_cache_from_disk(&target_link, &id);
+        assert!(loaded_t.is_none());
+        assert!(
+            diag_t
+                .as_deref()
+                .is_some_and(|s| s.contains("pipeline_cache_reparse_or_symlink_rejected"))
+        );
+
+        // Legitimate path inside real_dir continues to round-trip cleanly.
+        let legit = real_dir.join("maxwell3d.vkcache");
+        save_pipeline_cache_to_disk(&legit, &id, b"legit-blob").unwrap();
+        let (loaded_ok, diag_ok) = load_pipeline_cache_from_disk(&legit, &id);
+        assert_eq!(loaded_ok.as_deref(), Some(&b"legit-blob"[..]));
+        assert!(diag_ok.is_none());
+
+        // Non-NotFound metadata error (e.g., NUL byte -> InvalidInput) MUST fail closed.
+        let bad_nul = std::path::Path::new("invalid\0cache_path");
+        assert!(
+            super::reject_reparse_or_symlink_entry(bad_nul)
+                .unwrap_err()
+                .contains("pipeline_cache_metadata_error")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

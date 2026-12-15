@@ -1370,11 +1370,16 @@ struct CliMaxwellGpuBackend {
     next_work_seq: u64,
 }
 
-fn normalize_path_for_containment(path: &Path) -> PathBuf {
+/// Resolves `path` to `(resolved_path, containment_key)` by canonicalizing the deepest existing
+/// ancestor and re-appending only genuinely absent (`ErrorKind::NotFound`) leaf components.
+/// Fails closed (`None`) if any component exists on disk (e.g., dangling symlink or Windows
+/// reparse point / junction whose target is absent) yet fails `canonicalize`, or if no existing
+/// canonicalizable ancestor is found (`#322 [B4]`, `#326 [B]`).
+fn normalize_path_for_containment(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        std::env::current_dir().ok()?.join(path)
     };
     let mut cleaned = PathBuf::new();
     for comp in abs.components() {
@@ -1386,8 +1391,6 @@ fn normalize_path_for_containment(path: &Path) -> PathBuf {
             other => cleaned.push(other.as_os_str()),
         }
     }
-    // Walk up to the deepest existing ancestor, canonicalize it to resolve symlinks/junctions
-    // even on cold non-existent leaf paths, then re-append the non-existent tail (#322 [B4]).
     let mut existing = cleaned.as_path();
     let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
     let resolved = loop {
@@ -1398,24 +1401,28 @@ fn normalize_path_for_containment(path: &Path) -> PathBuf {
             }
             break full;
         }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
+        // Distinguish genuinely absent components from existing reparse points / dangling
+        // symlinks / unresolvable entries (#326 [B]).
+        match std::fs::symlink_metadata(existing) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return None;
+                };
                 tail.push(name);
                 existing = parent;
             }
-            _ => break cleaned,
+            Ok(_) | Err(_) => return None,
         }
     };
     #[cfg(windows)]
-    {
+    let containment_key = {
         let s = resolved.to_string_lossy();
         let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
         PathBuf::from(trimmed.to_ascii_lowercase())
-    }
+    };
     #[cfg(not(windows))]
-    {
-        resolved
-    }
+    let containment_key = resolved.clone();
+    Some((resolved, containment_key))
 }
 
 fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
@@ -1469,26 +1476,30 @@ fn host_private_pipeline_cache_root_from(
 }
 
 /// Resolves a host-private `VkPipelineCache` path keyed by canonical `sd_dir` hash, failing closed
-/// (`None`) if the resolved path falls inside any guest-visible root (`sd_dir`, `save_dir`,
-/// `nand_dir`) (`#322 [B2]`, `#323 [B1]`).
+/// (`None`) if any path contains an unresolvable reparse point/symlink or if the resolved path
+/// falls inside any guest-visible root (`sd_dir`, `save_dir`, `nand_dir`) (`#322 [B2]`, `#323 [B1]`,
+/// `#326 [B]`).
 fn resolve_private_pipeline_cache_path(
     sd_dir: &Path,
     guest_visible_roots: &[&Path],
     host_cache_root: &Path,
 ) -> Option<PathBuf> {
-    let norm_sd = normalize_path_for_containment(sd_dir);
-    let sd_hash = fnv1a_64_bytes(norm_sd.to_string_lossy().as_bytes());
+    let (_, sd_key) = normalize_path_for_containment(sd_dir)?;
+    let sd_hash = fnv1a_64_bytes(sd_key.to_string_lossy().as_bytes());
     let candidate = host_cache_root
         .join(format!("{sd_hash:016x}"))
         .join("maxwell3d.vkcache");
-    let norm_candidate = normalize_path_for_containment(&candidate);
-    for root in std::iter::once(sd_dir).chain(guest_visible_roots.iter().copied()) {
-        let norm_root = normalize_path_for_containment(root);
-        if norm_candidate.starts_with(&norm_root) {
+    let (resolved_candidate, cand_key) = normalize_path_for_containment(&candidate)?;
+    if cand_key.starts_with(&sd_key) {
+        return None;
+    }
+    for &root in guest_visible_roots {
+        let (_, root_key) = normalize_path_for_containment(root)?;
+        if cand_key.starts_with(&root_key) {
             return None;
         }
     }
-    Some(candidate)
+    Some(resolved_candidate)
 }
 
 /// Host-private on-disk `VkPipelineCache` path when `--sd-dir` is configured (`#312 [D6]`, `#322 [B2]`, `#323 [B1]`).
@@ -1530,12 +1541,16 @@ impl CliMaxwellGpuBackend {
                 "CliMaxwellGpuBackend requires at least one HostMemory",
             ));
         }
+        // Re-validate containment/reparse-point safety immediately before constructing the sink
+        // so dangling junctions/symlinks are rejected even on direct callers (#326 [B]).
+        let verified_cache_path = pipeline_cache_path
+            .and_then(|p| normalize_path_for_containment(&p).map(|(resolved, _)| resolved));
         let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             policies: policies.clone(),
             validation: vk_validation,
             device_name_filter: gpu_adapter.clone(),
             resolution_scale,
-            pipeline_cache_path,
+            pipeline_cache_path: verified_cache_path,
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
@@ -22392,6 +22407,92 @@ mod tests {
             ),
             None
         );
+        let _ = std::fs::remove_dir_all(&j_root);
+    }
+
+    #[test]
+    fn w27_d2_b2_dangling_junction_and_legit_cache_roundtrip() {
+        let j_root =
+            std::env::temp_dir().join(format!("viberden_w27_d2_b2_junc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&j_root);
+        let real_sd = j_root.join("real_sd");
+        let missing_future_subdir = real_sd.join("missing_future_subdir");
+        let dangling_link = j_root.join("cache_link");
+        let legit_host_root = j_root.join("private_host_cache");
+        std::fs::create_dir_all(&real_sd).unwrap();
+        std::fs::create_dir_all(&legit_host_root).unwrap();
+
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &dangling_link.to_string_lossy(),
+                &missing_future_subdir.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&missing_future_subdir, &dangling_link).is_ok();
+        assert!(linked, "failed to create dangling test junction/symlink");
+        assert!(!missing_future_subdir.exists());
+
+        // #326 [B]: existing reparse point / dangling symlink pointing to an absent SD descendant
+        // MUST fail closed (`None`) instead of falling back to the outer parent directory.
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(&real_sd, &[], &dangling_link),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &real_sd,
+                &[],
+                &dangling_link.join("nested"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(&dangling_link, &[], &legit_host_root),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &real_sd,
+                &[&dangling_link],
+                &legit_host_root
+            ),
+            None
+        );
+
+        // Even if the target inside `sd_dir` appears later, containment STILL rejects it.
+        std::fs::create_dir_all(&missing_future_subdir).unwrap();
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(&real_sd, &[], &dangling_link),
+            None
+        );
+
+        // Legitimate private host cache root resolves cleanly and preserves disk round-trip.
+        let legit_path =
+            super::resolve_private_pipeline_cache_path(&real_sd, &[], &legit_host_root)
+                .expect("legitimate private host cache path should resolve");
+        let id = viberden_gpu_vk::PipelineCacheIdentity {
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            pipeline_cache_uuid: [0x3C; 16],
+        };
+        viberden_gpu_vk::save_pipeline_cache_to_disk(&legit_path, &id, b"w27-d2-legit").unwrap();
+        let (loaded, diag) = viberden_gpu_vk::load_pipeline_cache_from_disk(&legit_path, &id);
+        assert_eq!(loaded.as_deref(), Some(&b"w27-d2-legit"[..]));
+        assert!(diag.is_none());
+
+        // Non-NotFound metadata error (e.g., NUL byte -> InvalidInput) MUST fail closed (`None`),
+        // not treat the invalid leaf as a normal absent component.
+        assert_eq!(
+            super::normalize_path_for_containment(&real_sd.join("invalid\0leaf")),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&j_root);
     }
 

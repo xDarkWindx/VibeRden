@@ -79,6 +79,8 @@ pub struct VkKeplerComputeSinkConfig {
     pub policies: PolicySet,
     /// When `true`, requires `VK_LAYER_KHRONOS_validation` on the worker's Vulkan context.
     pub validation: bool,
+    /// Optional ASCII case-insensitive substring filter for Vulkan adapter selection (`--gpu`).
+    pub device_name_filter: Option<String>,
 }
 
 impl Default for VkKeplerComputeSinkConfig {
@@ -86,6 +88,7 @@ impl Default for VkKeplerComputeSinkConfig {
         Self {
             policies: PolicySet::resolve(&[], None).effective,
             validation: cfg!(debug_assertions),
+            device_name_filter: None,
         }
     }
 }
@@ -1917,6 +1920,7 @@ impl VkKeplerComputeSink {
             let (tx, rx) = mpsc::channel::<ComputeWorkerMsg>();
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), E>>(1);
             let validation = self.config.validation;
+            let device_name_filter = self.config.device_name_filter.clone();
             let synced_caps = Arc::clone(&self.synced_caps);
             let pipelines_cached = Arc::clone(&self.pipelines_cached);
             let alive = Arc::new(AtomicBool::new(true));
@@ -1928,6 +1932,7 @@ impl VkKeplerComputeSink {
                         require_validation: validation,
                         extra_instance_extensions: Vec::new(),
                         extra_device_extensions: Vec::new(),
+                        device_name_filter,
                     };
                     let ctx = match VkHeadlessContext::new(&cfg) {
                         Ok(c) => c,

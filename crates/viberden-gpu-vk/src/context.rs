@@ -991,6 +991,7 @@ impl VkHeadlessContext {
             candidates,
             &reqs.device_extensions,
             config.require_validation,
+            config.device_name_filter.as_deref(),
         )?;
         let features = init_logical_device(
             guard.0.as_mut().ok_or_else(destroyed_err)?,
@@ -1359,6 +1360,7 @@ mod tests {
             require_validation,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         }
     }
 
@@ -1563,6 +1565,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: vec![s("VK_NONEXISTENT_viberden_inst_ext")],
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         };
         assert_eq!(
             VkHeadlessContext::new(&bad_inst).unwrap_err(),
@@ -1573,6 +1576,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: vec![s("VK_NONEXISTENT_viberden_dev_ext")],
+            device_name_filter: None,
         };
         assert_eq!(
             VkHeadlessContext::new(&bad_dev).unwrap_err(),
@@ -1583,6 +1587,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: vec![s("VK_BAD-NAME")],
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         };
         assert_eq!(
             VkHeadlessContext::new(&invalid_name).unwrap_err(),
@@ -2151,6 +2156,58 @@ mod tests {
                 op: "test_op",
                 code: -1,
             }
+        ));
+    }
+
+    #[test]
+    fn rtx_w27a_gpu_adapter_filter_match_and_reject() {
+        // Discover the live adapter dynamically (works across AMD, NVIDIA, Intel, and lavapipe),
+        // then invert ASCII case + pad with whitespace to prove case-insensitive trimmed matching.
+        let probe = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let real_name = probe.device_name().to_owned();
+        assert_eq!(probe.finish().unwrap().error_count, 0);
+
+        let token = real_name
+            .split_whitespace()
+            .find(|tok| !tok.is_empty())
+            .unwrap_or(real_name.as_str());
+        let inverted: String = token
+            .chars()
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        let padded_filter = format!("  {inverted}  ");
+
+        let match_cfg = VkHeadlessConfig {
+            require_validation: true,
+            device_name_filter: Some(padded_filter),
+            ..VkHeadlessConfig::default()
+        };
+        let ctx = VkHeadlessContext::new(&match_cfg).unwrap();
+        assert!(
+            ctx.device_name()
+                .to_ascii_lowercase()
+                .contains(&token.to_ascii_lowercase())
+        );
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+
+        // Non-existent adapter name fails closed and lists available adapters.
+        let miss_cfg = VkHeadlessConfig {
+            require_validation: true,
+            device_name_filter: Some(s("NonExistentGpuAdapter9999")),
+            ..VkHeadlessConfig::default()
+        };
+        let err = VkHeadlessContext::new(&miss_cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            VkBackendError::ReadbackError(ref msg)
+                if msg.contains("NonExistentGpuAdapter9999") && msg.contains("available adapters")
         ));
     }
 }

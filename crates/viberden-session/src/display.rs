@@ -1643,10 +1643,14 @@ mod tests {
             Ok(Extent2D::new(1, 2))
         );
 
-        // Exact max_dim boundary passes; max_dim - 1 fails closed on either axis.
+        // Exact max_dim boundary passes on both axes; max_dim - 1 fails closed on either axis.
         assert_eq!(
             ResolutionScale::Double.scale_extent(Extent2D::new(100, 50), 200),
             Ok(Extent2D::new(200, 100))
+        );
+        assert_eq!(
+            ResolutionScale::Double.scale_extent(Extent2D::new(50, 100), 200),
+            Ok(Extent2D::new(100, 200))
         );
         assert_eq!(
             ResolutionScale::Double.scale_extent(Extent2D::new(100, 50), 199),

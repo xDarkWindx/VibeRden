@@ -90,6 +90,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub policies: PolicySet,
     /// Require `VK_LAYER_KHRONOS_validation` on the dedicated Vulkan owner thread.
     pub validation: bool,
+    /// Optional ASCII case-insensitive substring filter for Vulkan adapter selection (`--gpu`).
+    pub device_name_filter: Option<String>,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -97,6 +99,7 @@ impl Default for VkMaxwell3dSinkConfig {
         Self {
             policies: PolicySet::resolve(&[], None).effective,
             validation: false,
+            device_name_filter: None,
         }
     }
 }
@@ -2618,6 +2621,7 @@ impl WorkerState {
                 require_validation: self.config.validation,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: self.config.device_name_filter.clone(),
             };
             #[cfg(test)]
             let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, self.allow_d24_unorm_s8)?;
@@ -6760,8 +6764,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let (w, h) = (16u32, 16u32);
@@ -6980,8 +6984,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let (vb_len, ib_len) = setup_texs_depth_blend_bus(&mut bus, w, h);
@@ -7914,8 +7918,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (8u32, 8u32);
         let vs = build_shader_stream(
@@ -8021,8 +8025,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vs = build_shader_stream(
@@ -8221,8 +8225,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
@@ -8358,8 +8362,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
@@ -8520,8 +8524,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
@@ -8611,8 +8615,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
@@ -8741,8 +8745,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
@@ -8928,8 +8932,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let vb_len = setup_b3_tex_selector_bus(&mut bus, w, h);
@@ -9836,8 +9840,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (16u32, 16u32);
         let lin_va = 0x0040_0000u64;
@@ -9959,8 +9963,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (8u32, 8u32);
         let rt_va = 0x0042_0000u64;
@@ -10034,8 +10038,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let (w, h) = (8u32, 8u32);
         let rt_va = 0x0043_0000u64;
@@ -10268,8 +10272,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         // 1) Exact #137 [B1] reproduction: ZETA-only D32 linear 4x4 zeroed, SURFACE_CLIP 4x4,
@@ -10558,8 +10562,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let (prog_va, vb_va, rt_va) = (0x0010_0000u64, 0x0020_0000u64, 0x0030_0000u64);
@@ -10684,8 +10688,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let rt_va = 0x0030_0000u64;
         bus.map_zero(rt_va, 4 * 4 * 8);
@@ -10827,8 +10831,8 @@ mod tests {
         };
 
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         // 1) Reserved geometry_clip == 7 rejected before worker spawn.
@@ -11030,8 +11034,8 @@ mod tests {
         bus.map_zero(rt_va, 4 * 4 * 16);
 
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let mut exec = MaxwellChannelExecutor::new(
             ChannelHandle::from_raw_parts(1, 41).unwrap(),
@@ -11198,8 +11202,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let mut seq = 1u64;
         let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
@@ -11382,8 +11386,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let mut seq = 1u64;
         let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
@@ -11558,8 +11562,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let mut pb = Vec::new();
@@ -11656,8 +11660,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let mut seq = 1u64;
         let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
@@ -11780,8 +11784,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         let mut seq = 1u64;
         let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
@@ -11901,8 +11905,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
         for (seq, (fs_off, expected_bits)) in
             (1u64..).zip([(0x400u32, f32::MAX.to_bits()), (0x800u32, 0.5f32.to_bits())])
@@ -12296,8 +12300,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -12551,8 +12555,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -12674,8 +12678,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -12827,8 +12831,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -12944,8 +12948,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -13163,8 +13167,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt0_va = 0x0010_0000u64;
@@ -13650,8 +13654,8 @@ mod tests {
         )
         .unwrap();
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
-            policies: PolicySet::resolve(&[], None).effective,
             validation: true,
+            ..VkMaxwell3dSinkConfig::default()
         });
 
         let rt_va = 0x0010_0000u64;
@@ -13926,6 +13930,7 @@ mod tests {
             sink: VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
+                device_name_filter: None,
             }),
             rt_va: 0x0010_0000,
             cb_va,
@@ -14581,6 +14586,7 @@ mod tests {
             VkMaxwell3dSinkConfig {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
+                device_name_filter: None,
             },
             false,
         );
@@ -18224,6 +18230,7 @@ mod tests {
             VkMaxwell3dSinkConfig {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
+                device_name_filter: None,
             },
             false,
         );

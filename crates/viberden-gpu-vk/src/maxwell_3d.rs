@@ -20,6 +20,7 @@ use viberden_hw_spec::maxwell::{
     ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
 };
 use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
+use viberden_session::{Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
@@ -50,7 +51,8 @@ use crate::maxwell_3d_state::{
     validate_texture_2d_upload, verify_msaa_image_format_sample_count, z24_to_f32,
 };
 use crate::resources::{
-    VkBufferEntry, create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
+    VkBufferEntry, VkTransferImage, create_2d_image_and_mem, create_2d_image_and_mem_with_samples,
+    dev_handles,
 };
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -1513,6 +1515,8 @@ pub struct Maxwell3dSessionConfig {
     pub depth_format: MaxwellDepthFormat,
     pub depth_d24_early_z: DepthD24EarlyZMode,
     pub sample_count: Maxwell3dSampleCount,
+    /// Internal rendering resolution scale (`0.5x`..`4x`; default [`ResolutionScale::Native`]).
+    pub resolution_scale: ResolutionScale,
     pub translate_config: TranslateConfig,
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
@@ -1538,6 +1542,7 @@ impl Maxwell3dSessionConfig {
             depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
             depth_d24_early_z: policies.depth_d24_early_z_mode(),
             sample_count: Maxwell3dSampleCount::S1,
+            resolution_scale: ResolutionScale::Native,
             translate_config: TranslateConfig::from_policy_set(
                 policies,
                 ShaderDeviceCaps::default(),
@@ -1568,6 +1573,241 @@ impl Maxwell3dSessionConfig {
     pub const fn with_sample_count(mut self, sample_count: Maxwell3dSampleCount) -> Self {
         self.sample_count = sample_count;
         self
+    }
+
+    /// Overrides the internal 3D rendering resolution scale (`0.5x`..`4x`).
+    #[must_use]
+    pub const fn with_resolution_scale(mut self, resolution_scale: ResolutionScale) -> Self {
+        self.resolution_scale = resolution_scale;
+        self
+    }
+}
+
+/// Validates that `vk_format` is supported by `readback_rgba` before recording any GPU transfer (`[B2]`).
+fn validate_readback_rgba_vk_format(vk_format: vk::Format) -> Res<()> {
+    match vk_format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM => Ok(()),
+        _ => Err(E::ReadbackError(String::from(
+            "unsupported_readback_vk_format",
+        ))),
+    }
+}
+
+/// Validates physical-device optimal-tiling format features required for `vkCmdBlitImage` (`LINEAR`)
+/// during scaled readback (`[B2]`).
+fn validate_scaled_readback_blit_features(
+    optimal_tiling_features: vk::FormatFeatureFlags,
+) -> Res<()> {
+    let required = vk::FormatFeatureFlags::BLIT_SRC
+        .bitor(vk::FormatFeatureFlags::BLIT_DST)
+        .bitor(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+    if !optimal_tiling_features.contains(required) {
+        return Err(E::ReadbackError(String::from(
+            "unsupported_scaled_readback_blit_format",
+        )));
+    }
+    Ok(())
+}
+
+/// Validates native viewport/scissor BEFORE scaling, then scales and re-validates against limits (`[B5]`).
+fn resolve_draw_viewport_and_scissor(
+    viewport: Maxwell3dViewport,
+    scissor: Maxwell3dScissor,
+    scale: ResolutionScale,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<(vk::Viewport, vk::Rect2D)> {
+    let native_vp = viewport.to_vk_against(limits)?;
+    let native_sc = scissor.to_vk()?;
+    if scale == ResolutionScale::Native {
+        return Ok((native_vp, native_sc));
+    }
+    let scaled_vp = scale_viewport_for_resolution(viewport, scale).to_vk_against(limits)?;
+    let scaled_sc = scale_scissor_for_resolution(scissor, scale).to_vk()?;
+    Ok((scaled_vp, scaled_sc))
+}
+
+/// Validates a native-space `clear_color_rect` against `native_extent`, scales its endpoints
+/// accurately under `scale` (preserving odd edges without exceeding `render_extent`), and returns
+/// the Vulkan `vk::Rect2D` in render-target space (`[B6]`, `[D4]`).
+fn resolve_scaled_clear_rect(
+    rect: Maxwell3dScissor,
+    native_extent: (u32, u32),
+    render_extent: (u32, u32),
+    scale: ResolutionScale,
+) -> Res<vk::Rect2D> {
+    let native_vk = rect.to_vk()?;
+    let x_u32 =
+        u32::try_from(rect.x).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+    let y_u32 =
+        u32::try_from(rect.y).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+    let x_end = u64::from(x_u32)
+        .checked_add(u64::from(rect.width))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    let y_end = u64::from(y_u32)
+        .checked_add(u64::from(rect.height))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    if x_end > u64::from(native_extent.0) || y_end > u64::from(native_extent.1) {
+        return Err(E::RecorderStateViolation("invalid_clear_rect"));
+    }
+    if scale == ResolutionScale::Native {
+        return Ok(native_vk);
+    }
+    let spec = scale.spec();
+    let num = u64::from(spec.numerator);
+    let den = u64::from(spec.denominator);
+    let sx0 = u64::from(x_u32)
+        .checked_mul(num)
+        .and_then(|v| v.checked_div(den))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    let sy0 = u64::from(y_u32)
+        .checked_mul(num)
+        .and_then(|v| v.checked_div(den))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    let sx1 = x_end
+        .checked_mul(num)
+        .map(|v| v.div_ceil(den).min(u64::from(render_extent.0)))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    let sy1 = y_end
+        .checked_mul(num)
+        .map(|v| v.div_ceil(den).min(u64::from(render_extent.1)))
+        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    let scaled = Maxwell3dScissor {
+        x: i32::try_from(sx0).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+        y: i32::try_from(sy0).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+        width: u32::try_from(sx1.saturating_sub(sx0))
+            .map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+        height: u32::try_from(sy1.saturating_sub(sy0))
+            .map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+    };
+    scaled.to_vk()
+}
+
+/// Returns `(color_changed, depth_changed)` for `reconfigure_targets`.
+const fn target_reconfigure_flags(
+    cur_w: u32,
+    cur_h: u32,
+    render_w: u32,
+    render_h: u32,
+    formats_match: bool,
+    cur_depth_fmt: MaxwellDepthFormat,
+    desired_depth_fmt: MaxwellDepthFormat,
+) -> (bool, bool) {
+    let dims_changed = cur_w != render_w || cur_h != render_h;
+    (
+        dims_changed || !formats_match,
+        dims_changed || cur_depth_fmt as u8 != desired_depth_fmt as u8,
+    )
+}
+
+/// Returns `true` when scaled render target dimensions differ from native guest dimensions.
+const fn needs_scaled_readback(render_w: u32, render_h: u32, native_w: u32, native_h: u32) -> bool {
+    render_w != native_w || render_h != native_h
+}
+
+fn make_readback_host_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemoryBarrier<'static> {
+    vk::BufferMemoryBarrier {
+        src_access_mask: Acc::TRANSFER_WRITE,
+        dst_access_mask: Acc::HOST_READ,
+        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+        buffer,
+        size,
+        ..Default::default()
+    }
+}
+
+/// Computes internal render target dimensions `(render_w, render_h)` for a native guest extent
+/// under `scale`, failing closed if either native or scaled dimensions violate device limits.
+pub(crate) fn scale_session_extent(
+    native_w: u32,
+    native_h: u32,
+    scale: ResolutionScale,
+    limits: &Maxwell3dDeviceLimits,
+) -> Res<(u32, u32)> {
+    limits.validate_target_dimensions(native_w, native_h)?;
+    let max_dim = limits
+        .max_image_dimension_2d
+        .min(limits.max_framebuffer_width)
+        .min(limits.max_framebuffer_height);
+    let scaled = scale
+        .scale_extent(Extent2D::new(native_w, native_h), max_dim)
+        .map_err(|_| E::InvalidSwapchainExtent {
+            width: native_w,
+            height: native_h,
+        })?;
+    limits.validate_target_dimensions(scaled.width, scaled.height)?;
+    Ok((scaled.width, scaled.height))
+}
+
+/// Scales a guest viewport proportionally for `scale`, returning the input unchanged for `Native`.
+#[must_use]
+pub(crate) fn scale_viewport_for_resolution(
+    vp: Maxwell3dViewport,
+    scale: ResolutionScale,
+) -> Maxwell3dViewport {
+    if scale == ResolutionScale::Native {
+        return vp;
+    }
+    let spec = scale.spec();
+    let factor = f64::from(spec.numerator) / f64::from(spec.denominator);
+    let scale_f32 = |v: f32| -> f32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "f64->f32 viewport scaling preserves full IEEE-754 single precision"
+        )]
+        {
+            (f64::from(v) * factor) as f32
+        }
+    };
+    Maxwell3dViewport {
+        x: scale_f32(vp.x),
+        y: scale_f32(vp.y),
+        width: scale_f32(vp.width),
+        height: scale_f32(vp.height),
+        min_depth: vp.min_depth,
+        max_depth: vp.max_depth,
+    }
+}
+
+/// Scales a guest scissor rectangle proportionally for `scale`, returning the input unchanged for `Native`.
+#[must_use]
+pub(crate) fn scale_scissor_for_resolution(
+    sc: Maxwell3dScissor,
+    scale: ResolutionScale,
+) -> Maxwell3dScissor {
+    if scale == ResolutionScale::Native {
+        return sc;
+    }
+    let spec = scale.spec();
+    let num = i128::from(spec.numerator);
+    let den = i128::from(spec.denominator);
+    let sx = i128::from(sc.x)
+        .checked_mul(num)
+        .and_then(|v| v.checked_div(den))
+        .and_then(|v| i32::try_from(v.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).ok())
+        .unwrap_or(sc.x);
+    let sy = i128::from(sc.y)
+        .checked_mul(num)
+        .and_then(|v| v.checked_div(den))
+        .and_then(|v| i32::try_from(v.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).ok())
+        .unwrap_or(sc.y);
+    let sw = u32::try_from(
+        u64::from(sc.width)
+            .saturating_mul(u64::from(spec.numerator))
+            .div_ceil(u64::from(spec.denominator)),
+    )
+    .unwrap_or(u32::MAX);
+    let sh = u32::try_from(
+        u64::from(sc.height)
+            .saturating_mul(u64::from(spec.numerator))
+            .div_ceil(u64::from(spec.denominator)),
+    )
+    .unwrap_or(u32::MAX);
+    Maxwell3dScissor {
+        x: sx,
+        y: sy,
+        width: sw,
+        height: sh,
     }
 }
 
@@ -4535,6 +4775,9 @@ pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
+    native_width: u32,
+    native_height: u32,
+    resolution_scale: ResolutionScale,
     sample_count: Maxwell3dSampleCount,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
@@ -4654,7 +4897,12 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
         }
         let device_limits = Maxwell3dDeviceLimits::from_context(&context)?;
-        device_limits.validate_target_dimensions(config.width, config.height)?;
+        let (render_w, render_h) = scale_session_extent(
+            config.width,
+            config.height,
+            config.resolution_scale,
+            &device_limits,
+        )?;
         if !device_limits.supports_sample_count(config.sample_count, true) {
             return Err(E::UnsupportedPacket(
                 "unsupported_maxwell_msaa_sample_count",
@@ -4666,16 +4914,16 @@ impl Maxwell3dVkSession {
         };
         let target = MaxwellColorTarget::create(
             &context,
-            config.width,
-            config.height,
+            render_w,
+            render_h,
             rt_format,
             config.sample_count,
         )?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(
             &context,
-            config.width,
-            config.height,
+            render_w,
+            render_h,
             config.depth_format,
             config.sample_count,
         ) {
@@ -4728,6 +4976,9 @@ impl Maxwell3dVkSession {
             context: Some(context),
             targets: vec![target],
             depth_target: Some(depth_target),
+            native_width: config.width,
+            native_height: config.height,
+            resolution_scale: config.resolution_scale,
             sample_count: config.sample_count,
             vk_pipeline_cache,
             device_limits,
@@ -4748,6 +4999,28 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub const fn sample_count(&self) -> Maxwell3dSampleCount {
         self.sample_count
+    }
+
+    /// Native guest target dimensions `(width, height)` configured on this session.
+    #[must_use]
+    pub const fn native_extent(&self) -> (u32, u32) {
+        (self.native_width, self.native_height)
+    }
+
+    /// Internal scaled render target dimensions `(width, height)` allocated in Vulkan.
+    #[must_use]
+    pub fn render_extent(&self) -> (u32, u32) {
+        self.targets
+            .first()
+            .map_or((self.native_width, self.native_height), |t| {
+                (t.width, t.height)
+            })
+    }
+
+    /// Active internal rendering [`ResolutionScale`].
+    #[must_use]
+    pub const fn resolution_scale(&self) -> ResolutionScale {
+        self.resolution_scale
     }
 
     #[must_use]
@@ -4943,20 +5216,29 @@ impl Maxwell3dVkSession {
                 .iter()
                 .zip(formats.iter())
                 .all(|(t, &f)| t.rt_format == f);
-        let color_changed = cur_w != width || cur_h != height || !formats_match;
-        let depth_changed = cur_w != width || cur_h != height || cur_depth_fmt != desired_depth_fmt;
+        let (render_w, render_h) =
+            scale_session_extent(width, height, self.resolution_scale, &self.device_limits)?;
+        let (color_changed, depth_changed) = target_reconfigure_flags(
+            cur_w,
+            cur_h,
+            render_w,
+            render_h,
+            formats_match,
+            cur_depth_fmt,
+            desired_depth_fmt,
+        );
         if !color_changed && !depth_changed {
+            self.native_width = width;
+            self.native_height = height;
             return Ok(());
         }
-        self.device_limits
-            .validate_target_dimensions(width, height)?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let mut new_targets: Option<Vec<MaxwellColorTarget>> = None;
         if color_changed {
             let mut created = Vec::with_capacity(formats.len());
             for &fmt in formats {
-                match MaxwellColorTarget::create(ctx, width, height, fmt, self.sample_count) {
+                match MaxwellColorTarget::create(ctx, render_w, render_h, fmt, self.sample_count) {
                     Ok(t) => created.push(t),
                     Err(e) => {
                         for t in created {
@@ -4971,8 +5253,8 @@ impl Maxwell3dVkSession {
         let new_depth = if depth_changed {
             match MaxwellDepthTarget::create(
                 ctx,
-                width,
-                height,
+                render_w,
+                render_h,
                 desired_depth_fmt,
                 self.sample_count,
             ) {
@@ -4989,6 +5271,9 @@ impl Maxwell3dVkSession {
         } else {
             None
         };
+        // Commit new native dimensions atomically with the allocated targets (`[B4]`).
+        self.native_width = width;
+        self.native_height = height;
         if let Some(created) = new_targets {
             let old_targets = std::mem::replace(&mut self.targets, created);
             for old in old_targets {
@@ -6006,20 +6291,12 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("clear_rect_uninitialized_target"));
         }
         let vk_color = clear_color_to_vk(clear_color, rt_format)?;
-        let vk_rect = rect.to_vk()?;
-        let x_u32 =
-            u32::try_from(rect.x).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
-        let y_u32 =
-            u32::try_from(rect.y).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
-        let x_end = u64::from(x_u32)
-            .checked_add(u64::from(rect.width))
-            .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
-        let y_end = u64::from(y_u32)
-            .checked_add(u64::from(rect.height))
-            .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
-        if x_end > u64::from(width) || y_end > u64::from(height) {
-            return Err(E::RecorderStateViolation("invalid_clear_rect"));
-        }
+        let vk_rect = resolve_scaled_clear_rect(
+            rect,
+            (self.native_width, self.native_height),
+            (width, height),
+            self.resolution_scale,
+        )?;
 
         let cb = self.begin_command_buffer()?;
         {
@@ -6500,8 +6777,12 @@ impl Maxwell3dVkSession {
         storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
     ) -> Res<Maxwell3dResourceReadbacks> {
-        let vk_vp = desc.viewport.to_vk_against(&self.device_limits)?;
-        let vk_sc = desc.scissor.to_vk()?;
+        let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
+            desc.viewport,
+            desc.scissor,
+            self.resolution_scale,
+            &self.device_limits,
+        )?;
         let (bias_const, bias_clamp, bias_slope) = validate_depth_bias_params(
             desc.rasterizer_state.depth_bias_mode,
             self.depth_bias,
@@ -6872,12 +7153,248 @@ impl Maxwell3dVkSession {
         read_res
     }
 
-    /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`width * height * 4`).
+    /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`native_width * native_height * 4`).
+    /// When [`ResolutionScale`] differs from `Native`, downsamples/upsamples via `vkCmdBlitImage` (`LINEAR`)
+    /// to native guest dimensions before host copy.
     pub fn readback_rgba(&mut self) -> Res<Vec<u8>> {
-        let vk_format = self.targets.first().ok_or_else(finished_err)?.vk_format;
-        let mut bytes = self.readback_color_raw()?;
+        let (vk_format, render_w, render_h) = {
+            let t = self.targets.first().ok_or_else(finished_err)?;
+            (t.vk_format, t.width, t.height)
+        };
+        validate_readback_rgba_vk_format(vk_format)?;
+        let mut bytes =
+            if needs_scaled_readback(render_w, render_h, self.native_width, self.native_height) {
+                self.readback_color_scaled_to_native(0)?
+            } else {
+                self.readback_color_raw()?
+            };
         normalize_present_readback_rgba8(&mut bytes, vk_format)?;
         Ok(bytes)
+    }
+
+    fn readback_color_scaled_to_native(&mut self, attachment_index: usize) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, resolve_image, render_w, render_h, vk_format, bpp) = {
+            let t = self
+                .targets
+                .get(attachment_index)
+                .ok_or_else(finished_err)?;
+            (
+                t.layout,
+                t.initialized,
+                t.image,
+                t.resolve_image.map(|(img, _)| img),
+                t.width,
+                t.height,
+                t.vk_format,
+                t.rt_format.bytes_per_pixel(),
+            )
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("readback_uninitialized_target"));
+        }
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let h = ctx.handles()?;
+            // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+            let props = unsafe {
+                h.instance
+                    .get_physical_device_format_properties(h.physical_device, vk_format)
+            };
+            validate_scaled_readback_blit_features(props.optimal_tiling_features)?;
+        }
+        let (dst_w, dst_h) = (self.native_width, self.native_height);
+        let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
+        let rb_u64 = u64::from(dst_w)
+            .checked_mul(u64::from(dst_h))
+            .and_then(|px| px.checked_mul(u64::from(bpp)))
+            .ok_or_else(rb_err)?;
+        let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let (staging, native_img) = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let staging =
+                VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?;
+            let native_img = match VkTransferImage::create(ctx, dst_w, dst_h, vk_format) {
+                Ok(img) => img,
+                Err(e) => {
+                    staging.destroy(ctx);
+                    return Err(e);
+                }
+            };
+            (staging, native_img)
+        };
+        let copy_res = self.record_and_submit_scaled_readback(
+            image,
+            resolve_image,
+            old_layout,
+            (render_w, render_h),
+            native_img.image,
+            (dst_w, dst_h),
+            &staging,
+            rb_u64,
+        );
+        let read_res = match copy_res {
+            Ok(()) => {
+                if let Some(t) = self.targets.get_mut(attachment_index) {
+                    t.layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                staging.read_host(ctx, rb_usize)
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(ctx) = self.context.as_ref() {
+            native_img.destroy(ctx);
+            staging.destroy(ctx);
+        }
+        read_res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal scaled readback helper groups source, optional MSAA resolve, native blit dst, and staging buffer"
+    )]
+    fn record_and_submit_scaled_readback(
+        &mut self,
+        image: vk::Image,
+        resolve_image: Option<vk::Image>,
+        old_layout: Lay,
+        src_extent: (u32, u32),
+        dst_image: vk::Image,
+        dst_extent: (u32, u32),
+        staging: &VkBufferEntry,
+        rb_u64: u64,
+    ) -> Res<()> {
+        let (src_w, src_h) = src_extent;
+        let (dst_w, dst_h) = dst_extent;
+        let src_width_i32 =
+            i32::try_from(src_w).map_err(|_| E::RecorderStateViolation("blit_extent_overflow"))?;
+        let src_height_i32 =
+            i32::try_from(src_h).map_err(|_| E::RecorderStateViolation("blit_extent_overflow"))?;
+        let dst_width_i32 =
+            i32::try_from(dst_w).map_err(|_| E::RecorderStateViolation("blit_extent_overflow"))?;
+        let dst_height_i32 =
+            i32::try_from(dst_h).map_err(|_| E::RecorderStateViolation("blit_extent_overflow"))?;
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, old_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
+            let blit_src = if let Some(res_img) = resolve_image {
+                cmd_image_barrier(dev, cb, res_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
+                let region = [vk::ImageResolve {
+                    src_subresource: COLOR_LAYERS,
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: COLOR_LAYERS,
+                    dst_offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D {
+                        width: src_w,
+                        height: src_h,
+                        depth: 1,
+                    },
+                }];
+                // SAFETY: `image` is multisampled in `TRANSFER_SRC_OPTIMAL` and `res_img` is
+                // single-sample with matching format and extent in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_resolve_image(
+                        cb,
+                        image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        res_img,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                cmd_image_barrier(
+                    dev,
+                    cb,
+                    res_img,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                )?;
+                res_img
+            } else {
+                image
+            };
+            cmd_image_barrier(
+                dev,
+                cb,
+                dst_image,
+                Lay::UNDEFINED,
+                Lay::TRANSFER_DST_OPTIMAL,
+            )?;
+            let blit = [vk::ImageBlit {
+                src_subresource: COLOR_LAYERS,
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: src_width_i32,
+                        y: src_height_i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: COLOR_LAYERS,
+                dst_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: dst_width_i32,
+                        y: dst_height_i32,
+                        z: 1,
+                    },
+                ],
+            }];
+            // SAFETY: Both images are single-sample in transfer layouts with validated in-bounds extents.
+            unsafe {
+                dev.cmd_blit_image(
+                    cb,
+                    blit_src,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &blit,
+                    vk::Filter::LINEAR,
+                );
+            }
+            cmd_image_barrier(
+                dev,
+                cb,
+                dst_image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+            )?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width: dst_w,
+                    height: dst_h,
+                    depth: 1,
+                })];
+            // SAFETY: `dst_image` is in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
+            unsafe {
+                dev.cmd_copy_image_to_buffer(
+                    cb,
+                    dst_image,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &copy,
+                );
+            }
+            let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
+            // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &post_bar,
+                    &[],
+                );
+            }
+        }
+        self.submit_and_wait(cb)
     }
 
     #[expect(
@@ -6952,16 +7469,7 @@ impl Maxwell3dVkSession {
                     &copy,
                 );
             }
-            let post_bar = [vk::BufferMemoryBarrier {
-                src_access_mask: Acc::TRANSFER_WRITE,
-                dst_access_mask: Acc::HOST_READ,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                buffer: staging.buffer,
-                offset: 0,
-                size: rb_u64,
-                ..Default::default()
-            }];
+            let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
             // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
             unsafe {
                 dev.cmd_pipeline_barrier(
@@ -7189,6 +7697,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap()
     }
@@ -10030,6 +10539,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -10240,6 +10750,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -10389,6 +10900,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -10785,6 +11297,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let mut bad_cfg =
@@ -10801,6 +11314,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let mut cfg =
@@ -11219,6 +11733,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -11384,6 +11899,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -11434,6 +11950,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -11493,6 +12010,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -12049,6 +12567,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -12314,6 +12833,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let live_limits = Maxwell3dDeviceLimits::from_context(&ctx).unwrap();
@@ -13378,6 +13898,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -13453,6 +13974,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -13536,6 +14058,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         assert!(ctx.robust_buffer_access2_enabled());
@@ -13685,6 +14208,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -13935,6 +14459,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -14069,6 +14594,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         };
         let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, false).unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -14124,6 +14650,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         };
         let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, false).unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -14241,6 +14768,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -14415,6 +14943,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -14539,6 +15068,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -16017,6 +16547,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         // Per-format MSAA check skips 1x and rejects unsupported format for 4x ([B3]).
@@ -16407,6 +16938,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -16544,6 +17076,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -17033,6 +17566,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let policies = PolicySet::resolve(&[], None).effective;
@@ -17265,5 +17799,461 @@ mod tests {
         };
         session.draw_arrays(&ok_desc, 3, 0).unwrap();
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w27a_resolution_scale_helpers_and_limit_guards() {
+        use super::{
+            scale_scissor_for_resolution, scale_session_extent, scale_viewport_for_resolution,
+        };
+        use viberden_session::ResolutionScale;
+
+        let mut lim = test_device_limits();
+        lim.max_image_dimension_2d = 2048;
+        lim.max_framebuffer_width = 2048;
+        lim.max_framebuffer_height = 2048;
+
+        assert_eq!(
+            scale_session_extent(1280, 720, ResolutionScale::Native, &lim),
+            Ok((1280, 720))
+        );
+        assert_eq!(
+            scale_session_extent(1280, 720, ResolutionScale::Half, &lim),
+            Ok((640, 360))
+        );
+        assert_eq!(
+            scale_session_extent(1024, 512, ResolutionScale::Double, &lim),
+            Ok((2048, 1024))
+        );
+        // Exceeding device limit fails closed.
+        assert_eq!(
+            scale_session_extent(1280, 720, ResolutionScale::Double, &lim),
+            Err(VkBackendError::InvalidSwapchainExtent {
+                width: 1280,
+                height: 720
+            })
+        );
+
+        let vp = Maxwell3dViewport {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        assert_eq!(
+            scale_viewport_for_resolution(vp, ResolutionScale::Native),
+            vp
+        );
+        let vp2x = scale_viewport_for_resolution(vp, ResolutionScale::Double);
+        assert_eq!(
+            (vp2x.x, vp2x.y, vp2x.width, vp2x.height),
+            (20.0, 40.0, 200.0, 100.0)
+        );
+        let vp_half = scale_viewport_for_resolution(vp, ResolutionScale::Half);
+        assert_eq!(
+            (vp_half.x, vp_half.y, vp_half.width, vp_half.height),
+            (5.0, 10.0, 50.0, 25.0)
+        );
+
+        let sc = Maxwell3dScissor {
+            x: 4,
+            y: 6,
+            width: 10,
+            height: 12,
+        };
+        assert_eq!(
+            scale_scissor_for_resolution(sc, ResolutionScale::Native),
+            sc
+        );
+        assert_eq!(
+            scale_scissor_for_resolution(sc, ResolutionScale::Double),
+            Maxwell3dScissor {
+                x: 8,
+                y: 12,
+                width: 20,
+                height: 24,
+            }
+        );
+        assert_eq!(
+            scale_scissor_for_resolution(sc, ResolutionScale::Half),
+            Maxwell3dScissor {
+                x: 2,
+                y: 3,
+                width: 5,
+                height: 6,
+            }
+        );
+
+        // target_reconfigure_flags, needs_scaled_readback, and make_readback_host_barrier guards.
+        assert_eq!(
+            super::target_reconfigure_flags(
+                8,
+                8,
+                8,
+                8,
+                true,
+                MaxwellDepthFormat::D24UnormS8Uint,
+                MaxwellDepthFormat::D24UnormS8Uint
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            super::target_reconfigure_flags(
+                8,
+                8,
+                16,
+                8,
+                true,
+                MaxwellDepthFormat::D24UnormS8Uint,
+                MaxwellDepthFormat::D24UnormS8Uint
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            super::target_reconfigure_flags(
+                8,
+                8,
+                8,
+                16,
+                true,
+                MaxwellDepthFormat::D24UnormS8Uint,
+                MaxwellDepthFormat::D24UnormS8Uint
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            super::target_reconfigure_flags(
+                8,
+                8,
+                8,
+                8,
+                false,
+                MaxwellDepthFormat::D24UnormS8Uint,
+                MaxwellDepthFormat::D24UnormS8Uint
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            super::target_reconfigure_flags(
+                8,
+                8,
+                8,
+                8,
+                true,
+                MaxwellDepthFormat::D24UnormS8Uint,
+                MaxwellDepthFormat::D32SfloatS8Uint
+            ),
+            (false, true)
+        );
+        assert!(!super::needs_scaled_readback(4, 4, 4, 4));
+        assert!(super::needs_scaled_readback(8, 4, 4, 4));
+        assert!(super::needs_scaled_readback(4, 8, 4, 4));
+        let bar = super::make_readback_host_barrier(vk::Buffer::null(), 64);
+        assert_eq!(bar.src_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+        assert_eq!(bar.dst_access_mask, vk::AccessFlags::HOST_READ);
+        assert_eq!(bar.size, 64);
+    }
+
+    #[test]
+    fn rtx_w27a_resolution_scale_2x_and_half_x() {
+        use viberden_session::ResolutionScale;
+
+        let policies = PolicySet::resolve(&[], None).effective;
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+
+        // 1) 2x scale: native 4x4 -> internal 8x8 -> readback_rgba() downsamples to 4x4 RGBA8.
+        let ctx_2x = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            ..VkHeadlessConfig::default()
+        })
+        .unwrap();
+        let cfg_2x =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies)
+                .with_resolution_scale(ResolutionScale::Double);
+        let mut s2x = Maxwell3dVkSession::new(ctx_2x, &cfg_2x).unwrap();
+        assert_eq!(s2x.native_extent(), (4, 4));
+        assert_eq!(s2x.render_extent(), (8, 8));
+        assert_eq!(s2x.resolution_scale(), ResolutionScale::Double);
+
+        let fs_green = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let desc_2x = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs_green,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        s2x.clear_target(Some([0.0; 4]), None).unwrap();
+        // Calling reconfigure_targets with identical native extent and format is a clean no-op
+        // (preserves initialized 8x8 target; kills `t.rt_format == f` mutant).
+        s2x.reconfigure_targets(4, 4, &[MaxwellRtFormat::A8B8G8R8Unorm], None)
+            .unwrap();
+        assert_eq!(s2x.render_extent(), (8, 8));
+        s2x.draw_arrays(&desc_2x, 3, 0).unwrap();
+        let rgba_2x = s2x.readback_rgba().unwrap();
+        assert_eq!(rgba_2x.len(), 4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(pixel_at(&rgba_2x, 4, x, y), [0, 255, 0, 255]);
+            }
+        }
+        assert_eq!(s2x.finish().unwrap().error_count, 0);
+
+        // 2) 0.5x scale: native 4x4 -> internal 2x2 -> readback_rgba() upsamples to 4x4 RGBA8.
+        let ctx_half = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            ..VkHeadlessConfig::default()
+        })
+        .unwrap();
+        let cfg_half =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies)
+                .with_resolution_scale(ResolutionScale::Half);
+        let mut s_half = Maxwell3dVkSession::new(ctx_half, &cfg_half).unwrap();
+        assert_eq!(s_half.native_extent(), (4, 4));
+        assert_eq!(s_half.render_extent(), (2, 2));
+        assert_eq!(s_half.resolution_scale(), ResolutionScale::Half);
+
+        let fs_blue = fs_solid_color(0.0, 0.0, 1.0, 1.0);
+        let desc_half = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_blue,
+            ..desc_2x
+        };
+        s_half.clear_target(Some([0.0; 4]), None).unwrap();
+        s_half.draw_arrays(&desc_half, 3, 0).unwrap();
+        let rgba_half = s_half.readback_rgba().unwrap();
+        assert_eq!(rgba_half.len(), 4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(pixel_at(&rgba_half, 4, x, y), [0, 0, 255, 255]);
+            }
+        }
+        assert_eq!(s_half.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w27a_b2_b5_b6_readback_format_native_scissor_and_clear_rect_guards() {
+        use super::{
+            resolve_draw_viewport_and_scissor, resolve_scaled_clear_rect,
+            validate_readback_rgba_vk_format, validate_scaled_readback_blit_features,
+        };
+        use viberden_session::ResolutionScale;
+
+        // [B2] readback_rgba format & linear blit feature validators.
+        assert!(validate_readback_rgba_vk_format(vk::Format::R8G8B8A8_UNORM).is_ok());
+        assert!(validate_readback_rgba_vk_format(vk::Format::B8G8R8A8_UNORM).is_ok());
+        assert_eq!(
+            validate_readback_rgba_vk_format(vk::Format::R8G8B8A8_UINT),
+            Err(VkBackendError::ReadbackError(String::from(
+                "unsupported_readback_vk_format"
+            )))
+        );
+        let full_blit = vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        assert!(validate_scaled_readback_blit_features(full_blit).is_ok());
+        for missing in [
+            vk::FormatFeatureFlags::BLIT_SRC,
+            vk::FormatFeatureFlags::BLIT_DST,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        ] {
+            let partial = full_blit & !missing;
+            assert!(matches!(
+                validate_scaled_readback_blit_features(partial),
+                Err(VkBackendError::ReadbackError(_))
+            ));
+        }
+
+        // [B5] Native viewport/scissor validation runs BEFORE scaling (catches -1 and overflow
+        // under Half and ThreeQuarter!).
+        let lim = test_device_limits();
+        let ok_vp = Maxwell3dViewport::full_target(64, 64).unwrap();
+        for scale in [ResolutionScale::Half, ResolutionScale::ThreeQuarter] {
+            let neg_x = Maxwell3dScissor {
+                x: -1,
+                y: 0,
+                width: 4,
+                height: 4,
+            };
+            assert!(resolve_draw_viewport_and_scissor(ok_vp, neg_x, scale, &lim).is_err());
+            let neg_y = Maxwell3dScissor {
+                x: 0,
+                y: -1,
+                width: 4,
+                height: 4,
+            };
+            assert!(resolve_draw_viewport_and_scissor(ok_vp, neg_y, scale, &lim).is_err());
+            let oob_x = Maxwell3dScissor {
+                x: i32::MAX,
+                y: 0,
+                width: 4,
+                height: 4,
+            };
+            assert!(resolve_draw_viewport_and_scissor(ok_vp, oob_x, scale, &lim).is_err());
+        }
+
+        // [B6]/[D4] resolve_scaled_clear_rect validates native bounds and scales endpoints cleanly.
+        assert!(
+            resolve_scaled_clear_rect(
+                Maxwell3dScissor {
+                    x: 0,
+                    y: 0,
+                    width: 5,
+                    height: 4
+                },
+                (4, 4),
+                (8, 8),
+                ResolutionScale::Double
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_scaled_clear_rect(
+                Maxwell3dScissor {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 5
+                },
+                (4, 4),
+                (8, 8),
+                ResolutionScale::Double
+            )
+            .is_err()
+        );
+        // Odd edge under 0.5x: native [1..3] of 3x3 (render 2x2) scales to [0..2] (full right edge!).
+        let odd = resolve_scaled_clear_rect(
+            Maxwell3dScissor {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            (3, 3),
+            (2, 2),
+            ResolutionScale::Half,
+        )
+        .unwrap();
+        assert_eq!(odd.offset.x, 0);
+        assert_eq!(odd.offset.y, 0);
+        assert_eq!(odd.extent.width, 2);
+        assert_eq!(odd.extent.height, 2);
+    }
+
+    #[test]
+    fn rtx_w27a_b2_b4_b6_uint_readback_reconfigure_rollback_and_clear_rect_scaled() {
+        use viberden_session::ResolutionScale;
+
+        let policies = PolicySet::resolve(&[], None).effective;
+
+        // 1) [B2] 2x session with A8B8G8R8Uint rejects readback_rgba() cleanly with 0 VL errors.
+        let ctx_u = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            ..VkHeadlessConfig::default()
+        })
+        .unwrap();
+        let cfg_u = Maxwell3dSessionConfig::from_policy_set_rt(
+            4,
+            4,
+            MaxwellRtFormat::A8B8G8R8Uint,
+            &policies,
+        )
+        .with_resolution_scale(ResolutionScale::Double);
+        let mut s_u = Maxwell3dVkSession::new(ctx_u, &cfg_u).unwrap();
+        s_u.clear_target_typed(Some(Maxwell3dClearColor::Uint([1, 2, 3, 4])), None)
+            .unwrap();
+        assert_eq!(
+            s_u.readback_rgba(),
+            Err(VkBackendError::ReadbackError(String::from(
+                "unsupported_readback_vk_format"
+            )))
+        );
+        assert_eq!(s_u.finish().unwrap().error_count, 0);
+
+        // 2) [B4] Failing reconfigure_targets INSIDE MaxwellColorTarget::create (S4 + Uint RT
+        // after scale_session_extent(8, 8) succeeds!) preserves native_extent() and render_extent().
+        let ctx_r = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            ..VkHeadlessConfig::default()
+        })
+        .unwrap();
+        let cfg_r =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies)
+                .with_sample_count(crate::Maxwell3dSampleCount::S4)
+                .with_resolution_scale(ResolutionScale::Double);
+        let mut s_r = Maxwell3dVkSession::new(ctx_r, &cfg_r).unwrap();
+        assert!(
+            s_r.reconfigure_targets(8, 8, &[MaxwellRtFormat::A8B8G8R8Uint], None)
+                .is_err()
+        );
+        assert_eq!(s_r.native_extent(), (4, 4));
+        assert_eq!(s_r.render_extent(), (8, 8));
+        // Depth-only reconfigure (color_changed=false, depth_changed=true) updates depth only.
+        s_r.reconfigure_targets(
+            4,
+            4,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
+        )
+        .unwrap();
+        assert_eq!(s_r.depth_reconfigure_count(), 1);
+        // Color-only reconfigure (color_changed=true, depth_changed=false) recreates color target
+        // (resetting initialized=false) without touching depth_reconfigure_count.
+        s_r.clear_target(Some([1.0, 0.0, 0.0, 1.0]), None).unwrap();
+        s_r.reconfigure_targets(
+            4,
+            4,
+            &[MaxwellRtFormat::A8R8G8B8Unorm],
+            Some(MaxwellDepthFormat::D24UnormS8Uint),
+        )
+        .unwrap();
+        assert_eq!(s_r.depth_reconfigure_count(), 1);
+        assert_eq!(
+            s_r.readback_rgba(),
+            Err(VkBackendError::RecorderStateViolation(
+                "readback_uninitialized_target"
+            ))
+        );
+        assert_eq!(s_r.finish().unwrap().error_count, 0);
+
+        // 3) [B6] clear_color_rect under 2x and 0.5x clears only the scaled subrectangle.
+        for scale in [ResolutionScale::Double, ResolutionScale::Half] {
+            let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: true,
+                ..VkHeadlessConfig::default()
+            })
+            .unwrap();
+            let cfg =
+                Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies)
+                    .with_resolution_scale(scale);
+            let mut s = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+            s.clear_target(Some([1.0, 0.0, 0.0, 1.0]), None).unwrap();
+            s.clear_color_rect(
+                [0.0, 1.0, 0.0, 1.0],
+                Maxwell3dScissor {
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 4,
+                },
+            )
+            .unwrap();
+            let rgba = s.readback_rgba().unwrap();
+            // Leftmost column (x=0) stays red; rightmost column (x=3) is green.
+            assert_eq!(pixel_at(&rgba, 4, 0, 1), [255, 0, 0, 255]);
+            assert_eq!(pixel_at(&rgba, 4, 3, 1), [0, 255, 0, 255]);
+            assert_eq!(s.finish().unwrap().error_count, 0);
+        }
     }
 }

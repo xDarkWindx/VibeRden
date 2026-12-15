@@ -57,10 +57,12 @@ fn vk_err(op: &'static str, err: vk::Result) -> E {
 }
 
 /// Configuration for [`VkFermi2dSink`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VkFermi2dSinkConfig {
     /// Enable `VK_LAYER_KHRONOS_validation` on the dedicated 2D blit worker context.
     pub validation: bool,
+    /// Optional ASCII case-insensitive substring filter for Vulkan adapter selection (`--gpu`).
+    pub device_name_filter: Option<String>,
 }
 
 /// Numeric class of a `vk::Format` for `vkCmdBlitImage` compatibility (`VUID-00229/00230/00231`).
@@ -863,6 +865,7 @@ fn execute_vk_fermi2d_blit(
 
 fn run_fermi2d_worker(
     validation: bool,
+    device_name_filter: Option<String>,
     init_tx: &SyncSender<Res<()>>,
     rx: mpsc::Receiver<Fermi2dWorkerMsg>,
     alive: &AtomicBool,
@@ -871,6 +874,7 @@ fn run_fermi2d_worker(
         require_validation: validation,
         extra_instance_extensions: Vec::new(),
         extra_device_extensions: Vec::new(),
+        device_name_filter,
     };
     let ctx = match VkHeadlessContext::new(&cfg) {
         Ok(c) => c,
@@ -958,7 +962,7 @@ const _: fn() = || {
 impl VkFermi2dSink {
     /// Creates a new [`VkFermi2dSink`] without opening Vulkan or spawning any OS thread.
     #[must_use]
-    pub const fn new(config: VkFermi2dSinkConfig) -> Self {
+    pub fn new(config: VkFermi2dSinkConfig) -> Self {
         Self {
             config,
             worker: None,
@@ -984,11 +988,14 @@ impl VkFermi2dSink {
             let (tx, rx) = mpsc::channel();
             let (init_tx, init_rx) = mpsc::sync_channel(1);
             let validation = self.config.validation;
+            let device_name_filter = self.config.device_name_filter.clone();
             let alive = Arc::new(AtomicBool::new(true));
             let alive_worker = Arc::clone(&alive);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-fermi2d"))
-                .spawn(move || run_fermi2d_worker(validation, &init_tx, rx, &alive_worker))
+                .spawn(move || {
+                    run_fermi2d_worker(validation, device_name_filter, &init_tx, rx, &alive_worker);
+                })
                 .map_err(|_| GpuExecError::UnsupportedOp {
                     op: "fermi2d_worker_spawn",
                 })?;
@@ -1549,7 +1556,10 @@ mod tests {
             y1: 3,
         }); // Clips right column x=2!
 
-        let mut sink = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        let mut sink = VkFermi2dSink::new(VkFermi2dSinkConfig {
+            validation: true,
+            device_name_filter: None,
+        });
         sink.blit_2d(&op1, &mut bus).unwrap();
         assert_eq!(sink.blits_executed(), 1);
         let dst_bytes = bus.read_bytes(dst_lin_va, 64);
@@ -1608,7 +1618,10 @@ mod tests {
         assert_eq!(report.error_count, 0);
 
         // 4) Dropping a live VkFermi2dSink without finish() cleanly stops & joins its worker.
-        let mut sink_drop = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        let mut sink_drop = VkFermi2dSink::new(VkFermi2dSinkConfig {
+            validation: true,
+            device_name_filter: None,
+        });
         sink_drop.blit_2d(&op1, &mut bus).unwrap();
         let alive = std::sync::Arc::clone(&sink_drop.worker.as_ref().unwrap().alive);
         assert!(alive.load(std::sync::atomic::Ordering::Acquire));
@@ -1688,7 +1701,10 @@ mod tests {
                 .unwrap();
         let mut sink_3d = FailClosed3dSink;
         let mut sink_compute = FailClosedComputeSink;
-        let mut sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        let mut sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+            validation: true,
+            device_name_filter: None,
+        });
         let mut seq = 1_u64;
         let mut submit_pb = |pb: &[u32], bus: &mut TestGpuBus, sink_2d: &mut VkFermi2dSink| {
             let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1837,7 +1853,10 @@ mod tests {
                     .unwrap();
             let mut s3d = FailClosed3dSink;
             let mut sc = FailClosedComputeSink;
-            let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+            let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+                validation: true,
+                device_name_filter: None,
+            });
             exec_vk
                 .submit_gpfifo_with_all_sinks(
                     WorkSeq::new(1),
@@ -1958,7 +1977,10 @@ mod tests {
 
         let mut s3d = FailClosed3dSink;
         let mut sc = FailClosedComputeSink;
-        let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+            validation: true,
+            device_name_filter: None,
+        });
         let mut seq = 1_u64;
 
         // 1. Differential parity for ALL 3 BlockLinear combinations under Corner/Point 4->2 fallback:

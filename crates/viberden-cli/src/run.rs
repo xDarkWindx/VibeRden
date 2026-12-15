@@ -1351,14 +1351,17 @@ impl CliMaxwellGpuBackend {
         let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             policies: policies.clone(),
             validation: vk_validation,
+            device_name_filter: None,
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
             validation: vk_validation,
+            device_name_filter: None,
         });
         let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: vk_validation,
+            device_name_filter: None,
         });
         let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
             sink_3d.validation_enabled(),

@@ -112,6 +112,7 @@ pub(crate) struct SwapchainSurfaceParams {
 /// Separates logical guest `PixelFormat::Rgba8Unorm` from the negotiated WSI pair: prefers
 /// `(R8G8B8A8_UNORM, SRGB_NONLINEAR)`, falls back to `(B8G8R8A8_UNORM, SRGB_NONLINEAR)`, rejects
 /// other color spaces, and requires only `TRANSFER_DST` usage on the surface.
+#[cfg(test)]
 pub(crate) fn select_swapchain_surface_params(
     caps: &vk::SurfaceCapabilitiesKHR,
     formats: &[vk::SurfaceFormatKHR],
@@ -266,9 +267,16 @@ pub(crate) struct HeadlessSwapchain {
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
     pub(crate) vk_format: vk::Format,
+    pub(crate) present_mode_selection: PresentModeSelection,
 }
 
 impl HeadlessSwapchain {
+    /// Returns the negotiated `VkPresentModeKHR` selection (requested, actual, fallback flag).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn present_mode_selection(&self) -> PresentModeSelection {
+        self.present_mode_selection
+    }
     fn destroy_handles(self, dev: &ash::Device) {
         if self.acquire_fence != vk::Fence::null() {
             // SAFETY: Caller proved all presentations/acquires completed (or device idle/lost).
@@ -545,6 +553,7 @@ fn query_surface_params(
     height: u32,
     format: PixelFormat,
     max_image_dimension_2d: u32,
+    vsync: VSyncMode,
 ) -> Res<SwapchainSurfaceParams> {
     // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
     let caps = unsafe {
@@ -564,7 +573,7 @@ fn query_surface_params(
             .get_physical_device_surface_present_modes(h.physical_device, h.surface)
     }
     .map_err(|e| vk_err("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
-    select_swapchain_surface_params(
+    select_swapchain_surface_params_with_vsync(
         &caps,
         &fmts,
         &modes,
@@ -572,6 +581,7 @@ fn query_surface_params(
         height,
         format,
         max_image_dimension_2d,
+        vsync,
     )
 }
 
@@ -687,6 +697,7 @@ fn create_headless_swapchain(
         height: p.extent.height,
         format,
         vk_format: p.format,
+        present_mode_selection: p.present_mode_selection,
     })
 }
 
@@ -724,17 +735,52 @@ pub(crate) fn ensure_swapchain(
     height: u32,
     format: PixelFormat,
 ) -> Res<()> {
+    let _ = ensure_swapchain_with_vsync(
+        ctx,
+        slot,
+        retired,
+        hook,
+        completed_fence,
+        width,
+        height,
+        format,
+        VSyncMode::Fifo,
+    )?;
+    Ok(())
+}
+
+/// Ensures `slot` holds an active swapchain matching `(width, height, format, vsync)` atomically
+/// with `hook` and returns the negotiated [`PresentModeSelection`] (`26A2 [D4]`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal swapchain transition helper keeps explicit mutable state without hidden globals"
+)]
+pub(crate) fn ensure_swapchain_with_vsync(
+    ctx: &VkHeadlessContext,
+    slot: &mut Option<HeadlessSwapchain>,
+    retired: &mut VecDeque<RetiredSwapchain>,
+    hook: &mut SwapchainHookState,
+    completed_fence: GpuFenceSeq,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    vsync: VSyncMode,
+) -> Res<PresentModeSelection> {
     let expected_phase = SwapchainHookPhase::Active {
         format,
         width,
         height,
     };
     if hook.phase() == expected_phase
-        && slot
-            .as_ref()
-            .is_some_and(|s| (s.width, s.height, s.format) == (width, height, format))
+        && let Some(active) = slot.as_ref()
+        && (
+            active.width,
+            active.height,
+            active.format,
+            active.present_mode_selection.requested,
+        ) == (width, height, format, vsync)
     {
-        return Ok(());
+        return Ok(active.present_mode_selection);
     }
     let (h, dev) = dev_handles(ctx)?;
     let max_dim = ctx.policy().caps.max_image_dimension_2d;
@@ -765,7 +811,7 @@ pub(crate) fn ensure_swapchain(
     // so Windows Vulkan ICDs calling `GetClientRect` observe exact 1:1 physical pixels.
     let _dpi = h.enter_surface_dpi_scope();
     h.prepare_surface_extent(width, height, max_dim)?;
-    let p = match query_surface_params(h, width, height, format, max_dim) {
+    let p = match query_surface_params(h, width, height, format, max_dim, vsync) {
         Ok(params) => params,
         Err(err) => {
             if let Some(active) = slot.as_ref() {
@@ -775,6 +821,7 @@ pub(crate) fn ensure_swapchain(
         }
     };
 
+    let selection = p.present_mode_selection;
     let old = slot.take();
     let old_handle = old
         .as_ref()
@@ -785,7 +832,7 @@ pub(crate) fn ensure_swapchain(
             retire_old_swapchain(dev, old, retired, true, maint1);
             *hook = next_hook;
             *slot = Some(created);
-            Ok(())
+            Ok(selection)
         }
         Err(e) => {
             retire_old_swapchain(dev, old, retired, false, maint1);
@@ -852,6 +899,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap()
     }
@@ -1412,6 +1460,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -1759,5 +1808,67 @@ mod tests {
         assert_eq!(params.present_mode, vk::PresentModeKHR::MAILBOX);
         assert_eq!(params.present_mode_selection.actual, VSyncMode::Mailbox);
         assert!(!params.present_mode_selection.fell_back);
+
+        // Live swapchain creation with explicit VSyncMode propagates PresentModeSelection (26A2 [D4]).
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            ..VkHeadlessConfig::default()
+        })
+        .unwrap();
+        let mut slot = None;
+        let mut retired = VecDeque::new();
+        let mut hook = SwapchainHookState::new();
+        let sel_fifo = super::ensure_swapchain_with_vsync(
+            &ctx,
+            &mut slot,
+            &mut retired,
+            &mut hook,
+            viberden_types::GpuFenceSeq::ZERO,
+            64,
+            64,
+            PixelFormat::Rgba8Unorm,
+            VSyncMode::Fifo,
+        )
+        .unwrap();
+        assert_eq!(sel_fifo.requested, VSyncMode::Fifo);
+        assert_eq!(sel_fifo.actual, VSyncMode::Fifo);
+        assert_eq!(slot.as_ref().unwrap().present_mode_selection(), sel_fifo);
+
+        // Calling again with same VSyncMode hits the fast path.
+        let sel_same = super::ensure_swapchain_with_vsync(
+            &ctx,
+            &mut slot,
+            &mut retired,
+            &mut hook,
+            viberden_types::GpuFenceSeq::ZERO,
+            64,
+            64,
+            PixelFormat::Rgba8Unorm,
+            VSyncMode::Fifo,
+        )
+        .unwrap();
+        assert_eq!(sel_same, sel_fifo);
+
+        // Switching VSyncMode recreates swapchain and propagates the new selection.
+        let sel_mbox = super::ensure_swapchain_with_vsync(
+            &ctx,
+            &mut slot,
+            &mut retired,
+            &mut hook,
+            viberden_types::GpuFenceSeq::ZERO,
+            64,
+            64,
+            PixelFormat::Rgba8Unorm,
+            VSyncMode::Mailbox,
+        )
+        .unwrap();
+        assert_eq!(sel_mbox.requested, VSyncMode::Mailbox);
+        assert_eq!(slot.as_ref().unwrap().present_mode_selection(), sel_mbox);
+
+        let dev = ctx.handles().unwrap().device().unwrap();
+        if let Some(sc) = slot.take() {
+            sc.destroy_after_device_idle(dev);
+        }
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

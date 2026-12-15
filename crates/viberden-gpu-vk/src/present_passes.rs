@@ -1864,6 +1864,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let mut exec = PresentPassExecutor::new(&ctx).unwrap();
@@ -1986,6 +1987,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         {
@@ -2107,6 +2109,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             })
             .unwrap()
         };
@@ -2143,6 +2146,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             })
             .unwrap()
         };
@@ -2173,6 +2177,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap();
         let mut exec = PresentPassExecutor::new(&ctx).unwrap();

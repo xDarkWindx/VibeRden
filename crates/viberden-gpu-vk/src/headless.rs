@@ -1228,6 +1228,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
+            device_name_filter: None,
         })
         .unwrap()
     }
@@ -3413,6 +3414,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -3616,6 +3618,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )
@@ -3674,6 +3677,7 @@ mod tests {
                 require_validation: true,
                 extra_instance_extensions: Vec::new(),
                 extra_device_extensions: Vec::new(),
+                device_name_filter: None,
             },
             false,
         )

@@ -25,11 +25,14 @@ const MAX_CAPTURED_VALIDATION_MESSAGES: usize = 64;
 const MAX_VALIDATION_MESSAGE_BYTES: usize = 1024;
 
 /// Configuration for initializing a Vulkan 1.3 headless context.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VkHeadlessConfig {
     pub require_validation: bool,
     pub extra_instance_extensions: Vec<String>,
     pub extra_device_extensions: Vec<String>,
+    /// Optional ASCII case-insensitive substring filter for selecting a specific Vulkan adapter
+    /// (e.g. `"Radeon"` or `"RTX"`). `None` selects the highest-ranked compatible adapter.
+    pub device_name_filter: Option<String>,
 }
 
 /// Snapshot of Vulkan validation layer counts and captured messages.
@@ -454,14 +457,42 @@ pub(crate) fn build_device_facts(
     }
 }
 
+pub(crate) fn normalize_device_name_filter(filter: Option<&str>) -> Res<Option<String>> {
+    let Some(raw) = filter else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(E::ReadbackError(String::from(
+            "invalid --gpu filter: device_name_filter must not be empty or whitespace",
+        )));
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+pub(crate) fn device_name_matches_filter(device_name: &str, needle_lower: &str) -> bool {
+    device_name.to_ascii_lowercase().contains(needle_lower)
+}
+
 pub(crate) fn select_physical_device<T>(
     candidates: Vec<(T, DeviceFacts, Vec<String>)>,
     req_exts: &[String],
     val: bool,
+    device_name_filter: Option<&str>,
 ) -> Res<(T, DeviceFacts, DevicePolicy)> {
+    let needle_lower = normalize_device_name_filter(device_name_filter)?;
+    let mut available_names: Vec<String> = Vec::new();
+    let mut matched_any = false;
     let mut best_ok: Option<(u8, T, DeviceFacts, DevicePolicy)> = None;
     let mut best_err: Option<(u8, E)> = None;
     for (payload, facts, exts) in candidates {
+        if let Some(needle) = needle_lower.as_deref() {
+            available_names.push(facts.device_name.clone());
+            if !device_name_matches_filter(&facts.device_name, needle) {
+                continue;
+            }
+            matched_any = true;
+        }
         let rank = physical_device_rank(facts.device_type);
         let eval = verify_device_exts(&exts, req_exts)
             .and_then(|()| evaluate_device_policy(&facts, true, val));
@@ -477,6 +508,14 @@ pub(crate) fn select_physical_device<T>(
     }
     if let Some((_, p, f, pol)) = best_ok {
         Ok((p, f, pol))
+    } else if let Some(raw_filter) = device_name_filter
+        && !matched_any
+    {
+        Err(E::ReadbackError(format!(
+            "no Vulkan adapter matched filter `{}`; available adapters: [{}]",
+            raw_filter.trim(),
+            available_names.join(", ")
+        )))
     } else {
         let fallback = E::MissingBaselineFeature("physical_device_vulkan_1_3");
         Err(best_err.map_or(fallback, |(_, err)| err))
@@ -552,6 +591,7 @@ mod tests {
             require_validation: true,
             extra_instance_extensions: vec![s("VK_EXT_a")],
             extra_device_extensions: vec![s("VK_EXT_b")],
+            device_name_filter: None,
         };
         assert_eq!(cfg.clone(), cfg);
 
@@ -942,7 +982,7 @@ mod tests {
         let exts = vec![s("VK_KHR_swapchain")];
 
         assert_eq!(
-            select_physical_device::<u32>(Vec::new(), &reqs, true),
+            select_physical_device::<u32>(Vec::new(), &reqs, true, None),
             Err(VkBackendError::MissingBaselineFeature(
                 "physical_device_vulkan_1_3"
             ))
@@ -973,6 +1013,7 @@ mod tests {
             ],
             &reqs,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(id, 20);
@@ -992,6 +1033,7 @@ mod tests {
             ],
             &reqs,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(fallback_id, 2);
@@ -1022,12 +1064,63 @@ mod tests {
             ],
             &reqs,
             true,
+            None,
         )
         .unwrap_err();
         assert_eq!(
             err,
             VkBackendError::MissingBaselineFeature("VK_KHR_swapchain")
         );
+    }
+
+    #[test]
+    fn w27a_device_name_filter_selects_and_fails_closed() {
+        let reqs = vec![s("VK_KHR_swapchain")];
+        let exts = vec![s("VK_KHR_swapchain")];
+
+        let mut amd = sample_facts(DeviceType::DiscreteGpu, all_features());
+        amd.device_name = s("AMD Radeon RX 9070 XT");
+        let mut intel = sample_facts(DeviceType::IntegratedGpu, all_features());
+        intel.device_name = s("Intel Arc Graphics");
+        let cands = vec![
+            (1_u32, amd.clone(), exts.clone()),
+            (2_u32, intel.clone(), exts.clone()),
+        ];
+
+        // Case-insensitive substring match with surrounding whitespace selects matching adapter
+        // even if lower rank than another adapter.
+        let (picked, facts, _) =
+            select_physical_device(cands.clone(), &reqs, true, Some("  intel arc  ")).unwrap();
+        assert_eq!(picked, 2);
+        assert_eq!(facts.device_name, "Intel Arc Graphics");
+
+        let (picked_amd, _, _) =
+            select_physical_device(cands.clone(), &reqs, true, Some("radeon")).unwrap();
+        assert_eq!(picked_amd, 1);
+
+        // Empty or whitespace-only filter fails closed.
+        for empty in ["", "   \t "] {
+            let err = select_physical_device(cands.clone(), &reqs, true, Some(empty)).unwrap_err();
+            assert!(matches!(err, VkBackendError::ReadbackError(ref msg) if msg.contains("empty")));
+        }
+
+        // Unmatched filter fails closed and lists available adapters.
+        let miss = select_physical_device(cands, &reqs, true, Some("NonExistentGpu")).unwrap_err();
+        assert!(matches!(
+            miss,
+            VkBackendError::ReadbackError(ref msg)
+                if msg.contains("NonExistentGpu")
+                    && msg.contains("AMD Radeon RX 9070 XT")
+                    && msg.contains("Intel Arc Graphics")
+        ));
+
+        // Matched adapter that fails policy still propagates its policy error (not "no adapter matched").
+        let mut bad_amd = sample_facts(DeviceType::DiscreteGpu, DeviceFeatureBits::EMPTY);
+        bad_amd.device_name = s("AMD Radeon Broken");
+        let bad_err =
+            select_physical_device(vec![(1_u32, bad_amd, exts)], &reqs, true, Some("Broken"))
+                .unwrap_err();
+        assert!(!matches!(bad_err, VkBackendError::ReadbackError(_)));
     }
 
     #[test]

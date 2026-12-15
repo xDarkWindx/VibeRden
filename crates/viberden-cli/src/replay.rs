@@ -609,6 +609,7 @@ fn render_outcome_digests(
         require_validation,
         extra_instance_extensions: Vec::new(),
         extra_device_extensions: Vec::new(),
+        device_name_filter: None,
     })
     .map_err(|e| format_vulkan_init_error("Vulkan context", &e))?;
     let mut renderer = VkHeadlessRenderer::new(ctx).map_err(|e| err_ctx("Vulkan renderer", e))?;
@@ -658,6 +659,7 @@ fn replay_maxwell_doc(
     let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
         policies: policies.clone(),
         validation: require_validation,
+        device_name_filter: None,
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;

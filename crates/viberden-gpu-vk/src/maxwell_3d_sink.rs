@@ -1061,7 +1061,11 @@ fn compute_block_linear_mip_layout(
             .checked_add(foot)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     }
-    let base_h = if is_1d { 1 } else { height.max(1) };
+    let base_h = if is_1d {
+        1
+    } else {
+        ceil_div_u32(height.max(1), block_h).saturating_mul(block_h)
+    };
     let base_d = if is_3d { depth.max(1) } else { 1 };
     let aligned_stride = align_layer_size(
         layer_stride,
@@ -1285,7 +1289,29 @@ fn decode_astc_2d_mip_chain(
     block_h: u32,
     is_srgb: bool,
 ) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
-    let mut decoded_bytes = Vec::new();
+    let mut total_decoded_bytes = 0usize;
+    for reg in raw_regions {
+        let slice_out_bytes = usize::try_from(reg.width)
+            .ok()
+            .and_then(|w| w.checked_mul(usize::try_from(reg.height).ok()?))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let num_slices = usize::try_from(
+            array_layers
+                .checked_mul(reg.depth)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?,
+        )
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let mip_out_bytes = slice_out_bytes
+            .checked_mul(num_slices)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(mip_out_bytes)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    }
+    check_surface_limit(total_decoded_bytes)?;
+
+    let mut decoded_bytes = Vec::with_capacity(total_decoded_bytes);
     let mut decoded_regions = Vec::with_capacity(raw_regions.len());
     for reg in raw_regions {
         let bx = ceil_div_u32(reg.width, block_w);
@@ -1319,7 +1345,6 @@ fn decode_astc_2d_mip_chain(
                 slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
             )
             .map_err(GpuExecError::InvalidSurface)?;
-            check_surface_limit(decoded_bytes.len().saturating_add(rgba.len()))?;
             decoded_bytes.extend_from_slice(&rgba);
         }
         decoded_regions.push(Maxwell3dMipCopyRegion {
@@ -17237,5 +17262,46 @@ mod tests {
             &[String::from("log_a"), String::from("log_c")],
         );
         assert_eq!(merged, vec!["log_a", "log_b", "log_c"]);
+    }
+
+    #[test]
+    fn w23a_b4_b5_astc_align_layer_size_and_pre_decode_limit() {
+        use crate::maxwell_3d_state::Maxwell3dMipCopyRegion;
+        // [B4] AlignLayerSize aligns base_height to a multiple of block_h before adjust_tile_size
+        // (Vibeden util.cpp:306-309):
+        // - ASTC_2D_5X5 16x7 bh=1: ceil(7/5)*5 = 10 > 8 -> bh stays 1 -> 0x400 (not 0x200).
+        let (_, stride_5x5) =
+            super::compute_block_linear_mip_layout(16, 7, 1, 5, 5, 16, 1, 0, false, false, 1)
+                .unwrap();
+        assert_eq!(stride_5x5, 0x400);
+        // - ASTC_2D_12X12 16x15 bh=2: ceil(15/12)*12 = 24 > 16 -> bh stays 2 -> 0x800 (not 0x400).
+        let (_, stride_12x12) =
+            super::compute_block_linear_mip_layout(16, 15, 1, 12, 12, 16, 2, 0, false, false, 1)
+                .unwrap();
+        assert_eq!(stride_12x12, 0x800);
+        // - BC1 64x64 7 mips bh=3 remains 0x2000.
+        let (_, stride_bc1) =
+            super::compute_block_linear_mip_layout(64, 64, 1, 4, 4, 8, 3, 0, false, false, 7)
+                .unwrap();
+        assert_eq!(stride_bc1, 0x2000);
+
+        // [B5] Pre-decode surface limit rejects oversized ASTC 12x12 BEFORE reading/decoding blocks:
+        // 4096x2049 RGBA8 = 33_570_816 B > 32 MiB (compressed is < 1 MiB); passing empty raw_bytes
+        // proves LimitExceeded fires before any slice lookup or decode_astc_2d_surface call.
+        let oversized_region = [Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 4096,
+            height: 2049,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let err =
+            super::decode_astc_2d_mip_chain(&[], &oversized_region, 1, 12, 12, false).unwrap_err();
+        assert!(
+            matches!(err, GpuExecError::LimitExceeded { .. }),
+            "expected pre-decode LimitExceeded, got {err:?}"
+        );
     }
 }

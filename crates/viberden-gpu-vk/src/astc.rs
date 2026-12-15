@@ -167,8 +167,10 @@ fn find_bise_range(max_val: u32) -> Option<BiseRange> {
 }
 
 fn select_color_bise_range(num_values: u32, avail_bits: u32) -> Option<BiseRange> {
+    // Khronos ASTC §C.2.24: color endpoints require >= 6 quantization levels (max_val >= 5,
+    // i.e. at least ceil(13 * num_values / 5) bits).
     let mut best = None;
-    for r in BISE_RANGES {
+    for &r in BISE_RANGES.get(4..).unwrap_or(&[]) {
         if r.bit_length(num_values) <= avail_bits {
             best = Some(r);
         }
@@ -258,7 +260,13 @@ fn decode_quint_block(q: u32) -> [u8; 3] {
 }
 
 fn decode_bise(word: u128, range: BiseRange, out: &mut [BiseElem]) {
-    let mut reader = BitReader128::new(word);
+    // Khronos ASTC §C.2.12: implicit bits beyond `range.bit_length(count)` read as 0 so slack
+    // bits cannot bleed into a partial trailing trit/quint group.
+    let used_bits = range.bit_length(u32::try_from(out.len()).unwrap_or(0));
+    let masked = 1u128
+        .checked_shl(used_bits)
+        .map_or(word, |m| word & m.saturating_sub(1));
+    let mut reader = BitReader128::new(masked);
     let b = u32::from(range.bits);
     match range.kind {
         BiseKind::JustBits => {
@@ -344,9 +352,6 @@ fn unquantize_color(elem: BiseElem, range: BiseRange) -> u32 {
     match range.kind {
         BiseKind::JustBits => replicate_to_8(bitval, bitlen),
         BiseKind::Trit => {
-            if bitlen == 0 {
-                return u32::from(elem.tq).saturating_mul(128).min(255);
-            }
             let a = if (bitval & 1) != 0 { 0x1FFu32 } else { 0 };
             let hi = bitval >> 1;
             let (b, c) = match bitlen {
@@ -367,15 +372,6 @@ fn unquantize_color(elem: BiseElem, range: BiseRange) -> u32 {
             ((a & 0x80).saturating_add(t >> 2)) & 0xFF
         }
         BiseKind::Quint => {
-            if bitlen == 0 {
-                return match elem.tq {
-                    0 => 0,
-                    1 => 64,
-                    2 => 128,
-                    3 => 191,
-                    _ => 255,
-                };
-            }
             let a = if (bitval & 1) != 0 { 0x1FFu32 } else { 0 };
             let hi = bitval >> 1;
             let (b, c) = match bitlen {
@@ -1086,7 +1082,7 @@ pub fn decode_astc_2d_block(
                     ep0.get(c).copied().unwrap_or(0),
                     ep1.get(c).copied().unwrap_or(0),
                     w,
-                    is_srgb,
+                    is_srgb && c < 3,
                 );
             }
             if let Some(dst) = out.get_mut(t_idx) {
@@ -1390,21 +1386,25 @@ mod tests {
                         tq,
                         bits: u8_low(b),
                     };
-                    color_vals.push(unquantize_color(elem, r));
+                    if r.max_val >= 5 {
+                        color_vals.push(unquantize_color(elem, r));
+                    }
                     if r.max_val <= 31 {
                         weight_vals.push(unquantize_weight(elem, r));
                     }
                 }
             }
-            color_vals.sort_unstable();
-            color_vals.dedup();
-            assert_eq!(
-                color_vals.len(),
-                usize::try_from(r.max_val + 1).unwrap(),
-                "distinct color outputs for range {r:?}"
-            );
-            assert_eq!(color_vals.first().copied(), Some(0));
-            assert_eq!(color_vals.last().copied(), Some(255));
+            if r.max_val >= 5 {
+                color_vals.sort_unstable();
+                color_vals.dedup();
+                assert_eq!(
+                    color_vals.len(),
+                    usize::try_from(r.max_val + 1).unwrap(),
+                    "distinct color outputs for range {r:?}"
+                );
+                assert_eq!(color_vals.first().copied(), Some(0));
+                assert_eq!(color_vals.last().copied(), Some(255));
+            }
             if r.max_val <= 31 {
                 weight_vals.sort_unstable();
                 weight_vals.dedup();
@@ -1528,22 +1528,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            unquantize_color(BiseElem { tq: 1, bits: 0 }, BISE_RANGES[1]),
-            128
-        );
-        assert_eq!(
-            unquantize_color(BiseElem { tq: 1, bits: 0 }, BISE_RANGES[3]),
-            64
-        );
-        assert_eq!(
-            unquantize_color(BiseElem { tq: 2, bits: 0 }, BISE_RANGES[3]),
-            128
-        );
-        assert_eq!(
-            unquantize_color(BiseElem { tq: 3, bits: 0 }, BISE_RANGES[3]),
-            191
-        );
         assert_eq!(
             unquantize_weight(BiseElem { tq: 1, bits: 0 }, BISE_RANGES[1]),
             32
@@ -1954,5 +1938,85 @@ mod tests {
 
         // decode_astc_2d_surface height == 0 must fail closed.
         assert!(decode_astc_2d_surface(&ve, 4, 0, 4, 4, false).is_err());
+    }
+
+    #[test]
+    fn astc_b1_b2_b3_spec_guards() {
+        // [B1] Khronos ASTC §C.2.24: color endpoints require >= 6 levels (max_val >= 5,
+        // i.e. ceil(13 * C / 5) bits). For C = 6, ceil(78 / 5) = 16 bits.
+        assert!(select_color_bise_range(6, 15).is_none());
+        assert_eq!(select_color_bise_range(6, 16).map(|r| r.max_val), Some(5));
+        // Full-block boundary test with C = 12 (2 parts × CEM 8, ceil(156/5) = 32 bits):
+        // header = 11 + 2 + 10 + 6 = 29 bits; with weight_bits = 68 -> color_bits = 31 (error);
+        // with weight_bits = 67 -> color_bits = 32 (valid).
+        let word_c12 = (1u128 << 13) | ((8u128 << 2) << 23);
+        let mut r_bad = BitReader128::new(word_c12);
+        r_bad.pos = 13;
+        assert!(decode_cems_and_endpoints(word_c12, &mut r_bad, 2, 68, false).is_none());
+        let mut r_ok = BitReader128::new(word_c12);
+        r_ok.pos = 13;
+        assert!(decode_cems_and_endpoints(word_c12, &mut r_ok, 2, 67, false).is_some());
+
+        // [B2] Khronos ASTC §C.2.12: slack bits beyond `range.bit_length(N)` must read as 0.
+        // Partial Trit: C = 12, range max_val = 5 (Trit, 1 bit), bit_length(12) = 32, color_bits = 35.
+        // Bits [31..30] = 0b11 set T[3:2] == 0b11 in the trailing 2-elem group so unmasked slack bit 32
+        // (T[4]) would corrupt t_clean[11].tq from 2 to 0.
+        let trit_range = BISE_RANGES[4];
+        assert_eq!(trit_range.bit_length(12), 32);
+        let mut t_clean = [BiseElem::default(); 12];
+        let mut t_dirty = [BiseElem::default(); 12];
+        decode_bise(0x0000_0000_C000_0000_u128, trit_range, &mut t_clean);
+        decode_bise(
+            0x0000_0000_C000_0000_u128 | (0b111_u128 << 32),
+            trit_range,
+            &mut t_dirty,
+        );
+        assert_eq!(t_clean[11].tq, 2);
+        assert_eq!(
+            t_clean.map(|e| (e.tq, e.bits)),
+            t_dirty.map(|e| (e.tq, e.bits))
+        );
+        // Partial Quint: C = 14, range max_val = 9 (Quint, 1 bit), bit_length(14) = 47, color_bits = 50.
+        // Bits [43..41] = 0b110 set Q[2:1] == 0b11 in the trailing 2-elem group so unmasked slack bits
+        // [49..47] (Q[6:5]) would corrupt q_clean[12..=13].tq from (4, 4).
+        let quint_range = BISE_RANGES[6];
+        assert_eq!(quint_range.bit_length(14), 47);
+        let mut q_clean = [BiseElem::default(); 14];
+        let mut q_dirty = [BiseElem::default(); 14];
+        decode_bise(0x0000_0C00_0000_0000_u128, quint_range, &mut q_clean);
+        decode_bise(
+            0x0000_0C00_0000_0000_u128 | (0b111_u128 << 47),
+            quint_range,
+            &mut q_dirty,
+        );
+        assert_eq!((q_clean[12].tq, q_clean[13].tq), (4, 4));
+        assert_eq!(
+            q_clean.map(|e| (e.tq, e.bits)),
+            q_dirty.map(|e| (e.tq, e.bits))
+        );
+
+        // [B3] Khronos sRGB: only RGB (c < 3) uses sRGB endpoint expansion/interpolation;
+        // Alpha (c == 3) is always linear. With ep0=[128;4], ep1=[129;4], w=32 (trit 1):
+        // sRGB RGB -> 129, linear Alpha -> 128!
+        // Layout 0: gw=4, gh=4, r=3 (max_weight=2, 16 trit weights = 26 bits).
+        let mode_trit: u128 = 0b000_0101_0001;
+        let cem12: u128 = 12;
+        let ep_word: u128 = 128u128
+            | (129u128 << 8)
+            | (128u128 << 16)
+            | (129u128 << 24)
+            | (128u128 << 32)
+            | (129u128 << 40)
+            | (128u128 << 48)
+            | (129u128 << 56);
+        // Encode trit 1 in weight[0] (T0 = 0b00_00_0_00_01 = 1 -> decode_trit_block(1) = [1,0,0,0,0]).
+        let w_trit1: u128 = 1u128;
+        let blk_srgb =
+            (mode_trit | (cem12 << 13) | (ep_word << 17) | w_trit1.reverse_bits()).to_le_bytes();
+        let mut out = [[0u8; 4]; 144];
+        decode_astc_2d_block(&blk_srgb, 4, 4, true, &mut out);
+        assert_eq!(out[0], [129, 129, 129, 128]);
+        decode_astc_2d_block(&blk_srgb, 4, 4, false, &mut out);
+        assert_eq!(out[0], [128, 128, 128, 128]);
     }
 }

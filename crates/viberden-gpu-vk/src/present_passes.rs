@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ops::BitOr;
 
 use ash::vk;
+use ash::vk::Handle as _;
 use viberden_gpu_core::PresentFilterMode;
 use viberden_session::{
     DisplayConfig, Extent2D, MAX_FSR_SHARPNESS_PERCENT, PresentAaMode, PresentPassChain,
@@ -363,12 +364,103 @@ fn scratch_matches(
     cur_w == req_w && cur_h == req_h && cur_fmt == req_fmt
 }
 
+/// Stateful gate retaining an in-flight present submission across `VK_TIMEOUT` (`#310 [B2]`)
+/// so descriptor sets, scratch images, and transient handles are never overwritten or destroyed
+/// while still referenced by the GPU.
+#[derive(Debug)]
+struct PendingSubmissionGate<T> {
+    pending: Option<T>,
+}
+
+impl<T> PendingSubmissionGate<T> {
+    const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    #[cfg(test)]
+    const fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn store_in_flight(&mut self, item: T) {
+        self.pending = Some(item);
+    }
+
+    fn poll_before_use<F, D>(&mut self, poll: F, destroy: D) -> Res<()>
+    where
+        F: FnOnce(&T) -> Result<(), vk::Result>,
+        D: FnOnce(T),
+    {
+        let Some(item) = self.pending.as_ref() else {
+            return Ok(());
+        };
+        let (wait_res, safe_to_destroy) = resolve_wait_teardown(poll(item));
+        if safe_to_destroy && let Some(old) = self.pending.take() {
+            destroy(old);
+        }
+        wait_res
+    }
+
+    fn try_reap_for_destroy<F, D>(&mut self, poll: F, destroy: D) -> bool
+    where
+        F: FnOnce(&T) -> Result<(), vk::Result>,
+        D: FnOnce(T),
+    {
+        let Some(item) = self.pending.as_ref() else {
+            return true;
+        };
+        let (_, safe_to_destroy) = resolve_wait_teardown(poll(item));
+        if safe_to_destroy {
+            if let Some(old) = self.pending.take() {
+                destroy(old);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct PendingPresentSubmission {
+    fence: vk::Fence,
+    cmd: vk::CommandBuffer,
+    upload_buf: VkBufferEntry,
+    readback_buf: VkBufferEntry,
+    src_img: ScratchImage,
+    dst_img: ScratchImage,
+}
+
+impl std::fmt::Debug for PendingPresentSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPresentSubmission")
+            .field("fence", &self.fence)
+            .field("cmd", &self.cmd)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingPresentSubmission {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((h, dev)) = dev_handles(ctx) {
+            // SAFETY: Caller verified fence reached `Completed` or `DeviceLost`.
+            unsafe { dev.destroy_fence(self.fence, None) };
+            // SAFETY: Caller verified fence reached `Completed` or `DeviceLost`.
+            unsafe { dev.free_command_buffers(h.command_pool, &[self.cmd]) };
+            self.src_img.destroy(dev);
+            self.dst_img.destroy(dev);
+        }
+        self.upload_buf.destroy(ctx);
+        self.readback_buf.destroy(ctx);
+    }
+}
+
 /// Cached Vulkan 1.3 fullscreen-pass executor for [`PresentPassChain`] presentation chains.
 ///
 /// Pipelines are compiled lazily and cached by `(PresentShaderKind, VkFormat)`. Intermediate
 /// ping-pong scratch targets are allocated on demand when `chain.len() > 1`.
 #[derive(Debug)]
 pub struct PresentPassExecutor {
+    owner_device_raw: u64,
     vert_module: vk::ShaderModule,
     frag_modules: HashMap<PresentShaderKind, vk::ShaderModule>,
     descriptor_set_layout: vk::DescriptorSetLayout,
@@ -379,6 +471,7 @@ pub struct PresentPassExecutor {
     descriptor_sets: Vec<vk::DescriptorSet>,
     pipelines: HashMap<(PresentShaderKind, vk::Format), vk::Pipeline>,
     scratches: [Option<ScratchImage>; 2],
+    pending_submission: PendingSubmissionGate<PendingPresentSubmission>,
 }
 
 struct ExecutorInitGuard<'a> {
@@ -409,6 +502,7 @@ impl<'a> ExecutorInitGuard<'a> {
     fn finish(mut self, descriptor_sets: Vec<vk::DescriptorSet>) -> Res<PresentPassExecutor> {
         let missing = || E::RecorderStateViolation("executor_init_incomplete");
         let exec = PresentPassExecutor {
+            owner_device_raw: self.dev.handle().as_raw(),
             vert_module: self.vert_module.take().ok_or_else(missing)?,
             frag_modules: std::mem::take(&mut self.frag_modules),
             descriptor_set_layout: self.descriptor_set_layout.take().ok_or_else(missing)?,
@@ -419,6 +513,7 @@ impl<'a> ExecutorInitGuard<'a> {
             descriptor_sets,
             pipelines: HashMap::new(),
             scratches: [None, None],
+            pending_submission: PendingSubmissionGate::new(),
         };
         Ok(exec)
     }
@@ -521,6 +616,29 @@ impl PresentPassExecutor {
     #[must_use]
     pub fn cached_pipeline_count(&self) -> usize {
         self.pipelines.len()
+    }
+
+    fn ensure_owner_device(&self, ctx: &VkHeadlessContext) -> Res<()> {
+        let (_, dev) = dev_handles(ctx)?;
+        if dev.handle().as_raw() != self.owner_device_raw {
+            return Err(E::RecorderStateViolation(
+                "present_executor_foreign_context",
+            ));
+        }
+        Ok(())
+    }
+
+    fn poll_pending_submission(&mut self, ctx: &VkHeadlessContext) -> Res<()> {
+        self.pending_submission.poll_before_use(
+            |pending| {
+                let Ok((_, dev)) = dev_handles(ctx) else {
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                };
+                // SAFETY: `pending.fence` was submitted on `dev` and is still owned by `self`.
+                unsafe { dev.wait_for_fences(&[pending.fence], true, 0) }
+            },
+            |pending| pending.destroy(ctx),
+        )
     }
 
     fn ensure_pipeline(
@@ -763,6 +881,8 @@ impl PresentPassExecutor {
         dst_format: vk::Format,
         background_rgba: [u8; 4],
     ) -> Res<()> {
+        self.ensure_owner_device(ctx)?;
+        self.poll_pending_submission(ctx)?;
         validate_chain_extents(chain, src_w, src_h, dst_w, dst_h)?;
         let (_, dev) = dev_handles(ctx)?;
         let steps: Vec<PresentPassStep> = chain.iter().collect();
@@ -890,6 +1010,8 @@ impl PresentPassExecutor {
         dst_h: u32,
         config: &DisplayConfig,
     ) -> Res<Vec<u8>> {
+        self.ensure_owner_device(ctx)?;
+        self.poll_pending_submission(ctx)?;
         let chain = plan_present_chain(
             Extent2D {
                 width: src_w,
@@ -910,90 +1032,71 @@ impl PresentPassExecutor {
 
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
-        let mut upload_buf = Some(VkBufferEntry::create(
+        let upload_buf = VkBufferEntry::create(
             ctx,
             src_bytes_u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             host_flags,
             false,
-        )?);
-        let mut readback_buf: Option<VkBufferEntry> = None;
-        let mut src_img: Option<ScratchImage> = None;
-        let mut dst_img: Option<ScratchImage> = None;
-
-        let mut setup_and_run = || -> (Res<Vec<u8>>, bool) {
-            let Some(ref up) = upload_buf else {
-                return (Err(E::RecorderStateViolation("upload_buf_missing")), true);
-            };
-            if let Err(e) = up.write_host(ctx, src_rgba) {
-                return (Err(e), true);
-            }
-            match VkBufferEntry::create(
-                ctx,
-                dst_bytes_u64,
-                vk::BufferUsageFlags::TRANSFER_DST,
-                host_flags,
-                false,
-            ) {
-                Ok(b) => readback_buf = Some(b),
-                Err(e) => return (Err(e), true),
-            }
-            match ScratchImage::create(
-                ctx,
-                src_w,
-                src_h,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::TRANSFER_DST,
-            ) {
-                Ok(img) => src_img = Some(img),
-                Err(e) => return (Err(e), true),
-            }
-            match ScratchImage::create(
-                ctx,
-                dst_w,
-                dst_h,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::TRANSFER_SRC,
-            ) {
-                Ok(img) => dst_img = Some(img),
-                Err(e) => return (Err(e), true),
-            }
-            let (Some(rb), Some(si), Some(di)) = (&readback_buf, &src_img, &dst_img) else {
-                return (
-                    Err(E::RecorderStateViolation("transient_resource_missing")),
-                    true,
-                );
-            };
-            self.submit_and_readback(
-                ctx,
-                &chain,
-                up,
-                si,
-                di,
-                rb,
-                dst_bytes,
-                config.background_rgba,
-            )
-        };
-
-        let (run_res, safe_to_destroy) = setup_and_run();
-        if safe_to_destroy {
-            if let Ok((_, dev)) = dev_handles(ctx) {
-                if let Some(img) = src_img.take() {
-                    img.destroy(dev);
-                }
-                if let Some(img) = dst_img.take() {
-                    img.destroy(dev);
-                }
-            }
-            if let Some(buf) = upload_buf.take() {
-                buf.destroy(ctx);
-            }
-            if let Some(buf) = readback_buf.take() {
-                buf.destroy(ctx);
-            }
+        )?;
+        if let Err(e) = upload_buf.write_host(ctx, src_rgba) {
+            upload_buf.destroy(ctx);
+            return Err(e);
         }
-        run_res
+        let readback_buf = match VkBufferEntry::create(
+            ctx,
+            dst_bytes_u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            host_flags,
+            false,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                upload_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
+        let src_img = match ScratchImage::create(
+            ctx,
+            src_w,
+            src_h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        ) {
+            Ok(img) => img,
+            Err(e) => {
+                readback_buf.destroy(ctx);
+                upload_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
+        let dst_img = match ScratchImage::create(
+            ctx,
+            dst_w,
+            dst_h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        ) {
+            Ok(img) => img,
+            Err(e) => {
+                if let Ok((_, dev)) = dev_handles(ctx) {
+                    src_img.destroy(dev);
+                }
+                readback_buf.destroy(ctx);
+                upload_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
+        self.submit_and_readback(
+            ctx,
+            &chain,
+            upload_buf,
+            src_img,
+            dst_img,
+            readback_buf,
+            dst_bytes,
+            config.background_rgba,
+        )
     }
 
     #[expect(
@@ -1004,16 +1107,31 @@ impl PresentPassExecutor {
         &mut self,
         ctx: &VkHeadlessContext,
         chain: &PresentPassChain,
-        upload_buf: &VkBufferEntry,
-        src_img: &ScratchImage,
-        dst_img: &ScratchImage,
-        readback_buf: &VkBufferEntry,
+        upload_buf: VkBufferEntry,
+        src_img: ScratchImage,
+        dst_img: ScratchImage,
+        readback_buf: VkBufferEntry,
         dst_bytes: usize,
         background_rgba: [u8; 4],
-    ) -> (Res<Vec<u8>>, bool) {
+    ) -> Res<Vec<u8>> {
+        let destroy_transients = |ctx: &VkHeadlessContext,
+                                  up: VkBufferEntry,
+                                  si: ScratchImage,
+                                  di: ScratchImage,
+                                  rb: VkBufferEntry| {
+            if let Ok((_, dev)) = dev_handles(ctx) {
+                si.destroy(dev);
+                di.destroy(dev);
+            }
+            up.destroy(ctx);
+            rb.destroy(ctx);
+        };
         let (h, dev) = match dev_handles(ctx) {
             Ok(pair) => pair,
-            Err(e) => return (Err(e), true),
+            Err(e) => {
+                destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+                return Err(e);
+            }
         };
         let cmd_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(h.command_pool)
@@ -1022,31 +1140,33 @@ impl PresentPassExecutor {
         // SAFETY: `dev` and `h.command_pool` are live.
         let cmds = match unsafe { dev.allocate_command_buffers(&cmd_info) } {
             Ok(c) => c,
-            Err(e) => return (Err(vk_err("vkAllocateCommandBuffers", e)), true),
+            Err(e) => {
+                destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+                return Err(vk_err("vkAllocateCommandBuffers", e));
+            }
         };
         let Some(&cmd) = cmds.first() else {
-            return (
-                Err(E::VulkanApi {
-                    op: "vkAllocateCommandBuffers",
-                    code: vk::Result::ERROR_UNKNOWN.as_raw(),
-                }),
-                true,
-            );
+            destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+            return Err(E::VulkanApi {
+                op: "vkAllocateCommandBuffers",
+                code: vk::Result::ERROR_UNKNOWN.as_raw(),
+            });
         };
         if let Err(e) = self.record_transfer_and_chain(
             ctx,
             dev,
             cmd,
             chain,
-            upload_buf,
-            src_img,
-            dst_img,
-            readback_buf,
+            &upload_buf,
+            &src_img,
+            &dst_img,
+            &readback_buf,
             background_rgba,
         ) {
             // SAFETY: Command buffer was never submitted; safe to free on recording error.
             unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
-            return (Err(e), true);
+            destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+            return Err(e);
         }
 
         // SAFETY: `dev` is live; creates unsignaled fence for bounded completion wait.
@@ -1055,7 +1175,8 @@ impl PresentPassExecutor {
             Err(e) => {
                 // SAFETY: Command buffer was never submitted; safe to free after fence creation failure.
                 unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
-                return (Err(vk_err("vkCreateFence", e)), true);
+                destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+                return Err(vk_err("vkCreateFence", e));
             }
         };
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
@@ -1065,21 +1186,40 @@ impl PresentPassExecutor {
             unsafe { dev.destroy_fence(fence, None) };
             // SAFETY: Submission failed; `cmds` are not in flight.
             unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
-            return (Err(vk_err("vkQueueSubmit", e)), true);
+            destroy_transients(ctx, upload_buf, src_img, dst_img, readback_buf);
+            return Err(vk_err("vkQueueSubmit", e));
         }
         // SAFETY: `fence` was submitted above and belongs to `dev`.
         let wait_raw = unsafe { dev.wait_for_fences(&[fence], true, 5_000_000_000) };
         let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
-        if safe_to_destroy {
-            // SAFETY: Wait returned `Completed` or `DeviceLost`; safe to destroy `fence`.
-            unsafe { dev.destroy_fence(fence, None) };
-            // SAFETY: Wait returned `Completed` or `DeviceLost`; safe to free `cmds`.
-            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+        if !safe_to_destroy {
+            self.pending_submission
+                .store_in_flight(PendingPresentSubmission {
+                    fence,
+                    cmd,
+                    upload_buf,
+                    readback_buf,
+                    src_img,
+                    dst_img,
+                });
+            return Err(wait_res
+                .err()
+                .unwrap_or_else(|| vk_err("vkWaitForFences", vk::Result::TIMEOUT)));
         }
-        if let Err(e) = wait_res {
-            return (Err(e), safe_to_destroy);
+        let read_res = match wait_res {
+            Ok(()) => readback_buf.read_host(ctx, dst_bytes),
+            Err(e) => Err(e),
+        };
+        PendingPresentSubmission {
+            fence,
+            cmd,
+            upload_buf,
+            readback_buf,
+            src_img,
+            dst_img,
         }
-        (readback_buf.read_host(ctx, dst_bytes), true)
+        .destroy(ctx);
+        read_res
     }
 
     #[expect(
@@ -1201,8 +1341,25 @@ impl PresentPassExecutor {
         unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))
     }
 
-    /// Destroys all cached Vulkan handles owned by this executor.
+    /// Destroys all cached Vulkan handles owned by this executor once no submission is in flight
+    /// and `ctx` matches the owning device (`#310 [B2]`, `#311 [B2]`).
     pub fn destroy(mut self, ctx: &VkHeadlessContext) {
+        if self.ensure_owner_device(ctx).is_err() {
+            return;
+        }
+        let safe_to_destroy = self.pending_submission.try_reap_for_destroy(
+            |pending| {
+                let Ok((_, dev)) = dev_handles(ctx) else {
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                };
+                // SAFETY: `pending.fence` was submitted on `dev` and is still owned by `self`.
+                unsafe { dev.wait_for_fences(&[pending.fence], true, 0) }
+            },
+            |pending| pending.destroy(ctx),
+        );
+        if !safe_to_destroy {
+            return;
+        }
         if let Ok((_, dev)) = dev_handles(ctx) {
             for slot in &mut self.scratches {
                 if let Some(s) = slot.take() {
@@ -1771,5 +1928,137 @@ mod tests {
             // Drop `guard` without calling `finish()`: rollback must destroy both handles cleanly.
         }
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w26_delta1_b2_pending_submission_gate_lifecycle() {
+        use super::PendingSubmissionGate;
+        use ash::vk;
+
+        let mut gate: PendingSubmissionGate<u32> = PendingSubmissionGate::new();
+        assert!(!gate.has_pending());
+        let mut destroyed = Vec::new();
+        assert!(
+            gate.poll_before_use(|_| Err(vk::Result::ERROR_UNKNOWN), |id| destroyed.push(id))
+                .is_ok()
+        );
+        assert!(
+            gate.try_reap_for_destroy(|_| Err(vk::Result::ERROR_UNKNOWN), |id| destroyed.push(id))
+        );
+
+        // 1. Timeout stores in-flight submission.
+        gate.store_in_flight(42);
+        assert!(gate.has_pending());
+
+        // 2. Retry while still in flight -> fails closed, does NOT destroy or clear pending.
+        let retry_err = gate
+            .poll_before_use(
+                |&id| {
+                    assert_eq!(id, 42);
+                    Err(vk::Result::TIMEOUT)
+                },
+                |id| destroyed.push(id),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            retry_err,
+            VkBackendError::VulkanApi {
+                op: "vkWaitForFences",
+                ..
+            }
+        ));
+        assert!(gate.has_pending());
+        assert_eq!(destroyed, Vec::<u32>::new());
+
+        // 3. Destroy while still in flight -> blocked (returns false), does NOT destroy or clear pending.
+        assert!(!gate.try_reap_for_destroy(
+            |&id| {
+                assert_eq!(id, 42);
+                Err(vk::Result::TIMEOUT)
+            },
+            |id| destroyed.push(id),
+        ));
+        assert!(gate.has_pending());
+        assert_eq!(destroyed, Vec::<u32>::new());
+
+        // 4. Completion -> reaps and destroys pending submission exactly once, unblocking reuse & teardown.
+        assert!(
+            gate.poll_before_use(
+                |&id| {
+                    assert_eq!(id, 42);
+                    Ok(())
+                },
+                |id| destroyed.push(id),
+            )
+            .is_ok()
+        );
+        assert!(!gate.has_pending());
+        assert_eq!(destroyed, vec![42]);
+        assert!(
+            gate.try_reap_for_destroy(|_| Err(vk::Result::ERROR_UNKNOWN), |id| destroyed.push(id))
+        );
+
+        // 5. DeviceLost on poll_before_use -> reaps once and propagates ERROR_DEVICE_LOST.
+        gate.store_in_flight(99);
+        let lost_err = gate
+            .poll_before_use(
+                |_| Err(vk::Result::ERROR_DEVICE_LOST),
+                |id| destroyed.push(id),
+            )
+            .unwrap_err();
+        assert_eq!(
+            lost_err,
+            VkBackendError::VulkanApi {
+                op: "vkWaitForFences",
+                code: vk::Result::ERROR_DEVICE_LOST.as_raw(),
+            }
+        );
+        assert!(!gate.has_pending());
+        assert_eq!(destroyed, vec![42, 99]);
+
+        // 6. DeviceLost on try_reap_for_destroy -> reaps once and permits executor teardown.
+        gate.store_in_flight(100);
+        assert!(gate.try_reap_for_destroy(
+            |_| Err(vk::Result::ERROR_DEVICE_LOST),
+            |id| destroyed.push(id),
+        ));
+        assert!(!gate.has_pending());
+        assert_eq!(destroyed, vec![42, 99, 100]);
+    }
+
+    #[test]
+    fn rtx_w26_delta1_b2_foreign_context_rejected_before_ffi() {
+        use super::PresentPassExecutor;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let mk_ctx = || {
+            VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            })
+            .unwrap()
+        };
+        let ctx_a = mk_ctx();
+        let ctx_b = mk_ctx();
+        let mut exec = PresentPassExecutor::new(&ctx_a).unwrap();
+        let err = exec
+            .execute_rgba8(
+                &ctx_b,
+                &[255, 0, 0, 255],
+                1,
+                1,
+                1,
+                1,
+                &DisplayConfig::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VkBackendError::RecorderStateViolation("present_executor_foreign_context")
+        );
+        exec.destroy(&ctx_a);
+        assert_eq!(ctx_a.finish().unwrap().error_count, 0);
+        assert_eq!(ctx_b.finish().unwrap().error_count, 0);
     }
 }

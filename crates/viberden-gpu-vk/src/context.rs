@@ -385,7 +385,8 @@ impl LogicalDeviceFeatureFlags {
     const SAMPLER_ANISOTROPY: u32 = 0x2000;
     const IMAGE_CUBE_ARRAY: u32 = 0x4000;
     const SHADER_IMAGE_GATHER_EXTENDED: u32 = 0x8000;
-    const ALL: Self = Self(0xFFFF);
+    const SAMPLER_MIRROR_CLAMP_TO_EDGE: u32 = 0x1_0000;
+    const ALL: Self = Self(0x1_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -517,7 +518,7 @@ fn probe_optional_ssbo_atomic_features(
     pdev: vk::PhysicalDevice,
     robust_10: vk::Bool32,
     allow_features: LogicalDeviceFeatureFlags,
-) -> Res<(bool, bool, bool)> {
+) -> Res<(bool, bool, bool, bool)> {
     // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
     let raw_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }
         .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
@@ -541,7 +542,9 @@ fn probe_optional_ssbo_atomic_features(
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
 
-    Ok(select_optional_ssbo_atomic_features(
+    let mirror_clamp_ok = vk12.sampler_mirror_clamp_to_edge == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
+    let (en_robust2, f32_add_ok, i64_atom_ok) = select_optional_ssbo_atomic_features(
         has_robust2_ext,
         robust2.robust_buffer_access2,
         robust_10,
@@ -549,7 +552,8 @@ fn probe_optional_ssbo_atomic_features(
         f32_atomic.shader_buffer_float32_atomic_add,
         vk12.shader_buffer_int64_atomics,
         allow_features,
-    ))
+    );
+    Ok((en_robust2, f32_add_ok, i64_atom_ok, mirror_clamp_ok))
 }
 
 fn init_logical_device(
@@ -562,12 +566,13 @@ fn init_logical_device(
 ) -> Res<LogicalDeviceFeatureFlags> {
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
-    let (en_robust2, f32_add_ok, i64_atom_ok) = probe_optional_ssbo_atomic_features(
-        &h.instance,
-        pdev,
-        supported_10.robust_buffer_access,
-        allow_features,
-    )?;
+    let (en_robust2, f32_add_ok, i64_atom_ok, mirror_clamp_ok) =
+        probe_optional_ssbo_atomic_features(
+            &h.instance,
+            pdev,
+            supported_10.robust_buffer_access,
+            allow_features,
+        )?;
     let mut final_exts = dev_exts.to_vec();
     if enable_maint1 {
         append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
@@ -595,9 +600,13 @@ fn init_logical_device(
     if i64_atom_ok {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_BUFFER_I64_ATOMICS;
     }
+    if mirror_clamp_ok {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE;
+    }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
-        .shader_buffer_int64_atomics(i64_atom_ok);
+        .shader_buffer_int64_atomics(i64_atom_ok)
+        .sampler_mirror_clamp_to_edge(mirror_clamp_ok);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true);
@@ -1024,6 +1033,13 @@ impl VkHeadlessContext {
     pub const fn shader_image_gather_extended_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SHADER_IMAGE_GATHER_EXTENDED)
+    }
+
+    /// Returns whether Vulkan 1.2 `samplerMirrorClampToEdge` was enabled on the logical device.
+    #[must_use]
+    pub const fn sampler_mirror_clamp_to_edge_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.
@@ -1804,6 +1820,7 @@ mod tests {
         assert!(ctx_on.sampler_anisotropy_enabled());
         assert!(ctx_on.image_cube_array_enabled());
         assert!(ctx_on.shader_image_gather_extended_enabled());
+        assert!(ctx_on.sampler_mirror_clamp_to_edge_enabled());
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
         let ctx_off = VkHeadlessContext::new_with_robust_buffer_access2(&cfg, false).unwrap();
@@ -1827,6 +1844,7 @@ mod tests {
         assert!(!ctx_none.sampler_anisotropy_enabled());
         assert!(!ctx_none.image_cube_array_enabled());
         assert!(!ctx_none.shader_image_gather_extended_enabled());
+        assert!(!ctx_none.sampler_mirror_clamp_to_edge_enabled());
         assert_eq!(ctx_none.finish().unwrap().error_count, 0);
     }
 }

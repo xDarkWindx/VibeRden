@@ -690,6 +690,7 @@ impl Maxwell3dSamplerConfig {
         self,
         anisotropy_supported: bool,
         max_device_anisotropy: f32,
+        max_sampler_lod_bias: f32,
     ) -> vk::SamplerCreateInfo<'static> {
         let req_aniso = f32::from_bits(self.max_anisotropy_bits);
         let enable_aniso = anisotropy_supported && req_aniso > 1.0 && max_device_anisotropy > 1.0;
@@ -698,6 +699,13 @@ impl Maxwell3dSamplerConfig {
         } else {
             1.0
         };
+        let bias_limit = max_sampler_lod_bias.max(0.0);
+        let raw_bias = f32::from_bits(self.mip_lod_bias_bits);
+        let clamped_bias = if raw_bias.is_finite() {
+            raw_bias.clamp(-bias_limit, bias_limit)
+        } else {
+            0.0
+        };
         let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(self.mag_filter.to_vk())
             .min_filter(self.min_filter.to_vk())
@@ -705,7 +713,7 @@ impl Maxwell3dSamplerConfig {
             .address_mode_u(self.address_u.to_vk())
             .address_mode_v(self.address_v.to_vk())
             .address_mode_w(self.address_w.to_vk())
-            .mip_lod_bias(f32::from_bits(self.mip_lod_bias_bits))
+            .mip_lod_bias(clamped_bias)
             .anisotropy_enable(enable_aniso)
             .max_anisotropy(clamped_aniso)
             .min_lod(f32::from_bits(self.min_lod_bits))
@@ -1217,6 +1225,7 @@ impl MaxwellTexture2d {
         upload: &Maxwell3dTextureUpload<'_>,
         anisotropy_supported: bool,
         max_device_anisotropy: f32,
+        max_sampler_lod_bias: f32,
     ) -> Res<Self> {
         use viberden_shader::TexTarget;
 
@@ -1343,9 +1352,11 @@ impl MaxwellTexture2d {
                 return Err(vk_err("vkCreateImageView", e));
             }
         };
-        let sampler_info = upload
-            .sampler
-            .to_vk_create_info(anisotropy_supported, max_device_anisotropy);
+        let sampler_info = upload.sampler.to_vk_create_info(
+            anisotropy_supported,
+            max_device_anisotropy,
+            max_sampler_lod_bias,
+        );
         // SAFETY: `dev` is live and `sampler_info` is valid.
         let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
             Ok(s) => s,
@@ -1393,7 +1404,7 @@ impl MaxwellTexture2d {
                 return Err(vk_err("vkCreateImageView", e));
             }
         };
-        let sampler_info = sampler_cfg.to_vk_create_info(false, 1.0);
+        let sampler_info = sampler_cfg.to_vk_create_info(false, 1.0, 2.0);
         // SAFETY: `dev` is live and `sampler_info` is valid.
         let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
             Ok(s) => s,
@@ -2133,7 +2144,7 @@ mod tests {
         use super::{Maxwell3dBorderColor, Maxwell3dMipmapMode};
 
         let def = Maxwell3dSamplerConfig::default();
-        let def_ci = def.to_vk_create_info(true, 16.0);
+        let def_ci = def.to_vk_create_info(true, 16.0, 15.0);
         assert_eq!(def_ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
         assert_eq!(def_ci.address_mode_w, vk::SamplerAddressMode::CLAMP_TO_EDGE);
         assert_eq!(def_ci.anisotropy_enable, vk::FALSE);
@@ -2148,8 +2159,44 @@ mod tests {
             ..Maxwell3dSamplerConfig::default()
         };
         assert_eq!(
-            one_aniso.to_vk_create_info(true, 16.0).anisotropy_enable,
+            one_aniso
+                .to_vk_create_info(true, 16.0, 15.0)
+                .anisotropy_enable,
             vk::FALSE
+        );
+        // mip_lod_bias is clamped to [-max_sampler_lod_bias, max_sampler_lod_bias] and sanitizes NaN.
+        let hi_bias = Maxwell3dSamplerConfig {
+            mip_lod_bias_bits: 50.0_f32.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        assert_eq!(
+            hi_bias
+                .to_vk_create_info(true, 16.0, 15.0)
+                .mip_lod_bias
+                .to_bits(),
+            15.0_f32.to_bits()
+        );
+        let lo_bias = Maxwell3dSamplerConfig {
+            mip_lod_bias_bits: (-50.0_f32).to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        assert_eq!(
+            lo_bias
+                .to_vk_create_info(true, 16.0, 15.0)
+                .mip_lod_bias
+                .to_bits(),
+            (-15.0_f32).to_bits()
+        );
+        let nan_bias = Maxwell3dSamplerConfig {
+            mip_lod_bias_bits: f32::NAN.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        assert_eq!(
+            nan_bias
+                .to_vk_create_info(true, 16.0, 15.0)
+                .mip_lod_bias
+                .to_bits(),
+            0.0_f32.to_bits()
         );
 
         // image_barrier_range_sync covers all transition pairs.
@@ -2196,7 +2243,7 @@ mod tests {
             max_anisotropy_bits: 8.0_f32.to_bits(),
             border_color: Maxwell3dBorderColor::IntOpaqueWhite,
         };
-        let full_ci = full.to_vk_create_info(true, 16.0);
+        let full_ci = full.to_vk_create_info(true, 16.0, 15.0);
         assert_eq!(full_ci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(
             full_ci.address_mode_u,

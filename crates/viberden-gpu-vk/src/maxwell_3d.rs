@@ -39,12 +39,12 @@ use crate::maxwell_3d_pool::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthBiasMode, DepthBiasParams, DepthState,
-    MAX_TEXTURE_2D_SLOTS, Maxwell3dMipCopyRegion, Maxwell3dTexture2dUpload, Maxwell3dTextureUpload,
-    MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, PolygonMode, PrimitiveRestartMode,
-    RasterizerState, STENCIL_LAYERS, StencilState, Tex2dBindingSpec, cmd_depth_barrier,
-    cmd_depth_barrier_to_attachment, cmd_image_barrier_range, cmd_tex_to_shader_read_range,
-    cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
-    merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
+    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dTexture2dUpload,
+    Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, PolygonMode,
+    PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS, StencilState, Tex2dBindingSpec,
+    cmd_depth_barrier, cmd_depth_barrier_to_attachment, cmd_image_barrier_range,
+    cmd_tex_to_shader_read_range, cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops,
+    f32_to_z24, merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
     validate_texture_2d_upload, z24_to_f32,
 };
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
@@ -293,6 +293,10 @@ pub struct Maxwell3dDeviceLimits {
     pub vertex_pipeline_stores_and_atomics: bool,
     /// Host `VkPhysicalDeviceLimits::maxSamplerAnisotropy`.
     pub max_sampler_anisotropy: f32,
+    /// Host `VkPhysicalDeviceLimits::maxSamplerLodBias`.
+    pub max_sampler_lod_bias: f32,
+    /// Whether Vulkan 1.2 `samplerMirrorClampToEdge` is enabled on the logical device.
+    pub sampler_mirror_clamp_to_edge: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -401,6 +405,8 @@ impl Maxwell3dDeviceLimits {
             fragment_stores_and_atomics: true,
             vertex_pipeline_stores_and_atomics: true,
             max_sampler_anisotropy: limits.max_sampler_anisotropy,
+            max_sampler_lod_bias: limits.max_sampler_lod_bias,
+            sampler_mirror_clamp_to_edge: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
@@ -485,6 +491,7 @@ impl Maxwell3dDeviceLimits {
         out.fragment_stores_and_atomics = context.fragment_stores_and_atomics_enabled();
         out.vertex_pipeline_stores_and_atomics =
             context.vertex_pipeline_stores_and_atomics_enabled();
+        out.sampler_mirror_clamp_to_edge = context.sampler_mirror_clamp_to_edge_enabled();
         Ok(out)
     }
 
@@ -869,134 +876,163 @@ pub const fn map_tic_format_to_vk(
     component_types: [ComponentType; 4],
     srgb: bool,
 ) -> Result<vk::Format, UnsupportedHostFormatReason> {
-    let c0 = component_types[0];
+    let [c0, c1, c2, c3] = component_types;
+    let uniform_ct = matches!(
+        (c0, c1, c2, c3),
+        (
+            ComponentType::Unorm,
+            ComponentType::Unorm,
+            ComponentType::Unorm,
+            ComponentType::Unorm,
+        ) | (
+            ComponentType::Snorm,
+            ComponentType::Snorm,
+            ComponentType::Snorm,
+            ComponentType::Snorm,
+        ) | (
+            ComponentType::Float,
+            ComponentType::Float,
+            ComponentType::Float,
+            ComponentType::Float,
+        )
+    );
+    // All currently emitted SPIR-V sampled images use `f32` sampled type; integer TIC formats
+    // (`UINT`/`SINT`) and packed formats without direct Vulkan equivalents (`A1B5G5R5`, `A4B4G4R4`)
+    // plus packed depth-stencil formats requiring AMD conversion (`Z24S8`, `S8Z24`, `ZF32_X24S8`)
+    // fail closed deterministically (Wave 22C [B2]/[B3]).
     match format.raw() {
-        0x08 => match (c0, srgb) {
+        0x08 if uniform_ct => match (c0, srgb) {
             // A8B8G8R8
             (ComponentType::Unorm, true) => Ok(vk::Format::R8G8B8A8_SRGB),
             (ComponentType::Unorm, false) => Ok(vk::Format::R8G8B8A8_UNORM),
             (ComponentType::Snorm, false) => Ok(vk::Format::R8G8B8A8_SNORM),
-            (ComponentType::Uint, false) => Ok(vk::Format::R8G8B8A8_UINT),
-            (ComponentType::Sint, false) => Ok(vk::Format::R8G8B8A8_SINT),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x1D => match (c0, srgb) {
+        0x1D if uniform_ct && !srgb => match c0 {
             // R8
-            (ComponentType::Unorm, false) => Ok(vk::Format::R8_UNORM),
-            (ComponentType::Snorm, false) => Ok(vk::Format::R8_SNORM),
-            (ComponentType::Uint, false) => Ok(vk::Format::R8_UINT),
-            (ComponentType::Sint, false) => Ok(vk::Format::R8_SINT),
+            ComponentType::Unorm => Ok(vk::Format::R8_UNORM),
+            ComponentType::Snorm => Ok(vk::Format::R8_SNORM),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x18 => match (c0, srgb) {
+        0x18 if uniform_ct && !srgb => match c0 {
             // G8R8
-            (ComponentType::Unorm, false) => Ok(vk::Format::R8G8_UNORM),
-            (ComponentType::Snorm, false) => Ok(vk::Format::R8G8_SNORM),
-            (ComponentType::Uint, false) => Ok(vk::Format::R8G8_UINT),
-            (ComponentType::Sint, false) => Ok(vk::Format::R8G8_SINT),
+            ComponentType::Unorm => Ok(vk::Format::R8G8_UNORM),
+            ComponentType::Snorm => Ok(vk::Format::R8G8_SNORM),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x15 if matches!(c0, ComponentType::Unorm) && !srgb => Ok(vk::Format::R5G6B5_UNORM_PACK16),
-        0x14 if matches!(c0, ComponentType::Unorm) && !srgb => {
-            Ok(vk::Format::A1R5G5B5_UNORM_PACK16)
+        // B5G6R5 (Maxwell LSB=R[4:0], G[10:5], MSB=B[15:11] == VK_FORMAT_B5G6R5_UNORM_PACK16).
+        0x15 if uniform_ct && matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::B5G6R5_UNORM_PACK16)
         }
-        0x12 if matches!(c0, ComponentType::Unorm) && !srgb => {
-            Ok(vk::Format::R4G4B4A4_UNORM_PACK16)
-        }
-        0x1B if !srgb => match c0 {
+        0x1B if uniform_ct && !srgb => match c0 {
             // R16
             ComponentType::Unorm => Ok(vk::Format::R16_UNORM),
             ComponentType::Snorm => Ok(vk::Format::R16_SNORM),
-            ComponentType::Uint => Ok(vk::Format::R16_UINT),
-            ComponentType::Sint => Ok(vk::Format::R16_SINT),
             ComponentType::Float => Ok(vk::Format::R16_SFLOAT),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x0C if !srgb => match c0 {
+        0x0C if uniform_ct && !srgb => match c0 {
             // R16G16
             ComponentType::Unorm => Ok(vk::Format::R16G16_UNORM),
             ComponentType::Snorm => Ok(vk::Format::R16G16_SNORM),
-            ComponentType::Uint => Ok(vk::Format::R16G16_UINT),
-            ComponentType::Sint => Ok(vk::Format::R16G16_SINT),
             ComponentType::Float => Ok(vk::Format::R16G16_SFLOAT),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x03 if !srgb => match c0 {
+        0x03 if uniform_ct && !srgb => match c0 {
             // R16G16B16A16
             ComponentType::Unorm => Ok(vk::Format::R16G16B16A16_UNORM),
             ComponentType::Snorm => Ok(vk::Format::R16G16B16A16_SNORM),
-            ComponentType::Uint => Ok(vk::Format::R16G16B16A16_UINT),
-            ComponentType::Sint => Ok(vk::Format::R16G16B16A16_SINT),
             ComponentType::Float => Ok(vk::Format::R16G16B16A16_SFLOAT),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x0F if !srgb => match c0 {
-            // R32
-            ComponentType::Uint => Ok(vk::Format::R32_UINT),
-            ComponentType::Sint => Ok(vk::Format::R32_SINT),
-            ComponentType::Float => Ok(vk::Format::R32_SFLOAT),
-            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
-        },
-        0x04 if !srgb => match c0 {
-            // R32G32
-            ComponentType::Uint => Ok(vk::Format::R32G32_UINT),
-            ComponentType::Sint => Ok(vk::Format::R32G32_SINT),
-            ComponentType::Float => Ok(vk::Format::R32G32_SFLOAT),
-            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
-        },
-        0x01 if !srgb => match c0 {
-            // R32G32B32A32
-            ComponentType::Uint => Ok(vk::Format::R32G32B32A32_UINT),
-            ComponentType::Sint => Ok(vk::Format::R32G32B32A32_SINT),
-            ComponentType::Float => Ok(vk::Format::R32G32B32A32_SFLOAT),
-            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
-        },
-        0x09 if !srgb => match c0 {
-            // A2B10G10R10
-            ComponentType::Unorm => Ok(vk::Format::A2B10G10R10_UNORM_PACK32),
-            ComponentType::Uint => Ok(vk::Format::A2B10G10R10_UINT_PACK32),
-            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
-        },
-        0x21 if matches!(c0, ComponentType::Float) && !srgb => {
+        0x0F if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::R32_SFLOAT)
+        }
+        0x04 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::R32G32_SFLOAT)
+        }
+        0x01 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::R32G32B32A32_SFLOAT)
+        }
+        0x09 if uniform_ct && matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::A2B10G10R10_UNORM_PACK32)
+        }
+        0x21 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
             Ok(vk::Format::B10G11R11_UFLOAT_PACK32)
         }
-        0x20 if matches!(c0, ComponentType::Float) && !srgb => {
+        0x20 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
             Ok(vk::Format::E5B9G9R9_UFLOAT_PACK32)
         }
-        // Depth / Stencil formats
-        0x29 | 0x2B if !srgb => Ok(vk::Format::D24_UNORM_S8_UINT), // Z24S8 / S8Z24
-        0x2F if !srgb => Ok(vk::Format::D32_SFLOAT),               // Z32
-        0x30 if !srgb => Ok(vk::Format::D32_SFLOAT_S8_UINT),       // ZF32_X24S8
-        0x3A if !srgb => Ok(vk::Format::D16_UNORM),                // Z16
-        // BC1–BC7 block-compressed formats
-        0x24 => Ok(if srgb {
+        // Native depth formats (Vibeden format_lookup_table.cpp:154-161):
+        0x2F if !srgb
+            && matches!(
+                (c0, c1, c2, c3),
+                (
+                    ComponentType::Float,
+                    ComponentType::Float,
+                    ComponentType::Float,
+                    ComponentType::Float,
+                ) | (
+                    ComponentType::Float,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                )
+            ) =>
+        {
+            Ok(vk::Format::D32_SFLOAT)
+        }
+        0x3A if !srgb
+            && matches!(
+                (c0, c1, c2, c3),
+                (
+                    ComponentType::Unorm,
+                    ComponentType::Unorm,
+                    ComponentType::Unorm,
+                    ComponentType::Unorm,
+                ) | (
+                    ComponentType::Unorm,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                )
+            ) =>
+        {
+            Ok(vk::Format::D16_UNORM)
+        }
+        // BC1–BC7 block-compressed formats (Vibeden format_lookup_table.cpp:182-209):
+        0x24 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC1_RGBA_SRGB_BLOCK
         } else {
             vk::Format::BC1_RGBA_UNORM_BLOCK
         }),
-        0x25 => Ok(if srgb {
+        0x25 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC2_SRGB_BLOCK
         } else {
             vk::Format::BC2_UNORM_BLOCK
         }),
-        0x26 => Ok(if srgb {
+        0x26 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC3_SRGB_BLOCK
         } else {
             vk::Format::BC3_UNORM_BLOCK
         }),
-        0x27 if !srgb => Ok(if matches!(c0, ComponentType::Snorm) {
-            vk::Format::BC4_SNORM_BLOCK
-        } else {
-            vk::Format::BC4_UNORM_BLOCK
-        }),
-        0x28 if !srgb => Ok(if matches!(c0, ComponentType::Snorm) {
-            vk::Format::BC5_SNORM_BLOCK
-        } else {
-            vk::Format::BC5_UNORM_BLOCK
-        }),
-        0x10 if !srgb => Ok(vk::Format::BC6H_SFLOAT_BLOCK),
-        0x11 if !srgb => Ok(vk::Format::BC6H_UFLOAT_BLOCK),
-        0x17 => Ok(if srgb {
+        0x27 if uniform_ct && !srgb => match c0 {
+            ComponentType::Unorm => Ok(vk::Format::BC4_UNORM_BLOCK),
+            ComponentType::Snorm => Ok(vk::Format::BC4_SNORM_BLOCK),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x28 if uniform_ct && !srgb => match c0 {
+            ComponentType::Unorm => Ok(vk::Format::BC5_UNORM_BLOCK),
+            ComponentType::Snorm => Ok(vk::Format::BC5_SNORM_BLOCK),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x10 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::BC6H_SFLOAT_BLOCK)
+        }
+        0x11 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::BC6H_UFLOAT_BLOCK)
+        }
+        0x17 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC7_SRGB_BLOCK
         } else {
             vk::Format::BC7_UNORM_BLOCK
@@ -1749,6 +1785,7 @@ pub(crate) fn compute_pipeline_key(
         fixed_state_point_size: rasterizer_state.fixed_point_size_bits,
         viewport_swizzle: rasterizer_state.viewport_swizzle,
         convert_depth_mode_minus_one_to_one: rasterizer_state.convert_depth_mode_minus_one_to_one,
+        unnormalized_tex_mask: rasterizer_state.vs_unnormalized_tex_mask,
         ..*translate_config
     };
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
@@ -1758,6 +1795,7 @@ pub(crate) fn compute_pipeline_key(
     fs_cfg.alpha_test = rasterizer_state.alpha_test;
     fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
+    fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
@@ -3320,12 +3358,28 @@ impl Maxwell3dVkSession {
         {
             return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
         }
+        if upload.target == viberden_shader::TexTarget::Color2DMs {
+            return Err(E::UnsupportedDeviceFeature("multisample_texture_upload"));
+        }
         if upload.is_bc && !limits.texture_compression_bc() {
             return Err(E::UnsupportedDeviceFeature("texture_compression_bc"));
         }
         if upload.target == viberden_shader::TexTarget::ColorArrayCube && !limits.image_cube_array()
         {
             return Err(E::UnsupportedDeviceFeature("image_cube_array"));
+        }
+        let uses_mirror_clamp = matches!(
+            upload.sampler.address_u,
+            Maxwell3dAddressMode::MirrorClampToEdge
+        ) || matches!(
+            upload.sampler.address_v,
+            Maxwell3dAddressMode::MirrorClampToEdge
+        ) || matches!(
+            upload.sampler.address_w,
+            Maxwell3dAddressMode::MirrorClampToEdge
+        );
+        if uses_mirror_clamp && !limits.sampler_mirror_clamp_to_edge {
+            return Err(E::UnsupportedDeviceFeature("sampler_mirror_clamp_to_edge"));
         }
         Ok(())
     }
@@ -3342,10 +3396,16 @@ impl Maxwell3dVkSession {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let aniso_ok = self.device_limits.sampler_anisotropy();
         let max_aniso = self.device_limits.max_sampler_anisotropy;
+        let max_lod_bias = self.device_limits.max_sampler_lod_bias;
         let (tex, staging) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let tex =
-                MaxwellTexture2d::create_uninitialized_general(ctx, upload, aniso_ok, max_aniso)?;
+            let tex = MaxwellTexture2d::create_uninitialized_general(
+                ctx,
+                upload,
+                aniso_ok,
+                max_aniso,
+                max_lod_bias,
+            )?;
             let staging =
                 match VkBufferEntry::create(ctx, data_len, BufUse::TRANSFER_SRC, host_flags, false)
                 {
@@ -5937,8 +5997,10 @@ mod tests {
             fragment_stores_and_atomics: true,
             vertex_pipeline_stores_and_atomics: true,
             max_sampler_anisotropy: 16.0,
+            max_sampler_lod_bias: 15.0,
             min_texel_gather_offset: -32,
             max_texel_gather_offset: 31,
+            sampler_mirror_clamp_to_edge: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -10456,11 +10518,11 @@ mod tests {
             );
         }
         assert!(
-            supported_tic >= 20,
-            "expected >=20 UNORM/BC/depth TIC formats"
+            supported_tic >= 14,
+            "expected >=14 UNORM/BC/depth TIC formats"
         );
         assert!(unsupported_tic > 0);
-        // Spot-check BC1-BC7, SNORM/UINT/SINT/FLOAT, depth/stencil, and helpers.
+        // Spot-check BC1-BC7, SNORM/FLOAT, depth, and fail-closed integer/packed formats.
         assert_eq!(
             map_tic_format_to_vk(TextureFormat::DXT1, [ComponentType::Unorm; 4], false),
             Ok(vk::Format::BC1_RGBA_UNORM_BLOCK)
@@ -10521,15 +10583,11 @@ mod tests {
             vk::ImageAspectFlags::COLOR
         );
         assert_eq!(
-            tic_format_aspect(TextureFormat::S8Z24),
+            tic_format_aspect(TextureFormat::Z32),
             vk::ImageAspectFlags::DEPTH
         );
         assert_eq!(
-            tic_format_aspect(TextureFormat::Z24S8),
-            vk::ImageAspectFlags::DEPTH
-        );
-        assert_eq!(
-            tic_format_aspect(TextureFormat::ZF32_X24S8),
+            tic_format_aspect(TextureFormat::Z16),
             vk::ImageAspectFlags::DEPTH
         );
     }
@@ -10538,6 +10596,7 @@ mod tests {
     fn w22c_device_limits_texture_caps() {
         let vk_lim = vk::PhysicalDeviceLimits {
             max_sampler_anisotropy: 16.0,
+            max_sampler_lod_bias: 15.0,
             min_texel_gather_offset: -32,
             max_texel_gather_offset: 31,
             ..vk::PhysicalDeviceLimits::default()
@@ -10557,7 +10616,9 @@ mod tests {
         assert!(!lim.sampler_anisotropy());
         assert!(!lim.image_cube_array());
         assert!(!lim.shader_image_gather_extended());
+        assert!(!lim.sampler_mirror_clamp_to_edge);
         assert_eq!(lim.max_sampler_anisotropy.to_bits(), 16.0_f32.to_bits());
+        assert_eq!(lim.max_sampler_lod_bias.to_bits(), 15.0_f32.to_bits());
         assert_eq!(lim.min_texel_gather_offset, -32);
         assert_eq!(lim.max_texel_gather_offset, 31);
 
@@ -10579,148 +10640,104 @@ mod tests {
         use super::map_tic_format_to_vk;
         use viberden_hw_spec::maxwell::{ComponentType, TextureFormat};
 
-        // Exhaustive table-driven check of every map_tic_format_to_vk arm (UNORM/SNORM/UINT/SINT/FLOAT/sRGB/depth/BC).
-        let tic_cases: [(u8, ComponentType, bool, vk::Format); 42] = [
-            (
-                0x08,
-                ComponentType::Snorm,
-                false,
-                vk::Format::R8G8B8A8_SNORM,
-            ),
-            (0x08, ComponentType::Uint, false, vk::Format::R8G8B8A8_UINT),
-            (0x08, ComponentType::Sint, false, vk::Format::R8G8B8A8_SINT),
-            (0x1D, ComponentType::Unorm, false, vk::Format::R8_UNORM),
-            (0x1D, ComponentType::Snorm, false, vk::Format::R8_SNORM),
-            (0x1D, ComponentType::Uint, false, vk::Format::R8_UINT),
-            (0x1D, ComponentType::Sint, false, vk::Format::R8_SINT),
-            (0x18, ComponentType::Unorm, false, vk::Format::R8G8_UNORM),
-            (0x18, ComponentType::Snorm, false, vk::Format::R8G8_SNORM),
-            (0x18, ComponentType::Uint, false, vk::Format::R8G8_UINT),
-            (0x18, ComponentType::Sint, false, vk::Format::R8G8_SINT),
-            (
-                0x15,
-                ComponentType::Unorm,
-                false,
-                vk::Format::R5G6B5_UNORM_PACK16,
-            ),
-            (
-                0x14,
-                ComponentType::Unorm,
-                false,
-                vk::Format::A1R5G5B5_UNORM_PACK16,
-            ),
-            (
-                0x12,
-                ComponentType::Unorm,
-                false,
-                vk::Format::R4G4B4A4_UNORM_PACK16,
-            ),
-            (0x1B, ComponentType::Unorm, false, vk::Format::R16_UNORM),
-            (0x1B, ComponentType::Snorm, false, vk::Format::R16_SNORM),
-            (0x1B, ComponentType::Uint, false, vk::Format::R16_UINT),
-            (0x1B, ComponentType::Sint, false, vk::Format::R16_SINT),
-            (0x1B, ComponentType::Float, false, vk::Format::R16_SFLOAT),
-            (0x0C, ComponentType::Unorm, false, vk::Format::R16G16_UNORM),
-            (0x0C, ComponentType::Snorm, false, vk::Format::R16G16_SNORM),
-            (0x0C, ComponentType::Uint, false, vk::Format::R16G16_UINT),
-            (0x0C, ComponentType::Sint, false, vk::Format::R16G16_SINT),
-            (0x0C, ComponentType::Float, false, vk::Format::R16G16_SFLOAT),
-            (
-                0x03,
-                ComponentType::Unorm,
-                false,
-                vk::Format::R16G16B16A16_UNORM,
-            ),
-            (
-                0x03,
-                ComponentType::Snorm,
-                false,
-                vk::Format::R16G16B16A16_SNORM,
-            ),
-            (
-                0x03,
-                ComponentType::Uint,
-                false,
-                vk::Format::R16G16B16A16_UINT,
-            ),
-            (
-                0x03,
-                ComponentType::Sint,
-                false,
-                vk::Format::R16G16B16A16_SINT,
-            ),
-            (
-                0x03,
-                ComponentType::Float,
-                false,
-                vk::Format::R16G16B16A16_SFLOAT,
-            ),
-            (0x0F, ComponentType::Uint, false, vk::Format::R32_UINT),
-            (0x0F, ComponentType::Sint, false, vk::Format::R32_SINT),
-            (0x0F, ComponentType::Float, false, vk::Format::R32_SFLOAT),
-            (0x04, ComponentType::Uint, false, vk::Format::R32G32_UINT),
-            (0x04, ComponentType::Sint, false, vk::Format::R32G32_SINT),
-            (0x04, ComponentType::Float, false, vk::Format::R32G32_SFLOAT),
-            (
-                0x01,
-                ComponentType::Uint,
-                false,
-                vk::Format::R32G32B32A32_UINT,
-            ),
-            (
-                0x01,
-                ComponentType::Sint,
-                false,
-                vk::Format::R32G32B32A32_SINT,
-            ),
+        let u = ComponentType::Unorm;
+        let s = ComponentType::Snorm;
+        let f = ComponentType::Float;
+        let ui = ComponentType::Uint;
+        let si = ComponentType::Sint;
+        // Exhaustive table-driven check of every supported map_tic_format_to_vk arm (UNORM/SNORM/FLOAT/sRGB/depth/BC).
+        let tic_cases: [(u8, [ComponentType; 4], bool, vk::Format); 22] = [
+            (0x08, [s, s, s, s], false, vk::Format::R8G8B8A8_SNORM),
+            (0x1D, [u, u, u, u], false, vk::Format::R8_UNORM),
+            (0x1D, [s, s, s, s], false, vk::Format::R8_SNORM),
+            (0x18, [u, u, u, u], false, vk::Format::R8G8_UNORM),
+            (0x18, [s, s, s, s], false, vk::Format::R8G8_SNORM),
+            (0x15, [u, u, u, u], false, vk::Format::B5G6R5_UNORM_PACK16),
+            (0x1B, [u, u, u, u], false, vk::Format::R16_UNORM),
+            (0x1B, [s, s, s, s], false, vk::Format::R16_SNORM),
+            (0x1B, [f, f, f, f], false, vk::Format::R16_SFLOAT),
+            (0x0C, [u, u, u, u], false, vk::Format::R16G16_UNORM),
+            (0x0C, [s, s, s, s], false, vk::Format::R16G16_SNORM),
+            (0x0C, [f, f, f, f], false, vk::Format::R16G16_SFLOAT),
+            (0x03, [u, u, u, u], false, vk::Format::R16G16B16A16_UNORM),
+            (0x03, [s, s, s, s], false, vk::Format::R16G16B16A16_SNORM),
+            (0x03, [f, f, f, f], false, vk::Format::R16G16B16A16_SFLOAT),
+            (0x0F, [f, f, f, f], false, vk::Format::R32_SFLOAT),
+            (0x04, [f, f, f, f], false, vk::Format::R32G32_SFLOAT),
             (
                 0x09,
-                ComponentType::Unorm,
+                [u, u, u, u],
                 false,
                 vk::Format::A2B10G10R10_UNORM_PACK32,
             ),
-            (
-                0x09,
-                ComponentType::Uint,
-                false,
-                vk::Format::A2B10G10R10_UINT_PACK32,
-            ),
-            (
-                0x29,
-                ComponentType::Unorm,
-                false,
-                vk::Format::D24_UNORM_S8_UINT,
-            ),
-            (0x2F, ComponentType::Float, false, vk::Format::D32_SFLOAT),
-            (0x3A, ComponentType::Unorm, false, vk::Format::D16_UNORM),
+            (0x2F, [f, f, f, f], false, vk::Format::D32_SFLOAT),
+            (0x2F, [f, ui, ui, ui], false, vk::Format::D32_SFLOAT),
+            (0x3A, [u, u, u, u], false, vk::Format::D16_UNORM),
+            (0x3A, [u, ui, ui, ui], false, vk::Format::D16_UNORM),
         ];
         for (raw, ct, srgb, exp) in tic_cases {
             let tf = TextureFormat::from_raw(u32::from(raw)).unwrap();
-            assert_eq!(map_tic_format_to_vk(tf, [ct; 4], srgb), Ok(exp));
+            assert_eq!(map_tic_format_to_vk(tf, ct, srgb), Ok(exp));
             if !srgb {
-                assert!(map_tic_format_to_vk(tf, [ct; 4], true).is_err());
+                assert!(map_tic_format_to_vk(tf, ct, true).is_err());
             }
         }
-        assert!(
-            map_tic_format_to_vk(TextureFormat::B10G11R11, [ComponentType::Float; 4], true)
-                .is_err()
-        );
-        assert!(
-            map_tic_format_to_vk(TextureFormat::E5B9G9R9, [ComponentType::Float; 4], true).is_err()
+        // Fail closed on mixed component_types, UINT/SINT formats (OpTypeImage is f32),
+        // unverified 16-bit packed formats (0x14, 0x12), and packed depth-stencil (0x29, 0x2B, 0x30).
+        for (tf, ct) in [
+            (TextureFormat::A8B8G8R8, [u, s, u, u]),
+            (TextureFormat::A8B8G8R8, [ui, ui, ui, ui]),
+            (TextureFormat::A8B8G8R8, [si, si, si, si]),
+            (TextureFormat::R8, [ui, ui, ui, ui]),
+            (TextureFormat::G8R8, [u, s, u, u]),
+            (TextureFormat::R16, [ui, ui, ui, ui]),
+            (TextureFormat::R16G16, [f, u, f, f]),
+            (TextureFormat::R16G16B16A16, [u, u, u, s]),
+            (TextureFormat::R32, [ui, ui, ui, ui]),
+            (TextureFormat::R32G32, [si, si, si, si]),
+            (TextureFormat::R32G32B32A32, [ui, ui, ui, ui]),
+            (TextureFormat::A2B10G10R10, [ui, ui, ui, ui]),
+            (TextureFormat::B5G6R5, [u, u, s, u]),
+            (TextureFormat::A1B5G5R5, [u, u, u, u]),
+            (TextureFormat::A4B4G4R4, [u, u, u, u]),
+            (TextureFormat::DXT1, [u, u, u, s]),
+            (TextureFormat::DXT23, [u, s, u, u]),
+            (TextureFormat::DXT23, [s, s, s, s]),
+            (TextureFormat::DXT45, [u, s, u, u]),
+            (TextureFormat::DXT45, [s, s, s, s]),
+            (TextureFormat::DXN1, [u, s, u, u]),
+            (TextureFormat::DXN2, [u, s, u, u]),
+            (TextureFormat::BC6H_SF16, [f, f, u, f]),
+            (TextureFormat::BC6H_UF16, [f, u, f, f]),
+            (TextureFormat::BC7U, [u, s, u, u]),
+            (TextureFormat::Z24S8, [u, ui, ui, ui]),
+            (TextureFormat::S8Z24, [ui, u, ui, ui]),
+            (TextureFormat::ZF32_X24S8, [f, ui, ui, ui]),
+            (TextureFormat::Z32, [f, s, ui, ui]),
+            (TextureFormat::Z16, [u, s, ui, ui]),
+            (TextureFormat::B10G11R11, [f, f, u, f]),
+            (TextureFormat::E5B9G9R9, [f, f, u, f]),
+        ] {
+            assert!(
+                map_tic_format_to_vk(tf, ct, false).is_err(),
+                "{tf:?} {ct:?} must fail closed"
+            );
+        }
+        assert!(map_tic_format_to_vk(TextureFormat::B10G11R11, [f; 4], true).is_err());
+        assert!(map_tic_format_to_vk(TextureFormat::E5B9G9R9, [f; 4], true).is_err());
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXN1, [u; 4], false),
+            Ok(vk::Format::BC4_UNORM_BLOCK)
         );
         assert_eq!(
-            map_tic_format_to_vk(TextureFormat::ZF32_X24S8, [ComponentType::Float; 4], false),
-            Ok(vk::Format::D32_SFLOAT_S8_UINT)
-        );
-        assert!(
-            map_tic_format_to_vk(TextureFormat::ZF32_X24S8, [ComponentType::Float; 4], true)
-                .is_err()
+            map_tic_format_to_vk(TextureFormat::DXN2, [u; 4], false),
+            Ok(vk::Format::BC5_UNORM_BLOCK)
         );
     }
 
     #[test]
     fn w22c_validate_texture_upload_preconditions_and_caps() {
-        let lim = Maxwell3dDeviceLimits::from_vk_limits(
+        let mut lim = Maxwell3dDeviceLimits::from_vk_limits(
             &vk::PhysicalDeviceLimits::default(),
             true,
             true,
@@ -10734,7 +10751,8 @@ mod tests {
                 | Maxwell3dDeviceLimits::FEAT_IMAGE_CUBE_ARRAY
                 | Maxwell3dDeviceLimits::FEAT_SHADER_IMAGE_GATHER_EXTENDED,
         );
-        // validate_texture_upload checks every precondition and BC / CubeArray capability gate.
+        lim.sampler_mirror_clamp_to_edge = true;
+        // validate_texture_upload checks every precondition and BC / CubeArray / MirrorClampToEdge / 2DMs gates.
         let px = [0u8; 4];
         let reg = vec![Maxwell3dMipCopyRegion {
             mip_level: 0,
@@ -10781,8 +10799,17 @@ mod tests {
             mutate(&mut u);
             assert!(val(ShaderStage::Fragment, 0, &u, &lim).is_err());
         }
+        // [B6] Color2DMs must fail closed until MSAA image upload is supported.
+        let ms_up = Maxwell3dTextureUpload {
+            target: viberden_shader::TexTarget::Color2DMs,
+            mip_regions: base_up.mip_regions.clone(),
+            ..base_up
+        };
+        assert!(val(ShaderStage::Fragment, 0, &ms_up, &lim).is_err());
+
         let mut no_caps = lim;
         no_caps.extra_features = 0;
+        no_caps.sampler_mirror_clamp_to_edge = false;
         let bc_up = Maxwell3dTextureUpload {
             is_bc: true,
             mip_regions: base_up.mip_regions.clone(),
@@ -10797,6 +10824,109 @@ mod tests {
         };
         assert!(val(ShaderStage::Fragment, 0, &cube_arr, &no_caps).is_err());
         assert!(val(ShaderStage::Fragment, 0, &cube_arr, &lim).is_ok());
+
+        // [B4] MirrorClampToEdge on U, V, or W must fail closed when feature is unavailable.
+        for (u, v, w) in [
+            (
+                Maxwell3dAddressMode::MirrorClampToEdge,
+                Maxwell3dAddressMode::Repeat,
+                Maxwell3dAddressMode::Repeat,
+            ),
+            (
+                Maxwell3dAddressMode::Repeat,
+                Maxwell3dAddressMode::MirrorClampToEdge,
+                Maxwell3dAddressMode::Repeat,
+            ),
+            (
+                Maxwell3dAddressMode::Repeat,
+                Maxwell3dAddressMode::Repeat,
+                Maxwell3dAddressMode::MirrorClampToEdge,
+            ),
+        ] {
+            let mirror_up = Maxwell3dTextureUpload {
+                sampler: Maxwell3dSamplerConfig {
+                    address_u: u,
+                    address_v: v,
+                    address_w: w,
+                    ..Maxwell3dSamplerConfig::default()
+                },
+                mip_regions: base_up.mip_regions.clone(),
+                ..base_up
+            };
+            assert!(val(ShaderStage::Fragment, 0, &mirror_up, &no_caps).is_err());
+            assert!(val(ShaderStage::Fragment, 0, &mirror_up, &lim).is_ok());
+        }
+    }
+
+    #[test]
+    fn w22c_b7_pipeline_key_unnormalized_masks() {
+        // [B7] compute_pipeline_key must distinguish vs_unnormalized_tex_mask and fs_unnormalized_tex_mask.
+        let layout = pos_only_layout();
+        let vs = vs_passthrough_pos();
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_exit()],
+        );
+        let tcfg = viberden_shader::TranslateConfig::default();
+        let key_lim = test_device_limits();
+        let base_key = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::default(),
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &key_lim,
+            &tcfg,
+        )
+        .unwrap();
+        let vs_unnorm_key = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::default(),
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                vs_unnormalized_tex_mask: 1,
+                ..RasterizerState::default()
+            },
+            &key_lim,
+            &tcfg,
+        )
+        .unwrap();
+        let fs_unnorm_key = super::compute_pipeline_key(
+            &vs,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::default(),
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState {
+                fs_unnormalized_tex_mask: 1,
+                ..RasterizerState::default()
+            },
+            &key_lim,
+            &tcfg,
+        )
+        .unwrap();
+        assert_ne!(base_key, vs_unnorm_key);
+        assert_ne!(base_key, fs_unnorm_key);
+        assert_ne!(vs_unnorm_key, fs_unnorm_key);
+        assert_ne!(base_key.vs_cache_key, vs_unnorm_key.vs_cache_key);
+        assert_eq!(base_key.fs_cache_key, vs_unnorm_key.fs_cache_key);
+        assert_ne!(base_key.fs_cache_key, fs_unnorm_key.fs_cache_key);
+        assert_eq!(base_key.vs_cache_key, fs_unnorm_key.vs_cache_key);
     }
 
     #[test]
@@ -12346,6 +12476,108 @@ mod tests {
             w22c_draw_fs_2x2(&mut session, &fs_unnorm, 0.0, 1),
             [128, 10, 20, 255]
         );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w22c_b4_mirror_clamp_mipmap_none_and_vs_unnorm() {
+        let mut session = w22c_open_2x2_rgba_session();
+        let id_swiz = [
+            vk::ComponentSwizzle::R,
+            vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::A,
+        ];
+        // 2x2 RGBA8 texture: (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white.
+        let tex_2x2: [u8; 16] = [
+            255, 0, 0, 255, // (0,0)
+            0, 255, 0, 255, // (1,0)
+            0, 0, 255, 255, // (0,1)
+            255, 255, 255, 255, // (1,1)
+        ];
+        let reg_2x2 = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 2,
+            height: 2,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        // [B4] Live RX 9070 XT check: MirrorClampToEdge + MipmapFilter::None ([0.0, 0.25]) +
+        // excessive mip_lod_bias (clamped to maxSamplerLodBias) -> 0 Validation Layer errors!
+        let sampler = Maxwell3dSamplerConfig {
+            address_u: Maxwell3dAddressMode::MirrorClampToEdge,
+            address_v: Maxwell3dAddressMode::MirrorClampToEdge,
+            address_w: Maxwell3dAddressMode::MirrorClampToEdge,
+            min_lod_bits: 0.0_f32.to_bits(),
+            max_lod_bits: 0.25_f32.to_bits(),
+            mip_lod_bias_bits: 999.0_f32.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        let upload = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            2,
+            2,
+            1,
+            id_swiz,
+            sampler,
+            reg_2x2,
+            &tex_2x2,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload)
+            .unwrap();
+        // Sample at (-0.75, 0.25): MirrorClampToEdge mirrors -0.75 -> +0.75 (texel x=1, y=0 = green!).
+        let texs_2d_lz = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (2u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (5u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_mc = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, (-0.75_f32).to_bits()),
+                enc_mov32i(5, 0.25_f32.to_bits()),
+                texs_2d_lz,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_mc, 0.0, 0),
+            [0, 255, 0, 255]
+        );
+
+        // [B7] Exercise compile/draw with vs_unnormalized_tex_mask != 0 (distinct pipeline key).
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc_vs_unnorm = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_mc,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState {
+                vs_unnormalized_tex_mask: 1,
+                ..RasterizerState::default()
+            },
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        session.draw_arrays(&desc_vs_unnorm, 3, 0).unwrap();
+        let px_vs = session.readback_rgba().unwrap();
+        assert_eq!([px_vs[0], px_vs[1], px_vs[2], px_vs[3]], [0, 255, 0, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

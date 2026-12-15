@@ -843,14 +843,14 @@ fn build_sampler_from_tsc(tsc: &TscDescriptor) -> Result<Maxwell3dSamplerConfig,
         || matches!(address_v, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_w, Maxwell3dAddressMode::ClampToBorder);
     let border_color = map_tsc_border_color(tsc.border_color_bits, uses_border)?;
-    let min_lod = f32::from(tsc.min_lod_clamp_q4_8) / 256.0;
-    let raw_max_lod = f32::from(tsc.max_lod_clamp_q4_8) / 256.0;
-    let max_lod = if tsc.mipmap_filter == TextureMipmapFilter::None {
-        0.0
-    } else if raw_max_lod == 0.0 && tsc.min_lod_clamp_q4_8 == 0 {
-        1000.0
+    let (min_lod, max_lod) = if tsc.mipmap_filter == TextureMipmapFilter::None {
+        // Vulkan requires maxLod >= minLod; Tegra disables mipmapping by clamping
+        // to [0.0, 0.25] regardless of min_lod_clamp (matches Vibeden vk_texture_cache.cpp).
+        (0.0f32, 0.25f32)
     } else {
-        raw_max_lod.max(min_lod)
+        let min = f32::from(tsc.min_lod_clamp_q4_8) / 256.0;
+        let max = (f32::from(tsc.max_lod_clamp_q4_8) / 256.0).max(min);
+        (min, max)
     };
     let mip_lod_bias = f32::from(tsc.mip_lod_bias_q5_8) / 256.0;
     let compare_op = tsc
@@ -908,28 +908,125 @@ const fn ceil_div_u32(n: u32, d: u32) -> u32 {
     }
 }
 
-const fn shrink_block_height_log2(mut bh: u8, blocks_y: u32) -> u8 {
-    let mut step = 0u8;
-    while step < 8 {
-        if bh == 0 || (1u32 << (bh.saturating_add(3))) <= blocks_y {
+/// Matches Tegra X1 `AdjustTileSize` (`Vibeden util.cpp:80-94`): shrinks `shift` while
+/// `unit_factor << (shift - 1) >= dimension` (`unit_factor = 8` for GOB height, `1` for depth).
+fn adjust_tile_size(shift: u8, unit_factor: u32, dimension: u32) -> u8 {
+    let mut s = shift.min(5);
+    for _ in 0..5 {
+        if s == 0 || (unit_factor << s.saturating_sub(1)) < dimension {
             break;
         }
-        bh = bh.saturating_sub(1);
-        step = step.saturating_add(1);
+        s = s.saturating_sub(1);
     }
-    bh
+    s
 }
 
-const fn shrink_block_depth_log2(mut bd: u8, depth: u32) -> u8 {
-    let mut step = 0u8;
-    while step < 8 {
-        if bd == 0 || (1u32 << bd) <= depth {
-            break;
-        }
-        bd = bd.saturating_sub(1);
-        step = step.saturating_add(1);
+/// Matches Tegra X1 `AlignLayerSize` (`Vibeden util.cpp:306-318`).
+fn align_layer_size(
+    size_bytes: u64,
+    base_blocks_y: u32,
+    base_depth: u32,
+    base_height_log2: u8,
+    base_depth_log2: u8,
+) -> Result<u64, GpuExecError> {
+    let bh = adjust_tile_size(base_height_log2, 8, base_blocks_y);
+    let bd = adjust_tile_size(base_depth_log2, 1, base_depth);
+    let block_shift = 9u32
+        .saturating_add(u32::from(bh))
+        .saturating_add(u32::from(bd));
+    let align = 1u64 << block_shift;
+    let rem = size_bytes.checked_rem(align).unwrap_or(0);
+    if rem == 0 {
+        Ok(size_bytes)
+    } else {
+        size_bytes
+            .checked_add(align.saturating_sub(rem))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))
     }
-    bd
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockLinearMipLayout {
+    offset: u64,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_bytes: u32,
+    blocks_y: u32,
+    height_log2: u8,
+    depth_log2: u8,
+    footprint: u64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes pure Tegra X1 block-linear mipmap chain offsets and aligned layer stride"
+)]
+fn compute_block_linear_mip_layout(
+    width: u32,
+    height: u32,
+    depth: u32,
+    block_w: u32,
+    block_h: u32,
+    bytes_per_block: u32,
+    base_height_log2: u8,
+    base_depth_log2: u8,
+    is_1d: bool,
+    is_3d: bool,
+    total_mips: u32,
+) -> Result<(Vec<BlockLinearMipLayout>, u64), GpuExecError> {
+    let mut mips = Vec::with_capacity(usize::try_from(total_mips).unwrap_or(16));
+    let mut layer_stride: u64 = 0;
+    for m in 0..total_mips {
+        let mw = (width >> m).max(1);
+        let mh = if is_1d { 1 } else { (height >> m).max(1) };
+        let md = if is_3d { (depth >> m).max(1) } else { 1 };
+        let bx = ceil_div_u32(mw, block_w);
+        let by = ceil_div_u32(mh, block_h);
+        let row_bytes = bx
+            .checked_mul(bytes_per_block)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        // Single-mip surfaces preserve the descriptor's block_height/block_depth unshrunk
+        // (matches Vibeden util.cpp:176-182).
+        let (mip_height_log2, mip_depth_log2) = if total_mips == 1 {
+            (base_height_log2, if is_3d { base_depth_log2 } else { 0 })
+        } else {
+            (
+                adjust_tile_size(base_height_log2, 8, by),
+                if is_3d {
+                    adjust_tile_size(base_depth_log2, 1, md)
+                } else {
+                    0
+                },
+            )
+        };
+        let foot =
+            block_linear_footprint_bytes(row_bytes, by, md, mip_height_log2, mip_depth_log2)?.get();
+        mips.push(BlockLinearMipLayout {
+            offset: layer_stride,
+            width: mw,
+            height: mh,
+            depth: md,
+            row_bytes,
+            blocks_y: by,
+            height_log2: mip_height_log2,
+            depth_log2: mip_depth_log2,
+            footprint: foot,
+        });
+        layer_stride = layer_stride
+            .checked_add(foot)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    }
+    let base_by = mips.first().map_or(1, |m| m.blocks_y);
+    let base_d = if is_3d { depth.max(1) } else { 1 };
+    let aligned_stride = align_layer_size(
+        layer_stride,
+        base_by,
+        base_d,
+        base_height_log2,
+        if is_3d { base_depth_log2 } else { 0 },
+    )?;
+    Ok((mips, aligned_stride))
 }
 
 fn read_descriptor_words(
@@ -1038,77 +1135,54 @@ fn read_tic_block_linear_chain(
     block_w: u32,
     block_h: u32,
     bytes_per_block: u32,
+    is_1d: bool,
     is_3d: bool,
     array_layers: u32,
     min_mip: u32,
     max_mip: u32,
+    total_mips: u32,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
-    let total_mips = u32::from(tic.max_mip_level).max(max_mip).saturating_add(1);
-    let base_height_log2 = tic.block_size_log2[1];
-    let base_depth_log2 = tic.block_size_log2[2];
-    let mut mip_offsets = Vec::with_capacity(usize::try_from(total_mips).unwrap_or(16));
-    let mut layer_stride: u64 = 0;
-    for m in 0..total_mips {
-        let mw = (tic.width >> m).max(1);
-        let mh = (tic.height >> m).max(1);
-        let md = if is_3d { (tic.depth >> m).max(1) } else { 1 };
-        let bx = ceil_div_u32(mw, block_w);
-        let by = ceil_div_u32(mh, block_h);
-        let row_bytes = bx
-            .checked_mul(bytes_per_block)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        let mip_height_log2 = shrink_block_height_log2(base_height_log2, by);
-        let mip_depth_log2 = if is_3d {
-            shrink_block_depth_log2(base_depth_log2, md)
-        } else {
-            0
-        };
-        let foot =
-            block_linear_footprint_bytes(row_bytes, by, md, mip_height_log2, mip_depth_log2)?.get();
-        mip_offsets.push((
-            layer_stride,
-            mw,
-            mh,
-            md,
-            row_bytes,
-            by,
-            mip_height_log2,
-            mip_depth_log2,
-            foot,
-        ));
-        layer_stride = layer_stride
-            .checked_add(foot)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-    }
-    // Align per-layer stride to base GOB block size when multi-layered.
-    if array_layers > 1 || tic.base_layer > 0 {
-        let gob_block = 512u64 << u32::from(base_height_log2);
-        if let Some(rem) = layer_stride.checked_rem(gob_block)
-            && rem != 0
-        {
-            layer_stride = layer_stride
-                .checked_add(gob_block.saturating_sub(rem))
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        }
-    }
+    let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
+        tic.width,
+        tic.height,
+        tic.depth,
+        block_w,
+        block_h,
+        bytes_per_block,
+        tic.block_size_log2[1],
+        tic.block_size_log2[2],
+        is_1d,
+        is_3d,
+        total_mips,
+    )?;
 
+    let offset_align = usize::try_from(bytes_per_block.max(4))
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     let mut out_bytes = Vec::new();
     let mut regions = Vec::new();
     for m in min_mip..=max_mip {
         let m_idx = usize::try_from(m).unwrap_or(0);
-        let &(mip_off, mw, mh, md, row_bytes, by, mip_height_log2, mip_depth_log2, foot) =
-            mip_offsets
-                .get(m_idx)
+        let mip = *mip_offsets
+            .get(m_idx)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let rem = out_bytes.len().checked_rem(offset_align).unwrap_or(0);
+        if rem != 0 {
+            let padded_len = out_bytes
+                .len()
+                .checked_add(offset_align.saturating_sub(rem))
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            check_surface_limit(padded_len)?;
+            out_bytes.resize(padded_len, 0);
+        }
         let buf_offset = u64::try_from(out_bytes.len())
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        let slice_bytes_u64 = u64::from(row_bytes)
-            .checked_mul(u64::from(by))
+        let slice_bytes_u64 = u64::from(mip.row_bytes)
+            .checked_mul(u64::from(mip.blocks_y))
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
         let slice_usize = usize::try_from(slice_bytes_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-        let foot_usize = usize::try_from(foot)
+        let foot_usize = usize::try_from(mip.footprint)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
         check_surface_limit(foot_usize)?;
         let mut tiled = vec![0u8; foot_usize];
@@ -1117,28 +1191,28 @@ fn read_tic_block_linear_chain(
             let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
             let src_va = abs_layer
                 .checked_mul(layer_stride)
-                .and_then(|lo| lo.checked_add(mip_off))
+                .and_then(|lo| lo.checked_add(mip.offset))
                 .and_then(|o| tic.address.get().checked_add(o))
                 .ok_or(GpuExecError::UnmappedGpuVa {
                     gpu_va: tic.address,
-                    len: ByteLen::new(foot),
+                    len: ByteLen::new(mip.footprint),
                 })?;
             bus.read_gpu(GpuVAddr::new(src_va), &mut tiled)?;
-            for z in 0..md {
+            for z in 0..mip.depth {
                 let rect = BlockLinearSubrect {
                     surface: BlockLinearSurfaceDesc {
-                        width_bytes: row_bytes,
-                        height: by,
-                        depth: md,
-                        block_height_log2: mip_height_log2,
-                        block_depth_log2: mip_depth_log2,
+                        width_bytes: mip.row_bytes,
+                        height: mip.blocks_y,
+                        depth: mip.depth,
+                        block_height_log2: mip.height_log2,
+                        block_depth_log2: mip.depth_log2,
                     },
                     origin_x_bytes: 0,
                     origin_y: 0,
                     origin_z: z,
-                    extent_x_bytes: row_bytes,
-                    num_lines: by,
-                    pitch_linear: row_bytes,
+                    extent_x_bytes: mip.row_bytes,
+                    num_lines: mip.blocks_y,
+                    pitch_linear: mip.row_bytes,
                     reverse_linear_rows: false,
                 };
                 unswizzle_subrect(&mut linear_slice, &tiled, rect)?;
@@ -1148,9 +1222,9 @@ fn read_tic_block_linear_chain(
         }
         regions.push(Maxwell3dMipCopyRegion {
             mip_level: m.saturating_sub(min_mip),
-            width: mw,
-            height: mh,
-            depth: md,
+            width: mip.width,
+            height: mip.height,
+            depth: mip.depth,
             buffer_offset: buf_offset,
             buffer_row_length: 0,
             buffer_image_height: 0,
@@ -1202,16 +1276,26 @@ fn read_tic_texture_data(
         TexTarget::ColorCube => (1, 6),
         TexTarget::ColorArrayCube => (1, tic.depth.max(1).saturating_mul(6)),
     };
+    let is_1d = matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D);
     let is_3d = target == TexTarget::Color3D;
-    let min_mip = u32::from(tic.res_min_mip_level);
-    let max_mip = if tic.res_max_mip_level >= tic.res_min_mip_level {
-        u32::from(tic.res_max_mip_level)
+    let (min_mip, max_mip, total_mips) = if tic.texture_type == TextureType::Texture2DNoMipmap {
+        (0u32, 0u32, 1u32)
     } else {
-        u32::from(tic.max_mip_level).max(min_mip)
+        if tic.res_min_mip_level > tic.max_mip_level {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tic_mip_range"));
+        }
+        let min_m = u32::from(tic.res_min_mip_level);
+        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
+            u32::from(tic.res_max_mip_level.min(tic.max_mip_level))
+        } else {
+            u32::from(tic.max_mip_level)
+        };
+        let total = u32::from(tic.max_mip_level).saturating_add(1);
+        (min_m, max_m, total)
     };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
     let view_w = (tic.width >> min_mip).max(1);
-    let view_h = if matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D) {
+    let view_h = if is_1d {
         1
     } else {
         (tic.height >> min_mip).max(1)
@@ -1247,10 +1331,12 @@ fn read_tic_texture_data(
             u32::from(fmt_info.block_w),
             u32::from(fmt_info.block_h),
             fmt_info.bytes_per_block,
+            is_1d,
             is_3d,
             array_layers,
             min_mip,
             max_mip,
+            total_mips,
             bus,
         )?,
         _ => {
@@ -1344,6 +1430,11 @@ pub fn fetch_maxwell_textures_2d(
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
 
         let decoded = read_tic_texture_data(&tic, bus)?;
+        if decoded.target != tex.target {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_tic_target_mismatch",
+            ));
+        }
         let sampler = build_sampler_from_tsc(&tsc)?;
         out.push(DecodedTexture2d {
             stage,
@@ -5254,7 +5345,7 @@ mod tests {
                 address_u: Maxwell3dAddressMode::Repeat,
                 address_v: Maxwell3dAddressMode::MirroredRepeat,
                 address_w: Maxwell3dAddressMode::ClampToEdge,
-                max_lod_bits: 0.0_f32.to_bits(),
+                max_lod_bits: 0.25_f32.to_bits(),
                 ..Maxwell3dSamplerConfig::default()
             }
         );
@@ -5268,7 +5359,7 @@ mod tests {
                 address_u: Maxwell3dAddressMode::ClampToEdge,
                 address_v: Maxwell3dAddressMode::Repeat,
                 address_w: Maxwell3dAddressMode::ClampToEdge,
-                max_lod_bits: 0.0_f32.to_bits(),
+                max_lod_bits: 0.25_f32.to_bits(),
                 ..Maxwell3dSamplerConfig::default()
             }
         );
@@ -7947,7 +8038,7 @@ mod tests {
         assert!(!unnorm_dec[0].normalized_coords);
 
         let mut mip_pitch = base_tic;
-        mip_pitch[7] |= 1 << 4; // res_max_mip_level = 1 on Pitch layout
+        (mip_pitch[3], mip_pitch[7]) = (mip_pitch[3] | (1 << 28), mip_pitch[7] | (1 << 4));
         bus.write_words(header_va, &mip_pitch);
         assert_eq!(
             fetch_maxwell_textures_2d(
@@ -15984,16 +16075,23 @@ mod tests {
             crate::maxwell_3d_state::Maxwell3dBorderColor::FloatOpaqueWhite
         );
 
-        // mipmap=Nearest(2) with raw min_lod=0, max_lod=0 -> VK_LOD_CLAMP_NONE (1000.0).
+        // [D1] mipmap=Nearest(2) with raw min_lod=0, max_lod=0 preserves [0.0, 0.0] (no 1000.0 override).
         w[1] = 1 | (1 << 4) | (2 << 6);
         w[2] = 0;
-        let cfg_unclamped =
-            super::build_sampler_from_tsc(&TscDescriptor::decode(w).unwrap()).unwrap();
+        let cfg_zero = super::build_sampler_from_tsc(&TscDescriptor::decode(w).unwrap()).unwrap();
         assert_eq!(
-            cfg_unclamped.mipmap_mode,
+            cfg_zero.mipmap_mode,
             crate::maxwell_3d_state::Maxwell3dMipmapMode::Nearest
         );
-        assert_eq!(cfg_unclamped.max_lod_bits, 1000.0_f32.to_bits());
+        assert_eq!(cfg_zero.min_lod_bits, 0.0_f32.to_bits());
+        assert_eq!(cfg_zero.max_lod_bits, 0.0_f32.to_bits());
+
+        // [B4] mipmap=None(1) with min_lod_clamp > 0 clamps to [0.0, 0.25] (maxLod >= minLod).
+        w[1] = 1 | (1 << 4) | (1 << 6);
+        w[2] = 512; // min_lod = 2.0, max_lod = 0.0
+        let cfg_nomip = super::build_sampler_from_tsc(&TscDescriptor::decode(w).unwrap()).unwrap();
+        assert_eq!(cfg_nomip.min_lod_bits, 0.0_f32.to_bits());
+        assert_eq!(cfg_nomip.max_lod_bits, 0.25_f32.to_bits());
 
         // Custom non-standard border color fails closed when address mode uses ClampToBorder.
         w[4] = 0.5_f32.to_bits();
@@ -16067,17 +16165,205 @@ mod tests {
     }
 
     #[test]
+    fn w22c_b3_b5_b6_b7_d4_block_linear_mip_layout_and_guards() {
+        // [B5] AdjustTileSize exact thresholds (non-POT blocks_y = 9, depth = 3, edge cases).
+        assert_eq!(super::adjust_tile_size(0, 8, 16), 0);
+        assert_eq!(super::adjust_tile_size(4, 8, 1), 0);
+        assert_eq!(super::adjust_tile_size(2, 8, 8), 0);
+        assert_eq!(super::adjust_tile_size(2, 8, 9), 1);
+        assert_eq!(super::adjust_tile_size(2, 8, 16), 1);
+        assert_eq!(super::adjust_tile_size(2, 8, 17), 2);
+        assert_eq!(super::adjust_tile_size(2, 1, 1), 0);
+        assert_eq!(super::adjust_tile_size(2, 1, 2), 1);
+        assert_eq!(super::adjust_tile_size(2, 1, 3), 2);
+        assert_eq!(super::adjust_tile_size(6, 8, 1024), 5);
+
+        // [B5] Tegra X1 block-linear mipmap chain reference vectors (Vibeden util.cpp):
+        // 1) 1024x1024 A8B8G8R8 bh=2 10 mips == 0x556000
+        let (full_1k_mips, full_1k_stride) =
+            super::compute_block_linear_mip_layout(1024, 1024, 1, 1, 1, 4, 2, 0, false, false, 10)
+                .unwrap();
+        assert_eq!(full_1k_mips.len(), 10);
+        assert_eq!(full_1k_stride, 0x0055_6000);
+        // 2) 128x128 BC3 bh=2 8 mips == 0x6000
+        let (bc3_mips, bc3_stride) =
+            super::compute_block_linear_mip_layout(128, 128, 1, 4, 4, 16, 2, 0, false, false, 8)
+                .unwrap();
+        assert_eq!(bc3_mips.len(), 8);
+        assert_eq!(bc3_stride, 0x6000);
+        // 3) Small array 4x4 A8B8G8R8 bh=2 3 mips == 1536 (NOT 2048!)
+        let (_, small_arr_stride) =
+            super::compute_block_linear_mip_layout(4, 4, 1, 1, 1, 4, 2, 0, false, false, 3)
+                .unwrap();
+        assert_eq!(small_arr_stride, 1536);
+        // 4) Single-mip (total_mips == 1) preserves bh=2 unshrunk even for 4x4.
+        let (single_mips, single_stride) =
+            super::compute_block_linear_mip_layout(4, 4, 1, 1, 1, 4, 2, 0, false, false, 1)
+                .unwrap();
+        assert_eq!(single_mips[0].height_log2, 2);
+        assert_eq!(single_stride, 2048);
+        // 5) 1D with tic.height > 1 forces mh = 1 on every mip.
+        let (one_d_mips, _) =
+            super::compute_block_linear_mip_layout(16, 64, 1, 1, 1, 4, 1, 0, true, false, 3)
+                .unwrap();
+        assert!(one_d_mips.iter().all(|m| m.height == 1 && m.blocks_y == 1));
+        // 6) 3D with depth = 3 keeps bd = 2 on mip 0.
+        let (vol_3d_mips, _) =
+            super::compute_block_linear_mip_layout(8, 8, 3, 1, 1, 4, 0, 2, false, true, 2).unwrap();
+        assert_eq!(vol_3d_mips[0].depth_log2, 2);
+        assert_eq!(vol_3d_mips[1].depth_log2, 0);
+
+        let mut bus = SparseBus::default();
+        let tex_va = 0x5_0000u64;
+        bus.map_zero(tex_va, 0x4000);
+
+        // [B7] Pitch texture with mip_levels > 1, array_layers > 1, or is_3d fails closed.
+        let mut pitch_mip = make_tic_a8b8g8r8(tex_va, 4, 4, false, 32, 1);
+        pitch_mip[3] |= 1 << 28;
+        pitch_mip[7] = 1 << 4;
+        assert_eq!(
+            super::read_tic_texture_data(
+                &viberden_hw_spec::maxwell::TicDescriptor::decode(pitch_mip).unwrap(),
+                &mut bus,
+            )
+            .err(),
+            Some(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_layout"
+            })
+        );
+        let mut pitch_arr = make_tic_a8b8g8r8(tex_va, 4, 4, false, 32, 5);
+        pitch_arr[5] = (4 - 1) | ((2 - 1) << 16) | (1 << 31);
+        assert_eq!(
+            super::read_tic_texture_data(
+                &viberden_hw_spec::maxwell::TicDescriptor::decode(pitch_arr).unwrap(),
+                &mut bus,
+            )
+            .err(),
+            Some(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_layout"
+            })
+        );
+        let mut pitch_3d = make_tic_a8b8g8r8(tex_va, 4, 4, false, 32, 2);
+        pitch_3d[5] = (4 - 1) | ((2 - 1) << 16) | (1 << 31);
+        assert_eq!(
+            super::read_tic_texture_data(
+                &viberden_hw_spec::maxwell::TicDescriptor::decode(pitch_3d).unwrap(),
+                &mut bus,
+            )
+            .err(),
+            Some(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_layout"
+            })
+        );
+
+        // [B3] Odd-dim D16_UNORM (3x3, 2 mips) aligns mip1 buffer_offset to 4 (20, not 18).
+        let mut d16_w = [0u32; 8];
+        d16_w[0] = 0x3A | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16);
+        d16_w[1] = u32::try_from(tex_va).unwrap();
+        d16_w[2] = 3 << 21;
+        d16_w[3] = 1 << 28;
+        d16_w[4] = (3 - 1) | (1 << 23);
+        d16_w[5] = (3 - 1) | (1 << 31);
+        d16_w[7] = 1 << 4;
+        let d16_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(d16_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(d16_dec.vk_format, vk::Format::D16_UNORM);
+        assert_eq!(d16_dec.mip_regions[0].buffer_offset, 0);
+        assert_eq!(d16_dec.mip_regions[1].buffer_offset, 20);
+
+        // [D4] res_min_mip_level == res_max_mip_level < max_mip_level selects single mip level 1.
+        let mut sub_mip = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 1);
+        sub_mip[3] |= 2 << 28; // max_mip_level = 2
+        sub_mip[7] = 1 | (1 << 4); // res_min_mip_level = 1, res_max_mip_level = 1
+        let sub_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(sub_mip).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(sub_dec.mip_levels, 1);
+        assert_eq!((sub_dec.width, sub_dec.height), (2, 2));
+        // [D4] res_min_mip_level > max_mip_level fails closed; Texture2DNoMipmap forces mip_levels = 1.
+        let mut bad_mip = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 1);
+        bad_mip[7] = 2;
+        assert_eq!(
+            super::read_tic_texture_data(
+                &viberden_hw_spec::maxwell::TicDescriptor::decode(bad_mip).unwrap(),
+                &mut bus,
+            )
+            .err(),
+            Some(GpuExecError::InvalidSurface("maxwell3d_tic_mip_range"))
+        );
+        let mut nomip_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 7);
+        nomip_w[3] |= 2 << 28;
+        nomip_w[7] = 2 << 4;
+        let nomip_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(nomip_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(nomip_dec.mip_levels, 1);
+    }
+
+    #[test]
+    fn w22c_b6_tic_target_mismatch_fails_closed() {
+        let mut bus = SparseBus::default();
+        let tex_va = 0x5_0000u64;
+        bus.map_zero(tex_va, 0x4000);
+        // [B6] fetch_maxwell_textures_2d fails closed when TIC target != shader expected target.
+        let hdr_pool_va = 0x6_0000u64;
+        let smp_pool_va = 0x6_1000u64;
+        let cb_va = 0x6_2000u64;
+        bus.map_zero(hdr_pool_va, 64);
+        bus.map_zero(smp_pool_va, 64);
+        bus.map_zero(cb_va, 64);
+        let cube_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 3);
+        let cube_bytes: Vec<u8> = cube_w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.write_bytes(hdr_pool_va, &cube_bytes);
+        let mut tsc_ok = [0u32; 8];
+        tsc_ok[1] = 1 | (1 << 4) | (1 << 6);
+        let tsc_bytes: Vec<u8> = tsc_ok.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.write_bytes(smp_pool_va, &tsc_bytes);
+        let mismatch_err = super::fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &[viberden_shader::Texture2dBinding {
+                binding: viberden_shader::texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+            }],
+            &[Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb_va),
+                size: 64,
+            })],
+            0,
+            true,
+            Maxwell3dDescriptorPool {
+                address: GpuVAddr::new(hdr_pool_va),
+                limit: 1,
+            },
+            Maxwell3dDescriptorPool {
+                address: GpuVAddr::new(smp_pool_va),
+                limit: 1,
+            },
+            &mut bus,
+        )
+        .unwrap_err();
+        assert_eq!(
+            mismatch_err,
+            GpuExecError::InvalidSurface("maxwell3d_tic_target_mismatch")
+        );
+    }
+
+    #[test]
     fn w22c_tic_mipmaps_bc1_array_cube_3d_swizzle_and_unnorm_mask() {
         assert_eq!(super::ceil_div_u32(0, 4), 0);
         assert_eq!(super::ceil_div_u32(1, 4), 1);
         assert_eq!(super::ceil_div_u32(4, 4), 1);
         assert_eq!(super::ceil_div_u32(5, 4), 2);
         assert_eq!(super::ceil_div_u32(7, 1), 7);
-        assert_eq!(super::shrink_block_height_log2(4, 1), 0);
-        assert_eq!(super::shrink_block_height_log2(4, 16), 1);
-        assert_eq!(super::shrink_block_depth_log2(3, 1), 0);
-        assert_eq!(super::shrink_block_depth_log2(3, 4), 2);
-        assert_eq!(super::shrink_block_depth_log2(0, 4), 0);
 
         // Block-linear BC1 (DXT1, fmt=0x24) 8x8 with 2 mip levels (8x8 = 2x2 blocks, 4x4 = 1x1 block)
         // + swizzle [G, B, A, One] + normalized_coords = false.
@@ -16177,21 +16463,6 @@ mod tests {
         .unwrap();
         assert_eq!(bl1_dec.array_layers, 1);
         assert_eq!(bl1_dec.pixels[0], 0xBB);
-
-        // Pitch texture with mip_levels > 1 fails closed with maxwell3d_tic_layout.
-        let mut pitch_mip = make_tic_a8b8g8r8(tex_va, 4, 4, false, 32, 1);
-        pitch_mip[3] |= 1 << 28; // max_mip_level = 1
-        pitch_mip[7] = 1 << 4; // res_max_mip_level = 1
-        assert_eq!(
-            super::read_tic_texture_data(
-                &viberden_hw_spec::maxwell::TicDescriptor::decode(pitch_mip).unwrap(),
-                &mut bus,
-            )
-            .err(),
-            Some(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_tic_layout"
-            })
-        );
 
         // compute_unnormalized_tex_masks tracks VS/FS bits and ignores normalized / slot >= 128.
         let make_tex = |stage, slot, normalized_coords| super::DecodedTexture2d {

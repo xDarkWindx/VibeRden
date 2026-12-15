@@ -1606,3 +1606,162 @@ fn a32_thumb32_mutation_hardening_barriers_udfw_bl_blx_movw_ex_cp15() {
     assert_eq!(core.context().unwrap().r[7], 1);
     assert_eq!(env.write_ex_calls, 1);
 }
+
+#[test]
+fn cpsr_e_big_endian_fails_closed_before_side_effects() {
+    let mut env = TestA32Env::new(16);
+    // ARM: STR r3, [r0] (0xE580_3000) and LDR r2, [r0] (0xE590_2000).
+    let arm_str = 0xE580_3000_u32;
+    env.arm(0, &[arm_str, 0xE590_2000]);
+    // Thumb-16 at +0x10: STR r1, [r0] (0x6001); Thumb-2 at +0x14 preceded by sentinel 0x1234.
+    env.thumb(0x10, &[0x6001, 0x1234, 0xF3BF, 0x8F4F]);
+    let sentinel = [0x01_u8, 0x02, 0x03, 0x04];
+    env.data[0..4].copy_from_slice(&sentinel);
+
+    let mut core = InterpA32::<TestA32Env>::new();
+    let mut ctx = CpuContextA32::default();
+    ctx.r[0] = DATA_BASE;
+    ctx.r[1] = 0xDEAD_BEEF;
+    ctx.r[2] = 0xAAAA_5555;
+    ctx.r[3] = 0xCAFE_BABE;
+    ctx.cpsr = Cpsr::from_raw(0x0000_0210); // USR + E=1 (ARM)
+    ctx.set_pc(CODE_BASE);
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.context().unwrap().cpsr.raw(), 0x0000_0210);
+
+    // ARM E=1 must fail closed without mutating RAM, registers, CPSR, or PC.
+    let halt = core.step(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: arm_str,
+        }
+    );
+    assert_eq!(&env.data[0..4], &sentinel);
+    assert_eq!(core.context().unwrap(), ctx);
+
+    // Thumb-16 E=1 must fail closed with 16-bit opcode and zero side effects.
+    ctx.cpsr = Cpsr::from_raw(0x0000_0230); // USR + T=1 + E=1
+    ctx.set_pc(CODE_BASE + 0x10);
+    core.set_context(&ctx).unwrap();
+    let halt = core.step(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE + 0x10)),
+            opcode: 0x6001,
+        }
+    );
+    assert_eq!(&env.data[0..4], &sentinel);
+    assert_eq!(core.context().unwrap(), ctx);
+
+    // Thumb-2 E=1 must report the combined 32-bit opcode (hw1 << 16 | hw2).
+    ctx.set_pc(CODE_BASE + 0x14);
+    core.set_context(&ctx).unwrap();
+    let halt = core.step(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE + 0x14)),
+            opcode: 0xF3BF_8F4F,
+        }
+    );
+    assert_eq!(core.context().unwrap(), ctx);
+
+    // Unmapped code fetch with E=1 propagates MemoryFault instead of masking it.
+    ctx.cpsr = Cpsr::from_raw(0x0000_0210);
+    ctx.set_pc(0x0000_1000);
+    core.set_context(&ctx).unwrap();
+    let halt = core.step(&mut env);
+    assert!(matches!(
+        halt,
+        HaltReason::MemoryFault {
+            fault: CpuMemoryFault {
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn active_it_state_fails_closed_before_side_effects() {
+    let mut env = TestA32Env::new(16);
+    // Thumb-16 STR r1, [r0] (0x6001) at +0x00, sentinel 0x5678 at +0x02, Thumb-2 at +0x04.
+    env.thumb(0, &[0x6001, 0x5678, 0xF3BF, 0x8F4F]);
+    // Thumb-2 spanning end of code buffer (hw1 at 0xFFE mapped, hw2 at 0x1000 unmapped).
+    env.thumb(0x0FFE, &[0xF3BF]);
+    let sentinel = [0x11_u8, 0x22, 0x33, 0x44];
+    env.data[0..4].copy_from_slice(&sentinel);
+
+    let mut core = InterpA32::<TestA32Env>::new();
+    // Test Z=0 (0x0000_0830), Z=1 (0x4000_0830), and IT low-bit-only (0x0200_0030).
+    for cpsr_raw in [0x0000_0830_u32, 0x4000_0830_u32, 0x0200_0030_u32] {
+        let mut ctx = CpuContextA32::default();
+        ctx.r[0] = DATA_BASE;
+        ctx.r[1] = 0xDEAD_BEEF;
+        ctx.cpsr = Cpsr::from_raw(cpsr_raw);
+        ctx.set_pc(CODE_BASE);
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.context().unwrap().cpsr.raw(), cpsr_raw);
+
+        let halt = core.step(&mut env);
+        assert_eq!(
+            halt,
+            HaltReason::UnsupportedInstruction {
+                pc: GuestVAddr::new(u64::from(CODE_BASE)),
+                opcode: 0x6001,
+            }
+        );
+        assert_eq!(&env.data[0..4], &sentinel);
+        assert_eq!(core.context().unwrap(), ctx);
+    }
+
+    // ARM mode with non-zero ITSTATE (0x0000_0810) also fails closed without mutating state.
+    let mut ctx = CpuContextA32::default();
+    ctx.r[0] = DATA_BASE;
+    ctx.r[1] = 0xDEAD_BEEF;
+    ctx.cpsr = Cpsr::from_raw(0x0000_0810);
+    ctx.set_pc(CODE_BASE);
+    core.set_context(&ctx).unwrap();
+    let halt = core.step(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: 0x5678_6001,
+        }
+    );
+    assert_eq!(&env.data[0..4], &sentinel);
+    assert_eq!(core.context().unwrap(), ctx);
+
+    // Thumb-2 with active ITSTATE reports full 32-bit opcode; unmapped hw2 propagates MemoryFault.
+    ctx.cpsr = Cpsr::from_raw(0x0000_0830);
+    ctx.set_pc(CODE_BASE + 0x04);
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.step(&mut env),
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE + 0x04)),
+            opcode: 0xF3BF_8F4F,
+        }
+    );
+    assert_eq!(core.context().unwrap(), ctx);
+
+    ctx.set_pc(CODE_BASE + 0x0FFE);
+    core.set_context(&ctx).unwrap();
+    assert!(matches!(
+        core.step(&mut env),
+        HaltReason::MemoryFault {
+            fault: CpuMemoryFault {
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+                ..
+            },
+            ..
+        }
+    ));
+}

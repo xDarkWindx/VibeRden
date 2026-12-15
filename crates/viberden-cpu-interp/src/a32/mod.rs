@@ -116,9 +116,33 @@ impl<E: CpuEnv> InterpA32<E> {
         self.ctx.r[15] = if thumb { target & !1 } else { target & !3 };
     }
 
+    /// CPSR bits unsupported by `InterpA32`:
+    /// - bit 9 (`0x0000_0200`): `CPSR.E` (big-endian data access mode).
+    /// - bits `[26:25] | [15:10]` (`0x0600_FC00`): active Thumb `ITSTATE` block.
+    const UNSUPPORTED_CPSR_MASK: u32 = 0x0600_FE00;
+
+    fn fetch_unsupported_opcode(
+        env: &mut E,
+        pc: u32,
+        is_thumb: bool,
+    ) -> Result<u32, CpuMemoryFault> {
+        if is_thumb {
+            let hw1 = Self::read_code_u16(env, pc)?;
+            if thumb::is_thumb32(hw1) {
+                let hw2 = Self::read_code_u16(env, pc.wrapping_add(2))?;
+                Ok((u32::from(hw1) << 16).wrapping_add(u32::from(hw2)))
+            } else {
+                Ok(u32::from(hw1))
+            }
+        } else {
+            Self::read_code_u32(env, pc)
+        }
+    }
+
     pub(super) fn step_one(&mut self, env: &mut E) -> Option<HaltReason> {
         let pc = self.ctx.pc();
-        if self.ctx.cpsr.t() {
+        let is_thumb = self.ctx.cpsr.t();
+        if is_thumb {
             if (pc & 1) != 0 {
                 return Some(mem_fault(
                     pc,
@@ -130,19 +154,33 @@ impl<E: CpuEnv> InterpA32<E> {
                     },
                 ));
             }
+        } else if (pc & 3) != 0 {
+            return Some(mem_fault(
+                pc,
+                CpuMemoryFault {
+                    addr: GuestVAddr::new(u64::from(pc)),
+                    size: ByteLen::new(4),
+                    access: MemoryAccessKind::Execute,
+                    kind: MemoryFaultKind::Alignment,
+                },
+            ));
+        }
+
+        // Fail closed before mutating any state when CPSR.E (big-endian data, bit 9)
+        // or active Thumb ITSTATE (bits [26:25] | [15:10]) is set.
+        if (self.ctx.cpsr.raw() & Self::UNSUPPORTED_CPSR_MASK) != 0 {
+            return Some(match Self::fetch_unsupported_opcode(env, pc, is_thumb) {
+                Ok(opcode) => HaltReason::UnsupportedInstruction {
+                    pc: GuestVAddr::new(u64::from(pc)),
+                    opcode,
+                },
+                Err(fault) => mem_fault(pc, fault),
+            });
+        }
+
+        if is_thumb {
             thumb::exec_thumb(self, env, pc)
         } else {
-            if (pc & 3) != 0 {
-                return Some(mem_fault(
-                    pc,
-                    CpuMemoryFault {
-                        addr: GuestVAddr::new(u64::from(pc)),
-                        size: ByteLen::new(4),
-                        access: MemoryAccessKind::Execute,
-                        kind: MemoryFaultKind::Alignment,
-                    },
-                ));
-            }
             arm::exec_arm(self, env, pc)
         }
     }

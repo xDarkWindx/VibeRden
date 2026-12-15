@@ -15,7 +15,7 @@ fn thumb_unsupported(pc: u32, opcode: u32) -> HaltReason {
     }
 }
 
-const fn is_thumb32(hw1: u16) -> bool {
+pub(super) const fn is_thumb32(hw1: u16) -> bool {
     hw1 >= 0xE800
 }
 

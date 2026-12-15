@@ -1067,3 +1067,137 @@ fn a32_b5_and_d2_config_validation_and_4gib_cache_invalidation() {
     core.invalidate_cache_range(GuestVAddr::new(0xFFFF_FFF0), ByteLen::new(0x100))
         .expect("wrap-around clamp");
 }
+
+/// `#263 [B1]`: `CPSR.E` (big-endian data mode) — `E=0` matches in lockstep,
+/// `E=1` round-trips losslessly across FFI, `DynarmicA32` performs big-endian
+/// data load/store while fetching little-endian instructions, and `InterpA32`
+/// fails closed with `UnsupportedInstruction` before mutating RAM or registers.
+#[test]
+fn a32_cpsr_e_big_endian_dynarmic_and_interp_fail_closed() {
+    let mut env_template = FlatA32Env::new(64);
+    // ARM little-endian instructions:
+    // +0x00: LDR r2, [r0]       (0xE590_2000)
+    // +0x04: STR r3, [r0, #4]   (0xE580_3004)
+    // +0x08: SVC #0             (0xEF00_0000)
+    let ldr_r2 = 0xE590_2000_u32;
+    let str_r3 = 0xE580_3004_u32;
+    env_template.write_arm(0, &[ldr_r2, str_r3, 0xEF00_0000]);
+    env_template.data[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    env_template.data[4..8].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+
+    // 1) E=0 (CPSR = 0x10): lockstep LDR/STR matches little-endian (0x0403_0201).
+    let mut little_endian_ctx = CpuContextA32::default();
+    little_endian_ctx.r[0] = DATA_BASE;
+    little_endian_ctx.r[3] = 0x1122_3344;
+    little_endian_ctx.cpsr = Cpsr::from_raw(0x0000_0010);
+    little_endian_ctx.set_pc(CODE_BASE);
+    let (halt_le, ctx_le, env_le) = run_lockstep(&env_template, &little_endian_ctx, 8);
+    assert_eq!(halt_le, HaltReason::Svc { imm: 0 });
+    assert_eq!(ctx_le.r[2], 0x0403_0201);
+    assert_eq!(&env_le.data[4..8], &[0x44, 0x33, 0x22, 0x11]);
+
+    // 2) E=1 (CPSR = 0x210): lossless set_context/context round-trip, DynarmicA32
+    //    executes big-endian data accesses with little-endian instruction fetch,
+    //    and InterpA32 refuses fail-closed before mutating RAM/regs/PC.
+    let mut big_endian_ctx = little_endian_ctx;
+    big_endian_ctx.cpsr = Cpsr::from_raw(0x0000_0210);
+
+    let (_mon, mut jit) = make_dynarmic_a32(false);
+    let mut jit_env = env_template.clone();
+    jit.set_context(&big_endian_ctx)
+        .expect("jit set_context E=1");
+    assert_eq!(
+        jit.context().expect("jit get_context E=1").cpsr.raw(),
+        0x0000_0210
+    );
+    assert_eq!(jit.step(&mut jit_env), HaltReason::StepComplete);
+    assert_eq!(jit.context().expect("jit after LDR").r[2], 0x0102_0304);
+    assert_eq!(jit.step(&mut jit_env), HaltReason::StepComplete);
+    assert_eq!(&jit_env.data[4..8], &[0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(jit.step(&mut jit_env), HaltReason::Svc { imm: 0 });
+    assert_eq!(
+        jit.context().expect("jit final CPSR").cpsr.raw(),
+        0x0000_0210
+    );
+
+    let mut interp = InterpA32::<FlatA32Env>::new();
+    let mut interp_env = env_template;
+    interp
+        .set_context(&big_endian_ctx)
+        .expect("interp set_context E=1");
+    assert_eq!(
+        interp.context().expect("interp get_context E=1").cpsr.raw(),
+        0x0000_0210
+    );
+    let halt_interp = interp.step(&mut interp_env);
+    assert_eq!(
+        halt_interp,
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: ldr_r2,
+        }
+    );
+    assert_eq!(interp.context().expect("interp unchanged"), big_endian_ctx);
+    assert_eq!(&interp_env.data[0..4], &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(&interp_env.data[4..8], &[0xAA, 0xBB, 0xCC, 0xDD]);
+}
+
+/// `#263 [B2]`: Active Thumb `IT` block (`ITSTATE != 0`) — lossless FFI round-trip
+/// for `CPSR = 0x830` (`Z=0`) and `0x4000_0830` (`Z=1`), `DynarmicA32` skips `STR`
+/// when `Z=0` and executes `STR` when `Z=1` (clearing `IT`), while `InterpA32`
+/// refuses active `IT` fail-closed without mutating RAM, PC, or `ITSTATE`.
+#[test]
+fn a32_active_it_state_dynarmic_and_interp_fail_closed() {
+    let mut env_template = FlatA32Env::new(64);
+    // Thumb-16: STR r1, [r0] (0x6001) followed by SVC #0 (0xDF00).
+    let thumb_str = 0x6001_u16;
+    env_template.write_thumb(0, &[thumb_str, 0xDF00]);
+    let sentinel = [0xDE_u8, 0xAD, 0xBE, 0xEF];
+    env_template.data[0..4].copy_from_slice(&sentinel);
+
+    let (_mon, mut jit) = make_dynarmic_a32(false);
+    let mut interp = InterpA32::<FlatA32Env>::new();
+
+    for (cpsr_raw, expect_write) in [(0x0000_0830_u32, false), (0x4000_0830_u32, true)] {
+        let mut init = CpuContextA32::default();
+        init.r[0] = DATA_BASE;
+        init.r[1] = 0x1234_5678;
+        init.cpsr = Cpsr::from_raw(cpsr_raw);
+        init.set_pc(CODE_BASE);
+
+        // DynarmicA32: lossless round-trip + architected IT predication.
+        let mut jit_env = env_template.clone();
+        jit.set_context(&init).expect("jit set_context IT");
+        assert_eq!(
+            jit.context().expect("jit get_context IT").cpsr.raw(),
+            cpsr_raw
+        );
+        assert_eq!(jit.step(&mut jit_env), HaltReason::StepComplete);
+        let jit_after = jit.context().expect("jit after IT step");
+        assert_eq!(jit_after.pc(), CODE_BASE + 2);
+        assert_eq!(jit_after.cpsr.raw() & 0x0600_FC00, 0);
+        if expect_write {
+            assert_eq!(&jit_env.data[0..4], &0x1234_5678_u32.to_le_bytes());
+        } else {
+            assert_eq!(&jit_env.data[0..4], &sentinel);
+        }
+
+        // InterpA32: lossless round-trip + fail-closed refusal with zero side effects.
+        let mut interp_env = env_template.clone();
+        interp.set_context(&init).expect("interp set_context IT");
+        assert_eq!(
+            interp.context().expect("interp get_context IT").cpsr.raw(),
+            cpsr_raw
+        );
+        let halt = interp.step(&mut interp_env);
+        assert_eq!(
+            halt,
+            HaltReason::UnsupportedInstruction {
+                pc: GuestVAddr::new(u64::from(CODE_BASE)),
+                opcode: u32::from(thumb_str),
+            }
+        );
+        assert_eq!(interp.context().expect("interp unchanged"), init);
+        assert_eq!(&interp_env.data[0..4], &sentinel);
+    }
+}

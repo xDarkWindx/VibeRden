@@ -19,6 +19,7 @@ use viberden_session::{
 };
 
 use crate::VkBackendError as E;
+use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
@@ -141,6 +142,33 @@ pub fn background_clear_rgba_f32(rgba: [u8; 4]) -> [f32; 4] {
         f32::from(rgba[2]) / 255.0_f32,
         f32::from(rgba[3]) / 255.0_f32,
     ]
+}
+
+/// Checked RGBA8 tight-row byte size (`w * h * 4`), failing closed on overflow.
+pub(crate) fn checked_rgba8_byte_len(w: u32, h: u32, reason: &'static str) -> Res<(u64, usize)> {
+    let bytes_u64 = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| E::ReadbackError(String::from(reason)))?;
+    let bytes_usize =
+        usize::try_from(bytes_u64).map_err(|_| E::ReadbackError(String::from(reason)))?;
+    Ok((bytes_u64, bytes_usize))
+}
+
+/// Classifies `vkWaitForFences` into `(result, safe_to_destroy_in_flight_resources)`.
+///
+/// Teardown is permitted ONLY on `WaitOutcome::Completed` or `WaitOutcome::DeviceLost`; under
+/// `WaitOutcome::StillInFlight` (e.g. `VK_TIMEOUT`), resources referenced by the submitted command
+/// buffer must NOT be destroyed to avoid GPU use-after-free (`VUID-00922` / `VUID-00045`).
+pub(crate) fn resolve_wait_teardown(wait_raw: Result<(), vk::Result>) -> (Res<()>, bool) {
+    match classify_wait_result("vkWaitForFences", wait_raw) {
+        WaitOutcome::Completed => (Ok(()), true),
+        WaitOutcome::DeviceLost => (
+            Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST)),
+            true,
+        ),
+        WaitOutcome::StillInFlight(err) => (Err(err), false),
+    }
 }
 
 /// Validates present chain step count, `target_rect`, and source/destination extents.
@@ -353,27 +381,91 @@ pub struct PresentPassExecutor {
     scratches: [Option<ScratchImage>; 2],
 }
 
+struct ExecutorInitGuard<'a> {
+    dev: &'a ash::Device,
+    vert_module: Option<vk::ShaderModule>,
+    frag_modules: HashMap<PresentShaderKind, vk::ShaderModule>,
+    descriptor_set_layout: Option<vk::DescriptorSetLayout>,
+    pipeline_layout: Option<vk::PipelineLayout>,
+    linear_sampler: Option<vk::Sampler>,
+    nearest_sampler: Option<vk::Sampler>,
+    descriptor_pool: Option<vk::DescriptorPool>,
+}
+
+impl<'a> ExecutorInitGuard<'a> {
+    fn new(dev: &'a ash::Device) -> Self {
+        Self {
+            dev,
+            vert_module: None,
+            frag_modules: HashMap::with_capacity(PresentShaderKind::ALL.len()),
+            descriptor_set_layout: None,
+            pipeline_layout: None,
+            linear_sampler: None,
+            nearest_sampler: None,
+            descriptor_pool: None,
+        }
+    }
+
+    fn finish(mut self, descriptor_sets: Vec<vk::DescriptorSet>) -> Res<PresentPassExecutor> {
+        let missing = || E::RecorderStateViolation("executor_init_incomplete");
+        let exec = PresentPassExecutor {
+            vert_module: self.vert_module.take().ok_or_else(missing)?,
+            frag_modules: std::mem::take(&mut self.frag_modules),
+            descriptor_set_layout: self.descriptor_set_layout.take().ok_or_else(missing)?,
+            pipeline_layout: self.pipeline_layout.take().ok_or_else(missing)?,
+            linear_sampler: self.linear_sampler.take().ok_or_else(missing)?,
+            nearest_sampler: self.nearest_sampler.take().ok_or_else(missing)?,
+            descriptor_pool: self.descriptor_pool.take().ok_or_else(missing)?,
+            descriptor_sets,
+            pipelines: HashMap::new(),
+            scratches: [None, None],
+        };
+        Ok(exec)
+    }
+}
+
+impl Drop for ExecutorInitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.descriptor_pool.take() {
+            // SAFETY: Rollback of freshly created unused descriptor pool after init failure.
+            unsafe { self.dev.destroy_descriptor_pool(pool, None) };
+        }
+        if let Some(s) = self.nearest_sampler.take() {
+            // SAFETY: Rollback of freshly created unused sampler after init failure.
+            unsafe { self.dev.destroy_sampler(s, None) };
+        }
+        if let Some(s) = self.linear_sampler.take() {
+            // SAFETY: Rollback of freshly created unused sampler after init failure.
+            unsafe { self.dev.destroy_sampler(s, None) };
+        }
+        if let Some(pl) = self.pipeline_layout.take() {
+            // SAFETY: Rollback of freshly created unused pipeline layout after init failure.
+            unsafe { self.dev.destroy_pipeline_layout(pl, None) };
+        }
+        if let Some(dsl) = self.descriptor_set_layout.take() {
+            // SAFETY: Rollback of freshly created unused descriptor set layout after init failure.
+            unsafe { self.dev.destroy_descriptor_set_layout(dsl, None) };
+        }
+        for (_, m) in self.frag_modules.drain() {
+            // SAFETY: Rollback of freshly created unused fragment shader module after init failure.
+            unsafe { self.dev.destroy_shader_module(m, None) };
+        }
+        if let Some(vm) = self.vert_module.take() {
+            // SAFETY: Rollback of freshly created unused vertex shader module after init failure.
+            unsafe { self.dev.destroy_shader_module(vm, None) };
+        }
+    }
+}
+
 impl PresentPassExecutor {
     /// Creates a new [`PresentPassExecutor`] with shared descriptor layout, samplers, and shader modules.
     pub fn new(ctx: &VkHeadlessContext) -> Res<Self> {
         let (_, dev) = dev_handles(ctx)?;
-        let vert_module = create_shader_module(dev, PRESENT_FULLSCREEN_VERT_SPV)?;
-        let mut frag_modules = HashMap::with_capacity(PresentShaderKind::ALL.len());
+        let mut guard = ExecutorInitGuard::new(dev);
+        guard.vert_module = Some(create_shader_module(dev, PRESENT_FULLSCREEN_VERT_SPV)?);
         for &kind in PresentShaderKind::ALL {
-            match create_shader_module(dev, kind.fragment_spv()) {
-                Ok(m) => {
-                    frag_modules.insert(kind, m);
-                }
-                Err(e) => {
-                    for (_, m) in frag_modules {
-                        // SAFETY: Cleanup of freshly created shader module after failure.
-                        unsafe { dev.destroy_shader_module(m, None) };
-                    }
-                    // SAFETY: Cleanup of freshly created vertex shader module after failure.
-                    unsafe { dev.destroy_shader_module(vert_module, None) };
-                    return Err(e);
-                }
-            }
+            let m = create_shader_module(dev, kind.fragment_spv())?;
+            guard.frag_modules.insert(kind, m);
         }
 
         let binding = vk::DescriptorSetLayoutBinding::default()
@@ -384,22 +476,24 @@ impl PresentPassExecutor {
         let dsl_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(std::slice::from_ref(&binding));
         // SAFETY: `dev` is live and `dsl_info` describes Set 0 Binding 0 combined image sampler.
-        let descriptor_set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+        let dsl = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
             .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
+        guard.descriptor_set_layout = Some(dsl);
 
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(PUSH_CONSTANT_BYTES);
         let pl_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(std::slice::from_ref(&descriptor_set_layout))
+            .set_layouts(std::slice::from_ref(&dsl))
             .push_constant_ranges(std::slice::from_ref(&push_range));
-        // SAFETY: `dev` and `descriptor_set_layout` are live.
-        let pipeline_layout = unsafe { dev.create_pipeline_layout(&pl_info, None) }
+        // SAFETY: `dev` and `dsl` are live.
+        let pl = unsafe { dev.create_pipeline_layout(&pl_info, None) }
             .map_err(|e| vk_err("vkCreatePipelineLayout", e))?;
+        guard.pipeline_layout = Some(pl);
 
-        let linear_sampler = create_sampler(dev, vk::Filter::LINEAR)?;
-        let nearest_sampler = create_sampler(dev, vk::Filter::NEAREST)?;
+        guard.linear_sampler = Some(create_sampler(dev, vk::Filter::LINEAR)?);
+        guard.nearest_sampler = Some(create_sampler(dev, vk::Filter::NEAREST)?);
 
         let pool_size = vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -408,29 +502,19 @@ impl PresentPassExecutor {
             .max_sets(u32::try_from(MAX_CHAIN_STEPS).unwrap_or(3))
             .pool_sizes(std::slice::from_ref(&pool_size));
         // SAFETY: `dev` is live; creates pool for up to `MAX_CHAIN_STEPS` present sets.
-        let descriptor_pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
+        let pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
             .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
+        guard.descriptor_pool = Some(pool);
 
-        let layouts = [descriptor_set_layout; MAX_CHAIN_STEPS];
+        let layouts = [dsl; MAX_CHAIN_STEPS];
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(descriptor_pool)
+            .descriptor_pool(pool)
             .set_layouts(&layouts);
-        // SAFETY: `dev` and `descriptor_pool` are live with capacity `MAX_CHAIN_STEPS`.
+        // SAFETY: `dev` and `pool` are live with capacity `MAX_CHAIN_STEPS`.
         let descriptor_sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
             .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
 
-        Ok(Self {
-            vert_module,
-            frag_modules,
-            descriptor_set_layout,
-            pipeline_layout,
-            linear_sampler,
-            nearest_sampler,
-            descriptor_pool,
-            descriptor_sets,
-            pipelines: HashMap::new(),
-            scratches: [None, None],
-        })
+        guard.finish(descriptor_sets)
     }
 
     /// Number of currently cached `(PresentShaderKind, VkFormat)` graphics pipelines.
@@ -818,69 +902,97 @@ impl PresentPassExecutor {
             config,
         )
         .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
-        let src_bytes = usize::try_from(
-            u64::from(src_w)
-                .saturating_mul(u64::from(src_h))
-                .saturating_mul(4),
-        )
-        .map_err(|_| E::ReadbackError(String::from("src_size_overflow")))?;
+        let (src_bytes_u64, src_bytes) = checked_rgba8_byte_len(src_w, src_h, "src_size_overflow")?;
         if src_rgba.len() != src_bytes {
             return Err(E::ReadbackError(String::from("src_rgba_len_mismatch")));
         }
-        let dst_bytes_u64 = u64::from(dst_w)
-            .saturating_mul(u64::from(dst_h))
-            .saturating_mul(4);
-        let dst_bytes = usize::try_from(dst_bytes_u64)
-            .map_err(|_| E::ReadbackError(String::from("dst_size_overflow")))?;
+        let (dst_bytes_u64, dst_bytes) = checked_rgba8_byte_len(dst_w, dst_h, "dst_size_overflow")?;
 
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
-        let upload_buf = VkBufferEntry::create(
+        let mut upload_buf = Some(VkBufferEntry::create(
             ctx,
-            u64::try_from(src_bytes).unwrap_or(0),
+            src_bytes_u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             host_flags,
             false,
-        )?;
-        upload_buf.write_host(ctx, src_rgba)?;
-        let readback_buf = VkBufferEntry::create(
-            ctx,
-            dst_bytes_u64,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            host_flags,
-            false,
-        )?;
-        let src_img = ScratchImage::create(
-            ctx,
-            src_w,
-            src_h,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        let dst_img = ScratchImage::create(
-            ctx,
-            dst_w,
-            dst_h,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_SRC,
-        )?;
+        )?);
+        let mut readback_buf: Option<VkBufferEntry> = None;
+        let mut src_img: Option<ScratchImage> = None;
+        let mut dst_img: Option<ScratchImage> = None;
 
-        let run_res = self.submit_and_readback(
-            ctx,
-            &chain,
-            &upload_buf,
-            &src_img,
-            &dst_img,
-            &readback_buf,
-            dst_bytes,
-            config.background_rgba,
-        );
+        let mut setup_and_run = || -> (Res<Vec<u8>>, bool) {
+            let Some(ref up) = upload_buf else {
+                return (Err(E::RecorderStateViolation("upload_buf_missing")), true);
+            };
+            if let Err(e) = up.write_host(ctx, src_rgba) {
+                return (Err(e), true);
+            }
+            match VkBufferEntry::create(
+                ctx,
+                dst_bytes_u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                host_flags,
+                false,
+            ) {
+                Ok(b) => readback_buf = Some(b),
+                Err(e) => return (Err(e), true),
+            }
+            match ScratchImage::create(
+                ctx,
+                src_w,
+                src_h,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::TRANSFER_DST,
+            ) {
+                Ok(img) => src_img = Some(img),
+                Err(e) => return (Err(e), true),
+            }
+            match ScratchImage::create(
+                ctx,
+                dst_w,
+                dst_h,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::TRANSFER_SRC,
+            ) {
+                Ok(img) => dst_img = Some(img),
+                Err(e) => return (Err(e), true),
+            }
+            let (Some(rb), Some(si), Some(di)) = (&readback_buf, &src_img, &dst_img) else {
+                return (
+                    Err(E::RecorderStateViolation("transient_resource_missing")),
+                    true,
+                );
+            };
+            self.submit_and_readback(
+                ctx,
+                &chain,
+                up,
+                si,
+                di,
+                rb,
+                dst_bytes,
+                config.background_rgba,
+            )
+        };
 
-        let (_, dev) = dev_handles(ctx)?;
-        src_img.destroy(dev);
-        dst_img.destroy(dev);
-        upload_buf.destroy(ctx);
-        readback_buf.destroy(ctx);
+        let (run_res, safe_to_destroy) = setup_and_run();
+        if safe_to_destroy {
+            if let Ok((_, dev)) = dev_handles(ctx) {
+                if let Some(img) = src_img.take() {
+                    img.destroy(dev);
+                }
+                if let Some(img) = dst_img.take() {
+                    img.destroy(dev);
+                }
+            }
+            if let Some(buf) = upload_buf.take() {
+                buf.destroy(ctx);
+            }
+            if let Some(buf) = readback_buf.take() {
+                buf.destroy(ctx);
+            }
+        }
         run_res
     }
 
@@ -898,19 +1010,94 @@ impl PresentPassExecutor {
         readback_buf: &VkBufferEntry,
         dst_bytes: usize,
         background_rgba: [u8; 4],
-    ) -> Res<Vec<u8>> {
-        let (h, dev) = dev_handles(ctx)?;
+    ) -> (Res<Vec<u8>>, bool) {
+        let (h, dev) = match dev_handles(ctx) {
+            Ok(pair) => pair,
+            Err(e) => return (Err(e), true),
+        };
         let cmd_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(h.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         // SAFETY: `dev` and `h.command_pool` are live.
-        let cmds = unsafe { dev.allocate_command_buffers(&cmd_info) }
-            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
-        let cmd = cmds.first().copied().ok_or(E::VulkanApi {
-            op: "vkAllocateCommandBuffers",
-            code: vk::Result::ERROR_UNKNOWN.as_raw(),
-        })?;
+        let cmds = match unsafe { dev.allocate_command_buffers(&cmd_info) } {
+            Ok(c) => c,
+            Err(e) => return (Err(vk_err("vkAllocateCommandBuffers", e)), true),
+        };
+        let Some(&cmd) = cmds.first() else {
+            return (
+                Err(E::VulkanApi {
+                    op: "vkAllocateCommandBuffers",
+                    code: vk::Result::ERROR_UNKNOWN.as_raw(),
+                }),
+                true,
+            );
+        };
+        if let Err(e) = self.record_transfer_and_chain(
+            ctx,
+            dev,
+            cmd,
+            chain,
+            upload_buf,
+            src_img,
+            dst_img,
+            readback_buf,
+            background_rgba,
+        ) {
+            // SAFETY: Command buffer was never submitted; safe to free on recording error.
+            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+            return (Err(e), true);
+        }
+
+        // SAFETY: `dev` is live; creates unsignaled fence for bounded completion wait.
+        let fence = match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: Command buffer was never submitted; safe to free after fence creation failure.
+                unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+                return (Err(vk_err("vkCreateFence", e)), true);
+            }
+        };
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        // SAFETY: `h.queue` and `cmd` are live; `fence` is unsignaled and owned by this call.
+        if let Err(e) = unsafe { dev.queue_submit(h.queue, &[submit], fence) } {
+            // SAFETY: Submission failed; `fence` is idle.
+            unsafe { dev.destroy_fence(fence, None) };
+            // SAFETY: Submission failed; `cmds` are not in flight.
+            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+            return (Err(vk_err("vkQueueSubmit", e)), true);
+        }
+        // SAFETY: `fence` was submitted above and belongs to `dev`.
+        let wait_raw = unsafe { dev.wait_for_fences(&[fence], true, 5_000_000_000) };
+        let (wait_res, safe_to_destroy) = resolve_wait_teardown(wait_raw);
+        if safe_to_destroy {
+            // SAFETY: Wait returned `Completed` or `DeviceLost`; safe to destroy `fence`.
+            unsafe { dev.destroy_fence(fence, None) };
+            // SAFETY: Wait returned `Completed` or `DeviceLost`; safe to free `cmds`.
+            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
+        }
+        if let Err(e) = wait_res {
+            return (Err(e), safe_to_destroy);
+        }
+        (readback_buf.read_host(ctx, dst_bytes), true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records upload copy, present pass chain, and readback copy into a single command buffer"
+    )]
+    fn record_transfer_and_chain(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        dev: &ash::Device,
+        cmd: vk::CommandBuffer,
+        chain: &PresentPassChain,
+        upload_buf: &VkBufferEntry,
+        src_img: &ScratchImage,
+        dst_img: &ScratchImage,
+        readback_buf: &VkBufferEntry,
+        background_rgba: [u8; 4],
+    ) -> Res<()> {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `cmd` is freshly allocated on `dev`.
@@ -1011,32 +1198,7 @@ impl PresentPassExecutor {
             );
         }
         // SAFETY: `cmd` is recording on `dev`.
-        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
-
-        // SAFETY: `dev` is live; creates unsignaled fence for bounded completion wait.
-        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| vk_err("vkCreateFence", e))?;
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-        // SAFETY: `h.queue` and `cmd` are live; `fence` is unsignaled and owned by this call.
-        let sub_res = unsafe { dev.queue_submit(h.queue, &[submit], fence) }
-            .map_err(|e| vk_err("vkQueueSubmit", e));
-        if let Err(e) = sub_res {
-            // SAFETY: Submission failed; `fence` is idle.
-            unsafe { dev.destroy_fence(fence, None) };
-            // SAFETY: Submission failed; `cmds` are not in flight.
-            unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
-            return Err(e);
-        }
-        // SAFETY: `fence` was submitted above and belongs to `dev`.
-        let wait_res = unsafe { dev.wait_for_fences(&[fence], true, 5_000_000_000) }
-            .map_err(|e| vk_err("vkWaitForFences", e));
-        // SAFETY: Fence wait finished; destroy local fence.
-        unsafe { dev.destroy_fence(fence, None) };
-        // SAFETY: GPU execution finished; free one-time command buffer.
-        unsafe { dev.free_command_buffers(h.command_pool, &cmds) };
-        wait_res?;
-
-        readback_buf.read_host(ctx, dst_bytes)
+        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))
     }
 
     /// Destroys all cached Vulkan handles owned by this executor.
@@ -1080,9 +1242,9 @@ mod tests {
     };
 
     use super::{
-        PresentPassRecipe, background_clear_rgba_f32, build_push_constants,
-        intermediate_step_extent, recipe_for_step, scratch_matches, validate_chain_extents,
-        validate_present_bounds,
+        PresentPassRecipe, background_clear_rgba_f32, build_push_constants, checked_rgba8_byte_len,
+        intermediate_step_extent, recipe_for_step, resolve_wait_teardown, scratch_matches,
+        validate_chain_extents, validate_present_bounds,
     };
     use crate::VkBackendError;
     use crate::shaders::PresentShaderKind;
@@ -1369,6 +1531,38 @@ mod tests {
         assert!(!scratch_matches(64, 36, rgba, 32, 36, rgba));
         assert!(!scratch_matches(64, 36, rgba, 64, 18, rgba));
         assert!(!scratch_matches(64, 36, rgba, 64, 36, bgra));
+
+        // [D2] checked_rgba8_byte_len rejects overflow instead of saturating.
+        assert_eq!(checked_rgba8_byte_len(64, 36, "overflow"), Ok((9216, 9216)));
+        assert_eq!(
+            checked_rgba8_byte_len(u32::MAX, u32::MAX, "src_size_overflow"),
+            Err(VkBackendError::ReadbackError(String::from(
+                "src_size_overflow"
+            )))
+        );
+
+        // [B3] resolve_wait_teardown guards GPU use-after-free under VK_TIMEOUT.
+        assert_eq!(resolve_wait_teardown(Ok(())), (Ok(()), true));
+        assert_eq!(
+            resolve_wait_teardown(Err(ash::vk::Result::ERROR_DEVICE_LOST)),
+            (
+                Err(VkBackendError::VulkanApi {
+                    op: "vkWaitForFences",
+                    code: ash::vk::Result::ERROR_DEVICE_LOST.as_raw(),
+                }),
+                true
+            )
+        );
+        assert_eq!(
+            resolve_wait_teardown(Err(ash::vk::Result::TIMEOUT)),
+            (
+                Err(VkBackendError::VulkanApi {
+                    op: "vkWaitForFences",
+                    code: ash::vk::Result::TIMEOUT.as_raw(),
+                }),
+                false
+            )
+        );
     }
 
     fn build_high_contrast_test_image(w: u32, h: u32) -> Vec<u8> {
@@ -1492,6 +1686,10 @@ mod tests {
 
         let expected_len = usize::try_from(dst_w.saturating_mul(dst_h).saturating_mul(4)).unwrap();
         assert_eq!(out_nearest.len(), expected_len);
+        // [D3] Lock non-inverted orientation and RGBA channel order on interior regions of out_nearest.
+        assert_eq!(pixel_at(&out_nearest, dst_w, 50, 5), [240, 240, 240, 255]);
+        assert_eq!(pixel_at(&out_nearest, dst_w, 10, 80), [16, 32, 80, 255]);
+        assert_eq!(pixel_at(&out_nearest, dst_w, 81, 1), [230, 60, 40, 255]);
         assert_ne!(out_nearest, out_bilinear);
         assert_ne!(out_bilinear, out_bicubic);
         assert_ne!(out_bicubic, out_lanczos);
@@ -1548,6 +1746,30 @@ mod tests {
         assert_eq!(exec.cached_pipeline_count(), 8);
 
         exec.destroy(&ctx);
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w26a2_executor_init_guard_drop_cleans_up_with_zero_vl_leaks() {
+        use super::{ExecutorInitGuard, create_sampler, create_shader_module};
+        use crate::resources::dev_handles;
+        use crate::shaders::PRESENT_FULLSCREEN_VERT_SPV;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        {
+            let (_, dev) = dev_handles(&ctx).unwrap();
+            let mut guard = ExecutorInitGuard::new(dev);
+            guard.vert_module =
+                Some(create_shader_module(dev, PRESENT_FULLSCREEN_VERT_SPV).unwrap());
+            guard.linear_sampler = Some(create_sampler(dev, ash::vk::Filter::LINEAR).unwrap());
+            // Drop `guard` without calling `finish()`: rollback must destroy both handles cleanly.
+        }
         assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

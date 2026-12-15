@@ -1751,7 +1751,7 @@ impl TextureDecodeCache {
         decoded: TicDecodedData,
     ) {
         let entry_bytes = decoded.pixels.len();
-        if entry_bytes > MAX_TEXTURE_DECODE_CACHE_BYTES {
+        if !is_cacheable_texture_footprint(entry_bytes) {
             return;
         }
         if let Some(prev) = self.entries.remove(&key) {
@@ -19605,6 +19605,9 @@ mod tests {
         assert_eq!(sink1.pipeline_cache_loaded(), 0);
         assert_eq!(sink1.pipeline_cache_rebuilt(), 0);
         assert_eq!(sink1.pipeline_cache_saved(), 0);
+        sink1.pipeline_cache_saved.store(7, Ordering::Relaxed);
+        assert_eq!(sink1.pipeline_cache_saved(), 7);
+        sink1.pipeline_cache_saved.store(0, Ordering::Relaxed);
         let saved1 = std::sync::Arc::clone(&sink1.pipeline_cache_saved);
         assert_eq!(sink1.finish().unwrap().error_count, 0);
         assert_eq!(saved1.load(Ordering::Relaxed), 1);
@@ -19661,5 +19664,63 @@ mod tests {
         assert_eq!(saved3.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w27f_compute_tic_cache_footprint_variants() {
+        use viberden_hw_spec::maxwell::{TextureType, TicDescriptor, TicHeaderVersion};
+
+        let header_words = make_tic_a8b8g8r8(0x0040_0000, 4, 2, false, 32, 1);
+        let tic = TicDescriptor::decode(header_words).unwrap();
+
+        let mut bl_tic = tic;
+        bl_tic.header_version = TicHeaderVersion::BlockLinear;
+        bl_tic.texture_type = TextureType::Texture2D;
+        bl_tic.width = 8;
+        bl_tic.height = 8;
+        bl_tic.max_mip_level = 2;
+        bl_tic.res_min_mip_level = 1;
+        bl_tic.res_max_mip_level = 1;
+        let bl_foot_mip1 = super::compute_tic_cache_footprint(&bl_tic).unwrap();
+        assert!(bl_foot_mip1 > 0);
+
+        let mut bl_tic_nomip = bl_tic;
+        bl_tic_nomip.texture_type = TextureType::Texture2DNoMipmap;
+        assert_ne!(
+            super::compute_tic_cache_footprint(&bl_tic_nomip).unwrap(),
+            bl_foot_mip1
+        );
+
+        let mut bl_tic_all = bl_tic;
+        bl_tic_all.res_max_mip_level = 0; // < res_min_mip_level -> uses max_mip_level (2)
+        assert!(super::compute_tic_cache_footprint(&bl_tic_all).unwrap() > bl_foot_mip1);
+
+        let mut bl_tic_3d = bl_tic;
+        bl_tic_3d.texture_type = TextureType::Texture3D;
+        bl_tic_3d.depth = 4;
+        bl_tic_3d.block_size_log2 = [0, 0, 0];
+        bl_tic_3d.res_min_mip_level = 0;
+        bl_tic_3d.res_max_mip_level = 1;
+        bl_tic_3d.max_mip_level = 1;
+        // 3D mip 1 halves depth (4 -> 2), so footprint is 2048 + 1024 = 3072 (whereas is_3d=false
+        // keeps depth=4 on mip 1, giving 4096 — kills `target == TexTarget::Color3D` -> `!=`).
+        assert_eq!(super::compute_tic_cache_footprint(&bl_tic_3d), Some(3072));
+
+        let mut bad_mip_tic = bl_tic;
+        bad_mip_tic.res_min_mip_level = 3;
+        bad_mip_tic.max_mip_level = 2;
+        assert_eq!(super::compute_tic_cache_footprint(&bad_mip_tic), None);
+
+        // Pitch with res_min_mip_level=1 shifts height down (kills `>>` vs `<<`).
+        let mut pitch_mip = tic;
+        pitch_mip.texture_type = TextureType::Texture2D;
+        pitch_mip.height = 4;
+        pitch_mip.max_mip_level = 1;
+        pitch_mip.res_min_mip_level = 1;
+        pitch_mip.res_max_mip_level = 1;
+        assert_eq!(
+            super::compute_tic_cache_footprint(&pitch_mip),
+            Some(u64::from(pitch_mip.pitch_bytes) * 2)
+        );
     }
 }

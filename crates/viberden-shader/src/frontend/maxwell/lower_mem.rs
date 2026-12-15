@@ -26,8 +26,14 @@ impl LowerCtx<'_> {
             _ => {}
         }
         if let Some(Inst::IAdd(lhs, rhs)) = self.program.get_inst(hi_val).map(|n| n.inst.clone()) {
-            for op in [lhs, rhs] {
-                match self.resolve_bindless_cbuf(op, offset) {
+            for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+                if !matches!(
+                    self.program.get_inst(other).map(|n| &n.inst),
+                    Some(Inst::ConstU32(0))
+                ) {
+                    continue;
+                }
+                match self.resolve_bindless_cbuf(cand, offset) {
                     Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(()),
                     Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
                     _ => {}
@@ -1512,6 +1518,73 @@ mod tests {
         assert!(matches!(
             lower_maxwell(&hdr_huge, &pack_bundles(&[EXIT]), &cfg),
             Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("MAX_LOCAL_MEM_WORDS")
+        ));
+    }
+
+    #[test]
+    fn verify_ssbo_hi_reg_iadd_requires_proven_zero_other_operand() {
+        let cfg = TranslateConfig::default();
+        // LDC.U32 (sz=4) R2, c[0x0][0x0] (lo) and R3, c[0x0][0x4] (hi); LDG.E.U32 R6, [R2].
+        let ldc_u32 = |dst: u64, bank: u64, off: u64| {
+            (0xEF90u64 << 48)
+                | (4u64 << 48)
+                | PRED_PT
+                | (bank << 36)
+                | (off << 20)
+                | (255u64 << 8)
+                | dst
+        };
+        let ldc_lo = ldc_u32(2, 0, 0);
+        let ldc_hi = ldc_u32(3, 0, 4);
+        let ldc_wrong_off = ldc_u32(3, 0, 8);
+        let ldc_wrong_bank = ldc_u32(3, 1, 4);
+        let ldc_dyn = ldc_u32(5, 0, 16);
+        let ldg_r2 = (0xEED4u64 << 48) | (1u64 << 45) | PRED_PT | (2u64 << 8) | 6;
+        let iadd_reg =
+            |dst: u64, ra: u64, rb: u64| (0x5C10u64 << 48) | PRED_PT | (rb << 20) | (ra << 8) | dst;
+
+        // 1) IADD(hi, 0) -> accepted.
+        assert!(lower_frag(&[ldc_lo, ldc_hi, iadd_reg(3, 3, 255), ldg_r2, EXIT], &cfg).is_ok());
+        // 2) IADD(0, hi) -> accepted.
+        assert!(lower_frag(&[ldc_lo, ldc_hi, iadd_reg(3, 255, 3), ldg_r2, EXIT], &cfg).is_ok());
+        // 3) IADD(hi, +1) -> rejected fail-closed (#256 [B2]).
+        assert!(matches!(
+            lower_frag(
+                &[ldc_lo, ldc_hi, mov32i(4, 1), iadd_reg(3, 3, 4), ldg_r2, EXIT],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        // 4) IADD(+1, hi) -> rejected fail-closed (#256 [B2]).
+        assert!(matches!(
+            lower_frag(
+                &[ldc_lo, ldc_hi, mov32i(4, 1), iadd_reg(3, 4, 3), ldg_r2, EXIT],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        // 5) IADD(hi, dynamic_reg) -> rejected fail-closed (#256 [B2]).
+        assert!(matches!(
+            lower_frag(
+                &[ldc_lo, ldc_hi, ldc_dyn, iadd_reg(3, 3, 5), ldg_r2, EXIT],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        // 6) IADD(wrong_off, 0) and IADD(wrong_bank, 0) -> rejected fail-closed.
+        assert!(matches!(
+            lower_frag(
+                &[ldc_lo, ldc_wrong_off, iadd_reg(3, 3, 255), ldg_r2, EXIT],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        assert!(matches!(
+            lower_frag(
+                &[ldc_lo, ldc_wrong_bank, iadd_reg(3, 3, 255), ldg_r2, EXIT],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
         ));
     }
 }

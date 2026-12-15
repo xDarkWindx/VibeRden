@@ -42,6 +42,43 @@ const DEFAULT_FONT_SLOT_STRIDE: u32 = 0x1000;
 /// BFTTF header size preceding decrypted font payload (`8` bytes).
 const DEFAULT_FONT_HEADER_BYTES: u32 = 8;
 
+/// Decrypted BFTTF 4-byte magic (`0x7F9A_0218` big-endian; matches
+/// `Vibeden/src/core/hle/service/ns/platform_service_manager.cpp:39`).
+pub const PL_BFTTF_MAGIC: [u8; 4] = 0x7F9A_0218_u32.to_be_bytes();
+
+/// Byte size of the populated synthetic prefix covering all 6 default shared font slots
+/// (`6 * 4 KiB = 24 KiB`); the remainder of `PL_SHARED_MEMORY_SIZE` stays zero-filled.
+pub const PL_SYNTHETIC_PREFIX_SIZE: usize =
+    PL_SHARED_FONT_COUNT * (DEFAULT_FONT_SLOT_STRIDE as usize);
+
+/// Canonical `.bfttf` filenames for the 6 Switch shared fonts when loading from `--shared-font-dir`.
+pub const PL_SHARED_FONT_FILENAMES: [&str; PL_SHARED_FONT_COUNT] = [
+    "FontStandard.bfttf",
+    "FontChineseSimplified.bfttf",
+    "FontExtendedChineseSimplified.bfttf",
+    "FontChineseTraditional.bfttf",
+    "FontKorean.bfttf",
+    "FontNintendoExtended.bfttf",
+];
+
+/// Builds a deterministic `PL_SYNTHETIC_PREFIX_SIZE`-byte prefix containing valid minimal 8-byte
+/// BFTTF headers (`PL_BFTTF_MAGIC` + big-endian payload length) immediately before each slot in
+/// [`default_shared_font_regions`].
+#[must_use]
+pub fn build_synthetic_shared_font_prefix() -> Vec<u8> {
+    let mut buf = vec![0_u8; PL_SYNTHETIC_PREFIX_SIZE];
+    for region in default_shared_font_regions() {
+        let header_off = region.offset.saturating_sub(DEFAULT_FONT_HEADER_BYTES) as usize;
+        if let Some(dst) = buf.get_mut(header_off..header_off.saturating_add(4)) {
+            dst.copy_from_slice(&PL_BFTTF_MAGIC);
+        }
+        if let Some(dst) = buf.get_mut(header_off.saturating_add(4)..header_off.saturating_add(8)) {
+            dst.copy_from_slice(&region.size.to_be_bytes());
+        }
+    }
+    buf
+}
+
 /// Horizon OS `nn::pl::SharedFontType` (`0..6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -215,6 +252,29 @@ impl PlState {
             return Err(ResultCode::KERNEL_INVALID_ADDRESS);
         }
         self.shared_memory_paddr = Some(paddr);
+        Ok(())
+    }
+
+    /// Replaces the 6 shared-font [`FontRegion`] descriptors (e.g. when host `.bfttf` files are
+    /// loaded from `--shared-font-dir`), validating that every region leaves room for its 8-byte
+    /// BFTTF header and fits strictly inside `PL_SHARED_MEMORY_SIZE`.
+    pub fn set_regions(
+        &mut self,
+        regions: [FontRegion; PL_SHARED_FONT_COUNT],
+    ) -> Result<(), ResultCode> {
+        let limit = u32::try_from(PL_SHARED_MEMORY_SIZE).unwrap_or(u32::MAX);
+        for r in regions {
+            if r.offset < DEFAULT_FONT_HEADER_BYTES {
+                return Err(ResultCode::KERNEL_INVALID_SIZE);
+            }
+            let Some(end) = r.offset.checked_add(r.size) else {
+                return Err(ResultCode::KERNEL_INVALID_SIZE);
+            };
+            if end > limit {
+                return Err(ResultCode::KERNEL_INVALID_SIZE);
+            }
+        }
+        self.regions = regions;
         Ok(())
     }
 
@@ -945,5 +1005,59 @@ mod tests {
         assert_eq!(standalone.service_name(), "pl:u");
         assert_eq!(standalone.interface_name(), "pl::ISharedFontManager");
         assert_eq!(standalone.command_table(), PL_SHARED_FONT_MANAGER_COMMANDS);
+    }
+
+    #[test]
+    fn synthetic_shared_font_prefix_and_set_regions_validation() {
+        let prefix = build_synthetic_shared_font_prefix();
+        assert_eq!(prefix.len(), PL_SYNTHETIC_PREFIX_SIZE);
+        for region in default_shared_font_regions() {
+            let hdr = (region.offset - 8) as usize;
+            assert_eq!(&prefix[hdr..hdr + 4], &PL_BFTTF_MAGIC);
+            assert_eq!(&prefix[hdr + 4..hdr + 8], &region.size.to_be_bytes());
+            assert!(
+                prefix[region.offset as usize..region.offset as usize + 16]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+
+        let mut st = PlState::new();
+        let limit = u32::try_from(PL_SHARED_MEMORY_SIZE).unwrap();
+        let mut custom = default_shared_font_regions();
+        custom[0] = FontRegion {
+            offset: 8,
+            size: limit - 8,
+        };
+        assert_eq!(st.set_regions(custom), Ok(()));
+        assert_eq!(st.region(SharedFontType::Standard), custom[0]);
+
+        // Reject offset < 8, end > PL_SHARED_MEMORY_SIZE, and u32 overflow.
+        let mut bad_off = custom;
+        bad_off[1].offset = 7;
+        assert_eq!(
+            st.set_regions(bad_off),
+            Err(ResultCode::KERNEL_INVALID_SIZE)
+        );
+
+        let mut bad_end = custom;
+        bad_end[2] = FontRegion {
+            offset: limit - 4,
+            size: 5,
+        };
+        assert_eq!(
+            st.set_regions(bad_end),
+            Err(ResultCode::KERNEL_INVALID_SIZE)
+        );
+
+        let mut overflow_regions = custom;
+        overflow_regions[3] = FontRegion {
+            offset: u32::MAX,
+            size: 1,
+        };
+        assert_eq!(
+            st.set_regions(overflow_regions),
+            Err(ResultCode::KERNEL_INVALID_SIZE)
+        );
     }
 }

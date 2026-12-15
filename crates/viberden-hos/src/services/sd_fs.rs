@@ -448,6 +448,11 @@ pub trait VirtualSdFs: fmt::Debug + Send + Sync {
     fn free_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode>;
     /// Returns total capacity in bytes of the virtual SD card.
     fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode>;
+    /// Flushes/commits any pending filesystem writes to durable storage (default no-op for
+    /// in-memory filesystems).
+    fn commit(&mut self) -> Result<(), ResultCode> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]

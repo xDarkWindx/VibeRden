@@ -30,11 +30,50 @@ use crate::services::time::SessionClock;
 /// namespaces tracked per session.
 pub const MAX_EPHEMERAL_SAVE_DATA_NAMESPACES: usize = 64;
 
-/// Key identifying an isolated ephemeral save-data namespace `(space_id, attribute)`.
+/// Key identifying an isolated save-data namespace `(space_id, attribute)`.
 pub type SaveDataKey = (u8, [u8; 0x40]);
 
-/// Bounded per-session map of isolated ephemeral save-data filesystems.
-pub type SaveDataMap = Arc<Mutex<BTreeMap<SaveDataKey, Arc<Mutex<MemorySdFs>>>>>;
+/// Shared handle to a mounted save-data [`VirtualSdFs`] instance.
+pub type SaveDataFsHandle = Arc<Mutex<Box<dyn VirtualSdFs>>>;
+
+/// Bounded per-session map of isolated save-data filesystems.
+pub type SaveDataMap = Arc<Mutex<BTreeMap<SaveDataKey, SaveDataFsHandle>>>;
+
+/// Pure Layer 1 factory for opening or creating per-key `SaveData` filesystems (`fsp-srv` cmd 51).
+///
+/// When not configured on [`FileSystemProxy`], `OpenSaveDataFileSystem` falls back to isolated
+/// ephemeral [`MemorySdFs`] namespaces. Host frontends (e.g. `viberden-cli`) inject a persistent
+/// backend confined to `<save_dir>/<title_id_16hex>/<user_id_32hex>/`.
+pub trait SaveDataBackend: Send + Sync {
+    /// Opens or creates the [`VirtualSdFs`] backing `key`.
+    fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode>;
+}
+
+/// Formats the deterministic, traversal-free relative directory pair `(title_id_16hex, user_id_32hex)`
+/// from a Horizon `SaveDataAttribute` (`0x40` bytes: `program_id` at `0x00..0x08`, `user_id` at
+/// `0x08..0x18`).
+///
+/// When `attribute.program_id == 0`, substitutes `fallback_program_id` (the running process's
+/// program ID).
+#[must_use]
+pub fn format_save_data_subpath(key: SaveDataKey, fallback_program_id: u64) -> (String, String) {
+    let (_, attr) = key;
+    let raw_pid = u64::from_le_bytes([
+        attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
+    ]);
+    let effective_pid = if raw_pid == 0 {
+        fallback_program_id
+    } else {
+        raw_pid
+    };
+    let title_hex = format!("{effective_pid:016x}");
+    let mut user_hex = String::with_capacity(32);
+    for &b in &attr[8..24] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut user_hex, "{b:02x}");
+    }
+    (title_hex, user_hex)
+}
 
 /// Wire byte size of a single Horizon OS `FsDirectoryEntry` (`0x310` bytes).
 pub const DIRECTORY_ENTRY_SIZE: usize = 0x310;
@@ -287,6 +326,7 @@ pub struct FileSystemProxy {
     current_process_id: Option<u64>,
     dir_tracker: Arc<OpenDirTracker>,
     save_data_fs: SaveDataMap,
+    save_data_backend: Option<Arc<dyn SaveDataBackend>>,
     clock: SessionClock,
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
 }
@@ -296,6 +336,7 @@ impl fmt::Debug for FileSystemProxy {
         f.debug_struct("FileSystemProxy")
             .field("current_process_id", &self.current_process_id)
             .field("dir_tracker", &self.dir_tracker)
+            .field("has_save_data_backend", &self.save_data_backend.is_some())
             .field("has_romfs_storage", &self.romfs_storage.is_some())
             .finish_non_exhaustive()
     }
@@ -336,9 +377,17 @@ impl FileSystemProxy {
             current_process_id: None,
             dir_tracker,
             save_data_fs,
+            save_data_backend: None,
             clock,
             romfs_storage: None,
         }
+    }
+
+    /// Attaches a persistent [`SaveDataBackend`] factory used by `OpenSaveDataFileSystem` (cmd `51`).
+    #[must_use]
+    pub fn with_save_data_backend(mut self, backend: Arc<dyn SaveDataBackend>) -> Self {
+        self.save_data_backend = Some(backend);
+        self
     }
 
     /// Attaches a read-only `RomFS` [`VirtualStorage`] returned by
@@ -363,10 +412,7 @@ impl FileSystemProxy {
         ResultCode::SUCCESS
     }
 
-    fn open_or_create_save_data(
-        &self,
-        key: SaveDataKey,
-    ) -> Result<Arc<Mutex<MemorySdFs>>, ResultCode> {
+    fn open_or_create_save_data(&self, key: SaveDataKey) -> Result<SaveDataFsHandle, ResultCode> {
         let Ok(mut map) = self.save_data_fs.lock() else {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         };
@@ -376,7 +422,11 @@ impl FileSystemProxy {
         if map.len() >= MAX_EPHEMERAL_SAVE_DATA_NAMESPACES {
             return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         }
-        let fs = Arc::new(Mutex::new(MemorySdFs::new()));
+        let fs_box: Box<dyn VirtualSdFs> = match &self.save_data_backend {
+            Some(backend) => backend.open_save_data(key)?,
+            None => Box::new(MemorySdFs::new()),
+        };
+        let fs = Arc::new(Mutex::new(fs_box));
         map.insert(key, Arc::clone(&fs));
         Ok(fs)
     }
@@ -430,14 +480,16 @@ impl ServiceHandler for FileSystemProxy {
                     Ok(fs) => fs,
                     Err(rc) => return IpcResponse::err(rc),
                 };
-                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                if self.save_data_backend.is_none() {
+                    ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                }
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
                     out_objects: vec![OutObject::Interface(Box::new(
-                        FileSystem::new_ephemeral_with_clock(
+                        FileSystem::new_mounted_with_clock(
                             Arc::clone(&self.dir_tracker),
                             fs,
                             self.clock.clone(),
@@ -480,7 +532,7 @@ impl ServiceHandler for FileSystemProxy {
 #[derive(Debug, Clone)]
 enum FileSystemBacking {
     SdCard,
-    Ephemeral(Arc<Mutex<MemorySdFs>>),
+    Mounted(SaveDataFsHandle),
 }
 
 impl FileSystemBacking {
@@ -498,12 +550,12 @@ impl FileSystemBacking {
                 fs.set_current_posix_secs(now_posix);
                 f(fs)
             }
-            Self::Ephemeral(mem_fs) => {
-                let Ok(mut guard) = mem_fs.lock() else {
+            Self::Mounted(mounted_fs) => {
+                let Ok(mut guard) = mounted_fs.lock() else {
                     return Err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.set_current_posix_secs(now_posix);
-                f(&mut *guard)
+                f(guard.as_mut())
             }
         }
     }
@@ -535,26 +587,17 @@ impl FileSystem {
         }
     }
 
-    /// Creates a new `IFileSystem` sub-interface backed by an ephemeral in-memory filesystem.
-    #[must_use]
-    pub fn new_ephemeral(
-        dir_tracker: Arc<OpenDirTracker>,
-        temp_fs: Arc<Mutex<MemorySdFs>>,
-    ) -> Self {
-        Self::new_ephemeral_with_clock(dir_tracker, temp_fs, SessionClock::new())
-    }
-
-    /// Creates a new `IFileSystem` sub-interface backed by an ephemeral in-memory filesystem and
+    /// Creates a new `IFileSystem` sub-interface backed by a mounted save-data filesystem and
     /// `clock`.
     #[must_use]
-    pub const fn new_ephemeral_with_clock(
+    pub const fn new_mounted_with_clock(
         dir_tracker: Arc<OpenDirTracker>,
-        temp_fs: Arc<Mutex<MemorySdFs>>,
+        mounted_fs: SaveDataFsHandle,
         clock: SessionClock,
     ) -> Self {
         Self {
             dir_tracker,
-            backing: FileSystemBacking::Ephemeral(temp_fs),
+            backing: FileSystemBacking::Mounted(mounted_fs),
             clock,
         }
     }
@@ -732,7 +775,10 @@ impl ServiceHandler for FileSystem {
             },
             8 => self.handle_open_file(ctx, req),
             9 => self.handle_open_directory(ctx, req),
-            10 => IpcResponse::ok(),
+            10 => match self.backing.with_fs(ctx, &self.clock, |fs| fs.commit()) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
             11 => match parse_path_x(req, 0).and_then(|p| {
                 self.backing
                     .with_fs(ctx, &self.clock, |fs| fs.free_space(&p))
@@ -1000,8 +1046,8 @@ impl ServiceHandler for FileHandle {
             self.closed = true;
             match &self.backing {
                 FileSystemBacking::SdCard => ctx.sd_fs().close_file(self.file_id),
-                FileSystemBacking::Ephemeral(mem_fs) => {
-                    if let Ok(mut guard) = mem_fs.lock() {
+                FileSystemBacking::Mounted(mounted_fs) => {
+                    if let Ok(mut guard) = mounted_fs.lock() {
                         guard.close_file(self.file_id);
                     }
                 }
@@ -2905,5 +2951,264 @@ mod tests {
             big_handle.handle_read(&req_over).result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
+    }
+
+    #[test]
+    fn format_save_data_subpath_formats_explicit_and_fallback_ids() {
+        let mut attr = [0_u8; 0x40];
+        attr[0..8].copy_from_slice(&0x0100_ABCD_EF12_3456_u64.to_le_bytes());
+        for (i, slot) in attr[8..24].iter_mut().enumerate() {
+            *slot = u8::try_from(i.saturating_add(1)).unwrap();
+        }
+        let (title_hex, user_hex) = format_save_data_subpath((1, attr), 0x0100_9999_0000_0000);
+        assert_eq!(title_hex, "0100abcdef123456");
+        assert_eq!(user_hex, "0102030405060708090a0b0c0d0e0f10");
+
+        let mut attr_zero = attr;
+        attr_zero[0..8].fill(0);
+        let (fallback_hex, _) = format_save_data_subpath((1, attr_zero), 0x0100_9999_0000_0000);
+        assert_eq!(fallback_hex, "0100999900000000");
+    }
+
+    #[test]
+    fn save_data_backend_subpath_commit_and_error_propagation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Custom SaveDataBackend + VirtualSdFs::commit wiring.
+        #[derive(Debug)]
+        struct CountingFs {
+            inner: MemorySdFs,
+            commits: Arc<AtomicUsize>,
+            fail_commit: Arc<AtomicBool>,
+        }
+        impl VirtualSdFs for CountingFs {
+            fn create_file(&mut self, p: &NormalizedSdPath, s: u64) -> Result<(), ResultCode> {
+                self.inner.create_file(p, s)
+            }
+            fn delete_file(&mut self, p: &NormalizedSdPath) -> Result<(), ResultCode> {
+                self.inner.delete_file(p)
+            }
+            fn create_dir(&mut self, p: &NormalizedSdPath) -> Result<(), ResultCode> {
+                self.inner.create_dir(p)
+            }
+            fn delete_dir(&mut self, p: &NormalizedSdPath) -> Result<(), ResultCode> {
+                self.inner.delete_dir(p)
+            }
+            fn delete_dir_recursively(&mut self, p: &NormalizedSdPath) -> Result<(), ResultCode> {
+                self.inner.delete_dir_recursively(p)
+            }
+            fn clean_dir_recursively(&mut self, p: &NormalizedSdPath) -> Result<(), ResultCode> {
+                self.inner.clean_dir_recursively(p)
+            }
+            fn set_current_posix_secs(&mut self, s: i64) {
+                self.inner.set_current_posix_secs(s);
+            }
+            fn file_timestamp_raw(
+                &self,
+                p: &NormalizedSdPath,
+            ) -> Result<crate::services::sd_fs::SdFileTimeStampRaw, ResultCode> {
+                self.inner.file_timestamp_raw(p)
+            }
+            fn rename_file(
+                &mut self,
+                o: &NormalizedSdPath,
+                n: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                self.inner.rename_file(o, n)
+            }
+            fn rename_dir(
+                &mut self,
+                o: &NormalizedSdPath,
+                n: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                self.inner.rename_dir(o, n)
+            }
+            fn entry_type(&self, p: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+                self.inner.entry_type(p)
+            }
+            fn open_file(
+                &mut self,
+                p: &NormalizedSdPath,
+                m: SdOpenMode,
+            ) -> Result<SdFileId, ResultCode> {
+                self.inner.open_file(p, m)
+            }
+            fn close_file(&mut self, id: SdFileId) {
+                self.inner.close_file(id);
+            }
+            fn read_file(
+                &self,
+                id: SdFileId,
+                off: u64,
+                dst: &mut [u8],
+            ) -> Result<usize, ResultCode> {
+                self.inner.read_file(id, off, dst)
+            }
+            fn write_file(
+                &mut self,
+                id: SdFileId,
+                off: u64,
+                src: &[u8],
+                flush: bool,
+            ) -> Result<(), ResultCode> {
+                self.inner.write_file(id, off, src, flush)
+            }
+            fn flush_file(&mut self, id: SdFileId) -> Result<(), ResultCode> {
+                self.inner.flush_file(id)
+            }
+            fn set_file_size(&mut self, id: SdFileId, sz: u64) -> Result<(), ResultCode> {
+                self.inner.set_file_size(id, sz)
+            }
+            fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode> {
+                self.inner.get_file_size(id)
+            }
+            fn list_dir(
+                &self,
+                p: &NormalizedSdPath,
+                m: SdOpenDirMode,
+            ) -> Result<Vec<SdDirEntry>, ResultCode> {
+                self.inner.list_dir(p, m)
+            }
+            fn free_space(&self, p: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                self.inner.free_space(p)
+            }
+            fn total_space(&self, p: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                self.inner.total_space(p)
+            }
+            fn commit(&mut self) -> Result<(), ResultCode> {
+                self.commits.fetch_add(1, Ordering::Relaxed);
+                if self.fail_commit.load(Ordering::Relaxed) {
+                    Err(ResultCode::FS_PERMISSION_DENIED)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        struct MockBackend {
+            opens: Arc<AtomicUsize>,
+            commits: Arc<AtomicUsize>,
+            fail_commit: Arc<AtomicBool>,
+        }
+        impl SaveDataBackend for MockBackend {
+            fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
+                if key.0 == 0xFF {
+                    return Err(ResultCode::FS_PERMISSION_DENIED);
+                }
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(CountingFs {
+                    inner: MemorySdFs::new(),
+                    commits: Arc::clone(&self.commits),
+                    fail_commit: Arc::clone(&self.fail_commit),
+                }))
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let fail_commit = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn SaveDataBackend> = Arc::new(MockBackend {
+            opens: Arc::clone(&opens),
+            commits: Arc::clone(&commits),
+            fail_commit: Arc::clone(&fail_commit),
+        });
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut mem = MockGuestMem::new();
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        let save_map: SaveDataMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let tracker = Arc::new(OpenDirTracker::default());
+        let clock = SessionClock::new();
+        reg.register("fsp-srv", move || {
+            Box::new(
+                FileSystemProxy::with_shared(
+                    Arc::clone(&tracker),
+                    Arc::clone(&save_map),
+                    clock.clone(),
+                )
+                .with_save_data_backend(Arc::clone(&backend)),
+            )
+        })
+        .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(reg, Box::new(MemorySdFs::new())).unwrap();
+        let (_, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+
+        let mut raw_open = vec![0_u8; 0x48];
+        raw_open[0] = 1;
+        raw_open[8..16].copy_from_slice(&0x0100_ABCD_EF12_3456_u64.to_le_bytes());
+        let open_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_open);
+        let open_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &open_req,
+        );
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        // Persistent backend does NOT record StubOkCommand for cmd 51.
+        assert!(
+            !router
+                .gaps()
+                .ranked_entries()
+                .iter()
+                .any(|e| { e.key.cmd_id == 51 && e.key.gap_kind == ServiceGapKind::StubOkCommand })
+        );
+
+        // Opening the same key reuses the cached handle without invoking backend again.
+        let open_resp2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &open_req,
+        );
+        assert_eq!(open_resp2.result, ResultCode::SUCCESS);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        // Backend error propagates fail-closed.
+        let mut raw_bad = raw_open.clone();
+        raw_bad[0] = 0xFF;
+        let bad_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_bad);
+        let bad_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &bad_req,
+        );
+        assert_eq!(bad_resp.result, ResultCode::FS_PERMISSION_DENIED);
+
+        // Commit (cmd 10) calls VirtualSdFs::commit and propagates errors.
+        let save_fs_sess = kernel
+            .handle_table()
+            .resolve_without_pseudo(open_resp.move_handles[0])
+            .unwrap();
+        let commit_req = build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]);
+        let commit_ok = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            save_fs_sess,
+            &mut mem,
+            &commit_req,
+        );
+        assert_eq!(commit_ok.result, ResultCode::SUCCESS);
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+
+        fail_commit.store(true, Ordering::Relaxed);
+        let commit_err = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            save_fs_sess,
+            &mut mem,
+            &commit_req,
+        );
+        assert_eq!(commit_err.result, ResultCode::FS_PERMISSION_DENIED);
+        assert_eq!(commits.load(Ordering::Relaxed), 2);
     }
 }

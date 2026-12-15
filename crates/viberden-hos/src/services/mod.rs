@@ -78,7 +78,8 @@ pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
     DirectoryHandle, FSP_DIRECTORY_COMMANDS, FSP_FILE_COMMANDS, FSP_FILESYSTEM_COMMANDS,
     FSP_PROXY_COMMANDS, FSP_STORAGE_COMMANDS, FileHandle, FileSystem, FileSystemProxy,
-    MAX_EPHEMERAL_SAVE_DATA_NAMESPACES, OpenDirTracker, SaveDataKey, SaveDataMap, StorageHandle,
+    MAX_EPHEMERAL_SAVE_DATA_NAMESPACES, OpenDirTracker, SaveDataBackend, SaveDataFsHandle,
+    SaveDataKey, SaveDataMap, StorageHandle, format_save_data_subpath,
 };
 pub use hid::{
     ActiveVibrationDeviceList, AppletResource, HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
@@ -116,8 +117,10 @@ pub use pctl::{
     ParentalControlServiceFactory, PctlState,
 };
 pub use pl::{
-    FontRegion, PL_LOAD_STATE_LOADED, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_MANAGER_COMMANDS,
-    PL_SHARED_MEMORY_SIZE, PlState, SharedFontManager, SharedFontType, default_shared_font_regions,
+    FontRegion, PL_BFTTF_MAGIC, PL_LOAD_STATE_LOADED, PL_SHARED_FONT_COUNT,
+    PL_SHARED_FONT_FILENAMES, PL_SHARED_FONT_MANAGER_COMMANDS, PL_SHARED_MEMORY_SIZE,
+    PL_SYNTHETIC_PREFIX_SIZE, PlState, SharedFontManager, SharedFontType,
+    build_synthetic_shared_font_prefix, default_shared_font_regions,
 };
 pub use romfs::{
     MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,

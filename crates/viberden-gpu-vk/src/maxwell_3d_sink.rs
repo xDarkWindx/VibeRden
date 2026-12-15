@@ -2733,6 +2733,8 @@ struct WorkerState {
     pipeline_cache_loaded: Arc<AtomicU64>,
     pipeline_cache_rebuilt: Arc<AtomicU64>,
     pipeline_cache_saved: Arc<AtomicU64>,
+    pipeline_cache_save_errors: Arc<AtomicU64>,
+    last_pipeline_cache_save_error: Arc<Mutex<Option<String>>>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
 }
@@ -2752,13 +2754,27 @@ impl WorkerState {
         ) else {
             return;
         };
-        if let (Ok(identity), Ok(bytes)) = (
-            session.pipeline_cache_identity(),
-            session.export_pipeline_cache_bytes(),
-        ) && !bytes.is_empty()
-            && save_pipeline_cache_to_disk(path, &identity, &bytes).is_ok()
-        {
-            self.pipeline_cache_saved.fetch_add(1, Ordering::Relaxed);
+        let res = session.pipeline_cache_identity().and_then(|identity| {
+            let bytes = session.export_pipeline_cache_bytes()?;
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            save_pipeline_cache_to_disk(path, &identity, &bytes)?;
+            Ok(true)
+        });
+        match res {
+            Ok(true) => {
+                self.pipeline_cache_saved.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.pipeline_cache_save_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                *self
+                    .last_pipeline_cache_save_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
+            }
         }
     }
 
@@ -3062,6 +3078,8 @@ pub struct VkMaxwell3dSink {
     pipeline_cache_loaded: Arc<AtomicU64>,
     pipeline_cache_rebuilt: Arc<AtomicU64>,
     pipeline_cache_saved: Arc<AtomicU64>,
+    pipeline_cache_save_errors: Arc<AtomicU64>,
+    last_pipeline_cache_save_error: Arc<Mutex<Option<String>>>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     ssbo_probed_bytes: u64,
     ssbo_alias_rejects: u64,
@@ -3123,6 +3141,8 @@ impl VkMaxwell3dSink {
             pipeline_cache_loaded: Arc::new(AtomicU64::new(0)),
             pipeline_cache_rebuilt: Arc::new(AtomicU64::new(0)),
             pipeline_cache_saved: Arc::new(AtomicU64::new(0)),
+            pipeline_cache_save_errors: Arc::new(AtomicU64::new(0)),
+            last_pipeline_cache_save_error: Arc::new(Mutex::new(None)),
             ssbo_conservative_dirty_bytes: Arc::new(AtomicU64::new(0)),
             ssbo_probed_bytes: 0,
             ssbo_alias_rejects: 0,
@@ -3194,6 +3214,39 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn pipeline_cache_saved(&self) -> u64 {
         self.pipeline_cache_saved.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of `VkPipelineCache` export/I/O errors encountered during teardown save.
+    #[must_use]
+    pub fn pipeline_cache_save_errors(&self) -> u64 {
+        self.pipeline_cache_save_errors.load(Ordering::Relaxed)
+    }
+
+    /// Returns the most recent `VkPipelineCache` export/I/O save error, if any.
+    #[must_use]
+    pub fn last_pipeline_cache_save_error(&self) -> Option<String> {
+        self.last_pipeline_cache_save_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shuts down the dedicated Vulkan worker thread cleanly, flushing any persisted
+    /// `VkPipelineCache` to disk so teardown counters are immediately observable.
+    pub fn shutdown_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .tx
+                .send(WorkerMsg::Shutdown { reply: reply_tx })
+                .is_ok()
+            {
+                let _ = reply_rx.recv();
+            }
+            if let Some(handle) = worker.join.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     /// Returns cumulative bytes conservatively marked dirty by `ReadWrite` SSBO readbacks (`#241`).
@@ -3443,6 +3496,8 @@ impl VkMaxwell3dSink {
             let worker_pcache_loaded = Arc::clone(&self.pipeline_cache_loaded);
             let worker_pcache_rebuilt = Arc::clone(&self.pipeline_cache_rebuilt);
             let worker_pcache_saved = Arc::clone(&self.pipeline_cache_saved);
+            let worker_pcache_save_errors = Arc::clone(&self.pipeline_cache_save_errors);
+            let worker_last_pcache_save_error = Arc::clone(&self.last_pipeline_cache_save_error);
             let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
             let join = thread::Builder::new()
@@ -3461,6 +3516,8 @@ impl VkMaxwell3dSink {
                         pipeline_cache_loaded: worker_pcache_loaded,
                         pipeline_cache_rebuilt: worker_pcache_rebuilt,
                         pipeline_cache_saved: worker_pcache_saved,
+                        pipeline_cache_save_errors: worker_pcache_save_errors,
+                        last_pipeline_cache_save_error: worker_last_pcache_save_error,
                         ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
                         synced_device_caps: worker_synced_caps,
                     };
@@ -3651,19 +3708,7 @@ impl VkMaxwell3dSink {
 
 impl Drop for VkMaxwell3dSink {
     fn drop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if worker
-                .tx
-                .send(WorkerMsg::Shutdown { reply: reply_tx })
-                .is_ok()
-            {
-                let _ = reply_rx.recv();
-            }
-            if let Some(handle) = worker.join.take() {
-                let _ = handle.join();
-            }
-        }
+        self.shutdown_worker();
     }
 }
 
@@ -19605,12 +19650,12 @@ mod tests {
         assert_eq!(sink1.pipeline_cache_loaded(), 0);
         assert_eq!(sink1.pipeline_cache_rebuilt(), 0);
         assert_eq!(sink1.pipeline_cache_saved(), 0);
-        sink1.pipeline_cache_saved.store(7, Ordering::Relaxed);
-        assert_eq!(sink1.pipeline_cache_saved(), 7);
-        sink1.pipeline_cache_saved.store(0, Ordering::Relaxed);
-        let saved1 = std::sync::Arc::clone(&sink1.pipeline_cache_saved);
-        assert_eq!(sink1.finish().unwrap().error_count, 0);
-        assert_eq!(saved1.load(Ordering::Relaxed), 1);
+        assert_eq!(sink1.pipeline_cache_save_errors(), 0);
+        assert!(sink1.last_pipeline_cache_save_error().is_none());
+        sink1.shutdown_worker();
+        assert_eq!(sink1.pipeline_cache_saved(), 1);
+        assert_eq!(sink1.pipeline_cache_save_errors(), 0);
+        assert!(sink1.last_pipeline_cache_save_error().is_none());
         assert!(cache_path.is_file());
 
         // 2. Warm run: valid disk cache loaded -> draws green (0 VL) and re-saves on drop.
@@ -19635,7 +19680,9 @@ mod tests {
         assert_eq!(sink2.pipeline_cache_loaded(), 1);
         assert_eq!(sink2.pipeline_cache_rebuilt(), 0);
         assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 255, 0, 255]);
-        assert_eq!(sink2.finish().unwrap().error_count, 0);
+        let saved2 = std::sync::Arc::clone(&sink2.pipeline_cache_saved);
+        drop(sink2);
+        assert_eq!(saved2.load(Ordering::Relaxed), 1);
 
         // 3. Corrupt / UUID-mismatched cache file -> rejected & rebuilt clean (0 VL) + overwritten.
         std::fs::write(&cache_path, b"CORRUPT_NOT_VBPCA").unwrap();
@@ -19662,6 +19709,30 @@ mod tests {
         let saved3 = std::sync::Arc::clone(&sink3.pipeline_cache_saved);
         assert_eq!(sink3.finish().unwrap().error_count, 0);
         assert_eq!(saved3.load(Ordering::Relaxed), 1);
+
+        // 4. Non-writable save path (existing directory) -> counted in pipeline_cache_save_errors, never silent!
+        let mut exec4 = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(4, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink4 = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            pipeline_cache_path: Some(dir.clone()),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exec4
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                &mut bus,
+                &mut sink4,
+            )
+            .unwrap();
+        sink4.shutdown_worker();
+        assert_eq!(sink4.pipeline_cache_saved(), 0);
+        assert_eq!(sink4.pipeline_cache_save_errors(), 1);
+        assert!(sink4.last_pipeline_cache_save_error().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

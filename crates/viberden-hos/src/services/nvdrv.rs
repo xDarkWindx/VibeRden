@@ -1169,6 +1169,12 @@ impl NvDrvState {
         self.gpu_backend = Some(Arc::new(Mutex::new(backend)));
     }
 
+    /// Detaches any attached GPU channel backend so its `Drop` runs deterministically while
+    /// preserving NVDEC/VIC telemetry counters on [`NvDrvState`].
+    pub fn detach_gpu_backend(&mut self) {
+        self.gpu_backend = None;
+    }
+
     /// Returns the number of currently open device file descriptors.
     #[must_use]
     pub fn open_fd_count(&self) -> usize {
@@ -7875,10 +7881,12 @@ mod tests {
         let (rc_err, _) = env.ioctl2(gpu_fd, submit_i2, &hdr, &inl, 24);
         assert_eq!(rc_err, NvResult::NotSupported.as_u32());
         {
-            let st = env.state.lock().expect("lock");
+            let mut st = env.state.lock().expect("lock");
             assert_eq!(st.syncpoints().slot(ch_sp).expect("slot").max_val, 9);
             assert_eq!(st.gpfifo_submits_rejected(), 4);
             assert!(st.gpu_backend.is_some());
+            st.detach_gpu_backend();
+            assert!(st.gpu_backend.is_none());
         }
 
         // Verify all 4 backend invocations recorded exact entries.

@@ -1185,6 +1185,8 @@ struct CliGpuExecDiagnostics {
     pipeline_cache_loaded: u64,
     pipeline_cache_rebuilt: u64,
     pipeline_cache_saved: u64,
+    pipeline_cache_save_errors: u64,
+    last_pipeline_cache_save_error: Option<String>,
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
     failed_shader_dump_errors: u64,
@@ -1237,6 +1239,8 @@ impl CliGpuExecDiagnostics {
         self.pipeline_cache_loaded = sink_3d.pipeline_cache_loaded();
         self.pipeline_cache_rebuilt = sink_3d.pipeline_cache_rebuilt();
         self.pipeline_cache_saved = sink_3d.pipeline_cache_saved();
+        self.pipeline_cache_save_errors = sink_3d.pipeline_cache_save_errors();
+        self.last_pipeline_cache_save_error = sink_3d.last_pipeline_cache_save_error();
         self.shader_watchdog_reports = sink_3d.shader_watchdog_reports();
         self.last_shader_watchdog = sink_3d.last_shader_watchdog().map(str::to_owned);
         self.failed_shader_dump_errors = sink_3d.failed_shader_dump_errors();
@@ -1445,6 +1449,17 @@ impl CliMaxwellGpuBackend {
     }
 }
 
+impl Drop for CliMaxwellGpuBackend {
+    fn drop(&mut self) {
+        self.sink_3d.shutdown_worker();
+        if let Ok(mut diag) = self.diag.lock() {
+            diag.sync_sink_diag(&self.sink_3d, &self.sink_compute);
+        }
+    }
+}
+
+impl CliMaxwellGpuBackend {}
+
 impl NvGpuChannelBackend for CliMaxwellGpuBackend {
     fn submit_gpfifo(
         &mut self,
@@ -1588,6 +1603,15 @@ fn attach_maxwell_gpu_backend_with_options(
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
     guard.attach_gpu_backend(Box::new(backend));
     Ok(diag)
+}
+
+/// Detaches the GPU backend from `nvdrv_state` so [`CliMaxwellGpuBackend::drop`] flushes the
+/// Vulkan worker, persists any `VkPipelineCache`, and syncs teardown counters into `gpu_diag`
+/// before the final diagnostic snapshot is read (`[B1]`).
+fn detach_gpu_backend_from_nvdrv(nvdrv_state: &Arc<Mutex<NvDrvState>>) {
+    if let Ok(mut guard) = nvdrv_state.lock() {
+        guard.detach_gpu_backend();
+    }
 }
 
 #[cfg(test)]
@@ -3997,6 +4021,7 @@ where
         return Err(err);
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
+    detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
     Ok((
         report,
         snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
@@ -4173,6 +4198,7 @@ where
         return Err(err);
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
+    detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
     Ok((
         report,
         snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
@@ -5352,6 +5378,7 @@ where
         }
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
+    detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
     Ok((
         outcome,
         snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
@@ -5951,11 +5978,32 @@ fn format_run_report_text(
             entry.triggered_fault_or_break
         );
     }
+    append_text_gpu_exec_diag(&mut out, report, gpu_exec_diag);
+    if let Some(romfs) = romfs_diag {
+        let _ = writeln!(
+            out,
+            "romfs_diag: romfs_io_errors={} romfs_open_files={} romfs_evictions={}",
+            romfs.io_errors, romfs.open_files, romfs.evictions
+        );
+        if romfs.io_errors > 0
+            && let Some(ref err) = romfs.last_io_error
+        {
+            let _ = writeln!(out, "romfs_last_io_error: {err}");
+        }
+    }
+    out
+}
+
+fn append_text_gpu_exec_diag(
+    out: &mut String,
+    report: &RunReport,
+    gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
+) {
     match gpu_exec_diag {
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -5973,6 +6021,7 @@ fn format_run_report_text(
                 diag.pipeline_cache_loaded,
                 diag.pipeline_cache_rebuilt,
                 diag.pipeline_cache_saved,
+                diag.pipeline_cache_save_errors,
                 diag.shader_watchdog_reports,
                 diag.failed_shader_dump_errors,
                 diag.ssbo_probed_bytes,
@@ -5993,6 +6042,11 @@ fn format_run_report_text(
             {
                 let _ = writeln!(out, "last_failed_shader_dump_error: {last}");
             }
+            if diag.pipeline_cache_save_errors > 0
+                && let Some(ref last) = diag.last_pipeline_cache_save_error
+            {
+                let _ = writeln!(out, "last_pipeline_cache_save_error: {last}");
+            }
             for (detail, count) in &diag.exec_errors {
                 let _ = writeln!(out, "gpu_exec_error: count={count} detail={detail}");
             }
@@ -6008,19 +6062,6 @@ fn format_run_report_text(
             );
         }
     }
-    if let Some(romfs) = romfs_diag {
-        let _ = writeln!(
-            out,
-            "romfs_diag: romfs_io_errors={} romfs_open_files={} romfs_evictions={}",
-            romfs.io_errors, romfs.open_files, romfs.evictions
-        );
-        if romfs.io_errors > 0
-            && let Some(ref err) = romfs.last_io_error
-        {
-            let _ = writeln!(out, "romfs_last_io_error: {err}");
-        }
-    }
-    out
 }
 
 fn format_run_report_json(
@@ -6163,7 +6204,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -6177,6 +6218,7 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.pipeline_cache_loaded,
         diag.pipeline_cache_rebuilt,
         diag.pipeline_cache_saved,
+        diag.pipeline_cache_save_errors,
         diag.shader_watchdog_reports,
         diag.failed_shader_dump_errors,
         diag.ssbo_probed_bytes,
@@ -6197,6 +6239,15 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         let _ = write!(
             out,
             ",\"last_failed_shader_dump_error\":\"{}\"",
+            json_escape(last)
+        );
+    }
+    if diag.pipeline_cache_save_errors > 0
+        && let Some(ref last) = diag.last_pipeline_cache_save_error
+    {
+        let _ = write!(
+            out,
+            ",\"last_pipeline_cache_save_error\":\"{}\"",
             json_escape(last)
         );
     }
@@ -10264,6 +10315,8 @@ mod tests {
         gpu_diag.pipeline_cache_loaded = 1;
         gpu_diag.pipeline_cache_rebuilt = 2;
         gpu_diag.pipeline_cache_saved = 3;
+        gpu_diag.pipeline_cache_save_errors = 1;
+        gpu_diag.last_pipeline_cache_save_error = Some(String::from("disk full"));
         gpu_diag.shader_watchdog_reports = 2;
         gpu_diag.last_shader_watchdog =
             Some(String::from("pass=lower elapsed_ms=250 ir_nodes=9000"));
@@ -10304,7 +10357,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -10318,8 +10371,9 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
+        assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
         );
@@ -10371,6 +10425,8 @@ mod tests {
         assert_eq!(zero_gpu.pipeline_cache_loaded, 0);
         assert_eq!(zero_gpu.pipeline_cache_rebuilt, 0);
         assert_eq!(zero_gpu.pipeline_cache_saved, 0);
+        assert_eq!(zero_gpu.pipeline_cache_save_errors, 0);
+        assert!(zero_gpu.last_pipeline_cache_save_error.is_none());
         assert_eq!(super::default_pipeline_cache_path(None), None);
         assert_eq!(
             super::default_pipeline_cache_path(Some(std::path::Path::new("/sd"))),
@@ -10385,6 +10441,7 @@ mod tests {
         assert_eq!(zero_gpu.ssbo_probed_bytes, 0);
         assert_eq!(zero_gpu.ssbo_alias_rejects, 0);
         zero_gpu.last_shader_watchdog = Some(String::from("ignored_when_zero"));
+        zero_gpu.last_pipeline_cache_save_error = Some(String::from("ignored_when_zero"));
         let zero_romfs = super::CliRomFsDiagnostics {
             io_errors: 0,
             last_io_error: Some(String::from("ignored_when_zero")),
@@ -10408,6 +10465,7 @@ mod tests {
             "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":2,\"romfs_evictions\":0}"
         ));
         assert!(!json_zero.contains("last_shader_watchdog"));
+        assert!(!json_zero.contains("last_pipeline_cache_save_error"));
         assert!(!json_zero.contains("romfs_last_io_error"));
         let text_zero = super::format_run_report_text(
             &resolved,
@@ -10422,6 +10480,7 @@ mod tests {
                 .contains("romfs_diag: romfs_io_errors=0 romfs_open_files=2 romfs_evictions=0\n")
         );
         assert!(!text_zero.contains("last_shader_watchdog"));
+        assert!(!text_zero.contains("last_pipeline_cache_save_error"));
         assert!(!text_zero.contains("romfs_last_io_error"));
     }
 
@@ -21647,5 +21706,131 @@ mod tests {
             resolution_scale: viberden_session::ResolutionScale::Native,
         };
         assert!(crate::replay::run_replay(&maxwell_gpu, Ok(None)).is_err());
+    }
+
+    #[test]
+    fn w27f_cli_nvdrv_pipeline_cache_cold_save_and_warm_reload_diag() {
+        use std::sync::Arc;
+        use viberden_gpu_core::maxwell::maxwell3d_reg;
+        use viberden_hos::ipc::IpcBridge as _;
+        use viberden_hos::services::nvdrv::NvResult;
+
+        let dir =
+            std::env::temp_dir().join(format!("viberden_w27f_cli_pcache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_path = dir.join("maxwell3d.vkcache");
+
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x2F; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        let run_once = |path: PathBuf| -> super::CliGpuExecDiagnostics {
+            run_with_single_host(TEST_DRAM_BYTES, |host| {
+                let mut publisher = HostMappingPublisher::new(host.as_ref());
+                let mut booted = boot_nro_guest(
+                    &nro_bytes,
+                    Platform::Switch1,
+                    DramLayout::Gb4,
+                    TEST_DRAM_BYTES,
+                    None,
+                    Box::new(MemorySdFs::new()),
+                    &mut publisher,
+                )?;
+                let policies = PolicySet::resolve(&[], None).effective;
+                let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+                    &booted.nvdrv_state,
+                    vec![Arc::clone(host)],
+                    &policies,
+                    false,
+                    None,
+                    viberden_session::ResolutionScale::Native,
+                    Some(path),
+                    None,
+                    None,
+                    None,
+                )?;
+                let base_va = booted.plan.stack_base_va.get();
+                let gpu_mem_guest_va = base_va + 0x1000;
+                let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+                let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+                booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+                let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+                let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+                let tls_va = booted.plan.tls_va;
+                let mut client = NvDrvTestClient {
+                    booted: &mut booted,
+                    hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                    host_ops: SingleHostOps {
+                        publisher: &mut publisher,
+                    },
+                    tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(
+                        tls_va, 1,
+                    ),
+                    nv_gh,
+                    a_addr: base_va,
+                    inline_addr: base_va + 0x400,
+                    b_addr: base_va + 0x800,
+                };
+                let (gpu_fd, gpu_base) =
+                    client.setup_gpu_channel_and_map(tmem_gh, gpu_mem_guest_va, 0x3000);
+                let rt_gpu = gpu_base;
+                let hdr_inc = |subch: u32, method: u16, count: u32| -> u32 {
+                    (1_u32 << 29) | (count << 16) | (subch << 13) | u32::from(method)
+                };
+                let mut pb = Vec::new();
+                pb.extend_from_slice(&[hdr_inc(0, 0x0000, 1), 0xB197]);
+                pb.push(hdr_inc(0, maxwell3d_reg::RT_BASE, 7));
+                pb.extend_from_slice(&[
+                    u32::try_from(rt_gpu >> 32).unwrap(),
+                    rt_gpu as u32,
+                    16, // linear pitch for 4x4 RGBA8
+                    4,
+                    0xD5, // A8B8G8R8_UNORM
+                    0x10, // Linear layout
+                    1,
+                ]);
+                pb.push(hdr_inc(0, maxwell3d_reg::CLEAR_COLOR_BASE, 4));
+                pb.extend_from_slice(&[
+                    0.0_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                ]);
+                pb.extend_from_slice(&[hdr_inc(0, maxwell3d_reg::CLEAR_SURFACE, 1), 0x3C]);
+                assert_eq!(
+                    client.submit_words(gpu_fd, gpu_mem_guest_va + 0x1000, gpu_base + 0x1000, &pb,),
+                    NvResult::Success.as_u32()
+                );
+                super::detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
+                Ok(super::snapshot_gpu_exec_diag_with_nvdrv(
+                    &gpu_diag,
+                    &booted.nvdrv_state,
+                ))
+            })
+            .unwrap()
+        };
+
+        // 1. Cold run: detaching backend flushes & saves .vkcache before snapshot -> saved == 1!
+        let cold = run_once(cache_path.clone());
+        assert_eq!(cold.clears_3d, 1);
+        assert_eq!(cold.pipeline_cache_loaded, 0);
+        assert_eq!(cold.pipeline_cache_saved, 1);
+        assert_eq!(cold.pipeline_cache_save_errors, 0);
+        assert!(cache_path.is_file());
+
+        // 2. Warm run: reloads .vkcache -> loaded == 1, saved == 1, save_errors == 0!
+        let warm = run_once(cache_path);
+        assert_eq!(warm.pipeline_cache_loaded, 1);
+        assert_eq!(warm.pipeline_cache_rebuilt, 0);
+        assert_eq!(warm.pipeline_cache_saved, 1);
+        assert_eq!(warm.pipeline_cache_save_errors, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,6 +8,7 @@ pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
+pub mod fermi_2d_sink;
 pub mod headless;
 pub mod kepler_compute_sink;
 pub mod maxwell_3d;
@@ -35,6 +36,7 @@ pub use device_policy::{
     VENDOR_INTEL, VENDOR_MESA, VENDOR_NVIDIA, VENDOR_QUALCOMM, VulkanApiVersion,
     decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
 };
+pub use fermi_2d_sink::{VkFermi2dSink, VkFermi2dSinkConfig};
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
 pub use maxwell_3d::{

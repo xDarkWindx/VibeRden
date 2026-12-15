@@ -7,7 +7,7 @@ use crate::contract::{
 };
 use crate::ir::{
     AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SsboBinding, SysVal,
-    Texture2dBinding, ValueId,
+    TexTarget, Texture2dBinding, ValueId,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -142,7 +142,7 @@ pub fn collect_resources(
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dynamic_cbuf_mask: u32 = 0;
-    let mut tex_keys: BTreeSet<(Option<u32>, u32)> = BTreeSet::new();
+    let mut tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>> = BTreeMap::new();
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
     let mut uses_local_mem = false;
@@ -172,31 +172,16 @@ pub fn collect_resources(
                     let entry = cbuf_max.entry(binding).or_insert(0);
                     *entry = (*entry).max(DYNAMIC_CBUF_MAX_BYTE_OFFSET);
                 }
-                Inst::SampleTex2d {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    ..
-                }
-                | Inst::FetchTex2d {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    ..
-                }
-                | Inst::SampleTex2dGrad {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    ..
-                }
-                | Inst::QueryTex2dSize {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    ..
-                }
-                | Inst::QueryTex2dLevels {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                } => {
-                    tex_keys.insert((cbuf_binding, cbuf_byte_offset));
+                Inst::SampleTex2d { .. }
+                | Inst::FetchTex2d { .. }
+                | Inst::SampleTex2dGrad { .. }
+                | Inst::QueryTex2dSize { .. }
+                | Inst::QueryTex2dLevels { .. }
+                | Inst::SampleTex { .. }
+                | Inst::FetchTex { .. }
+                | Inst::GatherTex { .. }
+                | Inst::SampleTexGrad { .. } => {
+                    record_tex_inst(&node.inst, &mut tex_keys)?;
                 }
                 Inst::LoadAttr { attr } => {
                     inputs.insert(attr);
@@ -261,7 +246,7 @@ fn finalize_collected_resources(
     program: &mut IrProgram,
     cbuf_max: BTreeMap<u32, u32>,
     dynamic_cbuf_mask: u32,
-    tex_keys: BTreeSet<(Option<u32>, u32)>,
+    tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>>,
     ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
     local_mem: (bool, u32),
     shared_mem: (bool, u32),
@@ -283,7 +268,7 @@ fn finalize_collected_resources(
     program.resources.cbufs = cbufs;
     program.resources.dynamic_cbuf_mask = dynamic_cbuf_mask;
     let mut textures_2d = Vec::with_capacity(tex_keys.len());
-    for (idx, (cbuf_binding, cbuf_byte_offset)) in tex_keys.into_iter().enumerate() {
+    for (idx, ((cbuf_binding, cbuf_byte_offset), target)) in tex_keys.into_iter().enumerate() {
         let slot = u32::try_from(idx).unwrap_or(u32::MAX);
         let binding =
             resolve_descriptor_binding(program.stage, BindingClass::CombinedImageSampler, slot)?;
@@ -291,6 +276,7 @@ fn finalize_collected_resources(
             binding,
             cbuf_binding,
             cbuf_byte_offset,
+            target: target.unwrap_or(TexTarget::Color2D),
         });
     }
     program.resources.textures_2d = textures_2d;
@@ -362,6 +348,83 @@ fn finalize_collected_resources(
     program.resources.output_attrs = outputs.into_iter().collect();
     program.resources.sys_vals = sys_vals.into_iter().collect();
     program.resources.uses_discard = uses_discard;
+    Ok(())
+}
+
+fn record_tex_inst(
+    inst: &Inst,
+    tex_keys: &mut BTreeMap<(Option<u32>, u32), Option<TexTarget>>,
+) -> Result<(), ShaderError> {
+    let (key, target) = match *inst {
+        Inst::SampleTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            ..
+        }
+        | Inst::FetchTex2d {
+            cbuf_binding,
+            cbuf_byte_offset,
+            ..
+        }
+        | Inst::SampleTex2dGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            ..
+        } => ((cbuf_binding, cbuf_byte_offset), Some(TexTarget::Color2D)),
+        Inst::QueryTex2dSize {
+            cbuf_binding,
+            cbuf_byte_offset,
+            ..
+        }
+        | Inst::QueryTex2dLevels {
+            cbuf_binding,
+            cbuf_byte_offset,
+        } => ((cbuf_binding, cbuf_byte_offset), None),
+        Inst::SampleTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        }
+        | Inst::FetchTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        }
+        | Inst::GatherTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        }
+        | Inst::SampleTexGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        } => ((cbuf_binding, cbuf_byte_offset), Some(target)),
+        _ => return Ok(()),
+    };
+    match tex_keys.entry(key) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(target);
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            if let Some(new_t) = target {
+                match *o.get() {
+                    None => *o.get_mut() = Some(new_t),
+                    Some(old_t) if old_t != new_t => {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "conflicting texture target types on same handle",
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -888,6 +951,7 @@ mod tests {
                 binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
             }
         );
         assert_eq!(
@@ -896,6 +960,7 @@ mod tests {
                 binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 19),
                 cbuf_binding: None,
                 cbuf_byte_offset: 76,
+                target: TexTarget::Color2D,
             }
         );
         assert_eq!(

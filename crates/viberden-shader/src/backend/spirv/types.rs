@@ -8,9 +8,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 use crate::backend::spirv::ops::{
-    CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_GROUP_NON_UNIFORM, CAP_IMAGE_QUERY, CAP_SHADER, OP_CAPABILITY,
-    OP_TYPE_ARRAY, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
-    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+    CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_GROUP_NON_UNIFORM, CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY,
+    CAP_SAMPLED_1D, CAP_SAMPLED_CUBE_ARRAY, CAP_SHADER, OP_CAPABILITY, OP_TYPE_ARRAY,
+    OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE,
+    OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
 };
 
 /// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
@@ -22,12 +23,18 @@ impl SpvCapabilities {
     pub(super) const GROUP_NON_UNIFORM: u64 = 1 << 1;
     pub(super) const IMAGE_QUERY: u64 = 1 << 2;
     pub(super) const ATOMIC_FLOAT32_ADD_EXT: u64 = 1 << 3;
+    pub(super) const SAMPLED_1D: u64 = 1 << 4;
+    pub(super) const SAMPLED_CUBE_ARRAY: u64 = 1 << 5;
+    pub(super) const IMAGE_GATHER_EXTENDED: u64 = 1 << 6;
 
-    const ORDERED_CAPS: [(u64, u32); 4] = [
+    const ORDERED_CAPS: [(u64, u32); 7] = [
         (Self::SHADER, CAP_SHADER),
         (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
         (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
         (Self::ATOMIC_FLOAT32_ADD_EXT, CAP_ATOMIC_FLOAT32_ADD_EXT),
+        (Self::SAMPLED_1D, CAP_SAMPLED_1D),
+        (Self::SAMPLED_CUBE_ARRAY, CAP_SAMPLED_CUBE_ARRAY),
+        (Self::IMAGE_GATHER_EXTENDED, CAP_IMAGE_GATHER_EXTENDED),
     ];
 
     #[must_use]
@@ -56,14 +63,38 @@ impl SpvCapabilities {
 /// Structural key for lazily interned SPIR-V composite, integer, image, and pointer types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SpvTypeKey {
-    Int { width: u32, signed: bool },
-    Vector { elem: u32, count: u32 },
-    Pointer { storage: u32, pointee: u32 },
-    StructPair { first: u32, second: u32 },
-    Image2d { sampled_ty: u32 },
-    SampledImage { image_ty: u32 },
-    Array { elem: u32, len_const: u32 },
-    RuntimeArray { elem: u32 },
+    Int {
+        width: u32,
+        signed: bool,
+    },
+    Vector {
+        elem: u32,
+        count: u32,
+    },
+    Pointer {
+        storage: u32,
+        pointee: u32,
+    },
+    StructPair {
+        first: u32,
+        second: u32,
+    },
+    Image {
+        sampled_ty: u32,
+        dim: u32,
+        arrayed: bool,
+        ms: bool,
+    },
+    SampledImage {
+        image_ty: u32,
+    },
+    Array {
+        elem: u32,
+        len_const: u32,
+    },
+    RuntimeArray {
+        elem: u32,
+    },
 }
 
 /// Emits the SPIR-V `OpType*` instruction for `key` with result ID `id`.
@@ -81,9 +112,27 @@ pub(super) fn emit_type_op(key: SpvTypeKey, id: u32, out: &mut Vec<u32>) {
         SpvTypeKey::StructPair { first, second } => {
             push_op(out, OP_TYPE_STRUCT, &[id, first, second]);
         }
-        SpvTypeKey::Image2d { sampled_ty } => {
-            // OpTypeImage: SampledType, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
-            push_op(out, OP_TYPE_IMAGE, &[id, sampled_ty, 1, 0, 0, 0, 1, 0]);
+        SpvTypeKey::Image {
+            sampled_ty,
+            dim,
+            arrayed,
+            ms,
+        } => {
+            // OpTypeImage: SampledType, Dim, Depth=0, Arrayed, MS, Sampled=1, Format=Unknown(0)
+            push_op(
+                out,
+                OP_TYPE_IMAGE,
+                &[
+                    id,
+                    sampled_ty,
+                    dim,
+                    0,
+                    u32::from(arrayed),
+                    u32::from(ms),
+                    1,
+                    0,
+                ],
+            );
         }
         SpvTypeKey::SampledImage { image_ty } => {
             push_op(out, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
@@ -237,7 +286,12 @@ mod tests {
                 first: 4,
                 second: 4,
             },
-            SpvTypeKey::Image2d { sampled_ty: 5 },
+            SpvTypeKey::Image {
+                sampled_ty: 5,
+                dim: 1,
+                arrayed: false,
+                ms: false,
+            },
             SpvTypeKey::SampledImage { image_ty: 14 },
             SpvTypeKey::Pointer {
                 storage: STORAGE_OUTPUT,

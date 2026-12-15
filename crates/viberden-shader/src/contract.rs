@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 15;
+pub const TRANSLATOR_REVISION: u32 = 16;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -297,6 +297,10 @@ pub struct DeviceCaps {
     pub supports_buffer_i64_atomics: bool,
     /// `VK_EXT_robustness2::robustBufferAccess2` (required for fail-closed SSBO OOB protection, `#241`).
     pub supports_robust_buffer_access2: bool,
+    /// `VkPhysicalDeviceFeatures::imageCubeArray` (gates `CubeArray` / `SampledCubeArray`).
+    pub supports_image_cube_array: bool,
+    /// `VkPhysicalDeviceFeatures::shaderImageGatherExtended` (gates dynamic `TLD4` `Offset`).
+    pub supports_image_gather_extended: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -315,6 +319,8 @@ impl Default for DeviceCaps {
             supports_buffer_f32_atomic_add: false,
             supports_buffer_i64_atomics: false,
             supports_robust_buffer_access2: false,
+            supports_image_cube_array: false,
+            supports_image_gather_extended: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -361,6 +367,12 @@ impl DeviceCaps {
         }
         if self.supports_robust_buffer_access2 {
             bits = bits.wrapping_add(1 << 7);
+        }
+        if self.supports_image_cube_array {
+            bits = bits.wrapping_add(1 << 8);
+        }
+        if self.supports_image_gather_extended {
+            bits = bits.wrapping_add(1 << 9);
         }
         bits
     }
@@ -565,6 +577,11 @@ pub struct TranslateConfig {
     /// (Maxwell 3D `MANDATED_EARLY_Z` `0x0210` / SPH `early_fragment_tests`). Fails closed if
     /// `FragDepth` / `DepthReplacing` is active (cannot preserve early-Z equivalence).
     pub mandated_early_z: bool,
+    /// Bitmask of texture binding ranks (`0..128`) whose bound Maxwell TIC has
+    /// `normalized_coords == false`. For each set bit, the shader divides float spatial
+    /// coordinates by `vecN(OpImageQuerySizeLod(img, 0))` instead of using Vulkan
+    /// `unnormalizedCoordinates` samplers.
+    pub unnormalized_tex_mask: u128,
 }
 
 impl Default for TranslateConfig {
@@ -584,6 +601,7 @@ impl Default for TranslateConfig {
             viewport_swizzle: ViewportSwizzle::IDENTITY,
             convert_depth_mode_minus_one_to_one: false,
             mandated_early_z: false,
+            unnormalized_tex_mask: 0,
         }
     }
 }
@@ -774,6 +792,13 @@ impl ShaderCacheKey {
                 }
             }
             _ => hasher.write_u64(0),
+        }
+        if config.unnormalized_tex_mask != 0 {
+            let lo =
+                u64::try_from(config.unnormalized_tex_mask & u128::from(u64::MAX)).unwrap_or(0);
+            let hi = u64::try_from(config.unnormalized_tex_mask >> 64).unwrap_or(0);
+            hasher.write_u64(lo);
+            hasher.write_u64(hi);
         }
         Self(hasher.finish())
     }
@@ -1078,12 +1103,14 @@ mod tests {
             supports_buffer_f32_atomic_add: true,
             supports_buffer_i64_atomics: true,
             supports_robust_buffer_access2: true,
+            supports_image_cube_array: true,
+            supports_image_gather_extended: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
         assert_eq!(
             custom_caps.caps_bits(),
-            (64u64 << 32) | (64u64 << 16) | 0xFF
+            (64u64 << 32) | (64u64 << 16) | 0x3FF
         );
         assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
         for (raw_align, expected) in [

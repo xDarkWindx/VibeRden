@@ -180,10 +180,51 @@ pub enum Inst {
         lod: ValueId,
         component: u8,
     },
-    /// Queries 2D texture mipmap level count (`TXQ`/`TXQ_b` -> `OpImageQueryLevels`).
+    /// Queries texture mipmap level count (`TXQ`/`TXQ_b` -> `OpImageQueryLevels`).
     QueryTex2dLevels {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+    },
+    /// General texture sample (`TEXS` extended modes, `TEX`/`TEX_b` with LOD/bias/dref/aoffi/targets).
+    /// Result is `IrType::F32` when `dref.is_some()`, otherwise `IrType::Vec4F32`.
+    SampleTex {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
+        lod: TexLodMode,
+        dref: Option<ValueId>,
+        offset: [Option<ValueId>; 3],
+    },
+    /// General integer-coordinate texture fetch (`TLD`/`TLD_b`/`TLDS` for 1D/2D/Array2D/2DMS/3D/etc.).
+    FetchTex {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
+        lod: ValueId,
+        sample_index: Option<ValueId>,
+        offset: [Option<ValueId>; 3],
+    },
+    /// Texture gather (`TLD4`/`TLD4_b`/`TLD4S`, color or shadow `dref`); always returns `IrType::Vec4F32`.
+    GatherTex {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
+        component: u8,
+        dref: Option<ValueId>,
+        offset: [Option<ValueId>; 3],
+    },
+    /// Explicit-gradient texture sample (`TXD`/`TXD_b` for 1D/Array1D/2D/Array2D/3D/Cube + aoffi).
+    SampleTexGrad {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
+        ddx: [Option<ValueId>; 3],
+        ddy: [Option<ValueId>; 3],
+        offset: [Option<ValueId>; 3],
     },
     /// Extracts a scalar `F32` component (`0..4`) from a `Vec4F32` value (`OpCompositeExtract`).
     Vec4ExtractF32 {
@@ -436,16 +477,92 @@ pub struct CbufBinding {
     pub max_byte_offset: u32,
 }
 
-/// Bound/bindless 2D combined image sampler descriptor usage summary (unbounded slot count).
+/// Texture dimensionality / target type for Maxwell texture operations and SPIR-V `OpTypeImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum TexTarget {
+    Color1D,
+    ColorArray1D,
+    #[default]
+    Color2D,
+    ColorArray2D,
+    Color2DMs,
+    Color3D,
+    ColorCube,
+    ColorArrayCube,
+}
+
+impl TexTarget {
+    /// SPIR-V `Dim` operand (`0=1D, 1=2D, 2=3D, 3=Cube`).
+    #[must_use]
+    pub const fn spirv_dim(self) -> u32 {
+        match self {
+            Self::Color1D | Self::ColorArray1D => 0,
+            Self::Color2D | Self::ColorArray2D | Self::Color2DMs => 1,
+            Self::Color3D => 2,
+            Self::ColorCube | Self::ColorArrayCube => 3,
+        }
+    }
+
+    /// True when the SPIR-V `OpTypeImage` `Arrayed` operand is `1`.
+    #[must_use]
+    pub const fn is_arrayed(self) -> bool {
+        matches!(
+            self,
+            Self::ColorArray1D | Self::ColorArray2D | Self::ColorArrayCube
+        )
+    }
+
+    /// True when the SPIR-V `OpTypeImage` `MS` operand is `1`.
+    #[must_use]
+    pub const fn is_ms(self) -> bool {
+        matches!(self, Self::Color2DMs)
+    }
+
+    /// Number of spatial coordinate components (excluding array layer): `1`, `2`, or `3`.
+    #[must_use]
+    pub const fn spatial_dims(self) -> u8 {
+        match self {
+            Self::Color1D | Self::ColorArray1D => 1,
+            Self::Color2D | Self::ColorArray2D | Self::Color2DMs => 2,
+            Self::Color3D | Self::ColorCube | Self::ColorArrayCube => 3,
+        }
+    }
+
+    /// Total coordinate vector length (spatial + optional array layer): `1..=4`.
+    #[must_use]
+    pub const fn coord_components(self) -> u8 {
+        match self {
+            Self::Color1D => 1,
+            Self::ColorArray1D | Self::Color2D | Self::Color2DMs => 2,
+            Self::ColorArray2D | Self::Color3D | Self::ColorCube => 3,
+            Self::ColorArrayCube => 4,
+        }
+    }
+}
+
+/// LOD selection mode for [`Inst::SampleTex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TexLodMode {
+    /// Implicit derivative-based LOD (`OpImageSampleImplicitLod` / `OpImageSampleDrefImplicitLod`).
+    Implicit,
+    /// Implicit LOD with additive float bias (`IMAGE_OPERAND_BIAS`).
+    Bias(ValueId),
+    /// Explicit float LOD (`OpImageSampleExplicitLod` / `OpImageSampleDrefExplicitLod` with `Lod`).
+    ExplicitLod(ValueId),
+}
+
+/// Bound/bindless combined image sampler descriptor usage summary (unbounded slot count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Texture2dBinding {
-    /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`>= TEXTURE_2D_BINDING_BASE`).
+    /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`>= COMBINED_IMAGE_SAMPLER_BINDING_BASE`).
     pub binding: u32,
     /// Explicit guest Maxwell constant buffer bank for bindless `*_b` handles (`None` uses the
     /// stage's bound texture cbuf slot from Maxwell register `0x0982`).
     pub cbuf_binding: Option<u32>,
     /// Guest Maxwell texture handle byte offset in the texture constant buffer (`cbuf_offset * 4`).
     pub cbuf_byte_offset: u32,
+    /// Texture dimensionality/array/MS target derived from shader instructions.
+    pub target: TexTarget,
 }
 
 /// Reserved metadata for Ampere/Switch 2 bindless, storage, and BDA pointer tracking (§8.3).

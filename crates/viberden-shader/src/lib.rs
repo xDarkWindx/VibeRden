@@ -34,8 +34,8 @@ pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap}
 pub use ir::{
     AtomicOp, AttrId, BarrierScope, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst,
     InstNode, IrPassBudget, IrPassWatchdog, IrProgram, IrType, LocalId, LocalVar, MemoCache,
-    ResourceInfo, SsboBinding, SysVal, TEXTURE_2D_BINDING_BASE, Texture2dBinding, ValueId,
-    WatchdogReport,
+    ResourceInfo, SsboBinding, SysVal, TEXTURE_2D_BINDING_BASE, TexLodMode, TexTarget,
+    Texture2dBinding, ValueId, WatchdogReport,
 };
 
 use std::time::Instant;

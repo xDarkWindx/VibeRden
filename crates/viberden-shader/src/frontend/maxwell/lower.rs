@@ -873,6 +873,9 @@ impl LowerCtx<'_> {
             MaxwellOpcode::Tld => self.lower_tld(raw, false, guard, off),
             MaxwellOpcode::TldB => self.lower_tld(raw, true, guard, off),
             MaxwellOpcode::Tlds => self.lower_tlds(raw, guard, off),
+            MaxwellOpcode::Tld4 => self.lower_tld4(raw, false, guard, off),
+            MaxwellOpcode::Tld4B => self.lower_tld4(raw, true, guard, off),
+            MaxwellOpcode::Tld4s => self.lower_tld4s(raw, guard, off),
             MaxwellOpcode::Txd => self.lower_txd(raw, false, guard, off),
             MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
             MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
@@ -2196,19 +2199,22 @@ mod tests {
             })
         ));
 
-        // Extended TEXS modes (2D.LZ, 2D.DC, 3D, CUBE, F16) fail closed with UnsupportedFeature.
-        for bad_texs in [
+        // Extended TEXS modes (2D.LZ, 2D.DC, 3D, CUBE, F16) now lower cleanly in Wave 22C;
+        // invalid encoding 14 still fails closed.
+        for ok_texs in [
             (0xD800u64 << 48) | (2u64 << 53) | (255u64 << 28) | PT, // 2D.LZ
             (0xD800u64 << 48) | (4u64 << 53) | (255u64 << 28) | PT, // 2D.DC
             (0xD800u64 << 48) | (10u64 << 53) | (255u64 << 28) | PT, // 3D
             (0xD800u64 << 48) | (12u64 << 53) | (255u64 << 28) | PT, // CUBE
             (0xD000u64 << 48) | (1u64 << 53) | (255u64 << 28) | PT, // F16 2D
         ] {
-            assert!(matches!(
-                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_texs, exit_pt()]), &cfg),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
+            assert!(lower_maxwell(&fs_hdr, &pack_bundles(&[ok_texs, exit_pt()]), &cfg).is_ok());
         }
+        let bad_texs_enc14 = (0xD800u64 << 48) | (14u64 << 53) | (255u64 << 28) | PT;
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[bad_texs_enc14, exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 
     #[test]

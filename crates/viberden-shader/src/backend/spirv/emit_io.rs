@@ -5,19 +5,23 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit::{SpirvBuilder, VarKey};
 use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
-    DEC_NO_CONTRACTION, GLSL_FMAX, GLSL_FMIN, GLSL_ROUND_EVEN, GLSL_UMIN, IMAGE_OPERAND_GRAD,
-    IMAGE_OPERAND_LOD, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH,
-    OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_DECORATE, OP_EXT_INST,
-    OP_FADD, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL,
-    OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL, OP_IMAGE, OP_IMAGE_FETCH,
-    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-    OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT,
-    OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL, OP_STORE,
-    OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, push_op,
+    DEC_NO_CONTRACTION, GLSL_FMAX, GLSL_FMIN, GLSL_ROUND_EVEN, GLSL_UMIN, IMAGE_OPERAND_BIAS,
+    IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_GRAD, IMAGE_OPERAND_LOD, IMAGE_OPERAND_OFFSET,
+    IMAGE_OPERAND_SAMPLE, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_F,
+    OP_DECORATE, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL,
+    OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL,
+    OP_FORD_NOT_EQUAL, OP_IADD, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
+    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_KILL, OP_LABEL, OP_LOAD,
+    OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE,
+    OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL,
+    OP_ULESS_THAN, push_op,
 };
 use crate::backend::spirv::types::SpvCapabilities;
 use crate::contract::{AlphaTestFunc, ColorOutputType, ShaderError, ShaderStage};
-use crate::ir::{AttrId, BlockId, Inst, IrProgram, SysVal, ValueId};
+use crate::ir::{AttrId, BlockId, Inst, IrProgram, SysVal, TexLodMode, TexTarget, ValueId};
 
 pub(super) fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
     match (stage, attr) {
@@ -529,6 +533,477 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
     Ok(res_id)
 }
 
+fn try_eval_const_i32(program: &IrProgram, id: ValueId) -> Option<i32> {
+    match program.get_inst(id).map(|n| &n.inst)? {
+        Inst::ConstU32(v) => Some(v.cast_signed()),
+        Inst::BitFieldExtract {
+            base,
+            offset,
+            count,
+            signed,
+        } => {
+            let b = match program.get_inst(*base).map(|n| &n.inst)? {
+                Inst::ConstU32(v) => *v,
+                _ => return None,
+            };
+            let off = match program.get_inst(*offset).map(|n| &n.inst)? {
+                Inst::ConstU32(v) => *v,
+                _ => return None,
+            };
+            let cnt = match program.get_inst(*count).map(|n| &n.inst)? {
+                Inst::ConstU32(v) => *v,
+                _ => return None,
+            };
+            if cnt == 0 || cnt > 32 || off >= 32 {
+                return None;
+            }
+            let raw = if cnt == 32 {
+                b >> off
+            } else {
+                (b >> off) & ((1u32 << cnt).saturating_sub(1))
+            };
+            if *signed && cnt < 32 {
+                let shift = 32u32.saturating_sub(cnt);
+                Some((raw.cast_signed() << shift) >> shift)
+            } else {
+                Some(raw.cast_signed())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn query_size_components(target: TexTarget) -> u32 {
+    match target {
+        TexTarget::Color1D => 1,
+        TexTarget::ColorArray1D
+        | TexTarget::Color2D
+        | TexTarget::Color2DMs
+        | TexTarget::ColorCube => 2,
+        TexTarget::ColorArray2D | TexTarget::Color3D | TexTarget::ColorArrayCube => 3,
+    }
+}
+
+fn emit_query_size_vec(b: &mut SpirvBuilder, target: TexTarget, si_id: u32, lod_id: u32) -> u32 {
+    b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
+    let ty_img = b.ty_image(target);
+    let img_id = b.alloc_id();
+    push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
+    let comps = query_size_components(target);
+    let res_ty = if comps == 1 {
+        b.ty_u32
+    } else {
+        b.ty_vec_u32(comps)
+    };
+    let size_id = b.alloc_id();
+    if target.is_ms() {
+        push_op(&mut b.body, OP_IMAGE_QUERY_SIZE, &[res_ty, size_id, img_id]);
+    } else {
+        push_op(
+            &mut b.body,
+            OP_IMAGE_QUERY_SIZE_LOD,
+            &[res_ty, size_id, img_id, lod_id],
+        );
+    }
+    size_id
+}
+
+fn emit_float_coord_vec(
+    b: &mut SpirvBuilder,
+    target: TexTarget,
+    rank: u32,
+    si_id: u32,
+    coords: [Option<ValueId>; 4],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let total = usize::from(target.coord_components());
+    let mut ids = [0u32; 4];
+    for (slot, opt_v) in ids.iter_mut().zip(coords.iter()).take(total) {
+        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "missing texture coordinate component",
+        })?;
+        *slot = lookup_val(vid, val_map)?;
+    }
+    if b.is_tex_unnormalized(rank)
+        && !matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube)
+    {
+        let lod0 = b.const_u32(0);
+        let size_vec = emit_query_size_vec(b, target, si_id, lod0);
+        let size_comps = query_size_components(target);
+        let spatial = usize::from(target.spatial_dims());
+        for (i, coord_slot) in ids.iter_mut().enumerate().take(spatial) {
+            let dim_u = if size_comps == 1 {
+                size_vec
+            } else {
+                let d = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[b.ty_u32, d, size_vec, u32::try_from(i).unwrap_or(0)],
+                );
+                d
+            };
+            let dim_f = b.alloc_id();
+            push_op(&mut b.body, OP_CONVERT_U_TO_F, &[b.ty_f32, dim_f, dim_u]);
+            let norm = b.alloc_id();
+            push_op(&mut b.body, OP_FDIV, &[b.ty_f32, norm, *coord_slot, dim_f]);
+            *coord_slot = norm;
+        }
+    }
+    if total == 1 {
+        return Ok(ids[0]);
+    }
+    let ty = b.ty_vec_f32(u32::try_from(total).unwrap_or(2));
+    let coord_id = b.alloc_id();
+    let mut ops = Vec::with_capacity(total.saturating_add(2));
+    ops.push(ty);
+    ops.push(coord_id);
+    ops.extend(ids.into_iter().take(total));
+    push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops);
+    Ok(coord_id)
+}
+
+fn emit_aoffi_operand(
+    b: &mut SpirvBuilder,
+    target: TexTarget,
+    offset: [Option<ValueId>; 3],
+    allow_runtime_offset: bool,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<Option<(u32, u32)>, ShaderError> {
+    let dims = usize::from(target.spatial_dims());
+    if offset.iter().take(dims).all(Option::is_none) {
+        return Ok(None);
+    }
+    let mut const_vals = [0i32; 3];
+    let mut all_const = true;
+    for (slot, opt_v) in const_vals.iter_mut().zip(offset.iter()).take(dims) {
+        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "incomplete AOFFI offset vector",
+        })?;
+        if let Some(c) = try_eval_const_i32(b.ir_program, vid) {
+            *slot = c;
+        } else {
+            all_const = false;
+            break;
+        }
+    }
+    if all_const {
+        if dims == 1 {
+            let cid = b.const_i32(const_vals[0]);
+            return Ok(Some((IMAGE_OPERAND_CONST_OFFSET, cid)));
+        }
+        let mut cids = Vec::with_capacity(dims);
+        for &val in const_vals.iter().take(dims) {
+            cids.push(b.const_i32(val));
+        }
+        let ty = b.ty_vec_i32(u32::try_from(dims).unwrap_or(2));
+        let comp_id = b.const_composite(ty, &cids);
+        return Ok(Some((IMAGE_OPERAND_CONST_OFFSET, comp_id)));
+    }
+    if !allow_runtime_offset {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
+        });
+    }
+    if !b.device_caps.supports_image_gather_extended {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "dynamic TLD4 AOFFI requires VkPhysicalDeviceFeatures::shaderImageGatherExtended",
+        });
+    }
+    b.capabilities
+        .enable(SpvCapabilities::IMAGE_GATHER_EXTENDED);
+    let ty_i32 = b.ty_i32();
+    let mut i32_ids = [0u32; 3];
+    for (slot, opt_v) in i32_ids.iter_mut().zip(offset.iter()).take(dims) {
+        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "incomplete AOFFI offset vector",
+        })?;
+        let u_id = lookup_val(vid, val_map)?;
+        let s_id = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[ty_i32, s_id, u_id]);
+        *slot = s_id;
+    }
+    if dims == 1 {
+        return Ok(Some((IMAGE_OPERAND_OFFSET, i32_ids[0])));
+    }
+    let vec_ty = b.ty_vec_i32(u32::try_from(dims).unwrap_or(2));
+    let vec_id = b.alloc_id();
+    let mut ops = Vec::with_capacity(dims.saturating_add(2));
+    ops.push(vec_ty);
+    ops.push(vec_id);
+    ops.extend(i32_ids.into_iter().take(dims));
+    push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops);
+    Ok(Some((IMAGE_OPERAND_OFFSET, vec_id)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generalized SPIR-V sample emitter handles implicit/bias/explicit LOD, dref, and AOFFI"
+)]
+fn emit_sample_tex_general(
+    b: &mut SpirvBuilder,
+    cbuf_binding: Option<u32>,
+    cbuf_byte_offset: u32,
+    target: TexTarget,
+    coords: [Option<ValueId>; 4],
+    lod: TexLodMode,
+    dref: Option<ValueId>,
+    offset: [Option<ValueId>; 3],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let is_implicit = matches!(lod, TexLodMode::Implicit | TexLodMode::Bias(_));
+    if is_implicit && b.stage != ShaderStage::Fragment {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "implicit-LOD SampleTex only valid in fragment stage",
+        });
+    }
+    let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
+    let ty_si = b.ty_sampled_image(decl_target);
+    let si_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+
+    let mut img_mask = 0u32;
+    let mut extra = Vec::with_capacity(3);
+    match lod {
+        TexLodMode::Implicit => {}
+        TexLodMode::Bias(bias_v) => {
+            img_mask |= IMAGE_OPERAND_BIAS;
+            extra.push(lookup_val(bias_v, val_map)?);
+        }
+        TexLodMode::ExplicitLod(lod_v) => {
+            img_mask |= IMAGE_OPERAND_LOD;
+            extra.push(lookup_val(lod_v, val_map)?);
+        }
+    }
+    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, false, val_map)? {
+        img_mask |= off_bit;
+        extra.push(off_id);
+    }
+
+    let res_id = b.alloc_id();
+    let (opcode, res_ty) = match (dref.is_some(), is_implicit) {
+        (false, true) => (OP_IMAGE_SAMPLE_IMPLICIT_LOD, b.ty_vec4_f32),
+        (false, false) => (OP_IMAGE_SAMPLE_EXPLICIT_LOD, b.ty_vec4_f32),
+        (true, true) => (OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, b.ty_f32),
+        (true, false) => (OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, b.ty_f32),
+    };
+    let mut ops = Vec::with_capacity(extra.len().saturating_add(6));
+    ops.push(res_ty);
+    ops.push(res_id);
+    ops.push(si_id);
+    ops.push(coord_id);
+    if let Some(dv) = dref {
+        ops.push(lookup_val(dv, val_map)?);
+    }
+    if img_mask != 0 {
+        ops.push(img_mask);
+        ops.extend_from_slice(&extra);
+    }
+    push_op(&mut b.body, opcode, &ops);
+    Ok(res_id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generalized SPIR-V fetch emitter handles 1D/2D/Array/3D/2DMS coords, LOD, sample, and AOFFI"
+)]
+fn emit_fetch_tex_general(
+    b: &mut SpirvBuilder,
+    cbuf_binding: Option<u32>,
+    cbuf_byte_offset: u32,
+    target: TexTarget,
+    coords: [Option<ValueId>; 4],
+    lod: ValueId,
+    sample_index: Option<ValueId>,
+    offset: [Option<ValueId>; 3],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (var_id, decl_target, _) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
+    let ty_si = b.ty_sampled_image(decl_target);
+    let ty_img = b.ty_image(decl_target);
+    let si_id = b.alloc_id();
+    let img_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
+
+    let total = usize::from(target.coord_components());
+    let spatial = usize::from(target.spatial_dims());
+    let mut ids = [0u32; 4];
+    for (i, (slot, opt_v)) in ids.iter_mut().zip(coords.iter()).take(total).enumerate() {
+        let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "missing fetch coordinate component",
+        })?;
+        let mut cid = lookup_val(vid, val_map)?;
+        // Add AOFFI directly in integer coordinates (supports both constant and dynamic offsets!).
+        if i < spatial
+            && let Some(&Some(off_v)) = offset.get(i)
+        {
+            let off_id = lookup_val(off_v, val_map)?;
+            let added = b.alloc_id();
+            push_op(&mut b.body, OP_IADD, &[b.ty_u32, added, cid, off_id]);
+            cid = added;
+        }
+        *slot = cid;
+    }
+    let coord_id = if total == 1 {
+        ids[0]
+    } else {
+        let ty = b.ty_vec_u32(u32::try_from(total).unwrap_or(2));
+        let cid = b.alloc_id();
+        let mut ops = Vec::with_capacity(total.saturating_add(2));
+        ops.push(ty);
+        ops.push(cid);
+        ops.extend(ids.into_iter().take(total));
+        push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops);
+        cid
+    };
+    let res_id = b.alloc_id();
+    if let Some(samp_v) = sample_index {
+        let samp_id = lookup_val(samp_v, val_map)?;
+        push_op(
+            &mut b.body,
+            OP_IMAGE_FETCH,
+            &[
+                b.ty_vec4_f32,
+                res_id,
+                img_id,
+                coord_id,
+                IMAGE_OPERAND_SAMPLE,
+                samp_id,
+            ],
+        );
+    } else {
+        let lod_id = lookup_val(lod, val_map)?;
+        push_op(
+            &mut b.body,
+            OP_IMAGE_FETCH,
+            &[
+                b.ty_vec4_f32,
+                res_id,
+                img_id,
+                coord_id,
+                IMAGE_OPERAND_LOD,
+                lod_id,
+            ],
+        );
+    }
+    Ok(res_id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generalized SPIR-V gather emitter handles color/dref gather and 6-bit AOFFI"
+)]
+fn emit_gather_tex_general(
+    b: &mut SpirvBuilder,
+    cbuf_binding: Option<u32>,
+    cbuf_byte_offset: u32,
+    target: TexTarget,
+    coords: [Option<ValueId>; 4],
+    component: u8,
+    dref: Option<ValueId>,
+    offset: [Option<ValueId>; 3],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
+    let ty_si = b.ty_sampled_image(decl_target);
+    let si_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+
+    let mut ops = Vec::with_capacity(8);
+    let res_id = b.alloc_id();
+    ops.push(b.ty_vec4_f32);
+    ops.push(res_id);
+    ops.push(si_id);
+    ops.push(coord_id);
+    let opcode = if let Some(dv) = dref {
+        ops.push(lookup_val(dv, val_map)?);
+        OP_IMAGE_DREF_GATHER
+    } else {
+        ops.push(b.const_u32(u32::from(component & 3)));
+        OP_IMAGE_GATHER
+    };
+    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, true, val_map)? {
+        ops.push(off_bit);
+        ops.push(off_id);
+    }
+    push_op(&mut b.body, opcode, &ops);
+    Ok(res_id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generalized SPIR-V gradient emitter handles 1D/2D/Array targets and AOFFI"
+)]
+fn emit_sample_tex_grad_general(
+    b: &mut SpirvBuilder,
+    cbuf_binding: Option<u32>,
+    cbuf_byte_offset: u32,
+    target: TexTarget,
+    coords: [Option<ValueId>; 4],
+    ddx: [Option<ValueId>; 3],
+    ddy: [Option<ValueId>; 3],
+    offset: [Option<ValueId>; 3],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
+    let ty_si = b.ty_sampled_image(decl_target);
+    let si_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+
+    let dims = usize::from(target.spatial_dims());
+    let build_grad =
+        |b: &mut SpirvBuilder, arr: [Option<ValueId>; 3]| -> Result<u32, ShaderError> {
+            let mut gids = [0u32; 3];
+            for (slot, opt_v) in gids.iter_mut().zip(arr.iter()).take(dims) {
+                let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing gradient component",
+                })?;
+                *slot = lookup_val(vid, val_map)?;
+            }
+            if dims == 1 {
+                return Ok(gids[0]);
+            }
+            let ty = b.ty_vec_f32(u32::try_from(dims).unwrap_or(2));
+            let gid = b.alloc_id();
+            let mut ops = Vec::with_capacity(dims.saturating_add(2));
+            ops.push(ty);
+            ops.push(gid);
+            ops.extend(gids.into_iter().take(dims));
+            push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops);
+            Ok(gid)
+        };
+    let horiz_grad = build_grad(b, ddx)?;
+    let vert_grad = build_grad(b, ddy)?;
+    let mut img_mask = IMAGE_OPERAND_GRAD;
+    let mut extra = vec![horiz_grad, vert_grad];
+    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, false, val_map)? {
+        img_mask |= off_bit;
+        extra.push(off_id);
+    }
+    let res_id = b.alloc_id();
+    let mut ops = Vec::with_capacity(extra.len().saturating_add(5));
+    ops.push(b.ty_vec4_f32);
+    ops.push(res_id);
+    ops.push(si_id);
+    ops.push(coord_id);
+    ops.push(img_mask);
+    ops.extend_from_slice(&extra);
+    push_op(&mut b.body, OP_IMAGE_SAMPLE_EXPLICIT_LOD, &ops);
+    Ok(res_id)
+}
+
 pub(super) fn emit_tex_inst(
     b: &mut SpirvBuilder,
     inst: &Inst,
@@ -540,73 +1015,91 @@ pub(super) fn emit_tex_inst(
             cbuf_byte_offset,
             coord_u,
             coord_v,
-        } => {
-            if b.stage != ShaderStage::Fragment {
-                return Err(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "implicit-LOD SampleTex2d only valid in fragment stage",
-                });
-            }
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let lu = lookup_val(coord_u, val_map)?;
-            let lv = lookup_val(coord_v, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_v2f = b.ty_vec2_f32();
-            let si_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, coord_id, lu, lv],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                &[b.ty_vec4_f32, res_id, si_id, coord_id],
-            );
-            res_id
-        }
+        } => emit_sample_tex_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            TexTarget::Color2D,
+            [Some(coord_u), Some(coord_v), None, None],
+            TexLodMode::Implicit,
+            None,
+            [None; 3],
+            val_map,
+        )?,
         Inst::FetchTex2d {
             cbuf_binding,
             cbuf_byte_offset,
             coord_x,
             coord_y,
             lod,
-        } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let lx = lookup_val(coord_x, val_map)?;
-            let ly = lookup_val(coord_y, val_map)?;
-            let ll = lookup_val(lod, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
-            let ty_v2u = b.ty_vec2_u32();
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2u, coord_id, lx, ly],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_FETCH,
-                &[
-                    b.ty_vec4_f32,
-                    res_id,
-                    img_id,
-                    coord_id,
-                    IMAGE_OPERAND_LOD,
-                    ll,
-                ],
-            );
-            res_id
-        }
+        } => emit_fetch_tex_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            TexTarget::Color2D,
+            [Some(coord_x), Some(coord_y), None, None],
+            lod,
+            None,
+            [None; 3],
+            val_map,
+        )?,
+        Inst::SampleTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            lod,
+            dref,
+            offset,
+        } => emit_sample_tex_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            lod,
+            dref,
+            offset,
+            val_map,
+        )?,
+        Inst::FetchTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            lod,
+            sample_index,
+            offset,
+        } => emit_fetch_tex_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            lod,
+            sample_index,
+            offset,
+            val_map,
+        )?,
+        Inst::GatherTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            component,
+            dref,
+            offset,
+        } => emit_gather_tex_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            component,
+            dref,
+            offset,
+            val_map,
+        )?,
         _ => return emit_tex_query_or_grad(b, inst, val_map),
     };
     Ok(Some(res))
@@ -627,95 +1120,79 @@ pub(super) fn emit_tex_query_or_grad(
             ddx_y,
             ddy_x,
             ddy_y,
-        } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let (lu, lv) = (lookup_val(coord_u, val_map)?, lookup_val(coord_v, val_map)?);
-            let horiz_0 = lookup_val(ddx_x, val_map)?;
-            let horiz_1 = lookup_val(ddx_y, val_map)?;
-            let vert_0 = lookup_val(ddy_x, val_map)?;
-            let vert_1 = lookup_val(ddy_y, val_map)?;
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_v2f = b.ty_vec2_f32();
-            let si_id = b.alloc_id();
-            let coord_id = b.alloc_id();
-            let horiz_grad = b.alloc_id();
-            let vert_grad = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, coord_id, lu, lv],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, horiz_grad, horiz_0, horiz_1],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_CONSTRUCT,
-                &[ty_v2f, vert_grad, vert_0, vert_1],
-            );
-            push_op(
-                &mut b.body,
-                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                &[
-                    b.ty_vec4_f32,
-                    res_id,
-                    si_id,
-                    coord_id,
-                    IMAGE_OPERAND_GRAD,
-                    horiz_grad,
-                    vert_grad,
-                ],
-            );
-            res_id
-        }
+        } => emit_sample_tex_grad_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            TexTarget::Color2D,
+            [Some(coord_u), Some(coord_v), None, None],
+            [Some(ddx_x), Some(ddx_y), None],
+            [Some(ddy_x), Some(ddy_y), None],
+            [None; 3],
+            val_map,
+        )?,
+        Inst::SampleTexGrad {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            ddx,
+            ddy,
+            offset,
+        } => emit_sample_tex_grad_general(
+            b,
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            coords,
+            ddx,
+            ddy,
+            offset,
+            val_map,
+        )?,
         Inst::QueryTex2dSize {
             cbuf_binding,
             cbuf_byte_offset,
             lod,
             component,
         } => {
-            if component >= 2 {
+            if component >= 3 {
                 return Err(ShaderError::InvalidSpirv {
                     word_offset: 0,
                     reason: "invalid QueryTex2dSize component index",
                 });
             }
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
-            let ll = lookup_val(lod, val_map)?;
-            b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
-            let ty_v2u = b.ty_vec2_u32();
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let size_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_IMAGE_QUERY_SIZE_LOD,
-                &[ty_v2u, size_id, img_id, ll],
-            );
-            push_op(
-                &mut b.body,
-                OP_COMPOSITE_EXTRACT,
-                &[b.ty_u32, res_id, size_id, u32::from(component)],
-            );
-            res_id
+            let (var_id, decl_target, _) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
+            let comps = query_size_components(decl_target);
+            if u32::from(component) >= comps {
+                b.const_u32(0)
+            } else {
+                let ll = lookup_val(lod, val_map)?;
+                let ty_si = b.ty_sampled_image(decl_target);
+                let si_id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                let size_id = emit_query_size_vec(b, decl_target, si_id, ll);
+                if comps == 1 {
+                    size_id
+                } else {
+                    let res_id = b.alloc_id();
+                    push_op(
+                        &mut b.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[b.ty_u32, res_id, size_id, u32::from(component)],
+                    );
+                    res_id
+                }
+            }
         }
         Inst::QueryTex2dLevels {
             cbuf_binding,
             cbuf_byte_offset,
         } => {
-            let var_id = b.lookup_tex2d_var(cbuf_binding, cbuf_byte_offset)?;
+            let (var_id, decl_target, _) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
             b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
-            let ty_si = b.ty_sampled_image_2d();
-            let ty_img = b.ty_image_2d();
+            let ty_si = b.ty_sampled_image(decl_target);
+            let ty_img = b.ty_image(decl_target);
             let si_id = b.alloc_id();
             let img_id = b.alloc_id();
             let res_id = b.alloc_id();

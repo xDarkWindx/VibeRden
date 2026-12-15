@@ -1226,8 +1226,8 @@ mod tests {
             "expected MEMBAR.CTA + MEMBAR.GL OpMemoryBarrier"
         );
 
-        let imap = BTreeMap::new();
-        let mut b = SpirvBuilder::new(ShaderStage::Compute, &imap, &cfg, DeviceCaps::default());
+        let dummy_prog = IrProgram::new(ShaderStage::Compute);
+        let mut b = SpirvBuilder::new(&dummy_prog, &cfg, DeviceCaps::default());
         b.declare_local_mem(0);
         assert!(b.local_mem_var.is_none());
         b.declare_local_mem(16);

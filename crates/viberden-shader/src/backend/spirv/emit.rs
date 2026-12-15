@@ -16,12 +16,13 @@ use crate::backend::spirv::ops::{
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT,
     DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET, EXEC_MODE_DEPTH_REPLACING,
     EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
-    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT,
-    OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END,
-    OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY,
-    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT,
-    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT,
-    STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
+    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE,
+    OP_DECORATE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
+    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
+    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
+    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION,
+    STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
+    encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -30,7 +31,7 @@ use crate::contract::{
     TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
-use crate::ir::{AttrId, BlockId, Inst, IrProgram, IrType, LocalId, ValueId};
+use crate::ir::{AttrId, BlockId, Inst, IrProgram, IrType, LocalId, TexTarget, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum VarKey {
@@ -52,6 +53,7 @@ pub(super) enum VarKey {
 
 pub(super) struct SpirvBuilder<'a> {
     pub(super) stage: ShaderStage,
+    pub(super) ir_program: &'a IrProgram,
     pub(super) input_generic_imap: &'a BTreeMap<u8, PixelImap>,
     pub(super) config: &'a TranslateConfig,
     pub(super) device_caps: DeviceCaps,
@@ -77,11 +79,12 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) const_true: Option<u32>,
     pub(super) const_false: Option<u32>,
     pub(super) consts_u32: BTreeMap<u32, u32>,
+    pub(super) consts_i32: BTreeMap<i32, u32>,
     pub(super) consts_f32: BTreeMap<u32, u32>,
     pub(super) io_vars: BTreeMap<VarKey, u32>,
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
-    pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), u32>,
+    pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), (u32, TexTarget, u32)>,
     pub(super) ssbo_u32_types: Option<(u32, u32)>,
     pub(super) ssbo_f32_types: Option<(u32, u32)>,
     pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
@@ -92,14 +95,14 @@ pub(super) struct SpirvBuilder<'a> {
 
 impl<'a> SpirvBuilder<'a> {
     pub(super) fn new(
-        stage: ShaderStage,
-        input_generic_imap: &'a BTreeMap<u8, PixelImap>,
+        ir_program: &'a IrProgram,
         config: &'a TranslateConfig,
         device_caps: DeviceCaps,
     ) -> Self {
         let mut b = Self {
-            stage,
-            input_generic_imap,
+            stage: ir_program.stage,
+            ir_program,
+            input_generic_imap: &ir_program.resources.input_generic_imap,
             config,
             device_caps,
             next_id: 1,
@@ -124,6 +127,7 @@ impl<'a> SpirvBuilder<'a> {
             const_true: None,
             const_false: None,
             consts_u32: BTreeMap::new(),
+            consts_i32: BTreeMap::new(),
             consts_f32: BTreeMap::new(),
             io_vars: BTreeMap::new(),
             interface_order: Vec::new(),
@@ -321,6 +325,31 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
+    pub(super) fn const_i32(&mut self, val: i32) -> u32 {
+        if let Some(&id) = self.consts_i32.get(&val) {
+            return id;
+        }
+        let ty = self.ty_i32();
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_CONSTANT,
+            &[ty, id, val.cast_unsigned()],
+        );
+        self.consts_i32.insert(val, id);
+        id
+    }
+
+    pub(super) fn const_composite(&mut self, ty: u32, elems: &[u32]) -> u32 {
+        let id = self.alloc_id();
+        let mut ops = Vec::with_capacity(elems.len().saturating_add(2));
+        ops.push(ty);
+        ops.push(id);
+        ops.extend_from_slice(elems);
+        push_op(&mut self.types_consts_vars, OP_CONSTANT_COMPOSITE, &ops);
+        id
+    }
+
     pub(super) fn const_f32(&mut self, bits: u32) -> u32 {
         if let Some(&id) = self.consts_f32.get(&bits) {
             return id;
@@ -367,13 +396,6 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
-    pub(super) fn ty_vec2_u32(&mut self) -> u32 {
-        self.intern_type(SpvTypeKey::Vector {
-            elem: self.ty_u32,
-            count: 2,
-        })
-    }
-
     pub(super) fn ty_vec3_u32(&mut self) -> u32 {
         self.intern_type(SpvTypeKey::Vector {
             elem: self.ty_u32,
@@ -396,19 +418,57 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
-    pub(super) fn ty_image_2d(&mut self) -> u32 {
-        self.intern_type(SpvTypeKey::Image2d {
-            sampled_ty: self.ty_f32,
+    pub(super) fn ty_vec_f32(&mut self, count: u32) -> u32 {
+        if count == 4 {
+            return self.ty_vec4_f32;
+        }
+        self.intern_type(SpvTypeKey::Vector {
+            elem: self.ty_f32,
+            count,
         })
     }
 
-    pub(super) fn ty_sampled_image_2d(&mut self) -> u32 {
-        let img = self.ty_image_2d();
+    pub(super) fn ty_vec_u32(&mut self, count: u32) -> u32 {
+        if count == 4 {
+            return self.ty_vec4_u32;
+        }
+        self.intern_type(SpvTypeKey::Vector {
+            elem: self.ty_u32,
+            count,
+        })
+    }
+
+    pub(super) fn ty_vec_i32(&mut self, count: u32) -> u32 {
+        let i32_ty = self.ty_i32();
+        self.intern_type(SpvTypeKey::Vector {
+            elem: i32_ty,
+            count,
+        })
+    }
+
+    pub(super) fn ty_image(&mut self, target: TexTarget) -> u32 {
+        if matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D) {
+            self.capabilities.enable(SpvCapabilities::SAMPLED_1D);
+        }
+        if target == TexTarget::ColorArrayCube {
+            self.capabilities
+                .enable(SpvCapabilities::SAMPLED_CUBE_ARRAY);
+        }
+        self.intern_type(SpvTypeKey::Image {
+            sampled_ty: self.ty_f32,
+            dim: target.spirv_dim(),
+            arrayed: target.is_arrayed(),
+            ms: target.is_ms(),
+        })
+    }
+
+    pub(super) fn ty_sampled_image(&mut self, target: TexTarget) -> u32 {
+        let img = self.ty_image(target);
         self.intern_type(SpvTypeKey::SampledImage { image_ty: img })
     }
 
-    pub(super) fn ty_ptr_uc_sampled_image_2d(&mut self) -> u32 {
-        let si = self.ty_sampled_image_2d();
+    pub(super) fn ty_ptr_uc_sampled_image(&mut self, target: TexTarget) -> u32 {
+        let si = self.ty_sampled_image(target);
         self.intern_type(SpvTypeKey::Pointer {
             storage: STORAGE_UNIFORM_CONSTANT,
             pointee: si,
@@ -683,14 +743,22 @@ impl<'a> SpirvBuilder<'a> {
         binding: u32,
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
-    ) {
+        target: TexTarget,
+        rank: u32,
+    ) -> Result<(), ShaderError> {
         if self
             .tex2d_vars
             .contains_key(&(cbuf_binding, cbuf_byte_offset))
         {
-            return;
+            return Ok(());
         }
-        let ptr_ty = self.ty_ptr_uc_sampled_image_2d();
+        if target == TexTarget::ColorArrayCube && !self.device_caps.supports_image_cube_array {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "CubeArray texture requires VkPhysicalDeviceFeatures::imageCubeArray",
+            });
+        }
+        let ptr_ty = self.ty_ptr_uc_sampled_image(target);
         let var_id = self.alloc_id();
         push_op(
             &mut self.annotations,
@@ -708,21 +776,26 @@ impl<'a> SpirvBuilder<'a> {
             &[ptr_ty, var_id, STORAGE_UNIFORM_CONSTANT],
         );
         self.tex2d_vars
-            .insert((cbuf_binding, cbuf_byte_offset), var_id);
+            .insert((cbuf_binding, cbuf_byte_offset), (var_id, target, rank));
+        Ok(())
     }
 
-    pub(super) fn lookup_tex2d_var(
+    pub(super) fn lookup_tex_var(
         &self,
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
-    ) -> Result<u32, ShaderError> {
+    ) -> Result<(u32, TexTarget, u32), ShaderError> {
         self.tex2d_vars
             .get(&(cbuf_binding, cbuf_byte_offset))
             .copied()
             .ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
-                reason: "undeclared 2D texture binding (run collect_resources first)",
+                reason: "undeclared texture binding (run collect_resources first)",
             })
+    }
+
+    pub(super) fn is_tex_unnormalized(&self, rank: u32) -> bool {
+        rank < 128 && ((self.config.unnormalized_tex_mask >> rank) & 1) != 0
     }
 
     pub(super) fn declare_cbuf(
@@ -1086,8 +1159,14 @@ fn declare_program_resources(
             cbuf.max_byte_offset,
         );
     }
-    for tex in &program.resources.textures_2d {
-        b.declare_tex2d(tex.binding, tex.cbuf_binding, tex.cbuf_byte_offset);
+    for (rank, tex) in program.resources.textures_2d.iter().enumerate() {
+        b.declare_tex2d(
+            tex.binding,
+            tex.cbuf_binding,
+            tex.cbuf_byte_offset,
+            tex.target,
+            u32::try_from(rank).unwrap_or(u32::MAX),
+        )?;
     }
     for ssbo in &program.resources.ssbos {
         b.declare_ssbo(
@@ -1121,12 +1200,7 @@ pub fn emit_spirv_with_config(
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
-    let mut b = SpirvBuilder::new(
-        program.stage,
-        &program.resources.input_generic_imap,
-        config,
-        *caps,
-    );
+    let mut b = SpirvBuilder::new(program, config, *caps);
     let fixed_ps = if b.stage == ShaderStage::Vertex {
         b.config.fixed_state_point_size
     } else {
@@ -2517,7 +2591,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 lod,
-                component: 2,
+                component: 3,
             },
         );
         let _ = bad_q.emit(b0, None, Inst::Return);
@@ -3157,9 +3231,9 @@ mod tests {
 
     #[test]
     fn preregistered_hot_types_are_reused_by_intern_type() {
-        let imap = BTreeMap::new();
+        let prog = IrProgram::new(ShaderStage::Fragment);
         let cfg = TranslateConfig::default();
-        let mut b = SpirvBuilder::new(ShaderStage::Fragment, &imap, &cfg, DeviceCaps::default());
+        let mut b = SpirvBuilder::new(&prog, &cfg, DeviceCaps::default());
         let words_before = b.types_consts_vars.len();
         assert_eq!(
             b.intern_type(SpvTypeKey::Int {

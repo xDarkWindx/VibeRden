@@ -378,28 +378,12 @@ fn apply_single_exefs_patch(
         (parsed, stem)
     };
 
-    let target_bid = parsed_patch
-        .nso_build_id
-        .as_deref()
-        .map_or_else(|| stem.to_ascii_uppercase(), str::to_ascii_uppercase);
-
-    let module = exefs
-        .modules
-        .iter_mut()
-        .find(|m| {
-            m.name.eq_ignore_ascii_case(stem)
-                || (!target_bid.is_empty()
-                    && extract_nso_build_id_hex(&m.bytes).is_some_and(|bid| {
-                        !bid.is_empty()
-                            && (bid.starts_with(&target_bid) || target_bid.starts_with(&bid))
-                    }))
-        })
-        .ok_or_else(|| {
-            format!(
-                "patch `{}` does not match any loaded ExeFS NSO module (stem=`{stem}`, nsobid=`{target_bid}`)",
-                path.display()
-            )
-        })?;
+    let module = find_patch_target_module(
+        &mut exefs.modules,
+        stem,
+        parsed_patch.nso_build_id.as_deref(),
+        path,
+    )?;
 
     let mut canonical_nso = decompress_nso_for_patching(&module.bytes)?;
     let applied = apply_patch(&mut canonical_nso, &parsed_patch).map_err(|err| {
@@ -411,6 +395,65 @@ fn apply_single_exefs_patch(
     })?;
     module.bytes = canonical_nso;
     Ok(applied)
+}
+
+fn find_patch_target_module<'a>(
+    modules: &'a mut [ExefsModuleInput],
+    stem: &str,
+    nso_build_id: Option<&str>,
+    patch_path: &Path,
+) -> Result<&'a mut ExefsModuleInput, String> {
+    if let Some(raw_bid) = nso_build_id {
+        let target_bid = raw_bid.to_ascii_uppercase();
+        if target_bid.is_empty() {
+            return Err(format!(
+                "patch `{}` declared an empty @nsobid build ID",
+                patch_path.display()
+            ));
+        }
+        let matches: Vec<usize> = modules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                let bid = extract_nso_build_id_hex(&m.bytes)?;
+                (bid.starts_with(&target_bid) || target_bid.starts_with(&bid)).then_some(idx)
+            })
+            .collect();
+        return match matches.as_slice() {
+            [idx] => modules.get_mut(*idx).ok_or_else(|| {
+                format!(
+                    "patch `{}` resolved out-of-bounds ExeFS module index",
+                    patch_path.display()
+                )
+            }),
+            [] => Err(format!(
+                "patch `{}` (@nsobid-{target_bid}) does not match any loaded ExeFS NSO build ID",
+                patch_path.display()
+            )),
+            many => Err(format!(
+                "patch `{}` (@nsobid-{target_bid}) ambiguously matches {} loaded ExeFS NSO modules",
+                patch_path.display(),
+                many.len()
+            )),
+        };
+    }
+
+    let target_bid = stem.to_ascii_uppercase();
+    modules
+        .iter_mut()
+        .find(|m| {
+            m.name.eq_ignore_ascii_case(stem)
+                || (!target_bid.is_empty()
+                    && extract_nso_build_id_hex(&m.bytes).is_some_and(|bid| {
+                        bid.starts_with(&target_bid) || target_bid.starts_with(&bid)
+                    }))
+        })
+        .ok_or_else(|| {
+            format!(
+                "patch `{}` does not match any loaded ExeFS NSO module (stem=`{stem}`)",
+                patch_path.display()
+            )
+        })
 }
 
 fn replace_or_insert_nso(exefs: &mut ExefsExtracted, name: String, bytes: Vec<u8>) {
@@ -675,6 +718,105 @@ mod tests {
             super::check_decompressed_nso_limit(super::MAX_EXEFS_SECTION_BYTES + 1)
                 .unwrap_err()
                 .contains("exceeds limit")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pchtxt_nsobid_requires_unique_build_id_match_without_stem_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("viberden_w26d1_b1_nsobid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tid = 0x0100_5555_6666_0000_u64;
+        let mod_exefs = root
+            .join(format!("{tid:016X}"))
+            .join("01_patch")
+            .join("exefs");
+        fs::create_dir_all(&mod_exefs).unwrap();
+
+        let make_nso_with_bid = |bid_prefix: [u8; 4], fill: u8| -> Vec<u8> {
+            let mut nso = vec![0_u8; 0x200];
+            nso[0..4].copy_from_slice(b"NSO0");
+            nso[0x10..0x14].copy_from_slice(&0x100_u32.to_le_bytes()); // text file off
+            nso[0x18..0x1C].copy_from_slice(&0x100_u32.to_le_bytes()); // text size
+            nso[0x40..0x44].copy_from_slice(&bid_prefix);
+            nso[0x60..0x64].copy_from_slice(&0x100_u32.to_le_bytes()); // text file size
+            nso[0x100..0x200].fill(fill);
+            nso
+        };
+
+        // 1. #310 [B1]: `main.pchtxt` with mismatched `@nsobid-CAFEBABE` MUST NOT fall back to `main` stem.
+        let main_orig = make_nso_with_bid([0xDE, 0xAD, 0xBE, 0xEF], 0x11);
+        let mut exefs = ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: vec![ExefsModuleInput {
+                name: String::from("main"),
+                bytes: main_orig.clone(),
+            }],
+        };
+        let mut layers = Vec::new();
+        fs::write(
+            mod_exefs.join("main.pchtxt"),
+            "@nsobid-CAFEBABE\n@enabled\n00000104 3344\n",
+        )
+        .unwrap();
+        let err = apply_title_mods(&root, tid, &mut exefs, &mut layers).unwrap_err();
+        assert!(err.contains("CAFEBABE"), "unexpected error: {err}");
+        assert_eq!(exefs.modules[0].bytes[0x104..0x106], [0x11, 0x11]);
+        assert_eq!(exefs.modules[0].bytes, main_orig);
+
+        // 2. Positive case: `@nsobid-DEADBEEF` in `fps_mod.pchtxt` (unrelated stem) applies cleanly to `main`.
+        fs::remove_file(mod_exefs.join("main.pchtxt")).unwrap();
+        fs::write(
+            mod_exefs.join("fps_mod.pchtxt"),
+            "@nsobid-DEADBEEF\n@enabled\n00000104 3344\n",
+        )
+        .unwrap();
+        let rep = apply_title_mods(&root, tid, &mut exefs, &mut layers).unwrap();
+        assert_eq!(rep.binary_patches_applied, 1);
+        assert_eq!(exefs.modules[0].bytes[0x104..0x106], [0x33, 0x44]);
+
+        // 3. Ambiguous prefix: 2 modules sharing `ABCD` prefix + `@nsobid-ABCD` fails closed leaving both intact.
+        fs::remove_file(mod_exefs.join("fps_mod.pchtxt")).unwrap();
+        fs::write(
+            mod_exefs.join("ambig.pchtxt"),
+            "@nsobid-ABCD\n@enabled\n00000104 7788\n",
+        )
+        .unwrap();
+        let m0 = make_nso_with_bid([0xAB, 0xCD, 0x11, 0x11], 0x22);
+        let m1 = make_nso_with_bid([0xAB, 0xCD, 0x22, 0x22], 0x55);
+        let mut exefs_ambig = ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: vec![
+                ExefsModuleInput {
+                    name: String::from("main"),
+                    bytes: m0.clone(),
+                },
+                ExefsModuleInput {
+                    name: String::from("subsdk0"),
+                    bytes: m1.clone(),
+                },
+            ],
+        };
+        let ambig_err = apply_title_mods(&root, tid, &mut exefs_ambig, &mut layers).unwrap_err();
+        assert!(
+            ambig_err.contains("ambiguously matches 2"),
+            "unexpected error: {ambig_err}"
+        );
+        assert_eq!(exefs_ambig.modules[0].bytes, m0);
+        assert_eq!(exefs_ambig.modules[1].bytes, m1);
+
+        // Empty explicit @nsobid fails closed without falling back to stem.
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs_ambig.modules,
+                "main",
+                Some(""),
+                std::path::Path::new("main.pchtxt"),
+            )
+            .unwrap_err()
+            .contains("empty @nsobid")
         );
 
         let _ = fs::remove_dir_all(&root);

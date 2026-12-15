@@ -191,7 +191,7 @@ pub fn collect_resources(
                 Inst::LoadAttr { attr } | Inst::LoadAttrVertex { attr, .. } => {
                     inputs.insert(attr);
                 }
-                Inst::StoreAttr { attr, .. } => {
+                Inst::StoreAttr { attr, .. } | Inst::StoreAttrVertex { attr, .. } => {
                     outputs.insert(attr);
                 }
                 Inst::LoadSysVal(sv) => {

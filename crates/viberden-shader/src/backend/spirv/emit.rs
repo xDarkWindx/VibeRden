@@ -5,36 +5,40 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit_alu::{emit_alu_inst, lookup_val};
 use crate::backend::spirv::emit_io::{
     emit_frag_depth_unorm24_prologue, emit_load_cbuf_dynamic, emit_store_attr_inst,
-    emit_sysval_inst, emit_terminator_inst, emit_tex_inst, input_var_key, ir_writes_frag_depth,
-    output_var_key,
+    emit_store_attr_vertex_inst, emit_sysval_inst, emit_terminator_inst, emit_tex_inst,
+    input_var_key, ir_writes_frag_depth, output_var_key,
 };
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
     BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX,
-    BUILTIN_LAYER, BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE,
-    BUILTIN_POSITION, BUILTIN_PRIMITIVE_ID, BUILTIN_SAMPLE_MASK, BUILTIN_SUBGROUP_EQ_MASK,
-    BUILTIN_SUBGROUP_GE_MASK, BUILTIN_SUBGROUP_GT_MASK, BUILTIN_SUBGROUP_LE_MASK,
-    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_SUBGROUP_LT_MASK, BUILTIN_VERTEX_INDEX,
+    BUILTIN_INVOCATION_ID, BUILTIN_LAYER, BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_POINT_COORD,
+    BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_PRIMITIVE_ID, BUILTIN_SAMPLE_MASK,
+    BUILTIN_SUBGROUP_EQ_MASK, BUILTIN_SUBGROUP_GE_MASK, BUILTIN_SUBGROUP_GT_MASK,
+    BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_SUBGROUP_LT_MASK,
+    BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER, BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX,
     BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
     DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET,
-    EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES,
+    DEC_PATCH, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES,
     EXEC_MODE_INPUT_LINES_ADJACENCY, EXEC_MODE_INPUT_POINTS, EXEC_MODE_INPUT_TRIANGLES_ADJACENCY,
-    EXEC_MODE_INVOCATIONS, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
+    EXEC_MODE_INVOCATIONS, EXEC_MODE_ISOLINES, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
     EXEC_MODE_OUTPUT_LINE_STRIP, EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
-    EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_TRIANGLES, OP_ACCESS_CHAIN, OP_BITCAST, OP_CONSTANT,
-    OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_EMIT_VERTEX,
-    OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB,
-    OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI,
-    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
-    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION,
-    STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT,
-    encode_literal_string, push_op,
+    EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
+    EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
+    EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, OP_ACCESS_CHAIN, OP_BITCAST,
+    OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE,
+    OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST_IMPORT,
+    OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE,
+    OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT,
+    OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID,
+    OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
+    STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
     ColorOutputType, DeviceCaps, GeometryInputTopology, GeometryOutputTopology,
-    MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TranslateConfig, cbuf_descriptor_binding,
+    MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain, TessellationSpacing,
+    TessellationWinding, TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{
@@ -62,6 +66,14 @@ pub(super) enum VarKey {
     OutputViewportIndex,
     InputPrimitiveId,
     OutputPrimitiveId,
+    InputInvocationId,
+    InputTessCoord,
+    InputTessLevelOuter,
+    OutputTessLevelOuter,
+    InputTessLevelInner,
+    OutputTessLevelInner,
+    InputPatchGeneric(u8),
+    OutputPatchGeneric(u8),
     InputVertexIndex,
     InputInstanceIndex,
     InputSubgroupLocalInvocationId,
@@ -622,19 +634,35 @@ impl<'a> SpirvBuilder<'a> {
         self.emit_builtin_var(id, BUILTIN_SAMPLE_MASK, ptr_arr_ty, STORAGE_OUTPUT, false);
     }
 
-    fn gs_input_vertex_count(&self) -> Result<u32, ShaderError> {
-        let info = self.ir_program.geometry.ok_or(ShaderError::InvalidSpirv {
-            word_offset: 0,
-            reason: "Geometry shader missing GeometryInfo metadata",
-        })?;
-        Ok(info.input_topology.vertex_count())
+    fn per_vertex_input_count(&self) -> Result<Option<u32>, ShaderError> {
+        match self.stage {
+            ShaderStage::Geometry => {
+                let info = self.ir_program.geometry.ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "Geometry shader missing GeometryInfo metadata",
+                })?;
+                Ok(Some(info.input_topology.vertex_count()))
+            }
+            ShaderStage::TessControl | ShaderStage::TessEval => Ok(Some(32)),
+            _ => Ok(None),
+        }
     }
 
-    fn ty_ptr_in_gs_or_vec4(&mut self) -> Result<u32, ShaderError> {
-        if self.stage != ShaderStage::Geometry {
+    fn tcs_output_vertex_count(&self) -> Result<u32, ShaderError> {
+        let info = self
+            .ir_program
+            .tess_control
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "TessControl shader missing TessControlInfo metadata",
+            })?;
+        Ok(info.output_vertices)
+    }
+
+    fn ty_ptr_in_per_vertex_or_vec4(&mut self) -> Result<u32, ShaderError> {
+        let Some(n) = self.per_vertex_input_count()? else {
             return Ok(self.ty_ptr_in_vec4);
-        }
-        let n = self.gs_input_vertex_count()?;
+        };
         let len_v = self.const_u32(n);
         let arr_ty = self.intern_type(SpvTypeKey::Array {
             elem: self.ty_vec4_f32,
@@ -644,6 +672,94 @@ impl<'a> SpirvBuilder<'a> {
             storage: STORAGE_INPUT,
             pointee: arr_ty,
         }))
+    }
+
+    fn ty_ptr_out_per_vertex_or_vec4(&mut self) -> Result<u32, ShaderError> {
+        if self.stage != ShaderStage::TessControl {
+            return Ok(self.ty_ptr_out_vec4);
+        }
+        let n = self.tcs_output_vertex_count()?;
+        let len_v = self.const_u32(n);
+        let arr_ty = self.intern_type(SpvTypeKey::Array {
+            elem: self.ty_vec4_f32,
+            len_const: len_v,
+        });
+        Ok(self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_OUTPUT,
+            pointee: arr_ty,
+        }))
+    }
+
+    fn declare_tess_var(&mut self, key: VarKey, id: u32) {
+        match key {
+            VarKey::InputInvocationId => {
+                let ptr_ty = self.ty_ptr_in_u32();
+                self.emit_builtin_var(id, BUILTIN_INVOCATION_ID, ptr_ty, STORAGE_INPUT, false);
+            }
+            VarKey::InputTessCoord => {
+                let vec3_f32 = self.ty_vec_f32(3);
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage: STORAGE_INPUT,
+                    pointee: vec3_f32,
+                });
+                self.emit_builtin_var(id, BUILTIN_TESS_COORD, ptr_ty, STORAGE_INPUT, false);
+            }
+            VarKey::InputTessLevelOuter | VarKey::OutputTessLevelOuter => {
+                let storage = if key == VarKey::OutputTessLevelOuter {
+                    STORAGE_OUTPUT
+                } else {
+                    STORAGE_INPUT
+                };
+                let len4 = self.const_u32(4);
+                let arr_ty = self.intern_type(SpvTypeKey::Array {
+                    elem: self.ty_f32,
+                    len_const: len4,
+                });
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage,
+                    pointee: arr_ty,
+                });
+                push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_PATCH]);
+                self.emit_builtin_var(id, BUILTIN_TESS_LEVEL_OUTER, ptr_ty, storage, false);
+            }
+            VarKey::InputTessLevelInner | VarKey::OutputTessLevelInner => {
+                let storage = if key == VarKey::OutputTessLevelInner {
+                    STORAGE_OUTPUT
+                } else {
+                    STORAGE_INPUT
+                };
+                let len2 = self.const_u32(2);
+                let arr_ty = self.intern_type(SpvTypeKey::Array {
+                    elem: self.ty_f32,
+                    len_const: len2,
+                });
+                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                    storage,
+                    pointee: arr_ty,
+                });
+                push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_PATCH]);
+                self.emit_builtin_var(id, BUILTIN_TESS_LEVEL_INNER, ptr_ty, storage, false);
+            }
+            VarKey::InputPatchGeneric(loc) | VarKey::OutputPatchGeneric(loc) => {
+                let (storage, ptr_ty) = if matches!(key, VarKey::OutputPatchGeneric(_)) {
+                    (STORAGE_OUTPUT, self.ty_ptr_out_vec4)
+                } else {
+                    (STORAGE_INPUT, self.ty_ptr_in_vec4)
+                };
+                push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_PATCH]);
+                push_op(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[id, DEC_LOCATION, u32::from(loc)],
+                );
+                push_op(
+                    &mut self.types_consts_vars,
+                    OP_VARIABLE,
+                    &[ptr_ty, id, storage],
+                );
+            }
+            _ => {}
+        }
     }
 
     fn declare_layer_viewport_prim_var(&mut self, key: VarKey, id: u32) -> Result<(), ShaderError> {
@@ -673,17 +789,21 @@ impl<'a> SpirvBuilder<'a> {
                 BUILTIN_VIEWPORT_INDEX
             }
             VarKey::InputPrimitiveId => {
-                if !self.device_caps.supports_geometry_shader {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: 0,
-                        detail: "PrimitiveId input requires DeviceCaps::supports_geometry_shader",
-                    });
+                if matches!(self.stage, ShaderStage::TessControl | ShaderStage::TessEval) {
+                    self.capabilities.enable(SpvCapabilities::TESSELLATION);
+                } else {
+                    if !self.device_caps.supports_geometry_shader {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "PrimitiveId input requires DeviceCaps::supports_geometry_shader",
+                        });
+                    }
+                    self.capabilities.enable(SpvCapabilities::GEOMETRY);
                 }
-                self.capabilities.enable(SpvCapabilities::GEOMETRY);
                 BUILTIN_PRIMITIVE_ID
             }
             VarKey::OutputLayer => {
-                if self.stage == ShaderStage::Vertex {
+                if matches!(self.stage, ShaderStage::Vertex | ShaderStage::TessEval) {
                     if !self.device_caps.supports_shader_viewport_index_layer {
                         return Err(ShaderError::UnsupportedFeature {
                             offset: 0,
@@ -698,7 +818,7 @@ impl<'a> SpirvBuilder<'a> {
                 BUILTIN_LAYER
             }
             VarKey::OutputViewportIndex => {
-                if self.stage == ShaderStage::Vertex {
+                if matches!(self.stage, ShaderStage::Vertex | ShaderStage::TessEval) {
                     if !self.device_caps.supports_shader_viewport_index_layer {
                         return Err(ShaderError::UnsupportedFeature {
                             offset: 0,
@@ -746,7 +866,12 @@ impl<'a> SpirvBuilder<'a> {
     fn declare_special_builtin_var(&mut self, key: VarKey, id: u32) -> Result<(), ShaderError> {
         match key {
             VarKey::InputPointSize => {
-                let n = self.gs_input_vertex_count()?;
+                let n = self
+                    .per_vertex_input_count()?
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "InputPointSize requires per-vertex input stage",
+                    })?;
                 let len_c = self.const_u32(n);
                 let arr_ty = self.intern_type(SpvTypeKey::Array {
                     elem: self.ty_f32,
@@ -759,13 +884,21 @@ impl<'a> SpirvBuilder<'a> {
                 self.emit_builtin_var(id, BUILTIN_POINT_SIZE, ptr_ty, STORAGE_INPUT, false);
             }
             VarKey::OutputPointSize => {
-                self.emit_builtin_var(
-                    id,
-                    BUILTIN_POINT_SIZE,
-                    self.ty_ptr_out_f32,
-                    STORAGE_OUTPUT,
-                    false,
-                );
+                let ptr_ty = if self.stage == ShaderStage::TessControl {
+                    let n = self.tcs_output_vertex_count()?;
+                    let len_c = self.const_u32(n);
+                    let arr_ty = self.intern_type(SpvTypeKey::Array {
+                        elem: self.ty_f32,
+                        len_const: len_c,
+                    });
+                    self.intern_type(SpvTypeKey::Pointer {
+                        storage: STORAGE_OUTPUT,
+                        pointee: arr_ty,
+                    })
+                } else {
+                    self.ty_ptr_out_f32
+                };
+                self.emit_builtin_var(id, BUILTIN_POINT_SIZE, ptr_ty, STORAGE_OUTPUT, false);
             }
             VarKey::InputPointCoord => {
                 let ptr_ty = self.ty_ptr_in_vec2_f32();
@@ -793,8 +926,7 @@ impl<'a> SpirvBuilder<'a> {
                     len_const,
                 });
                 let (storage, pointee) = if key == VarKey::InputClipDistance {
-                    let ty = if self.stage == ShaderStage::Geometry {
-                        let n = self.gs_input_vertex_count()?;
+                    let ty = if let Some(n) = self.per_vertex_input_count()? {
                         let len_v = self.const_u32(n);
                         self.intern_type(SpvTypeKey::Array {
                             elem: base_arr,
@@ -805,7 +937,17 @@ impl<'a> SpirvBuilder<'a> {
                     };
                     (STORAGE_INPUT, ty)
                 } else {
-                    (STORAGE_OUTPUT, base_arr)
+                    let ty = if self.stage == ShaderStage::TessControl {
+                        let n = self.tcs_output_vertex_count()?;
+                        let len_v = self.const_u32(n);
+                        self.intern_type(SpvTypeKey::Array {
+                            elem: base_arr,
+                            len_const: len_v,
+                        })
+                    } else {
+                        base_arr
+                    };
+                    (STORAGE_OUTPUT, ty)
                 };
                 let ptr_ty = self.intern_type(SpvTypeKey::Pointer { storage, pointee });
                 self.emit_builtin_var(id, BUILTIN_CLIP_DISTANCE, ptr_ty, storage, false);
@@ -844,6 +986,47 @@ impl<'a> SpirvBuilder<'a> {
         Ok(())
     }
 
+    fn declare_input_generic_var(&mut self, loc: u8, id: u32) -> Result<(), ShaderError> {
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[id, DEC_LOCATION, u32::from(loc)],
+        );
+        if self.stage == ShaderStage::Fragment {
+            match self
+                .input_generic_imap
+                .get(&loc)
+                .copied()
+                .unwrap_or(PixelImap::Perspective)
+            {
+                PixelImap::Constant => {
+                    push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
+                }
+                PixelImap::ScreenLinear => {
+                    push_op(
+                        &mut self.annotations,
+                        OP_DECORATE,
+                        &[id, DEC_NO_PERSPECTIVE],
+                    );
+                }
+                PixelImap::Perspective => {}
+                PixelImap::Unused => {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "fragment generic input has Unused interpolation mode",
+                    });
+                }
+            }
+        }
+        let ptr_ty = self.ty_ptr_in_per_vertex_or_vec4()?;
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_ty, id, STORAGE_INPUT],
+        );
+        Ok(())
+    }
+
     pub(super) fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -851,22 +1034,28 @@ impl<'a> SpirvBuilder<'a> {
         let id = self.alloc_id();
         match key {
             VarKey::InputPosition => {
-                let (builtin, ptr_ty) = if self.stage == ShaderStage::Geometry {
-                    (BUILTIN_POSITION, self.ty_ptr_in_gs_or_vec4()?)
+                let (builtin, ptr_ty) = if matches!(
+                    self.stage,
+                    ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
+                ) {
+                    (BUILTIN_POSITION, self.ty_ptr_in_per_vertex_or_vec4()?)
                 } else {
                     (BUILTIN_FRAG_COORD, self.ty_ptr_in_vec4)
                 };
                 self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_INPUT, false);
             }
             VarKey::OutputPosition => {
-                self.emit_builtin_var(
-                    id,
-                    BUILTIN_POSITION,
-                    self.ty_ptr_out_vec4,
-                    STORAGE_OUTPUT,
-                    false,
-                );
+                let ptr_ty = self.ty_ptr_out_per_vertex_or_vec4()?;
+                self.emit_builtin_var(id, BUILTIN_POSITION, ptr_ty, STORAGE_OUTPUT, false);
             }
+            VarKey::InputInvocationId
+            | VarKey::InputTessCoord
+            | VarKey::InputTessLevelOuter
+            | VarKey::OutputTessLevelOuter
+            | VarKey::InputTessLevelInner
+            | VarKey::OutputTessLevelInner
+            | VarKey::InputPatchGeneric(_)
+            | VarKey::OutputPatchGeneric(_) => self.declare_tess_var(key, id),
             VarKey::InputPointSize
             | VarKey::OutputPointSize
             | VarKey::InputPointCoord
@@ -883,55 +1072,18 @@ impl<'a> SpirvBuilder<'a> {
             | VarKey::InputSubgroupLeMask
             | VarKey::InputSubgroupGtMask
             | VarKey::InputSubgroupGeMask => self.declare_special_builtin_var(key, id)?,
-            VarKey::InputGeneric(loc) => {
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_LOCATION, u32::from(loc)],
-                );
-                if self.stage == ShaderStage::Fragment {
-                    match self
-                        .input_generic_imap
-                        .get(&loc)
-                        .copied()
-                        .unwrap_or(PixelImap::Perspective)
-                    {
-                        PixelImap::Constant => {
-                            push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
-                        }
-                        PixelImap::ScreenLinear => {
-                            push_op(
-                                &mut self.annotations,
-                                OP_DECORATE,
-                                &[id, DEC_NO_PERSPECTIVE],
-                            );
-                        }
-                        PixelImap::Perspective => {}
-                        PixelImap::Unused => {
-                            return Err(ShaderError::InvalidSpirv {
-                                word_offset: 0,
-                                reason: "fragment generic input has Unused interpolation mode",
-                            });
-                        }
-                    }
-                }
-                let ptr_ty = self.ty_ptr_in_gs_or_vec4()?;
-                push_op(
-                    &mut self.types_consts_vars,
-                    OP_VARIABLE,
-                    &[ptr_ty, id, STORAGE_INPUT],
-                );
-            }
+            VarKey::InputGeneric(loc) => self.declare_input_generic_var(loc, id)?,
             VarKey::OutputGeneric(loc) => {
                 push_op(
                     &mut self.annotations,
                     OP_DECORATE,
                     &[id, DEC_LOCATION, u32::from(loc)],
                 );
+                let ptr_ty = self.ty_ptr_out_per_vertex_or_vec4()?;
                 push_op(
                     &mut self.types_consts_vars,
                     OP_VARIABLE,
-                    &[self.ty_ptr_out_vec4, id, STORAGE_OUTPUT],
+                    &[ptr_ty, id, STORAGE_OUTPUT],
                 );
             }
             VarKey::OutputColor(rt) => {
@@ -1170,15 +1322,18 @@ fn emit_load_attr_vertex_inst(
     vertex: ValueId,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
-    if b.stage != ShaderStage::Geometry {
+    if !matches!(
+        b.stage,
+        ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
+    ) {
         return Err(ShaderError::InvalidSpirv {
             word_offset: 0,
-            reason: "LoadAttrVertex only valid in geometry stage",
+            reason: "LoadAttrVertex only valid in geometry or tessellation stage",
         });
     }
     let (key, comp) = input_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
         word_offset: 0,
-        reason: "invalid per-vertex input attribute for geometry stage",
+        reason: "invalid per-vertex input attribute for stage",
     })?;
     let var_id = b.declare_io_var(key)?;
     let v_id = lookup_val(vertex, val_map)?;
@@ -1274,6 +1429,14 @@ fn emit_block_inst(
             emit_store_attr_inst(b, attr, value, val_map)?;
             Ok(None)
         }
+        &Inst::StoreAttrVertex {
+            attr,
+            vertex,
+            value,
+        } => {
+            emit_store_attr_vertex_inst(b, attr, vertex, value, val_map)?;
+            Ok(None)
+        }
         &Inst::EmitVertex => {
             push_op(&mut b.body, OP_EMIT_VERTEX, &[]);
             Ok(None)
@@ -1362,6 +1525,118 @@ pub fn emit_spirv_with_outputs(
     emit_spirv_with_config(program, caps, &cfg)
 }
 
+fn emit_stage_execution_modes(
+    b: &SpirvBuilder<'_>,
+    stage: ShaderStage,
+    main_fn_id: u32,
+    quantize_frag_depth: bool,
+    early_fragment_tests: bool,
+    words: &mut Vec<u32>,
+) {
+    match stage {
+        ShaderStage::Fragment => {
+            push_op(
+                words,
+                OP_EXECUTION_MODE,
+                &[main_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
+            );
+            if early_fragment_tests {
+                push_op(
+                    words,
+                    OP_EXECUTION_MODE,
+                    &[main_fn_id, EXEC_MODE_EARLY_FRAGMENT_TESTS],
+                );
+            }
+            if quantize_frag_depth {
+                push_op(
+                    words,
+                    OP_EXECUTION_MODE,
+                    &[main_fn_id, EXEC_MODE_DEPTH_REPLACING],
+                );
+            }
+        }
+        ShaderStage::TessControl => {
+            if let Some(tcs) = b.ir_program.tess_control {
+                push_op(
+                    words,
+                    OP_EXECUTION_MODE,
+                    &[main_fn_id, EXEC_MODE_OUTPUT_VERTICES, tcs.output_vertices],
+                );
+            }
+        }
+        ShaderStage::TessEval => {
+            if let Some(tes) = b.ir_program.tess_eval {
+                let domain_mode = match tes.domain {
+                    TessellationDomain::Triangles => EXEC_MODE_TRIANGLES,
+                    TessellationDomain::Quads => EXEC_MODE_QUADS,
+                    TessellationDomain::Isolines => EXEC_MODE_ISOLINES,
+                };
+                let spacing_mode = match tes.spacing {
+                    TessellationSpacing::Equal => EXEC_MODE_SPACING_EQUAL,
+                    TessellationSpacing::FractionalEven => EXEC_MODE_SPACING_FRACTIONAL_EVEN,
+                    TessellationSpacing::FractionalOdd => EXEC_MODE_SPACING_FRACTIONAL_ODD,
+                };
+                let winding_mode = match tes.winding {
+                    TessellationWinding::Cw => EXEC_MODE_VERTEX_ORDER_CW,
+                    TessellationWinding::Ccw => EXEC_MODE_VERTEX_ORDER_CCW,
+                };
+                push_op(words, OP_EXECUTION_MODE, &[main_fn_id, domain_mode]);
+                push_op(words, OP_EXECUTION_MODE, &[main_fn_id, spacing_mode]);
+                push_op(words, OP_EXECUTION_MODE, &[main_fn_id, winding_mode]);
+                if tes.point_mode {
+                    push_op(
+                        words,
+                        OP_EXECUTION_MODE,
+                        &[main_fn_id, EXEC_MODE_POINT_MODE],
+                    );
+                }
+            }
+        }
+        ShaderStage::Geometry => {
+            if let Some(gs) = b.ir_program.geometry {
+                let in_mode = match gs.input_topology {
+                    GeometryInputTopology::Points => EXEC_MODE_INPUT_POINTS,
+                    GeometryInputTopology::Lines => EXEC_MODE_INPUT_LINES,
+                    GeometryInputTopology::LinesAdjacency => EXEC_MODE_INPUT_LINES_ADJACENCY,
+                    GeometryInputTopology::Triangles => EXEC_MODE_TRIANGLES,
+                    GeometryInputTopology::TrianglesAdjacency => {
+                        EXEC_MODE_INPUT_TRIANGLES_ADJACENCY
+                    }
+                };
+                let out_mode = match gs.output_topology {
+                    GeometryOutputTopology::Points => EXEC_MODE_OUTPUT_POINTS,
+                    GeometryOutputTopology::LineStrip => EXEC_MODE_OUTPUT_LINE_STRIP,
+                    GeometryOutputTopology::TriangleStrip => EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
+                };
+                push_op(
+                    words,
+                    OP_EXECUTION_MODE,
+                    &[main_fn_id, EXEC_MODE_INVOCATIONS, gs.invocations],
+                );
+                push_op(words, OP_EXECUTION_MODE, &[main_fn_id, in_mode]);
+                push_op(
+                    words,
+                    OP_EXECUTION_MODE,
+                    &[
+                        main_fn_id,
+                        EXEC_MODE_OUTPUT_VERTICES,
+                        gs.max_output_vertices,
+                    ],
+                );
+                push_op(words, OP_EXECUTION_MODE, &[main_fn_id, out_mode]);
+            }
+        }
+        ShaderStage::Compute => {
+            push_op(
+                words,
+                OP_EXECUTION_MODE,
+                &[main_fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+            );
+        }
+        _ => {}
+    }
+}
+
 fn assemble_spirv_module(
     b: &SpirvBuilder<'_>,
     stage: ShaderStage,
@@ -1404,64 +1679,14 @@ fn assemble_spirv_module(
     ep_ops.extend_from_slice(&b.interface_order);
     push_op(&mut words, OP_ENTRY_POINT, &ep_ops);
 
-    if stage == ShaderStage::Fragment {
-        push_op(
-            &mut words,
-            OP_EXECUTION_MODE,
-            &[main_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
-        );
-        if early_fragment_tests {
-            push_op(
-                &mut words,
-                OP_EXECUTION_MODE,
-                &[main_fn_id, EXEC_MODE_EARLY_FRAGMENT_TESTS],
-            );
-        }
-        if quantize_frag_depth {
-            push_op(
-                &mut words,
-                OP_EXECUTION_MODE,
-                &[main_fn_id, EXEC_MODE_DEPTH_REPLACING],
-            );
-        }
-    } else if stage == ShaderStage::Geometry {
-        if let Some(gs) = b.ir_program.geometry {
-            let in_mode = match gs.input_topology {
-                GeometryInputTopology::Points => EXEC_MODE_INPUT_POINTS,
-                GeometryInputTopology::Lines => EXEC_MODE_INPUT_LINES,
-                GeometryInputTopology::LinesAdjacency => EXEC_MODE_INPUT_LINES_ADJACENCY,
-                GeometryInputTopology::Triangles => EXEC_MODE_TRIANGLES,
-                GeometryInputTopology::TrianglesAdjacency => EXEC_MODE_INPUT_TRIANGLES_ADJACENCY,
-            };
-            let out_mode = match gs.output_topology {
-                GeometryOutputTopology::Points => EXEC_MODE_OUTPUT_POINTS,
-                GeometryOutputTopology::LineStrip => EXEC_MODE_OUTPUT_LINE_STRIP,
-                GeometryOutputTopology::TriangleStrip => EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
-            };
-            push_op(
-                &mut words,
-                OP_EXECUTION_MODE,
-                &[main_fn_id, EXEC_MODE_INVOCATIONS, gs.invocations],
-            );
-            push_op(&mut words, OP_EXECUTION_MODE, &[main_fn_id, in_mode]);
-            push_op(
-                &mut words,
-                OP_EXECUTION_MODE,
-                &[
-                    main_fn_id,
-                    EXEC_MODE_OUTPUT_VERTICES,
-                    gs.max_output_vertices,
-                ],
-            );
-            push_op(&mut words, OP_EXECUTION_MODE, &[main_fn_id, out_mode]);
-        }
-    } else if stage == ShaderStage::Compute {
-        push_op(
-            &mut words,
-            OP_EXECUTION_MODE,
-            &[main_fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
-        );
-    }
+    emit_stage_execution_modes(
+        b,
+        stage,
+        main_fn_id,
+        quantize_frag_depth,
+        early_fragment_tests,
+        &mut words,
+    );
 
     words.extend_from_slice(&b.annotations);
     words.extend_from_slice(&b.types_consts_vars);
@@ -1560,6 +1785,61 @@ fn declare_program_resources(
     })
 }
 
+fn validate_stage_metadata(
+    b: &mut SpirvBuilder<'_>,
+    program: &IrProgram,
+) -> Result<(), ShaderError> {
+    match program.stage {
+        ShaderStage::TessControl => {
+            if !b.device_caps.supports_tessellation_shader {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "TessControl shader requires DeviceCaps::supports_tessellation_shader",
+                });
+            }
+            if program.tess_control.is_none() {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "TessControl shader missing TessControlInfo metadata",
+                });
+            }
+            b.capabilities.enable(SpvCapabilities::TESSELLATION);
+        }
+        ShaderStage::TessEval => {
+            if !b.device_caps.supports_tessellation_shader {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "TessEval shader requires DeviceCaps::supports_tessellation_shader",
+                });
+            }
+            if program.tess_eval.is_none() {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "TessEval shader missing TessEvalInfo metadata",
+                });
+            }
+            b.capabilities.enable(SpvCapabilities::TESSELLATION);
+        }
+        ShaderStage::Geometry => {
+            if !b.device_caps.supports_geometry_shader {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "Geometry shader requires DeviceCaps::supports_geometry_shader",
+                });
+            }
+            if program.geometry.is_none() {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "Geometry shader missing GeometryInfo metadata",
+                });
+            }
+            b.capabilities.enable(SpvCapabilities::GEOMETRY);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using all stage-relevant
 /// options in [`TranslateConfig`] (Fragment `color_output_types`, `invert_point_coord_y`,
 /// `quantize_frag_depth_unorm24`, Vertex `fixed_state_point_size`).
@@ -1570,6 +1850,8 @@ pub fn emit_spirv_with_config(
 ) -> Result<Vec<u32>, ShaderError> {
     let exec_model: u32 = match program.stage {
         ShaderStage::Vertex => 0,
+        ShaderStage::TessControl => 1,
+        ShaderStage::TessEval => 2,
         ShaderStage::Geometry => 3,
         ShaderStage::Fragment => 4,
         ShaderStage::Compute => 5,
@@ -1577,21 +1859,7 @@ pub fn emit_spirv_with_config(
     };
 
     let mut b = SpirvBuilder::new(program, config, *caps);
-    if program.stage == ShaderStage::Geometry {
-        if !b.device_caps.supports_geometry_shader {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: 0,
-                detail: "Geometry shader requires DeviceCaps::supports_geometry_shader",
-            });
-        }
-        if program.geometry.is_none() {
-            return Err(ShaderError::InvalidSpirv {
-                word_offset: 0,
-                reason: "Geometry shader missing GeometryInfo metadata",
-            });
-        }
-        b.capabilities.enable(SpvCapabilities::GEOMETRY);
-    }
+    validate_stage_metadata(&mut b, program)?;
     let fixed_ps = if b.stage == ShaderStage::Vertex {
         b.config.fixed_state_point_size
     } else {

@@ -728,10 +728,13 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if self.header.stage != ShaderStage::Compute {
+        if !matches!(
+            self.header.stage,
+            ShaderStage::Compute | ShaderStage::TessControl
+        ) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "BAR control barrier only valid in compute stage",
+                detail: "BAR control barrier only valid in compute or tessellation control stage",
             });
         }
         // Per Vibeden barrier_operations.cpp:58-93: Mode::Sync (0x0000_0080_0000_0000), imm_a=0, imm_b=0.

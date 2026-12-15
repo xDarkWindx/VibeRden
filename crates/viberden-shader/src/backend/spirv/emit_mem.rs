@@ -15,9 +15,9 @@ use crate::backend::spirv::ops::{
     OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_MEMBER_DECORATE,
     OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
     OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
-    OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE, SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL,
-    SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE, STORAGE_PRIVATE,
-    STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
+    OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE, SCOPE_INVOCATION, SCOPE_WORKGROUP,
+    SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE,
+    STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{ShaderError, ShaderStage};
@@ -1055,15 +1055,22 @@ fn emit_local_shared_barrier_inst(
             Ok(MemEmitOutcome::HandledVoid)
         }
         Inst::ControlBarrier => {
-            if b.stage != ShaderStage::Compute {
+            if !matches!(b.stage, ShaderStage::Compute | ShaderStage::TessControl) {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: 0,
-                    detail: "control barrier outside Compute stage",
+                    detail: "control barrier outside Compute or TessControl stage",
                 });
             }
             let exec_scope = b.const_u32(SCOPE_WORKGROUP);
-            let mem_scope = b.const_u32(SCOPE_WORKGROUP);
-            let sem = b.const_u32(SEMANTICS_ACQ_REL_WORKGROUP);
+            let (mem_scope_val, sem_val) = if b.stage == ShaderStage::Compute {
+                (SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_WORKGROUP)
+            } else {
+                // VUID-StandaloneSpirv-ExecutionModel-07320: TessellationControl under GLSL450
+                // memory model must use Invocation memory scope (not Workgroup) with None semantics.
+                (SCOPE_INVOCATION, SEMANTICS_NONE)
+            };
+            let mem_scope = b.const_u32(mem_scope_val);
+            let sem = b.const_u32(sem_val);
             push_op(
                 &mut b.body,
                 OP_CONTROL_BARRIER,

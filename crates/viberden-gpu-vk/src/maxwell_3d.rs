@@ -482,6 +482,8 @@ impl Maxwell3dDeviceLimits {
             // Fail-closed per #292 [B3] until user_clip_enable/user_clip_op is wired.
             supports_shader_clip_distance: false,
             supports_geometry_shader: self.geometry_shader,
+            // Fail-closed until TCS/TES stages are wired in 3D pipelines.
+            supports_tessellation_shader: false,
             supports_multi_viewport: self.multi_viewport,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,

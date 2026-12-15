@@ -1062,17 +1062,54 @@ impl LowerCtx<'_> {
     }
 }
 
-pub fn lower_maxwell(
+type StageMetadata = (
+    Option<crate::ir::TessControlInfo>,
+    Option<crate::ir::TessEvalInfo>,
+    Option<crate::ir::GeometryInfo>,
+);
+
+fn extract_stage_metadata(
     header: &MaxwellHeader,
-    code: &[u8],
     config: &TranslateConfig,
-) -> Result<MaxwellLowerOutput, ShaderError> {
-    if !matches!(
-        header.stage,
-        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment | ShaderStage::Compute
-    ) {
-        return Err(ShaderError::UnsupportedStage(header.stage));
-    }
+) -> Result<StageMetadata, ShaderError> {
+    let tess_control_info = if header.stage == ShaderStage::TessControl {
+        if !config.device_caps.supports_tessellation_shader {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "TessellationControl shader requires DeviceCaps::supports_tessellation_shader",
+            });
+        }
+        let sph_verts = u32::from(header.gs_threads_per_input_primitive);
+        let output_vertices = if sph_verts != 0 {
+            sph_verts
+        } else {
+            config.tessellation.output_vertices
+        };
+        if output_vertices == 0 || output_vertices > 32 {
+            return Err(ShaderError::InvalidHeader {
+                reason: "TessellationControl output_vertices must be in 1..=32",
+            });
+        }
+        Some(crate::ir::TessControlInfo { output_vertices })
+    } else {
+        None
+    };
+    let tess_eval_info = if header.stage == ShaderStage::TessEval {
+        if !config.device_caps.supports_tessellation_shader {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "TessellationEvaluation shader requires DeviceCaps::supports_tessellation_shader",
+            });
+        }
+        Some(crate::ir::TessEvalInfo {
+            domain: config.tessellation.domain,
+            spacing: config.tessellation.spacing,
+            winding: config.tessellation.winding,
+            point_mode: config.tessellation.point_mode,
+        })
+    } else {
+        None
+    };
     let geometry_info = if header.stage == ShaderStage::Geometry {
         if !config.device_caps.supports_geometry_shader {
             return Err(ShaderError::UnsupportedFeature {
@@ -1100,6 +1137,27 @@ pub fn lower_maxwell(
     } else {
         None
     };
+    Ok((tess_control_info, tess_eval_info, geometry_info))
+}
+
+pub fn lower_maxwell(
+    header: &MaxwellHeader,
+    code: &[u8],
+    config: &TranslateConfig,
+) -> Result<MaxwellLowerOutput, ShaderError> {
+    if !matches!(
+        header.stage,
+        ShaderStage::Vertex
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval
+            | ShaderStage::Geometry
+            | ShaderStage::Fragment
+            | ShaderStage::Compute
+    ) {
+        return Err(ShaderError::UnsupportedStage(header.stage));
+    }
+    let (tess_control_info, tess_eval_info, geometry_info) =
+        extract_stage_metadata(header, config)?;
     if header.local_memory_size.div_ceil(4) > u64::from(crate::ir::MAX_LOCAL_MEM_WORDS) {
         return Err(ShaderError::UnsupportedFeature {
             offset: 0,
@@ -1111,11 +1169,15 @@ pub fn lower_maxwell(
     if cfg::needs_general_cfg(&words) {
         let mut out = cfg::lower_maxwell_general_cfg(header, &words, config)?;
         out.program.geometry = geometry_info;
+        out.program.tess_control = tess_control_info;
+        out.program.tess_eval = tess_eval_info;
         return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.program.geometry = geometry_info;
+    ctx.program.tess_control = tess_control_info;
+    ctx.program.tess_eval = tess_eval_info;
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`

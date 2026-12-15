@@ -42,6 +42,18 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let sv = match (raw >> 20) & 0xFF {
             0 => SysVal::SubgroupLocalInvocationId,
+            17 => {
+                if !matches!(
+                    self.header.stage,
+                    ShaderStage::TessControl | ShaderStage::Geometry
+                ) {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "S2R SR_INVOCATION_ID only valid in tessellation control or geometry stage",
+                    });
+                }
+                SysVal::InvocationId
+            }
             56 => SysVal::SubgroupEqMask,
             57 => SysVal::SubgroupLtMask,
             58 => SysVal::SubgroupLeMask,

@@ -9,7 +9,10 @@ pub use pass::{
 
 use std::collections::BTreeMap;
 
-use crate::contract::{GeometryInputTopology, GeometryOutputTopology, ShaderStage};
+use crate::contract::{
+    GeometryInputTopology, GeometryOutputTopology, ShaderStage, TessellationDomain,
+    TessellationSpacing, TessellationWinding,
+};
 use crate::header::PixelImap;
 
 /// Value types in the Ampere-superset SSA IR.
@@ -66,6 +69,14 @@ pub enum AttrId {
     ViewportIndex,
     /// Built-in primitive ID (`gl_PrimitiveID`, Maxwell `0x060`, 32-bit integer; GS/FS input, GS output).
     PrimitiveId,
+    /// Built-in tessellation outer level (`gl_TessLevelOuter[0..4]`, Maxwell `ALD.P`/`AST.P` `0x00..=0x0C`).
+    TessLevelOuter(u8),
+    /// Built-in tessellation inner level (`gl_TessLevelInner[0..2]`, Maxwell `ALD.P`/`AST.P` `0x10..=0x14`).
+    TessLevelInner(u8),
+    /// Built-in tessellation evaluation coordinate (`gl_TessCoord.x/y`, Maxwell `ALD` `0x2F0`/`0x2F4`).
+    TessCoord(u8),
+    /// Per-patch generic attribute (`slot: 0..30`, `component: 0..4`, `ALD.P`/`AST.P` `0x18..`).
+    PatchGeneric(u8, u8),
 }
 
 /// Built-in integer system value (`ALD` system attributes and `S2R` special registers).
@@ -89,8 +100,10 @@ pub enum SysVal {
     SubgroupGeMask,
     /// Compute local invocation ID component (`S2R SR_TID_X/Y/Z` -> `BuiltIn LocalInvocationId`, `0..3`).
     LocalInvocationId(u8),
-    /// Compute workgroup ID component (`S2R SR_CTAID_X/Y/Z` -> `BuiltIn WorkgroupId`, `0..3`).
+    /// Workgroup ID component (`S2R SR_CTAID_X/Y/Z` -> `BuiltIn WorkgroupId`, `0..3`).
     WorkgroupId(u8),
+    /// Invocation ID (`S2R SR_INVOCATION_ID = 17` -> `BuiltIn InvocationId`, TCS/GS).
+    InvocationId,
 }
 
 /// Comparison predicate for `CmpF32` and `CmpU32`.
@@ -296,6 +309,12 @@ pub enum Inst {
     },
     StoreAttr {
         attr: AttrId,
+        value: ValueId,
+    },
+    /// Per-vertex Tessellation Control shader attribute store (`AST` with vertex index register).
+    StoreAttrVertex {
+        attr: AttrId,
+        vertex: ValueId,
         value: ValueId,
     },
     /// Geometry shader vertex emission (`OUT.EMIT` -> SPIR-V `OpEmitVertex`).
@@ -817,11 +836,28 @@ pub struct GeometryInfo {
     pub invocations: u32,
 }
 
+/// Tessellation Control shader execution metadata (`OpExecutionMode OutputVertices`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TessControlInfo {
+    pub output_vertices: u32,
+}
+
+/// Tessellation Evaluation shader execution metadata (`Triangles`/`Quads`/`Isolines`, spacing, winding, point mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TessEvalInfo {
+    pub domain: TessellationDomain,
+    pub spacing: TessellationSpacing,
+    pub winding: TessellationWinding,
+    pub point_mode: bool,
+}
+
 /// Complete SSA IR program for a single shader entry point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrProgram {
     pub stage: ShaderStage,
     pub geometry: Option<GeometryInfo>,
+    pub tess_control: Option<TessControlInfo>,
+    pub tess_eval: Option<TessEvalInfo>,
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
@@ -839,6 +875,8 @@ impl IrProgram {
         Self {
             stage,
             geometry: None,
+            tess_control: None,
+            tess_eval: None,
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),

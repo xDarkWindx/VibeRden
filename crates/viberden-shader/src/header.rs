@@ -394,6 +394,43 @@ impl MaxwellHeader {
         raw
     }
 
+    /// Constructs a valid synthetic 80-byte VTG Tessellation Control header for testing.
+    #[must_use]
+    pub fn synthetic_tess_control(output_vertices: u8) -> [u8; MAXWELL_HEADER_BYTES] {
+        let mut raw = [0u8; MAXWELL_HEADER_BYTES];
+        // sph_type=1 (VTG), version=3, shader_type=2 (TessControl), sass_version=1
+        let common0: u32 = 1u32
+            .wrapping_add(3 << 5)
+            .wrapping_add(2 << 10)
+            .wrapping_add(1 << 17);
+        let common2: u32 = u32::from(output_vertices) << 24;
+        if let Some(dst) = raw.get_mut(0..4) {
+            dst.copy_from_slice(&common0.to_le_bytes());
+        }
+        if let Some(dst) = raw.get_mut(8..12) {
+            dst.copy_from_slice(&common2.to_le_bytes());
+        }
+        raw
+    }
+
+    /// Constructs a valid synthetic 80-byte VTG Tessellation Evaluation header for testing.
+    #[must_use]
+    pub fn synthetic_tess_eval(output_position_mask: u8) -> [u8; MAXWELL_HEADER_BYTES] {
+        let mut raw = [0u8; MAXWELL_HEADER_BYTES];
+        // sph_type=1 (VTG), version=3, shader_type=3 (TessEval), sass_version=1
+        let common0: u32 = 1u32
+            .wrapping_add(3 << 5)
+            .wrapping_add(3 << 10)
+            .wrapping_add(1 << 17);
+        if let Some(dst) = raw.get_mut(0..4) {
+            dst.copy_from_slice(&common0.to_le_bytes());
+        }
+        if let Some(sysb) = raw.get_mut(53) {
+            *sysb = output_position_mask << 4;
+        }
+        raw
+    }
+
     /// Constructs a valid synthetic 80-byte PS Fragment header for testing and golden fixtures.
     #[must_use]
     pub fn synthetic_fragment(

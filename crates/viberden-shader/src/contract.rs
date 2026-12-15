@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 19;
+pub const TRANSLATOR_REVISION: u32 = 20;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -313,6 +313,8 @@ pub struct DeviceCaps {
     pub supports_geometry_shader: bool,
     /// `VkPhysicalDeviceFeatures::multiViewport` (gates `OpCapability MultiViewport` for FS `ViewportIndex`).
     pub supports_multi_viewport: bool,
+    /// `VkPhysicalDeviceFeatures::tessellationShader` (gates `OpCapability Tessellation` for `TCS`/`TES`).
+    pub supports_tessellation_shader: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -339,6 +341,7 @@ impl Default for DeviceCaps {
             supports_shader_clip_distance: false,
             supports_geometry_shader: false,
             supports_multi_viewport: false,
+            supports_tessellation_shader: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -409,6 +412,10 @@ impl DeviceCaps {
         }
         if self.supports_multi_viewport {
             bits = bits.wrapping_add(1 << 15);
+        }
+        // Bits 16..=24 hold `align_bits` (`16..=256 << 16`); pack tessellation at bit 25.
+        if self.supports_tessellation_shader {
+            bits = bits.wrapping_add(1 << 25);
         }
         bits
     }
@@ -643,6 +650,98 @@ impl GeometryOutputTopology {
     }
 }
 
+/// Tessellation evaluation domain (`OpExecutionMode Triangles`/`Quads`/`Isolines`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TessellationDomain {
+    #[default]
+    Triangles,
+    Quads,
+    Isolines,
+}
+
+impl TessellationDomain {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Triangles => 0,
+            Self::Quads => 1,
+            Self::Isolines => 2,
+        }
+    }
+}
+
+/// Tessellation evaluation spacing (`SpacingEqual`/`SpacingFractionalEven`/`SpacingFractionalOdd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TessellationSpacing {
+    #[default]
+    Equal,
+    FractionalEven,
+    FractionalOdd,
+}
+
+impl TessellationSpacing {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Equal => 0,
+            Self::FractionalEven => 1,
+            Self::FractionalOdd => 2,
+        }
+    }
+}
+
+/// Tessellation evaluation primitive winding (`VertexOrderCw`/`VertexOrderCcw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TessellationWinding {
+    Cw,
+    #[default]
+    Ccw,
+}
+
+impl TessellationWinding {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Cw => 0,
+            Self::Ccw => 1,
+        }
+    }
+}
+
+/// Tessellation shader pipeline configuration entering [`ShaderCacheKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TessellationConfig {
+    pub domain: TessellationDomain,
+    pub spacing: TessellationSpacing,
+    pub winding: TessellationWinding,
+    pub point_mode: bool,
+    /// Fallback TCS `OutputVertices` (`1..=32`) when SPH `common2[31:24] == 0`.
+    pub output_vertices: u32,
+}
+
+impl Default for TessellationConfig {
+    fn default() -> Self {
+        Self {
+            domain: TessellationDomain::Triangles,
+            spacing: TessellationSpacing::Equal,
+            winding: TessellationWinding::Ccw,
+            point_mode: false,
+            output_vertices: 3,
+        }
+    }
+}
+
+impl TessellationConfig {
+    #[must_use]
+    pub const fn packed(self) -> u64 {
+        (self.domain.as_u8() as u64)
+            .wrapping_add((self.spacing.as_u8() as u64) << 4)
+            .wrapping_add((self.winding.as_u8() as u64) << 8)
+            .wrapping_add((self.point_mode as u64) << 12)
+            .wrapping_add((self.output_vertices as u64) << 16)
+    }
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[expect(
     clippy::struct_excessive_bools,
@@ -694,6 +793,8 @@ pub struct TranslateConfig {
     /// sizes `BuiltIn ClipDistance` to `8 - user_clip_enable.leading_zeros()`, and initializes
     /// unwritten slots to `+1.0_f32`.
     pub user_clip_enable: u8,
+    /// Tessellation control/evaluation pipeline state (domain, spacing, winding, point mode, output vertices).
+    pub tessellation: TessellationConfig,
 }
 
 impl Default for TranslateConfig {
@@ -716,6 +817,7 @@ impl Default for TranslateConfig {
             unnormalized_tex_mask: 0,
             geometry_input_topology: GeometryInputTopology::Triangles,
             user_clip_enable: 0,
+            tessellation: TessellationConfig::default(),
         }
     }
 }
@@ -907,6 +1009,9 @@ impl ShaderCacheKey {
                 if config.user_clip_enable != 0 {
                     hasher.write_u64(u64::from(config.user_clip_enable));
                 }
+            }
+            ShaderStage::TessControl | ShaderStage::TessEval => {
+                hasher.write_u64(config.tessellation.packed().wrapping_add(1));
             }
             ShaderStage::Geometry => {
                 hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
@@ -1231,12 +1336,13 @@ mod tests {
             supports_shader_clip_distance: true,
             supports_geometry_shader: true,
             supports_multi_viewport: true,
+            supports_tessellation_shader: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
         assert_eq!(
             custom_caps.caps_bits(),
-            (64u64 << 32) | (64u64 << 16) | 0xFFFF
+            (64u64 << 32) | (1u64 << 25) | (64u64 << 16) | 0xFFFF
         );
         assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
         for (raw_align, expected) in [

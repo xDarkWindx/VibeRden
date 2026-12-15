@@ -47,9 +47,42 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
     if byte_offset == 0x2E4 {
         return Ok(AttrId::PointCoord(1));
     }
+    if byte_offset == 0x2F0 {
+        return Ok(AttrId::TessCoord(0));
+    }
+    if byte_offset == 0x2F4 {
+        return Ok(AttrId::TessCoord(1));
+    }
     Err(ShaderError::UnsupportedFeature {
         offset: insn_offset,
         detail: "unsupported attribute offset",
+    })
+}
+
+fn patch_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, ShaderError> {
+    if !byte_offset.is_multiple_of(4) {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: insn_offset,
+            detail: "unaligned patch attribute byte offset",
+        });
+    }
+    if (0x00..=0x0C).contains(&byte_offset) {
+        let idx = u8::try_from(byte_offset / 4).unwrap_or(0);
+        return Ok(AttrId::TessLevelOuter(idx));
+    }
+    if (0x10..=0x14).contains(&byte_offset) {
+        let idx = u8::try_from(byte_offset.saturating_sub(0x10) / 4).unwrap_or(0);
+        return Ok(AttrId::TessLevelInner(idx));
+    }
+    if (0x18..=0x1F4).contains(&byte_offset) {
+        let rel = byte_offset.saturating_sub(0x18) / 4;
+        let slot = u8::try_from(rel / 4).unwrap_or(0);
+        let comp = u8::try_from(rel % 4).unwrap_or(0);
+        return Ok(AttrId::PatchGeneric(slot, comp));
+    }
+    Err(ShaderError::UnsupportedFeature {
+        offset: insn_offset,
+        detail: "unsupported patch attribute offset",
     })
 }
 
@@ -377,12 +410,69 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn validate_ald_attr(&mut self, attr: AttrId, off: u32) -> Result<(), ShaderError> {
+        match (self.header.stage, attr) {
+            (ShaderStage::Vertex, AttrId::Position(_)) => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD Position not valid in vertex stage",
+                });
+            }
+            (
+                ShaderStage::Vertex
+                | ShaderStage::Geometry
+                | ShaderStage::TessControl
+                | ShaderStage::TessEval,
+                AttrId::PointCoord(_),
+            ) => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD PointCoord only valid in fragment stage",
+                });
+            }
+            (stage, AttrId::TessCoord(_)) if stage != ShaderStage::TessEval => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD TessCoord only valid in tessellation evaluation stage",
+                });
+            }
+            (
+                ShaderStage::Vertex,
+                AttrId::ClipDistance(_)
+                | AttrId::Layer
+                | AttrId::ViewportIndex
+                | AttrId::PrimitiveId,
+            )
+            | (
+                ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval,
+                AttrId::Layer | AttrId::ViewportIndex,
+            ) => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD ClipDistance/Layer/ViewportIndex/PrimitiveId not valid in stage",
+                });
+            }
+            (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::PointSize) => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD PointSize not valid as shader input",
+                });
+            }
+            (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
+                self.record_fragment_generic_imap(slot, comp, off)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn lower_ald(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
         let index_reg = reg_field(raw, 8);
+        let vertex_reg = reg_field(raw, 39);
         let patch = ((raw >> 31) & 1) != 0;
         let output_read = ((raw >> 32) & 1) != 0;
         if (usize::from(index_reg) != REG_RZ && self.header.stage != ShaderStage::Geometry)
-            || patch
+            || (patch && self.header.stage != ShaderStage::TessEval)
             || output_read
         {
             return Err(ShaderError::UnsupportedFeature {
@@ -396,6 +486,12 @@ impl LowerCtx<'_> {
         for e in 0..elems {
             let byte_off = base_off.saturating_add(e.saturating_mul(4));
             let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
+            if patch {
+                let attr = patch_from_byte_offset(byte_off, off)?;
+                let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                self.write_f32(reg, val, guard);
+                continue;
+            }
             match byte_off {
                 0x2F8 => {
                     if self.header.stage != ShaderStage::Vertex {
@@ -419,54 +515,29 @@ impl LowerCtx<'_> {
                 }
                 _ => {
                     let attr = attr_from_byte_offset(byte_off, off)?;
-                    match (self.header.stage, attr) {
-                        (ShaderStage::Vertex, AttrId::Position(_)) => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "ALD Position not valid in vertex stage",
-                            });
-                        }
-                        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::PointCoord(_)) => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "ALD PointCoord not valid in vertex/geometry stage",
-                            });
-                        }
-                        (
-                            ShaderStage::Vertex,
-                            AttrId::ClipDistance(_)
-                            | AttrId::Layer
-                            | AttrId::ViewportIndex
-                            | AttrId::PrimitiveId,
-                        )
-                        | (ShaderStage::Geometry, AttrId::Layer | AttrId::ViewportIndex) => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "ALD ClipDistance/Layer/ViewportIndex/PrimitiveId not valid in stage",
-                            });
-                        }
-                        (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::PointSize) => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "ALD PointSize not valid as shader input",
-                            });
-                        }
-                        (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
-                            self.record_fragment_generic_imap(slot, comp, off)?;
-                        }
-                        _ => {}
-                    }
+                    self.validate_ald_attr(attr, off)?;
                     if matches!(
                         attr,
                         AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
                     ) {
                         let val = self.emit(Some(IrType::U32), Inst::LoadAttr { attr });
                         self.write_u32(reg, val, guard);
-                    } else if self.header.stage == ShaderStage::Geometry {
-                        let vertex = if usize::from(index_reg) == REG_RZ {
+                    } else if matches!(attr, AttrId::TessCoord(_)) {
+                        let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                        self.write_f32(reg, val, guard);
+                    } else if matches!(
+                        self.header.stage,
+                        ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
+                    ) {
+                        let v_reg = if self.header.stage == ShaderStage::Geometry {
+                            index_reg
+                        } else {
+                            vertex_reg
+                        };
+                        let vertex = if usize::from(v_reg) == REG_RZ {
                             self.const_u32(0)
                         } else {
-                            self.read_u32(index_reg)
+                            self.read_u32(v_reg)
                         };
                         let val =
                             self.emit(Some(IrType::F32), Inst::LoadAttrVertex { attr, vertex });
@@ -560,16 +631,22 @@ impl LowerCtx<'_> {
     fn lower_ast(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
         if !matches!(
             self.header.stage,
-            ShaderStage::Vertex | ShaderStage::Geometry
+            ShaderStage::Vertex
+                | ShaderStage::Geometry
+                | ShaderStage::TessControl
+                | ShaderStage::TessEval
         ) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
-                detail: "AST only valid in vertex or geometry stage",
+                detail: "AST only valid in vertex, tessellation, or geometry stage",
             });
         }
         let index_reg = reg_field(raw, 8);
+        let vertex_reg = reg_field(raw, 39);
         let patch = ((raw >> 31) & 1) != 0;
-        if usize::from(index_reg) != REG_RZ || patch {
+        if usize::from(index_reg) != REG_RZ
+            || (patch && self.header.stage != ShaderStage::TessControl)
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
                 detail: "AST indexed or patch store",
@@ -578,29 +655,52 @@ impl LowerCtx<'_> {
         let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
         let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
         let src = reg_field(raw, 0);
+        let tcs_vertex = if self.header.stage == ShaderStage::TessControl && !patch {
+            Some(if usize::from(vertex_reg) == REG_RZ {
+                self.const_u32(0)
+            } else {
+                self.read_u32(vertex_reg)
+            })
+        } else {
+            None
+        };
         let mut stores = Vec::with_capacity(usize::try_from(elems).unwrap_or(1));
         for e in 0..elems {
-            let attr = attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
-            if matches!(attr, AttrId::PointCoord(_)) {
+            let byte_off = base_off.saturating_add(e.saturating_mul(4));
+            let attr = if patch {
+                patch_from_byte_offset(byte_off, off)?
+            } else {
+                attr_from_byte_offset(byte_off, off)?
+            };
+            if matches!(attr, AttrId::PointCoord(_) | AttrId::TessCoord(_)) {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: off,
-                    detail: "AST PointCoord not valid as vertex output",
+                    detail: "AST PointCoord/TessCoord not valid as shader output",
                 });
             }
-            if attr == AttrId::PrimitiveId && self.header.stage == ShaderStage::Vertex {
+            if attr == AttrId::PrimitiveId && self.header.stage != ShaderStage::Geometry {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: off,
-                    detail: "AST PrimitiveId not valid in vertex stage",
+                    detail: "AST PrimitiveId only valid in geometry stage",
                 });
             }
-            if matches!(attr, AttrId::Layer | AttrId::ViewportIndex)
-                && self.header.stage == ShaderStage::Vertex
-                && !self.device_caps.supports_shader_viewport_index_layer
-            {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset: off,
-                    detail: "AST Layer/ViewportIndex requires DeviceCaps::supports_shader_viewport_index_layer",
-                });
+            if matches!(attr, AttrId::Layer | AttrId::ViewportIndex) {
+                if self.header.stage == ShaderStage::TessControl {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "AST Layer/ViewportIndex not valid in tessellation control stage",
+                    });
+                }
+                if matches!(
+                    self.header.stage,
+                    ShaderStage::Vertex | ShaderStage::TessEval
+                ) && !self.device_caps.supports_shader_viewport_index_layer
+                {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "AST Layer/ViewportIndex requires DeviceCaps::supports_shader_viewport_index_layer",
+                    });
+                }
             }
             if let AttrId::ClipDistance(idx) = attr
                 && self.header.stage == ShaderStage::Vertex
@@ -637,14 +737,30 @@ impl LowerCtx<'_> {
             );
             self.cur_block = then_blk;
             for (attr, val) in stores {
-                self.emit(None, Inst::StoreAttr { attr, value: val });
+                let inst = match tcs_vertex {
+                    Some(vertex) => Inst::StoreAttrVertex {
+                        attr,
+                        vertex,
+                        value: val,
+                    },
+                    None => Inst::StoreAttr { attr, value: val },
+                };
+                self.emit(None, inst);
             }
             self.emit(None, Inst::Branch(merge_blk));
             self.program.push_block(merge_blk);
             self.cur_block = merge_blk;
         } else {
             for (attr, val) in stores {
-                self.emit(None, Inst::StoreAttr { attr, value: val });
+                let inst = match tcs_vertex {
+                    Some(vertex) => Inst::StoreAttrVertex {
+                        attr,
+                        vertex,
+                        value: val,
+                    },
+                    None => Inst::StoreAttr { attr, value: val },
+                };
+                self.emit(None, inst);
             }
         }
         Ok(())

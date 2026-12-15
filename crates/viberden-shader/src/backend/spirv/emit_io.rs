@@ -25,23 +25,54 @@ use crate::ir::{AttrId, BlockId, Inst, IrProgram, SysVal, TexLodMode, TexTarget,
 
 pub(super) fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
     match (stage, attr) {
-        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::Position(c)) if c < 4 => {
-            Some((VarKey::InputPosition, u32::from(c)))
-        }
-        (ShaderStage::Geometry, AttrId::PointSize) => Some((VarKey::InputPointSize, 0)),
+        (
+            ShaderStage::Fragment
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::Position(c),
+        ) if c < 4 => Some((VarKey::InputPosition, u32::from(c))),
+        (
+            ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval,
+            AttrId::PointSize,
+        ) => Some((VarKey::InputPointSize, 0)),
         (ShaderStage::Fragment, AttrId::PointCoord(c)) if c < 2 => {
             Some((VarKey::InputPointCoord, u32::from(c)))
         }
-        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::ClipDistance(c)) if c < 8 => {
-            Some((VarKey::InputClipDistance, u32::from(c)))
-        }
+        (
+            ShaderStage::Fragment
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::ClipDistance(c),
+        ) if c < 8 => Some((VarKey::InputClipDistance, u32::from(c))),
         (ShaderStage::Fragment, AttrId::Layer) => Some((VarKey::InputLayer, 0)),
         (ShaderStage::Fragment, AttrId::ViewportIndex) => Some((VarKey::InputViewportIndex, 0)),
-        (ShaderStage::Fragment | ShaderStage::Geometry, AttrId::PrimitiveId) => {
-            Some((VarKey::InputPrimitiveId, 0))
+        (
+            ShaderStage::Fragment
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::PrimitiveId,
+        ) => Some((VarKey::InputPrimitiveId, 0)),
+        (ShaderStage::TessEval, AttrId::TessCoord(c)) if c < 3 => {
+            Some((VarKey::InputTessCoord, u32::from(c)))
+        }
+        (ShaderStage::TessEval, AttrId::TessLevelOuter(c)) if c < 4 => {
+            Some((VarKey::InputTessLevelOuter, u32::from(c)))
+        }
+        (ShaderStage::TessEval, AttrId::TessLevelInner(c)) if c < 2 => {
+            Some((VarKey::InputTessLevelInner, u32::from(c)))
+        }
+        (ShaderStage::TessEval, AttrId::PatchGeneric(loc, c)) if c < 4 => {
+            Some((VarKey::InputPatchGeneric(loc), u32::from(c)))
         }
         (
-            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Fragment,
+            ShaderStage::Vertex
+            | ShaderStage::Geometry
+            | ShaderStage::Fragment
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
             AttrId::Generic(loc, c),
         ) if c < 4 => Some((VarKey::InputGeneric(loc), u32::from(c))),
         _ => None,
@@ -50,25 +81,51 @@ pub(super) fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey,
 
 pub(super) fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
     match (stage, attr) {
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Position(c)) if c < 4 => {
-            Some((VarKey::OutputPosition, u32::from(c)))
-        }
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::PointSize) => {
-            Some((VarKey::OutputPointSize, 0))
-        }
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::ClipDistance(c)) if c < 8 => {
-            Some((VarKey::OutputClipDistance, u32::from(c)))
-        }
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Layer) => {
+        (
+            ShaderStage::Vertex
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::Position(c),
+        ) if c < 4 => Some((VarKey::OutputPosition, u32::from(c))),
+        (
+            ShaderStage::Vertex
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::PointSize,
+        ) => Some((VarKey::OutputPointSize, 0)),
+        (
+            ShaderStage::Vertex
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::ClipDistance(c),
+        ) if c < 8 => Some((VarKey::OutputClipDistance, u32::from(c))),
+        (ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::TessEval, AttrId::Layer) => {
             Some((VarKey::OutputLayer, 0))
         }
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::ViewportIndex) => {
-            Some((VarKey::OutputViewportIndex, 0))
-        }
+        (
+            ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::TessEval,
+            AttrId::ViewportIndex,
+        ) => Some((VarKey::OutputViewportIndex, 0)),
         (ShaderStage::Geometry, AttrId::PrimitiveId) => Some((VarKey::OutputPrimitiveId, 0)),
-        (ShaderStage::Vertex | ShaderStage::Geometry, AttrId::Generic(loc, c)) if c < 4 => {
-            Some((VarKey::OutputGeneric(loc), u32::from(c)))
+        (ShaderStage::TessControl, AttrId::TessLevelOuter(c)) if c < 4 => {
+            Some((VarKey::OutputTessLevelOuter, u32::from(c)))
         }
+        (ShaderStage::TessControl, AttrId::TessLevelInner(c)) if c < 2 => {
+            Some((VarKey::OutputTessLevelInner, u32::from(c)))
+        }
+        (ShaderStage::TessControl, AttrId::PatchGeneric(loc, c)) if c < 4 => {
+            Some((VarKey::OutputPatchGeneric(loc), u32::from(c)))
+        }
+        (
+            ShaderStage::Vertex
+            | ShaderStage::Geometry
+            | ShaderStage::TessControl
+            | ShaderStage::TessEval,
+            AttrId::Generic(loc, c),
+        ) if c < 4 => Some((VarKey::OutputGeneric(loc), u32::from(c))),
         (ShaderStage::Fragment, AttrId::ColorTarget(rt, c)) if c < 4 => {
             Some((VarKey::OutputColor(rt), u32::from(c)))
         }
@@ -551,6 +608,18 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
                 VarKey::InputInstanceIndex
             };
             let var_id = b.declare_io_var(key)?;
+            let id = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
+            id
+        }
+        SysVal::InvocationId => {
+            if !matches!(b.stage, ShaderStage::TessControl | ShaderStage::Geometry) {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "InvocationId only valid in tessellation control or geometry stage",
+                });
+            }
+            let var_id = b.declare_io_var(VarKey::InputInvocationId)?;
             let id = b.alloc_id();
             push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
             id
@@ -1455,6 +1524,45 @@ pub(super) fn emit_store_attr_inst(
         &[ptr_ty, ptr_id, var_id, idx_id],
     );
     push_op(&mut b.body, OP_STORE, &[ptr_id, store_val]);
+    Ok(())
+}
+
+pub(super) fn emit_store_attr_vertex_inst(
+    b: &mut SpirvBuilder<'_>,
+    attr: AttrId,
+    vertex: ValueId,
+    value: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<(), ShaderError> {
+    if b.stage != ShaderStage::TessControl {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "StoreAttrVertex only valid in tessellation control stage",
+        });
+    }
+    let (key, comp) = output_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "invalid per-vertex output attribute for tessellation control stage",
+    })?;
+    let var_id = b.declare_io_var(key)?;
+    let v_id = lookup_val(vertex, val_map)?;
+    let src_id = lookup_val(value, val_map)?;
+    let ptr_id = b.alloc_id();
+    if key == VarKey::OutputPointSize {
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[b.ty_ptr_out_f32, ptr_id, var_id, v_id],
+        );
+    } else {
+        let comp_id = b.const_u32(comp);
+        push_op(
+            &mut b.body,
+            OP_ACCESS_CHAIN,
+            &[b.ty_ptr_out_f32, ptr_id, var_id, v_id, comp_id],
+        );
+    }
+    push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
     Ok(())
 }
 

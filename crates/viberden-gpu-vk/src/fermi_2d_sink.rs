@@ -15,12 +15,13 @@ use std::thread::{self, JoinHandle};
 use ash::vk;
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dBlitSink, Fermi2dFilter, Fermi2dOperation,
-    Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus, Maxwell2dBlitOp,
-    block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
+    Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
+    Maxwell2dBlitOp, block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::GpuVAddr;
 
+use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::maxwell_3d::map_rt_format_to_vk;
 use crate::maxwell_3d_sink::check_surface_limit;
 use crate::resources::{VkBufferEntry, VkTransferImage};
@@ -62,6 +63,53 @@ pub struct VkFermi2dSinkConfig {
     pub validation: bool,
 }
 
+/// Numeric class of a `vk::Format` for `vkCmdBlitImage` compatibility (`VUID-00229/00230/00231`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fermi2dFormatClass {
+    NormalizedOrFloat,
+    Uint,
+    Sint,
+}
+
+const fn vk_format_numeric_class(fmt: vk::Format) -> Fermi2dFormatClass {
+    match fmt {
+        vk::Format::R8_UINT
+        | vk::Format::R16_UINT
+        | vk::Format::R32_UINT
+        | vk::Format::R8G8_UINT
+        | vk::Format::R16G16_UINT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::A2B10G10R10_UINT_PACK32 => Fermi2dFormatClass::Uint,
+        vk::Format::R8_SINT
+        | vk::Format::R16_SINT
+        | vk::Format::R32_SINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R32G32_SINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32G32B32A32_SINT => Fermi2dFormatClass::Sint,
+        _ => Fermi2dFormatClass::NormalizedOrFloat,
+    }
+}
+
+/// Validates `vkCmdBlitImage` numeric class equivalence (`VUID-00229/00230/00231`):
+/// `Uint`↔`Uint`, `Sint`↔`Sint`, and normalized/float↔normalized/float only.
+pub(crate) fn validate_fermi2d_format_class_pair(
+    src_fmt: vk::Format,
+    dst_fmt: vk::Format,
+) -> Result<(), GpuExecError> {
+    if vk_format_numeric_class(src_fmt) != vk_format_numeric_class(dst_fmt) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_cross_class_format",
+        });
+    }
+    Ok(())
+}
+
 /// Maps a raw Maxwell `RenderTargetFormat` code to `(vk::Format, bytes_per_pixel)`, failing closed
 /// on unsupported or unknown formats.
 pub(crate) fn map_fermi2d_format_to_vk(raw_format: u32) -> Result<(vk::Format, u32), GpuExecError> {
@@ -89,10 +137,19 @@ fn intersect_rects(a: Fermi2dRect, b: Fermi2dRect) -> Option<Fermi2dRect> {
     }
 }
 
-fn fixed_32_32_to_i32_checked(val: i128, max_dim: u32) -> Result<i32, GpuExecError> {
+/// Converts an exact integer 32.32 fixed-point coordinate in `[0, max_dim]` to `i32`, failing
+/// closed on non-zero fractional bits or out-of-bounds values (zero silent truncation/clamping).
+fn fixed_32_32_to_i32_exact(val: i128, max_dim: u32) -> Result<i32, GpuExecError> {
+    if (val & 0xFFFF_FFFF) != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_fractional_src_coord",
+        });
+    }
     let int_part = val >> 32;
-    let clamped = int_part.clamp(0, i128::from(max_dim));
-    i32::try_from(clamped).map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
+    if int_part < 0 || int_part > i128::from(max_dim) {
+        return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
+    }
+    i32::try_from(int_part).map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
 }
 
 pub(crate) type BlitOffsetPair = ([vk::Offset3D; 2], [vk::Offset3D; 2]);
@@ -114,8 +171,18 @@ pub(crate) fn compute_fermi2d_blit_regions(
     {
         return Err(GpuExecError::InvalidSurface("fermi2d_invalid_surface_dims"));
     }
+    if op.du_dx < 0 || op.dv_dy < 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_negative_step",
+        });
+    }
     if op.du_dx == 0 || op.dv_dy == 0 {
         return Err(GpuExecError::InvalidSurface("fermi2d_zero_step"));
+    }
+    if op.origin == Fermi2dOrigin::Corner && op.filter == Fermi2dFilter::Bilinear {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_corner_bilinear_unsupported",
+        });
     }
     if op.dst_rect.x0 >= op.dst_rect.x1
         || op.dst_rect.y0 >= op.dst_rect.y1
@@ -147,10 +214,10 @@ pub(crate) fn compute_fermi2d_blit_regions(
     let src_row1 =
         i128::from(op.src_y0).saturating_add(off_row_end.saturating_mul(i128::from(op.dv_dy)));
 
-    let left_s = fixed_32_32_to_i32_checked(src_col0, op.src.width)?;
-    let top_s = fixed_32_32_to_i32_checked(src_row0, op.src.height)?;
-    let right_s = fixed_32_32_to_i32_checked(src_col1, op.src.width)?;
-    let bottom_s = fixed_32_32_to_i32_checked(src_row1, op.src.height)?;
+    let left_s = fixed_32_32_to_i32_exact(src_col0, op.src.width)?;
+    let top_s = fixed_32_32_to_i32_exact(src_row0, op.src.height)?;
+    let right_s = fixed_32_32_to_i32_exact(src_col1, op.src.width)?;
+    let bottom_s = fixed_32_32_to_i32_exact(src_row1, op.src.height)?;
     if left_s == right_s || top_s == bottom_s {
         return Err(GpuExecError::InvalidSurface("fermi2d_degenerate_src_rect"));
     }
@@ -458,6 +525,9 @@ fn verify_blit_format_features(
     dst_fmt: vk::Format,
     filter: vk::Filter,
 ) -> Res<()> {
+    if vk_format_numeric_class(src_fmt) != vk_format_numeric_class(dst_fmt) {
+        return Err(E::UnsupportedPacket("fermi2d_cross_class_format"));
+    }
     let h = ctx.handles()?;
     // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
     let src_props = unsafe {
@@ -485,14 +555,28 @@ fn verify_blit_format_features(
     Ok(())
 }
 
-fn record_and_submit_fermi2d_blit(
-    ctx: &VkHeadlessContext,
-    cmd_pool: vk::CommandPool,
+/// Returns `true` iff it is safe to destroy the command buffer, fence, and transient images/buffers.
+/// Pre-submit failures and `Completed` / `DeviceLost` waits may be torn down; `StillInFlight` must
+/// skip teardown so host does not free resources referenced by a live GPU submission (`[B1]`).
+const fn should_teardown_blit_resources(
+    submitted: bool,
+    wait_outcome: Option<&WaitOutcome>,
+) -> bool {
+    if !submitted {
+        return true;
+    }
+    matches!(
+        wait_outcome,
+        Some(WaitOutcome::Completed | WaitOutcome::DeviceLost)
+    )
+}
+
+fn record_fermi2d_commands(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
     req: &Fermi2dWorkerReq,
     tr: &BlitTransient,
-) -> Res<Vec<u8>> {
-    let h = ctx.handles()?;
-    let dev = h.device()?;
+) -> Res<()> {
     let src_img = tr
         .src_img
         .as_ref()
@@ -513,15 +597,6 @@ fn record_and_submit_fermi2d_blit(
         .dst_rb_buf
         .as_ref()
         .ok_or(E::RecorderStateViolation("no_rbuf"))?;
-
-    let alloc = vk::CommandBufferAllocateInfo::default()
-        .command_pool(cmd_pool)
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    // SAFETY: `dev` and `cmd_pool` are live.
-    let cbs = unsafe { dev.allocate_command_buffers(&alloc) }
-        .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
-    let cb = *cbs.first().ok_or(E::RecorderStateViolation("no_cb"))?;
 
     let begin =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -635,35 +710,106 @@ fn record_and_submit_fermi2d_blit(
         );
     }
     // SAFETY: Command buffer recording is balanced.
-    unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+    unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))
+}
+
+/// Records, submits, and waits for a `Fermi2D` blit. Returns `(result, still_in_flight)`.
+/// On any pre-submit error, `cb` (and `fence` if created) are freed deterministically.
+/// On `WaitOutcome::StillInFlight`, `cb`/`fence` are NOT destroyed so GPU memory stays valid.
+fn record_and_submit_fermi2d_blit(
+    ctx: &VkHeadlessContext,
+    cmd_pool: vk::CommandPool,
+    req: &Fermi2dWorkerReq,
+    tr: &BlitTransient,
+) -> (Res<Vec<u8>>, bool) {
+    let h = match ctx.handles() {
+        Ok(h) => h,
+        Err(e) => return (Err(e), false),
+    };
+    let dev = match h.device() {
+        Ok(d) => d,
+        Err(e) => return (Err(e), false),
+    };
+    let Some(dst_rb) = tr.dst_rb_buf.as_ref() else {
+        return (Err(E::RecorderStateViolation("no_rbuf")), false);
+    };
+
+    let alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: `dev` and `cmd_pool` are live.
+    let cbs = match unsafe { dev.allocate_command_buffers(&alloc) } {
+        Ok(cbs) => cbs,
+        Err(e) => return (Err(vk_err("vkAllocateCommandBuffers", e)), false),
+    };
+    let Some(&cb) = cbs.first() else {
+        return (Err(E::RecorderStateViolation("no_cb")), false);
+    };
+
+    if let Err(e) = record_fermi2d_commands(dev, cb, req, tr) {
+        // SAFETY: `cb` was never submitted, so freeing it back to `cmd_pool` is safe.
+        unsafe { dev.free_command_buffers(cmd_pool, std::slice::from_ref(&cb)) };
+        return (Err(e), false);
+    }
 
     let fence_ci = vk::FenceCreateInfo::default();
     // SAFETY: `dev` is live.
-    let fence =
-        unsafe { dev.create_fence(&fence_ci, None) }.map_err(|e| vk_err("vkCreateFence", e))?;
+    let fence = match unsafe { dev.create_fence(&fence_ci, None) } {
+        Ok(f) => f,
+        Err(e) => {
+            // SAFETY: `cb` was never submitted.
+            unsafe { dev.free_command_buffers(cmd_pool, std::slice::from_ref(&cb)) };
+            return (Err(vk_err("vkCreateFence", e)), false);
+        }
+    };
+
     let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
     // SAFETY: `h.queue`, `cb`, and `fence` belong to `dev` and stay alive until wait completes.
-    let sub_res = unsafe { dev.queue_submit(h.queue, std::slice::from_ref(&submit), fence) };
-    let wait_res = if sub_res.is_ok() {
-        // SAFETY: `fence` was just submitted on `h.queue`.
-        unsafe { dev.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX) }
-    } else {
-        sub_res
-    };
-    // SAFETY: Wait has completed or submit failed before GPU reference.
+    if let Err(e) = unsafe { dev.queue_submit(h.queue, std::slice::from_ref(&submit), fence) } {
+        // SAFETY: Submit failed before GPU accepted `cb` or `fence`.
+        unsafe { dev.destroy_fence(fence, None) };
+        // SAFETY: Submit failed before GPU accepted `cb`.
+        unsafe { dev.free_command_buffers(cmd_pool, std::slice::from_ref(&cb)) };
+        return (Err(vk_err("vkQueueSubmit", e)), false);
+    }
+
+    // SAFETY: `fence` was just submitted on `h.queue`.
+    let wait_raw = unsafe { dev.wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX) };
+    let outcome = classify_wait_result("vkWaitForFences", wait_raw);
+    if !should_teardown_blit_resources(true, Some(&outcome)) {
+        let err = match outcome {
+            WaitOutcome::StillInFlight(e) => e,
+            WaitOutcome::Completed | WaitOutcome::DeviceLost => {
+                vk_err("vkWaitForFences", vk::Result::ERROR_UNKNOWN)
+            }
+        };
+        return (Err(err), true);
+    }
+    // SAFETY: Wait completed or device is lost; fence is no longer in flight.
     unsafe { dev.destroy_fence(fence, None) };
-    // SAFETY: `cb` is no longer in flight.
+    // SAFETY: Wait completed or device is lost; command buffer is no longer in flight.
     unsafe { dev.free_command_buffers(cmd_pool, std::slice::from_ref(&cb)) };
-    wait_res.map_err(|e| vk_err("vkQueueSubmit/vkWaitForFences", e))?;
-    dst_rb.read_host(ctx, req.dst_initial_pixels.len())
+    match outcome {
+        WaitOutcome::Completed => (dst_rb.read_host(ctx, req.dst_initial_pixels.len()), false),
+        WaitOutcome::DeviceLost => (
+            Err(vk_err("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST)),
+            false,
+        ),
+        WaitOutcome::StillInFlight(e) => (Err(e), true),
+    }
 }
 
 fn execute_vk_fermi2d_blit(
     ctx: &VkHeadlessContext,
     cmd_pool: vk::CommandPool,
     req: &Fermi2dWorkerReq,
-) -> Res<Vec<u8>> {
-    verify_blit_format_features(ctx, req.src_vk_format, req.dst_vk_format, req.filter)?;
+) -> (Res<Vec<u8>>, bool) {
+    if let Err(e) =
+        verify_blit_format_features(ctx, req.src_vk_format, req.dst_vk_format, req.filter)
+    {
+        return (Err(e), false);
+    }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
     let mut tr = BlitTransient {
         src_img: None,
@@ -672,7 +818,7 @@ fn execute_vk_fermi2d_blit(
         dst_init_buf: None,
         dst_rb_buf: None,
     };
-    let res = (|| -> Res<Vec<u8>> {
+    let setup_res = (|| -> Res<()> {
         let src_len = u64::try_from(req.src_pixels.len())
             .map_err(|_| E::RecorderStateViolation("fermi2d_src_len"))?;
         let dst_len = u64::try_from(req.dst_initial_pixels.len())
@@ -696,10 +842,17 @@ fn execute_vk_fermi2d_blit(
         let dst_img =
             VkTransferImage::create(ctx, req.dst_width, req.dst_height, req.dst_vk_format)?;
         tr.dst_img = Some(dst_img);
-        record_and_submit_fermi2d_blit(ctx, cmd_pool, req, &tr)
+        Ok(())
     })();
-    tr.destroy(ctx);
-    res
+    if let Err(e) = setup_res {
+        tr.destroy(ctx);
+        return (Err(e), false);
+    }
+    let (res, still_in_flight) = record_and_submit_fermi2d_blit(ctx, cmd_pool, req, &tr);
+    if !still_in_flight {
+        tr.destroy(ctx);
+    }
+    (res, still_in_flight)
 }
 
 fn run_fermi2d_worker(
@@ -743,10 +896,15 @@ fn run_fermi2d_worker(
     };
 
     let mut finish_reply: Option<SyncSender<Res<ValidationReport>>> = None;
+    let mut any_still_in_flight = false;
     for msg in rx {
         match msg {
             Fermi2dWorkerMsg::Blit { req, reply } => {
-                let _ = reply.send(execute_vk_fermi2d_blit(&ctx, cmd_pool, &req));
+                let (res, in_flight) = execute_vk_fermi2d_blit(&ctx, cmd_pool, &req);
+                if in_flight {
+                    any_still_in_flight = true;
+                }
+                let _ = reply.send(res);
             }
             Fermi2dWorkerMsg::Finish { reply } => {
                 finish_reply = Some(reply);
@@ -754,7 +912,8 @@ fn run_fermi2d_worker(
             }
         }
     }
-    if let Ok(h) = ctx.handles()
+    if !any_still_in_flight
+        && let Ok(h) = ctx.handles()
         && let Ok(dev) = h.device()
     {
         // SAFETY: No command buffers remain in flight on this single-owner thread.
@@ -906,6 +1065,7 @@ impl Fermi2dBlitSink for VkFermi2dSink {
     ) -> Result<(), GpuExecError> {
         let (src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
         let (dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
+        validate_fermi2d_format_class_pair(src_vk_format, dst_vk_format)?;
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(());
         };
@@ -1167,14 +1327,6 @@ mod tests {
             None
         );
 
-        // Degenerate src rect (only X degenerate, or only Y degenerate) fails closed.
-        let mut deg_x = base_op(surf, surf);
-        deg_x.src_x0 = 4i64 << 32;
-        assert!(compute_fermi2d_blit_regions(&deg_x).is_err());
-        let mut deg_y = base_op(surf, surf);
-        deg_y.src_y0 = 4i64 << 32;
-        assert!(compute_fermi2d_blit_regions(&deg_y).is_err());
-
         // Linear pitch too small vs exact pitch.
         let mut bus = TestGpuBus::default();
         bus.write_bytes(0x1_0000, &[0u8; 64]);
@@ -1190,6 +1342,121 @@ mod tests {
         let sink = VkFermi2dSink::new(VkFermi2dSinkConfig::default());
         assert!(format!("{sink:?}").contains("VkFermi2dSink"));
         assert_eq!(sink.last_vk_error(), None);
+    }
+
+    #[test]
+    fn w26a1_b1_b2_fermi2d_format_class_coords_and_teardown() {
+        let surf = Fermi2dSurface {
+            address: GpuVAddr::new(0x1_0000),
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            width: 4,
+            height: 4,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 16 },
+        };
+        // Degenerate src rect -> rejected as OOB (no silent clamp!) when src_x0 >= src.width.
+        let mut oob_x = base_op(surf, surf);
+        oob_x.src_x0 = 4i64 << 32;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&oob_x),
+            Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
+        );
+        let mut oob_neg = base_op(surf, surf);
+        oob_neg.src_y0 = -(1i64 << 32);
+        assert_eq!(
+            compute_fermi2d_blit_regions(&oob_neg),
+            Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
+        );
+
+        // [B2] Fractional 32.32 src coords, negative step (flip), Corner+Bilinear, and cross-class
+        // format pairs all fail closed (no silent truncation/clamp, VUID-00229/00230/00231).
+        let mut frac = base_op(surf, surf);
+        frac.src_x0 = 0x8000_0000; // 0.5
+        assert_eq!(
+            compute_fermi2d_blit_regions(&frac),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_fractional_src_coord"
+            })
+        );
+        let mut flip_x = base_op(surf, surf);
+        flip_x.du_dx = -(1i64 << 32);
+        assert_eq!(
+            compute_fermi2d_blit_regions(&flip_x),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_negative_step"
+            })
+        );
+        let mut flip_y = base_op(surf, surf);
+        flip_y.dv_dy = -(1i64 << 32);
+        assert_eq!(
+            compute_fermi2d_blit_regions(&flip_y),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_negative_step"
+            })
+        );
+        let mut corner_lin = base_op(surf, surf);
+        corner_lin.origin = Fermi2dOrigin::Corner;
+        corner_lin.filter = Fermi2dFilter::Bilinear;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&corner_lin),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_corner_bilinear_unsupported"
+            })
+        );
+        assert!(
+            super::validate_fermi2d_format_class_pair(
+                ash::vk::Format::R8G8B8A8_UNORM,
+                ash::vk::Format::B8G8R8A8_UNORM,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_fermi2d_format_class_pair(
+                ash::vk::Format::R32_UINT,
+                ash::vk::Format::R8G8B8A8_UINT,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_fermi2d_format_class_pair(
+                ash::vk::Format::R32_SINT,
+                ash::vk::Format::R8G8B8A8_SINT,
+            )
+            .is_ok()
+        );
+        for (a, b) in [
+            (ash::vk::Format::R8G8B8A8_UNORM, ash::vk::Format::R32_UINT),
+            (ash::vk::Format::R8G8B8A8_UNORM, ash::vk::Format::R32_SINT),
+            (ash::vk::Format::R32_UINT, ash::vk::Format::R32_SINT),
+        ] {
+            assert_eq!(
+                super::validate_fermi2d_format_class_pair(a, b),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "fermi2d_cross_class_format"
+                })
+            );
+        }
+
+        // [B1] Teardown policy: pre-submit, Completed, DeviceLost -> teardown; StillInFlight -> skip.
+        assert!(super::should_teardown_blit_resources(false, None));
+        assert!(super::should_teardown_blit_resources(
+            true,
+            Some(&super::WaitOutcome::Completed)
+        ));
+        assert!(super::should_teardown_blit_resources(
+            true,
+            Some(&super::WaitOutcome::DeviceLost)
+        ));
+        assert!(!super::should_teardown_blit_resources(
+            true,
+            Some(&super::WaitOutcome::StillInFlight(
+                crate::VkBackendError::VulkanApi {
+                    op: "vkWaitForFences",
+                    code: ash::vk::Result::TIMEOUT.as_raw(),
+                }
+            ))
+        ));
     }
 
     #[test]
@@ -1292,6 +1559,7 @@ mod tests {
         let mut op2 = base_op(dst_lin, dst_bl);
         op2.du_dx = 2i64 << 32;
         op2.dv_dy = 2i64 << 32;
+        op2.origin = Fermi2dOrigin::Center;
         op2.filter = Fermi2dFilter::Bilinear;
         sink.blit_2d(&op2, &mut bus).unwrap();
         assert_eq!(sink.blits_executed(), 2);
@@ -1304,11 +1572,12 @@ mod tests {
         assert!(out_lin[0] > 60);
         assert!(out_lin[3] > 60);
 
-        // 3) Integer format (R32_UINT) supports Nearest blit_src but rejects Bilinear filter,
-        // recording last_vk_error() cleanly.
+        // 3) Integer format (R32_UINT) supports Nearest blit_src but rejects Bilinear filter
+        // (with Center origin), recording last_vk_error() cleanly.
         let mut op_uint = base_op(dst_lin, dst_lin);
         op_uint.src.format = MaxwellRtFormat::R32Uint.raw();
         op_uint.dst.format = MaxwellRtFormat::R32Uint.raw();
+        op_uint.origin = Fermi2dOrigin::Center;
         op_uint.filter = Fermi2dFilter::Bilinear;
         assert!(sink.blit_2d(&op_uint, &mut bus).is_err());
         assert!(

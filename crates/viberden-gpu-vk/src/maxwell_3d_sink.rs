@@ -3865,6 +3865,7 @@ fn coalesce_overlapping_va_ssbos(
             bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
             let mut group_members = Vec::with_capacity(members_idx.len());
             let mut readback_binding = None;
+            let mut min_logical_va: Option<u64> = None;
             for idx in members_idx {
                 let Some(&(range, writable)) = acc.ranges.get(idx) else {
                     continue;
@@ -3875,20 +3876,30 @@ fn coalesce_overlapping_va_ssbos(
                     if writable && readback_binding.is_none() {
                         readback_binding = Some(binding);
                     }
-                    let _ = wb_by_binding.remove(&binding);
+                    if let Some(wb) = wb_by_binding.remove(&binding) {
+                        let va = wb.guest_va.get();
+                        min_logical_va = Some(min_logical_va.map_or(va, |m| m.min(va)));
+                    }
                 }
             }
             let rb_binding = readback_binding
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let wb_va = min_logical_va.unwrap_or(start).max(start);
+            let wb_sub_offset = usize::try_from(wb_va.saturating_sub(start))
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let upload_logical = group_bytes
+                .get(wb_sub_offset..)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
+                .to_vec();
             let group_range =
                 viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(start), ByteLen::new(span_len))
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             out_ranges.push((group_range, true));
             out_writebacks.push(SsboWritebackEntry {
                 binding: rb_binding,
-                guest_va: GpuVAddr::new(start),
-                sub_offset: 0,
-                upload_logical: group_bytes.clone(),
+                guest_va: GpuVAddr::new(wb_va),
+                sub_offset: wb_sub_offset,
+                upload_logical,
             });
             shared_groups.push(OwnedSharedSsboGroup {
                 readback_binding: rb_binding,
@@ -17516,62 +17527,70 @@ mod tests {
         assert_eq!(adj.shared_groups.len(), 0);
         assert_eq!(adj.writebacks.len(), 2);
 
+        // [B4]/[D5]: Aligned overlapping RO (0x1_0000..0x1_0020) + RW (0x1_0010..0x1_0030)
+        // picks RW binding 11 and preserves min_logical_va = 0x1_0010 (sub_offset = 16)!
         let ro_rw_acc = super::StageSsboAcc {
             slices: vec![
-                (ShaderStage::Fragment, 10, vec![0u8; 16]),
-                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+                (ShaderStage::Fragment, 10, vec![0u8; 32]),
+                (ShaderStage::Fragment, 11, vec![0u8; 32]),
             ],
             writebacks: vec![super::SsboWritebackEntry {
                 binding: 11,
-                guest_va: GpuVAddr::new(0x1_0004),
+                guest_va: GpuVAddr::new(0x1_0010),
                 sub_offset: 0,
-                upload_logical: vec![0u8; 16],
+                upload_logical: vec![0u8; 32],
             }],
             ranges: vec![
-                (mk_range(0x1_0000, 16), false),
-                (mk_range(0x1_0004, 16), true),
+                (mk_range(0x1_0000, 32), false),
+                (mk_range(0x1_0010, 32), true),
             ],
             any_cap_hit: false,
-            probed_bytes: 32,
+            probed_bytes: 64,
         };
         let merged = super::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus).unwrap();
         assert_eq!(merged.shared_groups.len(), 1);
         assert_eq!(merged.shared_groups[0].readback_binding, 11);
         assert_eq!(merged.writebacks.len(), 1);
         assert_eq!(merged.writebacks[0].binding, 11);
+        assert_eq!(merged.writebacks[0].guest_va, GpuVAddr::new(0x1_0010));
+        assert_eq!(merged.writebacks[0].sub_offset, 16);
+        assert_eq!(merged.writebacks[0].upload_logical.len(), 32);
 
-        // Overlapping RW (binding 10) + RW (binding 11) keeps FIRST writable binding (10) as readback_binding!
+        // Overlapping RW (0x1_0000, binding 10) + RW (0x1_0010, binding 11) keeps FIRST writable
+        // binding (10) as readback_binding and min_logical_va = 0x1_0000 (sub_offset = 0).
         let dual_writable_acc = super::StageSsboAcc {
             slices: vec![
-                (ShaderStage::Fragment, 10, vec![0u8; 16]),
-                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+                (ShaderStage::Fragment, 10, vec![0u8; 32]),
+                (ShaderStage::Fragment, 11, vec![0u8; 32]),
             ],
             writebacks: vec![
                 super::SsboWritebackEntry {
                     binding: 10,
                     guest_va: GpuVAddr::new(0x1_0000),
                     sub_offset: 0,
-                    upload_logical: vec![0u8; 16],
+                    upload_logical: vec![0u8; 32],
                 },
                 super::SsboWritebackEntry {
                     binding: 11,
-                    guest_va: GpuVAddr::new(0x1_0004),
+                    guest_va: GpuVAddr::new(0x1_0010),
                     sub_offset: 0,
-                    upload_logical: vec![0u8; 16],
+                    upload_logical: vec![0u8; 32],
                 },
             ],
             ranges: vec![
-                (mk_range(0x1_0000, 16), true),
-                (mk_range(0x1_0004, 16), true),
+                (mk_range(0x1_0000, 32), true),
+                (mk_range(0x1_0010, 32), true),
             ],
             any_cap_hit: false,
-            probed_bytes: 32,
+            probed_bytes: 64,
         };
         let merged_rw = super::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus).unwrap();
         assert_eq!(merged_rw.shared_groups.len(), 1);
         assert_eq!(merged_rw.shared_groups[0].readback_binding, 10);
         assert_eq!(merged_rw.writebacks.len(), 1);
         assert_eq!(merged_rw.writebacks[0].binding, 10);
+        assert_eq!(merged_rw.writebacks[0].guest_va, GpuVAddr::new(0x1_0000));
+        assert_eq!(merged_rw.writebacks[0].sub_offset, 0);
     }
 
     #[test]

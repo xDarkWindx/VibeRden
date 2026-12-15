@@ -1705,9 +1705,11 @@ const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ComputeTranslateCacheKey {
     code_hash: u64,
+    code_len: usize,
     caps_bits: u64,
     local_size: [u16; 3],
     shared_mem_bytes: u32,
+    local_memory_size: u64,
 }
 
 fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
@@ -1744,7 +1746,8 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
-    translation_cache: HashMap<ComputeTranslateCacheKey, (u64, viberden_shader::TranslateResult)>,
+    translation_cache:
+        HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, viberden_shader::TranslateResult)>,
     translation_cache_seq: u64,
     translation_cache_hits: u64,
     translation_cache_misses: u64,
@@ -1846,15 +1849,21 @@ impl VkKeplerComputeSink {
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+        let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
+            .saturating_add(u64::from(qmd.shader_local_memory_high_size));
         let key = ComputeTranslateCacheKey {
             code_hash: crate::maxwell_3d::fnv1a_64(code),
+            code_len: code.len(),
             caps_bits: pack_compute_caps_bits(&self.translate_config.device_caps),
             local_size: qmd.cta_thread_dim,
             shared_mem_bytes: qmd.shared_memory_size,
+            local_memory_size,
         };
         self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
         let seq = self.translation_cache_seq;
-        if let Some((last_used, cached)) = self.translation_cache.get_mut(&key) {
+        if let Some((last_used, cached_code, cached)) = self.translation_cache.get_mut(&key)
+            && cached_code.as_slice() == code
+        {
             *last_used = seq;
             self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
             return Ok(cached.clone());
@@ -1893,12 +1902,13 @@ impl VkKeplerComputeSink {
             && let Some(evict_key) = self
                 .translation_cache
                 .iter()
-                .min_by_key(|(_, (used, _))| *used)
+                .min_by_key(|(_, (used, _, _))| *used)
                 .map(|(k, _)| *k)
         {
             self.translation_cache.remove(&evict_key);
         }
-        self.translation_cache.insert(key, (seq, tr.clone()));
+        self.translation_cache
+            .insert(key, (seq, code.to_vec(), tr.clone()));
         Ok(tr)
     }
 
@@ -3914,6 +3924,20 @@ mod tests {
         let _t4 = sink.translate_compute_cached(&qmd_1, &code_b).unwrap();
         assert_eq!(sink.translation_cache_misses(), 3);
         assert_eq!(sink.translation_cache_hits(), 1);
+
+        // [B5] Identical SASS with distinct shader_local_memory_low_size (16 vs 64) must miss
+        // cache and produce distinct local_mem_words (4 vs 16).
+        let mut qmd_lm16 = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd_lm16.shader_local_memory_low_size = 16;
+        let mut qmd_lm64 = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd_lm64.shader_local_memory_low_size = 64;
+        let ldl_u32 = (0xEF40u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8);
+        let code_ldl = pack_bundles(&[ldl_u32, enc_exit()]);
+        let lm16 = sink.translate_compute_cached(&qmd_lm16, &code_ldl).unwrap();
+        let lm64 = sink.translate_compute_cached(&qmd_lm64, &code_ldl).unwrap();
+        assert_eq!(sink.translation_cache_misses(), 5);
+        assert_eq!(lm16.resources.local_mem_words, 4);
+        assert_eq!(lm64.resources.local_mem_words, 16);
 
         // pack_compute_caps_bits encodes every capability flag and alignment/subgroup field distinctly.
         let base_caps = ShaderDeviceCaps {

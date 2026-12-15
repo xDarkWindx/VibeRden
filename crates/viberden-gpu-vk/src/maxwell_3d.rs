@@ -1421,12 +1421,13 @@ pub fn decode_pipeline_cache_blob<'a>(
     Ok(payload)
 }
 
-/// Atomically writes a validated `VkPipelineCache` blob to `path` (via sibling `.tmp` + rename).
+/// Atomically writes a validated `VkPipelineCache` blob to `path` (via unique sibling `.tmp` + rename).
 pub fn save_pipeline_cache_to_disk(
     path: &std::path::Path,
     identity: &PipelineCacheIdentity,
     driver_blob: &[u8],
 ) -> Res<()> {
+    static TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1434,7 +1435,15 @@ pub fn save_pipeline_cache_to_disk(
             .map_err(|e| E::ReadbackError(format!("pipeline cache mkdir failed: {e}")))?;
     }
     let encoded = encode_pipeline_cache_blob(identity, driver_blob);
-    let tmp_path = path.with_extension("vbpca.tmp");
+    let nonce = TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{nonce}.vbpca.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pcache"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
     std::fs::write(&tmp_path, &encoded)
         .map_err(|e| E::ReadbackError(format!("pipeline cache write failed: {e}")))?;
     std::fs::rename(&tmp_path, path).map_err(|e| {
@@ -2915,6 +2924,21 @@ struct TranslatedPreFragStages {
     gs: Option<viberden_shader::TranslateResult>,
 }
 
+/// Selects the `output_attrs` slice of the last active pre-rasterization geometry stage
+/// (`GS > TES > VS`) for programmable `PointSize` validation (`[B3]`).
+fn select_last_geo_output_attrs<'a, T>(
+    last_geo: ShaderStage,
+    vs_outputs: &'a [T],
+    eval_outputs: Option<&'a [T]>,
+    gs_outputs: Option<&'a [T]>,
+) -> &'a [T] {
+    match last_geo {
+        ShaderStage::Geometry => gs_outputs.unwrap_or(vs_outputs),
+        ShaderStage::TessEval => eval_outputs.unwrap_or(vs_outputs),
+        _ => vs_outputs,
+    }
+}
+
 fn translate_pre_frag_stages(
     inputs: &CompilePipelineInputs<'_>,
     last_geo: ShaderStage,
@@ -2931,12 +2955,6 @@ fn translate_pre_frag_stages(
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
     validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
-    validate_programmable_point_size(
-        inputs.topology,
-        inputs.rasterizer_state.fixed_point_size_bits,
-        &vs.resources.output_attrs,
-        inputs.device_limits,
-    )?;
     let ctrl_cfg = stage_translate_config(
         inputs.translate_config,
         ShaderStage::TessControl,
@@ -2961,6 +2979,19 @@ fn translate_pre_frag_stages(
         inputs.topology,
     );
     let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
+    // Validate programmable PointSize on the last active geometry stage (`GS > TES > VS`, [B3]).
+    let last_geo_outputs = select_last_geo_output_attrs(
+        last_geo,
+        &vs.resources.output_attrs,
+        eval.as_ref().map(|s| s.resources.output_attrs.as_slice()),
+        gs.as_ref().map(|s| s.resources.output_attrs.as_slice()),
+    );
+    validate_programmable_point_size(
+        inputs.topology,
+        inputs.rasterizer_state.fixed_point_size_bits,
+        last_geo_outputs,
+        inputs.device_limits,
+    )?;
     Ok(TranslatedPreFragStages { vs, ctrl, eval, gs })
 }
 
@@ -3810,14 +3841,22 @@ fn record_storage_images_readback(
 fn validate_shared_ssbo_group_bounds(
     group_len: u64,
     members: &[(ShaderStage, u32, u64, u64)],
+    min_ssbo_offset_align: u64,
 ) -> Res<()> {
     if group_len == 0 {
         return Err(E::RecorderStateViolation("shared_ssbo_group_empty"));
     }
+    if members.is_empty() {
+        return Err(E::RecorderStateViolation("shared_ssbo_group_no_members"));
+    }
     if group_len > MAX_SSBO_BIND_RANGE {
         return Err(E::RecorderStateViolation("ssbo_range_overflow"));
     }
+    let align = min_ssbo_offset_align.max(1);
     for &(_, _, offset, range) in members {
+        if !offset.is_multiple_of(align) {
+            return Err(E::RecorderStateViolation("shared_ssbo_offset_unaligned"));
+        }
         let end = offset
             .checked_add(range)
             .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
@@ -3833,6 +3872,7 @@ fn prepare_ssbo_descriptors(
     specs: &[SsboBindingSpec],
     ssbos: &[(ShaderStage, u32, &[u8])],
     shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+    min_ssbo_offset_align: u64,
     host_flags: Mpf,
     transient: &mut DrawTransient,
 ) -> Res<Vec<(u32, vk::DescriptorBufferInfo)>> {
@@ -3840,7 +3880,7 @@ fn prepare_ssbo_descriptors(
     for group in shared_ssbos {
         let group_len = u64::try_from(group.bytes.len())
             .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-        validate_shared_ssbo_group_bounds(group_len, group.members)?;
+        validate_shared_ssbo_group_bounds(group_len, group.members, min_ssbo_offset_align)?;
         let sb = VkBufferEntry::create(ctx, group_len, BufUse::STORAGE_BUFFER, host_flags, false)?;
         if let Err(e) = sb.write_host(ctx, group.bytes) {
             sb.destroy(ctx);
@@ -3906,6 +3946,7 @@ fn prepare_descriptors(
     storage_images: &[Maxwell3dStorageImageInput<'_>],
     textures_2d: &BTreeMap<(u8, u32), MaxwellTexture2d>,
     max_uniform_buffer_range: u32,
+    min_ssbo_offset_align: u64,
     transient: &mut DrawTransient,
 ) -> Res<Option<vk::DescriptorSet>> {
     let provided = validate_and_index_cbufs(cbufs)?;
@@ -3948,6 +3989,7 @@ fn prepare_descriptors(
         &pipe.ssbo_bindings,
         ssbos,
         shared_ssbos,
+        min_ssbo_offset_align,
         host_flags,
         transient,
     )?;
@@ -4251,13 +4293,19 @@ fn validate_storage_image_feature_gates(
             "Vulkan 1.0 fragmentStoresAndAtomics required for writable FS storage image",
         ));
     }
-    if bindings
-        .iter()
-        .any(|s| s.writable && matches!(s.stage, ShaderStage::Vertex | ShaderStage::Geometry))
-        && !limits.vertex_pipeline_stores_and_atomics
+    if bindings.iter().any(|s| {
+        s.writable
+            && matches!(
+                s.stage,
+                ShaderStage::Vertex
+                    | ShaderStage::TessControl
+                    | ShaderStage::TessEval
+                    | ShaderStage::Geometry
+            )
+    }) && !limits.vertex_pipeline_stores_and_atomics
     {
         return Err(E::MissingBaselineFeature(
-            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS/GS storage image",
+            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable pre-fragment storage image",
         ));
     }
     if bindings
@@ -4302,13 +4350,19 @@ fn validate_ssbo_feature_gates(
             "Vulkan 1.0 fragmentStoresAndAtomics required for writable FS SSBO",
         ));
     }
-    if ssbo_bindings
-        .iter()
-        .any(|s| s.writable && matches!(s.stage, ShaderStage::Vertex | ShaderStage::Geometry))
-        && !limits.vertex_pipeline_stores_and_atomics
+    if ssbo_bindings.iter().any(|s| {
+        s.writable
+            && matches!(
+                s.stage,
+                ShaderStage::Vertex
+                    | ShaderStage::TessControl
+                    | ShaderStage::TessEval
+                    | ShaderStage::Geometry
+            )
+    }) && !limits.vertex_pipeline_stores_and_atomics
     {
         return Err(E::MissingBaselineFeature(
-            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS/GS SSBO",
+            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable pre-fragment SSBO",
         ));
     }
     Ok(())
@@ -6601,6 +6655,7 @@ impl Maxwell3dVkSession {
                 storage_images,
                 &self.textures_2d,
                 self.device_limits.max_uniform_buffer_range,
+                u64::from(self.device_limits.effective_ssbo_offset_align()),
                 transient,
             )?
         };
@@ -16769,35 +16824,6 @@ mod tests {
             )
             .is_err()
         );
-
-        // Shared SSBO group bounds validation (exact MAX_SSBO_BIND_RANGE + OOB + zero range).
-        assert!(super::validate_shared_ssbo_group_bounds(0, &[]).is_err());
-        assert!(
-            super::validate_shared_ssbo_group_bounds(
-                super::MAX_SSBO_BIND_RANGE,
-                &[(ShaderStage::Fragment, 0, 0, super::MAX_SSBO_BIND_RANGE)]
-            )
-            .is_ok()
-        );
-        assert!(
-            super::validate_shared_ssbo_group_bounds(
-                super::MAX_SSBO_BIND_RANGE + 1,
-                &[(ShaderStage::Fragment, 0, 0, 16)]
-            )
-            .is_err()
-        );
-        assert!(
-            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 0, 0)])
-                .is_err()
-        );
-        assert!(
-            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 32, 33)])
-                .is_err()
-        );
-        assert!(
-            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 32, 32)])
-                .is_ok()
-        );
         assert!(
             validate_tessellation_pair(
                 Some(dummy),
@@ -16856,6 +16882,126 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn w26a1_b3_b4_shared_ssbo_alignment_and_tess_vpsa_gates() {
+        // [B4] Shared SSBO group bounds + VUID-VkDescriptorBufferInfo-offset-00340 + non-empty members.
+        assert_eq!(
+            super::validate_shared_ssbo_group_bounds(0, &[], 16),
+            Err(VkBackendError::RecorderStateViolation(
+                "shared_ssbo_group_empty"
+            ))
+        );
+        assert_eq!(
+            super::validate_shared_ssbo_group_bounds(64, &[], 16),
+            Err(VkBackendError::RecorderStateViolation(
+                "shared_ssbo_group_no_members"
+            ))
+        );
+        assert_eq!(
+            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 4, 16)], 16),
+            Err(VkBackendError::RecorderStateViolation(
+                "shared_ssbo_offset_unaligned"
+            ))
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                super::MAX_SSBO_BIND_RANGE,
+                &[(ShaderStage::Fragment, 0, 0, super::MAX_SSBO_BIND_RANGE)],
+                16,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                super::MAX_SSBO_BIND_RANGE + 1,
+                &[(ShaderStage::Fragment, 0, 0, 16)],
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 0, 0)], 16)
+                .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                64,
+                &[(ShaderStage::Fragment, 0, 32, 33)],
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                64,
+                &[(ShaderStage::Fragment, 0, 32, 32)],
+                16,
+            )
+            .is_ok()
+        );
+
+        // [B3] TCS & TES writable SSBOs and storage images require vertexPipelineStoresAndAtomics.
+        let mut no_vpsa = test_device_limits();
+        no_vpsa.vertex_pipeline_stores_and_atomics = false;
+        for stage in [ShaderStage::TessControl, ShaderStage::TessEval] {
+            let ssbo = [super::SsboBindingSpec {
+                stage,
+                slot: 0,
+                descriptor_binding: 64,
+                writable: true,
+                min_bytes: 4,
+            }];
+            assert!(matches!(
+                super::validate_ssbo_feature_gates(&ssbo, &no_vpsa),
+                Err(VkBackendError::MissingBaselineFeature(_))
+            ));
+            let si = [super::StorageImageBindingSpec {
+                stage,
+                slot: 0,
+                descriptor_binding: 224,
+                readable: false,
+                writable: true,
+                format: viberden_shader::ir::StorageImageFormat::Rgba8,
+            }];
+            assert!(matches!(
+                super::validate_storage_image_feature_gates(&si, &no_vpsa),
+                Err(VkBackendError::MissingBaselineFeature(_))
+            ));
+        }
+
+        // [B3] PointSize output attribute selection routes to last_geo stage (GS > TES > VS).
+        let vs_o = [0x06Cu32];
+        let tes_o = [0x070u32];
+        let gs_o = [0x080u32];
+        assert_eq!(
+            super::select_last_geo_output_attrs(
+                ShaderStage::Vertex,
+                &vs_o,
+                Some(&tes_o),
+                Some(&gs_o)
+            ),
+            &vs_o
+        );
+        assert_eq!(
+            super::select_last_geo_output_attrs(
+                ShaderStage::TessEval,
+                &vs_o,
+                Some(&tes_o),
+                Some(&gs_o)
+            ),
+            &tes_o
+        );
+        assert_eq!(
+            super::select_last_geo_output_attrs(
+                ShaderStage::Geometry,
+                &vs_o,
+                Some(&tes_o),
+                Some(&gs_o)
+            ),
+            &gs_o
+        );
     }
 
     #[test]

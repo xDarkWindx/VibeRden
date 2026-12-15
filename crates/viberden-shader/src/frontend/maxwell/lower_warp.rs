@@ -506,4 +506,265 @@ mod tests {
         vs_bad_v.emit(BlockId(0), None, Inst::Return);
         assert!(emit_spirv_with_config(&vs_bad_v, &cfg.device_caps, &cfg).is_err());
     }
+
+    #[test]
+    fn w24b_exact_bitfields_topology_out_and_warp_ir() {
+        use crate::contract::{GeometryInputTopology, GeometryOutputTopology, ShaderStage};
+
+        // Contract & header helpers (kills contract.rs:575,620 + header.rs:373,375,392).
+        assert_eq!(GeometryInputTopology::Points.vertex_count(), 1);
+        assert_eq!(GeometryInputTopology::Lines.vertex_count(), 2);
+        assert_eq!(GeometryInputTopology::LinesAdjacency.vertex_count(), 4);
+        assert_eq!(GeometryInputTopology::Triangles.vertex_count(), 3);
+        assert_eq!(GeometryInputTopology::TrianglesAdjacency.vertex_count(), 6);
+        for (topo, raw) in [
+            (GeometryOutputTopology::Points, 1u8),
+            (GeometryOutputTopology::LineStrip, 6u8),
+            (GeometryOutputTopology::TriangleStrip, 7u8),
+        ] {
+            assert_eq!(topo.to_sph_raw(), raw);
+            assert_eq!(GeometryOutputTopology::from_sph_raw(raw), Some(topo));
+        }
+        let gs_raw =
+            MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 5, 2, 0xF);
+        let gs_hdr = MaxwellHeader::parse(&gs_raw).unwrap();
+        assert_eq!(gs_hdr.stage, ShaderStage::Geometry);
+        assert_eq!(gs_hdr.version, 3);
+        assert_eq!(gs_hdr.sass_version, 1);
+        assert_eq!(
+            gs_hdr.gs_output_topology(),
+            Some(GeometryOutputTopology::TriangleStrip)
+        );
+        assert_eq!(gs_hdr.gs_invocations(), 2);
+        assert_eq!(gs_hdr.gs_max_output_vertices, 5);
+        assert_eq!(gs_hdr.omap_position_mask, 0xF);
+
+        let build_gs = |insns: &[u64]| -> Vec<u8> {
+            let mut out = gs_raw.to_vec();
+            for chunk in insns.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for j in 0..3 {
+                    let w = chunk.get(j).copied().unwrap_or(0x50B0_0000_0000_0000);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+        let cfg32 = TranslateConfig::default();
+
+        // GS ALD vertex index RZ vs R10 (kills lower_io.rs:466) + OUT emit/cut exact IR (kills lower_io.rs:521-523).
+        let enc_out = |emit: bool, cut: bool| -> u64 {
+            (0xF6E0u64 << 48)
+                | (u64::from(cut) << 40)
+                | (u64::from(emit) << 39)
+                | PRED_PT
+                | (255u64 << 8)
+                | 255
+        };
+        let ald_r10 = (0xEFD8u64 << 48) | (0x70u64 << 20) | PRED_PT | (10u64 << 8);
+        let ald_rz = (0xEFD8u64 << 48) | (0x70u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let gs_s = build_gs(&[
+            enc_mov32i(10, 2),
+            ald_r10,
+            ald_rz,
+            enc_out(true, false),
+            enc_exit(),
+        ]);
+        let ir_gs = lower_maxwell(&gs_hdr, &gs_s[80..], &cfg32).unwrap().program;
+        let verts: Vec<Option<u32>> = ir_gs
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i.inst {
+                Inst::LoadAttrVertex { vertex, .. } => match ir_gs.get_inst(vertex)?.inst {
+                    Inst::ConstU32(v) => Some(Some(v)),
+                    _ => Some(None),
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verts, vec![Some(2), Some(0)]);
+        assert!(
+            ir_gs
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.inst == Inst::EmitVertex)
+        );
+        assert!(
+            !ir_gs
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.inst == Inst::EndPrimitive)
+        );
+
+        let gs_cut = build_gs(&[enc_out(false, true), enc_exit()]);
+        let ir_cut = lower_maxwell(&gs_hdr, &gs_cut[80..], &cfg32)
+            .unwrap()
+            .program;
+        assert!(
+            !ir_cut
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.inst == Inst::EmitVertex)
+        );
+        assert!(
+            ir_cut
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.inst == Inst::EndPrimitive)
+        );
+
+        let gs_nop = build_gs(&[enc_out(false, false), enc_exit()]);
+        let ir_nop = lower_maxwell(&gs_hdr, &gs_nop[80..], &cfg32)
+            .unwrap()
+            .program;
+        assert!(
+            !ir_nop
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::EmitVertex | Inst::EndPrimitive))
+        );
+    }
+
+    #[test]
+    fn w24b_exact_vote_and_shfl_bitfields_and_wave64() {
+        let cfg32 = TranslateConfig::default();
+        let cfg64 = TranslateConfig {
+            device_caps: DeviceCaps {
+                subgroup_size: 64,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+
+        // VOTE pred_a, neg_pred_a, pred_b exact IR (kills lower_warp.rs:42-44).
+        let isetp_p1 = (0x5B60u64 << 48)
+            | (5u64 << 49)
+            | (7u64 << 39)
+            | (255u64 << 20)
+            | PRED_PT
+            | (4u64 << 8)
+            | (1u64 << 3)
+            | 7u64;
+        let mov_p2 = (0x0100u64 << 48) | (42u64 << 20) | (2u64 << 16) | (0xFu64 << 12) | 3;
+        let vote_neg_s = build_fs(&[
+            enc_mov32i(4, 1),
+            isetp_p1,
+            enc_vote(0, 2, 1, true, 0),
+            mov_p2,
+            enc_exit(),
+        ]);
+        let fs_hdr = MaxwellHeader::parse(&vote_neg_s).unwrap();
+        let ir_vn = lower_maxwell(&fs_hdr, &vote_neg_s[80..], &cfg32)
+            .unwrap()
+            .program;
+        let (vote_id, vote_pred_id) = ir_vn
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::SubgroupVote { pred, .. } => Some((i.id, pred)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            ir_vn.get_inst(vote_pred_id).unwrap().inst,
+            Inst::LogicalNot(_)
+        ));
+        assert!(
+            ir_vn
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.inst, Inst::Select { cond, .. } if cond == vote_id))
+        );
+
+        let vote_pos_s = build_fs(&[
+            enc_mov32i(4, 1),
+            isetp_p1,
+            enc_vote(0, 2, 1, false, 0),
+            enc_exit(),
+        ]);
+        let ir_vote_pos = lower_maxwell(&fs_hdr, &vote_pos_s[80..], &cfg32)
+            .unwrap()
+            .program;
+        let pos_pred = ir_vote_pos
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::SubgroupVote { pred, .. } => Some(pred),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            ir_vote_pos.get_inst(pos_pred).unwrap().inst,
+            Inst::LogicalAnd(..)
+        ));
+
+        // SHFL dest_pred, idx_imm/reg, mask_imm/reg, Wave32 vs Wave64 (kills lower_warp.rs:64-111).
+        let shfl_imm = build_fs(&[
+            enc_mov32i(4, 9),
+            enc_mov32i(5, 0x1C03),
+            enc_shfl(0, 4, 0, 2, (7, true), (0x1A0F, true)),
+            mov_p2,
+            enc_exit(),
+        ]);
+        let ir_si32 = lower_maxwell(&fs_hdr, &shfl_imm[80..], &cfg32)
+            .unwrap()
+            .program;
+        let ir_si64 = lower_maxwell(&fs_hdr, &shfl_imm[80..], &cfg64)
+            .unwrap()
+            .program;
+        let has_const = |p: &crate::ir::IrProgram, val: u32| {
+            p.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| i.inst == Inst::ConstU32(val))
+        };
+        assert!(has_const(&ir_si32, 7));
+        assert!(has_const(&ir_si32, 0x1A0F));
+        assert!(!has_const(&ir_si32, !31u32));
+        assert!(has_const(&ir_si64, !31u32));
+        let in_range_id = ir_si32
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.inst {
+                Inst::CmpU32 { .. } => Some(i.id),
+                _ => None,
+            })
+            .unwrap();
+        let sel_count = ir_si32
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.inst, Inst::Select { cond, .. } if cond == in_range_id))
+            .count();
+        assert_eq!(sel_count, 2);
+
+        let shfl_reg = build_fs(&[
+            enc_mov32i(4, 9),
+            enc_mov32i(5, 0x1C03),
+            enc_shfl(0, 4, 0, 2, (4, false), (5, false)),
+            enc_exit(),
+        ]);
+        let ir_sr = lower_maxwell(&fs_hdr, &shfl_reg[80..], &cfg32)
+            .unwrap()
+            .program;
+        let used_as_bitand_lhs = |p: &crate::ir::IrProgram, target: u32| {
+            p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+                matches!(i.inst, Inst::BitAnd(lhs, _) if p.get_inst(lhs).is_some_and(|n| n.inst == Inst::ConstU32(target)))
+            })
+        };
+        assert!(used_as_bitand_lhs(&ir_sr, 9));
+        assert!(used_as_bitand_lhs(&ir_sr, 0x1C03));
+        assert!(!used_as_bitand_lhs(&ir_sr, 4));
+        assert!(!used_as_bitand_lhs(&ir_sr, 5));
+    }
 }

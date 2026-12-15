@@ -2315,4 +2315,224 @@ mod tests {
         }
         assert!(has_cap_clip);
     }
+
+    #[test]
+    fn w24b_isolated_viewport_masks_wave32_vs_wave64_and_gs_point_size() {
+        use crate::backend::spirv::ops::{
+            BUILTIN_PRIMITIVE_ID, BUILTIN_SUBGROUP_EQ_MASK, BUILTIN_SUBGROUP_GE_MASK,
+            BUILTIN_SUBGROUP_GT_MASK, BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LT_MASK,
+            BUILTIN_VIEWPORT_INDEX, DEC_BUILT_IN, OP_DECORATE, OP_GROUP_NON_UNIFORM_ALL, OP_SELECT,
+        };
+        use crate::contract::DeviceCaps;
+        use crate::ir::{AttrId, SysVal, VoteOp};
+
+        fn has_builtin(words: &[u32], builtin: u32) -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                let op = (words[pos] & 0xFFFF) as u16;
+                if op == OP_DECORATE
+                    && wc >= 4
+                    && words[pos.saturating_add(2)] == DEC_BUILT_IN
+                    && words[pos.saturating_add(3)] == builtin
+                {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        }
+        fn has_op(words: &[u32], target: u16) -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                if (words[pos] & 0xFFFF) as u16 == target {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        }
+
+        let mut budget = IrPassBudget::new(1024);
+        let cfg32 = TranslateConfig::default();
+        let cfg64 = TranslateConfig {
+            device_caps: DeviceCaps {
+                subgroup_size: 64,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+
+        // Isolated FS InputViewportIndex (kills emit.rs:708).
+        let mut fs_vp = IrProgram::new(ShaderStage::Fragment);
+        let b = fs_vp.new_block();
+        fs_vp.emit(
+            b,
+            Some(IrType::U32),
+            Inst::LoadAttr {
+                attr: AttrId::ViewportIndex,
+            },
+        );
+        fs_vp.emit(b, None, Inst::Return);
+        collect_resources(&mut fs_vp, &mut budget).unwrap();
+        let vp_spv = emit_spirv_with_config(&fs_vp, &cfg32.device_caps, &cfg32).unwrap();
+        assert!(has_builtin(&vp_spv, BUILTIN_VIEWPORT_INDEX));
+        assert!(!has_builtin(&vp_spv, BUILTIN_PRIMITIVE_ID));
+
+        // Isolated S2R Subgroup*Mask (kills emit_io.rs:570-573 + emit_io.rs:502 Wave32 vs Wave64).
+        for (sv, expected_bi) in [
+            (SysVal::SubgroupEqMask, BUILTIN_SUBGROUP_EQ_MASK),
+            (SysVal::SubgroupLtMask, BUILTIN_SUBGROUP_LT_MASK),
+            (SysVal::SubgroupLeMask, BUILTIN_SUBGROUP_LE_MASK),
+            (SysVal::SubgroupGtMask, BUILTIN_SUBGROUP_GT_MASK),
+            (SysVal::SubgroupGeMask, BUILTIN_SUBGROUP_GE_MASK),
+        ] {
+            let mut p = IrProgram::new(ShaderStage::Fragment);
+            let bb = p.new_block();
+            p.emit(bb, Some(IrType::U32), Inst::LoadSysVal(sv));
+            p.emit(bb, None, Inst::Return);
+            collect_resources(&mut p, &mut budget).unwrap();
+            let s32 = emit_spirv_with_config(&p, &cfg32.device_caps, &cfg32).unwrap();
+            let s64 = emit_spirv_with_config(&p, &cfg64.device_caps, &cfg64).unwrap();
+            assert!(has_builtin(&s32, expected_bi));
+            assert!(!has_op(&s32, OP_SELECT));
+            assert!(has_op(&s64, OP_SELECT));
+        }
+
+        // Wave32 vs Wave64 VOTE.ALL (kills emit_alu.rs:300).
+        let mut p_vote = IrProgram::new(ShaderStage::Fragment);
+        let bv = p_vote.new_block();
+        let t = p_vote.emit(bv, Some(IrType::U1), Inst::ConstBool(true));
+        p_vote.emit(
+            bv,
+            Some(IrType::U1),
+            Inst::SubgroupVote {
+                op: VoteOp::All,
+                pred: t,
+            },
+        );
+        p_vote.emit(bv, None, Inst::Return);
+        collect_resources(&mut p_vote, &mut budget).unwrap();
+        let v32 = emit_spirv_with_config(&p_vote, &cfg32.device_caps, &cfg32).unwrap();
+        let v64 = emit_spirv_with_config(&p_vote, &cfg64.device_caps, &cfg64).unwrap();
+        assert!(has_op(&v32, OP_GROUP_NON_UNIFORM_ALL));
+        assert!(!has_op(&v64, OP_GROUP_NON_UNIFORM_ALL));
+    }
+
+    #[test]
+    fn w24b_gs_triangles_array_len_emit_end_and_point_size() {
+        use crate::backend::spirv::ops::{
+            BUILTIN_POINT_SIZE, DEC_BUILT_IN, OP_CONSTANT, OP_DECORATE, OP_EMIT_VERTEX,
+            OP_END_PRIMITIVE, OP_STORE, OP_TYPE_ARRAY,
+        };
+        use crate::contract::{GeometryInputTopology, GeometryOutputTopology};
+        use crate::ir::{AttrId, GeometryInfo};
+
+        fn has_builtin(words: &[u32], builtin: u32) -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                let op = (words[pos] & 0xFFFF) as u16;
+                if op == OP_DECORATE
+                    && wc >= 4
+                    && words[pos.saturating_add(2)] == DEC_BUILT_IN
+                    && words[pos.saturating_add(3)] == builtin
+                {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        }
+        fn has_op(words: &[u32], target: u16) -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                if (words[pos] & 0xFFFF) as u16 == target {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        }
+
+        let mut budget = IrPassBudget::new(1024);
+        let cfg32 = TranslateConfig::default();
+
+        // GS OpTypeArray length == 3 for Triangles, OpEmitVertex/OpEndPrimitive present,
+        // and OutputPointSize NOT skipped in GS even when fixed_state_point_size is Some.
+        let mut gs = IrProgram::new(ShaderStage::Geometry);
+        gs.geometry = Some(GeometryInfo {
+            input_topology: GeometryInputTopology::Triangles,
+            output_topology: GeometryOutputTopology::TriangleStrip,
+            max_output_vertices: 3,
+            invocations: 1,
+        });
+        let bg = gs.new_block();
+        let z = gs.emit(bg, Some(IrType::U32), Inst::ConstU32(0));
+        let f = gs.emit(bg, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        gs.emit(
+            bg,
+            Some(IrType::F32),
+            Inst::LoadAttrVertex {
+                attr: AttrId::Position(0),
+                vertex: z,
+            },
+        );
+        gs.emit(
+            bg,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::PointSize,
+                value: f,
+            },
+        );
+        gs.emit(bg, None, Inst::EmitVertex);
+        gs.emit(bg, None, Inst::EndPrimitive);
+        gs.emit(bg, None, Inst::Return);
+        collect_resources(&mut gs, &mut budget).unwrap();
+        let cfg_fps = TranslateConfig {
+            fixed_state_point_size: Some(2.0_f32.to_bits()),
+            ..TranslateConfig::default()
+        };
+        let gs_spv = emit_spirv_with_config(&gs, &cfg_fps.device_caps, &cfg_fps).unwrap();
+        assert!(has_op(&gs_spv, OP_EMIT_VERTEX));
+        assert!(has_op(&gs_spv, OP_END_PRIMITIVE));
+        assert!(has_builtin(&gs_spv, BUILTIN_POINT_SIZE));
+        assert!(has_op(&gs_spv, OP_STORE));
+        // Verify OpTypeArray length constant for Triangles is 3 (not 1).
+        let mut const3_id = None;
+        let mut has_arr_len3 = false;
+        let mut pos = 5usize;
+        while pos < gs_spv.len() {
+            let wc = (gs_spv[pos] >> 16) as usize;
+            let op = (gs_spv[pos] & 0xFFFF) as u16;
+            if op == OP_CONSTANT && wc == 4 && gs_spv[pos.saturating_add(3)] == 3 {
+                const3_id = Some(gs_spv[pos.saturating_add(2)]);
+            }
+            if op == OP_TYPE_ARRAY && wc == 4 && Some(gs_spv[pos.saturating_add(3)]) == const3_id {
+                has_arr_len3 = true;
+            }
+            pos = pos.saturating_add(wc.max(1));
+        }
+        assert!(has_arr_len3);
+
+        // Vertex shader OutputPointSize with fixed_state_point_size == None still stores PointSize.
+        let mut vs_ps = IrProgram::new(ShaderStage::Vertex);
+        let bvs = vs_ps.new_block();
+        let fv = vs_ps.emit(bvs, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        vs_ps.emit(
+            bvs,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::PointSize,
+                value: fv,
+            },
+        );
+        vs_ps.emit(bvs, None, Inst::Return);
+        collect_resources(&mut vs_ps, &mut budget).unwrap();
+        let vertex_spv = emit_spirv_with_config(&vs_ps, &cfg32.device_caps, &cfg32).unwrap();
+        assert!(has_op(&vertex_spv, OP_STORE));
+    }
 }

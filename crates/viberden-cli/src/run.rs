@@ -6634,14 +6634,35 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
     Ok(())
 }
 
+const fn resolve_target_dram_bytes(target: &RunTarget, dram_layout: DramLayout) -> u64 {
+    match target {
+        RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. } => {
+            dram_layout.total_bytes().get()
+        }
+        RunTarget::Nro(_) => DEFAULT_CLI_DRAM_BYTES,
+    }
+}
+
 /// Executes `viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) ...`
 /// and returns the formatted text or `--json` report paired with its exit status.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
 ) -> Result<RunCommandOutput, String> {
+    run_nro_with_dram_override(args, env_policy, None)
+}
+
+/// Same as [`run_nro`], with an optional explicit guest DRAM byte override (used by synthetic
+/// tests that run in parallel without committing 4 GiB per test).
+pub(crate) fn run_nro_with_dram_override(
+    args: &RunArgs,
+    env_policy: Result<Option<String>, PolicyProblem>,
+    dram_override: Option<u64>,
+) -> Result<RunCommandOutput, String> {
     validate_headless_run_options(args)?;
     let resolved = resolve_run_config(args, env_policy)?;
+    let effective_dram = dram_override
+        .unwrap_or_else(|| resolve_target_dram_bytes(&args.target, resolved.dram_layout));
 
     let (sd_fs, sd_display): (Box<dyn VirtualSdFs>, String) = match args.sd_dir.as_deref() {
         Some(dir) => {
@@ -6662,33 +6683,12 @@ pub(crate) fn run_nro(
                 None,
                 sd_fs,
                 &sd_display,
-                DEFAULT_CLI_DRAM_BYTES,
+                effective_dram,
             )
         }
-        RunTarget::Nsp {
-            nsp_path,
-            keys_path,
-        } => run_container_target(
-            args,
-            &resolved,
-            nsp_path,
-            false,
-            keys_path.as_deref(),
-            sd_fs,
-            &sd_display,
-        ),
-        RunTarget::Xci {
-            xci_path,
-            keys_path,
-        } => run_container_target(
-            args,
-            &resolved,
-            xci_path,
-            true,
-            keys_path.as_deref(),
-            sd_fs,
-            &sd_display,
-        ),
+        RunTarget::Nsp { .. } | RunTarget::Xci { .. } => {
+            run_container_target(args, &resolved, sd_fs, &sd_display, effective_dram)
+        }
         RunTarget::Exefs {
             exefs_dir,
             romfs_dir,
@@ -6735,7 +6735,7 @@ pub(crate) fn run_nro(
                 sd_fs,
                 &sd_display,
                 RunSessionMeta {
-                    dram_bytes: DEFAULT_CLI_DRAM_BYTES,
+                    dram_bytes: effective_dram,
                     update_title_id: None,
                     mod_report,
                 },
@@ -6874,6 +6874,7 @@ struct ContainerOverlayInput<'a> {
     update_path: Option<&'a Path>,
     dlc_path: Option<&'a Path>,
     mod_dir: Option<&'a Path>,
+    dram_bytes: u64,
 }
 
 struct ContainerOverlayOutput {
@@ -6975,7 +6976,7 @@ fn apply_update_and_dlc_overlays(
         exefs,
         romfs: final_romfs,
         meta: RunSessionMeta {
-            dram_bytes: DEFAULT_CLI_DRAM_BYTES,
+            dram_bytes: input.dram_bytes,
             update_title_id,
             mod_report,
         },
@@ -6985,12 +6986,21 @@ fn apply_update_and_dlc_overlays(
 fn run_container_target(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
-    container_path: &Path,
-    is_xci: bool,
-    keys_path: Option<&Path>,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
+    dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
+    let (container_path, is_xci, keys_path) = match &args.target {
+        RunTarget::Nsp {
+            nsp_path,
+            keys_path,
+        } => (nsp_path.as_path(), false, keys_path.as_deref()),
+        RunTarget::Xci {
+            xci_path,
+            keys_path,
+        } => (xci_path.as_path(), true, keys_path.as_deref()),
+        _ => return Err(String::from("internal error: expected NSP or XCI target")),
+    };
     let kind = if is_xci { ".xci" } else { ".nsp" };
     let keys_file = keys_path.ok_or_else(|| {
         format!(
@@ -7012,6 +7022,7 @@ fn run_container_target(
             update_path: args.log.update.as_deref(),
             dlc_path: args.log.dlc.as_deref(),
             mod_dir: args.log.mod_dir.as_deref(),
+            dram_bytes,
         },
         extracted.exefs,
         base_romfs,
@@ -8384,7 +8395,8 @@ mod tests {
         GuestImage, HostMappingPublisher, PublishedTranslator, ResolvedRunConfig, VerifyOutcome,
         boot_nro_guest, create_host_memory, execute_single_cpu_on_host,
         execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro, run_nro_bytes,
-        run_with_dual_hosts, run_with_single_host, teardown_host_memory,
+        run_nro_with_dram_override, run_with_dual_hosts, run_with_single_host,
+        teardown_host_memory,
     };
     use crate::args::{CpuBackend, RunArgs, RunLogArgs, RunTarget};
     use crate::host_sd_fs::HostSdFs;
@@ -14764,7 +14776,7 @@ mod tests {
         fs::write(exefs_dir.join("main"), &main_nso).unwrap();
 
         for &backend in available_test_backends() {
-            let out = run_nro(
+            let out = run_nro_with_dram_override(
                 &RunArgs {
                     target: RunTarget::Exefs {
                         exefs_dir: exefs_dir.clone(),
@@ -14779,6 +14791,7 @@ mod tests {
                     log: RunLogArgs::default(),
                 },
                 Ok(None),
+                Some(TEST_DRAM_BYTES),
             )
             .unwrap();
             assert_eq!(
@@ -15060,7 +15073,7 @@ mod tests {
         fs::write(exefs_dir.join("main"), &core1_nso).unwrap();
 
         for &backend in available_test_backends() {
-            let out = run_nro(
+            let out = run_nro_with_dram_override(
                 &RunArgs {
                     target: RunTarget::Exefs {
                         exefs_dir: exefs_dir.clone(),
@@ -15075,6 +15088,7 @@ mod tests {
                     log: RunLogArgs::default(),
                 },
                 Ok(None),
+                Some(TEST_DRAM_BYTES),
             )
             .unwrap();
             assert_eq!(
@@ -15278,7 +15292,7 @@ mod tests {
         fs::write(exefs_dir.join("main"), &main_nso).unwrap();
 
         for &backend in available_test_backends() {
-            let out = run_nro(
+            let out = run_nro_with_dram_override(
                 &RunArgs {
                     target: RunTarget::Exefs {
                         exefs_dir: exefs_dir.clone(),
@@ -15293,6 +15307,7 @@ mod tests {
                     log: RunLogArgs::default(),
                 },
                 Ok(None),
+                Some(TEST_DRAM_BYTES),
             )
             .unwrap();
             assert_eq!(
@@ -16162,7 +16177,7 @@ mod tests {
         assert!(missing_err.contains("--keys"));
 
         // Direct .nsp boot with dummy keys + streaming NspRomFsStorage reads exact RomFS payload!
-        let out = run_nro(
+        let out = run_nro_with_dram_override(
             &RunArgs {
                 target: RunTarget::Nsp {
                     nsp_path: nsp_path.clone(),
@@ -16177,6 +16192,7 @@ mod tests {
                 log: RunLogArgs::default(),
             },
             Ok(None),
+            Some(TEST_DRAM_BYTES),
         )
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
@@ -19753,7 +19769,8 @@ mod tests {
                 ..RunLogArgs::default()
             },
         };
-        let interp_out = run_nro(&interp_args, Ok(None)).unwrap();
+        let interp_out =
+            run_nro_with_dram_override(&interp_args, Ok(None), Some(TEST_DRAM_BYTES)).unwrap();
         assert_eq!(interp_out.exit_code, ExitCode::SUCCESS);
         assert!(
             interp_out.text.contains("stop_reason: process_exited"),
@@ -19801,7 +19818,8 @@ mod tests {
                     ..RunLogArgs::default()
                 },
             };
-            let jit_out = run_nro(&jit_args, Ok(None)).unwrap();
+            let jit_out =
+                run_nro_with_dram_override(&jit_args, Ok(None), Some(TEST_DRAM_BYTES)).unwrap();
             assert_eq!(jit_out.exit_code, ExitCode::SUCCESS);
             assert!(
                 jit_out.text.contains("stop_reason: process_exited"),
@@ -20929,6 +20947,7 @@ mod tests {
             update_path: Some(&upd_path),
             dlc_path: Some(&dlc_path),
             mod_dir: None,
+            dram_bytes: TEST_DRAM_BYTES,
         };
         let dlc_err = super::apply_update_and_dlc_overlays(
             &inp,
@@ -20966,7 +20985,7 @@ mod tests {
         upd_path: PathBuf,
     ) {
         let log_path = tmp_dir.join("session.log");
-        let out = run_nro(
+        let out = run_nro_with_dram_override(
             &RunArgs {
                 target: RunTarget::Xci {
                     xci_path,
@@ -20987,6 +21006,7 @@ mod tests {
                 },
             },
             Ok(None),
+            Some(TEST_DRAM_BYTES),
         )
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
@@ -21037,7 +21057,7 @@ mod tests {
 
         // Missing --keys, corrupt/truncated XCI, missing update, and missing DLC all fail closed.
         let run_case = |path: PathBuf, keys: Option<PathBuf>, log: RunLogArgs| {
-            run_nro(
+            run_nro_with_dram_override(
                 &RunArgs {
                     target: RunTarget::Xci {
                         xci_path: path,
@@ -21052,6 +21072,7 @@ mod tests {
                     log,
                 },
                 Ok(None),
+                Some(TEST_DRAM_BYTES),
             )
         };
         assert!(run_case(xci_path.clone(), None, RunLogArgs::default()).is_err());
@@ -21120,6 +21141,7 @@ mod tests {
                 update_path: None,
                 dlc_path: None,
                 mod_dir: None,
+                dram_bytes: TEST_DRAM_BYTES,
             },
             empty_exefs.clone(),
             None,
@@ -21140,6 +21162,7 @@ mod tests {
                 update_path: None,
                 dlc_path: None,
                 mod_dir: None,
+                dram_bytes: TEST_DRAM_BYTES,
             },
             empty_exefs,
             Some(raw_single),
@@ -21426,6 +21449,7 @@ mod tests {
                 update_path: Some(&bad_upd_nsp),
                 dlc_path: None,
                 mod_dir: None,
+                dram_bytes: TEST_DRAM_BYTES,
             },
             base_prog.exefs,
             base_store,
@@ -21471,7 +21495,7 @@ mod tests {
             present_filter: viberden_policy::PresentFilterMode::Bilinear,
             ..viberden_session::DisplayConfig::default()
         };
-        let out = run_nro(
+        let out = run_nro_with_dram_override(
             &RunArgs {
                 target: RunTarget::Xci {
                     xci_path: base_xci.clone(),
@@ -21493,6 +21517,7 @@ mod tests {
                 },
             },
             Ok(None),
+            Some(TEST_DRAM_BYTES),
         )
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
@@ -22660,5 +22685,250 @@ mod tests {
         assert!(clean_text.contains("[Exit] status=clean"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dram_layout_resolve_target_dram_bytes_matches_target_and_layout() {
+        let nsp = RunTarget::Nsp {
+            nsp_path: PathBuf::from("game.nsp"),
+            keys_path: None,
+        };
+        let xci = RunTarget::Xci {
+            xci_path: PathBuf::from("game.xci"),
+            keys_path: None,
+        };
+        let exefs = RunTarget::Exefs {
+            exefs_dir: PathBuf::from("exefs"),
+            romfs_dir: None,
+        };
+        let nro = RunTarget::Nro(PathBuf::from("hb.nro"));
+
+        for (layout, expected_gb) in [
+            (DramLayout::Gb4, 4u64),
+            (DramLayout::Gb6, 6u64),
+            (DramLayout::Gb8, 8u64),
+            (DramLayout::Gb12, 12u64),
+        ] {
+            let expected = expected_gb * 1024 * 1024 * 1024;
+            assert_eq!(super::resolve_target_dram_bytes(&nsp, layout), expected);
+            assert_eq!(super::resolve_target_dram_bytes(&xci, layout), expected);
+            assert_eq!(super::resolve_target_dram_bytes(&exefs, layout), expected);
+            assert_eq!(
+                super::resolve_target_dram_bytes(&nro, layout),
+                super::DEFAULT_CLI_DRAM_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn dram_layout_compute_exefs_cap_accepts_150mib_on_gb4_and_rejects_128mib() {
+        let facts = super::PlatformFacts::for_platform(Platform::Switch1);
+        let code_150_mib = 150u64 * 1024 * 1024;
+        let main_stack = 0x20_0000u64;
+
+        let ok_cap = super::compute_exefs_application_memory_cap(
+            DramLayout::Gb4.total_bytes().get(),
+            facts,
+            DramLayout::Gb4,
+            code_150_mib,
+            main_stack,
+        )
+        .expect("4 GiB DRAM pool must fit 150 MiB ExeFS + heap");
+        let expected_aligned = facts
+            .application_memory_bytes(DramLayout::Gb4)
+            .unwrap()
+            .get()
+            & !super::HOS_REGION_MASK;
+        assert_eq!(ok_cap.get(), expected_aligned);
+        assert!(ok_cap.get() >= 3284 * 1024 * 1024);
+
+        let err = super::compute_exefs_application_memory_cap(
+            super::DEFAULT_CLI_DRAM_BYTES,
+            facts,
+            DramLayout::Gb4,
+            code_150_mib,
+            main_stack,
+        )
+        .unwrap_err();
+        assert_eq!(err, "DRAM pool too small for ExeFS and heap");
+    }
+
+    #[test]
+    fn dram_layout_run_nro_exefs_uses_full_gb4_without_override() {
+        let tmp = RunTempDir::new("dram_layout_gb4_exefs");
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_4444, 0x20_0000);
+        // Request a 256 MiB heap via SVC #0x01 (SetHeapSize) — succeeds on DramLayout::Gb4
+        // (4 GiB) and fails closed if `run_nro` falls back to 128 MiB `DEFAULT_CLI_DRAM_BYTES`.
+        //   MOVZ X1, #0x1000, LSL #16  (0x1000_0000 = 256 MiB)
+        //   SVC  #0x01                 (SetHeapSize)
+        //   CBNZ X0, +8                (branch to BRK #1 if SetHeapSize failed)
+        //   SVC  #0x07                 (ExitProcess)
+        //   BRK  #1
+        let heap256_code: Vec<u8> = [
+            0xD2A2_0001_u32,
+            0xD400_0021,
+            0xB500_0040,
+            0xD400_00E1,
+            0xD420_0020,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let heap256_nso = build_uncompressed_nso(&heap256_code, &[], &[], 0);
+        let exefs_dir = tmp.0.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm).unwrap();
+        fs::write(exefs_dir.join("main"), &heap256_nso).unwrap();
+
+        // Real `run_nro` (dram_override = None) boots ExeFS with full DramLayout::Gb4 (4 GiB).
+        let log_path = tmp.0.join("gb4.log");
+        let out = run_nro(
+            &RunArgs {
+                target: RunTarget::Exefs {
+                    exefs_dir: exefs_dir.clone(),
+                    romfs_dir: None,
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    log_file: Some(log_path.clone()),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS, "out={}", out.text);
+        assert!(out.text.contains("stop_reason: process_exited"));
+        let log_txt = fs::read_to_string(&log_path).unwrap();
+        assert!(log_txt.contains("[Exit] status=clean"), "log={log_txt}");
+    }
+
+    #[test]
+    fn dram_layout_run_nro_with_override_routes_container_and_nro_targets() {
+        let tmp = RunTempDir::new("dram_layout_override_routes");
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_4445, 0x20_0000);
+        // Container overlay path preserves the supplied dram_bytes in RunSessionMeta, and
+        // `run_nro_with_dram_override` routes XCI/NSP/NRO targets cleanly.
+        let exit_code: Vec<u8> = [0xD280_0000_u32, 0xD400_00E1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let main_nso = build_uncompressed_nso(&exit_code, &[], &[], 0);
+        let header_key = [0x11_u8; 32];
+        let keys_path = tmp.0.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "11".repeat(32),
+                "22".repeat(16)
+            ),
+        )
+        .unwrap();
+        let xci_path = tmp.0.join("base.xci");
+        fs::write(
+            &xci_path,
+            crate::inspect::tests::build_synthetic_nocrypto_xci(&npdm, &main_nso, None, header_key),
+        )
+        .unwrap();
+        let keys = super::load_keyset_from_path(&keys_path).unwrap();
+        let (base_prog, base_store) =
+            super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+        let overlaid = super::apply_update_and_dlc_overlays(
+            &super::ContainerOverlayInput {
+                base_title_id: base_prog.title_id,
+                base_container_path: &xci_path,
+                base_romfs_meta: None,
+                update_path: None,
+                dlc_path: None,
+                mod_dir: None,
+                dram_bytes: DramLayout::Gb4.total_bytes().get(),
+            },
+            base_prog.exefs,
+            base_store,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(
+            overlaid.meta.dram_bytes,
+            DramLayout::Gb4.total_bytes().get()
+        );
+
+        let xci_out = run_nro_with_dram_override(
+            &RunArgs {
+                target: RunTarget::Xci {
+                    xci_path: xci_path.clone(),
+                    keys_path: Some(keys_path.clone()),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+            Some(TEST_DRAM_BYTES),
+        )
+        .unwrap();
+        assert_eq!(xci_out.exit_code, ExitCode::SUCCESS);
+        assert!(xci_out.text.contains("stop_reason: process_exited"));
+
+        // `run_nro_with_dram_override` with `Nro` target also succeeds.
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD280_0000, 0xD400_00E1],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0x44; 32],
+        })
+        .unwrap();
+        let nro_path = tmp.0.join("minimal.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+        let nro_out = run_nro_with_dram_override(
+            &RunArgs {
+                target: RunTarget::Nro(nro_path),
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+            Some(TEST_DRAM_BYTES),
+        )
+        .unwrap();
+        assert_eq!(nro_out.exit_code, ExitCode::SUCCESS);
+        assert!(nro_out.text.contains("stop_reason: process_exited"));
+
+        // `run_nro_with_dram_override` routes `RunTarget::Nsp` through `run_container_target`.
+        let nsp_err = run_nro_with_dram_override(
+            &RunArgs {
+                target: RunTarget::Nsp {
+                    nsp_path: tmp.0.join("missing.nsp"),
+                    keys_path: None,
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs::default(),
+            },
+            Ok(None),
+            Some(TEST_DRAM_BYTES),
+        )
+        .unwrap_err();
+        assert!(nsp_err.contains("booting `.nsp`"), "err={nsp_err}");
     }
 }

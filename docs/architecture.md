@@ -635,6 +635,112 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
    `DynarmicA64` é destruído na fase `StoppingProducers`, estritamente antes da liberação da
    `GuestMemory`.
 
+### 6.4 Contrato Switch 1 A32 (32-bit ARMv7 / Thumb-2)
+
+Suporte de primeira classe a títulos **Switch 1 32-bit (AArch32 EL0: ARMv7-A / ARMv8 A32 + Thumb-2
++ VFPv4/AdvSIMD)** na Fase 1, com zero `if` por jogo (`PRINCIPLES.md`). Switch 2 (NX2) é 64-bit
+apenas; `AddressSpaceKind::Bit64Deprecated` (36-bit A64) continua rejeitado fail-closed; e o
+bring-up na Fase 1 roda exclusivamente em `dynarmic-base` (sem `dynarmic-fast` A32).
+
+#### 1. Modelo de threads e posse (`D-A32-5`)
+- Um `ViberdenDynarmicA32Handle` por núcleo, com o mesmo dono e a mesma thread de execução do A64
+  (destruído em `StoppingProducers` antes de liberar a `GuestMemory`).
+- O `ViberdenExclusiveMonitorHandle` (`Dynarmic::ExclusiveMonitor`) é compartilhado **apenas** entre
+  núcleos do mesmo processo.
+- Nunca coexistem núcleos A32 e A64 no mesmo processo: `npdm.header.is_64_bit` decide `GuestArch` na
+  criação da sessão.
+- O `GuestArch` efetivo (`a64` / `a32`) é registrado no bloco fixo `[Policy] effective` do log.
+
+#### 2. Extensão aditiva da ABI C v1 (`viberden-cpu-dynarmic`, `#250 [B1]`)
+- **Mesma biblioteca dinâmica por processo:** A32 vive em `viberden_dynarmic_base.{dll,so}` (mesma
+  regra de `sig_handler` único por imagem).
+- **Zero regressão em A64 v1 (`#250 [B1]`):** os 18 símbolos A64 existentes,
+  `sizeof(ViberdenDynarmicAbiInfo) == 128` e **`ViberdenDynarmicAbiInfo::flags == 0`** permanecem
+  **inalterados** (`src/abi.rs` continua rejeitando `flags != 0` como `NonZeroReserved`, preservando
+  compatibilidade com consumidores A64 v1 + `dynarmic-base` nova).
+- **Descoberta opcional e resolução sob demanda:** o suporte A32 é descoberto via export opcional
+  separado `viberden_dynarmic_a32_query_abi(ViberdenDynarmicA32AbiInfo *out)` (`16 B`, align 4,
+  conferindo `abi_version == 1` e `context_a32_struct_size == 344`), e a tabela completa dos 12
+  símbolos A32 só é resolvida ao selecionar A32; ausência ou conjunto parcial rejeita A32 com
+  diagnóstico preservando A64 intacto (validado nas combinações consumidor A64 antigo + base nova,
+  consumidor novo + base antiga/nova e `dynarmic-fast` sem A32).
+- **Contexto dedicado sem perdas (`ViberdenCpuContextA32`, 344 bytes, align 8, zero unions):**
+  `uint32_t r[16]` (`@0`), `uint32_t ext_regs[64]` (`@64`), `uint32_t cpsr` (`@320`), `uint32_t fpscr`
+  (`@324`), `uint32_t tpidr_urw` (`@328`), `uint32_t tpidr_uro` (`@332`), `uint64_t _reserved` (`@336`,
+  obrigatório `0`).
+- **12 símbolos aditivos:** `viberden_dynarmic_a32_{create,destroy,run,step,halt_execution,clear_halt,get_context,set_context,set_tpidruro,invalidate_cache_range,clear_cache,clear_exclusive_state}`.
+  `create`, `get_context` e `set_context` recebem `size_t context_a32_size` e retornam
+  `VIBERDEN_STATUS_SIZE_MISMATCH` se `!= 344`.
+- **`SVC #imm24`:** SVCs do Switch 1 HOS são `<= 0x7F`; qualquer `svc_num > 0xFFFF` falha fechado como
+  `VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION` (nunca trunca em `ViberdenHaltInfo::imm16`).
+- **`Dynarmic::A32::UserConfig`:** `arch_version = ArchVersion::v8`, `enable_cycle_counting = true`,
+  `wall_clock_cntpct = false`, `check_halt_on_memory_access = true` em `exact`/`verify`,
+  `unsafe_optimizations = false`, `optimizations = all_safe_optimizations & ~cpu_jit_off_mask`,
+  `define_unpredictable_behaviour` via `VIBERDEN_CFG_DEFINE_UNPREDICTABLE_BEHAVIOUR`,
+  `always_little_endian = false`, `page_table = nullptr`, **fastmem desligado em `exact`/`verify`**
+  até prova de coerência de escritas comuns com o `PageLedger` (`#250 [D]`),
+  `fastmem_exclusive_access = false`, `host_feature_mask` e `enable_regalloc_branch_guard` propagados;
+  flags A64-only (`HOOK_DATA_CACHE_OPS`, `ENABLE_PAUTH_RETURNS`) e `address_space_bits > 32` falham
+  fechado com `VIBERDEN_STATUS_INVALID_CONFIG`; fetch Thumb-2 32-bit atravessando fronteira de página
+  com segunda metade não executável propaga `MemoryFault` (`NoExecuteFault`) com opcode completo de
+  32 bits.
+- **CP15 por núcleo (`coprocessors[15]`, zero globais mutáveis):** suporta `CP15ISB` (`c7,c5,4`),
+  `CP15DSB`/`CP15DMB` (`c7,c10,{4,5}`), `TPIDRURW` (`c13,c0,2` R/W), `TPIDRURO` (`c13,c0,3` R/O —
+  `MCR` falha fechado) e `CNTPCT` (`MRRC c14` via `cb.get_cntpct`). Qualquer outro CP15 (incluindo
+  `CNTFRQ`/`CNTVCT` até evidência real) falha fechado como `UndefinedInstruction` com contador por
+  `(CRn, CRm, opc1, opc2)` (`D-A32-3`).
+
+#### 3. Estado inicial normativo da thread A32 (`#245 [B2]`)
+Validado em `create`/`set_context` e coberto por teste comparando `get_context` logo após `create`
+(referência `Vibeden/src/core/hle/kernel/k_thread.cpp:49-64`):
+
+| Campo | Valor inicial normativo | Observação |
+| --- | --- | --- |
+| `r[0]` | `arg as u32` | Argumento de entrada da thread (`0` no `create` puro) |
+| `r[1..=12]` | `0` | Zerados |
+| `r[13]` (`SP`) | `stack_top as u32` | Topo da pilha da thread (`0` no `create` puro) |
+| `r[14]` (`LR`) | `0` | Zerado |
+| `r[15]` (`PC`) | `(entry & !1) as u32` | Bit 0 vai para `CPSR.T` |
+| `ext_regs[0..64]` | `0` | `S0..S31` / `D0..D31` / `Q0..Q15` zerados |
+| `cpsr` | `0x10 \| ((entry & 1) << 5)` | Modo User EL0 (`0x10`) + bit Thumb `T` (`0x20`) se `entry` ímpar |
+| `fpscr` | `0` | `FZ=0, DN=0, RMode=RN` (`k_thread.cpp:54,64`) |
+| `tpidr_urw` | `0` | TLS gravável da thread |
+| `tpidr_uro` | `thread_tls_va as u32` | Slot TLS de `0x200` B da thread (não do processo) |
+| `_reserved` | `0` | Obrigatório `0` |
+
+#### 4. `viberden-types::cpu` e `verify-base` A32 em duas camadas (`D-A32-1`, `D-A32-2`, `#250 [D]`)
+- `CpuContext` e `CpuCore<E: CpuEnv>` permanecem intocados; adicionam-se `CpuContextA32`, `Cpsr`,
+  `Fpscr`, `GuestArch::{A64, A32}` e o trait irmão `CpuCoreA32<E: CpuEnv>: Sized` em
+  `viberden-types::cpu` (`#![forbid(unsafe_code)]`). Qualquer alegação de custo zero no caminho A64
+  depende de medição direta antes da promoção (`#250 [D]`).
+- **Camada 1 (vetores golden):** gerador em `tools/` usando `qemu-arm -cpu cortex-a57` (versão fixada)
+  produzindo fixtures commitadas como dados para ARM + Thumb-2 + VFP + NEON32 (`standard FPSCR`
+  `FZ=1, DN=1` vs VFP `FPSCR=0`) + `LDREX`/`STREX` + CP15 (`cargo test` nunca depende de QEMU/Unicorn).
+- **Camada 2 (`verify-base` — distinção explícita de cobertura):** (i) **cobertura diferencial real
+  contra `InterpA32`** (`#![forbid(unsafe_code)]`) para inteiro/branches/interworking/load-store/
+  exclusivos/CP15/`SVC`/`BKPT` (fail-closed `UnsupportedInstruction` fora do subconjunto); (ii)
+  **auto-consistência do mesmo JIT** (`dynarmic-base` `optimizations = none` vs `dynarmic-base`
+  normal e `step`-vs-`run`) para VFP/NEON32 enquanto fora do `InterpA32`, com qualquer divergência
+  falhando fechado com contador (nunca confundida com prova diferencial de intérprete independente).
+
+#### 5. Contrato HOS 32-bit (`viberden-hos`, `#245 [B1]`, `D-A32-4`, `#250 [D]`)
+- **NPDM e mapa virtual (`KPageTable`):** `is_64_bit == true <-> Bit64`; `is_64_bit == false <->
+  Bit32 | Bit32WithoutAlias` (todo mismatch e `Bit64Deprecated` falham fechado). `HOS_VA_LIMIT_32 =
+  1 << 32`: `MapSmall = [2 MiB, 1 GiB)` (código base `0x0020_0000`, `stack_region`,
+  `kernel_map_region`), `MapLarge = [1 GiB, 4 GiB)` (`Bit32`: alias `1 GiB` + heap `1 GiB`;
+  `Bit32WithoutAlias`: alias `0` + heap `2 GiB`).
+- **Tabela declarativa única de SVCs (`#245 [B1]`):** `svc_abi.rs` A32 é derivado da **mesma tabela
+  declarativa única** do A64 (id, argumentos com tipo/largura, saídas), sem mapeamentos avulsos à mão;
+  um teste confere a tabela inteira contra fixture de dados transcrita dos wrappers `*64From32` da
+  referência (sem ler `.cpp` como texto), e qualquer SVC sem entrada A32 retorna `NotImplemented` com
+  contador.
+- **IPC e portão sintético (`D-A32-4`, `#250 [D]`):** HIPC/CMIF/TIPC mantêm wire layout idêntico,
+  parametrizando `address_limit` em `ipc/wire.rs` e validando **tanto a base quanto o fim exclusivo
+  em `u64` sem overflow** (`base.checked_add(size) <= address_limit`, ex.: `0xFFFF_FFF0 + 16` cabe,
+  `+ 32` falha fechado como `WireError::InvalidBufferAddress`). O portão da Wave A32-2 usa
+  blobs/NSO+NPDM 32-bit sintéticos ARM+Thumb-2 (determinísticos em teste / `tools/`), sem dependência
+  de jogo comercial.
+
 ---
 
 ## 7. Contrato de Memória e Coerência
@@ -1199,20 +1305,28 @@ storage e extensões de amostragem (Wave 22B/22C).
      push constants (evitando estourar o teto de 128 B com 64 SSBOs). O alinhamento efetivo
      (`ssbo_offset_align_log2` / `align_mask`) integra `DeviceCaps` e `ShaderCacheKey`, e qualquer
      alteração dessa regra incrementa `BINDING_PLAN_VERSION` / `PUSH_CONSTANT_ABI_VERSION`.
-  2. **Origem do tamanho da faixa e política fora da faixa (`VK_EXT_robustness2`):** quando o
-     `cbuf` / descritor fornece um par explícito `(addr, size)`, o backend usa `size` validado contra
-     o mapeamento do guest; quando o `cbuf` traz apenas um ponteiro base sem tamanho explícito (caso
-     comum de `LDG`/`STG`/`ATOM`/`RED` sobre ponteiro bruto), o backend resolve a **faixa contígua
-     mapeada** que contém `aligned_base`, limitada a **`MAX_SSBO_BIND_RANGE = 16 MiB`** e às
-     fronteiras do mapeamento GPU/guest. Se `aligned_base` não estiver mapeado ou se uma faixa
-     explícita cruzar páginas não mapeadas, **falha fechado** antes do draw (sem binding parcial nem
-     fallback silencioso). Em tempo de execução no shader, a garantia de leitura `0` e escrita
-     descartada fora da faixa vinculada exige **`VK_EXT_robustness2` (`robustBufferAccess2 = true`)**
-     — verificado em ambos os fabricantes (`true` na RX 9070 XT com granularidade `4` B e `true` na
-     RTX 5060 Ti com granularidade `1` B) — com gate explícito em `Maxwell3dDeviceLimits` (**falha
-     fechada** se ausente, bit em `DeviceCaps`/`ShaderCacheKey`), acompanhado de guarda/diagnóstico
-     fail-closed quando o offset estático do acesso exceder a faixa resolvida e contador observável
-     **`ssbo_conservative_dirty_bytes`** por draw/sessão.
+  2. **Faixa lógica vs. faixa física, proteção do prefixo `[0 .. sub_offset)` e política OOB (`#249 [B1]`, `#253`, `VK_EXT_robustness2`):**
+     quando o `cbuf`/descritor fornece um par explícito `(addr, logical_size)`, o tamanho físico do
+     binding é **`physical_range = sub_offset.checked_add(logical_size)`** (soma verificada, validada
+     contra o backing mapeado do guest e contra `MAX_SSBO_BIND_RANGE = 16 MiB` — jamais `range = size`
+     sozinho, que cortaria offsets válidos em `addr % align != 0`); no writeback de `ReadWrite`, o
+     backend grava de volta na RAM do guest **apenas `&bytes[sub_offset..]` em `guest_va`**, nunca
+     sobrescrevendo o prefixo `[aligned_base .. guest_va)`. Quando o `cbuf` traz apenas um ponteiro
+     bruto sem tamanho explícito, o backend resolve a **faixa contígua mapeada** contendo
+     `aligned_base` até `MAX_SSBO_BIND_RANGE = 16 MiB`, distinguindo **estouro do teto de `16 MiB`**
+     (`maxwell3d_ssbo_exceeds_16mib_cap` + contador observável `ssbo_bind_range_cap_hits` / log
+     `[VkSsboCap]` quando memória mapeada continua além de `16 MiB`) de OOB real (`UnmappedGpuVa`).
+     Se `aligned_base` não estiver mapeado ou uma faixa explícita cruzar páginas não mapeadas,
+     **falha fechado** antes do draw. Em tempo de execução no shader, além do gate obrigatório
+     **`VK_EXT_robustness2` (`robustBufferAccess2 = true`)** (verificado na RX 9070 XT com `4` B e na
+     RTX 5060 Ti com `1` B; falha fechada se ausente), **todo acesso `LDG`/`STG`/`ATOM`/`ATOM.CAS`/`RED`
+     valida a largura completa sem wrap antes de qualquer lane** via `OpArrayLength` (core SPIR-V 1.0,
+     0 bytes de push constants): `eff = byte_offset + sub_off`, exigindo
+     **`eff >= sub_off && width <= physical_bytes && eff <= physical_bytes - width`** (com `width = 1`
+     para `U8`/`S8`, `2` para `U16`/`S16`, `4` para `B32`, `8` para `64-bit` e `16` para `128-bit`),
+     protegendo tanto o prefixo `[0 .. sub_off)` contra offsets negativos quanto o limite superior em
+     acessos decompostos `64`/`128` bits (leitura/atômico OOB retorna `0`; escrita/`RED` OOB é
+     descartada integralmente), acompanhado de **`ssbo_conservative_dirty_bytes`** por draw/sessão.
   3. **Tempo de vida do buffer de host:** o rastreador de submissão de `viberden-gpu-vk` retém
      posse/referência do `VkBuffer` e de sua alocação até a conclusão do `GpuFenceSeq` associado na
      timeline semaphore, impedindo liberação ou reuso enquanto o `VkCommandBuffer` estiver em voo.
@@ -1251,8 +1365,16 @@ storage e extensões de amostragem (Wave 22B/22C).
   memória no escopo adequado (`OpMemoryBarrier`), sem confundir ou fundir os dois.
 - **`mandated_early_z`:** validado de forma isolada e em matriz cruzada com `RED`/`STG`/`ATOM`,
   `discard`, `sample_mask` e escrita de `FragDepth` — incluindo a interação explícita com
-  `emulated_d24_via_d32` (`quantize_frag_depth_unorm24` emite `DepthReplacing`), verificando o
-  comportamento idêntico entre NVIDIA e AMD LLPC.
+  `emulated_d24_via_d32` (`quantize_frag_depth_unorm24` emite `DepthReplacing`, proibido junto de
+  `EarlyFragmentTests` por `VUID-StandaloneSpirv-EarlyFragmentTests-04650`). Regra normativa:
+  `viberden-shader` permanece **estritamente fail-closed** quando `mandated_early_z` combina com
+  `FragDepth`/`DepthReplacing` (protegendo escrita genuína de `omap_depth` pelo guest); no backend
+  Vulkan (`resolve_pipeline_depth_contract`), quando `emulated_d24_via_d32` está ativo e
+  `mandated_early_z == true`, a quantização sintética `quantize_frag_depth_unorm24` do host é omitida
+  com registro observável (`[VkDepthFallback] logical=D24UnormS8Uint physical=D32_SFLOAT_S8_UINT
+  reason=mandated_early_z_omits_frag_depth_quantization` + contador dedicado), preservando
+  `EarlyFragmentTests` real em hardware AMD (validado ao vivo na RX 9070 XT em `amberlith` `stencil`
+  `56/56` PASS).
 - **`TEXS` com coordenadas não normalizadas:** emulado no shader via divisão por `textureSize`
   (`coord / vecN(textureSize(...))`), sem habilitar `VkSamplerCreateInfo::unnormalizedCoordinates`.
 - **`TLD4` (gather com offset):** valida offsets constantes contra `minTexelGatherOffset` e

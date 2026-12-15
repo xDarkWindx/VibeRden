@@ -55,7 +55,7 @@ pub enum WireError {
     DescriptorOutOfBounds,
     /// Raw data section or trailing `C` descriptors extend past the 64-word TLS buffer.
     RawDataOutOfBounds,
-    /// Buffer descriptor virtual address exceeds the 39-bit HOS VA limit.
+    /// Buffer descriptor virtual address exceeds the HOS VA limit.
     InvalidBufferAddress(u64),
     /// CMIF incoming header magic was not `"SFCI"`.
     InvalidCmifMagic(u32),
@@ -114,10 +114,7 @@ impl fmt::Display for WireError {
             Self::DescriptorOutOfBounds => write!(f, "IPC descriptors exceed 256-byte TLS buffer"),
             Self::RawDataOutOfBounds => write!(f, "IPC raw data section exceeds TLS buffer"),
             Self::InvalidBufferAddress(addr) => {
-                write!(
-                    f,
-                    "IPC buffer address 0x{addr:X} exceeds 39-bit HOS VA limit"
-                )
+                write!(f, "IPC buffer address 0x{addr:X} exceeds HOS VA limit")
             }
             Self::InvalidCmifMagic(magic) => {
                 write!(f, "invalid CMIF magic 0x{magic:08X} (expected SFCI)")

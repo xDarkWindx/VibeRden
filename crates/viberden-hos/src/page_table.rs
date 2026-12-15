@@ -695,7 +695,7 @@ impl KPageTable {
         if size.is_zero() || align < GUEST_PAGE_SIZE || !align.is_power_of_two() {
             return None;
         }
-        let region_end = region.end()?.get();
+        let region_end = region.end()?.get().min(self.address_limit);
         let code_start = self.code_region.start.get();
         let code_end = self.code_region.end()?.get();
         let mut cursor = align_up(region.start.get(), align)?;
@@ -4329,6 +4329,30 @@ mod tests {
         assert!(
             pt.map_memory_alias(stack_va, heap_va, ByteLen::new(0x1000))
                 .is_ok()
+        );
+
+        // Defense-in-depth (D-A32-2-1 [D2]): external RegionBounds extending beyond
+        // `self.address_limit` must be clamped to `self.address_limit`.
+        let limit = pt.address_limit();
+        let over_limit_region = RegionBounds::new(
+            GuestVAddr::new(limit - GUEST_PAGE_SIZE),
+            ByteLen::new(4 * GUEST_PAGE_SIZE),
+        );
+        assert_eq!(
+            pt.find_free_area(
+                over_limit_region,
+                ByteLen::new(2 * GUEST_PAGE_SIZE),
+                GUEST_PAGE_SIZE,
+            ),
+            None
+        );
+        assert_eq!(
+            pt.find_free_area(
+                over_limit_region,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                GUEST_PAGE_SIZE,
+            ),
+            Some(GuestVAddr::new(limit - GUEST_PAGE_SIZE))
         );
     }
 }

@@ -1464,29 +1464,12 @@ fn handle_output_debug_string<R: SvcRegFile>(
 }
 
 fn find_free_kernel_map_page(kernel: &KernelState) -> Option<GuestVAddr> {
-    let region = kernel.page_table().kernel_map_region();
-    let mut cursor = region.start.get();
-    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
-
-    while region.contains_range(GuestVAddr::new(cursor), page_len) {
-        let candidate = GuestVAddr::new(cursor);
-        let (info, _) = kernel.page_table().query_memory(candidate);
-        if info.state() == Some(MemoryState::Free)
-            && kernel
-                .page_table()
-                .can_contain(candidate, page_len, MemoryState::ThreadLocal)
-        {
-            return Some(candidate);
-        }
-        let info_end = info.base_address.checked_add(info.size)?.get();
-        let next = info_end.max(cursor.saturating_add(GUEST_PAGE_SIZE));
-        let aligned_next = (next.saturating_add(GUEST_PAGE_MASK)) & !GUEST_PAGE_MASK;
-        if aligned_next <= cursor {
-            break;
-        }
-        cursor = aligned_next;
-    }
-    None
+    let pt = kernel.page_table();
+    pt.find_free_area(
+        pt.kernel_map_region(),
+        ByteLen::new(GUEST_PAGE_SIZE),
+        GUEST_PAGE_SIZE,
+    )
 }
 
 fn thread_state(kernel: &KernelState, handle: KernelObjectHandle) -> Option<ThreadState> {
@@ -4278,5 +4261,33 @@ mod tests {
         assert_eq!(unk, SvcOutcome::UnimplementedSvc { imm: 0x7E });
         assert_eq!(ctx.r[0], ResultCode::KERNEL_NOT_IMPLEMENTED.raw());
         assert_eq!(kernel.unimplemented_a32_svc_count(), 1);
+    }
+
+    #[test]
+    fn find_free_kernel_map_page_skips_code_region_and_pending_zero() {
+        use crate::page_table::HOS_ASLR_START_32;
+
+        let (mut kernel, _main_h, _tls_va) = make_a32_kernel_and_main();
+        let code_end = HOS_ASLR_START_32 + 0x40_0000;
+
+        // First free kernel_map page skips the overlapping 32-bit `code_region`.
+        let first = super::find_free_kernel_map_page(&kernel).unwrap();
+        assert_eq!(first, GuestVAddr::new(code_end));
+
+        // Reserve that page as `PendingZero` (not yet committed): `find_free_kernel_map_page`
+        // must skip `PendingZero` as well and advance to the next free page.
+        let _pending = kernel
+            .page_table_mut()
+            .reserve_fresh_pages(
+                first,
+                GuestPAddr::new(0x4000_0000),
+                ByteLen::new(GUEST_PAGE_SIZE),
+                MemoryState::ThreadLocal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let second = super::find_free_kernel_map_page(&kernel).unwrap();
+        assert_eq!(second, GuestVAddr::new(first.get() + GUEST_PAGE_SIZE));
     }
 }

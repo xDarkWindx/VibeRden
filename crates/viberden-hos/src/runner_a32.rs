@@ -143,6 +143,7 @@ where
     threads: BTreeMap<KernelObjectHandle, ThreadExecStateA32>,
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
+    time_shmem_paddr: Option<GuestPAddr>,
 }
 
 impl<C, E, P, I> std::fmt::Debug for GuestMachineA32<C, E, P, I>
@@ -156,6 +157,7 @@ where
         f.debug_struct("GuestMachineA32")
             .field("active_thread", &self.active_thread)
             .field("thread_count", &self.threads.len())
+            .field("time_shmem_paddr", &self.time_shmem_paddr)
             .finish_non_exhaustive()
     }
 }
@@ -207,7 +209,27 @@ where
             threads,
             active_thread: None,
             next_core_cursor: 0,
+            time_shmem_paddr: None,
         })
+    }
+
+    /// Initializes the `0x1000`-byte `time:*` shared memory physical page once at session boot
+    /// via `MappingPublisher::write_physical` under `WriterId::HleService(0)`.
+    pub fn init_time_shared_memory(
+        &mut self,
+        paddr: GuestPAddr,
+        image: &[u8],
+    ) -> Result<(), RunnerError> {
+        self.publisher
+            .write_physical(paddr, image, WriterId::HleService(0))?;
+        self.time_shmem_paddr = Some(paddr);
+        Ok(())
+    }
+
+    /// Returns the physical address of the initialized `time:*` shared memory page, if any.
+    #[must_use]
+    pub const fn time_shmem_paddr(&self) -> Option<GuestPAddr> {
+        self.time_shmem_paddr
     }
 
     /// Returns a shared reference to the kernel state.
@@ -1926,5 +1948,18 @@ mod tests {
         let _ = mc.run_until_stop(2).unwrap();
         assert_eq!(mc.active_thread, Some(h2));
         assert_eq!(mc.next_core_cursor, 0);
+    }
+
+    #[test]
+    fn a32_init_time_shared_memory_writes_physical_page_and_records_paddr() {
+        let (mut mc, _main_h) = make_machine(Vec::new(), RunnerConfig::default());
+        assert_eq!(mc.time_shmem_paddr(), None);
+
+        let time_paddr = GuestPAddr::new(0x0080_0000);
+        let image = [0xA5_u8; 16];
+        let writes_before = mc.publisher.writes;
+        mc.init_time_shared_memory(time_paddr, &image).unwrap();
+        assert_eq!(mc.time_shmem_paddr(), Some(time_paddr));
+        assert_eq!(mc.publisher.writes, writes_before + 1);
     }
 }

@@ -3245,7 +3245,7 @@ mod tests {
             puller_method::SET_OBJECT,
             MaxwellEngineClass::MaxwellCompute as u32,
         );
-        push_one(&mut words, 1, 0x00AF, 1);
+        push_one(&mut words, 1, 0x00AF, 2);
         bus.write_words(pb_va, &words);
         let err = exec
             .submit_gpfifo(
@@ -5344,7 +5344,12 @@ mod tests {
             puller_method::SET_OBJECT,
             MaxwellEngineClass::MaxwellCompute as u32,
         );
-        push_one(&mut w_launch, 1, maxwell_compute_reg::LAUNCH, 1);
+        push_one(
+            &mut w_launch,
+            1,
+            maxwell_compute_reg::LAUNCH,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+        );
         bus.write_words(pb_va, &w_launch);
         let err_launch = exec
             .submit_gpfifo(
@@ -6273,7 +6278,12 @@ mod tests {
             maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
             u32::try_from(qmd_va >> 8).unwrap(),
         );
-        push_one(&mut words, 1, maxwell_compute_reg::SEND_SIGNALING_PCAS_B, 1);
+        push_one(
+            &mut words,
+            1,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+        );
         bus.write_words(pb_va, &words);
 
         let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();

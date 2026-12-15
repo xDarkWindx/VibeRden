@@ -8,13 +8,15 @@ use viberden_types::{ByteLen, GpuVAddr};
 use crate::pipeline::GpuVAddrRange;
 
 use super::{
-    GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE,
-    Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
-    Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
-    Maxwell3dLogicOpState, Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState,
-    Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
-    Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
+    DRAW_ARRAYS_INDIRECT_COMMAND_BYTES, DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES,
+    DrawArraysIndirectCommand, DrawElementsIndirectCommand, GpuExecError, GpuMemoryBus,
+    MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE, Maxwell3dAlphaTestState, Maxwell3dBlendState,
+    Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
+    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState,
+    Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
+    Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib,
+    Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
+    NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, validate_indirect_draw_range,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -343,6 +345,47 @@ pub(crate) fn build_clear_snapshot(
         surface_clip: targets.surface_clip,
         framebuffer_srgb: targets.framebuffer_srgb,
     }
+}
+
+/// Fetches and decodes a 16-byte `DrawArraysIndirectCommand` from `bus` at `gpu_va`, failing
+/// closed on >40-bit/overflowing GPU VAs or unmapped memory.
+pub fn fetch_draw_arrays_indirect_command(
+    bus: &mut dyn GpuMemoryBus,
+    gpu_va: GpuVAddr,
+) -> Result<DrawArraysIndirectCommand, GpuExecError> {
+    let min_bytes = u32::try_from(DRAW_ARRAYS_INDIRECT_COMMAND_BYTES)
+        .map_err(|_| GpuExecError::InvalidSurface("indirect command size overflow"))?;
+    let _ = validate_indirect_draw_range(gpu_va, 1, min_bytes, min_bytes)?;
+    let mut raw = [0_u8; DRAW_ARRAYS_INDIRECT_COMMAND_BYTES];
+    bus.read_gpu(gpu_va, &mut raw)?;
+    Ok(DrawArraysIndirectCommand::decode_le_bytes(&raw)?)
+}
+
+/// Fetches and decodes a 20-byte `DrawElementsIndirectCommand` from `bus` at `gpu_va`, failing
+/// closed on >40-bit/overflowing GPU VAs or unmapped memory.
+pub fn fetch_draw_elements_indirect_command(
+    bus: &mut dyn GpuMemoryBus,
+    gpu_va: GpuVAddr,
+) -> Result<DrawElementsIndirectCommand, GpuExecError> {
+    let min_bytes = u32::try_from(DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES)
+        .map_err(|_| GpuExecError::InvalidSurface("indirect command size overflow"))?;
+    let _ = validate_indirect_draw_range(gpu_va, 1, min_bytes, min_bytes)?;
+    let mut raw = [0_u8; DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES];
+    bus.read_gpu(gpu_va, &mut raw)?;
+    Ok(DrawElementsIndirectCommand::decode_le_bytes(&raw)?)
+}
+
+/// Resolves optional `[TCS, TES, GS]` (`slots 2, 3, 4`) shader program GPU VAs relative to
+/// `program_region`, failing closed on 40-bit VA overflow.
+pub fn resolve_optional_stage_programs(
+    program_region: GpuVAddr,
+    shader_offsets: &[Option<u32>; 6],
+) -> Result<[Maxwell3dShaderProgramSnapshot; 3], GpuExecError> {
+    Ok([
+        resolve_shader_program(program_region, shader_offsets[2])?,
+        resolve_shader_program(program_region, shader_offsets[3])?,
+        resolve_shader_program(program_region, shader_offsets[4])?,
+    ])
 }
 
 /// Converts a decoded non-indexed `DrawArrays` state into a [`Maxwell3dDrawSnapshot`].
@@ -1891,5 +1934,55 @@ mod tests {
         assert_eq!(stats.clears_3d, 1);
         assert_eq!(sink.clears.len(), 1);
         assert_eq!(sink.clears[0].clear_color_bits, raw_bits);
+    }
+
+    #[test]
+    fn fetch_indirect_commands_and_resolve_optional_stage_programs() {
+        let mut bus = SparseBus::default();
+        let arr_va = GpuVAddr::new(0x0040_0000);
+        let idx_va = GpuVAddr::new(0x0040_0100);
+        bus.write_words(arr_va.get(), &[12, 3, 5, 7]);
+        bus.write_words(idx_va.get(), &[24, 4, 8, (-2_i32).cast_unsigned(), 11]);
+
+        let arr = super::fetch_draw_arrays_indirect_command(&mut bus, arr_va).unwrap();
+        assert_eq!(arr.count, 12);
+        assert_eq!(arr.instance_count, 3);
+        assert_eq!(arr.first, 5);
+        assert_eq!(arr.base_instance, 7);
+
+        let idx = super::fetch_draw_elements_indirect_command(&mut bus, idx_va).unwrap();
+        assert_eq!(idx.count, 24);
+        assert_eq!(idx.instance_count, 4);
+        assert_eq!(idx.first_index, 8);
+        assert_eq!(idx.base_vertex, -2);
+        assert_eq!(idx.base_instance, 11);
+
+        // Overflowing 40-bit VA fails closed before touching bus.
+        assert!(
+            super::fetch_draw_arrays_indirect_command(&mut bus, GpuVAddr::new(0x00FF_FFFF_FFF8))
+                .is_err()
+        );
+        assert!(
+            super::fetch_draw_elements_indirect_command(&mut bus, GpuVAddr::new(0x00FF_FFFF_FFF0))
+                .is_err()
+        );
+
+        let stages = super::resolve_optional_stage_programs(
+            GpuVAddr::new(0x0050_0000),
+            &[
+                None,
+                Some(0x100),
+                Some(0x200),
+                None,
+                Some(0x400),
+                Some(0x500),
+            ],
+        )
+        .unwrap();
+        assert!(stages[0].enabled);
+        assert_eq!(stages[0].gpu_va, GpuVAddr::new(0x0050_0200));
+        assert!(!stages[1].enabled);
+        assert!(stages[2].enabled);
+        assert_eq!(stages[2].gpu_va, GpuVAddr::new(0x0050_0400));
     }
 }

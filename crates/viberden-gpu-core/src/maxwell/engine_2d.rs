@@ -35,6 +35,18 @@ pub mod fermi2d_reg {
     pub const CLIP_HEIGHT: u16 = 0x00A3;
     /// Clip rectangle enable (`0x290 / 4`, bit 0).
     pub const CLIP_ENABLE: u16 = 0x00A4;
+    /// Color key format (`0x294 / 4`).
+    pub const COLOR_KEY_FORMAT: u16 = 0x00A5;
+    /// Color key value (`0x298 / 4`).
+    pub const COLOR_KEY: u16 = 0x00A6;
+    /// Color key enable (`0x29C / 4`, bit 0).
+    pub const COLOR_KEY_ENABLE: u16 = 0x00A7;
+    /// Raster operation code (`0x2A0 / 4`, bits `[7:0]`; `0xCC` = `SRCCOPY`).
+    pub const ROP: u16 = 0x00A8;
+    /// Beta1 blend factor (`0x2A4 / 4`).
+    pub const BETA1: u16 = 0x00A9;
+    /// Beta4 blend factor (`0x2A8 / 4`).
+    pub const BETA4: u16 = 0x00AA;
     /// Blit operation mode (`0x2AC / 4`).
     pub const OPERATION: u16 = 0x00AB;
     /// `PIXELS_FROM_MEMORY_SAMPLE_MODE` (`0x88C / 4`).
@@ -294,7 +306,27 @@ impl Fermi2dEngine {
 
     fn decode_operation(&self) -> Result<Fermi2dOperation, MaxwellFrontError> {
         match self.regs.read(fermi2d_reg::OPERATION) {
-            0 => Ok(Fermi2dOperation::SrcCopyAnd),
+            0 => {
+                if (self.regs.read(fermi2d_reg::COLOR_KEY_ENABLE) & 1) != 0 {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D blit SrcCopyAnd color key is unsupported",
+                    ));
+                }
+                let rop = self.regs.read(fermi2d_reg::ROP) & 0xFF;
+                if rop != 0 && rop != 0xCC {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D blit SrcCopyAnd non-copy ROP is unsupported",
+                    ));
+                }
+                if self.regs.read(fermi2d_reg::BETA1) != 0
+                    || self.regs.read(fermi2d_reg::BETA4) != 0
+                {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D blit SrcCopyAnd beta blending is unsupported",
+                    ));
+                }
+                Ok(Fermi2dOperation::SrcCopyAnd)
+            }
             3 => Ok(Fermi2dOperation::SrcCopy),
             _ => Err(MaxwellFrontError::InvalidEngineConfig(
                 "unsupported 2D blit operation",
@@ -1298,7 +1330,26 @@ mod tests {
         // Unsupported operation (e.g. Blend = 2) fails closed.
         call(&mut eng, fermi2d_reg::OPERATION, 2)?;
         assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+
+        // SrcCopyAnd (0) rejects color key, non-copy ROP, and non-zero BETA1/BETA4,
+        // while accepting ROP == 0xCC (SRCCOPY) and ignoring them under SrcCopy (3).
+        call(&mut eng, fermi2d_reg::OPERATION, 0)?;
+        call(&mut eng, fermi2d_reg::ROP, 0xCC)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_ok());
+        call(&mut eng, fermi2d_reg::ROP, 0x33)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::ROP, 0)?;
+        call(&mut eng, fermi2d_reg::COLOR_KEY_ENABLE, 1)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::COLOR_KEY_ENABLE, 0)?;
+        call(&mut eng, fermi2d_reg::BETA1, 0x8000_0000)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::BETA1, 0)?;
+        call(&mut eng, fermi2d_reg::BETA4, 0xFF00_0000)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
         call(&mut eng, fermi2d_reg::OPERATION, 3)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_ok());
+        call(&mut eng, fermi2d_reg::BETA4, 0)?;
 
         // Empty clip width/height and X/Y overflow fail closed.
         call(&mut eng, fermi2d_reg::CLIP_WIDTH, 0)?;

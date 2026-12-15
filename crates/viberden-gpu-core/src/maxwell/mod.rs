@@ -35,21 +35,25 @@ pub use engine_2d::{
     Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
 };
 pub use engine_3d::{
-    MAX_CONST_BUFFER_SLOTS, Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
+    DRAW_ARRAYS_INDIRECT_COMMAND_BYTES, DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES,
+    DrawArraysIndirectCommand, DrawElementsIndirectCommand, MAX_CONST_BUFFER_SLOTS,
+    Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
     Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
-    Maxwell3dEngine, Maxwell3dLogicOpState, Maxwell3dOp, Maxwell3dOpKind,
+    Maxwell3dEngine, Maxwell3dLogicOpState, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dPipelineStage,
     Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
-    Maxwell3dScissor, Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip,
-    Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
-    Maxwell3dViewportClipControl, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode,
-    Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, maxwell3d_reg,
+    Maxwell3dScissor, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dStencilState,
+    Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dTessDomain,
+    Maxwell3dTessOutputPrimitives, Maxwell3dTessSpacing, Maxwell3dTessellationState,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl,
+    Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
+    NUM_RENDER_TARGETS, maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
     ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
     KeplerComputeEngine, KeplerComputeSink, MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT,
     MaxwellComputeEngine, NUM_COMPUTE_CONST_BUFFERS, QMD_BYTE_SIZE, QMD_WORDS, QmdConstBuffer,
     QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion, decode_qmd,
-    decode_qmd_bytes, maxwell_compute_reg,
+    decode_qmd_bytes, maxwell_compute_reg, should_dispatch_compute,
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
@@ -60,6 +64,8 @@ pub use exec::{
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
     Maxwell3dIndexBufferSnapshot, Maxwell3dShaderProgramSnapshot, Maxwell3dViewportSnapshot,
+    fetch_draw_arrays_indirect_command, fetch_draw_elements_indirect_command,
+    resolve_optional_stage_programs,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,

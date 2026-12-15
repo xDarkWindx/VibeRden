@@ -35,10 +35,17 @@ pub mod maxwell_compute_reg {
     pub const I2M_LOAD_INLINE_DATA: u16 = 0x006D;
     /// `launch_desc_loc` (`0x02B4 / 4`, shifted left by 8 bits for 256-byte aligned QMD VA).
     pub const LAUNCH_DESC_ADDRESS: u16 = 0x00AD;
+    /// `NVB1C0_SEND_PCAS_B` (`0x02B8 / 4`): PCAS range/delta register (`FROM[23:0]`, `DELTA[31:24]`),
+    /// NOT a compute dispatch trigger (`clb1c0.h`, `Vibeden` `kepler_compute.cpp:344`).
+    pub const SEND_PCAS_B: u16 = 0x00AE;
     /// `launch` / `SEND_SIGNALING_PCAS_B` (`0x02BC / 4`).
     pub const LAUNCH: u16 = 0x00AF;
     /// Alias for [`LAUNCH`] matching NVIDIA `NVB1C0_SEND_SIGNALING_PCAS_B` (`0x02BC / 4`).
     pub const SEND_SIGNALING_PCAS_B: u16 = LAUNCH;
+    /// `NVB1C0_SEND_SIGNALING_PCAS_B_INVALIDATE` flag (bit 0): invalidate QMD cache only.
+    pub const SEND_SIGNALING_PCAS_B_INVALIDATE: u32 = 0x1;
+    /// `NVB1C0_SEND_SIGNALING_PCAS_B_SCHEDULE` flag (bit 1): schedule/dispatch QMD.
+    pub const SEND_SIGNALING_PCAS_B_SCHEDULE: u32 = 0x2;
     /// `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A` (`0x02E4 / 4`).
     pub const LOCAL_MEMORY_NON_THROTTLED_HIGH: u16 = 0x00B9;
     /// `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B` (`0x02E8 / 4`).
@@ -481,6 +488,18 @@ fn trunc_u8_usize(val: usize) -> u32 {
     u32::try_from(val).unwrap_or(0)
 }
 
+/// Returns `true` when writing `(method, argument)` on class `0xB1C0` triggers a compute dispatch.
+///
+/// Matches NVIDIA `clb1c0.h` and `Vibeden` `kepler_compute.cpp:344,527,869-874`:
+/// - Only `SEND_SIGNALING_PCAS_B` (`0x00AF`) with `SCHEDULE` (bit 1) set triggers a dispatch.
+/// - `SEND_PCAS_B` (`0x00AE`) and `SEND_SIGNALING_PCAS_B` with `SCHEDULE == 0` (including `0`
+///   and `INVALIDATE`-only `0x1`) do not dispatch.
+#[must_use]
+pub const fn should_dispatch_compute(method: u16, argument: u32) -> bool {
+    method == maxwell_compute_reg::SEND_SIGNALING_PCAS_B
+        && (argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE) != 0
+}
+
 /// Pure Kepler/Maxwell Compute (`0xB1C0`) engine owning its `0x0CF8`-word [`RegisterBank`].
 #[derive(Debug, Clone, Default)]
 pub struct MaxwellComputeEngine {
@@ -501,11 +520,11 @@ impl MaxwellComputeEngine {
 
     /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` without a compute sink.
     ///
-    /// Persists in-range setup register writes and fails closed on compute launches (`LAUNCH`),
-    /// inline I2M uploads (`I2M_LAUNCH_EXEC` / `I2M_LOAD_INLINE_DATA`), and out-of-range methods.
+    /// Persists in-range setup register writes and fails closed on compute launches
+    /// (`SEND_PCAS_B` / scheduled `SEND_SIGNALING_PCAS_B`), inline I2M uploads, and OOB methods.
     pub fn call_method(&mut self, dispatch: EngineMethodDispatch) -> Result<(), GpuExecError> {
         self.write_checked_reg(dispatch)?;
-        if dispatch.method == maxwell_compute_reg::LAUNCH {
+        if should_dispatch_compute(dispatch.method, dispatch.argument) {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell_compute_launch",
             });
@@ -514,9 +533,11 @@ impl MaxwellComputeEngine {
     }
 
     /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0`, decoding the 256-byte
-    /// QMD from `bus` and invoking `sink.dispatch` on `LAUNCH` / `SEND_SIGNALING_PCAS_B`.
+    /// QMD from `bus` and invoking `sink.dispatch` on `SEND_PCAS_B` or scheduled
+    /// `SEND_SIGNALING_PCAS_B`.
     ///
-    /// Returns `Ok(true)` when a compute dispatch was executed, `Ok(false)` for setup writes.
+    /// Returns `Ok(true)` when a compute dispatch was executed, `Ok(false)` for setup or
+    /// `INVALIDATE`-only writes.
     pub fn call_method_with_sink(
         &mut self,
         dispatch: EngineMethodDispatch,
@@ -524,7 +545,7 @@ impl MaxwellComputeEngine {
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
         self.write_checked_reg(dispatch)?;
-        if dispatch.method == maxwell_compute_reg::LAUNCH {
+        if should_dispatch_compute(dispatch.method, dispatch.argument) {
             let qmd_va = self.launch_desc_address()?;
             let mut qmd_bytes = [0_u8; QMD_BYTE_SIZE];
             bus.read_gpu(qmd_va, &mut qmd_bytes)?;
@@ -1004,10 +1025,34 @@ mod tests {
             );
         }
 
+        // SEND_PCAS_B (0x00AE) and SEND_SIGNALING_PCAS_B with SCHEDULE == 0 (0 or INVALIDATE)
+        // must NOT dispatch; standard 0x00AD -> 0x00AE -> 0x00AF(INVALIDATE|SCHEDULE) dispatches once.
+        for (method, arg) in [
+            (maxwell_compute_reg::SEND_PCAS_B, 0x0100_0000_u32),
+            (maxwell_compute_reg::SEND_SIGNALING_PCAS_B, 0),
+            (
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B_INVALIDATE,
+            ),
+        ] {
+            assert!(
+                !engine
+                    .call_method_with_sink(disp(method, arg), &mut bus, &mut sink)
+                    .unwrap()
+            );
+            engine.call_method(disp(method, arg)).unwrap();
+        }
+        assert_eq!(sink.dispatches.len(), 0);
+
+        // INVALIDATE | SCHEDULE (3) dispatches cleanly (exactly 1 dispatch for 0x00AE -> 0x00AF).
         assert!(
             engine
                 .call_method_with_sink(
-                    disp(maxwell_compute_reg::SEND_SIGNALING_PCAS_B, 1),
+                    disp(
+                        maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                        maxwell_compute_reg::SEND_SIGNALING_PCAS_B_INVALIDATE
+                            | maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                    ),
                     &mut bus,
                     &mut sink,
                 )
@@ -1039,45 +1084,6 @@ mod tests {
         assert_eq!(snap.local_memory_window, 0x0100_0000);
         assert_eq!(snap.bindless_cb_slot, 2);
 
-        // FailClosedComputeSink refuses dispatch with maxwell_compute_launch.
-        let mut fail_sink = FailClosedComputeSink;
-        assert_eq!(
-            engine.call_method_with_sink(
-                disp(maxwell_compute_reg::LAUNCH, 1),
-                &mut bus,
-                &mut fail_sink,
-            ),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell_compute_launch",
-            })
-        );
-
-        // v0.6 program_address exceeding 40-bit fails closed.
-        engine
-            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_BASE, 0xFF))
-            .unwrap();
-        engine
-            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_LOW, 0xFFFF_F000))
-            .unwrap();
-        assert!(
-            engine
-                .call_method_with_sink(disp(maxwell_compute_reg::LAUNCH, 1), &mut bus, &mut sink)
-                .is_err()
-        );
-
-        // Pool high register > 0xFF fails closed.
-        engine
-            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_BASE, 0x00))
-            .unwrap();
-        engine
-            .call_method(disp(maxwell_compute_reg::TEX_HEADER_BASE, 0x100))
-            .unwrap();
-        assert!(
-            engine
-                .call_method_with_sink(disp(maxwell_compute_reg::LAUNCH, 1), &mut bus, &mut sink)
-                .is_err()
-        );
-
         // v2.2 QMD resolves absolute program_address directly without CODE_LOC,
         // and TEX_HEADER_BASE == 0xFF (exact 40-bit max) is accepted by read_va_40.
         engine
@@ -1086,7 +1092,14 @@ mod tests {
         bus.write_bytes(qmd_va, &qmd_words_to_bytes(&make_valid_v2_2_qmd()));
         assert!(
             engine
-                .call_method_with_sink(disp(maxwell_compute_reg::LAUNCH, 1), &mut bus, &mut sink)
+                .call_method_with_sink(
+                    disp(
+                        maxwell_compute_reg::LAUNCH,
+                        maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                    ),
+                    &mut bus,
+                    &mut sink,
+                )
                 .unwrap()
         );
         assert_eq!(
@@ -1096,6 +1109,95 @@ mod tests {
         assert_eq!(
             sink.dispatches[1].tex_header_pool.address,
             GpuVAddr::new(0xFF_0050_0000)
+        );
+        assert_eq!(sink.dispatches.len(), 2);
+    }
+
+    #[test]
+    fn kepler_compute_engine_fail_closed_sink_and_va_bounds() {
+        struct NoopSink;
+        impl KeplerComputeSink for NoopSink {
+            fn dispatch(
+                &mut self,
+                _snapshot: &KeplerComputeDispatchSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
+
+        let mut engine = KeplerComputeEngine::new();
+        let qmd_va = 0x0010_0000_u64;
+        let mut bus = MemBus::new(qmd_va, 0x1000);
+        bus.write_bytes(qmd_va, &qmd_words_to_bytes(&make_valid_v0_6_qmd()));
+        engine
+            .call_method(disp(
+                maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
+                u32::try_from(qmd_va >> 8).unwrap(),
+            ))
+            .unwrap();
+
+        let mut fail_sink = FailClosedComputeSink;
+        assert_eq!(
+            engine.call_method_with_sink(
+                disp(
+                    maxwell_compute_reg::LAUNCH,
+                    maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                ),
+                &mut bus,
+                &mut fail_sink,
+            ),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_launch",
+            })
+        );
+        assert_eq!(
+            engine.call_method(disp(
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B,
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+            )),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_launch",
+            })
+        );
+
+        let mut sink = NoopSink;
+        engine
+            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_BASE, 0xFF))
+            .unwrap();
+        engine
+            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_LOW, 0xFFFF_F000))
+            .unwrap();
+        assert!(
+            engine
+                .call_method_with_sink(
+                    disp(
+                        maxwell_compute_reg::LAUNCH,
+                        maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                    ),
+                    &mut bus,
+                    &mut sink,
+                )
+                .is_err()
+        );
+
+        engine
+            .call_method(disp(maxwell_compute_reg::PROGRAM_REGION_BASE, 0x00))
+            .unwrap();
+        engine
+            .call_method(disp(maxwell_compute_reg::TEX_HEADER_BASE, 0x100))
+            .unwrap();
+        assert!(
+            engine
+                .call_method_with_sink(
+                    disp(
+                        maxwell_compute_reg::LAUNCH,
+                        maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE,
+                    ),
+                    &mut bus,
+                    &mut sink,
+                )
+                .is_err()
         );
     }
 }

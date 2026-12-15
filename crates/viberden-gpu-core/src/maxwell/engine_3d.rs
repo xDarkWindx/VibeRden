@@ -28,6 +28,12 @@ pub mod maxwell3d_reg {
     pub const MANDATED_EARLY_Z: u16 = 0x0084;
     /// `SYNC_INFO` (`0x02C8 / 4`).
     pub const SYNC_INFO: u16 = 0x00B2;
+    /// `TESS_MODE` (`0x0320 / 4`: `domain_type` `[1:0]`, `spacing` `[5:4]`, `output_primitives` `[9:8]`).
+    pub const TESS_MODE: u16 = 0x00C8;
+    /// `TESS_LEVEL_OUTER[0..4]` base (`0x0324 / 4`, 4 IEEE-754 `f32` words).
+    pub const TESS_LEVEL_OUTER_BASE: u16 = 0x00C9;
+    /// `TESS_LEVEL_INNER[0..2]` base (`0x0334 / 4`, 2 IEEE-754 `f32` words).
+    pub const TESS_LEVEL_INNER_BASE: u16 = 0x00CD;
     /// `RASTERIZE_ENABLE` (`0x037C / 4`, power-on default `1`).
     pub const RASTERIZE_ENABLE: u16 = 0x00DF;
     /// `RT[0]` base (`0x0800 / 4`), stride `0x10` words (`8` render targets).
@@ -60,6 +66,8 @@ pub mod maxwell3d_reg {
     pub const POLYGON_OFFSET_LINE_ENABLE: u16 = 0x0371;
     /// `POLYGON_OFFSET_FILL_ENABLE` (`0x0DC8 / 4`).
     pub const POLYGON_OFFSET_FILL_ENABLE: u16 = 0x0372;
+    /// `PATCH_VERTICES` (`0x0DCC / 4`: number of control points per tessellation patch).
+    pub const PATCH_VERTICES: u16 = 0x0373;
     /// `FRAGMENT_BARRIER` (`0x0DE0 / 4`).
     pub const FRAGMENT_BARRIER: u16 = 0x0378;
     /// `SCISSOR_TEST[0]` base (`0x0E00 / 4`), stride `4` words.
@@ -222,6 +230,14 @@ pub mod maxwell3d_reg {
     pub const VERTEX_STREAM_LIMITS_BASE: u16 = 0x07C0;
     /// `PIPELINES[0]` base (`0x2000 / 4`), stride `0x10` words (`6` shader stages).
     pub const PIPELINES_BASE: u16 = 0x0800;
+    /// Stride between consecutive `PIPELINES[i]` blocks in 32-bit words (`0x40 / 4`).
+    pub const PIPELINES_STRIDE: u16 = 0x0010;
+    /// `PIPELINES[2]` (`TessellationInit` / TCS, `0x2080 / 4`).
+    pub const PIPELINE_TCS_BASE: u16 = 0x0820;
+    /// `PIPELINES[3]` (`Tessellation` / TES, `0x20C0 / 4`).
+    pub const PIPELINE_TES_BASE: u16 = 0x0830;
+    /// `PIPELINES[4]` (`Geometry` / GS, `0x2100 / 4`).
+    pub const PIPELINE_GS_BASE: u16 = 0x0840;
     /// `FALCON_FIRMWARE_CALL4` (`0x2310 / 4`).
     pub const FALCON_FIRMWARE_CALL4: u16 = 0x08C4;
     /// `CONST_BUFFER_SIZE` (`0x2380 / 4`).
@@ -540,6 +556,259 @@ pub struct Maxwell3dWindowOrigin {
     pub mode: Maxwell3dWindowOriginMode,
     /// Whether Y is flipped (`bit 4`).
     pub flip_y: bool,
+}
+
+/// Size in bytes of a `DrawArraysIndirectCommand` (`4 * u32`).
+pub const DRAW_ARRAYS_INDIRECT_COMMAND_BYTES: usize = 16;
+
+/// Size in bytes of a `DrawElementsIndirectCommand` (`5 * u32`).
+pub const DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES: usize = 20;
+
+/// Maxwell 3D (`0xB197`) graphics pipeline shader stage slot (`PIPELINES[0..6]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dShaderSlot {
+    /// Slot 0 (`0x0800`): `VertexA`.
+    VertexA,
+    /// Slot 1 (`0x0810`): `VertexB` (always enabled on Maxwell hardware).
+    VertexB,
+    /// Slot 2 (`0x0820`): `TessellationInit` (Tessellation Control Shader / TCS).
+    TessControl,
+    /// Slot 3 (`0x0830`): `Tessellation` (Tessellation Evaluation Shader / TES).
+    TessEval,
+    /// Slot 4 (`0x0840`): `Geometry` (Geometry Shader / GS).
+    Geometry,
+    /// Slot 5 (`0x0850`): `Pixel` (Fragment Shader / FS).
+    Fragment,
+}
+
+impl Maxwell3dShaderSlot {
+    /// Returns the 0..6 slot index matching `PIPELINES[index]`.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::VertexA => 0,
+            Self::VertexB => 1,
+            Self::TessControl => 2,
+            Self::TessEval => 3,
+            Self::Geometry => 4,
+            Self::Fragment => 5,
+        }
+    }
+
+    /// Returns the register word base (`PIPELINES_BASE + slot * PIPELINES_STRIDE`).
+    #[must_use]
+    pub const fn base_reg(self) -> u16 {
+        match self {
+            Self::VertexA => maxwell3d_reg::PIPELINES_BASE,
+            Self::VertexB => maxwell3d_reg::PIPELINES_BASE + maxwell3d_reg::PIPELINES_STRIDE,
+            Self::TessControl => maxwell3d_reg::PIPELINE_TCS_BASE,
+            Self::TessEval => maxwell3d_reg::PIPELINE_TES_BASE,
+            Self::Geometry => maxwell3d_reg::PIPELINE_GS_BASE,
+            Self::Fragment => maxwell3d_reg::PIPELINES_BASE + 5 * maxwell3d_reg::PIPELINES_STRIDE,
+        }
+    }
+}
+
+/// Decoded Maxwell 3D `PIPELINES[slot]` shader program state (`clb197.h` / `maxwell_3d.h:2535`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dPipelineStage {
+    /// Target shader slot (`0..6`).
+    pub slot: Maxwell3dShaderSlot,
+    /// Whether the stage is enabled (`enable` bit 0, or unconditionally `true` for `VertexB`).
+    pub enabled: bool,
+    /// Hardware `ShaderType` nibble (`bits [7:4]`).
+    pub program_type: u8,
+    /// Byte offset relative to `PROGRAM_REGION` (`+1`).
+    pub offset: u32,
+    /// General-purpose register count (`+3`).
+    pub register_count: u32,
+    /// Constant buffer bind group index (`+4`).
+    pub binding_group: u32,
+}
+
+/// Maxwell 3D tessellation domain (`TESS_MODE` bits `[1:0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dTessDomain {
+    /// `Isolines` (`0`).
+    Isolines,
+    /// `Triangles` (`1`).
+    Triangles,
+    /// `Quads` (`2`).
+    Quads,
+}
+
+/// Maxwell 3D tessellation partition spacing (`TESS_MODE` bits `[5:4]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dTessSpacing {
+    /// `Integer` / equal spacing (`0`).
+    Integer,
+    /// `FractionalOdd` (`1`).
+    FractionalOdd,
+    /// `FractionalEven` (`2`).
+    FractionalEven,
+}
+
+/// Maxwell 3D tessellation output primitive topology (`TESS_MODE` bits `[9:8]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dTessOutputPrimitives {
+    /// `Points` (`0`).
+    Points,
+    /// `Lines` (`1`).
+    Lines,
+    /// `TrianglesCw` (`2`).
+    TrianglesCw,
+    /// `TrianglesCcw` (`3`).
+    TrianglesCcw,
+}
+
+/// Decoded Maxwell 3D tessellation mode, default levels, and patch vertex count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dTessellationState {
+    /// Tessellation domain (`TESS_MODE[1:0]`).
+    pub domain: Maxwell3dTessDomain,
+    /// Tessellation spacing (`TESS_MODE[5:4]`).
+    pub spacing: Maxwell3dTessSpacing,
+    /// Tessellation output primitives (`TESS_MODE[9:8]`).
+    pub output_primitives: Maxwell3dTessOutputPrimitives,
+    /// IEEE-754 `f32` bit patterns of `TESS_LEVEL_OUTER[0..4]`.
+    pub level_outer_bits: [u32; 4],
+    /// IEEE-754 `f32` bit patterns of `TESS_LEVEL_INNER[0..2]`.
+    pub level_inner_bits: [u32; 2],
+    /// Patch control point count (`PATCH_VERTICES`, `0x0373`).
+    pub patch_vertices: u32,
+}
+
+/// Decoded 16-byte `DrawArraysIndirectCommand` (`count`, `instance_count`, `first`, `base_instance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawArraysIndirectCommand {
+    /// Number of vertices to draw.
+    pub count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// Starting vertex index.
+    pub first: u32,
+    /// Base instance index.
+    pub base_instance: u32,
+}
+
+impl DrawArraysIndirectCommand {
+    /// Decodes a 16-byte little-endian `DrawArraysIndirectCommand`, failing closed on wrong length.
+    pub fn decode_le_bytes(bytes: &[u8]) -> Result<Self, MaxwellFrontError> {
+        let [
+            c0,
+            c1,
+            c2,
+            c3,
+            i0,
+            i1,
+            i2,
+            i3,
+            f0,
+            f1,
+            f2,
+            f3,
+            b0,
+            b1,
+            b2,
+            b3,
+        ] = *bytes
+        else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "DrawArraysIndirectCommand requires exactly 16 bytes",
+            ));
+        };
+        Ok(Self {
+            count: u32::from_le_bytes([c0, c1, c2, c3]),
+            instance_count: u32::from_le_bytes([i0, i1, i2, i3]),
+            first: u32::from_le_bytes([f0, f1, f2, f3]),
+            base_instance: u32::from_le_bytes([b0, b1, b2, b3]),
+        })
+    }
+}
+
+/// Decoded 20-byte `DrawElementsIndirectCommand`
+/// (`count`, `instance_count`, `first_index`, `base_vertex`, `base_instance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawElementsIndirectCommand {
+    /// Number of indices to draw.
+    pub count: u32,
+    /// Number of instances to draw.
+    pub instance_count: u32,
+    /// Starting index offset.
+    pub first_index: u32,
+    /// Signed base vertex offset added to each fetched index.
+    pub base_vertex: i32,
+    /// Base instance index.
+    pub base_instance: u32,
+}
+
+impl DrawElementsIndirectCommand {
+    /// Decodes a 20-byte little-endian `DrawElementsIndirectCommand`, failing closed on wrong length.
+    pub fn decode_le_bytes(bytes: &[u8]) -> Result<Self, MaxwellFrontError> {
+        let [
+            c0,
+            c1,
+            c2,
+            c3,
+            i0,
+            i1,
+            i2,
+            i3,
+            f0,
+            f1,
+            f2,
+            f3,
+            v0,
+            v1,
+            v2,
+            v3,
+            b0,
+            b1,
+            b2,
+            b3,
+        ] = *bytes
+        else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "DrawElementsIndirectCommand requires exactly 20 bytes",
+            ));
+        };
+        Ok(Self {
+            count: u32::from_le_bytes([c0, c1, c2, c3]),
+            instance_count: u32::from_le_bytes([i0, i1, i2, i3]),
+            first_index: u32::from_le_bytes([f0, f1, f2, f3]),
+            base_vertex: i32::from_le_bytes([v0, v1, v2, v3]),
+            base_instance: u32::from_le_bytes([b0, b1, b2, b3]),
+        })
+    }
+}
+
+/// Validates a strided indirect draw buffer GPU VA range (`draw_count` commands of `min_cmd_bytes`).
+pub fn validate_indirect_draw_range(
+    base_va: GpuVAddr,
+    draw_count: u32,
+    stride: u32,
+    min_cmd_bytes: u32,
+) -> Result<GpuVAddrRange, MaxwellFrontError> {
+    if draw_count == 0 || min_cmd_bytes == 0 || stride < min_cmd_bytes {
+        return Err(MaxwellFrontError::InvalidEngineConfig(
+            "invalid indirect draw count or stride",
+        ));
+    }
+    let span_before_last = u64::from(draw_count.wrapping_sub(1))
+        .checked_mul(u64::from(stride))
+        .ok_or(MaxwellFrontError::InvalidEngineConfig(
+            "indirect draw buffer span overflow",
+        ))?;
+    let total_bytes = span_before_last
+        .checked_add(u64::from(min_cmd_bytes))
+        .ok_or(MaxwellFrontError::InvalidEngineConfig(
+            "indirect draw buffer total byte length overflow",
+        ))?;
+    make_gpu_range(
+        "maxwell3d_draw_indirect",
+        base_va,
+        ByteLen::new(total_bytes),
+    )
 }
 
 /// Decoded Maxwell 3D `SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL` (`0x03FD` / `0x03FE`).
@@ -1915,6 +2184,104 @@ impl Maxwell3dEngine {
         }
     }
 
+    /// Decodes a single Maxwell 3D `PIPELINES[slot]` shader stage descriptor.
+    #[must_use]
+    pub fn pipeline_stage(&self, slot: Maxwell3dShaderSlot) -> Maxwell3dPipelineStage {
+        let base = slot.base_reg();
+        let ctrl = self.regs.read(base);
+        let [lo_byte, _, _, _] = ctrl.wrapping_shr(4).to_le_bytes();
+        Maxwell3dPipelineStage {
+            slot,
+            enabled: (ctrl & 1) != 0 || slot == Maxwell3dShaderSlot::VertexB,
+            program_type: lo_byte & 0xF,
+            offset: self.regs.read(base.wrapping_add(1)),
+            register_count: self.regs.read(base.wrapping_add(3)),
+            binding_group: self.regs.read(base.wrapping_add(4)),
+        }
+    }
+
+    /// Decodes the Tessellation Control Shader (`TCS`, slot 2, `0x0820`) pipeline stage.
+    #[must_use]
+    pub fn tcs_stage(&self) -> Maxwell3dPipelineStage {
+        self.pipeline_stage(Maxwell3dShaderSlot::TessControl)
+    }
+
+    /// Decodes the Tessellation Evaluation Shader (`TES`, slot 3, `0x0830`) pipeline stage.
+    #[must_use]
+    pub fn tes_stage(&self) -> Maxwell3dPipelineStage {
+        self.pipeline_stage(Maxwell3dShaderSlot::TessEval)
+    }
+
+    /// Decodes the Geometry Shader (`GS`, slot 4, `0x0840`) pipeline stage.
+    #[must_use]
+    pub fn gs_stage(&self) -> Maxwell3dPipelineStage {
+        self.pipeline_stage(Maxwell3dShaderSlot::Geometry)
+    }
+
+    /// Returns `true` if any optional geometry or tessellation stage (`TCS`, `TES`, or `GS`) is enabled.
+    #[must_use]
+    pub fn has_optional_geometry_or_tess_stages(&self) -> bool {
+        self.tcs_stage().enabled || self.tes_stage().enabled || self.gs_stage().enabled
+    }
+
+    /// Decodes Maxwell 3D tessellation mode (`0x00C8`), outer/inner levels (`0x00C9..=0x00CE`),
+    /// and `PATCH_VERTICES` (`0x0373`), failing closed on reserved domain/spacing encodings.
+    pub fn decode_tessellation_state(
+        &self,
+    ) -> Result<Maxwell3dTessellationState, MaxwellFrontError> {
+        let mode = self.regs.read(maxwell3d_reg::TESS_MODE);
+        let domain = match mode & 0x3 {
+            0 => Maxwell3dTessDomain::Isolines,
+            1 => Maxwell3dTessDomain::Triangles,
+            2 => Maxwell3dTessDomain::Quads,
+            raw => {
+                return Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "tess_domain",
+                        raw,
+                    },
+                ));
+            }
+        };
+        let spacing = match mode.wrapping_shr(4) & 0x3 {
+            0 => Maxwell3dTessSpacing::Integer,
+            1 => Maxwell3dTessSpacing::FractionalOdd,
+            2 => Maxwell3dTessSpacing::FractionalEven,
+            raw => {
+                return Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "tess_spacing",
+                        raw,
+                    },
+                ));
+            }
+        };
+        let output_primitives = match mode.wrapping_shr(8) & 0x3 {
+            0 => Maxwell3dTessOutputPrimitives::Points,
+            1 => Maxwell3dTessOutputPrimitives::Lines,
+            2 => Maxwell3dTessOutputPrimitives::TrianglesCw,
+            _ => Maxwell3dTessOutputPrimitives::TrianglesCcw,
+        };
+        let outer_base = maxwell3d_reg::TESS_LEVEL_OUTER_BASE;
+        let inner_base = maxwell3d_reg::TESS_LEVEL_INNER_BASE;
+        Ok(Maxwell3dTessellationState {
+            domain,
+            spacing,
+            output_primitives,
+            level_outer_bits: [
+                self.regs.read(outer_base),
+                self.regs.read(outer_base.wrapping_add(1)),
+                self.regs.read(outer_base.wrapping_add(2)),
+                self.regs.read(outer_base.wrapping_add(3)),
+            ],
+            level_inner_bits: [
+                self.regs.read(inner_base),
+                self.regs.read(inner_base.wrapping_add(1)),
+            ],
+            patch_vertices: self.regs.read(maxwell3d_reg::PATCH_VERTICES),
+        })
+    }
+
     fn decode_shader_offsets(&self) -> [Option<u32>; NUM_SHADER_STAGES] {
         let mut shader_offsets = [None; NUM_SHADER_STAGES];
         for (stage, slot) in shader_offsets.iter_mut().enumerate() {
@@ -2311,9 +2678,11 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
     use super::{
-        Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dStencilFaceState,
-        Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin,
-        Maxwell3dWindowOriginMode, low_u16, maxwell3d_reg,
+        DrawArraysIndirectCommand, DrawElementsIndirectCommand, Maxwell3dEngine, Maxwell3dOp,
+        Maxwell3dOpKind, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dSurfaceClip,
+        Maxwell3dSurfaceLayout, Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives,
+        Maxwell3dTessSpacing, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, low_u16,
+        maxwell3d_reg, validate_indirect_draw_range,
     };
     use crate::{
         maxwell::{
@@ -4903,6 +5272,225 @@ mod tests {
             assert_eq!(decoded.geometry_clip, u8::try_from(gc).unwrap());
             assert_eq!(decoded.depth_clamp_enable(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tcs_tes_gs_pipeline_stages_tessellation_and_draw_indirect_decoding()
+    -> Result<(), MaxwellFrontError> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        assert!(!eng.has_optional_geometry_or_tess_stages());
+        assert_eq!(Maxwell3dShaderSlot::VertexA.index(), 0);
+        assert_eq!(Maxwell3dShaderSlot::VertexB.index(), 1);
+        assert_eq!(Maxwell3dShaderSlot::TessControl.index(), 2);
+        assert_eq!(Maxwell3dShaderSlot::TessEval.index(), 3);
+        assert_eq!(Maxwell3dShaderSlot::Geometry.index(), 4);
+        assert_eq!(Maxwell3dShaderSlot::Fragment.index(), 5);
+        assert_eq!(
+            Maxwell3dShaderSlot::VertexA.base_reg(),
+            maxwell3d_reg::PIPELINES_BASE
+        );
+        assert_eq!(
+            Maxwell3dShaderSlot::VertexB.base_reg(),
+            maxwell3d_reg::PIPELINES_BASE + 0x10
+        );
+        assert_eq!(
+            Maxwell3dShaderSlot::Fragment.base_reg(),
+            maxwell3d_reg::PIPELINES_BASE + 0x50
+        );
+        assert!(eng.pipeline_stage(Maxwell3dShaderSlot::VertexB).enabled);
+
+        // Enabling any single optional stage (TCS, TES, or GS) makes has_optional_geometry_or_tess_stages true.
+        for base in [
+            maxwell3d_reg::PIPELINE_TCS_BASE,
+            maxwell3d_reg::PIPELINE_TES_BASE,
+            maxwell3d_reg::PIPELINE_GS_BASE,
+        ] {
+            write_reg(&mut eng, base, 1, &mut ops)?;
+            assert!(eng.has_optional_geometry_or_tess_stages());
+            write_reg(&mut eng, base, 0, &mut ops)?;
+            assert!(!eng.has_optional_geometry_or_tess_stages());
+        }
+
+        // Configure TCS (slot 2), TES (slot 3), GS (slot 4) with distinct offsets, reg counts, bind groups.
+        for (base, prog_ty, off, regs, bg) in [
+            (
+                maxwell3d_reg::PIPELINE_TCS_BASE,
+                2_u32,
+                0x1200_u32,
+                24_u32,
+                1_u32,
+            ),
+            (maxwell3d_reg::PIPELINE_TES_BASE, 3, 0x2400, 32, 2),
+            (maxwell3d_reg::PIPELINE_GS_BASE, 4, 0x3600, 40, 3),
+        ] {
+            write_reg(&mut eng, base, (prog_ty << 4) | 1, &mut ops)?;
+            write_reg(&mut eng, base + 1, off, &mut ops)?;
+            write_reg(&mut eng, base + 3, regs, &mut ops)?;
+            write_reg(&mut eng, base + 4, bg, &mut ops)?;
+        }
+        assert!(eng.has_optional_geometry_or_tess_stages());
+        let tcs = eng.tcs_stage();
+        assert!(tcs.enabled);
+        assert_eq!(tcs.program_type, 2);
+        assert_eq!(tcs.offset, 0x1200);
+        assert_eq!(tcs.register_count, 24);
+        assert_eq!(tcs.binding_group, 1);
+
+        let tes = eng.tes_stage();
+        assert!(tes.enabled);
+        assert_eq!(tes.program_type, 3);
+        assert_eq!(tes.offset, 0x2400);
+        assert_eq!(tes.register_count, 32);
+        assert_eq!(tes.binding_group, 2);
+
+        let gs = eng.gs_stage();
+        assert!(gs.enabled);
+        assert_eq!(gs.program_type, 4);
+        assert_eq!(gs.offset, 0x3600);
+        assert_eq!(gs.register_count, 40);
+        assert_eq!(gs.binding_group, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn tessellation_mode_levels_and_patch_vertices_decoding() -> Result<(), MaxwellFrontError> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // Tessellation mode (Quads=2, FractionalEven=2, TrianglesCcw=3) + levels + patch vertices.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::TESS_MODE,
+            2 | (2 << 4) | (3 << 8),
+            &mut ops,
+        )?;
+        for (i, val) in [1.0_f32, 2.0, 3.0, 4.0].iter().enumerate() {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::TESS_LEVEL_OUTER_BASE + u16::try_from(i).unwrap(),
+                val.to_bits(),
+                &mut ops,
+            )?;
+        }
+        for (i, val) in [5.0_f32, 6.0].iter().enumerate() {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::TESS_LEVEL_INNER_BASE + u16::try_from(i).unwrap(),
+                val.to_bits(),
+                &mut ops,
+            )?;
+        }
+        write_reg(&mut eng, maxwell3d_reg::PATCH_VERTICES, 4, &mut ops)?;
+        let tess = eng.decode_tessellation_state()?;
+        assert_eq!(tess.domain, Maxwell3dTessDomain::Quads);
+        assert_eq!(tess.spacing, Maxwell3dTessSpacing::FractionalEven);
+        assert_eq!(
+            tess.output_primitives,
+            Maxwell3dTessOutputPrimitives::TrianglesCcw
+        );
+        assert_eq!(
+            tess.level_outer_bits,
+            [
+                1.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                3.0_f32.to_bits(),
+                4.0_f32.to_bits(),
+            ]
+        );
+        assert_eq!(
+            tess.level_inner_bits,
+            [5.0_f32.to_bits(), 6.0_f32.to_bits()]
+        );
+        assert_eq!(tess.patch_vertices, 4);
+
+        // Cover remaining enum arms + reserved domain/spacing fail-closed.
+        write_reg(&mut eng, maxwell3d_reg::TESS_MODE, 0, &mut ops)?;
+        let t0 = eng.decode_tessellation_state()?;
+        assert_eq!(t0.domain, Maxwell3dTessDomain::Isolines);
+        assert_eq!(t0.spacing, Maxwell3dTessSpacing::Integer);
+        assert_eq!(t0.output_primitives, Maxwell3dTessOutputPrimitives::Points);
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::TESS_MODE,
+            1 | (1 << 4) | (1 << 8),
+            &mut ops,
+        )?;
+        let t1 = eng.decode_tessellation_state()?;
+        assert_eq!(t1.domain, Maxwell3dTessDomain::Triangles);
+        assert_eq!(t1.spacing, Maxwell3dTessSpacing::FractionalOdd);
+        assert_eq!(t1.output_primitives, Maxwell3dTessOutputPrimitives::Lines);
+        write_reg(&mut eng, maxwell3d_reg::TESS_MODE, 2 << 8, &mut ops)?;
+        assert_eq!(
+            eng.decode_tessellation_state()?.output_primitives,
+            Maxwell3dTessOutputPrimitives::TrianglesCw
+        );
+        write_reg(&mut eng, maxwell3d_reg::TESS_MODE, 3, &mut ops)?;
+        assert!(matches!(
+            eng.decode_tessellation_state(),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "tess_domain",
+                    raw: 3,
+                }
+            ))
+        ));
+        write_reg(&mut eng, maxwell3d_reg::TESS_MODE, 3 << 4, &mut ops)?;
+        assert!(matches!(
+            eng.decode_tessellation_state(),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "tess_spacing",
+                    raw: 3,
+                }
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn draw_indirect_command_and_range_decoding() -> Result<(), MaxwellFrontError> {
+        let mut arr_bytes = Vec::new();
+        for w in [36_u32, 2, 4, 7] {
+            arr_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let arr_cmd = DrawArraysIndirectCommand::decode_le_bytes(&arr_bytes)?;
+        assert_eq!(
+            arr_cmd,
+            DrawArraysIndirectCommand {
+                count: 36,
+                instance_count: 2,
+                first: 4,
+                base_instance: 7,
+            }
+        );
+        assert!(DrawArraysIndirectCommand::decode_le_bytes(&arr_bytes[..12]).is_err());
+
+        let mut idx_bytes = Vec::new();
+        for w in [48_u32, 3, 6, (-5_i32).cast_unsigned(), 9] {
+            idx_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let idx_cmd = DrawElementsIndirectCommand::decode_le_bytes(&idx_bytes)?;
+        assert_eq!(
+            idx_cmd,
+            DrawElementsIndirectCommand {
+                count: 48,
+                instance_count: 3,
+                first_index: 6,
+                base_vertex: -5,
+                base_instance: 9,
+            }
+        );
+        assert!(DrawElementsIndirectCommand::decode_le_bytes(&idx_bytes[..16]).is_err());
+
+        // validate_indirect_draw_range checked range & fail-closed rejections.
+        let r = validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 3, 24, 16)?;
+        assert_eq!(r.gpu_va(), GpuVAddr::new(0x10_0000));
+        assert_eq!(r.len(), ByteLen::new(2 * 24 + 16));
+        assert!(validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 0, 16, 16).is_err());
+        assert!(validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 1, 12, 16).is_err());
+        assert!(validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 1, 16, 0).is_err());
+        assert!(validate_indirect_draw_range(GpuVAddr::new(0x00FF_FFFF_FFF0), 2, 16, 16).is_err());
         Ok(())
     }
 

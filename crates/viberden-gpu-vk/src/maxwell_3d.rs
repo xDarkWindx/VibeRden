@@ -4099,7 +4099,7 @@ fn record_storage_images_readback(
     }
 }
 
-fn validate_shared_ssbo_group_bounds(
+pub(crate) fn validate_shared_ssbo_group_bounds(
     group_len: u64,
     members: &[(ShaderStage, u32, u64, u64)],
     min_ssbo_offset_align: u64,

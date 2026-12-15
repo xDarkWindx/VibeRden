@@ -5,7 +5,7 @@
 //! cached `VkPipeline`s, and writes back modified SSBO byte spans and writable 2D storage images
 //! to guest GPU memory with fail-closed validation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -22,16 +22,19 @@ use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
 use viberden_policy::PolicySet;
 use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageFormat};
 use viberden_shader::{
-    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
-    MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget, Texture2dBinding,
-    TranslateConfig, cbuf_descriptor_binding, hash_spirv_words, translate_maxwell_parts,
+    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
+    MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget,
+    Texture2dBinding, TranslateConfig, cbuf_descriptor_binding, hash_spirv_words,
+    translate_maxwell_parts,
 };
 use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 
 use crate::VkBackendError as E;
 use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
-use crate::maxwell_3d::{Maxwell3dDeviceLimits, validate_spirv_subgroup_caps};
+use crate::maxwell_3d::{
+    Maxwell3dDeviceLimits, validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps,
+};
 use crate::maxwell_3d_sink::{
     SsboWritebackEntry, StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
     fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span,
@@ -819,11 +822,150 @@ impl CachedComputePipeline {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct ComputeSharedSsboGroup {
+    readback_binding: u32,
+    writable: bool,
+    bytes: Vec<u8>,
+    members: Vec<(ShaderStage, u32, u64, u64)>,
+}
+
+#[derive(Debug, PartialEq)]
+struct FetchedComputeSsbos {
+    ssbos: Vec<(u32, Vec<u8>, bool)>,
+    shared_groups: Vec<ComputeSharedSsboGroup>,
+    writebacks: Vec<SsboWritebackEntry>,
+    ranges: Vec<(GpuVAddrRange, bool)>,
+}
+
+fn validate_coalesced_compute_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
+    if span_len > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_ssbo_overlapping_writable_alias",
+        });
+    }
+    usize::try_from(span_len)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
+}
+
+/// Coalesces intra-class VA-overlapping compute SSBO intervals (where at least one member is
+/// writable) into shared-backing groups backed by a single `vk::Buffer` (`#312 [D5]`). Distinct
+/// GPU VAs aliasing the same physical page are NOT merged and remain rejected fail-closed by
+/// `reject_overlapping_writable_ssbos`.
+fn coalesce_overlapping_compute_ssbos(
+    acc: StageSsboAcc,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<FetchedComputeSsbos, GpuExecError> {
+    let mut order: Vec<usize> = (0..acc.slices.len()).collect();
+    order.sort_by_key(|&i| acc.ranges.get(i).map_or(0, |(r, _)| r.gpu_va().get()));
+    let mut clusters: Vec<(u64, u64, bool, Vec<usize>)> = Vec::new();
+    for idx in order {
+        let Some(&(range, writable)) = acc.ranges.get(idx) else {
+            continue;
+        };
+        let start = range.gpu_va().get();
+        let end = start.saturating_add(range.len().get());
+        if let Some(last) = clusters.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+            last.2 |= writable;
+            last.3.push(idx);
+        } else {
+            clusters.push((start, end, writable, vec![idx]));
+        }
+    }
+    let mut wb_by_binding: BTreeMap<u32, SsboWritebackEntry> = acc
+        .writebacks
+        .into_iter()
+        .map(|wb| (wb.binding, wb))
+        .collect();
+    let mut slices_opt: Vec<Option<(ShaderStage, u32, Vec<u8>)>> =
+        acc.slices.into_iter().map(Some).collect();
+    let mut out_ssbos = Vec::new();
+    let mut shared_groups = Vec::new();
+    let mut out_writebacks = Vec::new();
+    let mut out_ranges = Vec::new();
+
+    for (start, end, any_writable, members_idx) in clusters {
+        if members_idx.len() >= 2 && any_writable {
+            let span_len = end.saturating_sub(start);
+            let span_usize = validate_coalesced_compute_ssbo_span(span_len)?;
+            let mut group_bytes = vec![0u8; span_usize];
+            bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
+            let mut group_members = Vec::with_capacity(members_idx.len());
+            let mut readback_binding = None;
+            let mut min_logical_va: Option<u64> = None;
+            for idx in members_idx {
+                let Some(&(range, writable)) = acc.ranges.get(idx) else {
+                    continue;
+                };
+                if let Some((stage, binding, _)) = slices_opt.get_mut(idx).and_then(Option::take) {
+                    let offset = range.gpu_va().get().saturating_sub(start);
+                    group_members.push((stage, binding, offset, range.len().get()));
+                    if writable && readback_binding.is_none() {
+                        readback_binding = Some(binding);
+                    }
+                    if let Some(wb) = wb_by_binding.remove(&binding) {
+                        let va = wb.guest_va.get();
+                        min_logical_va = Some(min_logical_va.map_or(va, |m| m.min(va)));
+                    }
+                }
+            }
+            let rb_binding = readback_binding
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let wb_va = min_logical_va.unwrap_or(start).max(start);
+            let wb_sub_offset = usize::try_from(wb_va.saturating_sub(start))
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let upload_logical = group_bytes
+                .get(wb_sub_offset..)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
+                .to_vec();
+            let group_range = GpuVAddrRange::new(GpuVAddr::new(start), ByteLen::new(span_len))
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            out_ranges.push((group_range, true));
+            out_writebacks.push(SsboWritebackEntry {
+                binding: rb_binding,
+                guest_va: GpuVAddr::new(wb_va),
+                sub_offset: wb_sub_offset,
+                upload_logical,
+            });
+            shared_groups.push(ComputeSharedSsboGroup {
+                readback_binding: rb_binding,
+                writable: true,
+                bytes: group_bytes,
+                members: group_members,
+            });
+        } else {
+            for idx in members_idx {
+                if let Some(&(range, writable)) = acc.ranges.get(idx) {
+                    out_ranges.push((range, writable));
+                    if let Some((_, binding, bytes)) =
+                        slices_opt.get_mut(idx).and_then(Option::take)
+                    {
+                        if writable && let Some(wb) = wb_by_binding.remove(&binding) {
+                            out_writebacks.push(wb);
+                        }
+                        out_ssbos.push((binding, bytes, writable));
+                    }
+                }
+            }
+        }
+    }
+    Ok(FetchedComputeSsbos {
+        ssbos: out_ssbos,
+        shared_groups,
+        writebacks: out_writebacks,
+        ranges: out_ranges,
+    })
+}
+
 struct WorkerDispatchReq {
     spirv: Vec<u32>,
     grid: [u32; 3],
     ubos: Vec<(u32, Vec<u8>)>,
     ssbos: Vec<(u32, Vec<u8>, bool)>,
+    shared_ssbos: Vec<ComputeSharedSsboGroup>,
     storage_images: Vec<ComputeStorageImageReq>,
     sampled_textures: Vec<ComputeSampledTextureReq>,
 }
@@ -848,6 +990,7 @@ struct ComputeWorkerHandle {
 
 struct ComputeWorker {
     ctx: VkHeadlessContext,
+    min_ssbo_offset_align: u64,
     timeline_value: u64,
     pipelines: HashMap<ComputePipelineKey, CachedComputePipeline>,
     pipelines_cached: Arc<AtomicU64>,
@@ -1124,6 +1267,7 @@ struct TransientDispatchState {
     pool: vk::DescriptorPool,
     ubo_bufs: Vec<(u32, VkBufferEntry)>,
     ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)>,
+    ssbo_descs: Vec<(u32, vk::Buffer, u64, u64)>,
     storage_imgs: Vec<TransientImage>,
     sampled_imgs: Vec<TransientImage>,
 }
@@ -1397,19 +1541,33 @@ impl ComputeWorker {
         for (b, _, _) in &req.ssbos {
             bindings.push((*b, vk::DescriptorType::STORAGE_BUFFER));
         }
+        for group in &req.shared_ssbos {
+            for &(_, b, _, _) in &group.members {
+                bindings.push((b, vk::DescriptorType::STORAGE_BUFFER));
+            }
+        }
         for img in &req.storage_images {
             bindings.push((img.binding, vk::DescriptorType::STORAGE_IMAGE));
         }
         for tex in &req.sampled_textures {
             bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
         }
+        bindings.sort_by_key(|&(b, _)| b);
         let (set_layout, pipeline_layout, pipeline) =
             self.get_or_create_pipeline(&req.spirv, &bindings)?;
 
         let mut state = TransientDispatchState {
             pool: vk::DescriptorPool::null(),
             ubo_bufs: Vec::with_capacity(req.ubos.len()),
-            ssbo_bufs: Vec::with_capacity(req.ssbos.len()),
+            ssbo_bufs: Vec::with_capacity(req.ssbos.len().saturating_add(req.shared_ssbos.len())),
+            ssbo_descs: Vec::with_capacity(
+                req.ssbos.len().saturating_add(
+                    req.shared_ssbos
+                        .iter()
+                        .map(|g| g.members.len())
+                        .sum::<usize>(),
+                ),
+            ),
             storage_imgs: Vec::with_capacity(req.storage_images.len()),
             sampled_imgs: Vec::with_capacity(req.sampled_textures.len()),
         };
@@ -1488,10 +1646,45 @@ impl ComputeWorker {
                 HOST_VISIBLE_COHERENT,
                 true,
             )?;
+            let vk_buf = buf.buffer;
             let idx = state.ssbo_bufs.len();
             state.ssbo_bufs.push((*binding, buf, data.len(), *writable));
             if let Some((_, entry, _, _)) = state.ssbo_bufs.get(idx) {
                 entry.write_host(&self.ctx, data)?;
+            }
+            state.ssbo_descs.push((*binding, vk_buf, 0, vk::WHOLE_SIZE));
+        }
+        for group in &req.shared_ssbos {
+            let group_len = u64::try_from(group.bytes.len())
+                .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+            validate_shared_ssbo_group_bounds(
+                group_len,
+                &group.members,
+                self.min_ssbo_offset_align,
+            )?;
+            let buf = VkBufferEntry::create(
+                &self.ctx,
+                group_len,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                HOST_VISIBLE_COHERENT,
+                true,
+            )?;
+            let vk_buf = buf.buffer;
+            let idx = state.ssbo_bufs.len();
+            state.ssbo_bufs.push((
+                group.readback_binding,
+                buf,
+                group.bytes.len(),
+                group.writable,
+            ));
+            if let Some((_, entry, _, _)) = state.ssbo_bufs.get(idx) {
+                entry.write_host(&self.ctx, &group.bytes)?;
+            }
+            for &(_, binding, offset, range) in &group.members {
+                if state.ssbo_descs.iter().any(|&(b, _, _, _)| b == binding) {
+                    return Err(E::RecorderStateViolation("duplicate_shared_ssbo_member"));
+                }
+                state.ssbo_descs.push((binding, vk_buf, offset, range));
             }
         }
         let id_swiz = [
@@ -1545,7 +1738,7 @@ impl ComputeWorker {
         let mut pool_sizes = Vec::new();
         for (ty, count) in [
             (vk::DescriptorType::UNIFORM_BUFFER, state.ubo_bufs.len()),
-            (vk::DescriptorType::STORAGE_BUFFER, state.ssbo_bufs.len()),
+            (vk::DescriptorType::STORAGE_BUFFER, state.ssbo_descs.len()),
             (vk::DescriptorType::STORAGE_IMAGE, state.storage_imgs.len()),
             (
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -1584,7 +1777,7 @@ impl ComputeWorker {
         })?;
 
         let mut buf_infos =
-            Vec::with_capacity(state.ubo_bufs.len().saturating_add(state.ssbo_bufs.len()));
+            Vec::with_capacity(state.ubo_bufs.len().saturating_add(state.ssbo_descs.len()));
         for (_, b) in &state.ubo_bufs {
             buf_infos.push(
                 vk::DescriptorBufferInfo::default()
@@ -1592,11 +1785,12 @@ impl ComputeWorker {
                     .range(vk::WHOLE_SIZE),
             );
         }
-        for (_, b, _, _) in &state.ssbo_bufs {
+        for &(_, buffer, offset, range) in &state.ssbo_descs {
             buf_infos.push(
                 vk::DescriptorBufferInfo::default()
-                    .buffer(b.buffer)
-                    .range(vk::WHOLE_SIZE),
+                    .buffer(buffer)
+                    .offset(offset)
+                    .range(range),
             );
         }
         let mut img_infos = Vec::with_capacity(
@@ -1635,7 +1829,7 @@ impl ComputeWorker {
             }
             bi = bi.saturating_add(1);
         }
-        for &(binding, _, _, _) in &state.ssbo_bufs {
+        for &(binding, _, _, _) in &state.ssbo_descs {
             if let Some(info) = buf_infos.get(bi) {
                 writes.push(
                     vk::WriteDescriptorSet::default()
@@ -1959,12 +2153,14 @@ impl VkKeplerComputeSink {
                                     lim.subgroup_supported_operations,
                                     lim.subgroup_supported_stages,
                                 ),
+                                props.limits.min_storage_buffer_offset_alignment.max(1),
                             ))
                         });
-                    match caps_and_limits {
-                        Ok(pair) => {
+                    let min_ssbo_offset_align = match caps_and_limits {
+                        Ok((caps, limits, align)) => {
                             *synced_caps.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(pair);
+                                Some((caps, limits));
+                            align
                         }
                         Err(e) => {
                             let _ = ctx.finish();
@@ -1972,10 +2168,11 @@ impl VkKeplerComputeSink {
                             let _ = init_tx.send(Err(e));
                             return;
                         }
-                    }
+                    };
                     let _ = init_tx.send(Ok(()));
                     let worker = ComputeWorker {
                         ctx,
+                        min_ssbo_offset_align,
                         timeline_value: 0,
                         pipelines: HashMap::new(),
                         pipelines_cached,
@@ -2091,6 +2288,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_acc.probed_bytes);
         ssbo_fetch_res?;
 
+        let fetched_ssbos = coalesce_overlapping_compute_ssbos(ssbo_acc, bus)?;
         let (storage_images, image_writebacks, storage_img_ranges) =
             fetch_compute_storage_images(&tr.resources.storage_images, &cbufs, snapshot, bus)?;
         let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d(
@@ -2101,13 +2299,13 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             bus,
         )?;
         let mut all_ranges = Vec::with_capacity(
-            ssbo_acc
+            fetched_ssbos
                 .ranges
                 .len()
                 .saturating_add(storage_img_ranges.len())
                 .saturating_add(sampled_tex_ranges.len()),
         );
-        all_ranges.extend_from_slice(&ssbo_acc.ranges);
+        all_ranges.extend_from_slice(&fetched_ssbos.ranges);
         all_ranges.extend_from_slice(&storage_img_ranges);
         all_ranges.extend_from_slice(&sampled_tex_ranges);
         record_ssbo_alias_reject(
@@ -2131,20 +2329,13 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                     })
             })
             .collect();
-        let ssbos: Vec<(u32, Vec<u8>, bool)> = ssbo_acc
-            .slices
-            .into_iter()
-            .map(|(_, binding, bytes)| {
-                let writable = ssbo_acc.writebacks.iter().any(|wb| wb.binding == binding);
-                (binding, bytes, writable)
-            })
-            .collect();
 
         let req = Box::new(WorkerDispatchReq {
             spirv: tr.spirv,
             grid: snapshot.qmd.cta_raster_dim,
             ubos,
-            ssbos,
+            ssbos: fetched_ssbos.ssbos,
+            shared_ssbos: fetched_ssbos.shared_groups,
             storage_images,
             sampled_textures,
         });
@@ -2176,7 +2367,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             }
         };
         write_compute_readbacks_to_bus(
-            &ssbo_acc.writebacks,
+            &fetched_ssbos.writebacks,
             &ssbo_readbacks,
             &image_writebacks,
             &image_readbacks,
@@ -2200,6 +2391,7 @@ mod tests {
     #[derive(Default)]
     struct SparseBus {
         bytes: BTreeMap<u64, u8>,
+        backing_aliases: BTreeMap<u64, u64>,
     }
 
     impl SparseBus {
@@ -2255,7 +2447,12 @@ mod tests {
             len: u64,
             out: &mut Vec<(u64, u64)>,
         ) -> Result<(), GpuExecError> {
-            out.push((gpu_va.get(), len));
+            let base = self
+                .backing_aliases
+                .get(&gpu_va.get())
+                .copied()
+                .unwrap_or_else(|| gpu_va.get());
+            out.push((base, len));
             Ok(())
         }
         fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
@@ -2505,10 +2702,11 @@ mod tests {
         assert!(sink.has_spawned_worker());
         assert_eq!(sink.dispatches_executed(), 0);
 
-        // Two writable SSBOs pointing to the exact same GPU VA -> rejected pre-dispatch!
+        // Two writable SSBOs at distinct GPU VAs aliasing the same physical backing -> rejected pre-dispatch!
         let prog_va = 0x3_0000u64;
         let cb_va = 0x4_0000u64;
         let ssbo_va = 0x5_0000u64;
+        let alias_va = 0x6_0000u64;
         let code = pack_bundles(&[
             enc_ldc64(2, 0, 0),
             enc_ldc64(4, 0, 8),
@@ -2519,9 +2717,11 @@ mod tests {
         ]);
         bus.write_bytes(prog_va, &code);
         bus.map_zero(ssbo_va, 64);
+        bus.map_zero(alias_va, 64);
+        bus.backing_aliases.insert(alias_va, ssbo_va);
         let mut cb_bytes = [0u8; 32];
         cb_bytes[0..8].copy_from_slice(&ssbo_va.to_le_bytes());
-        cb_bytes[8..16].copy_from_slice(&ssbo_va.to_le_bytes());
+        cb_bytes[8..16].copy_from_slice(&alias_va.to_le_bytes());
         bus.write_bytes(cb_va, &cb_bytes);
 
         let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
@@ -3988,5 +4188,196 @@ mod tests {
             sink.translation_cache.len(),
             MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES
         );
+    }
+
+    #[test]
+    fn w27e_compute_coalesce_overlapping_ssbos_and_span_bounds() {
+        // Exact MAX_SSBO_BIND_RANGE boundary passes; +1 fails closed.
+        assert_eq!(
+            validate_coalesced_compute_ssbo_span(MAX_SSBO_BIND_RANGE).unwrap(),
+            usize::try_from(MAX_SSBO_BIND_RANGE).unwrap()
+        );
+        assert_eq!(
+            validate_coalesced_compute_ssbo_span(MAX_SSBO_BIND_RANGE + 1),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias",
+            })
+        );
+
+        // VUID 00340 alignment guard rejects unaligned shared member offset.
+        assert_eq!(
+            validate_shared_ssbo_group_bounds(256, &[(ShaderStage::Compute, 0, 4, 64)], 16),
+            Err(E::RecorderStateViolation("shared_ssbo_offset_unaligned"))
+        );
+
+        let mut bus = SparseBus::default();
+        let base_va = 0x0040_0000u64;
+        bus.map_zero(base_va, 512);
+        bus.write_bytes(base_va, &[0xAA; 512]);
+        let ro_va = 0x0050_0000u64;
+        bus.map_zero(ro_va, 512);
+        let adj_va = 0x0060_0000u64;
+        bus.map_zero(adj_va, 512);
+
+        // 1) Overlapping RW (binding 11 at +256) + RO (binding 10 at +0) + RW (binding 14 at +320)
+        //    -> coalesced into 1 shared group, `readback_binding = 11` (first writable, NOT 14!).
+        let mut acc = StageSsboAcc::default();
+        acc.slices.push((ShaderStage::Compute, 11, vec![0xAA; 256]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(base_va + 256), ByteLen::new(256)).unwrap(),
+            true,
+        ));
+        acc.writebacks.push(SsboWritebackEntry {
+            binding: 11,
+            guest_va: GpuVAddr::new(base_va + 260),
+            sub_offset: 4,
+            upload_logical: vec![0xAA; 252],
+        });
+        acc.slices.push((ShaderStage::Compute, 10, vec![0xAA; 320]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(base_va), ByteLen::new(320)).unwrap(),
+            false,
+        ));
+        acc.slices.push((ShaderStage::Compute, 14, vec![0xAA; 192]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(base_va + 320), ByteLen::new(192)).unwrap(),
+            true,
+        ));
+        acc.writebacks.push(SsboWritebackEntry {
+            binding: 14,
+            guest_va: GpuVAddr::new(base_va + 320),
+            sub_offset: 0,
+            upload_logical: vec![0xAA; 192],
+        });
+        // 2) Two overlapping RO-only SSBOs at `ro_va` -> NOT coalesced (stay individual).
+        acc.slices.push((ShaderStage::Compute, 12, vec![0; 256]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(ro_va), ByteLen::new(256)).unwrap(),
+            false,
+        ));
+        acc.slices.push((ShaderStage::Compute, 13, vec![0; 128]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(ro_va + 64), ByteLen::new(128)).unwrap(),
+            false,
+        ));
+        // 3) Two adjacent non-overlapping writable SSBOs (`start == last.end`) -> NOT coalesced!
+        acc.slices.push((ShaderStage::Compute, 15, vec![0; 256]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(adj_va), ByteLen::new(256)).unwrap(),
+            true,
+        ));
+        acc.writebacks.push(SsboWritebackEntry {
+            binding: 15,
+            guest_va: GpuVAddr::new(adj_va),
+            sub_offset: 0,
+            upload_logical: vec![0; 256],
+        });
+        acc.slices.push((ShaderStage::Compute, 16, vec![0; 256]));
+        acc.ranges.push((
+            GpuVAddrRange::new(GpuVAddr::new(adj_va + 256), ByteLen::new(256)).unwrap(),
+            true,
+        ));
+        acc.writebacks.push(SsboWritebackEntry {
+            binding: 16,
+            guest_va: GpuVAddr::new(adj_va + 256),
+            sub_offset: 0,
+            upload_logical: vec![0; 256],
+        });
+
+        let fetched = coalesce_overlapping_compute_ssbos(acc, &mut bus).unwrap();
+        assert_eq!(fetched.shared_groups.len(), 1);
+        let grp = &fetched.shared_groups[0];
+        assert_eq!(grp.readback_binding, 11);
+        assert!(grp.writable);
+        assert_eq!(grp.bytes.len(), 512);
+        assert_eq!(
+            grp.members,
+            vec![
+                (ShaderStage::Compute, 10, 0, 320),
+                (ShaderStage::Compute, 11, 256, 256),
+                (ShaderStage::Compute, 14, 320, 192),
+            ]
+        );
+        assert_eq!(fetched.writebacks.len(), 3);
+        assert_eq!(fetched.writebacks[0].binding, 11);
+        assert_eq!(fetched.writebacks[0].guest_va.get(), base_va + 260);
+        assert_eq!(fetched.writebacks[0].sub_offset, 260);
+        assert_eq!(fetched.writebacks[0].upload_logical.len(), 252);
+        assert_eq!(fetched.ssbos.len(), 4);
+        assert_eq!(fetched.ranges.len(), 5);
+        assert!(reject_overlapping_writable_ssbos(&fetched.ranges, &bus).is_ok());
+    }
+
+    #[test]
+    fn rtx_w27e_compute_ssbo_shared_backing_aliasing() {
+        // Two overlapping writable SSBO bindings (A at base_va, B at base_va + 0x100) share a
+        // single Vulkan backing buffer: writes through B are visible through A in the same
+        // dispatch, both writebacks survive without clobbering, and 0 VL errors are reported.
+        let mut bus = SparseBus::default();
+        let (prog_va, cb_va, base_va) = (0x0010_0000u64, 0x0020_0000u64, 0x0030_0000u64);
+        let code = pack_bundles(&[
+            enc_ldc64(2, 0, 0),         // R2:R3 = base_va (SSBO A)
+            enc_ldc64(4, 0, 8),         // R4:R5 = base_va + 0x100 (SSBO B)
+            enc_mov32i(6, 0x1122_3344), // R6 = 0x1122_3344
+            enc_stg_e_u32(6, 2, 0),     // A[0] = 0x1122_3344
+            enc_mov32i(7, 0x5566_7788), // R7 = 0x5566_7788
+            enc_stg_e_u32(7, 4, 0),     // B[0] = 0x5566_7788 (base_va + 0x100)
+            enc_ldg_e_u32(8, 2, 0x100), // R8 = A[0x100] (reads B's write via shared backing!)
+            enc_stg_e_u32(8, 2, 4),     // A[1] = R8 (0x5566_7788)
+            enc_exit(),
+        ]);
+        bus.write_bytes(prog_va, &code);
+        bus.map_zero(base_va, 4096);
+        bus.write_bytes(base_va + 0x200, &0xCAFE_BABEu32.to_le_bytes());
+
+        let mut cb_bytes = [0u8; 32];
+        cb_bytes[0..8].copy_from_slice(&base_va.to_le_bytes());
+        cb_bytes[8..16].copy_from_slice(&(base_va + 0x100).to_le_bytes());
+        bus.write_bytes(cb_va, &cb_bytes);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(cb_va),
+            size: 32,
+            valid: true,
+        };
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_va),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.dispatch(&snap, &mut bus).unwrap();
+        assert_eq!(sink.ssbo_alias_rejects(), 0);
+        assert_eq!(sink.pipelines_cached(), 1);
+        assert_eq!(bus.read_bytes(base_va, 4), 0x1122_3344u32.to_le_bytes());
+        assert_eq!(bus.read_bytes(base_va + 4, 4), 0x5566_7788u32.to_le_bytes());
+        assert_eq!(
+            bus.read_bytes(base_va + 0x100, 4),
+            0x5566_7788u32.to_le_bytes()
+        );
+        // Untouched sentinel outside shader writes survived diff-based writeback.
+        assert_eq!(
+            bus.read_bytes(base_va + 0x200, 4),
+            0xCAFE_BABEu32.to_le_bytes()
+        );
+
+        // Re-dispatching with swapped VA order must reuse the cached VkPipeline (sorted binding key).
+        let mut swapped_cb = [0u8; 32];
+        swapped_cb[0..8].copy_from_slice(&(base_va + 0x100).to_le_bytes());
+        swapped_cb[8..16].copy_from_slice(&base_va.to_le_bytes());
+        bus.write_bytes(cb_va, &swapped_cb);
+        sink.dispatch(&snap, &mut bus).unwrap();
+        assert_eq!(sink.pipelines_cached(), 1);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

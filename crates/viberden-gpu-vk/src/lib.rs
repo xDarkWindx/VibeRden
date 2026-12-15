@@ -3,6 +3,7 @@
 //! Pure contract submodules carry `#![forbid(unsafe_code)]` and run headlessly without a Vulkan
 //! driver; controlled `unsafe` `ash` FFI islands live alongside them inside this crate.
 
+pub mod astc;
 pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;

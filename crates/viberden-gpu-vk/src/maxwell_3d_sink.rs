@@ -43,8 +43,8 @@ use crate::maxwell_3d::{
     MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType,
     Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
     Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
-    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_bc_vk_format,
-    map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_astc_2d_tic_format,
+    is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
     translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
@@ -1277,6 +1277,59 @@ fn read_tic_block_linear_chain(
     Ok((out_bytes, regions))
 }
 
+fn decode_astc_2d_mip_chain(
+    raw_bytes: &[u8],
+    raw_regions: &[Maxwell3dMipCopyRegion],
+    array_layers: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
+    let mut decoded_bytes = Vec::new();
+    let mut decoded_regions = Vec::with_capacity(raw_regions.len());
+    for reg in raw_regions {
+        let bx = ceil_div_u32(reg.width, block_w);
+        let by = ceil_div_u32(reg.height, block_h);
+        let slice_src_bytes = usize::try_from(bx)
+            .ok()
+            .and_then(|x| x.checked_mul(usize::try_from(by).ok()?))
+            .and_then(|n| n.checked_mul(16))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let base_off = usize::try_from(reg.buffer_offset)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let dst_buf_off = u64::try_from(decoded_bytes.len())
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let num_slices = array_layers
+            .checked_mul(reg.depth)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        for s in 0..num_slices {
+            let s_u = usize::try_from(s)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let src_start = s_u
+                .checked_mul(slice_src_bytes)
+                .and_then(|o| base_off.checked_add(o))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let src_end = src_start
+                .checked_add(slice_src_bytes)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let slice_src = raw_bytes
+                .get(src_start..src_end)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let rgba = crate::astc::decode_astc_2d_surface(
+                slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
+            )
+            .map_err(GpuExecError::InvalidSurface)?;
+            check_surface_limit(decoded_bytes.len().saturating_add(rgba.len()))?;
+            decoded_bytes.extend_from_slice(&rgba);
+        }
+        decoded_regions.push(Maxwell3dMipCopyRegion {
+            buffer_offset: dst_buf_off,
+            ..*reg
+        });
+    }
+    Ok((decoded_bytes, decoded_regions))
+}
+
 fn read_tic_texture_data(
     tic: &TicDescriptor,
     bus: &mut dyn GpuMemoryBus,
@@ -1312,12 +1365,7 @@ fn read_tic_texture_data(
     if tic.address.get() == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
     }
-    let swizzle = [
-        map_tic_swizzle(tic.swizzle[0]),
-        map_tic_swizzle(tic.swizzle[1]),
-        map_tic_swizzle(tic.swizzle[2]),
-        map_tic_swizzle(tic.swizzle[3]),
-    ];
+    let swizzle = tic.swizzle.map(map_tic_swizzle);
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
         TexTarget::ColorArray1D | TexTarget::ColorArray2D => (1, tic.depth.max(1)),
@@ -1350,10 +1398,11 @@ fn read_tic_texture_data(
         (tic.height >> min_mip).max(1)
     };
     let is_bc = is_bc_vk_format(vk_format);
+    let is_astc = is_astc_2d_tic_format(tic.format);
     let view_d = if is_3d { (depth >> min_mip).max(1) } else { 1 };
     validate_texture_view_geometry(
         target,
-        is_bc,
+        is_bc || is_astc,
         view_w,
         view_h,
         view_d,
@@ -1363,7 +1412,7 @@ fn read_tic_texture_data(
     )
     .map_err(GpuExecError::InvalidSurface)?;
 
-    let (pixels, mip_regions) = match tic.header_version {
+    let (raw_pixels, raw_regions) = match tic.header_version {
         TicHeaderVersion::Pitch => {
             if mip_levels > 1 || array_layers > 1 || is_3d {
                 return Err(GpuExecError::UnsupportedOp {
@@ -1406,9 +1455,21 @@ fn read_tic_texture_data(
             });
         }
     };
+    let (pixels, mip_regions) = if is_astc {
+        decode_astc_2d_mip_chain(
+            &raw_pixels,
+            &raw_regions,
+            array_layers,
+            u32::from(fmt_info.block_w),
+            u32::from(fmt_info.block_h),
+            tic.srgb,
+        )?
+    } else {
+        (raw_pixels, raw_regions)
+    };
     Ok(TicDecodedData {
         vk_format,
-        is_bc: is_bc_vk_format(vk_format),
+        is_bc,
         aspect: tic_format_aspect(tic.format),
         target,
         width: view_w,
@@ -6609,14 +6670,14 @@ mod tests {
             )
             .is_err()
         );
-        // Reject unsupported format (ASTC), invalid component combo (A8B8G8R8+Float), 1D buffer, zero address.
+        // Reject unimplemented format (0x16), invalid component combo (A8B8G8R8+Float), 1D buffer, zero address.
         let mut bad_tics = [
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 6), // Texture1DBuffer
             make_tic_a8b8g8r8(0, 8, 2, false, 32, 1),      // zero addr
         ];
-        bad_tics[0][0] = (bad_tics[0][0] & !0x7F) | 0x40; // ASTC_2D_4X4
+        bad_tics[0][0] = (bad_tics[0][0] & !0x7F) | 0x16; // unsupported format
         bad_tics[1][0] = (bad_tics[1][0] & !(7 << 7)) | (7 << 7); // A8B8G8R8 + Float
         for tic_w in &bad_tics {
             bus.write_words(header_va, tic_w);
@@ -16614,6 +16675,35 @@ mod tests {
                 op: "maxwell3d_tsc_custom_border_color"
             }
         );
+
+        // 7) Wave 23A: Block-linear ASTC_2D_4X4 8x8 with 2 mips decodes to RGBA8 UNORM.
+        let mut astc_bus = SparseBus::default();
+        let astc_va = 0x7_0000u64;
+        astc_bus.map_zero(astc_va, 0x1000);
+        // Write 4x4 green void-extent block at mip0 block(0,0) (offset 0) and blue at mip1 (offset 512).
+        let ve_green: u128 = 0xFFFF_FFFF_FFFF_FDFCu128 | (0xFFFFu128 << 80) | (0xFFFFu128 << 112);
+        let ve_blue: u128 = 0xFFFF_FFFF_FFFF_FDFCu128 | (0xFFFFu128 << 96) | (0xFFFFu128 << 112);
+        astc_bus.write_bytes(astc_va, &ve_green.to_le_bytes());
+        astc_bus.write_bytes(astc_va + 512, &ve_blue.to_le_bytes());
+        let mut astc_tic = [0u32; 8];
+        astc_tic[0] = 0x40 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16); // ASTC_2D_4X4 Unorm
+        astc_tic[1] = u32::try_from(astc_va).unwrap();
+        astc_tic[2] = 3 << 21; // BlockLinear
+        astc_tic[3] = 1 << 28; // max_mip_level = 1
+        astc_tic[4] = (8 - 1) | (1 << 23); // width=8, TwoD
+        astc_tic[5] = (8 - 1) | (1 << 31); // height=8, normalized=true
+        astc_tic[7] = 1 << 4; // res_max_mip_level = 1
+        let astc_dec =
+            super::read_tic_texture_data(&TicDescriptor::decode(astc_tic).unwrap(), &mut astc_bus)
+                .unwrap();
+        assert_eq!(astc_dec.vk_format, vk::Format::R8G8B8A8_UNORM);
+        assert!(!astc_dec.is_bc);
+        assert_eq!(astc_dec.mip_levels, 2);
+        assert_eq!(astc_dec.pixels.len(), (8 * 8 + 4 * 4) * 4);
+        assert_eq!(astc_dec.mip_regions[0].buffer_offset, 0);
+        assert_eq!(astc_dec.mip_regions[1].buffer_offset, 8 * 8 * 4);
+        assert_eq!(&astc_dec.pixels[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&astc_dec.pixels[256..260], &[0, 0, 255, 255]);
     }
 
     #[test]

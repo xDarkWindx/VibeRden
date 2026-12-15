@@ -1011,45 +1011,71 @@ pub const fn map_tic_format_to_vk(
         {
             Ok(vk::Format::D16_UNORM)
         }
-        // BC1–BC7 block-compressed formats (Vibeden format_lookup_table.cpp:182-209):
-        0x24 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
+        // BC1-BC7 block-compressed and ASTC 2D LDR formats.
+        0x10 | 0x11 | 0x17 | 0x24..=0x28 | 0x40..=0x42 | 0x44..=0x46 | 0x50..=0x57 => {
+            map_tic_compressed_format_to_vk(format.raw(), c0, uniform_ct, srgb)
+        }
+        _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+    }
+}
+
+const fn map_tic_compressed_format_to_vk(
+    raw: u8,
+    c0: ComponentType,
+    uniform_ct: bool,
+    srgb: bool,
+) -> Result<vk::Format, UnsupportedHostFormatReason> {
+    if !uniform_ct {
+        return Err(UnsupportedHostFormatReason::TicFormatNotImplemented);
+    }
+    match raw {
+        0x24 if matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC1_RGBA_SRGB_BLOCK
         } else {
             vk::Format::BC1_RGBA_UNORM_BLOCK
         }),
-        0x25 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
+        0x25 if matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC2_SRGB_BLOCK
         } else {
             vk::Format::BC2_UNORM_BLOCK
         }),
-        0x26 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
+        0x26 if matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC3_SRGB_BLOCK
         } else {
             vk::Format::BC3_UNORM_BLOCK
         }),
-        0x27 if uniform_ct && !srgb => match c0 {
+        0x27 if !srgb => match c0 {
             ComponentType::Unorm => Ok(vk::Format::BC4_UNORM_BLOCK),
             ComponentType::Snorm => Ok(vk::Format::BC4_SNORM_BLOCK),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x28 if uniform_ct && !srgb => match c0 {
+        0x28 if !srgb => match c0 {
             ComponentType::Unorm => Ok(vk::Format::BC5_UNORM_BLOCK),
             ComponentType::Snorm => Ok(vk::Format::BC5_SNORM_BLOCK),
             _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
         },
-        0x10 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
-            Ok(vk::Format::BC6H_SFLOAT_BLOCK)
-        }
-        0x11 if uniform_ct && matches!(c0, ComponentType::Float) && !srgb => {
-            Ok(vk::Format::BC6H_UFLOAT_BLOCK)
-        }
-        0x17 if uniform_ct && matches!(c0, ComponentType::Unorm) => Ok(if srgb {
+        0x10 if matches!(c0, ComponentType::Float) && !srgb => Ok(vk::Format::BC6H_SFLOAT_BLOCK),
+        0x11 if matches!(c0, ComponentType::Float) && !srgb => Ok(vk::Format::BC6H_UFLOAT_BLOCK),
+        0x17 if matches!(c0, ComponentType::Unorm) => Ok(if srgb {
             vk::Format::BC7_SRGB_BLOCK
         } else {
             vk::Format::BC7_UNORM_BLOCK
         }),
+        0x40..=0x42 | 0x44..=0x46 | 0x50..=0x57 if matches!(c0, ComponentType::Unorm) => {
+            Ok(if srgb {
+                vk::Format::R8G8B8A8_SRGB
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            })
+        }
         _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
     }
+}
+
+/// Returns `true` for the 14 standard Maxwell ASTC 2D TIC formats (`0x40..0x46`, `0x50..0x57`).
+#[must_use]
+pub const fn is_astc_2d_tic_format(format: TextureFormat) -> bool {
+    matches!(format.raw(), 0x40..=0x42 | 0x44..=0x46 | 0x50..=0x57)
 }
 
 /// Returns `true` for BC1–BC7 block-compressed [`vk::Format`]s (gated by `textureCompressionBC`).
@@ -10800,6 +10826,7 @@ mod tests {
                 map_tic_format_to_vk(fmt, [ComponentType::Unorm; 4], true),
                 match fmt {
                     TextureFormat::A8B8G8R8 => Ok(vk::Format::R8G8B8A8_SRGB),
+                    f if super::is_astc_2d_tic_format(f) => Ok(vk::Format::R8G8B8A8_SRGB),
                     TextureFormat::DXT1 => Ok(vk::Format::BC1_RGBA_SRGB_BLOCK),
                     TextureFormat::DXT23 => Ok(vk::Format::BC2_SRGB_BLOCK),
                     TextureFormat::DXT45 => Ok(vk::Format::BC3_SRGB_BLOCK),
@@ -12997,6 +13024,110 @@ mod tests {
     }
 
     #[test]
+    fn rtx_w23a_astc_4x4_and_8x8_sample() {
+        use crate::astc::decode_astc_2d_surface;
+
+        let mut session = w22c_open_2x2_rgba_session();
+        let id_swiz = [
+            vk::ComponentSwizzle::R,
+            vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::A,
+        ];
+        // Build ASTC 2D LDR void-extent constant color blocks:
+        // 1) 4x4 pure-green block: bits[11:0] = 0xDFC, coords all-ones (0x1FFF x4), RGBA16 = (0, 0xFFFF, 0, 0xFFFF).
+        let make_void_extent = |r: u16, g: u16, b: u16, a: u16| -> [u8; 16] {
+            let lo: u64 = 0xFFFF_FFFF_FFFF_FDFCu64;
+            let hi: u64 =
+                u64::from(r) | (u64::from(g) << 16) | (u64::from(b) << 32) | (u64::from(a) << 48);
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&lo.to_le_bytes());
+            out[8..16].copy_from_slice(&hi.to_le_bytes());
+            out
+        };
+        let astc_4x4_green = make_void_extent(0, 0xFFFF, 0, 0xFFFF);
+        let rgba_4x4 = decode_astc_2d_surface(&astc_4x4_green, 4, 4, 4, 4, false).unwrap();
+        let reg_4x4 = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 4,
+            height: 4,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let up_4x4 = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            4,
+            4,
+            1,
+            id_swiz,
+            Maxwell3dSamplerConfig::default(),
+            reg_4x4,
+            &rgba_4x4,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &up_4x4)
+            .unwrap();
+        let texs_2d_lz = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (2u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (5u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_sample = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, 0.5_f32.to_bits()),
+                enc_mov32i(5, 0.5_f32.to_bits()),
+                texs_2d_lz,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_sample, 0.0, 0),
+            [0, 255, 0, 255]
+        );
+
+        // 2) 8x8 pure-blue block sampled live on RX 9070 XT.
+        let astc_8x8_blue = make_void_extent(0, 0, 0xFFFF, 0xFFFF);
+        let rgba_8x8 = decode_astc_2d_surface(&astc_8x8_blue, 8, 8, 8, 8, false).unwrap();
+        let reg_8x8 = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 8,
+            height: 8,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let up_8x8 = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            8,
+            8,
+            1,
+            id_swiz,
+            Maxwell3dSamplerConfig::default(),
+            reg_8x8,
+            &rgba_8x8,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &up_8x8)
+            .unwrap();
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_sample, 0.0, 0),
+            [0, 0, 255, 255]
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
     fn rtx_w22c_d6_vs_texs_unnormalized_tex_mask() {
         // Wave 22C [D6]: Live RX 9070 XT draw with TEXS in Vertex Shader directly exercising
         // `vs_cfg.unnormalized_tex_mask` (1 = divide by textureSize, 0 = normalized coords).
@@ -13111,5 +13242,31 @@ mod tests {
         assert_eq!(draw_with_vs_mask(&mut session, 1), [0, 0, 255, 255]);
         assert_eq!(draw_with_vs_mask(&mut session, 0), [255, 255, 255, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w23a_compressed_format_component_and_srgb_guards() {
+        use super::{UnsupportedHostFormatReason, map_tic_format_to_vk};
+        use viberden_hw_spec::maxwell::descriptors::{ComponentType, TextureFormat};
+        for bad_fmt in [
+            TextureFormat::DXT1,
+            TextureFormat::BC7U,
+            TextureFormat::ASTC_2D_4X4,
+        ] {
+            assert_eq!(
+                map_tic_format_to_vk(bad_fmt, [ComponentType::Snorm; 4], false),
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+            );
+        }
+        for bc6h in [TextureFormat::BC6H_SF16, TextureFormat::BC6H_UF16] {
+            assert_eq!(
+                map_tic_format_to_vk(bc6h, [ComponentType::Float; 4], true),
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+            );
+            assert_eq!(
+                map_tic_format_to_vk(bc6h, [ComponentType::Unorm; 4], false),
+                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+            );
+        }
     }
 }

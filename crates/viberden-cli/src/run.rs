@@ -2195,15 +2195,13 @@ fn boot_exefs_guest<P: MappingPublisher>(
         service_set,
     } = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
 
-    let mut initial_context = CpuContext {
-        pc: plan.entry_va,
-        sp: stack_top_va.get(),
-        tpidrro_el0: tls_va.get(),
-        ..CpuContext::default()
-    };
-    initial_context.x[1] = u64::from(main_guest_handle.raw());
-    let initial_context_a32 = (guest_arch == GuestArch::A32)
-        .then(|| build_initial_cpu_context_a32(plan.entry_va, 0, stack_top_va, tls_va));
+    let (initial_context, initial_context_a32) = build_boot_initial_contexts(
+        guest_arch,
+        plan.entry_va,
+        stack_top_va,
+        tls_va,
+        main_guest_handle.raw(),
+    );
 
     Ok(BootedProcess {
         guest_arch,
@@ -2218,6 +2216,28 @@ fn boot_exefs_guest<P: MappingPublisher>(
         vi_state,
         service_set,
     })
+}
+
+fn build_boot_initial_contexts(
+    guest_arch: GuestArch,
+    entry_va: GuestVAddr,
+    stack_top_va: GuestVAddr,
+    tls_va: GuestVAddr,
+    main_guest_handle: u32,
+) -> (CpuContext, Option<viberden_types::CpuContextA32>) {
+    let mut ctx_a64 = CpuContext {
+        pc: entry_va,
+        sp: stack_top_va.get(),
+        tpidrro_el0: tls_va.get(),
+        ..CpuContext::default()
+    };
+    ctx_a64.x[1] = u64::from(main_guest_handle);
+    let ctx_a32 = (guest_arch == GuestArch::A32).then(|| {
+        let mut ctx = build_initial_cpu_context_a32(entry_va, 0, stack_top_va, tls_va);
+        ctx.r[1] = main_guest_handle;
+        ctx
+    });
+    (ctx_a64, ctx_a32)
 }
 
 #[expect(
@@ -2648,13 +2668,52 @@ fn poll_live_input_for_observer(
     }
 }
 
-fn run_single_cpu_with_hid_sync<'a, C, E: std::fmt::Display>(
-    machine: &mut GuestMachine<
-        C,
-        HostRunnerEnv<'a>,
-        HostMappingPublisher<'a>,
-        viberden_hos::IpcRouter,
-    >,
+trait RunnableSingleCpu {
+    fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        on_quantum: F,
+    ) -> Result<RunReport, viberden_hos::RunnerError>
+    where
+        F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool;
+}
+
+impl<'a, C> RunnableSingleCpu
+    for GuestMachine<C, HostRunnerEnv<'a>, HostMappingPublisher<'a>, viberden_hos::IpcRouter>
+where
+    C: CpuCore<HostRunnerEnv<'a>>,
+{
+    fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        on_quantum: F,
+    ) -> Result<RunReport, viberden_hos::RunnerError>
+    where
+        F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
+    {
+        GuestMachine::run_until_stop_with_observer(self, max_steps, on_quantum)
+    }
+}
+
+impl<'a, C> RunnableSingleCpu
+    for GuestMachineA32<C, HostRunnerEnv<'a>, HostMappingPublisher<'a>, viberden_hos::IpcRouter>
+where
+    C: CpuCoreA32<HostRunnerEnv<'a>>,
+{
+    fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        on_quantum: F,
+    ) -> Result<RunReport, viberden_hos::RunnerError>
+    where
+        F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
+    {
+        GuestMachineA32::run_until_stop_with_observer(self, max_steps, on_quantum)
+    }
+}
+
+fn run_single_cpu_with_hid_sync<M, E: std::fmt::Display>(
+    machine: &mut M,
     max_steps: u64,
     hid_state: &viberden_hos::HidSharedState,
     live_input: Option<&Arc<Mutex<LiveInputHub>>>,
@@ -2663,7 +2722,7 @@ fn run_single_cpu_with_hid_sync<'a, C, E: std::fmt::Display>(
     mut on_progress: impl FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
 ) -> Result<RunReport, String>
 where
-    C: CpuCore<HostRunnerEnv<'a>>,
+    M: RunnableSingleCpu,
 {
     let mut standalone_hid = live_input.is_none().then(HidShmPublisher::new);
     let mut hid_sync_error: Option<String> = None;
@@ -3075,19 +3134,59 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
-        machine
-            .run_until_stop(max_steps)
-            .map_err(|err| format!("GuestMachineA32::run_until_stop failed: {err}"))?
+        let mut periodic = opts
+            .session_log
+            .as_ref()
+            .filter(|_| opts.selection.is_enabled())
+            .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+        let hid_shmem_paddr = booted.hid_shmem_paddr;
+        let hid_state = booted.service_set.hid_state();
+        run_single_cpu_with_hid_sync(
+            &mut machine,
+            max_steps,
+            hid_state.as_ref(),
+            opts.live_input.as_ref(),
+            |hub| {
+                hub.poll_and_apply(host.as_ref(), hid_shmem_paddr, Some(hid_state.as_ref()));
+                if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                    && let Some(log_arc) = opts.session_log.as_ref()
+                    && let Ok(mut writer) = log_arc.lock()
+                    && let Err(err) = writer.emit_stats_line(
+                        viberden_policy::LogGroup::Gpu,
+                        viberden_policy::StatsLevel::Basic,
+                        false,
+                        &format!("frame_stream_warning: disconnected ({reason})"),
+                    )
+                {
+                    writer.record_deferred_error(err);
+                }
+            },
+            |buf| host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
+            |progress| {
+                if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
+                    let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                }
+                if let Some((live, quit)) = opts.control {
+                    live.steps.store(progress.total_steps, Ordering::Relaxed);
+                    live.set_svc_breaks(progress.svc_breaks);
+                    quit.load(Ordering::Acquire)
+                } else {
+                    false
+                }
+            },
+        )?
     };
-    if let Some(err) = write_log_error.borrow().as_ref() {
-        return Err(format!("HostMemory write-log error: {err}"));
+    if let Some((live, _)) = opts.control {
+        live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
+        if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
+            live.record_unmapped_fault();
+        }
     }
-    let gpu_exec_diag = gpu_diag
-        .lock()
-        .map_err(|_| String::from("GPU diagnostics lock poisoned"))?
-        .clone();
+    if let Some(err) = write_log_error.borrow_mut().take() {
+        return Err(err);
+    }
     let service_diag = booted.service_set.diagnostics_snapshot();
-    Ok((report, gpu_exec_diag, service_diag))
+    Ok((report, snapshot_gpu_exec_diag(&gpu_diag), service_diag))
 }
 
 #[expect(
@@ -17374,76 +17473,132 @@ mod tests {
 
     fn build_a32_synthetic_exefs_nso() -> Vec<u8> {
         let mut text = vec![0_u8; 0x200];
-        let arm_main: &[u32] = &[
-            // 1. SetHeapSize(0x0020_0000) -> r8 = heap_base
-            arm_movw(1, 0x0000),
-            arm_movt(1, 0x0020),
-            0xEF00_0001, // SVC #0x01
-            0xE1A0_8001, // MOV r8, r1
-            // 2. GetSystemTick() -> (r0, r1)
-            0xEF00_001E, // SVC #0x1E
-            // 3. GetInfo(ProgramId=18, CURRENT_PROCESS=0xFFFF_8001, subtype=0) -> (r1, r2)
-            arm_movw(0, 0),
-            arm_movw(1, 18),
-            arm_movw(2, 0x8001),
-            arm_movt(2, 0xFFFF),
-            arm_movw(3, 0),
-            0xEF00_0029, // SVC #0x29
-            // 4. QueryMemory(out_info_ptr=r8, addr=0x0020_0000)
-            0xE1A0_0008, // MOV r0, r8
-            arm_movw(2, 0x0000),
-            arm_movt(2, 0x0020),
-            0xEF00_0006, // SVC #0x06
-            // 5. ConnectToNamedPort("sm:") at 0x0020_1000 -> r9 = sm_handle
-            arm_movw(1, 0x1000),
-            arm_movt(1, 0x0020),
-            0xEF00_001F, // SVC #0x1F
-            0xE1A0_9001, // MOV r9, r1
-            // 6. SendSyncRequest(sm_handle): copy 48B CMIF sm:Initialize from 0x0020_1020 to TLS
-            0xEE1D_AF70, // MRC p15, 0, r10, c13, c0, 3 (TPIDRURO)
-            arm_movw(4, 0x1020),
-            arm_movt(4, 0x0020),
-            0xE1A0_500A, // MOV r5, r10
-            arm_movw(6, 12),
-            // copy loop: [r4], #4 -> [r5], #4
-            0xE494_7004, // LDR  r7, [r4], #4
-            0xE485_7004, // STR  r7, [r5], #4
-            0xE256_6001, // SUBS r6, r6, #1
-            0x1AFF_FFFB, // BNE  -12 (back to LDR)
-            0xE1A0_0009, // MOV  r0, r9
-            0xEF00_0021, // SVC  #0x21 (SendSyncRequest)
-            // 7. CreateThread(entry=0x0020_0101 [Thumb], arg=r8, stack=r8+0x10000, prio=0x2C, core=0)
-            arm_movw(0, 0x2C),
-            arm_movw(1, 0x0101),
-            arm_movt(1, 0x0020),
-            0xE1A0_2008, // MOV r2, r8
-            0xE288_3801, // ADD r3, r8, #0x10000
-            arm_movw(4, 0),
-            0xEF00_0008, // SVC #0x08 (CreateThread)
-            0xE1A0_B001, // MOV r11, r1 (child_handle)
-            // 8. StartThread(child_handle)
-            0xE1A0_000B, // MOV r0, r11
-            0xEF00_0009, // SVC #0x09 (StartThread)
-            // 9. WaitSynchronization(handles=r8+0x200, count=1, timeout=-1 in (r0, r3))
-            0xE288_1C02, // ADD r1, r8, #0x200
-            0xE581_B000, // STR r11, [r1]
-            arm_movw(2, 1),
-            0xE3E0_0000, // MVN r0, #0 (timeout_lo = 0xFFFF_FFFF)
-            0xE3E0_3000, // MVN r3, #0 (timeout_hi = 0xFFFF_FFFF)
-            0xEF00_0018, // SVC #0x18 (WaitSynchronization)
-            // 10. OutputDebugString("A32OK", 5) at 0x0020_1008
-            arm_movw(0, 0x1008),
-            arm_movt(0, 0x0020),
-            arm_movw(1, 5),
-            0xEF00_0027, // SVC #0x27
-            // 11. ExitProcess()
-            0xEF00_0007, // SVC #0x07
-        ];
-        for (i, &w) in arm_main.iter().enumerate() {
+        let mut insns: Vec<u32> = Vec::new();
+        let mut fail_patches: Vec<(usize, u32)> = Vec::new();
+        let push_branch_to_fail =
+            |insns: &mut Vec<u32>, patches: &mut Vec<(usize, u32)>, cond: u32| {
+                patches.push((insns.len(), cond));
+                insns.push(0);
+            };
+
+        // 0. [B3] Verify main_guest_handle in r1 != 0 and GetThreadPriority(r1) == SUCCESS
+        insns.push(0xE351_0000); // CMP r1, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x0); // BEQ fail
+        insns.push(0xEF00_000C); // SVC #0x0C (GetThreadPriority(r1))
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 1. SetHeapSize(0x0020_0000) -> r8 = heap_base
+        insns.push(arm_movw(1, 0x0000));
+        insns.push(arm_movt(1, 0x0020));
+        insns.push(0xEF00_0001); // SVC #0x01
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+        insns.push(0xE1A0_8001); // MOV r8, r1
+
+        // 2. GetSystemTick() -> (r0, r1)
+        insns.push(0xEF00_001E); // SVC #0x1E
+
+        // 3. GetInfo(ProgramId=18, CURRENT_PROCESS=0xFFFF_8001, subtype=0) -> (r1, r2)
+        insns.push(arm_movw(0, 0));
+        insns.push(arm_movw(1, 18));
+        insns.push(arm_movw(2, 0x8001));
+        insns.push(arm_movt(2, 0xFFFF));
+        insns.push(arm_movw(3, 0));
+        insns.push(0xEF00_0029); // SVC #0x29
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 4. QueryMemory(out_info_ptr=r8, addr=0x0020_0000)
+        insns.push(0xE1A0_0008); // MOV r0, r8
+        insns.push(arm_movw(2, 0x0000));
+        insns.push(arm_movt(2, 0x0020));
+        insns.push(0xEF00_0006); // SVC #0x06
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 5. ConnectToNamedPort("sm:") at 0x0020_1000 -> r9 = sm_handle
+        insns.push(arm_movw(1, 0x1000));
+        insns.push(arm_movt(1, 0x0020));
+        insns.push(0xEF00_001F); // SVC #0x1F
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+        insns.push(0xE1A0_9001); // MOV r9, r1
+
+        // 6. SendSyncRequest(sm_handle): copy 48B CMIF sm:Initialize from 0x0020_1020 to TLS
+        insns.push(0xEE1D_AF70); // MRC p15, 0, r10, c13, c0, 3 (main TPIDRURO)
+        insns.push(arm_movw(4, 0x1020));
+        insns.push(arm_movt(4, 0x0020));
+        insns.push(0xE1A0_500A); // MOV r5, r10
+        insns.push(arm_movw(6, 12));
+        // copy loop: [r4], #4 -> [r5], #4
+        insns.push(0xE494_7004); // LDR  r7, [r4], #4
+        insns.push(0xE485_7004); // STR  r7, [r5], #4
+        insns.push(0xE256_6001); // SUBS r6, r6, #1
+        insns.push(0x1AFF_FFFB); // BNE  -12 (back to LDR)
+        insns.push(0xE1A0_0009); // MOV  r0, r9
+        insns.push(0xEF00_0021); // SVC  #0x21 (SendSyncRequest)
+        insns.push(0xE350_0000); // CMP  r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 7. CreateThread(entry=0x0020_0181 [Thumb], arg=r8, stack=r8+0x10000, prio=0x2C, core=0)
+        insns.push(arm_movw(0, 0x2C));
+        insns.push(arm_movw(1, 0x0181));
+        insns.push(arm_movt(1, 0x0020));
+        insns.push(0xE1A0_2008); // MOV r2, r8
+        insns.push(0xE288_3801); // ADD r3, r8, #0x10000
+        insns.push(arm_movw(4, 0));
+        insns.push(0xEF00_0008); // SVC #0x08 (CreateThread)
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+        insns.push(0xE1A0_B001); // MOV r11, r1 (child_handle)
+
+        // 8. StartThread(child_handle)
+        insns.push(0xE1A0_000B); // MOV r0, r11
+        insns.push(0xEF00_0009); // SVC #0x09 (StartThread)
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 9. WaitSynchronization(handles=r8+0x200, count=1, timeout=-1 in (r0, r3))
+        insns.push(0xE288_1C02); // ADD r1, r8, #0x200
+        insns.push(0xE581_B000); // STR r11, [r1]
+        insns.push(arm_movw(2, 1));
+        insns.push(0xE3E0_0000); // MVN r0, #0 (timeout_lo = 0xFFFF_FFFF)
+        insns.push(0xE3E0_3000); // MVN r3, #0 (timeout_hi = 0xFFFF_FFFF)
+        insns.push(0xEF00_0018); // SVC #0x18 (WaitSynchronization)
+        insns.push(0xE350_0000); // CMP r0, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x1); // BNE fail
+
+        // 9b. [D5] Verify Thumb-2 worker stored non-zero distinct TPIDRURO at [r8 + 0x40]
+        insns.push(0xE598_4040); // LDR r4, [r8, #0x40]
+        insns.push(0xE354_0000); // CMP r4, #0
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x0); // BEQ fail
+        insns.push(0xE154_000A); // CMP r4, r10
+        push_branch_to_fail(&mut insns, &mut fail_patches, 0x0); // BEQ fail
+
+        // 10. OutputDebugString("A32OK", 5) at 0x0020_1008
+        insns.push(arm_movw(0, 0x1008));
+        insns.push(arm_movt(0, 0x0020));
+        insns.push(arm_movw(1, 5));
+        insns.push(0xEF00_0027); // SVC #0x27
+
+        // 11. ExitProcess()
+        insns.push(0xEF00_0007); // SVC #0x07
+
+        // fail: SVC #0x26 (Break)
+        let fail_idx = insns.len();
+        insns.push(0xEF00_0026);
+        assert!(insns.len() * 4 <= 0x180, "arm_main overlaps thumb_worker");
+        for (from_idx, cond) in fail_patches {
+            let delta = i32::try_from(fail_idx).unwrap() - i32::try_from(from_idx).unwrap() - 2;
+            let imm24 = u32::from_ne_bytes(delta.to_ne_bytes()) & 0x00FF_FFFF;
+            insns[from_idx] = (cond << 28) | 0x0A00_0000 | imm24;
+        }
+        for (i, &w) in insns.iter().enumerate() {
             text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
 
-        // Thumb-2 child thread at +0x100 (entered via odd VA 0x0020_0101 -> CPSR.T=1):
+        // Thumb-2 child thread at +0x180 (entered via odd VA 0x0020_0181 -> CPSR.T=1):
         let thumb_worker: &[u16] = &[
             0xEE1D, 0x4F70, // MRC  p15, 0, r4, c13, c0, 3 (child TPIDRURO)
             0x6404, // STR  r4, [r0, #0x40] (arg = heap_base)
@@ -17454,7 +17609,7 @@ mod tests {
             0xDF0A, // SVC  #0x0A (ExitThread)
         ];
         for (i, &h) in thumb_worker.iter().enumerate() {
-            let off = 0x100 + i * 2;
+            let off = 0x180 + i * 2;
             text[off..off + 2].copy_from_slice(&h.to_le_bytes());
         }
 
@@ -17533,8 +17688,8 @@ mod tests {
         );
 
         for svc_tok in [
-            "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x18=1", "0x1e=1",
-            "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
+            "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x0c=1", "0x18=1",
+            "0x1e=1", "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
         ] {
             assert!(
                 interp_out.text.contains(svc_tok),
@@ -17575,8 +17730,8 @@ mod tests {
                 jit_out.text
             );
             for svc_tok in [
-                "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x18=1", "0x1e=1",
-                "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
+                "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x0c=1", "0x18=1",
+                "0x1e=1", "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
             ] {
                 assert!(
                     jit_out.text.contains(svc_tok),
@@ -17590,5 +17745,215 @@ mod tests {
                 "DynarmicA32 log must record guest_arch=a32: {jit_log_text}"
             );
         }
+    }
+
+    #[test]
+    fn e2e_a32_verify_base_fails_closed_and_control_hooks_work() {
+        let mut npdm_32 = build_synthetic_npdm_64bit(0x0100_0000_0000_A322, 0x10_0000);
+        npdm_32[0x0C] = 0x00;
+        let main_nso = build_a32_synthetic_exefs_nso();
+
+        let tmp = RunTempDir::new("w_a32_2_ctrl");
+        let exefs_dir = tmp.0.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm_32).unwrap();
+        fs::write(exefs_dir.join("main"), &main_nso).unwrap();
+
+        // 1. A32 `--cpu verify-base` fails closed cleanly.
+        let verify_args = RunArgs {
+            target: RunTarget::Exefs {
+                exefs_dir: exefs_dir.clone(),
+                romfs_dir: None,
+            },
+            cpu: Some(CpuBackend::VerifyBase),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(50_000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs::default(),
+        };
+        let err = run_nro(&verify_args, Ok(None)).unwrap_err();
+        assert!(
+            err.contains("A32") && err.contains("verify-base"),
+            "unexpected verify-base error: {err}"
+        );
+
+        // 2. [B2] Control hook updates live.steps / svc_breaks and honors quit -> QuitRequested.
+        let main_mods = [viberden_hos::ExefsModuleInput {
+            name: "main".to_owned(),
+            bytes: main_nso,
+        }];
+        let image = GuestImage::Exefs {
+            npdm_bytes: &npdm_32,
+            modules: &main_mods,
+            romfs_storage: None,
+        };
+        let live_quit = std::sync::Arc::new(super::LiveControlMetrics::default());
+        let quit_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (rep_quit, _, _) = run_with_single_host(256 * 1024 * 1024, |host| {
+            super::execute_single_cpu_a32_on_host(
+                host,
+                &image,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &PolicySet::default(),
+                None,
+                50_000,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_quit, &quit_flag)),
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::default(),
+                    run_started: std::time::Instant::now(),
+                    live_input: None,
+                    trace_recorder: None,
+                },
+                |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
+            )
+        })
+        .unwrap();
+        assert_eq!(rep_quit.stop_reason, StopReason::QuitRequested);
+
+        let live_run = std::sync::Arc::new(super::LiveControlMetrics::default());
+        let no_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rep_run, _, _) = run_with_single_host(256 * 1024 * 1024, |host| {
+            super::execute_single_cpu_a32_on_host(
+                host,
+                &image,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &PolicySet::default(),
+                None,
+                50_000,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_run, &no_quit)),
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::default(),
+                    run_started: std::time::Instant::now(),
+                    live_input: None,
+                    trace_recorder: None,
+                },
+                |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
+            )
+        })
+        .unwrap();
+        assert_eq!(rep_run.stop_reason, StopReason::ProcessExited);
+        assert!(live_run.steps.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(
+            live_run
+                .svc_breaks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Also exercise SVC break counter propagation via a tiny breaking A32 NSO.
+        let mut brk_text = vec![0_u8; 0x10];
+        brk_text[0..4].copy_from_slice(&0xEF00_0026_u32.to_le_bytes());
+        let brk_nso = build_uncompressed_nso(&brk_text, &[], &[], 0);
+        let brk_mods = [viberden_hos::ExefsModuleInput {
+            name: "main".to_owned(),
+            bytes: brk_nso,
+        }];
+        let brk_image = GuestImage::Exefs {
+            npdm_bytes: &npdm_32,
+            modules: &brk_mods,
+            romfs_storage: None,
+        };
+        let live_brk = std::sync::Arc::new(super::LiveControlMetrics::default());
+        let (rep_brk, _, _) = run_with_single_host(256 * 1024 * 1024, |host| {
+            super::execute_single_cpu_a32_on_host(
+                host,
+                &brk_image,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &PolicySet::default(),
+                None,
+                1_000,
+                0,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: Some((&live_brk, &no_quit)),
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::default(),
+                    run_started: std::time::Instant::now(),
+                    live_input: None,
+                    trace_recorder: None,
+                },
+                |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
+            )
+        })
+        .unwrap();
+        assert!(matches!(rep_brk.stop_reason, StopReason::GuestBreak(_)));
+        assert_eq!(
+            live_brk
+                .svc_breaks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn e2e_a32_overshoot_guard_stops_at_exact_max_steps() {
+        let mut npdm_32 = build_synthetic_npdm_64bit(0x0100_0000_0000_A323, 0x10_0000);
+        npdm_32[0x0C] = 0x00;
+        let mut loop_text = vec![0_u8; 0x10];
+        // 3-instruction basic block: ADD r0, r0, #1; ADD r0, r0, #1; B -8
+        let loop_insns: [u32; 3] = [0xE280_0001, 0xE280_0001, 0xEAFF_FFFC];
+        for (i, &w) in loop_insns.iter().enumerate() {
+            loop_text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let loop_nso = build_uncompressed_nso(&loop_text, &[], &[], 0);
+        let loop_mods = [viberden_hos::ExefsModuleInput {
+            name: "main".to_owned(),
+            bytes: loop_nso,
+        }];
+        let loop_image = GuestImage::Exefs {
+            npdm_bytes: &npdm_32,
+            modules: &loop_mods,
+            romfs_storage: None,
+        };
+        let (rep_loop, _, _) = run_with_single_host(256 * 1024 * 1024, |host| {
+            super::execute_single_cpu_a32_on_host(
+                host,
+                &loop_image,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                &PolicySet::default(),
+                None,
+                2,
+                super::DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                Box::new(MemorySdFs::new()),
+                super::SingleCpuRuntimeOptions {
+                    vk_validation: false,
+                    failed_shader_dump_dir: None,
+                    control: None,
+                    session_log: None,
+                    selection: viberden_policy::LogSelection::default(),
+                    run_started: std::time::Instant::now(),
+                    live_input: None,
+                    trace_recorder: None,
+                },
+                |facts| {
+                    super::create_dynarmic_a32_core(
+                        facts,
+                        viberden_cpu_dynarmic::CoreExecutionMode::Exact,
+                    )
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(rep_loop.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(rep_loop.total_steps, 2);
     }
 }

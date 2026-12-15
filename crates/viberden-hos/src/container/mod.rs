@@ -3,6 +3,7 @@
 //! All modules are Layer 1 pure (`#![forbid(unsafe_code)]`) with zero external
 //! dependencies and fail-closed validation on untrusted guest/container bytes.
 
+pub mod bktr;
 pub mod crypto;
 pub mod keys;
 pub mod nca;
@@ -14,16 +15,22 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+pub use bktr::{
+    BKTR_AES_CTR_EX_ENTRY_SIZE, BKTR_INDIRECT_ENTRY_SIZE, BKTR_NODE_HEADER_SIZE, BKTR_NODE_SIZE,
+    BKTR_VERSION, BktrAesCtrExEntry, BktrAesCtrExTable, BktrIndirectTable, BktrPatchedRomFsStorage,
+    BktrRelocationEntry, MAX_BKTR_ENTRIES, MAX_BKTR_TABLE_BYTES, build_synthetic_bktr_aes_ctr_ex,
+    build_synthetic_bktr_indirect,
+};
 pub use crypto::{
     AES_BLOCK_SIZE, Aes128, CryptoError, NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply,
     sha256,
 };
 pub use keys::{KeyParseError, KeySet, MAX_KEY_GENERATIONS, generate_kek};
 pub use nca::{
-    ExefsExtracted, IVFC_MAGIC, MAX_EXEFS_SECTION_BYTES, NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE,
-    NCA3_MAGIC, NcaArchive, NcaContentType, NcaEncryptionType, NcaFsHeaderInfo, NcaFsType,
-    NcaHashType, NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto, NcaSectionEntry,
-    NcaSectionReader, overlay_exefs,
+    BKTR_MAGIC, ExefsExtracted, IVFC_MAGIC, MAX_EXEFS_SECTION_BYTES, NCA_HEADER_SIZE,
+    NCA_MEDIA_UNIT_SIZE, NCA3_MAGIC, NcaArchive, NcaBktrInfo, NcaContentType, NcaEncryptionType,
+    NcaFsHeaderInfo, NcaFsType, NcaHashType, NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto,
+    NcaSectionEntry, NcaSectionReader, overlay_exefs,
 };
 pub use nsp::{
     ExtractedNspProgram, ExtractedRomFs, NspProgramExtractor, TicketInfo, parse_common_ticket,

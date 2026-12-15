@@ -18,6 +18,9 @@ pub const NCA3_MAGIC: [u8; 4] = *b"NCA3";
 /// 4-byte ASCII magic for IVFC `RomFS` integrity metadata.
 pub const IVFC_MAGIC: [u8; 4] = *b"IVFC";
 
+/// 4-byte ASCII magic for `BucketTree` (`BKTR`) patch metadata headers.
+pub const BKTR_MAGIC: [u8; 4] = *b"BKTR";
+
 /// Total encrypted NCA3 header size in bytes (`0x400` main header + `4 * 0x200` FS headers).
 pub const NCA_HEADER_SIZE: usize = 0xC00;
 
@@ -107,6 +110,8 @@ pub enum NcaEncryptionType {
     None = 1,
     /// AES-128-CTR section (`3`).
     AesCtr = 3,
+    /// AES-128-CTR counter-extended BKTR update section (`4`).
+    AesCtrEx = 4,
 }
 
 impl NcaEncryptionType {
@@ -114,9 +119,27 @@ impl NcaEncryptionType {
         match raw {
             1 => Ok(Self::None),
             3 => Ok(Self::AesCtr),
+            4 => Ok(Self::AesCtrEx),
             other => Err(ContainerError::UnsupportedEncryption(other)),
         }
     }
+}
+
+/// Parsed `NcaPatchInfo` (`fs_hdr + 0x100..0x140`) metadata for BKTR `AesCtrEx` update sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NcaBktrInfo {
+    /// Section-relative byte offset of the `IndirectStorage` bucket tree table.
+    pub indirect_offset: u64,
+    /// Byte size of the `IndirectStorage` bucket tree table.
+    pub indirect_size: u64,
+    /// 16-byte `BucketTree::Header` for the `IndirectStorage` table.
+    pub indirect_header: [u8; 16],
+    /// Section-relative byte offset of the `AesCtrExStorage` bucket tree table.
+    pub aes_ctr_ex_offset: u64,
+    /// Byte size of the `AesCtrExStorage` bucket tree table.
+    pub aes_ctr_ex_size: u64,
+    /// 16-byte `BucketTree::Header` for the `AesCtrExStorage` table.
+    pub aes_ctr_ex_header: [u8; 16],
 }
 
 /// Decrypted section table entry (`0x240 + 0x10 * i`).
@@ -145,6 +168,8 @@ pub struct NcaFsHeaderInfo {
     pub data_size: u64,
     /// Big-endian upper 8 bytes of the AES-128-CTR IV (`u64::from_le_bytes(hdr[0x140..0x148]).to_be_bytes()`).
     pub ctr_iv_upper8: [u8; 8],
+    /// Parsed BKTR `NcaPatchInfo` metadata when `encryption_type == NcaEncryptionType::AesCtrEx`.
+    pub bktr: Option<NcaBktrInfo>,
 }
 
 /// Decrypted `NCA3` header summary.
@@ -222,6 +247,14 @@ pub struct NcaRomFsRegion {
     pub size: u64,
     /// Decryption parameters for streaming reads over this region.
     pub crypto: NcaSectionCrypto,
+    /// Byte offset of the enclosing NCA section relative to the start of the NCA.
+    pub section_nca_offset: u64,
+    /// Physical byte length of the enclosing NCA section.
+    pub section_size: u64,
+    /// Byte offset of the IVFC level-6 `RomFS` payload relative to the section start.
+    pub data_offset_in_section: u64,
+    /// Present when this `RomFS` section is an `AesCtrEx` BKTR patch section.
+    pub bktr: Option<NcaBktrInfo>,
 }
 
 impl NcaRomFsRegion {
@@ -245,6 +278,25 @@ impl NcaRomFsRegion {
             self.crypto,
         ))
     }
+
+    /// Opens a streaming decrypted [`NcaSectionReader`] over the entire enclosing NCA section
+    /// (used as base `storage[0]` for BKTR `IndirectStorage` patched updates).
+    pub fn open_section_reader<R: Read + Seek>(
+        &self,
+        reader: R,
+        nca_base_offset_in_stream: u64,
+    ) -> Result<NcaSectionReader<R>, ContainerError> {
+        let stream_base = nca_base_offset_in_stream
+            .checked_add(self.section_nca_offset)
+            .ok_or(ContainerError::Overflow)?;
+        Ok(NcaSectionReader::new(
+            reader,
+            stream_base,
+            self.section_nca_offset,
+            self.section_size,
+            self.crypto,
+        ))
+    }
 }
 
 /// Extracted `ExeFS` contents directly consumable by [`crate::loader::plan_exefs_load`].
@@ -256,25 +308,25 @@ pub struct ExefsExtracted {
     pub modules: Vec<ExefsModuleInput>,
 }
 
-/// Overlays an update `ExeFS` onto a base `ExeFS`, overriding `main.npdm` (when non-empty) and
-/// any matching NSO modules while preserving untouched base modules in canonical HOS load order.
+/// Applies an update `ExeFS` onto a base `ExeFS` following Horizon OS update semantics:
+/// when the update supplies an `ExeFS` (`main.npdm` or any NSO module), it replaces the base
+/// `ExeFS` completely in canonical HOS load order so stale base NSOs removed in the update are
+/// never retained. When the update `ExeFS` is empty, the base `ExeFS` is preserved.
 #[must_use]
 pub fn overlay_exefs(base: &ExefsExtracted, update: &ExefsExtracted) -> ExefsExtracted {
-    let npdm_bytes = if update.npdm_bytes.is_empty() {
-        base.npdm_bytes.clone()
+    let source = if !update.npdm_bytes.is_empty() || !update.modules.is_empty() {
+        update
     } else {
-        update.npdm_bytes.clone()
+        base
     };
     let mut modules = Vec::new();
     for canonical_name in EXEFS_NSO_LOAD_ORDER {
-        if let Some(m) = update.modules.iter().find(|m| m.name == canonical_name) {
-            modules.push(m.clone());
-        } else if let Some(m) = base.modules.iter().find(|m| m.name == canonical_name) {
+        if let Some(m) = source.modules.iter().find(|m| m.name == canonical_name) {
             modules.push(m.clone());
         }
     }
     ExefsExtracted {
-        npdm_bytes,
+        npdm_bytes: source.npdm_bytes.clone(),
         modules,
     }
 }
@@ -591,21 +643,35 @@ impl<R: Read + Seek> NcaArchive<R> {
                 continue;
             }
 
-            let _ = check_range(
-                fs_hdr.data_offset_in_section,
-                fs_hdr.data_size,
-                section.size,
-            )?;
+            if fs_hdr.encryption_type == NcaEncryptionType::AesCtrEx {
+                let bktr = fs_hdr
+                    .bktr
+                    .ok_or(ContainerError::InvalidField("bktr patch info missing"))?;
+                let _ = fs_hdr
+                    .data_offset_in_section
+                    .checked_add(fs_hdr.data_size)
+                    .ok_or(ContainerError::Overflow)?;
+                let _ = check_range(bktr.indirect_offset, bktr.indirect_size, section.size)?;
+                let _ = check_range(bktr.aes_ctr_ex_offset, bktr.aes_ctr_ex_size, section.size)?;
+            } else {
+                let _ = check_range(
+                    fs_hdr.data_offset_in_section,
+                    fs_hdr.data_size,
+                    section.size,
+                )?;
+            }
             let nca_offset = section
                 .offset
                 .checked_add(fs_hdr.data_offset_in_section)
                 .ok_or(ContainerError::Overflow)?;
             let crypto = match fs_hdr.encryption_type {
                 NcaEncryptionType::None => NcaSectionCrypto::None,
-                NcaEncryptionType::AesCtr => NcaSectionCrypto::AesCtr {
-                    key: self.section_key,
-                    iv_upper8: fs_hdr.ctr_iv_upper8,
-                },
+                NcaEncryptionType::AesCtr | NcaEncryptionType::AesCtrEx => {
+                    NcaSectionCrypto::AesCtr {
+                        key: self.section_key,
+                        iv_upper8: fs_hdr.ctr_iv_upper8,
+                    }
+                }
             };
 
             return Ok(Some(NcaRomFsRegion {
@@ -613,6 +679,10 @@ impl<R: Read + Seek> NcaArchive<R> {
                 nca_offset,
                 size: fs_hdr.data_size,
                 crypto,
+                section_nca_offset: section.offset,
+                section_size: section.size,
+                data_offset_in_section: fs_hdr.data_offset_in_section,
+                bktr: fs_hdr.bktr,
             }));
         }
 
@@ -786,6 +856,58 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         }
     };
 
+    let bktr = if encryption_type == NcaEncryptionType::AesCtrEx {
+        let indirect_offset = read_u64_le(fs_hdr, 0x100)?;
+        let indirect_size = read_u64_le(fs_hdr, 0x108)?;
+        let indirect_header = read_array::<16>(fs_hdr, 0x110)?;
+        let aes_ctr_ex_offset = read_u64_le(fs_hdr, 0x120)?;
+        let aes_ctr_ex_size = read_u64_le(fs_hdr, 0x128)?;
+        let aes_ctr_ex_header = read_array::<16>(fs_hdr, 0x130)?;
+
+        if indirect_size == 0 || aes_ctr_ex_size == 0 {
+            return Err(ContainerError::InvalidField("bktr patch info empty table"));
+        }
+        let indirect_end = indirect_offset
+            .checked_add(indirect_size)
+            .ok_or(ContainerError::Overflow)?;
+        if indirect_end > aes_ctr_ex_offset {
+            return Err(ContainerError::InvalidField(
+                "bktr indirect table overlaps aes_ctr_ex table",
+            ));
+        }
+        if indirect_header[0..4] != BKTR_MAGIC || aes_ctr_ex_header[0..4] != BKTR_MAGIC {
+            let found = if indirect_header[0..4] == BKTR_MAGIC {
+                [
+                    aes_ctr_ex_header[0],
+                    aes_ctr_ex_header[1],
+                    aes_ctr_ex_header[2],
+                    aes_ctr_ex_header[3],
+                ]
+            } else {
+                [
+                    indirect_header[0],
+                    indirect_header[1],
+                    indirect_header[2],
+                    indirect_header[3],
+                ]
+            };
+            return Err(ContainerError::InvalidMagic {
+                expected: BKTR_MAGIC,
+                found,
+            });
+        }
+        Some(NcaBktrInfo {
+            indirect_offset,
+            indirect_size,
+            indirect_header,
+            aes_ctr_ex_offset,
+            aes_ctr_ex_size,
+            aes_ctr_ex_header,
+        })
+    } else {
+        None
+    };
+
     let upper_iv_le = read_u64_le(fs_hdr, 0x140)?;
     let ctr_iv_upper8 = upper_iv_le.to_be_bytes();
 
@@ -797,6 +919,7 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         data_offset_in_section,
         data_size,
         ctr_iv_upper8,
+        bktr,
     })
 }
 
@@ -806,7 +929,7 @@ mod tests {
     use crate::loader::ExefsModuleInput;
 
     #[test]
-    fn overlay_exefs_overrides_matching_modules_adds_new_and_preserves_canonical_order() {
+    fn overlay_exefs_replaces_base_wholly_when_update_present_and_preserves_base_when_empty() {
         let base = ExefsExtracted {
             npdm_bytes: b"BASE_NPDM".to_vec(),
             modules: vec![
@@ -819,6 +942,10 @@ mod tests {
                     bytes: b"BASE_MAIN".to_vec(),
                 },
                 ExefsModuleInput {
+                    name: String::from("subsdk0"),
+                    bytes: b"STALE_BASE_SUB0".to_vec(),
+                },
+                ExefsModuleInput {
                     name: String::from("sdk"),
                     bytes: b"BASE_SDK".to_vec(),
                 },
@@ -828,8 +955,8 @@ mod tests {
             npdm_bytes: b"UPD_NPDM".to_vec(),
             modules: vec![
                 ExefsModuleInput {
-                    name: String::from("subsdk0"),
-                    bytes: b"UPD_SUB0".to_vec(),
+                    name: String::from("sdk"),
+                    bytes: b"UPD_SDK".to_vec(),
                 },
                 ExefsModuleInput {
                     name: String::from("main"),
@@ -837,21 +964,81 @@ mod tests {
                 },
             ],
         };
-        let merged = overlay_exefs(&base, &update);
-        assert_eq!(merged.npdm_bytes, b"UPD_NPDM");
-        let names: Vec<&str> = merged.modules.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, vec!["rtld", "main", "subsdk0", "sdk"]);
-        assert_eq!(merged.modules[0].bytes, b"BASE_RTLD");
-        assert_eq!(merged.modules[1].bytes, b"UPD_MAIN");
-        assert_eq!(merged.modules[2].bytes, b"UPD_SUB0");
-        assert_eq!(merged.modules[3].bytes, b"BASE_SDK");
+        let replaced = overlay_exefs(&base, &update);
+        assert_eq!(replaced.npdm_bytes, b"UPD_NPDM");
+        let names: Vec<&str> = replaced.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "sdk"]);
+        assert_eq!(replaced.modules[0].bytes, b"UPD_MAIN");
+        assert_eq!(replaced.modules[1].bytes, b"UPD_SDK");
 
-        let empty_npdm_upd = ExefsExtracted {
+        let empty_upd = ExefsExtracted {
             npdm_bytes: Vec::new(),
             modules: Vec::new(),
         };
-        let fallback = overlay_exefs(&base, &empty_npdm_upd);
+        let fallback = overlay_exefs(&base, &empty_upd);
         assert_eq!(fallback.npdm_bytes, b"BASE_NPDM");
-        assert_eq!(fallback.modules.len(), 3);
+        let fallback_names: Vec<&str> = fallback.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(fallback_names, vec!["rtld", "main", "subsdk0", "sdk"]);
+    }
+
+    #[test]
+    fn parse_fs_header_aes_ctr_ex_validates_bktr_patch_info_fail_closed() {
+        use super::{BKTR_MAGIC, ContainerError, IVFC_MAGIC, NcaEncryptionType, parse_fs_header};
+        let mut hdr = [0u8; 0x200];
+        hdr[0..2].copy_from_slice(&2u16.to_le_bytes());
+        hdr[2] = 0; // RomFs
+        hdr[3] = 3; // HierarchicalIntegrity
+        hdr[4] = 4; // AesCtrEx
+        hdr[0x08..0x0C].copy_from_slice(&IVFC_MAGIC);
+        hdr[0x14..0x18].copy_from_slice(&7u32.to_le_bytes());
+        // Level 6 (index 5): offset 0x200, size 0x1000
+        let lvl6 = 0x18 + 5 * 0x18;
+        hdr[lvl6..lvl6 + 8].copy_from_slice(&0x200u64.to_le_bytes());
+        hdr[lvl6 + 8..lvl6 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        // Valid NcaPatchInfo at 0x100..0x140
+        hdr[0x100..0x108].copy_from_slice(&0x2000u64.to_le_bytes());
+        hdr[0x108..0x110].copy_from_slice(&0x8000u64.to_le_bytes());
+        hdr[0x110..0x114].copy_from_slice(&BKTR_MAGIC);
+        hdr[0x120..0x128].copy_from_slice(&0xA000u64.to_le_bytes());
+        hdr[0x128..0x130].copy_from_slice(&0x8000u64.to_le_bytes());
+        hdr[0x130..0x134].copy_from_slice(&BKTR_MAGIC);
+
+        let parsed = parse_fs_header(&hdr).expect("valid bktr fs header");
+        assert_eq!(parsed.encryption_type, NcaEncryptionType::AesCtrEx);
+        let bktr = parsed.bktr.expect("bktr present");
+        assert_eq!(bktr.indirect_offset, 0x2000);
+        assert_eq!(bktr.aes_ctr_ex_offset, 0xA000);
+
+        // Empty indirect_size fails closed.
+        let mut empty_ind = hdr;
+        empty_ind[0x108..0x110].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            parse_fs_header(&empty_ind),
+            Err(ContainerError::InvalidField("bktr patch info empty table"))
+        );
+
+        // Overlapping indirect and aes_ctr_ex tables fail closed.
+        let mut overlap = hdr;
+        overlap[0x120..0x128].copy_from_slice(&0x9FFF_u64.to_le_bytes());
+        assert_eq!(
+            parse_fs_header(&overlap),
+            Err(ContainerError::InvalidField(
+                "bktr indirect table overlaps aes_ctr_ex table"
+            ))
+        );
+
+        // Bad magic in indirect or aes_ctr_ex header fails closed.
+        let mut bad_ind_magic = hdr;
+        bad_ind_magic[0x110] = b'X';
+        assert!(matches!(
+            parse_fs_header(&bad_ind_magic),
+            Err(ContainerError::InvalidMagic { .. })
+        ));
+        let mut bad_aes_magic = hdr;
+        bad_aes_magic[0x130] = b'Y';
+        assert!(matches!(
+            parse_fs_header(&bad_aes_magic),
+            Err(ContainerError::InvalidMagic { .. })
+        ));
     }
 }

@@ -6,6 +6,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::container::crypto::sha256;
 use crate::container::keys::KeySet;
 use crate::container::nca::{NCA_HEADER_SIZE, NcaArchive, NcaContentType};
 use crate::container::nsp::{
@@ -55,6 +56,8 @@ pub const MAX_HFS0_STRTAB_BYTES: usize = 0x0010_0000;
 pub const XCI_SECURE_PARTITION: &str = "secure";
 
 const MAX_TICKET_BYTES: usize = 4096;
+/// Defensive upper bound on the leading hashed region of a single `HFS0` entry (16 MiB).
+pub const MAX_HFS0_HASH_BYTES: usize = 0x0100_0000;
 
 /// Parsed metadata for a single file or partition inside an `HFS0` archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +138,34 @@ impl<R: Read + Seek> Hfs0Archive<R> {
             .ok_or(ContainerError::Overflow)
     }
 
-    /// Reads the complete payload of `entry` into a `Vec<u8>`, rejecting sizes above `max_bytes`.
+    /// Verifies the SHA-256 digest of `entry`'s leading `hash_size` bytes when `hash_size > 0`.
+    ///
+    /// Fails closed if `hash_size > entry.size`, exceeds [`MAX_HFS0_HASH_BYTES`], or if the
+    /// computed digest does not match `entry.sha256`.
+    pub fn verify_entry_hash(&mut self, entry: &Hfs0Entry) -> Result<(), ContainerError> {
+        if entry.hash_size == 0 {
+            return Ok(());
+        }
+        let hash_len_u64 = u64::from(entry.hash_size);
+        let _ = check_range(0, hash_len_u64, entry.size)?;
+        let hash_len = usize::try_from(entry.hash_size).map_err(|_| ContainerError::Overflow)?;
+        if hash_len > MAX_HFS0_HASH_BYTES {
+            return Err(ContainerError::LimitExceeded {
+                what: "hfs0 entry hash_size",
+                limit: MAX_HFS0_HASH_BYTES,
+                actual: hash_len,
+            });
+        }
+        let mut buf = vec![0u8; hash_len];
+        self.read_entry_range_exact(entry, 0, &mut buf)?;
+        if sha256(&buf) != entry.sha256 {
+            return Err(ContainerError::InvalidField("hfs0 entry sha256 mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Reads the complete payload of `entry` into a `Vec<u8>`, rejecting sizes above `max_bytes`
+    /// and verifying the entry's SHA-256 digest when `hash_size > 0`.
     pub fn read_entry_bounded(
         &mut self,
         entry: &Hfs0Entry,
@@ -153,6 +183,18 @@ impl<R: Read + Seek> Hfs0Archive<R> {
         self.reader.seek(SeekFrom::Start(stream_pos))?;
         let mut out = vec![0u8; len];
         self.reader.read_exact(&mut out)?;
+        if entry.hash_size > 0 {
+            let hash_len =
+                usize::try_from(entry.hash_size).map_err(|_| ContainerError::Overflow)?;
+            let prefix = out.get(..hash_len).ok_or(ContainerError::OutOfBounds {
+                offset: 0,
+                size: u64::from(entry.hash_size),
+                limit: entry.size,
+            })?;
+            if sha256(prefix) != entry.sha256 {
+                return Err(ContainerError::InvalidField("hfs0 entry sha256 mismatch"));
+            }
+        }
         Ok(out)
     }
 
@@ -276,13 +318,15 @@ impl<R: Read + Seek> XciArchive<R> {
         self.root_hfs0.entries()
     }
 
-    /// Opens a named inner `HFS0` partition (such as `"secure"`), consuming the outer reader.
-    pub fn open_partition(self, name: &str) -> Result<Hfs0Archive<R>, ContainerError> {
+    /// Opens a named inner `HFS0` partition (such as `"secure"`), verifying its root `HFS0`
+    /// SHA-256 hash when `hash_size > 0` and consuming the outer reader.
+    pub fn open_partition(mut self, name: &str) -> Result<Hfs0Archive<R>, ContainerError> {
         let entry = self
             .root_hfs0
             .find_entry(name)
             .ok_or(ContainerError::InvalidField("missing xci partition"))?
             .clone();
+        self.root_hfs0.verify_entry_hash(&entry)?;
         let abs_offset = self.root_hfs0.entry_stream_offset(&entry)?;
         let reader = self.root_hfs0.into_inner();
         Hfs0Archive::open_subrange(reader, abs_offset, entry.size)
@@ -328,6 +372,7 @@ impl XciProgramExtractor {
             secure.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
             if hdr_info.content_type == NcaContentType::Program {
+                secure.verify_entry_hash(entry)?;
                 let nca_offset = secure.entry_stream_offset(entry)?;
                 found_program = Some((nca_offset, entry.size, hdr_info.rights_id));
                 break;
@@ -394,11 +439,13 @@ impl XciProgramExtractor {
             }
             match hdr_info.content_type {
                 NcaContentType::Data | NcaContentType::PublicData => {
+                    secure.verify_entry_hash(entry)?;
                     let nca_offset = secure.entry_stream_offset(entry)?;
                     data_candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
                     break;
                 }
                 NcaContentType::Program => {
+                    secure.verify_entry_hash(entry)?;
                     let nca_offset = secure.entry_stream_offset(entry)?;
                     let _ = program_fallback.get_or_insert((
                         nca_offset,
@@ -1037,5 +1084,66 @@ mod tests {
             Hfs0Archive::open(Cursor::new(&trunc_entry)),
             Err(ContainerError::OutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn hfs0_sha256_verification_passes_intact_and_fails_closed_on_tamper() {
+        let valid = build_synthetic_hfs0(&[("payload.bin", b"TRUSTED_HFS0_BYTES")]);
+        let mut hfs0 = Hfs0Archive::open(Cursor::new(valid.clone())).expect("open valid hfs0");
+        let entry = hfs0.find_entry("payload.bin").expect("entry").clone();
+        hfs0.verify_entry_hash(&entry).expect("valid hash");
+        assert_eq!(
+            hfs0.read_entry_bounded(&entry, 128).expect("read"),
+            b"TRUSTED_HFS0_BYTES"
+        );
+
+        // Flip 1 byte in the payload -> both verify_entry_hash and read_entry_bounded fail closed.
+        let mut tampered = valid.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let mut bad_hfs0 = Hfs0Archive::open(Cursor::new(tampered)).expect("open tampered hfs0");
+        let bad_entry = bad_hfs0.find_entry("payload.bin").expect("entry").clone();
+        assert_eq!(
+            bad_hfs0.verify_entry_hash(&bad_entry),
+            Err(ContainerError::InvalidField("hfs0 entry sha256 mismatch"))
+        );
+        assert_eq!(
+            bad_hfs0.read_entry_bounded(&bad_entry, 128),
+            Err(ContainerError::InvalidField("hfs0 entry sha256 mismatch"))
+        );
+
+        // hash_size == 0 skips hash check; hash_size > entry.size fails closed.
+        let mut zero_hash = valid.clone();
+        zero_hash[HFS0_HEADER_SIZE + 20..HFS0_HEADER_SIZE + 24]
+            .copy_from_slice(&0u32.to_le_bytes());
+        let zlast = zero_hash.len() - 1;
+        zero_hash[zlast] ^= 0xFF;
+        let mut zhfs0 = Hfs0Archive::open(Cursor::new(zero_hash)).expect("open zero hash_size");
+        let zentry = zhfs0.find_entry("payload.bin").expect("entry").clone();
+        zhfs0.verify_entry_hash(&zentry).expect("hash_size=0 ok");
+
+        let mut oob_hash = valid;
+        oob_hash[HFS0_HEADER_SIZE + 20..HFS0_HEADER_SIZE + 24]
+            .copy_from_slice(&999u32.to_le_bytes());
+        let mut ohfs0 = Hfs0Archive::open(Cursor::new(oob_hash)).expect("open oob hash_size");
+        let oentry = ohfs0.find_entry("payload.bin").expect("entry").clone();
+        assert!(matches!(
+            ohfs0.verify_entry_hash(&oentry),
+            Err(ContainerError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            ohfs0.read_entry_bounded(&oentry, 128),
+            Err(ContainerError::OutOfBounds { .. })
+        ));
+
+        // Tampering the secure partition header inside an XCI fails closed in open_secure_partition.
+        let mut xci = build_synthetic_xci(&[("a.bin", b"HELLO")]);
+        let xci_last = xci.len() - 1;
+        xci[xci_last] ^= 0x80;
+        let parsed = XciArchive::open(Cursor::new(xci)).expect("open xci header");
+        assert_eq!(
+            parsed.open_secure_partition().unwrap_err(),
+            ContainerError::InvalidField("hfs0 entry sha256 mismatch")
+        );
     }
 }

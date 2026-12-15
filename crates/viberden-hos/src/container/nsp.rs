@@ -515,6 +515,10 @@ mod tests {
                 nca_offset: 0,
                 size: 0,
                 crypto: NcaSectionCrypto::None,
+                section_nca_offset: 0,
+                section_size: 0,
+                data_offset_in_section: 0,
+                bktr: None,
             });
         assert_eq!(romfs_region.section_index, 1);
         assert_eq!(romfs_region.size, 192);

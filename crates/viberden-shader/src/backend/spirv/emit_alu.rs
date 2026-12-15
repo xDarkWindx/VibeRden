@@ -5,18 +5,17 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit::SpirvBuilder;
 use crate::backend::spirv::ops::{
     GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB, GLSL_FLOOR,
-    GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_PACK_HALF_2X16,
-    GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX,
-    GLSL_UMIN, GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
+    GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS,
+    GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
+    GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
-    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
-    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
-    OP_IADD, OP_IEQUAL, OP_IMUL, OP_INOT_EQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT,
-    OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_NOT, OP_SELECT, OP_SGREATER_THAN,
-    OP_SGREATER_THAN_EQUAL, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC,
-    OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN, OP_SLESS_THAN_EQUAL, OP_SMUL_EXTENDED, OP_UGREATER_THAN,
-    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL, OP_UMUL_EXTENDED, cmp_f32_opcode,
-    push_op,
+    OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
+    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_IADD, OP_IEQUAL,
+    OP_IMUL, OP_INOT_EQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_NOT_EQUAL,
+    OP_LOGICAL_OR, OP_NOT, OP_SELECT, OP_SGREATER_THAN, OP_SGREATER_THAN_EQUAL,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN,
+    OP_SLESS_THAN_EQUAL, OP_SMUL_EXTENDED, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
+    OP_ULESS_THAN_EQUAL, OP_UMUL_EXTENDED, cmp_f32_opcode, push_op,
 };
 use crate::contract::ShaderError;
 use crate::ir::{CmpOp, Inst, ValueId};
@@ -269,6 +268,109 @@ pub(super) fn emit_alu_inst(
     Ok(Some(res))
 }
 
+fn spv_bin(b: &mut SpirvBuilder<'_>, op: u16, ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id();
+    push_op(&mut b.body, op, &[ty, id, a, c]);
+    id
+}
+
+fn spv_sel(b: &mut SpirvBuilder<'_>, ty: u32, cond: u32, t: u32, f: u32) -> u32 {
+    let id = b.alloc_id();
+    push_op(&mut b.body, OP_SELECT, &[ty, id, cond, t, f]);
+    id
+}
+
+/// Exact bitwise IEEE-754 F32 -> F16 Round-to-Nearest-Even (RN) conversion (`D-W17-2`).
+///
+/// Handles subnormals, ties-to-even, overflow to `±Inf`, `-0.0` sign preservation, and NaN
+/// quiet-bit preservation identically across AMD, NVIDIA, and lavapipe without extra extensions.
+fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
+    let u32_ty = b.ty_u32;
+    let bool_ty = b.ty_bool;
+    let bits = b.alloc_id();
+    push_op(&mut b.body, OP_BITCAST, &[u32_ty, bits, f32_id]);
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c13 = b.const_u32(13);
+    let c16 = b.const_u32(16);
+    let c23 = b.const_u32(23);
+    let c_sub_min_exp = b.const_u32(102);
+    let c_sub_shift_base = b.const_u32(126);
+    let c_sign_mask = b.const_u32(0x8000);
+    let c_abs_mask = b.const_u32(0x7FFF_FFFF);
+    let c_bias_diff = b.const_u32(0x3800_0000);
+    let c_round_half_m1 = b.const_u32(0x0FFF);
+    let c_frac_mask = b.const_u32(0x007F_FFFF);
+    let c_imp_one = b.const_u32(0x0080_0000);
+    let c_zero_thresh = b.const_u32(0x3300_0000);
+    let c_min_norm = b.const_u32(0x3880_0000);
+    let c_ovf_thresh = b.const_u32(0x477F_F000);
+    let c_f16_inf = b.const_u32(0x7C00);
+    let c_f32_inf = b.const_u32(0x7F80_0000);
+    let c_nan_mask = b.const_u32(0x03FF);
+    let c_qnan_tag = b.const_u32(0x7E00);
+
+    let sign_shift = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, bits, c16);
+    let sign = spv_bin(b, OP_BITWISE_AND, u32_ty, sign_shift, c_sign_mask);
+    let abs = spv_bin(b, OP_BITWISE_AND, u32_ty, bits, c_abs_mask);
+
+    // Normal path: 0x3880_0000 <= abs < 0x477F_F000.
+    let shifted = spv_bin(b, OP_ISUB, u32_ty, abs, c_bias_diff);
+    let half_base = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, shifted, c13);
+    let lsb = spv_bin(b, OP_BITWISE_AND, u32_ty, half_base, c1);
+    let round_bias = spv_bin(b, OP_IADD, u32_ty, c_round_half_m1, lsb);
+    let rounded = spv_bin(b, OP_IADD, u32_ty, shifted, round_bias);
+    let normal_res = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, rounded, c13);
+
+    // Subnormal / underflow path: abs < 0x3880_0000 (shift clamped to 14..=24 to avoid UB).
+    let exp_f32 = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, abs, c23);
+    let clamped_exp = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            u32_ty,
+            clamped_exp,
+            b.glsl_ext_id,
+            GLSL_UMAX,
+            exp_f32,
+            c_sub_min_exp,
+        ],
+    );
+    let shift = spv_bin(b, OP_ISUB, u32_ty, c_sub_shift_base, clamped_exp);
+    let frac = spv_bin(b, OP_BITWISE_AND, u32_ty, abs, c_frac_mask);
+    let mant = spv_bin(b, OP_BITWISE_OR, u32_ty, frac, c_imp_one);
+    let sub_base = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, mant, shift);
+    let shift_m1 = spv_bin(b, OP_ISUB, u32_ty, shift, c1);
+    let half_bit = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, u32_ty, c1, shift_m1);
+    let one_shl = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, u32_ty, c1, shift);
+    let rem_mask = spv_bin(b, OP_ISUB, u32_ty, one_shl, c1);
+    let rem = spv_bin(b, OP_BITWISE_AND, u32_ty, mant, rem_mask);
+    let rem_gt = spv_bin(b, OP_UGREATER_THAN, bool_ty, rem, half_bit);
+    let rem_eq = spv_bin(b, OP_IEQUAL, bool_ty, rem, half_bit);
+    let sub_lsb = spv_bin(b, OP_BITWISE_AND, u32_ty, sub_base, c1);
+    let sub_odd = spv_bin(b, OP_INOT_EQUAL, bool_ty, sub_lsb, c0);
+    let tie_odd = spv_bin(b, OP_LOGICAL_AND, bool_ty, rem_eq, sub_odd);
+    let round_up = spv_bin(b, OP_LOGICAL_OR, bool_ty, rem_gt, tie_odd);
+    let inc = spv_sel(b, u32_ty, round_up, c1, c0);
+    let sub_rounded = spv_bin(b, OP_IADD, u32_ty, sub_base, inc);
+    let is_zero = spv_bin(b, OP_ULESS_THAN_EQUAL, bool_ty, abs, c_zero_thresh);
+    let sub_or_zero = spv_sel(b, u32_ty, is_zero, c0, sub_rounded);
+
+    // NaN / Inf / overflow selection.
+    let is_sub = spv_bin(b, OP_ULESS_THAN, bool_ty, abs, c_min_norm);
+    let fin = spv_sel(b, u32_ty, is_sub, sub_or_zero, normal_res);
+    let is_ovf = spv_bin(b, OP_UGREATER_THAN_EQUAL, bool_ty, abs, c_ovf_thresh);
+    let inf_or_fin = spv_sel(b, u32_ty, is_ovf, c_f16_inf, fin);
+    let is_nan = spv_bin(b, OP_UGREATER_THAN, bool_ty, abs, c_f32_inf);
+    let nan_pay = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, abs, c13);
+    let nan_low = spv_bin(b, OP_BITWISE_AND, u32_ty, nan_pay, c_nan_mask);
+    let nan_val = spv_bin(b, OP_BITWISE_OR, u32_ty, c_qnan_tag, nan_low);
+    let mag = spv_sel(b, u32_ty, is_nan, nan_val, inf_or_fin);
+    spv_bin(b, OP_BITWISE_OR, u32_ty, sign, mag)
+}
+
 fn emit_pack_half_2x16(
     b: &mut SpirvBuilder,
     lo: ValueId,
@@ -276,20 +378,11 @@ fn emit_pack_half_2x16(
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
     let (llo, lhi) = (lookup_val(lo, val_map)?, lookup_val(hi, val_map)?);
-    let ty_v2f = b.ty_vec2_f32();
-    let vec_id = b.alloc_id();
-    let res_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_COMPOSITE_CONSTRUCT,
-        &[ty_v2f, vec_id, llo, lhi],
-    );
-    push_op(
-        &mut b.body,
-        OP_EXT_INST,
-        &[b.ty_u32, res_id, b.glsl_ext_id, GLSL_PACK_HALF_2X16, vec_id],
-    );
-    Ok(res_id)
+    let h_lo = emit_f32_to_f16_rn(b, llo);
+    let h_hi = emit_f32_to_f16_rn(b, lhi);
+    let c16 = b.const_u32(16);
+    let hi_shifted = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, b.ty_u32, h_hi, c16);
+    Ok(spv_bin(b, OP_BITWISE_OR, b.ty_u32, h_lo, hi_shifted))
 }
 
 fn emit_unpack_half_2x16(
@@ -313,4 +406,53 @@ fn emit_unpack_half_2x16(
         &[b.ty_f32, res_id, vec_id, u32::from(high)],
     );
     Ok(res_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::spirv::emit_spirv;
+    use crate::backend::spirv::ops::{GLSL_UMAX, OP_EXT_INST, OP_SELECT};
+    use crate::contract::{DeviceCaps, ShaderStage};
+    use crate::ir::{Inst, IrProgram, IrType};
+
+    fn parse_ops(words: &[u32]) -> Vec<(u16, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let w = words[i];
+            let wc = (w >> 16) as usize;
+            let op = (w & 0xFFFF) as u16;
+            let start = i.saturating_add(1);
+            let end = i.saturating_add(wc);
+            out.push((op, words[start..end].to_vec()));
+            i = end;
+        }
+        out
+    }
+
+    #[test]
+    fn pack_half_2x16_emits_exact_bitwise_rn_without_glsl_pack_half() {
+        let mut prog = IrProgram::new(ShaderStage::Compute);
+        let b0 = prog.new_block();
+        let a = prog.emit(b0, Some(IrType::F32), Inst::ConstF32(1.5_f32.to_bits()));
+        let c = prog.emit(b0, Some(IrType::F32), Inst::ConstF32((-0.0_f32).to_bits()));
+        let _packed = prog.emit(b0, Some(IrType::U32), Inst::PackHalf2x16(a, c));
+        prog.emit(b0, None, Inst::Return);
+
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        let ops = parse_ops(&spv);
+        // Must NOT emit GLSL.std.450 PackHalf2x16 (ext inst 58).
+        assert!(
+            !ops.iter()
+                .any(|(op, args)| *op == OP_EXT_INST && args.get(3) == Some(&58))
+        );
+        // Must emit GLSL UMax (clamping subnormal shift) and OpSelects for RN/subnormal/overflow/NaN.
+        let umax_cnt = ops
+            .iter()
+            .filter(|(op, args)| *op == OP_EXT_INST && args.get(3) == Some(&GLSL_UMAX))
+            .count();
+        assert_eq!(umax_cnt, 2);
+        let sel_cnt = ops.iter().filter(|(op, _)| *op == OP_SELECT).count();
+        assert!(sel_cnt >= 10, "expected >= 10 OpSelects, got {sel_cnt}");
+    }
 }

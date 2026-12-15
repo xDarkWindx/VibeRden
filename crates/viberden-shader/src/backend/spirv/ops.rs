@@ -184,7 +184,6 @@ pub(super) const GLSL_FMAX: u32 = 40;
 pub(super) const GLSL_UMAX: u32 = 41;
 pub(super) const GLSL_SMAX: u32 = 42;
 pub(super) const GLSL_FMA: u32 = 50;
-pub(super) const GLSL_PACK_HALF_2X16: u32 = 58;
 pub(super) const GLSL_UNPACK_HALF_2X16: u32 = 62;
 pub(super) const GLSL_FIND_SMSB: u32 = 74;
 pub(super) const GLSL_FIND_UMSB: u32 = 75;

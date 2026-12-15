@@ -19,7 +19,7 @@ use viberden_session::{
     AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, SystemLanguage,
     SystemLocaleConfig, SystemRegion, VSyncMode,
 };
-use viberden_theme::GuiSettings;
+use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
 
 const MAX_LOG_LINES: usize = 500;
@@ -200,8 +200,36 @@ impl RuntimeSettings {
         out
     }
 
-    /// Parses settings from a `key=value` string, failing closed on invalid values.
+    /// Validates display, locale, and string fields (rejecting control characters).
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.display
+            .validate()
+            .map_err(|e| format!("invalid display config: {e}"))?;
+        self.locale
+            .validate()
+            .map_err(|e| format!("invalid locale config: {e}"))?;
+        check_no_control_chars("time_zone", &self.locale.time_zone)?;
+        check_no_control_chars("gpu_filter", &self.gpu_filter)?;
+        if let Some(ref d) = self.nand_dir {
+            check_no_control_chars("nand_dir", d)?;
+        }
+        if let Some(ref d) = self.save_dir {
+            check_no_control_chars("save_dir", d)?;
+        }
+        if let Some(ref d) = self.mod_dir {
+            check_no_control_chars("mod_dir", d)?;
+        }
+        Ok(())
+    }
+
+    /// Parses settings from a `key=value` string, failing closed on unknown keys, oversized input, or invalid values.
     pub(crate) fn from_kv_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_SETTINGS_BYTES {
+            return Err(format!(
+                "settings payload exceeds {MAX_SETTINGS_BYTES} bytes ({} bytes)",
+                raw.len()
+            ));
+        }
         let mut cfg = Self::default();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -275,15 +303,10 @@ impl RuntimeSettings {
                 "mod_dir" => {
                     cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
                 }
-                _ => {}
+                other => return Err(format!("unknown key `{other}`")),
             }
         }
-        cfg.display
-            .validate()
-            .map_err(|e| format!("invalid display config: {e}"))?;
-        cfg.locale
-            .validate()
-            .map_err(|e| format!("invalid locale config: {e}"))?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -1211,27 +1234,62 @@ pub(crate) fn runtime_settings_file_path() -> PathBuf {
     PathBuf::from("viberden-runtime.cfg")
 }
 
-/// Loads [`RuntimeSettings`] from disk, returning any non-silent diagnostic message.
+/// Loads [`RuntimeSettings`] from disk with a bounded read, returning any non-silent diagnostic message.
 #[must_use]
 pub(crate) fn load_runtime_settings_from(path: &Path) -> (RuntimeSettings, Option<String>) {
-    match fs::read_to_string(path) {
-        Ok(raw) => match RuntimeSettings::from_kv_str(&raw) {
-            Ok(cfg) => (cfg, None),
-            Err(err) => (
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (RuntimeSettings::default(), None);
+        }
+        Err(err) => {
+            return (
                 RuntimeSettings::default(),
                 Some(format!(
-                    "Configuração `{}` inválida ({err}); usando padrões.",
+                    "Falha ao ler `{}` ({err}); usando padrões.",
                     path.display()
                 )),
-            ),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            (RuntimeSettings::default(), None)
+            );
         }
-        Err(err) => (
+    };
+    let cap_plus_one = u64::try_from(MAX_SETTINGS_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(cap_plus_one).read_to_end(&mut buf) {
+        return (
             RuntimeSettings::default(),
             Some(format!(
                 "Falha ao ler `{}` ({err}); usando padrões.",
+                path.display()
+            )),
+        );
+    }
+    if buf.len() > MAX_SETTINGS_BYTES {
+        return (
+            RuntimeSettings::default(),
+            Some(format!(
+                "Configuração `{}` excede o limite de {MAX_SETTINGS_BYTES} bytes; usando padrões.",
+                path.display()
+            )),
+        );
+    }
+    let raw = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                RuntimeSettings::default(),
+                Some(format!(
+                    "Configuração `{}` não é UTF-8 válido ({err}); usando padrões.",
+                    path.display()
+                )),
+            );
+        }
+    };
+    match RuntimeSettings::from_kv_str(&raw) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (
+            RuntimeSettings::default(),
+            Some(format!(
+                "Configuração `{}` inválida ({err}); usando padrões.",
                 path.display()
             )),
         ),
@@ -1243,16 +1301,22 @@ pub(crate) fn save_runtime_settings_to(
     path: &Path,
     runtime: &RuntimeSettings,
 ) -> Result<(), String> {
-    runtime
-        .display
-        .validate()
-        .map_err(|e| format!("Configuração gráfica inválida: {e}"))?;
-    runtime
-        .locale
-        .validate()
-        .map_err(|e| format!("Configuração de sistema inválida: {e}"))?;
-    fs::write(path, runtime.to_kv_string())
-        .map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
+    runtime.validate()?;
+    let body = runtime.to_kv_string();
+    if body.len() > MAX_SETTINGS_BYTES {
+        return Err(format!(
+            "Configuração excede o limite de {MAX_SETTINGS_BYTES} bytes ({} bytes)",
+            body.len()
+        ));
+    }
+    fs::write(path, body).map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
+}
+
+fn check_no_control_chars(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} contains disallowed control characters"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1683,5 +1747,87 @@ mod tests {
         rt.locale.docked_mode = DockedMode::Handheld;
         assert_eq!(rt.docked_label(), "Handheld");
         assert_eq!(rt.format_filter_aa_badge(), "FSR 1.0 (88%) + SMAA");
+    }
+
+    #[test]
+    fn runtime_settings_fail_closed_on_unknown_key_size_cap_and_control_chars() {
+        // Unknown key must fail closed.
+        let unknown_err = RuntimeSettings::from_kv_str("unknown_setting=123")
+            .expect_err("unknown key must be rejected");
+        assert!(unknown_err.contains("unknown key"), "got: {unknown_err}");
+
+        // Oversized payload must fail closed in from_kv_str, load_runtime_settings_from, and save_runtime_settings_to.
+        let oversized = format!("gpu_filter={}", "A".repeat(MAX_SETTINGS_BYTES));
+        assert!(oversized.len() > MAX_SETTINGS_BYTES);
+        let size_err = RuntimeSettings::from_kv_str(&oversized)
+            .expect_err("oversized payload must be rejected");
+        assert!(size_err.contains("exceeds"), "got: {size_err}");
+
+        let dir = make_test_dir("runtime-cfg-guards");
+        let cfg_path = dir.join("viberden-runtime.cfg");
+        fs::write(&cfg_path, &oversized).unwrap();
+        let (loaded, diag) = load_runtime_settings_from(&cfg_path);
+        assert_eq!(loaded, RuntimeSettings::default());
+        assert!(
+            diag.as_deref().is_some_and(|d| d.contains("excede")),
+            "expected size-cap diagnostic, got: {diag:?}"
+        );
+
+        let rt_big = RuntimeSettings {
+            gpu_filter: "A".repeat(MAX_SETTINGS_BYTES),
+            ..RuntimeSettings::default()
+        };
+        let save_big_err = save_runtime_settings_to(&cfg_path, &rt_big)
+            .expect_err("oversized save must be rejected");
+        assert!(save_big_err.contains("excede"), "got: {save_big_err}");
+
+        // Control chars (\n, \r, \0) must be rejected in gpu_filter, nand_dir, save_dir, mod_dir.
+        for bad in ["AMD\nvsync=immediate", "AMD\rRX", "AMD\0RX"] {
+            let rt_gpu = RuntimeSettings {
+                gpu_filter: bad.to_owned(),
+                ..RuntimeSettings::default()
+            };
+            assert!(
+                save_runtime_settings_to(&cfg_path, &rt_gpu).is_err(),
+                "gpu_filter control char must fail save: {bad:?}"
+            );
+
+            let rt_nand = RuntimeSettings {
+                nand_dir: Some(bad.to_owned()),
+                ..RuntimeSettings::default()
+            };
+            assert!(
+                save_runtime_settings_to(&cfg_path, &rt_nand).is_err(),
+                "nand_dir control char must fail save: {bad:?}"
+            );
+
+            let rt_save = RuntimeSettings {
+                save_dir: Some(bad.to_owned()),
+                ..RuntimeSettings::default()
+            };
+            assert!(
+                save_runtime_settings_to(&cfg_path, &rt_save).is_err(),
+                "save_dir control char must fail save: {bad:?}"
+            );
+
+            let rt_mod = RuntimeSettings {
+                mod_dir: Some(bad.to_owned()),
+                ..RuntimeSettings::default()
+            };
+            assert!(
+                save_runtime_settings_to(&cfg_path, &rt_mod).is_err(),
+                "mod_dir control char must fail save: {bad:?}"
+            );
+        }
+
+        // Control chars embedded inside a single KV line (\0) must also fail from_kv_str.
+        for field in ["gpu_filter", "nand_dir", "save_dir", "mod_dir"] {
+            let kv = format!("{field}=abc\0def\n");
+            let err = RuntimeSettings::from_kv_str(&kv)
+                .expect_err("NUL control char must fail from_kv_str");
+            assert!(err.contains("control"), "got: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

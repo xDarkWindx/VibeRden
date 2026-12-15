@@ -7558,6 +7558,99 @@ const fn apply_frame_stream_benchmark_gate(health: &mut HealthSummary, frame_tcp
     }
 }
 
+const MAX_CRASH_DEBUG_STRINGS: usize = 16;
+const MAX_CRASH_DEBUG_CHARS: usize = 256;
+const MAX_CRASH_SERVICE_GAPS: usize = 24;
+
+fn sanitize_crash_debug_string(msg: &str) -> String {
+    msg.chars()
+        .take(MAX_CRASH_DEBUG_CHARS)
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
+fn write_unclean_crash_diagnostics(
+    writer: &mut SessionLogWriter,
+    summary: &RunArtifactSummary<'_>,
+) -> Result<(), String> {
+    let report = summary.report;
+    let diag = summary.gpu_exec_diag;
+    let elapsed_ms = summary.elapsed_s * 1000.0;
+    let svc_hist = if report.svc_histogram.is_empty() {
+        String::from("none")
+    } else {
+        let mut s = String::new();
+        for (idx, (&imm, &count)) in report.svc_histogram.iter().enumerate() {
+            if idx > 0 {
+                s.push(' ');
+            }
+            let _ = write!(s, "0x{imm:02x}={count}");
+        }
+        s
+    };
+    writer.write_config_line(&format!(
+        "[Crash] steps={} ticks={} elapsed_ms={elapsed_ms:.3} svc_histogram={svc_hist}",
+        report.total_steps, report.total_ticks
+    ))?;
+
+    if !report.debug_strings.is_empty() {
+        let total = report.debug_strings.len();
+        let shown = total.min(MAX_CRASH_DEBUG_STRINGS);
+        writer.write_config_line(&format!(
+            "[Crash] debug_strings count={total} shown={shown}"
+        ))?;
+        let start = total.saturating_sub(shown);
+        if let Some(tail) = report.debug_strings.get(start..) {
+            for msg in tail {
+                let sanitized = sanitize_crash_debug_string(msg);
+                writer.write_config_line(&format!("[Crash][debug] {sanitized}"))?;
+            }
+        }
+    }
+
+    let mut ranked = report.service_gaps.ranked_entries();
+    ranked.sort_by(|a, b| {
+        b.triggered_fault_or_break
+            .cmp(&a.triggered_fault_or_break)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| a.key.service_name.cmp(&b.key.service_name))
+            .then_with(|| a.key.cmd_id.cmp(&b.key.cmd_id))
+    });
+    writer.write_config_line(&format!(
+        "[Crash] service_gaps count={} overflow={}",
+        ranked.len(),
+        report.service_gaps.overflow_count()
+    ))?;
+    for entry in ranked.iter().take(MAX_CRASH_SERVICE_GAPS) {
+        writer.write_config_line(&format!(
+            "[Crash][service_gap] kind={} service=\"{}\" cmd=0x{:x} hits={} causal={}",
+            gap_kind_str(entry.key.gap_kind),
+            json_escape(&entry.key.service_name),
+            entry.key.cmd_id,
+            entry.hit_count,
+            entry.triggered_fault_or_break
+        ))?;
+    }
+
+    writer.write_config_line(&format!(
+        "[Crash] gpu_diag vi_queued={} vi_displayed={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} compute_dispatches={} nvdrv_rejected={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={}",
+        report.gpu_counters.vi_queued_frames,
+        report.gpu_counters.vi_displayed_frames,
+        diag.submits_ok,
+        diag.clears_3d,
+        diag.draws_3d,
+        diag.blits_2d,
+        diag.blits_2d_cpu_fallback,
+        diag.dma_ops,
+        diag.compute_dispatches,
+        report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+        diag.nvdec_submits,
+        diag.nvdec_errors,
+        diag.vic_submits,
+        diag.vic_errors
+    ))
+}
+
 fn finish_run_session_artifacts(
     args: &RunArgs,
     session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
@@ -7594,6 +7687,7 @@ fn finish_run_session_artifacts(
         apply_frame_stream_benchmark_gate(&mut health, args.log.frame_tcp.is_some());
         if health.exit_marker != Some(ExitMarker::Clean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
+            write_unclean_crash_diagnostics(&mut writer, summary)?;
         }
         let duration_ms = summary.elapsed_s * 1000.0;
         let _ = writer.emit_stats_line(
@@ -22274,5 +22368,297 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&j_root);
+    }
+
+    fn build_unclean_crash_fixture() -> (super::RunReport, super::CliGpuExecDiagnostics) {
+        use std::collections::BTreeMap;
+        use viberden_hos::HeadlessGpuCounters;
+        use viberden_hos::ipc::{ServiceGapKey, ServiceGapKind, ServiceGapReport};
+
+        let mut report = super::RunReport {
+            stop_reason: StopReason::GuestBreak(viberden_hos::svc::BreakEvent {
+                reason: 0x1,
+                address: 0xDEAD_BEEF,
+                size: 4,
+                payload_u32: None,
+            }),
+            total_steps: 4200,
+            total_ticks: 99,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::new(),
+            gpu_counters: HeadlessGpuCounters::default(),
+        };
+        report.svc_histogram.insert(0x21, 7);
+        report.svc_histogram.insert(0x26, 1);
+        report.gpu_counters.vi_queued_frames = 3;
+        report.gpu_counters.vi_displayed_frames = 2;
+        report.gpu_counters.nvdrv_gpfifo_submits_rejected = 1;
+        for i in 0..16_u32 {
+            report.debug_strings.push(format!("msg_{i}"));
+        }
+        report
+            .debug_strings
+            .push(String::from("line1\r\nline2\nend"));
+        report.debug_strings.push("é".repeat(300));
+
+        let rec = |gaps: &mut ServiceGapReport, kind: ServiceGapKind, svc: &str, cmd_id: u32| {
+            gaps.record(
+                ServiceGapKey {
+                    service_name: String::from(svc),
+                    cmd_id,
+                    gap_kind: kind,
+                },
+                None,
+                None,
+            );
+        };
+        for _ in 0..3 {
+            rec(
+                &mut report.service_gaps,
+                ServiceGapKind::UnimplementedCommand,
+                "non_causal_high",
+                0x99,
+            );
+        }
+        for (svc, cmd_id) in [("causal_b", 0x20), ("causal_a", 0x10), ("causal_a", 0x05)] {
+            rec(
+                &mut report.service_gaps,
+                ServiceGapKind::StubOkCommand,
+                svc,
+                cmd_id,
+            );
+            report.service_gaps.mark_last_causal();
+        }
+        for i in 0..22_u32 {
+            rec(
+                &mut report.service_gaps,
+                ServiceGapKind::StubOkCommand,
+                "filler_svc",
+                0x100 + i,
+            );
+        }
+
+        let mut gpu_diag = super::CliGpuExecDiagnostics::new(false);
+        gpu_diag.submits_ok = 11;
+        gpu_diag.clears_3d = 4;
+        gpu_diag.draws_3d = 5;
+        gpu_diag.blits_2d = 6;
+        gpu_diag.blits_2d_cpu_fallback = 2;
+        gpu_diag.dma_ops = 8;
+        gpu_diag.compute_dispatches = 3;
+        gpu_diag.nvdec_submits = 1;
+        gpu_diag.nvdec_errors = 2;
+        gpu_diag.vic_submits = 4;
+        gpu_diag.vic_errors = 5;
+        (report, gpu_diag)
+    }
+
+    #[test]
+    fn crash_log_diagnostics_emitted_on_unclean_and_omitted_on_clean() {
+        use super::{
+            RunArtifactSummary, RunSessionMeta, finish_run_session_artifacts, open_run_session_log,
+        };
+        use viberden_types::GuestArch;
+
+        let dir = std::env::temp_dir().join(format!("viberden-crash-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let unclean_path = dir.join("unclean.log");
+        let unclean_args = RunArgs {
+            target: RunTarget::Nro(dir.join("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(1000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(unclean_path.clone()),
+                ..RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&unclean_args, Ok(None)).unwrap();
+        let build_info = crate::replay::build_identity();
+        let unclean_log = open_run_session_log(
+            &unclean_args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            false,
+            GuestArch::A64,
+            RunSessionMeta::default(),
+        )
+        .unwrap();
+
+        let (report, gpu_diag) = build_unclean_crash_fixture();
+        finish_run_session_artifacts(
+            &unclean_args,
+            unclean_log.as_ref(),
+            &RunArtifactSummary {
+                selection: viberden_policy::LogSelection::off(),
+                report: &report,
+                gpu_exec_diag: &gpu_diag,
+                elapsed_s: 1.25,
+                build_benchmark_clean: true,
+            },
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(&unclean_path).unwrap();
+        assert!(text.contains(
+            "[Crash] steps=4200 ticks=99 elapsed_ms=1250.000 svc_histogram=0x21=7 0x26=1"
+        ));
+        assert!(text.contains("[Crash] debug_strings count=18 shown=16"));
+        assert!(!text.lines().any(|l| l == "[Crash][debug] msg_0"));
+        assert!(!text.lines().any(|l| l == "[Crash][debug] msg_1"));
+        assert!(text.lines().any(|l| l == "[Crash][debug] msg_2"));
+        assert!(text.lines().any(|l| l == "[Crash][debug] line1  line2 end"));
+        let trunc_expected = format!("[Crash][debug] {}", "é".repeat(256));
+        assert!(text.contains(&trunc_expected));
+        assert!(!text.contains(&"é".repeat(257)));
+
+        assert!(text.contains("[Crash] service_gaps count=26 overflow=0"));
+        let gap_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("[Crash][service_gap] "))
+            .collect();
+        assert_eq!(gap_lines.len(), 24);
+        assert_eq!(
+            gap_lines[0],
+            "[Crash][service_gap] kind=stub_ok_command service=\"causal_a\" cmd=0x5 hits=1 causal=true"
+        );
+        assert_eq!(
+            gap_lines[1],
+            "[Crash][service_gap] kind=stub_ok_command service=\"causal_a\" cmd=0x10 hits=1 causal=true"
+        );
+        assert_eq!(
+            gap_lines[2],
+            "[Crash][service_gap] kind=stub_ok_command service=\"causal_b\" cmd=0x20 hits=1 causal=true"
+        );
+        assert_eq!(
+            gap_lines[3],
+            "[Crash][service_gap] kind=unimplemented_command service=\"non_causal_high\" cmd=0x99 hits=3 causal=false"
+        );
+        assert!(text.contains(
+            "[Crash] gpu_diag vi_queued=3 vi_displayed=2 submits_ok=11 clears_3d=4 draws_3d=5 blits_2d=6 blits_2d_cpu_fallback=2 dma_ops=8 compute_dispatches=3 nvdrv_rejected=1 nvdec_submits=1 nvdec_errors=2 vic_submits=4 vic_errors=5"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_log_diagnostics_empty_unclean_and_omitted_on_clean() {
+        use super::{
+            CliGpuExecDiagnostics, RunArtifactSummary, RunReport, RunSessionMeta,
+            finish_run_session_artifacts, open_run_session_log,
+        };
+        use std::collections::BTreeMap;
+        use viberden_hos::HeadlessGpuCounters;
+        use viberden_hos::ipc::ServiceGapReport;
+        use viberden_types::GuestArch;
+
+        let dir =
+            std::env::temp_dir().join(format!("viberden-crash-log-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_run_args = |log_path: PathBuf| RunArgs {
+            target: RunTarget::Nro(dir.join("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(1000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(log_path),
+                ..RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&make_run_args(dir.join("init.log")), Ok(None)).unwrap();
+        let build_info = crate::replay::build_identity();
+
+        // 1. Unclean with empty histogram & empty debug strings: `svc_histogram=none` and no `debug_strings` line.
+        let empty_path = dir.join("unclean_empty.log");
+        let empty_args = make_run_args(empty_path.clone());
+        let empty_log = open_run_session_log(
+            &empty_args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            false,
+            GuestArch::A64,
+            RunSessionMeta::default(),
+        )
+        .unwrap();
+        let empty_report = RunReport {
+            stop_reason: StopReason::UnimplementedSvc { imm: 0x77 },
+            total_steps: 0,
+            total_ticks: 0,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::new(),
+            gpu_counters: HeadlessGpuCounters::default(),
+        };
+        finish_run_session_artifacts(
+            &empty_args,
+            empty_log.as_ref(),
+            &RunArtifactSummary {
+                selection: viberden_policy::LogSelection::off(),
+                report: &empty_report,
+                gpu_exec_diag: &CliGpuExecDiagnostics::new(false),
+                elapsed_s: 0.0,
+                build_benchmark_clean: true,
+            },
+        )
+        .unwrap();
+        let empty_text = fs::read_to_string(&empty_path).unwrap();
+        assert!(empty_text.contains("[Crash] steps=0 ticks=0 elapsed_ms=0.000 svc_histogram=none"));
+        assert!(!empty_text.contains("[Crash] debug_strings"));
+
+        // 2. Clean session (`ProcessExited`, `svc_breaks == 0`, `LogSelection::off()`): ZERO `[Crash]` lines.
+        let clean_path = dir.join("clean.log");
+        let clean_args = make_run_args(clean_path.clone());
+        let clean_log = open_run_session_log(
+            &clean_args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            false,
+            GuestArch::A64,
+            RunSessionMeta::default(),
+        )
+        .unwrap();
+        let clean_report = RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 100,
+            total_ticks: 10,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::new(),
+            gpu_counters: HeadlessGpuCounters::default(),
+        };
+        finish_run_session_artifacts(
+            &clean_args,
+            clean_log.as_ref(),
+            &RunArtifactSummary {
+                selection: viberden_policy::LogSelection::off(),
+                report: &clean_report,
+                gpu_exec_diag: &CliGpuExecDiagnostics::new(false),
+                elapsed_s: 0.5,
+                build_benchmark_clean: true,
+            },
+        )
+        .unwrap();
+        let clean_text = fs::read_to_string(&clean_path).unwrap();
+        assert!(!clean_text.contains("[Crash]"));
+        assert!(clean_text.contains("[Exit] status=clean"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

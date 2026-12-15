@@ -131,6 +131,7 @@ pub(crate) struct RunLogArgs {
     pub(crate) mod_dir: Option<PathBuf>,
     pub(crate) nand_dir: Option<PathBuf>,
     pub(crate) gpu: Option<String>,
+    pub(crate) present_filter_explicit: bool,
     pub(crate) display: DisplayConfig,
     pub(crate) locale: SystemLocaleConfig,
 }
@@ -462,6 +463,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         keys_path,
         log.update.is_some(),
         log.dlc.is_some(),
+        log.mod_dir.is_some(),
     )?;
     log.gamepad_layout = gamepad_layout.unwrap_or_default();
     finalize_display_locale(disp_loc, &mut log)?;
@@ -609,6 +611,7 @@ fn finalize_display_locale(
     log.gpu = scratch.gpu;
     if let Some(f) = scratch.present_filter {
         log.display.present_filter = f;
+        log.present_filter_explicit = true;
     }
     if let Some(aa) = scratch.present_aa {
         log.display.present_aa = aa;
@@ -656,6 +659,7 @@ fn resolve_run_target(
     keys_path: Option<PathBuf>,
     has_update: bool,
     has_dlc: bool,
+    has_mod_dir: bool,
 ) -> Result<RunTarget, String> {
     match (pos_path, exefs_dir) {
         (Some(path), None) => {
@@ -696,6 +700,11 @@ fn resolve_run_target(
                 }
                 if has_dlc {
                     return Err(String::from("`--dlc` requires an `.nsp` or `.xci` target"));
+                }
+                if has_mod_dir {
+                    return Err(String::from(
+                        "`--mod-dir` requires `--exefs-dir`, `.nsp`, or `.xci` target",
+                    ));
                 }
                 Ok(RunTarget::Nro(path))
             }
@@ -2000,7 +2009,7 @@ mod tests {
     fn parse_run_display_locale_storage_and_mod_flags_roundtrip_and_reject_invalid() {
         let CliCommand::Run(parsed) = parse_args(&args(&[
             "run",
-            "app.nro",
+            "game.nsp",
             "--mod-dir",
             "mods_root",
             "--nand-dir",
@@ -2031,6 +2040,7 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(parsed.log.mod_dir, Some(PathBuf::from("mods_root")));
+        assert!(parsed.log.present_filter_explicit);
         assert_eq!(parsed.log.nand_dir, Some(PathBuf::from("nand_root")));
         assert_eq!(parsed.log.gpu.as_deref(), Some("Radeon"));
         assert_eq!(
@@ -2076,7 +2086,8 @@ mod tests {
 
         for bad in [
             &["run", "app.nro", "--docked", "--handheld"][..],
-            &["run", "app.nro", "--mod-dir", "../escape"][..],
+            &["run", "app.nro", "--mod-dir", "mods_root"][..],
+            &["run", "game.nsp", "--mod-dir", "../escape"][..],
             &["run", "app.nro", "--nand-dir", "../escape"][..],
             &["run", "app.nro", "--gpu", "   "][..],
             &["run", "app.nro", "--gpu", " Radeon"][..],

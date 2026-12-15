@@ -1957,20 +1957,42 @@ impl Default for RunSessionMeta {
 struct JsonReportExtra<'a> {
     pl_shared_font: &'a str,
     update_title_id: Option<u64>,
+    mod_report: Option<crate::mods::ModLoadReport>,
+}
+
+fn system_language_to_hos_code(language: viberden_session::SystemLanguage) -> u64 {
+    use viberden_session::SystemLanguage as L;
+    let idx = match language {
+        L::Japanese => 0,
+        L::AmericanEnglish => 1,
+        L::French => 2,
+        L::German => 3,
+        L::Italian => 4,
+        L::Spanish => 5,
+        L::Chinese => 6,
+        L::Korean => 7,
+        L::Dutch => 8,
+        L::Portuguese => 9,
+        L::Russian => 10,
+        L::Taiwanese => 11,
+        L::BritishEnglish => 12,
+        L::CanadianFrench => 13,
+        L::LatinAmericanSpanish => 14,
+        L::SimplifiedChinese => 15,
+        L::TraditionalChinese => 16,
+        L::BrazilianPortuguese => 17,
+    };
+    viberden_hos::services::AVAILABLE_LANGUAGE_CODES
+        .get(idx)
+        .copied()
+        .unwrap_or(viberden_hos::services::LANG_EN_US)
 }
 
 fn apply_session_locale_to_services(
     service_set: &mut ServiceSet,
     locale: &viberden_session::SystemLocaleConfig,
 ) {
-    let lang_idx = viberden_session::SystemLanguage::ALL
-        .iter()
-        .position(|&lang| lang == locale.language)
-        .unwrap_or(1);
-    let lang_code = viberden_hos::services::AVAILABLE_LANGUAGE_CODES
-        .get(lang_idx)
-        .copied()
-        .unwrap_or(viberden_hos::services::LANG_EN_US);
+    let lang_code = system_language_to_hos_code(locale.language);
     let region_code =
         viberden_hos::services::SystemRegionCode::from_locale_name(locale.region.as_str())
             .unwrap_or(viberden_hos::services::SystemRegionCode::Usa);
@@ -1984,21 +2006,17 @@ fn apply_session_locale_to_services(
 
 fn format_display_config_log(
     display: &viberden_session::DisplayConfig,
-    gpu: Option<&str>,
+    effective_filter: viberden_policy::PresentFilterMode,
 ) -> String {
-    let mut line = format!(
+    format!(
         "[Log] display: filter={} aa={} fsr_sharpness={} vsync={} aspect={} speed_limit={}",
-        display.present_filter,
+        effective_filter,
         display.present_aa,
         display.fsr_sharpness_percent,
         display.vsync,
         display.aspect_ratio,
         display.speed_limiter.limit_percent,
-    );
-    if let Some(gpu_sub) = gpu {
-        let _ = write!(line, " gpu={gpu_sub}");
-    }
-    line
+    )
 }
 
 fn format_locale_config_log(locale: &viberden_session::SystemLocaleConfig) -> String {
@@ -5161,7 +5179,11 @@ pub(crate) fn resolve_run_config(
     }
 
     let env_cpu_sel = env_res.effective.selection(PolicyId::CpuBackend);
-    let (cpu, policies) = if let Some(cli_cpu) = args.cpu {
+    let mut combined_overrides: Vec<String> = Vec::new();
+    if let Some(existing) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        combined_overrides.push(existing.to_owned());
+    }
+    let cpu = if let Some(cli_cpu) = args.cpu {
         let cli_mode = cpu_backend_to_policy_mode(cli_cpu);
         if env_cpu_sel.origin == PolicyOrigin::EnvOrCli && env_cpu_sel.mode.name != cli_mode {
             return Err(format!(
@@ -5170,23 +5192,37 @@ pub(crate) fn resolve_run_config(
                 env_cpu_sel.mode.name
             ));
         }
-        let resolved_policies = if env_cpu_sel.origin == PolicyOrigin::EnvOrCli {
-            env_res.effective
-        } else {
-            let combined = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(existing) => format!("{existing},cpu_backend={cli_mode}"),
-                None => format!("cpu_backend={cli_mode}"),
-            };
-            let cli_res = PolicySet::resolve(&[], Some(&combined));
-            if let Some(problem) = cli_res.problems.first() {
-                return Err(format!("VIBERDEN_POLICY: {problem}"));
-            }
-            cli_res.effective
-        };
-        (cli_cpu, resolved_policies)
+        if env_cpu_sel.origin != PolicyOrigin::EnvOrCli {
+            combined_overrides.push(format!("cpu_backend={cli_mode}"));
+        }
+        cli_cpu
     } else {
-        let env_cpu = policy_mode_to_cpu_backend(env_cpu_sel.mode.name)?;
-        (env_cpu, env_res.effective)
+        policy_mode_to_cpu_backend(env_cpu_sel.mode.name)?
+    };
+    if args.log.present_filter_explicit {
+        let cli_filter = args.log.display.present_filter.to_string();
+        let env_filter_sel = env_res.effective.selection(PolicyId::PresentFilter);
+        if env_filter_sel.origin == PolicyOrigin::EnvOrCli
+            && env_filter_sel.mode.name != cli_filter.as_str()
+        {
+            return Err(format!(
+                "conflicting present filter: `--present-filter {cli_filter}` conflicts with VIBERDEN_POLICY present_filter={}",
+                env_filter_sel.mode.name
+            ));
+        }
+        if env_filter_sel.origin != PolicyOrigin::EnvOrCli {
+            combined_overrides.push(format!("present_filter={cli_filter}"));
+        }
+    }
+    let policies = if combined_overrides.is_empty() {
+        env_res.effective
+    } else {
+        let joined = combined_overrides.join(",");
+        let cli_res = PolicySet::resolve(&[], Some(&joined));
+        if let Some(problem) = cli_res.problems.first() {
+            return Err(format!("VIBERDEN_POLICY: {problem}"));
+        }
+        cli_res.effective
     };
 
     for &id in PolicyId::ALL {
@@ -5195,6 +5231,9 @@ pub(crate) fn resolve_run_config(
         let supported = match id {
             PolicyId::CpuBackend => {
                 matches!(selected, "interp" | "dynarmic-base" | "verify-base")
+            }
+            PolicyId::PresentFilter => {
+                matches!(selected, "bilinear" | "nearest" | "bicubic" | "fsr1")
             }
             PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
             _ => selected == default,
@@ -5777,6 +5816,16 @@ fn format_run_report_json(
     if let Some(upd_tid) = extra.update_title_id {
         let _ = write!(out, ",\"update_title_id\":\"0x{upd_tid:016X}\"");
     }
+    if let Some(mod_rep) = extra.mod_report {
+        let _ = write!(
+            out,
+            ",\"mods\":{{\"mods_loaded\":{},\"romfs_files_overlaid\":{},\"exefs_files_replaced\":{},\"binary_patches_applied\":{}}}",
+            mod_rep.mods_loaded,
+            mod_rep.romfs_files_overlaid,
+            mod_rep.exefs_files_replaced,
+            mod_rep.binary_patches_applied
+        );
+    }
     out.push_str("}\n");
     out
 }
@@ -5892,6 +5941,23 @@ pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
 ) -> Result<RunCommandOutput, String> {
+    if args.log.gpu.is_some() {
+        return Err(String::from(
+            "`--gpu` adapter selection is not yet wired to the Vulkan headless backend",
+        ));
+    }
+    if let Some(nand_dir) = args.log.nand_dir.as_deref() {
+        let meta = fs::symlink_metadata(nand_dir)
+            .map_err(|err| format!("invalid `--nand-dir` `{}`: {err}", nand_dir.display()))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "invalid `--nand-dir` `{}`: must be a real directory",
+                nand_dir.display()
+            ));
+        }
+        let _ = fs::canonicalize(nand_dir)
+            .map_err(|err| format!("invalid `--nand-dir` `{}`: {err}", nand_dir.display()))?;
+    }
     let resolved = resolve_run_config(args, env_policy)?;
 
     let (sd_fs, sd_display): (Box<dyn VirtualSdFs>, String) = match args.sd_dir.as_deref() {
@@ -6170,6 +6236,11 @@ fn apply_update_and_dlc_overlays(
                 let (base_nca_off, base_region) = input.base_romfs_meta.ok_or_else(|| {
                     String::from("BKTR update RomFS requires a base NCA with a RomFS section")
                 })?;
+                if base_region.bktr.is_some() {
+                    return Err(String::from(
+                        "BKTR update RomFS cannot stack onto a base NCA that is itself BKTR",
+                    ));
+                }
                 let base_section = open_container_section_storage(
                     input.base_container_path,
                     &base_region,
@@ -6909,7 +6980,7 @@ fn open_run_session_log(
     writer.write_pl_shared_font(pl_shared_font_label(args.log.shared_font_dir.is_some()))?;
     writer.write_config_line(&format_display_config_log(
         &args.log.display,
-        args.log.gpu.as_deref(),
+        resolved.policies.present_filter_mode(),
     ))?;
     writer.write_config_line(&format_locale_config_log(&args.log.locale))?;
     if let Some(nand_dir) = args.log.nand_dir.as_deref() {
@@ -7447,6 +7518,7 @@ fn format_final_run_output(
             JsonReportExtra {
                 pl_shared_font: pl_font_source,
                 update_title_id: meta.update_title_id,
+                mod_report: meta.mod_report,
             },
         )
     } else {
@@ -7462,6 +7534,9 @@ fn format_final_run_output(
     if !args.json {
         text.push_str(&format_service_diag_summary_line(service_diag));
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
+        if let Some(nand_dir) = args.log.nand_dir.as_deref() {
+            let _ = writeln!(text, "nand_dir={}", nand_dir.display());
+        }
         if let Some(upd_tid) = meta.update_title_id {
             let _ = writeln!(text, "update_title_id=0x{upd_tid:016X}");
         }
@@ -9743,6 +9818,7 @@ mod tests {
             super::JsonReportExtra {
                 pl_shared_font: "synthetic",
                 update_title_id: None,
+                mod_report: None,
             },
         );
         assert!(json.contains("\"pl_shared_font\":\"synthetic\""));
@@ -9811,10 +9887,17 @@ mod tests {
             super::JsonReportExtra {
                 pl_shared_font: "host",
                 update_title_id: Some(0x0100_0000_0000_24C8),
+                mod_report: Some(crate::mods::ModLoadReport {
+                    mods_loaded: 1,
+                    romfs_files_overlaid: 2,
+                    exefs_files_replaced: 3,
+                    binary_patches_applied: 4,
+                }),
             },
         );
         assert!(json_diag.contains("\"pl_shared_font\":\"host\""));
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
+        assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
             "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
@@ -9901,6 +9984,7 @@ mod tests {
             super::JsonReportExtra {
                 pl_shared_font: "synthetic",
                 update_title_id: None,
+                mod_report: None,
             },
         );
         assert!(json_zero.contains(
@@ -10281,7 +10365,7 @@ mod tests {
             "cpu_backend=verify-fast",
             "gpu_threading=split",
             "read_trap=verify",
-            "present_filter=nearest",
+            "present_filter=lanczos",
         ] {
             assert!(
                 resolve_run_config(&base_args, Ok(Some(String::from(bad_policy)))).is_err(),
@@ -14615,6 +14699,7 @@ mod tests {
             super::JsonReportExtra {
                 pl_shared_font: "synthetic",
                 update_title_id: None,
+                mod_report: None,
             },
         );
         assert!(json_rep.contains("\"failed_shader_dump_errors\":2"));
@@ -14642,6 +14727,7 @@ mod tests {
             super::JsonReportExtra {
                 pl_shared_font: "synthetic",
                 update_title_id: None,
+                mod_report: None,
             },
         );
         assert!(!json_zero.contains("last_failed_shader_dump_error"));
@@ -20307,13 +20393,21 @@ mod tests {
             assert_eq!(g.operation_mode, OperationMode::Docked);
         }
 
-        // Formatters for display & locale log lines.
+        // Formatters for display & locale log lines + exhaustive 18-language mapping.
+        for (idx, &lang) in SystemLanguage::ALL.iter().enumerate() {
+            assert_eq!(
+                super::system_language_to_hos_code(lang),
+                viberden_hos::services::AVAILABLE_LANGUAGE_CODES
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(viberden_hos::services::LANG_EN_US)
+            );
+        }
         let disp_line = super::format_display_config_log(
             &viberden_session::DisplayConfig::default(),
-            Some("AMD"),
+            viberden_policy::PresentFilterMode::Nearest,
         );
-        assert!(disp_line.contains("filter=bilinear"));
-        assert!(disp_line.contains("gpu=AMD"));
+        assert!(disp_line.contains("filter=nearest"));
         let loc_line = super::format_locale_config_log(&locale_br_kr_hh);
         assert!(loc_line.contains("language=brazilian_portuguese"));
         assert!(loc_line.contains("region=korea"));
@@ -20383,22 +20477,42 @@ mod tests {
             "err={err}"
         );
 
-        // E2E run with --mod-dir + --nand-dir + --gpu + Display/Locale flags + --log-file.
-        let mod_root = tmp.0.join("mods");
+        assert_w26c_e2e_mod_nand_gpu_and_present_filter(
+            &tmp.0,
+            base_tid,
+            base_xci,
+            keys_path,
+            locale_br_kr_hh,
+        );
+        let _ = SystemRegionCode::HongKongTaiwanKorea;
+    }
+
+    fn assert_w26c_e2e_mod_nand_gpu_and_present_filter(
+        tmp_dir: &std::path::Path,
+        base_tid: u64,
+        base_xci: PathBuf,
+        keys_path: PathBuf,
+        locale_br_kr_hh: viberden_session::SystemLocaleConfig,
+    ) {
+        let mod_root = tmp_dir.join("mods");
         let mod_exefs = mod_root
             .join(format!("{base_tid:016X}"))
             .join("01_nop")
             .join("exefs");
         fs::create_dir_all(&mod_exefs).unwrap();
         fs::write(mod_exefs.join("main.pchtxt"), "@enabled\n").unwrap();
-        let nand_root = tmp.0.join("nand");
+        let nand_root = tmp_dir.join("nand");
         fs::create_dir_all(&nand_root).unwrap();
-        let log_path = tmp.0.join("w26c.log");
+        let log_path = tmp_dir.join("w26c.log");
+        let disp_nearest = viberden_session::DisplayConfig {
+            present_filter: viberden_policy::PresentFilterMode::Nearest,
+            ..viberden_session::DisplayConfig::default()
+        };
         let out = run_nro(
             &RunArgs {
                 target: RunTarget::Xci {
-                    xci_path: base_xci,
-                    keys_path: Some(keys_path),
+                    xci_path: base_xci.clone(),
+                    keys_path: Some(keys_path.clone()),
                 },
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
@@ -20410,7 +20524,8 @@ mod tests {
                     log_file: Some(log_path.clone()),
                     mod_dir: Some(mod_root),
                     nand_dir: Some(nand_root),
-                    gpu: Some(String::from("Radeon")),
+                    present_filter_explicit: true,
+                    display: disp_nearest,
                     locale: locale_br_kr_hh,
                     ..RunLogArgs::default()
                 },
@@ -20420,13 +20535,71 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
         assert!(out.text.contains("mods: mods_loaded=1"));
+        assert!(out.text.contains("nand_dir="));
         let log_txt = fs::read_to_string(&log_path).unwrap();
-        assert!(log_txt.contains("[Log] display:"));
-        assert!(log_txt.contains("gpu=Radeon"));
+        assert!(log_txt.contains("present_filter=nearest"));
+        assert!(log_txt.contains("[Log] display: filter=nearest"));
         assert!(log_txt.contains("[Log] locale: language=brazilian_portuguese region=korea"));
         assert!(log_txt.contains("[Log] nand_dir="));
         assert!(log_txt.contains("[Log] mods: mods_loaded=1"));
-        let _ = SystemRegionCode::HongKongTaiwanKorea;
+
+        let mut base_run = RunArgs {
+            target: RunTarget::Xci {
+                xci_path: base_xci,
+                keys_path: Some(keys_path),
+            },
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(50).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs::default(),
+        };
+        base_run.log.gpu = Some(String::from("Radeon"));
+        assert!(run_nro(&base_run, Ok(None)).unwrap_err().contains("--gpu"));
+        base_run.log.gpu = None;
+
+        base_run.log.nand_dir = Some(tmp_dir.join("missing_nand"));
+        assert!(
+            run_nro(&base_run, Ok(None))
+                .unwrap_err()
+                .contains("--nand-dir")
+        );
+        let nand_file = tmp_dir.join("nand_file");
+        fs::write(&nand_file, b"not_a_dir").unwrap();
+        base_run.log.nand_dir = Some(nand_file);
+        assert!(
+            run_nro(&base_run, Ok(None))
+                .unwrap_err()
+                .contains("real directory")
+        );
+        base_run.log.nand_dir = None;
+
+        base_run.log.present_filter_explicit = true;
+        base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Nearest;
+        let combined_res =
+            resolve_run_config(&base_run, Ok(Some(String::from("memory_layout=4gb")))).unwrap();
+        assert_eq!(
+            combined_res.policies.present_filter_mode(),
+            viberden_policy::PresentFilterMode::Nearest
+        );
+        assert_eq!(
+            combined_res.policies.memory_layout_mode(),
+            viberden_policy::MemoryLayoutMode::Gb4
+        );
+        assert_eq!(
+            resolve_run_config(&base_run, Ok(Some(String::from("   "))))
+                .unwrap()
+                .policies
+                .present_filter_mode(),
+            viberden_policy::PresentFilterMode::Nearest
+        );
+        assert!(
+            resolve_run_config(&base_run, Ok(Some(String::from("present_filter=bilinear"))))
+                .unwrap_err()
+                .contains("conflicting present filter")
+        );
     }
 
     #[test]

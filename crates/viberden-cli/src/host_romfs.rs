@@ -205,6 +205,12 @@ impl HostDirRomFsStorage {
         })
     }
 
+    /// Returns the number of regular files indexed in this lazy `RomFS` directory tree.
+    #[must_use]
+    pub(crate) fn file_count(&self) -> usize {
+        self.file_paths.len()
+    }
+
     /// Returns the cumulative count of host backing-file I/O errors observed during `read_at`.
     pub(crate) fn io_errors(&self) -> u64 {
         self.io_state

@@ -9,6 +9,11 @@ use crate::frontend::maxwell::decode::MaxwellOpcode;
 use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
+#[inline]
+const fn bit_set(raw: u64, shift: u32) -> bool {
+    ((raw >> shift) & 1) != 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HalfMerge {
     H1H0,
@@ -75,11 +80,13 @@ impl HalfPrecision {
 /// Decodes Maxwell `SM_53` 20-bit packed `FP16x2` immediate:
 /// `low = [28:20] << 6 | ([29] << 15)`, `high = [38:30] << 22 | ([56] << 31)`.
 fn decode_fp16_imm20(raw: u64) -> u32 {
-    let low = u32::try_from((raw >> 20) & 0x1FF).unwrap_or(0);
-    let neg_low = u32::try_from((raw >> 29) & 1).unwrap_or(0);
-    let high = u32::try_from((raw >> 30) & 0x1FF).unwrap_or(0);
-    let neg_high = u32::try_from((raw >> 56) & 1).unwrap_or(0);
-    (low << 6) | (neg_low << 15) | (high << 22) | (neg_high << 31)
+    let low = u16::try_from((raw >> 20) & 0x1FF).unwrap_or(0);
+    let neg_low = if bit_set(raw, 29) { 0x8000u16 } else { 0 };
+    let high = u16::try_from((raw >> 30) & 0x1FF).unwrap_or(0);
+    let neg_high = if bit_set(raw, 56) { 0x8000u16 } else { 0 };
+    let lo_bytes = (low << 6).wrapping_add(neg_low).to_le_bytes();
+    let hi_bytes = (high << 6).wrapping_add(neg_high).to_le_bytes();
+    u32::from_le_bytes([lo_bytes[0], lo_bytes[1], hi_bytes[0], hi_bytes[1]])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -454,8 +461,8 @@ impl LowerCtx<'_> {
                     abs: false,
                     neg: false,
                 },
-                sat: ((raw >> 52) & 1) != 0,
-                prec: if ((raw >> 55) & 1) != 0 {
+                sat: bit_set(raw, 52),
+                prec: if bit_set(raw, 55) {
                     HalfPrecision::Ftz
                 } else {
                     HalfPrecision::None
@@ -467,19 +474,19 @@ impl LowerCtx<'_> {
         let (src_b, sat, mods_b, swz_b) = match opcode {
             MaxwellOpcode::Hadd2Reg => (
                 self.read_u32(reg_field(raw, 20)),
-                ((raw >> 32) & 1) != 0,
+                bit_set(raw, 32),
                 FpMods::from_bits(raw, 30, 31),
                 HalfSwizzle::from_bits(raw >> 28),
             ),
             MaxwellOpcode::Hadd2Cbuf => (
                 self.read_cbuf_u32(raw, off)?,
-                ((raw >> 52) & 1) != 0,
+                bit_set(raw, 52),
                 FpMods::from_bits(raw, 54, 56),
                 HalfSwizzle::F32,
             ),
             _ => (
                 self.const_u32(decode_fp16_imm20(raw)),
-                ((raw >> 52) & 1) != 0,
+                bit_set(raw, 52),
                 FpMods {
                     abs: false,
                     neg: false,
@@ -494,7 +501,7 @@ impl LowerCtx<'_> {
             mods_a: FpMods::from_bits(raw, 44, 43),
             mods_b,
             sat,
-            prec: if ((raw >> 39) & 1) != 0 {
+            prec: if bit_set(raw, 39) {
                 HalfPrecision::Ftz
             } else {
                 HalfPrecision::None
@@ -525,7 +532,7 @@ impl LowerCtx<'_> {
                     abs: false,
                     neg: false,
                 },
-                sat: ((raw >> 52) & 1) != 0,
+                sat: bit_set(raw, 52),
                 prec: HalfPrecision::from_bits(raw >> 55, off)?,
             };
             self.lower_hmul2_core(raw, imm, cfg, guard);
@@ -534,9 +541,9 @@ impl LowerCtx<'_> {
         let (src_b, sat, mods_a, mods_b, swz_b) = match opcode {
             MaxwellOpcode::Hmul2Reg => (
                 self.read_u32(reg_field(raw, 20)),
-                ((raw >> 32) & 1) != 0,
+                bit_set(raw, 32),
                 FpMods {
-                    abs: ((raw >> 44) & 1) != 0,
+                    abs: bit_set(raw, 44),
                     neg: false,
                 },
                 FpMods::from_bits(raw, 30, 31),
@@ -544,17 +551,17 @@ impl LowerCtx<'_> {
             ),
             MaxwellOpcode::Hmul2Cbuf => (
                 self.read_cbuf_u32(raw, off)?,
-                ((raw >> 52) & 1) != 0,
+                bit_set(raw, 52),
                 FpMods::from_bits(raw, 44, 43),
                 FpMods {
-                    abs: ((raw >> 54) & 1) != 0,
+                    abs: bit_set(raw, 54),
                     neg: false,
                 },
                 HalfSwizzle::F32,
             ),
             _ => (
                 self.const_u32(decode_fp16_imm20(raw)),
-                ((raw >> 52) & 1) != 0,
+                bit_set(raw, 52),
                 FpMods::from_bits(raw, 44, 43),
                 FpMods {
                     abs: false,
@@ -592,7 +599,7 @@ impl LowerCtx<'_> {
                 swz_b: HalfSwizzle::H1H0,
                 swz_c: HalfSwizzle::H1H0,
                 neg_b: false,
-                neg_c: ((raw >> 52) & 1) != 0,
+                neg_c: bit_set(raw, 52),
                 sat: false,
                 prec: HalfPrecision::from_bits(raw >> 55, off)?,
             };
@@ -610,9 +617,9 @@ impl LowerCtx<'_> {
                     swz_a,
                     swz_b: HalfSwizzle::from_bits(raw >> 28),
                     swz_c: HalfSwizzle::from_bits(raw >> 35),
-                    neg_b: ((raw >> 31) & 1) != 0,
-                    neg_c: ((raw >> 30) & 1) != 0,
-                    sat: ((raw >> 32) & 1) != 0,
+                    neg_b: bit_set(raw, 31),
+                    neg_c: bit_set(raw, 30),
+                    sat: bit_set(raw, 32),
                     prec: HalfPrecision::from_bits(raw >> 37, off)?,
                 },
             ),
@@ -624,9 +631,9 @@ impl LowerCtx<'_> {
                     swz_a,
                     swz_b: HalfSwizzle::from_bits(raw >> 53),
                     swz_c: HalfSwizzle::F32,
-                    neg_b: ((raw >> 56) & 1) != 0,
-                    neg_c: ((raw >> 51) & 1) != 0,
-                    sat: ((raw >> 52) & 1) != 0,
+                    neg_b: bit_set(raw, 56),
+                    neg_c: bit_set(raw, 51),
+                    sat: bit_set(raw, 52),
                     prec: HalfPrecision::from_bits(raw >> 57, off)?,
                 },
             ),
@@ -638,9 +645,9 @@ impl LowerCtx<'_> {
                     swz_a,
                     swz_b: HalfSwizzle::F32,
                     swz_c: HalfSwizzle::from_bits(raw >> 53),
-                    neg_b: ((raw >> 56) & 1) != 0,
-                    neg_c: ((raw >> 51) & 1) != 0,
-                    sat: ((raw >> 52) & 1) != 0,
+                    neg_b: bit_set(raw, 56),
+                    neg_c: bit_set(raw, 51),
+                    sat: bit_set(raw, 52),
                     prec: HalfPrecision::from_bits(raw >> 57, off)?,
                 },
             ),
@@ -653,8 +660,8 @@ impl LowerCtx<'_> {
                     swz_b: HalfSwizzle::H1H0,
                     swz_c: HalfSwizzle::from_bits(raw >> 53),
                     neg_b: false,
-                    neg_c: ((raw >> 51) & 1) != 0,
-                    sat: ((raw >> 52) & 1) != 0,
+                    neg_c: bit_set(raw, 51),
+                    sat: bit_set(raw, 52),
                     prec: HalfPrecision::from_bits(raw >> 57, off)?,
                 },
             ),
@@ -688,24 +695,24 @@ impl LowerCtx<'_> {
                 let (src_b, bf, ftz, mods_b, cmp_op, swz_b) = match opcode {
                     MaxwellOpcode::Hset2Reg => (
                         self.read_u32(reg_field(raw, 20)),
-                        ((raw >> 49) & 1) != 0,
-                        ((raw >> 50) & 1) != 0,
+                        bit_set(raw, 49),
+                        bit_set(raw, 50),
                         FpMods::from_bits(raw, 30, 31),
                         (raw >> 35) & 0xF,
                         HalfSwizzle::from_bits(raw >> 28),
                     ),
                     MaxwellOpcode::Hset2Cbuf => (
                         self.read_cbuf_u32(raw, off)?,
-                        ((raw >> 53) & 1) != 0,
-                        ((raw >> 54) & 1) != 0,
+                        bit_set(raw, 53),
+                        bit_set(raw, 54),
                         FpMods::neg_only(raw, 56),
                         (raw >> 49) & 0xF,
                         HalfSwizzle::F32,
                     ),
                     _ => (
                         self.const_u32(decode_fp16_imm20(raw)),
-                        ((raw >> 53) & 1) != 0,
-                        ((raw >> 54) & 1) != 0,
+                        bit_set(raw, 53),
+                        bit_set(raw, 54),
                         FpMods {
                             abs: false,
                             neg: false,
@@ -732,14 +739,14 @@ impl LowerCtx<'_> {
                         FpMods::from_bits(raw, 30, 31),
                         HalfSwizzle::from_bits(raw >> 28),
                         (raw >> 35) & 0xF,
-                        ((raw >> 49) & 1) != 0,
+                        bit_set(raw, 49),
                     ),
                     MaxwellOpcode::Hsetp2Cbuf => (
                         self.read_cbuf_u32(raw, off)?,
                         FpMods::from_bits(raw, 54, 56),
                         HalfSwizzle::F32,
                         (raw >> 49) & 0xF,
-                        ((raw >> 53) & 1) != 0,
+                        bit_set(raw, 53),
                     ),
                     _ => (
                         self.const_u32(decode_fp16_imm20(raw)),
@@ -749,7 +756,7 @@ impl LowerCtx<'_> {
                         },
                         HalfSwizzle::H1H0,
                         (raw >> 49) & 0xF,
-                        ((raw >> 53) & 1) != 0,
+                        bit_set(raw, 53),
                     ),
                 };
                 let cfg = HalfCmpCfg {
@@ -758,7 +765,7 @@ impl LowerCtx<'_> {
                     mods_a: FpMods::from_bits(raw, 44, 43),
                     mods_b,
                     cmp_op,
-                    ftz: ((raw >> 6) & 1) != 0,
+                    ftz: bit_set(raw, 6),
                     flag: h_and,
                 };
                 self.lower_hsetp2_core(raw, src_b, cfg, guard, off)
@@ -773,7 +780,7 @@ impl LowerCtx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_fp16_imm20;
+    use super::{HalfMerge, HalfPrecision, HalfSwizzle, bit_set, decode_fp16_imm20};
     use crate::contract::{ShaderError, TranslateConfig};
     use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
     use crate::header::MaxwellHeader;
@@ -794,41 +801,92 @@ mod tests {
             .collect())
     }
 
+    fn count_subnorm(insts: &[Inst]) -> usize {
+        insts
+            .iter()
+            .filter(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
+            .count()
+    }
+
+    fn count_sat(insts: &[Inst]) -> usize {
+        let one_bits = 1.0_f32.to_bits();
+        insts
+            .iter()
+            .filter(|i| matches!(i, Inst::ConstF32(b) if *b == one_bits))
+            .count()
+    }
+
     #[test]
-    fn fp16_imm20_decodes_low_high_and_signs() {
-        // low=0x0F0 (1.0h=0x3C00 -> 0x0F0 << 6), neg_low=1, high=0x100 (2.0h=0x4000 -> 0x100 << 6), neg_high=1
+    fn fp16_helpers_decode_imm20_merge_swizzle_precision() {
+        assert!(!bit_set(0xFFFF_FFFF_FFFF_FFFE, 0));
+        assert!(bit_set(1u64 << 37, 37));
+        // low=0x0F0 (1.0h=0x3C00), neg_low=1, high=0x100 (2.0h=0x4000), neg_high=1
         let raw = (0x0F0u64 << 20) | (1u64 << 29) | (0x100u64 << 30) | (1u64 << 56);
         assert_eq!(decode_fp16_imm20(raw), 0xC000_BC00);
+        assert_eq!(decode_fp16_imm20(0), 0);
+        // Verify all 4 merge & swizzle discriminants with upper bits set (catches & -> | / ^).
+        assert_eq!(HalfMerge::from_bits(0x4), HalfMerge::H1H0);
+        assert_eq!(HalfMerge::from_bits(0x5), HalfMerge::F32);
+        assert_eq!(HalfMerge::from_bits(0x6), HalfMerge::MrgH0);
+        assert_eq!(HalfMerge::from_bits(0x7), HalfMerge::MrgH1);
+        assert_eq!(HalfSwizzle::from_bits(0x4), HalfSwizzle::H1H0);
+        assert_eq!(HalfSwizzle::from_bits(0x5), HalfSwizzle::F32);
+        assert_eq!(HalfSwizzle::from_bits(0x6), HalfSwizzle::H0H0);
+        assert_eq!(HalfSwizzle::from_bits(0x7), HalfSwizzle::H1H1);
+        assert!(!HalfPrecision::None.flushes_subnormals());
+        assert!(HalfPrecision::Ftz.flushes_subnormals());
+        assert!(HalfPrecision::Fmz.flushes_subnormals());
+        assert_eq!(HalfPrecision::from_bits(0, 0).unwrap(), HalfPrecision::None);
+        assert_eq!(HalfPrecision::from_bits(1, 0).unwrap(), HalfPrecision::Ftz);
+        assert_eq!(HalfPrecision::from_bits(2, 0).unwrap(), HalfPrecision::Fmz);
+        assert!(HalfPrecision::from_bits(3, 0).is_err());
     }
 
     #[test]
     fn hadd2_all_forms_swizzles_merges_and_ftz_sat() {
-        // HADD2 reg: swz_a=H0_H0 (2<<47), merge=MRG_H0 (2<<49), swz_b=H1_H1 (3<<28), abs_a=44, neg_a=43, abs_b=30, neg_b=31, sat=32, ftz=39
-        let reg = (0x5D10u64 << 48)
-            | (2u64 << 49)
-            | (2u64 << 47)
-            | (1u64 << 44)
-            | (1u64 << 43)
-            | (1u64 << 39)
-            | (1u64 << 32)
-            | (1u64 << 31)
-            | (1u64 << 30)
-            | (3u64 << 28)
-            | (2u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let ir = lower_fs(&[reg, EXIT]).unwrap();
+        // Base HADD2 reg (H1_H0, no ftz, no sat, no mods).
+        let base_reg = (0x5D10u64 << 48) | (2u64 << 20) | PT | (1u64 << 8);
+        let ir0 = lower_fs(&[base_reg, EXIT]).unwrap();
+        assert_eq!(count_subnorm(&ir0), 0);
+        assert_eq!(count_sat(&ir0), 0);
+        assert!(ir0.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert!(!ir0.contains(&Inst::ConstU32(0xFFFF_0000)));
         assert_eq!(
-            ir.iter().filter(|i| matches!(i, Inst::FAdd(_, _))).count(),
+            ir0.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+                .count(),
             2
         );
-        assert!(ir.iter().any(|i| matches!(i, Inst::FAbs(_))));
-        assert!(ir.iter().any(|i| matches!(i, Inst::FNeg(_))));
-        assert!(ir.contains(&Inst::ConstU32(0xFFFF_0000)));
-        assert!(ir.contains(&Inst::ConstU32(0x0000_FFFF)));
+        assert_eq!(
+            ir0.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { high: true, .. }))
+                .count(),
+            2
+        );
 
-        // HADD2 cbuf forces Swizzle::F32 on src_b, Merge::F32 emits BitcastF32ToU32 (no PackHalf2x16).
-        let cbuf = (0x7A80u64 << 48) | (1u64 << 49) | (4u64 << 20) | PT | (1u64 << 8);
+        // HADD2 reg: swz_a=H0_H0 (2<<47), merge=MRG_H0 (2<<49), swz_b=H1_H1 (3<<28), ftz=39, sat=32.
+        let reg =
+            base_reg | (2u64 << 49) | (2u64 << 47) | (1u64 << 39) | (1u64 << 32) | (3u64 << 28);
+        let ir = lower_fs(&[reg, EXIT]).unwrap();
+        assert_eq!(count_subnorm(&ir), 6);
+        assert_eq!(count_sat(&ir), 2);
+        assert!(ir.contains(&Inst::ConstU32(0xFFFF_0000)));
+        assert_eq!(
+            ir.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            ir.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { high: true, .. }))
+                .count(),
+            1
+        );
+
+        // HADD2 cbuf (swz_b forced F32, Merge::F32 -> no PackHalf2x16, sat=52).
+        let cbuf =
+            (0x7A80u64 << 48) | (1u64 << 52) | (1u64 << 49) | (4u64 << 20) | PT | (1u64 << 8);
         let ic = lower_fs(&[cbuf, EXIT]).unwrap();
         assert!(ic.iter().any(|i| matches!(
             i,
@@ -838,178 +896,412 @@ mod tests {
             }
         )));
         assert!(!ic.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert_eq!(count_sat(&ic), 2);
+        let ic_nosat = lower_fs(&[cbuf & !(1u64 << 52), EXIT]).unwrap();
+        assert_eq!(count_sat(&ic_nosat), 0);
 
-        // HADD2 imm + MRG_H1 + HADD2_32I.
-        let imm = (0x7A00u64 << 48) | (3u64 << 49) | (0x0F0u64 << 20) | PT | (1u64 << 8);
+        // HADD2 imm + MRG_H1 + sat=52.
+        let imm =
+            (0x7A00u64 << 48) | (1u64 << 52) | (3u64 << 49) | (0x0F0u64 << 20) | PT | (1u64 << 8);
         let ii = lower_fs(&[imm, EXIT]).unwrap();
         assert!(ii.contains(&Inst::ConstU32(0x3C00)));
         assert!(ii.contains(&Inst::ConstU32(0xFFFF_0000)));
+        assert_eq!(count_sat(&ii), 2);
 
-        let i32 = (0x2C00u64 << 48)
-            | (1u64 << 56)
-            | (1u64 << 55)
-            | (1u64 << 53)
-            | (1u64 << 52)
-            | (0x3C00_3C00u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let i3 = lower_fs(&[i32, EXIT]).unwrap();
-        assert!(i3.contains(&Inst::ConstU32(0x3C00_3C00)));
-        assert!(i3.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        // HADD2_32I: swz_a=F32 (1<<53), ftz=55, sat=52, neg_a=56 vs plain.
+        let i32_plain = (0x2C00u64 << 48) | (0x3C00_3C00u64 << 20) | PT | (1u64 << 8);
+        let i3p = lower_fs(&[i32_plain, EXIT]).unwrap();
+        assert_eq!(count_subnorm(&i3p), 0);
+        assert_eq!(count_sat(&i3p), 0);
+        assert_eq!(
+            i3p.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            4
+        );
+        let i32_full = i32_plain | (1u64 << 56) | (1u64 << 55) | (1u64 << 53) | (1u64 << 52);
+        let i3f = lower_fs(&[i32_full, EXIT]).unwrap();
+        assert_eq!(count_subnorm(&i3f), 6);
+        assert_eq!(count_sat(&i3f), 2);
+        assert_eq!(
+            i3f.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]
-    fn hmul2_and_hfma2_all_forms_fmz_and_invalid_precision_fail_closed() {
-        // HMUL2 reg with FMZ (prec=2 at [40:39]), abs_a=44, abs_b=30, neg_b=31.
-        let hmul_reg = (0x5D08u64 << 48)
-            | (1u64 << 44)
-            | (2u64 << 39)
-            | (1u64 << 31)
-            | (1u64 << 30)
-            | (2u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let im = lower_fs(&[hmul_reg, EXIT]).unwrap();
+    fn hmul2_all_forms_fmz_sat_and_modifiers() {
+        // HMUL2 reg: FMZ without sat emits LogicalOr, with sat omits LogicalOr.
+        let hmul_reg = (0x5D08u64 << 48) | (2u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
+        let im_fmz = lower_fs(&[hmul_reg, EXIT]).unwrap();
+        assert!(im_fmz.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(count_subnorm(&im_fmz), 6);
+        assert_eq!(count_sat(&im_fmz), 0);
+        let im_sat = lower_fs(&[hmul_reg | (1u64 << 32), EXIT]).unwrap();
+        assert!(!im_sat.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(count_sat(&im_sat), 2);
+        let im_none = lower_fs(&[hmul_reg & !(3u64 << 39), EXIT]).unwrap();
+        assert!(!im_none.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(count_subnorm(&im_none), 0);
+        // HMUL2 reg abs_a (44) vs none; swz_b=F32 (1<<28), swz_a=F32 (1<<47), merge=F32 (1<<49).
+        let im_abs = lower_fs(&[hmul_reg | (1u64 << 44) | (1u64 << 28), EXIT]).unwrap();
         assert_eq!(
-            im.iter().filter(|i| matches!(i, Inst::FMul(_, _))).count(),
+            im_abs.iter().filter(|i| matches!(i, Inst::FAbs(_))).count(),
             2
         );
-        assert!(im.iter().any(|i| matches!(i, Inst::LogicalOr(_, _)))); // FMZ zero check
+        assert_eq!(
+            im_abs
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            im_fmz.iter().filter(|i| matches!(i, Inst::FAbs(_))).count(),
+            0
+        );
+        let im_f32 = lower_fs(&[hmul_reg | (1u64 << 49) | (1u64 << 47), EXIT]).unwrap();
+        assert!(!im_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert_eq!(
+            im_f32
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
 
-        // HMUL2 cbuf (neg_a=43, abs_a=44, abs_b=54), imm, 32I.
-        let hmul_cbuf = (0x7880u64 << 48)
-            | (1u64 << 54)
-            | (1u64 << 44)
-            | (1u64 << 43)
-            | (4u64 << 20)
-            | PT
-            | (1u64 << 8);
+        // HMUL2 cbuf: abs_b=54, sat=52.
+        let hmul_cbuf = (0x7880u64 << 48) | (4u64 << 20) | PT | (1u64 << 8);
+        let ic0 = lower_fs(&[hmul_cbuf, EXIT]).unwrap();
+        assert_eq!(ic0.iter().filter(|i| matches!(i, Inst::FAbs(_))).count(), 0);
+        assert_eq!(count_sat(&ic0), 0);
+        let ic1 = lower_fs(&[hmul_cbuf | (1u64 << 54) | (1u64 << 52), EXIT]).unwrap();
+        assert_eq!(ic1.iter().filter(|i| matches!(i, Inst::FAbs(_))).count(), 2);
+        assert_eq!(count_sat(&ic1), 2);
+
+        // HMUL2 imm: sat=52 vs plain.
         let hmul_imm = (0x7800u64 << 48) | (0x0F0u64 << 20) | PT | (1u64 << 8);
-        let hmul_32i = (0x2A00u64 << 48) | (1u64 << 55) | (0x3C00_3C00u64 << 20) | PT | (1u64 << 8);
-        for w in [hmul_cbuf, hmul_imm, hmul_32i] {
-            assert!(lower_fs(&[w, EXIT]).is_ok());
-        }
+        assert_eq!(count_sat(&lower_fs(&[hmul_imm, EXIT]).unwrap()), 0);
+        assert_eq!(
+            count_sat(&lower_fs(&[hmul_imm | (1u64 << 52), EXIT]).unwrap()),
+            2
+        );
 
-        // HFMA2 reg (FMZ at [38:37]=2), rc, cr, imm, 32I (src_c = dest_reg).
-        let hfma_reg = (0x5D00u64 << 48)
-            | (3u64 << 39)
-            | (2u64 << 37)
-            | (1u64 << 31)
-            | (1u64 << 30)
-            | (2u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let hfma_rc = (0x6080u64 << 48)
-            | (1u64 << 57)
-            | (1u64 << 56)
-            | (1u64 << 51)
-            | (3u64 << 39)
-            | (4u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let hfma_cr = (0x7080u64 << 48)
-            | (1u64 << 57)
-            | (1u64 << 52)
-            | (3u64 << 39)
-            | (4u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let hfma_imm = (0x7000u64 << 48) | (3u64 << 39) | (0x0F0u64 << 20) | PT | (1u64 << 8);
-        let hfma_32i = (0x2800u64 << 48)
-            | (2u64 << 55)
-            | (1u64 << 52)
-            | (0x3C00_3C00u64 << 20)
-            | PT
-            | (1u64 << 8)
-            | 5;
-        for w in [hfma_reg, hfma_rc, hfma_cr, hfma_imm, hfma_32i] {
-            let insts = lower_fs(&[w, EXIT]).unwrap();
-            assert_eq!(
-                insts
-                    .iter()
-                    .filter(|i| matches!(i, Inst::FFma(_, _, _)))
-                    .count(),
-                2
-            );
-        }
+        // HMUL2_32I: swz_a=F32 (1<<53), sat=52, prec=FMZ (2<<55).
+        let hmul_32i = (0x2A00u64 << 48) | (0x3C00_3C00u64 << 20) | PT | (1u64 << 8);
+        let i3_0 = lower_fs(&[hmul_32i, EXIT]).unwrap();
+        assert_eq!(count_sat(&i3_0), 0);
+        assert!(!i3_0.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        let i3_1 = lower_fs(&[hmul_32i | (2u64 << 55) | (1u64 << 53), EXIT]).unwrap();
+        assert!(i3_1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(
+            i3_1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        let sat_32i = lower_fs(&[hmul_32i | (1u64 << 52), EXIT]).unwrap();
+        assert_eq!(count_sat(&sat_32i), 2);
 
         // Invalid HalfPrecision == 3 must fail closed.
         assert!(matches!(
             lower_fs(&[(0x5D08u64 << 48) | (3u64 << 39) | PT, EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
-        assert!(matches!(
-            lower_fs(&[(0x5D00u64 << 48) | (3u64 << 37) | PT, EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
-        assert!(matches!(
-            lower_fs(&[(0x2800u64 << 48) | (3u64 << 55) | PT, EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
     }
 
     #[test]
-    fn hset2_and_hsetp2_all_forms_bf_h_and_ftz() {
-        // HSET2 reg: bf=1 (bit 49) -> 0x3C00, ftz=1 (bit 50), cmp_op=4 (GT at [38:35]), pred=PT ([41:39]=7).
-        let hset_reg_bf = (0x5D18u64 << 48)
-            | (1u64 << 50)
-            | (1u64 << 49)
-            | (7u64 << 39)
-            | (4u64 << 35)
-            | (2u64 << 20)
-            | PT
-            | (1u64 << 8);
-        let ir_bf = lower_fs(&[hset_reg_bf, EXIT]).unwrap();
-        assert!(ir_bf.contains(&Inst::ConstU32(0x3C00)));
-        assert!(ir_bf.contains(&Inst::ConstU32(0x3C00 << 16)));
+    fn hfma2_all_forms_fmz_sat_neg_swizzles_and_fail_closed() {
+        // HFMA2 reg: FMZ without sat -> LogicalOr; with sat -> no LogicalOr; neg_b=31, neg_c=30, swz_b=F32(28), swz_c=F32(35).
+        let reg = (0x5D00u64 << 48) | (3u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
+        let r0 = lower_fs(&[reg, EXIT]).unwrap();
+        assert!(!r0.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(r0.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 0);
+        assert_eq!(count_sat(&r0), 0);
+        assert_eq!(
+            r0.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            6
+        );
+        let r_fmz = lower_fs(&[
+            reg | (2u64 << 37) | (1u64 << 31) | (1u64 << 30) | (1u64 << 28) | (1u64 << 35),
+            EXIT,
+        ])
+        .unwrap();
+        assert!(r_fmz.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(
+            r_fmz.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(),
+            4
+        );
+        assert_eq!(
+            r_fmz
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        let r_sat = lower_fs(&[reg | (2u64 << 37) | (1u64 << 32), EXIT]).unwrap();
+        assert!(!r_sat.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(count_sat(&r_sat), 2);
+        let r_f32 = lower_fs(&[reg | (1u64 << 49) | (1u64 << 47), EXIT]).unwrap();
+        assert!(!r_f32.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+        assert_eq!(
+            r_f32
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            4
+        );
 
-        // HSET2 cbuf (bf=0 -> 0xFFFF) and imm (bf=1).
+        // HFMA2 rc (swz_b=53, neg_b=56, neg_c=51, sat=52, prec=57) and cr (swz_c=53, neg_b=56, neg_c=51, sat=52, prec=57).
+        let rc = (0x6080u64 << 48) | (3u64 << 39) | (4u64 << 20) | PT | (1u64 << 8);
+        let rc0 = lower_fs(&[rc, EXIT]).unwrap();
+        assert_eq!(rc0.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 0);
+        assert_eq!(count_sat(&rc0), 0);
+        let rc1 = lower_fs(&[
+            rc | (2u64 << 57) | (1u64 << 56) | (1u64 << 53) | (1u64 << 51),
+            EXIT,
+        ])
+        .unwrap();
+        assert!(rc1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(rc1.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 4);
+        assert_eq!(
+            rc1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(count_sat(&lower_fs(&[rc | (1u64 << 52), EXIT]).unwrap()), 2);
+
+        let cr = (0x7080u64 << 48) | (3u64 << 39) | (4u64 << 20) | PT | (1u64 << 8);
+        let cr0 = lower_fs(&[cr, EXIT]).unwrap();
+        assert_eq!(cr0.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 0);
+        let cr1 = lower_fs(&[
+            cr | (2u64 << 57) | (1u64 << 56) | (1u64 << 53) | (1u64 << 51),
+            EXIT,
+        ])
+        .unwrap();
+        assert!(cr1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(cr1.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 4);
+        assert_eq!(
+            cr1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(count_sat(&lower_fs(&[cr | (1u64 << 52), EXIT]).unwrap()), 2);
+
+        // HFMA2 imm (swz_c=53, neg_c=51, sat=52, prec=57) and HFMA2_32I (swz_a=53, neg_c=52, prec=55).
+        let imm = (0x7000u64 << 48) | (3u64 << 39) | (0x0F0u64 << 20) | PT | (1u64 << 8);
+        let im0 = lower_fs(&[imm, EXIT]).unwrap();
+        assert_eq!(im0.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 0);
+        let im1 = lower_fs(&[imm | (2u64 << 57) | (1u64 << 53) | (1u64 << 51), EXIT]).unwrap();
+        assert!(im1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(im1.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(), 2);
+        assert_eq!(
+            im1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            count_sat(&lower_fs(&[imm | (1u64 << 52), EXIT]).unwrap()),
+            2
+        );
+
+        let i32 = (0x2800u64 << 48) | (0x3C00_3C00u64 << 20) | PT | (1u64 << 8) | 5;
+        let i3_0 = lower_fs(&[i32, EXIT]).unwrap();
+        assert_eq!(
+            i3_0.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(),
+            0
+        );
+        let i3_1 = lower_fs(&[i32 | (2u64 << 55) | (1u64 << 53) | (1u64 << 52), EXIT]).unwrap();
+        assert!(i3_1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(
+            i3_1.iter().filter(|i| matches!(i, Inst::FNeg(_))).count(),
+            2
+        );
+        assert_eq!(
+            i3_1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            4
+        );
+
+        for bad in [
+            (0x5D00u64 << 48) | (3u64 << 37) | PT,
+            (0x2800u64 << 48) | (3u64 << 55) | PT,
+        ] {
+            assert!(matches!(
+                lower_fs(&[bad, EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn hset2_and_hsetp2_all_forms_bf_h_and_ftz_bop() {
+        // HSET2 reg: bf=49, ftz=50, cmp_op=4 (GT at [38:35]), bop=1 (OR at [46:45]), swz_b=F32(28).
+        let hset_reg =
+            (0x5D18u64 << 48) | (7u64 << 39) | (4u64 << 35) | (2u64 << 20) | PT | (1u64 << 8);
+        let hr0 = lower_fs(&[hset_reg, EXIT]).unwrap();
+        assert!(hr0.contains(&Inst::ConstU32(0xFFFF)));
+        assert_eq!(count_subnorm(&hr0), 0);
+        assert!(hr0.iter().any(|i| matches!(i, Inst::LogicalAnd(_, _))));
+        assert!(
+            hr0.iter()
+                .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Gt, .. }))
+        );
+        let hr_swz_a = lower_fs(&[hset_reg | (1u64 << 47), EXIT]).unwrap();
+        assert_eq!(
+            hr_swz_a
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        let hr1 = lower_fs(&[
+            hset_reg | (1u64 << 50) | (1u64 << 49) | (1u64 << 45) | (1u64 << 28),
+            EXIT,
+        ])
+        .unwrap();
+        assert!(hr1.contains(&Inst::ConstU32(0x3C00)));
+        assert!(hr1.contains(&Inst::ConstU32(0x3C00 << 16)));
+        assert_eq!(count_subnorm(&hr1), 4);
+        assert!(hr1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(
+            hr1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+
+        // HSET2 cbuf (bf=53, ftz=54, cmp_op=[52:49]=2 EQ) and imm (bf=53, ftz=54, cmp_op=[52:49]=1 LT).
         let hset_cbuf =
             (0x7C80u64 << 48) | (2u64 << 49) | (7u64 << 39) | (4u64 << 20) | PT | (1u64 << 8);
-        let ir_cbuf = lower_fs(&[hset_cbuf, EXIT]).unwrap();
-        assert!(ir_cbuf.contains(&Inst::ConstU32(0xFFFF)));
-        assert!(ir_cbuf.contains(&Inst::ConstU32(0xFFFF_0000)));
+        let hc0 = lower_fs(&[hset_cbuf, EXIT]).unwrap();
+        assert!(hc0.contains(&Inst::ConstU32(0xFFFF)));
+        assert!(hc0.iter().any(|i| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 16
+            }
+        )));
+        assert_eq!(count_subnorm(&hc0), 0);
+        let hc1 = lower_fs(&[hset_cbuf | (1u64 << 54) | (1u64 << 53), EXIT]).unwrap();
+        assert!(hc1.contains(&Inst::ConstU32(0x3C00)));
+        assert_eq!(count_subnorm(&hc1), 4);
+        assert!(
+            hc1.iter()
+                .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Eq, .. }))
+        );
 
-        let hset_imm = (0x7C00u64 << 48)
-            | (1u64 << 53)
-            | (1u64 << 49)
-            | (7u64 << 39)
-            | (0x0F0u64 << 20)
-            | PT
-            | (1u64 << 8);
-        assert!(lower_fs(&[hset_imm, EXIT]).is_ok());
+        let hset_imm =
+            (0x7C00u64 << 48) | (1u64 << 49) | (7u64 << 39) | (0x0F0u64 << 20) | PT | (1u64 << 8);
+        let hi0 = lower_fs(&[hset_imm, EXIT]).unwrap();
+        assert!(hi0.contains(&Inst::ConstU32(0xFFFF)));
+        assert_eq!(count_subnorm(&hi0), 0);
+        let hi1 = lower_fs(&[hset_imm | (1u64 << 54) | (1u64 << 53), EXIT]).unwrap();
+        assert!(hi1.contains(&Inst::ConstU32(0x3C00)));
+        assert_eq!(count_subnorm(&hi1), 4);
+        assert!(
+            hi1.iter()
+                .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Lt, .. }))
+        );
 
-        // HSETP2 reg: h_and=1 (bit 49), ftz=1 (bit 6), cmp_op=1 (LT at [38:35]), dest_a=P0, dest_b=P1, acc=PT.
-        let hsetp_reg_and = (0x5D20u64 << 48)
-            | (1u64 << 49)
+        // HSETP2 reg: h_and=49, ftz=6, dest_a=P1 (1<<3), dest_b=P2 (2), bop=1 (OR at 45), swz_b=F32(28).
+        let sel_p1 = (0x5CA0u64 << 48) | (1u64 << 39) | PT | (1u64 << 20);
+        let sel_p2 = (0x5CA0u64 << 48) | (2u64 << 39) | PT | (1u64 << 20) | 1;
+        let hp_reg = (0x5D20u64 << 48)
             | (7u64 << 39)
             | (1u64 << 35)
             | (2u64 << 20)
             | PT
             | (1u64 << 8)
-            | (1u64 << 6)
-            | 1;
-        let ip_and = lower_fs(&[hsetp_reg_and, EXIT]).unwrap();
+            | (1u64 << 3)
+            | 2;
+        let hp0 = lower_fs(&[hp_reg, sel_p1, sel_p2, EXIT]).unwrap();
+        assert!(!hp0.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert_eq!(
+            hp0.iter()
+                .filter(|i| matches!(i, Inst::ConstBool(false)))
+                .count(),
+            1
+        );
         assert!(
-            ip_and
-                .iter()
+            hp0.iter()
                 .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Lt, .. }))
         );
-        assert!(ip_and.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
-        assert!(ip_and.iter().any(|i| matches!(i, Inst::LogicalAnd(_, _))));
+        assert_eq!(count_subnorm(&hp0), 0);
+        let pred_swz_a = lower_fs(&[hp_reg | (1u64 << 47), EXIT]).unwrap();
+        assert_eq!(
+            pred_swz_a
+                .iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
+        let hp1 = lower_fs(&[
+            hp_reg | (1u64 << 49) | (1u64 << 45) | (1u64 << 28) | (1u64 << 6),
+            sel_p1,
+            sel_p2,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(hp1.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert!(hp1.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert_eq!(count_subnorm(&hp1), 4);
+        assert_eq!(
+            hp1.iter()
+                .filter(|i| matches!(i, Inst::UnpackHalf2x16 { .. }))
+                .count(),
+            2
+        );
 
-        // HSETP2 cbuf (h_and=0 at bit 53) and imm (h_and=1 at bit 53).
-        let pred_cbuf =
-            (0x7E80u64 << 48) | (4u64 << 49) | (7u64 << 39) | (4u64 << 20) | PT | (1u64 << 8) | 1;
+        // HSETP2 cbuf (h_and=53, cmp_op=4 GT) and imm (h_and=53, cmp_op=2 EQ).
+        let pred_cbuf = (0x7E80u64 << 48)
+            | (4u64 << 49)
+            | (7u64 << 39)
+            | (4u64 << 20)
+            | PT
+            | (1u64 << 8)
+            | (1u64 << 3)
+            | 2;
+        let pc0 = lower_fs(&[pred_cbuf, sel_p1, sel_p2, EXIT]).unwrap();
+        assert!(!pc0.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert!(pc0.iter().any(|i| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 16
+            }
+        )));
+        assert!(
+            pc0.iter()
+                .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Gt, .. }))
+        );
+        let pc1 = lower_fs(&[pred_cbuf | (1u64 << 53), sel_p1, sel_p2, EXIT]).unwrap();
+        assert!(pc1.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+
         let pred_imm = (0x7E00u64 << 48)
-            | (1u64 << 53)
             | (2u64 << 49)
             | (7u64 << 39)
             | (0x0F0u64 << 20)
             | PT
             | (1u64 << 8)
-            | 1;
-        assert!(lower_fs(&[pred_cbuf, EXIT]).is_ok());
-        assert!(lower_fs(&[pred_imm, EXIT]).is_ok());
+            | (1u64 << 3)
+            | 2;
+        let pi0 = lower_fs(&[pred_imm, sel_p1, sel_p2, EXIT]).unwrap();
+        assert!(!pi0.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert!(
+            pi0.iter()
+                .any(|i| matches!(i, Inst::CmpF32 { op: CmpOp::Eq, .. }))
+        );
+        let pi1 = lower_fs(&[pred_imm | (1u64 << 53), sel_p1, sel_p2, EXIT]).unwrap();
+        assert!(pi1.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
     }
 }

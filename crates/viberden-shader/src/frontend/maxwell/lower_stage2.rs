@@ -1485,6 +1485,7 @@ mod tests {
             !s0.iter()
                 .any(|i| matches!(i, Inst::ShrU(_, _) | Inst::Shl(_, _)))
         );
+        assert!(!s0.iter().any(|i| matches!(i, Inst::ISub(_, _))));
         assert!(s0.iter().any(|i| matches!(i, Inst::IAdd(_, _))));
 
         // scale == 3 with neg == true emits 64-bit borrow negate + ShrU(29) | Shl(3).
@@ -1516,6 +1517,9 @@ mod tests {
         )));
         assert!(lc.contains(&Inst::ConstU32(28)));
         assert!(lc.contains(&Inst::ConstU32(4)));
+        assert!(lc.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        let lc_pos = lower_fs(&[lea_hi_cbuf & !(1u64 << 56), EXIT]).unwrap();
+        assert!(!lc_pos.iter().any(|i| matches!(i, Inst::ISub(_, _))));
 
         for bad in [
             lea_hi_reg(1, false) | (1u64 << 38),  // reg X

@@ -608,6 +608,7 @@ mod tests {
                 .count(),
             1
         );
+        assert!(!insts.contains(&Inst::ConstU32(0x0080_0000)));
 
         // FTZ (bit 44) flushes inputs and output (3 subnormal threshold compares).
         let ftz_insts = lower_fs(&[fswz_base | (1u64 << 44), EXIT]).unwrap();

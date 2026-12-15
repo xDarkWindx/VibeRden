@@ -1,0 +1,2526 @@
+//! Dedicated Vulkan 1.3+ compute execution sink (`VkKeplerComputeSink`) for Maxwell Compute (`0xB1C0`).
+//!
+//! Translates raw Maxwell `SM_53` compute shaders from QMD dispatches via `viberden-shader`
+//! (`ShaderStage::Compute`), executes them on a single-owner Vulkan compute worker thread with
+//! cached `VkPipeline`s, and writes back modified SSBO byte spans and writable 2D storage images
+//! to guest GPU memory with fail-closed validation.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+
+use ash::vk;
+use viberden_gpu_core::GpuVAddrRange;
+use viberden_gpu_core::maxwell::{
+    BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus,
+    KeplerComputeDispatchSnapshot, KeplerComputeSink, QmdConstBuffer, QmdDescriptor,
+    QmdSamplerIndex, block_linear_footprint_bytes, swizzle_subrect,
+};
+use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
+use viberden_policy::PolicySet;
+use viberden_shader::ir::{StorageImageBinding, StorageImageDim};
+use viberden_shader::{
+    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
+    MaxwellSphType, ShaderStage, TRANSLATOR_REVISION, TexTarget, Texture2dBinding, TranslateConfig,
+    cbuf_descriptor_binding, hash_spirv_words, translate_maxwell_parts,
+};
+use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
+
+use crate::VkBackendError as E;
+use crate::cmd_ops::wait_timeline_semaphore_raw;
+use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
+use crate::maxwell_3d::Maxwell3dDeviceLimits;
+use crate::maxwell_3d_sink::{
+    SsboWritebackEntry, StageSsboAcc, build_sampler_from_tsc, check_surface_limit,
+    fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span, gpu_ranges_alias,
+    read_tic_texture_data, record_ssbo_alias_reject, reject_overlapping_writable_ssbos,
+    span_to_gpu_range,
+};
+use crate::maxwell_3d_state::Maxwell3dSamplerConfig;
+use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
+use crate::shaders::validate_spirv_words;
+
+const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
+const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
+const SPIRV_OP_EXECUTION_MODE: u32 = 16;
+const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+fn vk_err(op: &'static str, code: vk::Result) -> E {
+    E::VulkanApi {
+        op,
+        code: code.as_raw(),
+    }
+}
+
+/// Configuration for [`VkKeplerComputeSink`].
+#[derive(Debug, Clone)]
+pub struct VkKeplerComputeSinkConfig {
+    /// Immutable session policy snapshot passed into shader translation.
+    pub policies: PolicySet,
+    /// When `true`, requires `VK_LAYER_KHRONOS_validation` on the worker's Vulkan context.
+    pub validation: bool,
+}
+
+impl Default for VkKeplerComputeSinkConfig {
+    fn default() -> Self {
+        Self {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: cfg!(debug_assertions),
+        }
+    }
+}
+
+/// Physical-device compute limits queried from `VkPhysicalDeviceLimits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComputeDeviceLimits {
+    pub(crate) work_group_count: [u32; 3],
+    pub(crate) work_group_size: [u32; 3],
+    pub(crate) work_group_invocations: u32,
+    pub(crate) shared_memory_size: u32,
+}
+
+impl Default for ComputeDeviceLimits {
+    fn default() -> Self {
+        // Conservative Vulkan 1.3 spec guaranteed minimums before worker sync.
+        Self {
+            work_group_count: [65_535, 65_535, 65_535],
+            work_group_size: [128, 128, 64],
+            work_group_invocations: 128,
+            shared_memory_size: 16_384,
+        }
+    }
+}
+
+impl ComputeDeviceLimits {
+    fn from_vk_limits(limits: &vk::PhysicalDeviceLimits) -> Self {
+        Self {
+            work_group_count: limits.max_compute_work_group_count,
+            work_group_size: limits.max_compute_work_group_size,
+            work_group_invocations: limits.max_compute_work_group_invocations,
+            shared_memory_size: limits.max_compute_shared_memory_size,
+        }
+    }
+}
+
+pub(crate) fn validate_compute_dispatch_limits(
+    qmd: &QmdDescriptor,
+    limits: &ComputeDeviceLimits,
+) -> Result<(), GpuExecError> {
+    let grid = qmd.cta_raster_dim;
+    let block = qmd.cta_thread_dim;
+    if grid.contains(&0) || block.contains(&0) {
+        return Err(GpuExecError::InvalidSurface(
+            "kepler_compute_zero_dispatch_dim",
+        ));
+    }
+    for (&g, &max_g) in grid.iter().zip(limits.work_group_count.iter()) {
+        if g > max_g {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_grid_exceeds_device_limit",
+            });
+        }
+    }
+    let mut invocations = 1u32;
+    for (&b, &max_b) in block.iter().zip(limits.work_group_size.iter()) {
+        let b_u32 = u32::from(b);
+        if b_u32 > max_b {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_block_exceeds_device_limit",
+            });
+        }
+        invocations = invocations
+            .checked_mul(b_u32)
+            .ok_or(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_block_exceeds_device_limit",
+            })?;
+    }
+    if invocations > limits.work_group_invocations {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_block_exceeds_device_limit",
+        });
+    }
+    if qmd.shared_memory_size > limits.shared_memory_size {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_shared_mem_exceeds_device_limit",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn synthesize_compute_header(qmd: &QmdDescriptor) -> MaxwellHeader {
+    let mut raw = [0u8; MAXWELL_HEADER_BYTES];
+    raw[0..2].copy_from_slice(&qmd.cta_thread_dim[0].to_le_bytes());
+    raw[2..4].copy_from_slice(&qmd.cta_thread_dim[1].to_le_bytes());
+    raw[4..6].copy_from_slice(&qmd.cta_thread_dim[2].to_le_bytes());
+    raw[8..12].copy_from_slice(&qmd.shared_memory_size.to_le_bytes());
+    let local_mem = u64::from(qmd.shader_local_memory_low_size)
+        .saturating_add(u64::from(qmd.shader_local_memory_high_size));
+    MaxwellHeader {
+        sph_type: MaxwellSphType::Vtg,
+        version: 3,
+        stage: ShaderStage::Compute,
+        mrt_enable: false,
+        kills_pixels: false,
+        does_global_store: true,
+        sass_version: 1,
+        does_load_or_store: true,
+        does_fp64: false,
+        local_memory_size: local_mem,
+        local_memory_crs_size: qmd.shader_local_memory_crs_size,
+        imap_position_mask: 0,
+        omap_position_mask: 0,
+        vtg_imap_generic: [0; 32],
+        vtg_omap_generic: [0; 32],
+        ps_imap_generic: [0; 32],
+        ps_omap_target: 0,
+        ps_omap_sample_mask: false,
+        ps_omap_depth: false,
+        raw,
+    }
+}
+
+pub(crate) fn patch_spirv_compute_local_size(
+    spirv: &mut [u32],
+    local_size: [u16; 3],
+) -> Result<(), GpuExecError> {
+    if spirv.len() < 5 {
+        return Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"));
+    }
+    let mut idx = 5usize;
+    while let Some(&head) = spirv.get(idx) {
+        let word_count = usize::try_from(head >> 16).unwrap_or(0);
+        let opcode = head & 0xFFFF;
+        if word_count == 0 || idx.checked_add(word_count).is_none_or(|e| e > spirv.len()) {
+            return Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"));
+        }
+        if opcode == SPIRV_OP_EXECUTION_MODE
+            && word_count == 6
+            && spirv.get(idx.saturating_add(2)).copied() == Some(SPIRV_EXEC_MODE_LOCAL_SIZE)
+        {
+            if let Some(dst) = spirv.get_mut(idx.saturating_add(3)..idx.saturating_add(6)) {
+                dst.copy_from_slice(&[
+                    u32::from(local_size[0]),
+                    u32::from(local_size[1]),
+                    u32::from(local_size[2]),
+                ]);
+            }
+            return Ok(());
+        }
+        idx = idx.saturating_add(word_count);
+    }
+    Err(GpuExecError::InvalidSurface(
+        "kepler_compute_missing_local_size",
+    ))
+}
+
+fn check_storage_image_vk_format(vk_format: vk::Format) -> Result<u32, GpuExecError> {
+    match vk_format {
+        vk::Format::R8_UINT | vk::Format::R8_SINT => Ok(1),
+        vk::Format::R16_UINT | vk::Format::R16_SINT => Ok(2),
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::R32_SFLOAT => Ok(4),
+        vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_SFLOAT => Ok(8),
+        vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SFLOAT => Ok(16),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_storage_image_format",
+        }),
+    }
+}
+
+fn collect_required_compute_cbuf_slots(
+    cbufs: &[CbufBinding],
+    ssbos: &[viberden_shader::SsboBinding],
+    textures: &[Texture2dBinding],
+    storage_images: &[StorageImageBinding],
+    bindless_cb_slot: u32,
+) -> Vec<(u32, u32)> {
+    let mut slots: Vec<(u32, u32)> = Vec::new();
+    let mut add_slot = |slot: u32, min_bytes: u32| {
+        if let Some((_, existing)) = slots.iter_mut().find(|(s, _)| *s == slot) {
+            *existing = (*existing).max(min_bytes);
+        } else {
+            slots.push((slot, min_bytes));
+        }
+    };
+    for cb in cbufs {
+        add_slot(cb.binding, cb.max_byte_offset.saturating_add(4).max(16));
+    }
+    for ssbo in ssbos {
+        add_slot(ssbo.cbuf_binding, ssbo.cbuf_byte_offset.saturating_add(8));
+    }
+    for tex in textures {
+        add_slot(
+            tex.cbuf_binding.unwrap_or(bindless_cb_slot),
+            tex.cbuf_byte_offset.saturating_add(4),
+        );
+    }
+    for img in storage_images {
+        add_slot(
+            img.handle.cbuf_binding.unwrap_or(bindless_cb_slot),
+            img.handle.cbuf_byte_offset.saturating_add(4),
+        );
+    }
+    slots
+}
+
+fn fetch_compute_cbufs(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+    qmd_cbufs: &[QmdConstBuffer; 8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<(ShaderStage, u32, Vec<u8>)>, GpuExecError> {
+    let needed = collect_required_compute_cbuf_slots(
+        &resources.cbufs,
+        &resources.ssbos,
+        &resources.textures_2d,
+        &resources.storage_images,
+        bindless_cb_slot,
+    );
+    let dynamic_mask = resources.dynamic_cbuf_mask;
+    let mut out = Vec::with_capacity(needed.len());
+    for (slot, min_bytes) in needed {
+        let idx = usize::try_from(slot)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_cbuf_slot_oob"))?;
+        let cb = qmd_cbufs
+            .get(idx)
+            .ok_or(GpuExecError::InvalidSurface("kepler_compute_cbuf_slot_oob"))?;
+        if !cb.valid || cb.address.get() == 0 || cb.size == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "kepler_compute_unbound_const_buffer",
+            ));
+        }
+        let is_dynamic = slot < 32 && ((dynamic_mask >> slot) & 1) != 0;
+        let requested = if is_dynamic {
+            cb.size
+        } else {
+            min_bytes.min(cb.size)
+        };
+        let clamped_len = usize::try_from(requested)
+            .unwrap_or(MAX_COMPUTE_CBUF_BYTES)
+            .clamp(16, MAX_COMPUTE_CBUF_BYTES);
+        let read_len = clamped_len.min(usize::try_from(cb.size).unwrap_or(clamped_len));
+        let mut data = vec![0u8; clamped_len];
+        if let Some(dst) = data.get_mut(..read_len) {
+            bus.read_gpu(cb.address, dst)?;
+        }
+        out.push((ShaderStage::Compute, slot, data));
+    }
+    Ok(out)
+}
+
+fn read_u32_from_cbufs(
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    slot: u32,
+    byte_offset: u32,
+) -> Result<u32, GpuExecError> {
+    let data = cbufs
+        .iter()
+        .find(|(_, s, _)| *s == slot)
+        .map(|(_, _, b)| b.as_slice())
+        .ok_or(GpuExecError::InvalidSurface("kepler_compute_missing_cbuf"))?;
+    let off = usize::try_from(byte_offset)
+        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_cbuf_oob"))?;
+    let end = off
+        .checked_add(4)
+        .ok_or(GpuExecError::InvalidSurface("kepler_compute_cbuf_oob"))?;
+    let slice = data
+        .get(off..end)
+        .ok_or(GpuExecError::InvalidSurface("kepler_compute_cbuf_oob"))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_cbuf_oob"))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_pool_descriptor_words(
+    pool_base: GpuVAddr,
+    pool_limit: u32,
+    index: u32,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<[u32; 8], GpuExecError> {
+    if pool_base.get() == 0 || index > pool_limit {
+        return Err(GpuExecError::InvalidSurface(
+            "kepler_compute_descriptor_pool_oob",
+        ));
+    }
+    let byte_off = u64::from(index).saturating_mul(32);
+    let va = pool_base
+        .get()
+        .checked_add(byte_off)
+        .ok_or(GpuExecError::InvalidSurface(
+            "kepler_compute_descriptor_pool_oob",
+        ))?;
+    let mut raw = [0u8; 32];
+    bus.read_gpu(GpuVAddr::new(va), &mut raw)?;
+    let mut words = [0u32; 8];
+    for (i, dst) in words.iter_mut().enumerate() {
+        let start = i.saturating_mul(4);
+        let end = start.saturating_add(4);
+        let chunk = raw.get(start..end).ok_or(GpuExecError::InvalidSurface(
+            "kepler_compute_descriptor_oob",
+        ))?;
+        let arr: [u8; 4] = chunk
+            .try_into()
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_descriptor_oob"))?;
+        *dst = u32::from_le_bytes(arr);
+    }
+    Ok(words)
+}
+
+#[derive(Debug, Clone)]
+struct ComputeStorageImageReq {
+    binding: u32,
+    vk_format: vk::Format,
+    width: u32,
+    height: u32,
+    writable: bool,
+    pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct StorageImageWriteback {
+    binding: u32,
+    tic: TicDescriptor,
+    width: u32,
+    height: u32,
+    bpp: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ComputeSampledTextureReq {
+    binding: u32,
+    vk_format: vk::Format,
+    width: u32,
+    height: u32,
+    swizzle: [vk::ComponentSwizzle; 4],
+    pixels: Vec<u8>,
+    sampler: Maxwell3dSamplerConfig,
+}
+
+fn fetch_compute_storage_images(
+    bindings: &[StorageImageBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(Vec<ComputeStorageImageReq>, Vec<StorageImageWriteback>), GpuExecError> {
+    let mut reqs = Vec::with_capacity(bindings.len());
+    let mut writebacks = Vec::new();
+    let mut ranges: Vec<(GpuVAddrRange, bool)> = Vec::with_capacity(bindings.len());
+
+    for img in bindings {
+        if img.dim != StorageImageDim::Dim2D {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_dim",
+            });
+        }
+        let cb_slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
+        let handle_word = read_u32_from_cbufs(cbufs, cb_slot, img.handle.cbuf_byte_offset)?;
+        let tic_index = handle_word & 0x000F_FFFF;
+        let tic_words = read_pool_descriptor_words(
+            snapshot.tex_header_pool.address,
+            snapshot.tex_header_pool.limit,
+            tic_index,
+            bus,
+        )?;
+        let tic = TicDescriptor::decode(tic_words)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        let decoded = read_tic_texture_data(&tic, bus)?;
+        if decoded.is_bc || decoded.target != TexTarget::Color2D {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format",
+            });
+        }
+        let bpp = check_storage_image_vk_format(decoded.vk_format)?;
+        let byte_size = usize::try_from(decoded.width)
+            .ok()
+            .and_then(|w| w.checked_mul(usize::try_from(decoded.height).ok()?))
+            .and_then(|px| px.checked_mul(usize::try_from(bpp).ok()?))
+            .ok_or(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_overflow",
+            ))?;
+        check_surface_limit(byte_size)?;
+        let range = GpuVAddrRange::new(
+            tic.address,
+            ByteLen::new(u64::try_from(byte_size).unwrap_or(u64::MAX)),
+        )
+        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        for &(prev_range, prev_writable) in &ranges {
+            if (img.writable || prev_writable) && gpu_ranges_alias(range, prev_range, bus)? {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_storage_image_overlapping_writable_alias",
+                });
+            }
+        }
+        ranges.push((range, img.writable));
+        if img.writable {
+            writebacks.push(StorageImageWriteback {
+                binding: img.binding,
+                tic,
+                width: decoded.width,
+                height: decoded.height,
+                bpp,
+            });
+        }
+        reqs.push(ComputeStorageImageReq {
+            binding: img.binding,
+            vk_format: decoded.vk_format,
+            width: decoded.width,
+            height: decoded.height,
+            writable: img.writable,
+            pixels: decoded.pixels,
+        });
+    }
+    Ok((reqs, writebacks))
+}
+
+fn fetch_compute_textures_2d(
+    bindings: &[Texture2dBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<ComputeSampledTextureReq>, GpuExecError> {
+    let mut reqs = Vec::with_capacity(bindings.len());
+    let via_header = snapshot.qmd.sampler_index == QmdSamplerIndex::ViaHeaderIndex;
+    for tex in bindings {
+        let cb_slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
+        let handle_word = read_u32_from_cbufs(cbufs, cb_slot, tex.cbuf_byte_offset)?;
+        let tic_index = handle_word & 0x000F_FFFF;
+        let sampler_index = if via_header {
+            tic_index
+        } else {
+            (handle_word >> 20) & 0x0FFF
+        };
+        let tic_words = read_pool_descriptor_words(
+            snapshot.tex_header_pool.address,
+            snapshot.tex_header_pool.limit,
+            tic_index,
+            bus,
+        )?;
+        let sampler_words = read_pool_descriptor_words(
+            snapshot.tex_sampler_pool.address,
+            snapshot.tex_sampler_pool.limit,
+            sampler_index,
+            bus,
+        )?;
+        let tic = TicDescriptor::decode(tic_words)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        let tsc = TscDescriptor::decode(sampler_words)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor"))?;
+        let decoded = read_tic_texture_data(&tic, bus)?;
+        if decoded.is_bc || decoded.target != TexTarget::Color2D {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_sampled_texture_target",
+            });
+        }
+        let sampler = build_sampler_from_tsc(&tsc)?;
+        reqs.push(ComputeSampledTextureReq {
+            binding: tex.binding,
+            vk_format: decoded.vk_format,
+            width: decoded.width,
+            height: decoded.height,
+            swizzle: decoded.swizzle,
+            pixels: decoded.pixels,
+            sampler,
+        });
+    }
+    Ok(reqs)
+}
+
+fn write_storage_image_readback_to_bus(
+    wb: &StorageImageWriteback,
+    pixels: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    let row_bytes = usize::try_from(wb.width)
+        .ok()
+        .and_then(|w| w.checked_mul(usize::try_from(wb.bpp).ok()?))
+        .ok_or(GpuExecError::InvalidSurface(
+            "kepler_compute_storage_image_overflow",
+        ))?;
+    if wb.tic.header_version == TicHeaderVersion::Pitch {
+        let pitch = usize::try_from(wb.tic.pitch_bytes).unwrap_or(row_bytes);
+        if pitch < row_bytes {
+            return Err(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_pitch",
+            ));
+        }
+        for row in 0..usize::try_from(wb.height).unwrap_or(0) {
+            let src_start = row.saturating_mul(row_bytes);
+            let src_end = src_start.saturating_add(row_bytes);
+            let row_slice = pixels
+                .get(src_start..src_end)
+                .ok_or(GpuExecError::InvalidSurface(
+                    "kepler_compute_storage_image_oob",
+                ))?;
+            let dst_off = u64::try_from(row.saturating_mul(pitch)).map_err(|_| {
+                GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+            })?;
+            let dst_va = wb.tic.address.checked_add(ByteLen::new(dst_off)).ok_or(
+                GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"),
+            )?;
+            bus.write_gpu(dst_va, row_slice)?;
+        }
+        Ok(())
+    } else {
+        let row_bytes_u32 = u32::try_from(row_bytes)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        let surface = BlockLinearSurfaceDesc {
+            width_bytes: row_bytes_u32,
+            height: wb.height,
+            depth: 1,
+            block_height_log2: wb.tic.block_size_log2[1],
+            block_depth_log2: 0,
+        };
+        let foot_u64 =
+            block_linear_footprint_bytes(row_bytes_u32, wb.height, 1, wb.tic.block_size_log2[1], 0)
+                .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_swizzle"))?
+                .get();
+        let foot = usize::try_from(foot_u64)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        check_surface_limit(foot)?;
+        let mut swizzled = vec![0u8; foot];
+        let rect = BlockLinearSubrect {
+            surface,
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: row_bytes_u32,
+            num_lines: wb.height,
+            pitch_linear: row_bytes_u32,
+            reverse_linear_rows: false,
+        };
+        swizzle_subrect(&mut swizzled, pixels, rect)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_swizzle"))?;
+        bus.write_gpu(wb.tic.address, &swizzled)
+    }
+}
+
+fn write_compute_readbacks_to_bus(
+    ssbo_writebacks: &[SsboWritebackEntry],
+    ssbo_readbacks: &[(u32, Vec<u8>)],
+    image_writebacks: &[StorageImageWriteback],
+    image_readbacks: &[(u32, Vec<u8>)],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    for (binding, bytes) in ssbo_readbacks {
+        if let Some(entry) = ssbo_writebacks.iter().find(|e| e.binding == *binding) {
+            let logical = bytes
+                .get(entry.sub_offset..)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
+            for_each_changed_byte_span(&entry.upload_logical, logical, |span| {
+                let range = span_to_gpu_range(entry.guest_va, &span)?;
+                let slice = logical
+                    .get(span)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
+                bus.write_gpu(range.gpu_va(), slice)
+            })?;
+        }
+    }
+    for (binding, pixels) in image_readbacks {
+        if let Some(wb) = image_writebacks.iter().find(|e| e.binding == *binding) {
+            write_storage_image_readback_to_bus(wb, pixels, bus)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan Compute Worker (single-owner !Send VkHeadlessContext thread)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ComputePipelineKey {
+    spirv_hash: [u8; 32],
+    bindings: Vec<(u32, i32)>,
+}
+
+struct CachedComputePipeline {
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl CachedComputePipeline {
+    fn destroy(self, dev: &ash::Device) {
+        // SAFETY: Worker drained before teardown; handles belong to `dev`.
+        unsafe { dev.destroy_pipeline(self.pipeline, None) };
+        // SAFETY: Pipeline using `pipeline_layout` was just destroyed.
+        unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+        // SAFETY: Pipeline layout using `set_layout` was just destroyed.
+        unsafe { dev.destroy_descriptor_set_layout(self.set_layout, None) };
+    }
+}
+
+struct WorkerDispatchReq {
+    spirv: Vec<u32>,
+    grid: [u32; 3],
+    ubos: Vec<(u32, Vec<u8>)>,
+    ssbos: Vec<(u32, Vec<u8>, bool)>,
+    storage_images: Vec<ComputeStorageImageReq>,
+    sampled_textures: Vec<ComputeSampledTextureReq>,
+}
+
+type WorkerDispatchReply = Result<(Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>), E>;
+
+enum ComputeWorkerMsg {
+    Dispatch {
+        req: Box<WorkerDispatchReq>,
+        reply: mpsc::SyncSender<WorkerDispatchReply>,
+    },
+    Finish {
+        reply: mpsc::SyncSender<Result<ValidationReport, E>>,
+    },
+}
+
+struct ComputeWorkerHandle {
+    tx: mpsc::Sender<ComputeWorkerMsg>,
+    join: Option<JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
+}
+
+struct ComputeWorker {
+    ctx: VkHeadlessContext,
+    timeline_value: u64,
+    pipelines: HashMap<ComputePipelineKey, CachedComputePipeline>,
+    pipelines_cached: Arc<AtomicU64>,
+}
+
+fn create_compute_pipeline(
+    ctx: &VkHeadlessContext,
+    spirv: &[u32],
+    bindings: &[(u32, vk::DescriptorType)],
+) -> Result<CachedComputePipeline, E> {
+    validate_spirv_words(spirv)?;
+    let (_, dev) = dev_handles(ctx)?;
+    let layout_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
+        .iter()
+        .map(|&(binding, ty)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
+    // SAFETY: `dev` is live and `layout_bindings` lives across the call.
+    let set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
+    let pl_info =
+        vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&set_layout));
+    // SAFETY: `dev` and `set_layout` are valid handles.
+    let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
+        Ok(pl) => pl,
+        Err(e) => {
+            // SAFETY: Roll back `set_layout` on error.
+            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            return Err(vk_err("vkCreatePipelineLayout", e));
+        }
+    };
+    let sm_info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    // SAFETY: `spirv` passed `validate_spirv_words` and `dev` is live.
+    let module = match unsafe { dev.create_shader_module(&sm_info, None) } {
+        Ok(m) => m,
+        Err(e) => {
+            // SAFETY: Roll back `pipeline_layout` and `set_layout` on error.
+            unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
+            // SAFETY: `pipeline_layout` was just destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            return Err(vk_err("vkCreateShaderModule", e));
+        }
+    };
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let cp_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(pipeline_layout);
+    // SAFETY: `dev`, `module`, and `pipeline_layout` are valid handles.
+    let create_res =
+        unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
+    // SAFETY: Shader module is no longer needed after `vkCreateComputePipelines` returns.
+    unsafe { dev.destroy_shader_module(module, None) };
+    match create_res {
+        Ok(list) => {
+            let pipeline = list.into_iter().next().ok_or_else(|| {
+                vk_err(
+                    "vkCreateComputePipelines",
+                    vk::Result::ERROR_INITIALIZATION_FAILED,
+                )
+            })?;
+            Ok(CachedComputePipeline {
+                set_layout,
+                pipeline_layout,
+                pipeline,
+            })
+        }
+        Err((_, e)) => {
+            // SAFETY: Roll back `pipeline_layout` and `set_layout` on error.
+            unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
+            // SAFETY: `pipeline_layout` was just destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            Err(vk_err("vkCreateComputePipelines", e))
+        }
+    }
+}
+
+struct TransientImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    sampler: Option<vk::Sampler>,
+    staging: VkBufferEntry,
+    width: u32,
+    height: u32,
+    binding: u32,
+    writable: bool,
+    byte_len: usize,
+}
+
+impl TransientImage {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            if let Some(s) = self.sampler {
+                // SAFETY: GPU work completed before teardown; sampler belongs to `dev`.
+                unsafe { dev.destroy_sampler(s, None) };
+            }
+            // SAFETY: GPU work completed; `view` belongs to `dev`.
+            unsafe { dev.destroy_image_view(self.view, None) };
+            // SAFETY: `view` destroyed; `image` belongs to `dev`.
+            unsafe { dev.destroy_image(self.image, None) };
+            // SAFETY: `image` destroyed; `memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+        self.staging.destroy(ctx);
+    }
+}
+
+struct TransientImageDesc<'a> {
+    vk_format: vk::Format,
+    width: u32,
+    height: u32,
+    usage: vk::ImageUsageFlags,
+    swizzle: [vk::ComponentSwizzle; 4],
+    sampler_cfg: Option<Maxwell3dSamplerConfig>,
+    pixels: &'a [u8],
+    binding: u32,
+    writable: bool,
+}
+
+fn create_transient_2d_image(
+    ctx: &VkHeadlessContext,
+    desc: &TransientImageDesc<'_>,
+) -> Result<TransientImage, E> {
+    let (_, dev) = dev_handles(ctx)?;
+    let (image, memory) =
+        create_2d_image_and_mem(ctx, desc.width, desc.height, desc.vk_format, desc.usage)?;
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(desc.vk_format)
+        .components(vk::ComponentMapping {
+            r: desc.swizzle[0],
+            g: desc.swizzle[1],
+            b: desc.swizzle[2],
+            a: desc.swizzle[3],
+        })
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    // SAFETY: `dev` and `image` are valid handles.
+    let view = match unsafe { dev.create_image_view(&view_info, None) } {
+        Ok(v) => v,
+        Err(e) => {
+            // SAFETY: Roll back image and memory on error.
+            unsafe { dev.destroy_image(image, None) };
+            // SAFETY: Image was just destroyed.
+            unsafe { dev.free_memory(memory, None) };
+            return Err(vk_err("vkCreateImageView", e));
+        }
+    };
+    let sampler = if let Some(sc) = desc.sampler_cfg {
+        let info = sc.to_vk_create_info(false, 1.0, 0.0);
+        // SAFETY: `dev` is live and `info` has no dangling pointers.
+        match unsafe { dev.create_sampler(&info, None) } {
+            Ok(s) => Some(s),
+            Err(e) => {
+                // SAFETY: Roll back view, image, memory on error.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: View was just destroyed.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: Image was just destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateSampler", e));
+            }
+        }
+    } else {
+        None
+    };
+    let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
+    let host_mem = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let staging = match VkBufferEntry::create(
+        ctx,
+        staging_len,
+        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        host_mem,
+        true,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Some(s) = sampler {
+                // SAFETY: Roll back sampler on error.
+                unsafe { dev.destroy_sampler(s, None) };
+            }
+            // SAFETY: Roll back view, image, memory on error.
+            unsafe { dev.destroy_image_view(view, None) };
+            // SAFETY: View was just destroyed.
+            unsafe { dev.destroy_image(image, None) };
+            // SAFETY: Image was just destroyed.
+            unsafe { dev.free_memory(memory, None) };
+            return Err(e);
+        }
+    };
+    let ti = TransientImage {
+        image,
+        memory,
+        view,
+        sampler,
+        staging,
+        width: desc.width,
+        height: desc.height,
+        binding: desc.binding,
+        writable: desc.writable,
+        byte_len: desc.pixels.len(),
+    };
+    if let Err(e) = ti.staging.write_host(ctx, desc.pixels) {
+        ti.destroy(ctx);
+        return Err(e);
+    }
+    Ok(ti)
+}
+
+#[derive(Clone, Copy)]
+struct ImageBarrierSpec {
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_stage: vk::PipelineStageFlags,
+    src_access: vk::AccessFlags,
+    dst_stage: vk::PipelineStageFlags,
+    dst_access: vk::AccessFlags,
+}
+
+fn cmd_image_layout_barrier(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    spec: ImageBarrierSpec,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(spec.old_layout)
+        .new_layout(spec.new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .src_access_mask(spec.src_access)
+        .dst_access_mask(spec.dst_access);
+    // SAFETY: `cmd` is recording and `image` is a valid handle belonging to `dev`.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cmd,
+            spec.src_stage,
+            spec.dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            std::slice::from_ref(&barrier),
+        );
+    }
+}
+
+struct TransientDispatchState {
+    pool: vk::DescriptorPool,
+    ubo_bufs: Vec<(u32, VkBufferEntry)>,
+    ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)>,
+    storage_imgs: Vec<TransientImage>,
+    sampled_imgs: Vec<TransientImage>,
+}
+
+impl TransientDispatchState {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx)
+            && self.pool != vk::DescriptorPool::null()
+        {
+            // SAFETY: GPU work completed before teardown; `pool` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_pool(self.pool, None) };
+        }
+        for (_, b) in self.ubo_bufs {
+            b.destroy(ctx);
+        }
+        for (_, b, _, _) in self.ssbo_bufs {
+            b.destroy(ctx);
+        }
+        for img in self.storage_imgs {
+            img.destroy(ctx);
+        }
+        for img in self.sampled_imgs {
+            img.destroy(ctx);
+        }
+    }
+}
+
+impl ComputeWorker {
+    fn get_or_create_pipeline(
+        &mut self,
+        spirv: &[u32],
+        bindings: &[(u32, vk::DescriptorType)],
+    ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), E> {
+        let key = ComputePipelineKey {
+            spirv_hash: hash_spirv_words(spirv, TRANSLATOR_REVISION),
+            bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
+        };
+        if let Some(entry) = self.pipelines.get(&key) {
+            return Ok((entry.set_layout, entry.pipeline_layout, entry.pipeline));
+        }
+        if self.pipelines.len() >= MAX_CACHED_COMPUTE_PIPELINES {
+            let (_, dev) = dev_handles(&self.ctx)?;
+            for (_, entry) in self.pipelines.drain() {
+                entry.destroy(dev);
+            }
+        }
+        let created = create_compute_pipeline(&self.ctx, spirv, bindings)?;
+        let out = (
+            created.set_layout,
+            created.pipeline_layout,
+            created.pipeline,
+        );
+        self.pipelines.insert(key, created);
+        self.pipelines_cached.store(
+            u64::try_from(self.pipelines.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        Ok(out)
+    }
+
+    fn record_image_uploads(
+        dev: &ash::Device,
+        cmd: vk::CommandBuffer,
+        state: &TransientDispatchState,
+    ) {
+        for (img, final_layout, final_access) in state
+            .storage_imgs
+            .iter()
+            .map(|i| {
+                (
+                    i,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                )
+            })
+            .chain(state.sampled_imgs.iter().map(|i| {
+                (
+                    i,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                )
+            }))
+        {
+            cmd_image_layout_barrier(
+                dev,
+                cmd,
+                img.image,
+                ImageBarrierSpec {
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
+                    src_access: vk::AccessFlags::empty(),
+                    dst_stage: vk::PipelineStageFlags::TRANSFER,
+                    dst_access: vk::AccessFlags::TRANSFER_WRITE,
+                },
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: img.width,
+                    height: img.height,
+                    depth: 1,
+                });
+            // SAFETY: `cmd` is recording; `img.staging.buffer` and `img.image` are valid.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cmd,
+                    img.staging.buffer,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    std::slice::from_ref(&region),
+                );
+            }
+            cmd_image_layout_barrier(
+                dev,
+                cmd,
+                img.image,
+                ImageBarrierSpec {
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: final_layout,
+                    src_stage: vk::PipelineStageFlags::TRANSFER,
+                    src_access: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags::COMPUTE_SHADER,
+                    dst_access: final_access,
+                },
+            );
+        }
+    }
+
+    fn record_image_readbacks(
+        dev: &ash::Device,
+        cmd: vk::CommandBuffer,
+        state: &TransientDispatchState,
+    ) {
+        for img in state.storage_imgs.iter().filter(|i| i.writable) {
+            cmd_image_layout_barrier(
+                dev,
+                cmd,
+                img.image,
+                ImageBarrierSpec {
+                    old_layout: vk::ImageLayout::GENERAL,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags::SHADER_WRITE,
+                    dst_stage: vk::PipelineStageFlags::TRANSFER,
+                    dst_access: vk::AccessFlags::TRANSFER_READ,
+                },
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: img.width,
+                    height: img.height,
+                    depth: 1,
+                });
+            // SAFETY: `cmd` is recording; `img.image` and `img.staging.buffer` are valid.
+            unsafe {
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    img.staging.buffer,
+                    std::slice::from_ref(&region),
+                );
+            }
+            let xfer_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            // SAFETY: `cmd` is recording; makes transfer write visible to host readback.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&xfer_barrier),
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
+
+    fn record_and_submit_compute(
+        &mut self,
+        pipeline: vk::Pipeline,
+        pipeline_layout: vk::PipelineLayout,
+        desc_set: vk::DescriptorSet,
+        grid: [u32; 3],
+        state: &TransientDispatchState,
+    ) -> Result<(), E> {
+        let (h, dev) = dev_handles(&self.ctx)?;
+        let cmd = h.command_buffer;
+        // SAFETY: Previous timeline wait completed; command buffer is resettable.
+        unsafe { dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }
+            .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is in initial state after reset.
+        unsafe { dev.begin_command_buffer(cmd, &begin) }
+            .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+
+        Self::record_image_uploads(dev, cmd, state);
+
+        // SAFETY: `cmd` is recording and `pipeline` is a valid compute pipeline.
+        unsafe { dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+        if desc_set != vk::DescriptorSet::null() {
+            // SAFETY: `desc_set` matches `pipeline_layout` set 0.
+            unsafe {
+                dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline_layout,
+                    0,
+                    std::slice::from_ref(&desc_set),
+                    &[],
+                );
+            }
+        }
+        // SAFETY: Validated non-zero compute grid within device limits.
+        unsafe { dev.cmd_dispatch(cmd, grid[0], grid[1], grid[2]) };
+
+        let mem_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_READ);
+        // SAFETY: `cmd` is recording; synchronizes compute shader writes for host/transfer reads.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&mem_barrier),
+                &[],
+                &[],
+            );
+        }
+
+        Self::record_image_readbacks(dev, cmd, state);
+
+        // SAFETY: `cmd` was begun above.
+        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+
+        let next_val = self
+            .timeline_value
+            .checked_add(1)
+            .ok_or(E::FenceExhausted)?;
+        let mut tl_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .signal_semaphore_values(std::slice::from_ref(&next_val));
+        let submit = vk::SubmitInfo::default()
+            .command_buffers(std::slice::from_ref(&cmd))
+            .signal_semaphores(std::slice::from_ref(&h.timeline_semaphore))
+            .push_next(&mut tl_info);
+        // SAFETY: Queue and semaphore belong to `dev`; `submit` and `tl_info` live across call.
+        unsafe { dev.queue_submit(h.queue, std::slice::from_ref(&submit), vk::Fence::null()) }
+            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        self.timeline_value = next_val;
+        wait_timeline_semaphore_raw(dev, h.timeline_semaphore, GpuFenceSeq::new(next_val))
+            .map_err(|e| vk_err("vkWaitSemaphores", e))
+    }
+
+    fn execute_dispatch(&mut self, req: &WorkerDispatchReq) -> WorkerDispatchReply {
+        let mut bindings: Vec<(u32, vk::DescriptorType)> = Vec::new();
+        for (b, _) in &req.ubos {
+            bindings.push((*b, vk::DescriptorType::UNIFORM_BUFFER));
+        }
+        for (b, _, _) in &req.ssbos {
+            bindings.push((*b, vk::DescriptorType::STORAGE_BUFFER));
+        }
+        for img in &req.storage_images {
+            bindings.push((img.binding, vk::DescriptorType::STORAGE_IMAGE));
+        }
+        for tex in &req.sampled_textures {
+            bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
+        }
+        let (set_layout, pipeline_layout, pipeline) =
+            self.get_or_create_pipeline(&req.spirv, &bindings)?;
+
+        let mut state = TransientDispatchState {
+            pool: vk::DescriptorPool::null(),
+            ubo_bufs: Vec::with_capacity(req.ubos.len()),
+            ssbo_bufs: Vec::with_capacity(req.ssbos.len()),
+            storage_imgs: Vec::with_capacity(req.storage_images.len()),
+            sampled_imgs: Vec::with_capacity(req.sampled_textures.len()),
+        };
+
+        let setup_res = self.populate_dispatch_resources(req, set_layout, &mut state);
+        let desc_set = match setup_res {
+            Ok(ds) => ds,
+            Err(e) => {
+                state.destroy(&self.ctx);
+                return Err(e);
+            }
+        };
+
+        let run_res =
+            self.record_and_submit_compute(pipeline, pipeline_layout, desc_set, req.grid, &state);
+        if let Err(e) = run_res {
+            state.destroy(&self.ctx);
+            return Err(e);
+        }
+
+        let mut ssbo_out = Vec::new();
+        for &(binding, ref buf, len, writable) in &state.ssbo_bufs {
+            if writable {
+                match buf.read_host(&self.ctx, len) {
+                    Ok(bytes) => ssbo_out.push((binding, bytes)),
+                    Err(e) => {
+                        state.destroy(&self.ctx);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let mut img_out = Vec::new();
+        for img in &state.storage_imgs {
+            if img.writable {
+                match img.staging.read_host(&self.ctx, img.byte_len) {
+                    Ok(bytes) => img_out.push((img.binding, bytes)),
+                    Err(e) => {
+                        state.destroy(&self.ctx);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        state.destroy(&self.ctx);
+        Ok((ssbo_out, img_out))
+    }
+
+    fn populate_dispatch_resources(
+        &self,
+        req: &WorkerDispatchReq,
+        set_layout: vk::DescriptorSetLayout,
+        state: &mut TransientDispatchState,
+    ) -> Result<vk::DescriptorSet, E> {
+        let host_mem =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        for (binding, data) in &req.ubos {
+            let size = u64::try_from(data.len().max(16)).unwrap_or(16);
+            let buf = VkBufferEntry::create(
+                &self.ctx,
+                size,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                host_mem,
+                true,
+            )?;
+            buf.write_host(&self.ctx, data)?;
+            state.ubo_bufs.push((*binding, buf));
+        }
+        for (binding, data, writable) in &req.ssbos {
+            let size = u64::try_from(data.len().max(4)).unwrap_or(4);
+            let buf = VkBufferEntry::create(
+                &self.ctx,
+                size,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                host_mem,
+                true,
+            )?;
+            buf.write_host(&self.ctx, data)?;
+            state.ssbo_bufs.push((*binding, buf, data.len(), *writable));
+        }
+        let id_swiz = [
+            vk::ComponentSwizzle::IDENTITY,
+            vk::ComponentSwizzle::IDENTITY,
+            vk::ComponentSwizzle::IDENTITY,
+            vk::ComponentSwizzle::IDENTITY,
+        ];
+        for img in &req.storage_images {
+            let ti = create_transient_2d_image(
+                &self.ctx,
+                &TransientImageDesc {
+                    vk_format: img.vk_format,
+                    width: img.width,
+                    height: img.height,
+                    usage: vk::ImageUsageFlags::STORAGE
+                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                    swizzle: id_swiz,
+                    sampler_cfg: None,
+                    pixels: &img.pixels,
+                    binding: img.binding,
+                    writable: img.writable,
+                },
+            )?;
+            state.storage_imgs.push(ti);
+        }
+        for tex in &req.sampled_textures {
+            let ti = create_transient_2d_image(
+                &self.ctx,
+                &TransientImageDesc {
+                    vk_format: tex.vk_format,
+                    width: tex.width,
+                    height: tex.height,
+                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    swizzle: tex.swizzle,
+                    sampler_cfg: Some(tex.sampler),
+                    pixels: &tex.pixels,
+                    binding: tex.binding,
+                    writable: false,
+                },
+            )?;
+            state.sampled_imgs.push(ti);
+        }
+        self.allocate_and_write_descriptor_set(set_layout, state)
+    }
+
+    fn allocate_and_write_descriptor_set(
+        &self,
+        set_layout: vk::DescriptorSetLayout,
+        state: &mut TransientDispatchState,
+    ) -> Result<vk::DescriptorSet, E> {
+        let mut pool_sizes = Vec::new();
+        for (ty, count) in [
+            (vk::DescriptorType::UNIFORM_BUFFER, state.ubo_bufs.len()),
+            (vk::DescriptorType::STORAGE_BUFFER, state.ssbo_bufs.len()),
+            (vk::DescriptorType::STORAGE_IMAGE, state.storage_imgs.len()),
+            (
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                state.sampled_imgs.len(),
+            ),
+        ] {
+            if count > 0 {
+                pool_sizes.push(vk::DescriptorPoolSize {
+                    ty,
+                    descriptor_count: u32::try_from(count).unwrap_or(1),
+                });
+            }
+        }
+        if pool_sizes.is_empty() {
+            return Ok(vk::DescriptorSet::null());
+        }
+
+        let (_, dev) = dev_handles(&self.ctx)?;
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `dev` is live and `pool_sizes` is non-empty.
+        state.pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(state.pool)
+            .set_layouts(std::slice::from_ref(&set_layout));
+        // SAFETY: `state.pool` and `set_layout` are valid handles on `dev`.
+        let sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
+            .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
+        let desc_set = sets.first().copied().ok_or_else(|| {
+            vk_err(
+                "vkAllocateDescriptorSets",
+                vk::Result::ERROR_INITIALIZATION_FAILED,
+            )
+        })?;
+
+        let mut buf_infos =
+            Vec::with_capacity(state.ubo_bufs.len().saturating_add(state.ssbo_bufs.len()));
+        for (_, b) in &state.ubo_bufs {
+            buf_infos.push(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(b.buffer)
+                    .range(vk::WHOLE_SIZE),
+            );
+        }
+        for (_, b, _, _) in &state.ssbo_bufs {
+            buf_infos.push(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(b.buffer)
+                    .range(vk::WHOLE_SIZE),
+            );
+        }
+        let mut img_infos = Vec::with_capacity(
+            state
+                .storage_imgs
+                .len()
+                .saturating_add(state.sampled_imgs.len()),
+        );
+        for img in &state.storage_imgs {
+            img_infos.push(
+                vk::DescriptorImageInfo::default()
+                    .image_view(img.view)
+                    .image_layout(vk::ImageLayout::GENERAL),
+            );
+        }
+        for img in &state.sampled_imgs {
+            img_infos.push(
+                vk::DescriptorImageInfo::default()
+                    .sampler(img.sampler.unwrap_or(vk::Sampler::null()))
+                    .image_view(img.view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            );
+        }
+
+        let mut writes = Vec::new();
+        let mut bi = 0usize;
+        for &(binding, _) in &state.ubo_bufs {
+            if let Some(info) = buf_infos.get(bi) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(std::slice::from_ref(info)),
+                );
+            }
+            bi = bi.saturating_add(1);
+        }
+        for &(binding, _, _, _) in &state.ssbo_bufs {
+            if let Some(info) = buf_infos.get(bi) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info)),
+                );
+            }
+            bi = bi.saturating_add(1);
+        }
+        let mut ii = 0usize;
+        for img in &state.storage_imgs {
+            if let Some(info) = img_infos.get(ii) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(img.binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            ii = ii.saturating_add(1);
+        }
+        for img in &state.sampled_imgs {
+            if let Some(info) = img_infos.get(ii) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(img.binding)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            ii = ii.saturating_add(1);
+        }
+        // SAFETY: `desc_set` and all descriptor info structs live across `vkUpdateDescriptorSets`.
+        unsafe { dev.update_descriptor_sets(&writes, &[]) };
+        Ok(desc_set)
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<ComputeWorkerMsg>) {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ComputeWorkerMsg::Dispatch { req, reply } => {
+                    let _ = reply.send(self.execute_dispatch(&req));
+                }
+                ComputeWorkerMsg::Finish { reply } => {
+                    if let Ok((_, dev)) = dev_handles(&self.ctx) {
+                        for (_, entry) in self.pipelines.drain() {
+                            entry.destroy(dev);
+                        }
+                    }
+                    let _ = reply.send(self.ctx.finish());
+                    return;
+                }
+            }
+        }
+        if let Ok((_, dev)) = dev_handles(&self.ctx) {
+            for (_, entry) in self.pipelines.drain() {
+                entry.destroy(dev);
+            }
+        }
+        let _ = self.ctx.finish();
+    }
+}
+
+/// Dedicated Vulkan 1.3+ compute sink implementing [`KeplerComputeSink`].
+pub struct VkKeplerComputeSink {
+    config: VkKeplerComputeSinkConfig,
+    translate_config: TranslateConfig,
+    compute_limits: ComputeDeviceLimits,
+    caps_synced: bool,
+    synced_caps: Arc<Mutex<Option<(ShaderDeviceCaps, ComputeDeviceLimits)>>>,
+    worker: Option<ComputeWorkerHandle>,
+    pipelines_cached: Arc<AtomicU64>,
+    dispatches_executed: u64,
+    ssbo_alias_rejects: u64,
+    ssbo_probed_bytes: u64,
+    last_vk_error: Option<String>,
+}
+
+impl fmt::Debug for VkKeplerComputeSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkKeplerComputeSink")
+            .field("validation", &self.config.validation)
+            .field("worker_spawned", &self.worker.is_some())
+            .field("dispatches_executed", &self.dispatches_executed)
+            .field("ssbo_alias_rejects", &self.ssbo_alias_rejects)
+            .field("ssbo_probed_bytes", &self.ssbo_probed_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<VkKeplerComputeSink>();
+};
+
+impl VkKeplerComputeSink {
+    /// Constructs a new [`VkKeplerComputeSink`] without opening Vulkan or spawning any OS thread.
+    #[must_use]
+    pub fn new(config: VkKeplerComputeSinkConfig) -> Self {
+        let translate_config =
+            TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
+        Self {
+            config,
+            translate_config,
+            compute_limits: ComputeDeviceLimits::default(),
+            caps_synced: false,
+            synced_caps: Arc::new(Mutex::new(None)),
+            worker: None,
+            pipelines_cached: Arc::new(AtomicU64::new(0)),
+            dispatches_executed: 0,
+            ssbo_alias_rejects: 0,
+            ssbo_probed_bytes: 0,
+            last_vk_error: None,
+        }
+    }
+
+    /// Returns `true` if the dedicated Vulkan compute worker thread has been lazily spawned.
+    #[must_use]
+    pub const fn has_spawned_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Cumulative number of compute dispatches executed by this sink.
+    #[must_use]
+    pub const fn dispatches_executed(&self) -> u64 {
+        self.dispatches_executed
+    }
+
+    /// Current number of cached Vulkan compute pipelines on the worker thread.
+    #[must_use]
+    pub fn pipelines_cached(&self) -> u64 {
+        self.pipelines_cached.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative count of compute dispatches rejected due to overlapping writable SSBO aliases.
+    #[must_use]
+    pub const fn ssbo_alias_rejects(&self) -> u64 {
+        self.ssbo_alias_rejects
+    }
+
+    /// Cumulative bytes probed from guest memory across compute SSBO fetches.
+    #[must_use]
+    pub const fn ssbo_probed_bytes(&self) -> u64 {
+        self.ssbo_probed_bytes
+    }
+
+    /// Most recent Vulkan backend error message recorded by this sink, if any.
+    #[must_use]
+    pub fn last_vk_error(&self) -> Option<&str> {
+        self.last_vk_error.as_deref()
+    }
+
+    fn ensure_worker(&mut self) -> Result<&mpsc::Sender<ComputeWorkerMsg>, GpuExecError> {
+        if self.worker.is_none() {
+            let (tx, rx) = mpsc::channel::<ComputeWorkerMsg>();
+            let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), E>>(1);
+            let validation = self.config.validation;
+            let synced_caps = Arc::clone(&self.synced_caps);
+            let pipelines_cached = Arc::clone(&self.pipelines_cached);
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_worker = Arc::clone(&alive);
+            let join = thread::Builder::new()
+                .name(String::from("viberden-vk-compute"))
+                .spawn(move || {
+                    let cfg = VkHeadlessConfig {
+                        require_validation: validation,
+                        extra_instance_extensions: Vec::new(),
+                        extra_device_extensions: Vec::new(),
+                    };
+                    let ctx = match VkHeadlessContext::new(&cfg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            alive_worker.store(false, Ordering::Release);
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let caps_and_limits =
+                        Maxwell3dDeviceLimits::from_context(&ctx).and_then(|lim| {
+                            let (h, _) = dev_handles(&ctx)?;
+                            // SAFETY: `h.instance` and `h.physical_device` are valid live handles.
+                            let props = unsafe {
+                                h.instance.get_physical_device_properties(h.physical_device)
+                            };
+                            Ok((
+                                lim.to_shader_device_caps(),
+                                ComputeDeviceLimits::from_vk_limits(&props.limits),
+                            ))
+                        });
+                    match caps_and_limits {
+                        Ok(pair) => {
+                            *synced_caps.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(pair);
+                        }
+                        Err(e) => {
+                            let _ = ctx.finish();
+                            alive_worker.store(false, Ordering::Release);
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                    let _ = init_tx.send(Ok(()));
+                    let worker = ComputeWorker {
+                        ctx,
+                        timeline_value: 0,
+                        pipelines: HashMap::new(),
+                        pipelines_cached,
+                    };
+                    worker.run(&rx);
+                    alive_worker.store(false, Ordering::Release);
+                })
+                .map_err(|_| GpuExecError::InvalidSurface("vk_compute_worker_spawn_failed"))?;
+            match init_rx.recv() {
+                Ok(Ok(())) => {
+                    self.worker = Some(ComputeWorkerHandle {
+                        tx,
+                        join: Some(join),
+                        alive,
+                    });
+                }
+                Ok(Err(e)) => {
+                    let _ = join.join();
+                    self.last_vk_error = Some(e.to_string());
+                    return Err(GpuExecError::InvalidSurface("vk_compute_init_failed"));
+                }
+                Err(_) => {
+                    let _ = join.join();
+                    self.last_vk_error = Some(String::from("vk_compute_init_channel_closed"));
+                    return Err(GpuExecError::InvalidSurface("vk_compute_init_failed"));
+                }
+            }
+        }
+        if !self.caps_synced
+            && let Some((caps, limits)) = *self
+                .synced_caps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        {
+            self.translate_config.device_caps = caps;
+            self.compute_limits = limits;
+            self.caps_synced = true;
+        }
+        self.worker
+            .as_ref()
+            .filter(|w| w.alive.load(Ordering::Acquire))
+            .map(|w| &w.tx)
+            .ok_or(GpuExecError::InvalidSurface("vk_compute_worker_dead"))
+    }
+
+    /// Cleanly drains the compute worker thread and returns its Vulkan [`ValidationReport`].
+    pub fn finish(mut self) -> Result<ValidationReport, E> {
+        let Some(mut worker) = self.worker.take() else {
+            return Ok(ValidationReport::default());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = worker.tx.send(ComputeWorkerMsg::Finish { reply: reply_tx });
+        let report_res = if send_res.is_ok() {
+            reply_rx.recv().unwrap_or_else(|_| {
+                Err(E::ReadbackError(String::from(
+                    "vk compute worker disconnected during finish",
+                )))
+            })
+        } else {
+            Err(E::ReadbackError(String::from(
+                "vk compute worker channel closed before finish",
+            )))
+        };
+        if let Some(j) = worker.join.take() {
+            let _ = j.join();
+        }
+        report_res
+    }
+}
+
+impl Drop for VkKeplerComputeSink {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            drop(worker.tx);
+            if let Some(j) = worker.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+}
+
+impl KeplerComputeSink for VkKeplerComputeSink {
+    fn dispatch(
+        &mut self,
+        snapshot: &KeplerComputeDispatchSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let _ = self.ensure_worker()?;
+        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        let code = fetch_maxwell_sass_bundles(snapshot.program_address, bus)?;
+        let header = synthesize_compute_header(&snapshot.qmd);
+        let mut tr = match translate_maxwell_parts(&header, &code, &self.translate_config) {
+            Ok(tr) => tr,
+            Err(e) => {
+                self.last_vk_error = Some(e.to_string());
+                return Err(GpuExecError::InvalidSurface(
+                    "kepler_compute_shader_translate_failed",
+                ));
+            }
+        };
+        patch_spirv_compute_local_size(&mut tr.spirv, snapshot.qmd.cta_thread_dim)?;
+
+        let cbufs = fetch_compute_cbufs(
+            &tr.resources,
+            snapshot.bindless_cb_slot,
+            &snapshot.qmd.constant_buffers,
+            bus,
+        )?;
+
+        let mut ssbo_acc = StageSsboAcc::default();
+        let align = self
+            .translate_config
+            .device_caps
+            .effective_ssbo_offset_align();
+        let ssbo_fetch_res = fetch_stage_ssbos(
+            ShaderStage::Compute,
+            &tr.resources.ssbos,
+            &cbufs,
+            align,
+            bus,
+            &mut ssbo_acc,
+        );
+        self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_acc.probed_bytes);
+        ssbo_fetch_res?;
+        record_ssbo_alias_reject(
+            reject_overlapping_writable_ssbos(&ssbo_acc.ranges, bus),
+            &mut self.ssbo_alias_rejects,
+        )?;
+
+        let (storage_images, image_writebacks) =
+            fetch_compute_storage_images(&tr.resources.storage_images, &cbufs, snapshot, bus)?;
+        let sampled_textures =
+            fetch_compute_textures_2d(&tr.resources.textures_2d, &cbufs, snapshot, bus)?;
+
+        let ubos: Vec<(u32, Vec<u8>)> = tr
+            .resources
+            .cbufs
+            .iter()
+            .filter_map(|cb| {
+                cbufs
+                    .iter()
+                    .find(|(_, slot, _)| *slot == cb.binding)
+                    .map(|(_, _, data)| {
+                        (
+                            cbuf_descriptor_binding(ShaderStage::Compute, cb.binding),
+                            data.clone(),
+                        )
+                    })
+            })
+            .collect();
+        let ssbos: Vec<(u32, Vec<u8>, bool)> = ssbo_acc
+            .slices
+            .into_iter()
+            .map(|(_, binding, bytes)| {
+                let writable = tr
+                    .resources
+                    .ssbos
+                    .iter()
+                    .any(|s| s.binding == binding && s.writable);
+                (binding, bytes, writable)
+            })
+            .collect();
+
+        let req = Box::new(WorkerDispatchReq {
+            spirv: tr.spirv,
+            grid: snapshot.qmd.cta_raster_dim,
+            ubos,
+            ssbos,
+            storage_images,
+            sampled_textures,
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let tx = self.ensure_worker()?;
+        if tx
+            .send(ComputeWorkerMsg::Dispatch {
+                req,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            self.last_vk_error = Some(String::from("vk_compute_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface(
+                "vk_compute_worker_disconnected",
+            ));
+        }
+        let (ssbo_readbacks, image_readbacks) = match reply_rx.recv() {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                self.last_vk_error = Some(e.to_string());
+                return Err(GpuExecError::InvalidSurface("vk_compute_dispatch_failed"));
+            }
+            Err(_) => {
+                self.last_vk_error = Some(String::from("vk_compute_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface(
+                    "vk_compute_worker_disconnected",
+                ));
+            }
+        };
+        write_compute_readbacks_to_bus(
+            &ssbo_acc.writebacks,
+            &ssbo_readbacks,
+            &image_writebacks,
+            &image_readbacks,
+            bus,
+        )?;
+        self.dispatches_executed = self.dispatches_executed.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use viberden_gpu_core::maxwell::{ComputeDescriptorPool, QmdProgramLocation, QmdVersion};
+    use viberden_shader::frontend::maxwell::pack_bundles;
+
+    const PRED_PT: u64 = 7u64 << 16;
+
+    #[derive(Default)]
+    struct SparseBus {
+        bytes: BTreeMap<u64, u8>,
+    }
+
+    impl SparseBus {
+        fn map_zero(&mut self, va: u64, len: usize) {
+            for i in 0..len {
+                self.bytes.insert(va.wrapping_add(i as u64), 0);
+            }
+        }
+        fn write_bytes(&mut self, va: u64, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                self.bytes.insert(va.wrapping_add(i as u64), b);
+            }
+        }
+        fn read_bytes(&self, va: u64, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    self.bytes
+                        .get(&va.wrapping_add(i as u64))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect()
+        }
+    }
+
+    impl GpuMemoryBus for SparseBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            for (i, out) in dst.iter_mut().enumerate() {
+                let a = gpu_va.get().wrapping_add(i as u64);
+                *out = *self.bytes.get(&a).ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(a),
+                    len: ByteLen::new(1),
+                })?;
+            }
+            Ok(())
+        }
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            for (i, &b) in src.iter().enumerate() {
+                let a = gpu_va.get().wrapping_add(i as u64);
+                if !self.bytes.contains_key(&a) {
+                    return Err(GpuExecError::UnmappedGpuVa {
+                        gpu_va: GpuVAddr::new(a),
+                        len: ByteLen::new(1),
+                    });
+                }
+                self.bytes.insert(a, b);
+            }
+            Ok(())
+        }
+        fn resolve_backing_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: u64,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            out.push((gpu_va.get(), len));
+            Ok(())
+        }
+        fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+            Ok(())
+        }
+        fn timestamp_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    fn enc_exit() -> u64 {
+        (0xE300u64 << 48) | PRED_PT | 0x0F
+    }
+
+    fn enc_mov32i(dest: u8, imm32: u32) -> u64 {
+        (0x0100u64 << 48) | (u64::from(imm32) << 20) | PRED_PT | (0x0Fu64 << 12) | u64::from(dest)
+    }
+
+    fn enc_ldc64(dest: u8, bank: u8, byte_off: u16) -> u64 {
+        (0xEF90u64 << 48)
+            | (5u64 << 48)
+            | (u64::from(bank & 0x1F) << 36)
+            | (u64::from(byte_off) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_iadd32i(dest: u8, src_a: u8, imm32: u32) -> u64 {
+        (0x1C00u64 << 48)
+            | (u64::from(imm32) << 20)
+            | PRED_PT
+            | (u64::from(src_a) << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_ldg_e_u32(dest: u8, addr_reg: u8, imm_off: i32) -> u64 {
+        let imm24 = u64::from(imm_off.cast_unsigned() & 0x00FF_FFFF);
+        (0xEED4u64 << 48)
+            | (1u64 << 45)
+            | (imm24 << 20)
+            | PRED_PT
+            | (u64::from(addr_reg) << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_stg_e_u32(src_val: u8, addr_reg: u8, imm_off: i32) -> u64 {
+        let imm24 = u64::from(imm_off.cast_unsigned() & 0x00FF_FFFF);
+        (0xEEDCu64 << 48)
+            | (1u64 << 45)
+            | (imm24 << 20)
+            | PRED_PT
+            | (u64::from(addr_reg) << 8)
+            | u64::from(src_val)
+    }
+
+    fn enc_sust_p_2d_bound(data_reg: u8, coord_reg: u8, bound_off: u32) -> u64 {
+        (0xEB20u64 << 48)
+            | (1u64 << 51)
+            | (u64::from(bound_off & 0x1FFF) << 36)
+            | (3u64 << 33)
+            | (0xFu64 << 20)
+            | PRED_PT
+            | (u64::from(coord_reg) << 8)
+            | u64::from(data_reg)
+    }
+
+    fn sample_qmd(grid: [u32; 3], block: [u16; 3], shared_mem: u32) -> QmdDescriptor {
+        QmdDescriptor {
+            version: QmdVersion::V0_6,
+            qmd_major_version: 0,
+            qmd_version: 6,
+            program: QmdProgramLocation::Offset(0),
+            cta_thread_dim: block,
+            cta_raster_dim: grid,
+            shared_memory_size: shared_mem,
+            shader_local_memory_low_size: 0,
+            shader_local_memory_high_size: 0,
+            shader_local_memory_crs_size: 0,
+            constant_buffers: [QmdConstBuffer::default(); 8],
+            sampler_index: QmdSamplerIndex::ViaHeaderIndex,
+            barrier_count: 0,
+            register_count: 16,
+        }
+    }
+
+    fn make_pitch_rgba8_tic(address: u64, width: u32, height: u32, pitch: u32) -> [u32; 8] {
+        // TIC format = A8B8G8R8 (0x08), R/G/B/A = Unorm (2), header_version = Pitch (1),
+        // texture_type = TwoD (2), x/y/z/w swizzle = R/G/B/A (2/3/4/5).
+        let fmt_word = 0x08u32
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        let addr_lo = (address & 0xFFFF_FFFF) as u32;
+        let addr_hi = ((address >> 32) & 0xFFFF) as u32;
+        let w2 = addr_hi | (2 << 21); // header_version = 2 (Pitch)
+        let w3 = (pitch >> 5) & 0xFFFF; // pitch in 32-byte units
+        let w4 = (width.saturating_sub(1) & 0xFFFF) | (1 << 23); // texture_type = Texture2D (1)
+        let w5 = height.saturating_sub(1) & 0xFFFF;
+        [fmt_word, addr_lo, w2, w3, w4, w5, 0, 0]
+    }
+
+    #[test]
+    fn w24a_compute_limits_spirv_patch_and_fail_closed_guards() {
+        let lim = ComputeDeviceLimits::default();
+        assert!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [1, 1, 1], 0), &lim).is_ok()
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([0, 1, 1], [1, 1, 1], 0), &lim),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_zero_dispatch_dim"
+            ))
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [1, 0, 1], 0), &lim),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_zero_dispatch_dim"
+            ))
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([70_000, 1, 1], [1, 1, 1], 0), &lim),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_grid_exceeds_device_limit"
+            })
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [256, 1, 1], 0), &lim),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_block_exceeds_device_limit"
+            })
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [16, 16, 1], 0), &lim),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_block_exceeds_device_limit"
+            })
+        );
+        assert_eq!(
+            validate_compute_dispatch_limits(&sample_qmd([1, 1, 1], [1, 1, 1], 32_768), &lim),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_shared_mem_exceeds_device_limit"
+            })
+        );
+
+        // SPIR-V LocalSize patching & fail-closed checks.
+        let mut fake_spv = vec![
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            10,
+            0,
+            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE,
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            1,
+            1,
+            1,
+        ];
+        patch_spirv_compute_local_size(&mut fake_spv, [4, 2, 1]).unwrap();
+        assert_eq!(&fake_spv[8..11], &[4, 2, 1]);
+        assert_eq!(
+            patch_spirv_compute_local_size(&mut [0u32; 3], [1, 1, 1]),
+            Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))
+        );
+        assert_eq!(
+            patch_spirv_compute_local_size(&mut [0x0723_0203, 0x0001_0300, 0, 1, 0], [1, 1, 1]),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_missing_local_size"
+            ))
+        );
+
+        // Storage image format checks.
+        assert_eq!(
+            check_storage_image_vk_format(vk::Format::R8G8B8A8_UNORM),
+            Ok(4)
+        );
+        assert_eq!(
+            check_storage_image_vk_format(vk::Format::R32G32B32A32_SFLOAT),
+            Ok(16)
+        );
+        assert_eq!(
+            check_storage_image_vk_format(vk::Format::BC1_RGBA_UNORM_BLOCK),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format"
+            })
+        );
+    }
+
+    #[test]
+    fn w24a_compute_unmapped_program_and_ssbo_alias_fail_closed() {
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        assert!(!sink.has_spawned_worker());
+        assert_eq!(sink.dispatches_executed(), 0);
+        assert_eq!(sink.ssbo_alias_rejects(), 0);
+        assert_eq!(sink.ssbo_probed_bytes(), 0);
+
+        let mut bus = SparseBus::default();
+        let snap_unmapped = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        assert!(matches!(
+            sink.dispatch(&snap_unmapped, &mut bus),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(sink.has_spawned_worker());
+        assert_eq!(sink.dispatches_executed(), 0);
+
+        // Two writable SSBOs pointing to the exact same GPU VA -> rejected pre-dispatch!
+        let prog_va = 0x3_0000u64;
+        let cb_va = 0x4_0000u64;
+        let ssbo_va = 0x5_0000u64;
+        let code = pack_bundles(&[
+            enc_ldc64(2, 0, 0),
+            enc_ldc64(4, 0, 8),
+            enc_mov32i(6, 0x1111),
+            enc_stg_e_u32(6, 2, 0),
+            enc_stg_e_u32(6, 4, 0),
+            enc_exit(),
+        ]);
+        bus.write_bytes(prog_va, &code);
+        bus.map_zero(ssbo_va, 64);
+        let mut cb_bytes = [0u8; 32];
+        cb_bytes[0..8].copy_from_slice(&ssbo_va.to_le_bytes());
+        cb_bytes[8..16].copy_from_slice(&ssbo_va.to_le_bytes());
+        bus.write_bytes(cb_va, &cb_bytes);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(cb_va),
+            size: 32,
+            valid: true,
+        };
+        let snap_alias = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_va),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        assert_eq!(
+            sink.dispatch(&snap_alias, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            })
+        );
+        assert_eq!(sink.ssbo_alias_rejects(), 1);
+        assert_eq!(sink.ssbo_probed_bytes(), 128);
+        assert_eq!(bus.read_bytes(ssbo_va, 4), [0, 0, 0, 0]);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w24a_kepler_compute_ssbo_and_storage_image() {
+        // Live RX 9070 XT compute dispatch:
+        // - Reads cbuf[0] word 4 (= 100) + SSBO[0] word 0 (= 23) -> writes 123 to SSBO[0] word 1.
+        // - Writes RGBA8 (1.0, 0.0, 1.0, 1.0) = [255, 0, 255, 255] to 2x2 storage image at (0,0).
+        let mut bus = SparseBus::default();
+        let (prog_va, cb_va, ssbo_va, tic_pool_va, img_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+            0x0050_0000u64,
+        );
+
+        let code = pack_bundles(&[
+            // R2..R3 = SSBO[0] 64-bit base VA from cbuf[0][0..8]
+            enc_ldc64(2, 0, 0),
+            // R6 = LDG.E.U32 [R2 + 0] (reads 23)
+            enc_ldg_e_u32(6, 2, 0),
+            // R6 = R6 + 100 -> 123; STG.E.U32 [R2 + 4], R6
+            enc_iadd32i(6, 6, 100),
+            enc_stg_e_u32(6, 2, 4),
+            // R8..R11 = (1.0, 0.0, 1.0, 1.0) RGBA float; R12..R13 = (0, 0) texel coord
+            enc_mov32i(8, 1.0_f32.to_bits()),
+            enc_mov32i(9, 0.0_f32.to_bits()),
+            enc_mov32i(10, 1.0_f32.to_bits()),
+            enc_mov32i(11, 1.0_f32.to_bits()),
+            enc_mov32i(12, 0),
+            enc_mov32i(13, 0),
+            // SUST.P.2D bound_off=2 (cbuf[0] byte offset 8 -> TIC index 0)
+            enc_sust_p_2d_bound(8, 12, 2),
+            enc_exit(),
+        ]);
+        bus.write_bytes(prog_va, &code);
+
+        // SSBO: 64 bytes, word 0 = 23, word 1 = 0.
+        bus.map_zero(ssbo_va, 64);
+        bus.write_bytes(ssbo_va, &23u32.to_le_bytes());
+
+        // Cbuf[0]: bytes 0..8 = ssbo_va, bytes 8..12 = TIC handle 0.
+        let mut cb_bytes = [0u8; 32];
+        cb_bytes[0..8].copy_from_slice(&ssbo_va.to_le_bytes());
+        cb_bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+        bus.write_bytes(cb_va, &cb_bytes);
+
+        // Storage image: 2x2 RGBA8 pitch-linear (pitch = 32 B, 2 rows = 64 B).
+        bus.map_zero(img_va, 64);
+        let tic_words = make_pitch_rgba8_tic(img_va, 2, 2, 32);
+        let mut tic_bytes = [0u8; 32];
+        for (i, w) in tic_words.iter().enumerate() {
+            tic_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(tic_pool_va, &tic_bytes);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(cb_va),
+            size: 32,
+            valid: true,
+        };
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_va),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(tic_pool_va),
+                limit: 1,
+            },
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.dispatch(&snap, &mut bus).unwrap_or_else(|e| {
+            panic!("dispatch failed: {e:?}, vk_err={:?}", sink.last_vk_error())
+        });
+        assert_eq!(sink.dispatches_executed(), 1);
+        assert_eq!(sink.pipelines_cached(), 1);
+        assert_eq!(sink.ssbo_probed_bytes(), 64);
+        assert_eq!(sink.ssbo_alias_rejects(), 0);
+        assert!(sink.last_vk_error().is_none());
+
+        // Verify SSBO word 0 untouched (23) and word 1 written (123).
+        assert_eq!(bus.read_bytes(ssbo_va, 4), 23u32.to_le_bytes());
+        assert_eq!(bus.read_bytes(ssbo_va + 4, 4), 123u32.to_le_bytes());
+        // Verify storage image texel (0,0) = magenta [255, 0, 255, 255], texel (1,0) untouched [0,0,0,0].
+        assert_eq!(bus.read_bytes(img_va, 4), [255, 0, 255, 255]);
+        assert_eq!(bus.read_bytes(img_va + 4, 4), [0, 0, 0, 0]);
+
+        // Second dispatch hits the cached compute pipeline!
+        sink.dispatch(&snap, &mut bus).unwrap_or_else(|e| {
+            panic!("dispatch failed: {e:?}, vk_err={:?}", sink.last_vk_error())
+        });
+        assert_eq!(sink.dispatches_executed(), 2);
+        assert_eq!(sink.pipelines_cached(), 1);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w24a_compute_format_header_and_cbuf_helpers() {
+        // 1) All check_storage_image_vk_format arms.
+        for (fmt, expected) in [
+            (vk::Format::R8_UINT, 1u32),
+            (vk::Format::R8_SINT, 1),
+            (vk::Format::R16_UINT, 2),
+            (vk::Format::R16_SINT, 2),
+            (vk::Format::R8G8B8A8_UNORM, 4),
+            (vk::Format::R32_UINT, 4),
+            (vk::Format::R32_SINT, 4),
+            (vk::Format::R32_SFLOAT, 4),
+            (vk::Format::R32G32_UINT, 8),
+            (vk::Format::R16G16B16A16_SFLOAT, 8),
+            (vk::Format::R32G32B32A32_UINT, 16),
+            (vk::Format::R32G32B32A32_SFLOAT, 16),
+        ] {
+            assert_eq!(check_storage_image_vk_format(fmt), Ok(expected));
+        }
+
+        // 2) synthesize_compute_header encodes workgroup dims, shared mem, local mem.
+        let mut qmd = sample_qmd([2, 1, 1], [4, 2, 1], 1024);
+        qmd.shader_local_memory_low_size = 64;
+        qmd.shader_local_memory_high_size = 32;
+        qmd.shader_local_memory_crs_size = 16;
+        let hdr = synthesize_compute_header(&qmd);
+        assert_eq!(hdr.stage, ShaderStage::Compute);
+        assert_eq!(hdr.local_memory_size, 96);
+        assert_eq!(hdr.local_memory_crs_size, 16);
+        assert_eq!(&hdr.raw[0..6], &[4, 0, 2, 0, 1, 0]);
+        assert_eq!(&hdr.raw[8..12], &1024u32.to_le_bytes());
+
+        // 3) Debug + unused sink finish().
+        let unused = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        assert!(format!("{unused:?}").contains("VkKeplerComputeSink"));
+        assert_eq!(unused.finish().unwrap().error_count, 0);
+
+        // 4) fetch_compute_cbufs rejects unbound cbuf; reads dynamic & static cbufs cleanly.
+        let mut bus = SparseBus::default();
+        let mut res = viberden_shader::ResourceInfo::default();
+        res.cbufs.push(CbufBinding {
+            binding: 0,
+            descriptor_binding: cbuf_descriptor_binding(ShaderStage::Compute, 0),
+            max_byte_offset: 12,
+        });
+        assert_eq!(
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_unbound_const_buffer"
+            ))
+        );
+        bus.write_bytes(0x1_0000, &[0xAB; 64]);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(0x1_0000),
+            size: 64,
+            valid: true,
+        };
+        let static_cb = fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap();
+        assert_eq!(static_cb[0].2.len(), 16);
+        res.dynamic_cbuf_mask = 1;
+        let dyn_cb = fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap();
+        assert_eq!(dyn_cb[0].2.len(), 64);
+    }
+
+    #[test]
+    fn w24a_compute_storage_image_tex_and_block_linear_writeback() {
+        use viberden_shader::ir::{StorageImageFormat, StorageImageHandle};
+
+        let mut bus = SparseBus::default();
+        let qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        let cb_handle0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        let mut snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_0000),
+                limit: 2,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_1000),
+                limit: 2,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let bad_dim_img = StorageImageBinding {
+            binding: 224,
+            handle: StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim3D,
+            format: StorageImageFormat::Rgba8,
+            readable: false,
+            writable: true,
+        };
+        assert_eq!(
+            fetch_compute_storage_images(&[bad_dim_img], &cb_handle0, &snap, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_dim"
+            }
+        );
+
+        // Overlapping writable storage images on same TIC fail closed.
+        let img_va = 0x3_0000u64;
+        bus.map_zero(img_va, 64);
+        let tic_words = make_pitch_rgba8_tic(img_va, 2, 2, 32);
+        let mut tic_bytes = [0u8; 32];
+        for (i, w) in tic_words.iter().enumerate() {
+            tic_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_0000, &tic_bytes);
+        let cb_handle0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        let img2d_a = StorageImageBinding {
+            dim: StorageImageDim::Dim2D,
+            ..bad_dim_img
+        };
+        let img2d_b = StorageImageBinding {
+            binding: 225,
+            ..img2d_a
+        };
+        assert_eq!(
+            fetch_compute_storage_images(&[img2d_a, img2d_b], &cb_handle0, &snap, &mut bus)
+                .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_overlapping_writable_alias"
+            }
+        );
+
+        // 6) fetch_compute_textures_2d with ViaHeaderIndex & Independently + OOB pool.
+        let mut tsc_w = [0u32; 8];
+        tsc_w[1] = 1 | (1 << 4) | (1 << 6); // Nearest, Nearest, None
+        let mut sampler_bytes = [0u8; 32];
+        for (i, w) in tsc_w.iter().enumerate() {
+            sampler_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(0x2_1000, &sampler_bytes);
+        let tex_b = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let fetched_via =
+            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &mut bus).unwrap();
+        assert_eq!(fetched_via.len(), 1);
+        assert_eq!(fetched_via[0].width, 2);
+        snap.qmd.sampler_index = QmdSamplerIndex::Independently;
+        let fetched_ind =
+            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &mut bus).unwrap();
+        assert_eq!(fetched_ind.len(), 1);
+
+        // 7) Block-linear storage image writeback round-trip + pitch < row_bytes fail-closed.
+        let mut bad_tic = TicDescriptor::decode(tic_words).unwrap();
+        bad_tic.pitch_bytes = 4; // < row_bytes (2 * 4 = 8)
+        let bad_wb = StorageImageWriteback {
+            binding: 224,
+            tic: bad_tic,
+            width: 2,
+            height: 2,
+            bpp: 4,
+        };
+        assert_eq!(
+            write_storage_image_readback_to_bus(&bad_wb, &[0u8; 16], &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_pitch"
+            ))
+        );
+        let bl_va = 0x4_0000u64;
+        bus.map_zero(bl_va, 512);
+        let mut bl_tic = TicDescriptor::decode(tic_words).unwrap();
+        bl_tic.header_version = TicHeaderVersion::BlockLinear;
+        bl_tic.address = GpuVAddr::new(bl_va);
+        bl_tic.block_size_log2 = [0, 0, 0];
+        let bl_wb = StorageImageWriteback {
+            binding: 224,
+            tic: bl_tic,
+            width: 2,
+            height: 2,
+            bpp: 4,
+        };
+        let px = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        write_storage_image_readback_to_bus(&bl_wb, &px, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(bl_va, 8), px[0..8]);
+    }
+}

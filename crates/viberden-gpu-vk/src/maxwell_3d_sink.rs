@@ -657,48 +657,34 @@ fn forward_branch_target(word_offset: u32, raw: u64) -> Option<u32> {
     }
 }
 
-/// Fetches an 80-byte Maxwell SPH header followed by 32-byte SASS bundles from `bus` up to
-/// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward
-/// `BRA`/`PBK`/`SSY`/`PCNT` targets (or if the next bundle is unmapped after a valid `EXIT` was
-/// seen).
-pub fn fetch_maxwell_shader_bytecode(
-    gpu_va: GpuVAddr,
-    expected_stage: ShaderStage,
+/// Fetches raw 32-byte Maxwell `SM_53` SASS bundles from `code_va` up to [`MAX_SHADER_CODE_BYTES`],
+/// stopping after an unconditional `EXIT` at or past all forward `BRA`/`PBK`/`SSY`/`PCNT`/`PRET`
+/// targets (or if the next bundle is unmapped after a valid `EXIT` was seen).
+pub(crate) fn fetch_maxwell_sass_bundles(
+    code_va: GpuVAddr,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
-    if gpu_va.get() == 0 {
+    if code_va.get() == 0 {
         return Err(GpuExecError::UnmappedGpuVa {
-            gpu_va,
-            len: ByteLen::new(SPH_HEADER_BYTES_U64),
+            gpu_va: code_va,
+            len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
         });
     }
-    let mut header_bytes = [0u8; MAXWELL_HEADER_BYTES];
-    bus.read_gpu(gpu_va, &mut header_bytes)?;
-    let header = MaxwellHeader::parse(&header_bytes)
-        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_shader_header"))?;
-    if header.stage != expected_stage {
-        return Err(GpuExecError::InvalidSurface(
-            "maxwell3d_shader_stage_mismatch",
-        ));
-    }
-
-    let mut out = Vec::with_capacity(MAXWELL_HEADER_BYTES.saturating_add(256));
-    out.extend_from_slice(&header_bytes);
-
+    let mut out = Vec::with_capacity(256);
     let mut code_off: u32 = 0;
     let mut max_branch_target: u32 = 0;
     let mut saw_exit = false;
     let mut reached_final_exit = false;
 
     while code_off < MAX_SHADER_CODE_BYTES {
-        let bundle_va = gpu_va
-            .get()
-            .checked_add(SPH_HEADER_BYTES_U64)
-            .and_then(|v| v.checked_add(u64::from(code_off)))
-            .ok_or(GpuExecError::UnmappedGpuVa {
-                gpu_va,
-                len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
-            })?;
+        let bundle_va =
+            code_va
+                .get()
+                .checked_add(u64::from(code_off))
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: code_va,
+                    len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
+                })?;
         let mut bundle = [0u8; 32];
         match bus.read_gpu(GpuVAddr::new(bundle_va), &mut bundle) {
             Ok(()) => {}
@@ -755,6 +741,45 @@ pub fn fetch_maxwell_shader_bytecode(
             "maxwell3d_shader_missing_exit",
         ));
     }
+    Ok(out)
+}
+
+/// Fetches an 80-byte Maxwell SPH header followed by 32-byte SASS bundles from `bus` up to
+/// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward
+/// `BRA`/`PBK`/`SSY`/`PCNT` targets (or if the next bundle is unmapped after a valid `EXIT` was
+/// seen).
+pub fn fetch_maxwell_shader_bytecode(
+    gpu_va: GpuVAddr,
+    expected_stage: ShaderStage,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    if gpu_va.get() == 0 {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(SPH_HEADER_BYTES_U64),
+        });
+    }
+    let mut header_bytes = [0u8; MAXWELL_HEADER_BYTES];
+    bus.read_gpu(gpu_va, &mut header_bytes)?;
+    let header = MaxwellHeader::parse(&header_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_shader_header"))?;
+    if header.stage != expected_stage {
+        return Err(GpuExecError::InvalidSurface(
+            "maxwell3d_shader_stage_mismatch",
+        ));
+    }
+    let code_va =
+        gpu_va
+            .get()
+            .checked_add(SPH_HEADER_BYTES_U64)
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
+            })?;
+    let code = fetch_maxwell_sass_bundles(GpuVAddr::new(code_va), bus)?;
+    let mut out = Vec::with_capacity(MAXWELL_HEADER_BYTES.saturating_add(code.len()));
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&code);
     Ok(out)
 }
 
@@ -866,7 +891,9 @@ fn map_tsc_max_anisotropy(raw: u8) -> f32 {
     }
 }
 
-fn build_sampler_from_tsc(tsc: &TscDescriptor) -> Result<Maxwell3dSamplerConfig, GpuExecError> {
+pub(crate) fn build_sampler_from_tsc(
+    tsc: &TscDescriptor,
+) -> Result<Maxwell3dSamplerConfig, GpuExecError> {
     if tsc.reduction != SamplerReduction::WeightedAverage {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tsc_sampler_reduction_unsupported",
@@ -1105,7 +1132,7 @@ fn read_descriptor_words(
     Ok(words)
 }
 
-fn check_surface_limit(actual: usize) -> Result<(), GpuExecError> {
+pub(crate) fn check_surface_limit(actual: usize) -> Result<(), GpuExecError> {
     if actual > DEFAULT_MAX_SURFACE_BYTES {
         return Err(GpuExecError::LimitExceeded {
             field: "max_surface_bytes",
@@ -1116,19 +1143,19 @@ fn check_surface_limit(actual: usize) -> Result<(), GpuExecError> {
     Ok(())
 }
 
-struct TicDecodedData {
-    vk_format: vk::Format,
-    is_bc: bool,
-    aspect: vk::ImageAspectFlags,
-    target: TexTarget,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    mip_levels: u32,
-    swizzle: [vk::ComponentSwizzle; 4],
-    mip_regions: Vec<Maxwell3dMipCopyRegion>,
-    pixels: Vec<u8>,
+pub(crate) struct TicDecodedData {
+    pub(crate) vk_format: vk::Format,
+    pub(crate) is_bc: bool,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) target: TexTarget,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) swizzle: [vk::ComponentSwizzle; 4],
+    pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub(crate) pixels: Vec<u8>,
 }
 
 fn read_tic_pitch_data(
@@ -1355,7 +1382,7 @@ fn decode_astc_2d_mip_chain(
     Ok((decoded_bytes, decoded_regions))
 }
 
-fn read_tic_texture_data(
+pub(crate) fn read_tic_texture_data(
     tic: &TicDescriptor,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<TicDecodedData, GpuExecError> {
@@ -3287,23 +3314,23 @@ fn probe_contiguous_mapped_ssbo(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SsboWritebackEntry {
-    binding: u32,
-    guest_va: GpuVAddr,
-    sub_offset: usize,
-    upload_logical: Vec<u8>,
+pub(crate) struct SsboWritebackEntry {
+    pub(crate) binding: u32,
+    pub(crate) guest_va: GpuVAddr,
+    pub(crate) sub_offset: usize,
+    pub(crate) upload_logical: Vec<u8>,
 }
 
 #[derive(Default)]
-struct StageSsboAcc {
-    slices: Vec<(ShaderStage, u32, Vec<u8>)>,
-    writebacks: Vec<SsboWritebackEntry>,
-    ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
-    any_cap_hit: bool,
-    probed_bytes: u64,
+pub(crate) struct StageSsboAcc {
+    pub(crate) slices: Vec<(ShaderStage, u32, Vec<u8>)>,
+    pub(crate) writebacks: Vec<SsboWritebackEntry>,
+    pub(crate) ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    pub(crate) any_cap_hit: bool,
+    pub(crate) probed_bytes: u64,
 }
 
-fn fetch_stage_ssbos(
+pub(crate) fn fetch_stage_ssbos(
     stage: ShaderStage,
     ssbos: &[SsboBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
@@ -3370,7 +3397,7 @@ fn fetch_stage_ssbos(
 /// rejects any physically overlapping pair where at least one binding is writable (`RW+RW` or
 /// `RW+RO`, whether same GPU VA or distinct GPU VAs aliasing the same physical backing) fail-closed
 /// before the draw so independent per-binding snapshots can never tear atomic/writeback state.
-fn reject_overlapping_writable_ssbos(
+pub(crate) fn reject_overlapping_writable_ssbos(
     mut ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     bus: &dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
@@ -3389,7 +3416,7 @@ fn reject_overlapping_writable_ssbos(
 
 /// Streams contiguous changed byte spans `[start..end)` between `before` and `after` without
 /// allocating an intermediate `Vec<Range<usize>>` (`#261 [D]`).
-fn for_each_changed_byte_span(
+pub(crate) fn for_each_changed_byte_span(
     before: &[u8],
     after: &[u8],
     mut f: impl FnMut(std::ops::Range<usize>) -> Result<(), GpuExecError>,
@@ -3434,7 +3461,7 @@ fn merge_depth_fallback_logs(dst: &mut Vec<String>, src: &[String]) {
     }
 }
 
-fn record_ssbo_alias_reject<T>(
+pub(crate) fn record_ssbo_alias_reject<T>(
     res: Result<T, GpuExecError>,
     rejects: &mut u64,
 ) -> Result<T, GpuExecError> {
@@ -3576,7 +3603,7 @@ fn backing_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> Result<bool, Gp
     Ok(false)
 }
 
-fn gpu_ranges_alias(
+pub(crate) fn gpu_ranges_alias(
     a: viberden_gpu_core::GpuVAddrRange,
     b: viberden_gpu_core::GpuVAddrRange,
     bus: &dyn GpuMemoryBus,
@@ -4628,7 +4655,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 }
 
-fn span_to_gpu_range(
+pub(crate) fn span_to_gpu_range(
     guest_va: GpuVAddr,
     span: &std::ops::Range<usize>,
 ) -> Result<viberden_gpu_core::GpuVAddrRange, GpuExecError> {

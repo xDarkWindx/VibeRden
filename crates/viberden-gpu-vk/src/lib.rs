@@ -9,6 +9,7 @@ pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod headless;
+pub mod kepler_compute_sink;
 pub mod maxwell_3d;
 pub(crate) mod maxwell_3d_pool;
 pub mod maxwell_3d_sink;
@@ -34,6 +35,7 @@ pub use device_policy::{
     decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
 };
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
+pub use kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
 pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,

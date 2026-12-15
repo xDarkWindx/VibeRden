@@ -2376,7 +2376,14 @@ mod tests {
         );
         fs_vp.emit(b, None, Inst::Return);
         collect_resources(&mut fs_vp, &mut budget).unwrap();
-        let vp_spv = emit_spirv_with_config(&fs_vp, &cfg32.device_caps, &cfg32).unwrap();
+        let cfg_mvp = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_multi_viewport: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let vp_spv = emit_spirv_with_config(&fs_vp, &cfg_mvp.device_caps, &cfg_mvp).unwrap();
         assert!(has_builtin(&vp_spv, BUILTIN_VIEWPORT_INDEX));
         assert!(!has_builtin(&vp_spv, BUILTIN_PRIMITIVE_ID));
 
@@ -2423,7 +2430,7 @@ mod tests {
     #[test]
     fn w24b_gs_triangles_array_len_emit_end_and_point_size() {
         use crate::backend::spirv::ops::{
-            BUILTIN_POINT_SIZE, DEC_BUILT_IN, OP_CONSTANT, OP_DECORATE, OP_EMIT_VERTEX,
+            BUILTIN_POINT_SIZE, DEC_BUILT_IN, DEC_FLAT, OP_CONSTANT, OP_DECORATE, OP_EMIT_VERTEX,
             OP_END_PRIMITIVE, OP_STORE, OP_TYPE_ARRAY,
         };
         use crate::contract::{GeometryInputTopology, GeometryOutputTopology};
@@ -2474,6 +2481,13 @@ mod tests {
         let f = gs.emit(bg, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
         gs.emit(
             bg,
+            Some(IrType::U32),
+            Inst::LoadAttr {
+                attr: AttrId::PrimitiveId,
+            },
+        );
+        gs.emit(
+            bg,
             Some(IrType::F32),
             Inst::LoadAttrVertex {
                 attr: AttrId::Position(0),
@@ -2493,14 +2507,33 @@ mod tests {
         gs.emit(bg, None, Inst::Return);
         collect_resources(&mut gs, &mut budget).unwrap();
         let cfg_fps = TranslateConfig {
+            device_caps: crate::contract::DeviceCaps {
+                supports_geometry_shader: true,
+                ..crate::contract::DeviceCaps::default()
+            },
             fixed_state_point_size: Some(2.0_f32.to_bits()),
             ..TranslateConfig::default()
         };
+        assert!(emit_spirv_with_config(&gs, &cfg32.device_caps, &cfg32).is_err());
         let gs_spv = emit_spirv_with_config(&gs, &cfg_fps.device_caps, &cfg_fps).unwrap();
         assert!(has_op(&gs_spv, OP_EMIT_VERTEX));
         assert!(has_op(&gs_spv, OP_END_PRIMITIVE));
         assert!(has_builtin(&gs_spv, BUILTIN_POINT_SIZE));
         assert!(has_op(&gs_spv, OP_STORE));
+        // GS InputPrimitiveId must NOT be decorated with Flat (only FS inputs get Flat).
+        let mut has_flat = false;
+        let mut fpos = 5usize;
+        while fpos < gs_spv.len() {
+            let wc = (gs_spv[fpos] >> 16) as usize;
+            if (gs_spv[fpos] & 0xFFFF) as u16 == OP_DECORATE
+                && wc >= 3
+                && gs_spv[fpos.saturating_add(2)] == DEC_FLAT
+            {
+                has_flat = true;
+            }
+            fpos = fpos.saturating_add(wc.max(1));
+        }
+        assert!(!has_flat);
         // Verify OpTypeArray length constant for Triangles is 3 (not 1).
         let mut const3_id = None;
         let mut has_arr_len3 = false;

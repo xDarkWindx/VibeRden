@@ -254,7 +254,13 @@ mod tests {
 
     #[test]
     fn warp_s2r_masks_vote_and_shfl_ir_and_fail_closed() {
-        let cfg32 = TranslateConfig::default();
+        let cfg32 = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_geometry_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
         let cfg64 = TranslateConfig {
             device_caps: DeviceCaps {
                 subgroup_size: 64,
@@ -415,7 +421,17 @@ mod tests {
         assert_eq!(MaxwellHeader::parse(&hdr0).unwrap().gs_invocations(), 1);
         let hdr3 = MaxwellHeader::synthetic_geometry(GeometryOutputTopology::Points, 1025, 3, 0xF);
         assert_eq!(MaxwellHeader::parse(&hdr3).unwrap().gs_invocations(), 3);
-        let cfg = TranslateConfig::default();
+        let cfg = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_geometry_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        assert!(
+            translate_maxwell_to_spirv(&build_gs(hdr0, &[enc_exit()]), &TranslateConfig::default())
+                .is_err()
+        );
         assert!(translate_maxwell_to_spirv(&build_gs(hdr0, &[enc_exit()]), &cfg).is_ok());
         assert!(translate_maxwell_to_spirv(&build_gs(hdr3, &[enc_exit()]), &cfg).is_err());
 
@@ -550,7 +566,13 @@ mod tests {
             }
             out
         };
-        let cfg32 = TranslateConfig::default();
+        let cfg32 = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_geometry_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
 
         // GS ALD vertex index RZ vs R10 (kills lower_io.rs:466) + OUT emit/cut exact IR (kills lower_io.rs:521-523).
         let enc_out = |emit: bool, cut: bool| -> u64 {
@@ -633,7 +655,13 @@ mod tests {
 
     #[test]
     fn w24b_exact_vote_and_shfl_bitfields_and_wave64() {
-        let cfg32 = TranslateConfig::default();
+        let cfg32 = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_geometry_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
         let cfg64 = TranslateConfig {
             device_caps: DeviceCaps {
                 subgroup_size: 64,

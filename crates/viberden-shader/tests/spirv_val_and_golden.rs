@@ -4765,10 +4765,23 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
         let mut hdr = MaxwellHeader::synthetic_geometry(out_topo, 3, 1, 0xF);
         let mut s = gs_stream.clone();
         s[..80].copy_from_slice(&hdr);
-        let cfg = TranslateConfig {
+        // Must fail closed under DeviceCaps::default() (supports_geometry_shader == false).
+        assert!(matches!(
+            translate_maxwell_to_spirv(&s, &TranslateConfig::default()),
+            Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+        ));
+        let mut cfg = TranslateConfig {
             geometry_input_topology: in_topo,
             ..TranslateConfig::default()
         };
+        cfg.device_caps.supports_geometry_shader = true;
+        cfg.device_caps.supports_shader_clip_distance = true;
+        // GS OutputViewportIndex must fail closed when supports_multi_viewport == false.
+        assert!(matches!(
+            translate_maxwell_to_spirv(&s, &cfg),
+            Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+        ));
+        cfg.device_caps.supports_multi_viewport = true;
         let res = translate_maxwell_to_spirv(&s, &cfg).unwrap();
         assert_spirv_val_ok(&format!("w24b_gs_{in_topo:?}_{out_topo:?}"), &res.spirv);
         // Ensure zero-vertex / invalid output topology fail closed.
@@ -4778,19 +4791,26 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
         assert!(translate_maxwell_to_spirv(&s, &cfg).is_err());
     }
 
-    // 2. Fragment shader reading BuiltIn PrimitiveId (0x60) validates with spirv-val.
+    // 2. Fragment shader reading BuiltIn PrimitiveId (0x60) fails closed without
+    //    supports_geometry_shader and validates with spirv-val when enabled.
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
     let fs_prim = build_stream(fs_hdr, &[enc_ald_v(0, 255, 0x60, 0), enc_exit()]);
-    let fs_res = translate_maxwell_to_spirv(&fs_prim, &TranslateConfig::default()).unwrap();
+    assert!(matches!(
+        translate_maxwell_to_spirv(&fs_prim, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut fs_geom_cfg = TranslateConfig::default();
+    fs_geom_cfg.device_caps.supports_geometry_shader = true;
+    let fs_res = translate_maxwell_to_spirv(&fs_prim, &fs_geom_cfg).unwrap();
     assert_spirv_val_ok("w24b_fs_primitive_id", &fs_res.spirv);
 
     // 3. Fail-closed: OUT with stream != 0, OUT in FS, GS invalid output_topology.
     let gs_bad_stream = build_stream(gs_hdr, &[enc_out_imm(true, false, 1), enc_exit()]);
-    assert!(translate_maxwell_to_spirv(&gs_bad_stream, &TranslateConfig::default()).is_err());
+    assert!(translate_maxwell_to_spirv(&gs_bad_stream, &fs_geom_cfg).is_err());
     let fs_out = build_stream(fs_hdr, &[enc_out_imm(true, false, 0), enc_exit()]);
-    assert!(translate_maxwell_to_spirv(&fs_out, &TranslateConfig::default()).is_err());
+    assert!(translate_maxwell_to_spirv(&fs_out, &fs_geom_cfg).is_err());
     let mut bad_topo_hdr = gs_hdr;
     bad_topo_hdr[15] = 0x03; // unsupported output topology 3
     let gs_bad_topo = build_stream(bad_topo_hdr, &[enc_exit()]);
-    assert!(translate_maxwell_to_spirv(&gs_bad_topo, &TranslateConfig::default()).is_err());
+    assert!(translate_maxwell_to_spirv(&gs_bad_topo, &fs_geom_cfg).is_err());
 }

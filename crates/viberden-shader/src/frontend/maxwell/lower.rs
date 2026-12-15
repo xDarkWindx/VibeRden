@@ -1071,6 +1071,12 @@ pub fn lower_maxwell(
         return Err(ShaderError::UnsupportedStage(header.stage));
     }
     let geometry_info = if header.stage == ShaderStage::Geometry {
+        if !config.device_caps.supports_geometry_shader {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "Geometry shader requires DeviceCaps::supports_geometry_shader",
+            });
+        }
         let output_topology = header
             .gs_output_topology()
             .ok_or(ShaderError::InvalidHeader {

@@ -646,6 +646,103 @@ impl<'a> SpirvBuilder<'a> {
         }))
     }
 
+    fn declare_layer_viewport_prim_var(&mut self, key: VarKey, id: u32) -> Result<(), ShaderError> {
+        let is_output = matches!(
+            key,
+            VarKey::OutputLayer | VarKey::OutputViewportIndex | VarKey::OutputPrimitiveId
+        );
+        let builtin = match key {
+            VarKey::InputLayer => {
+                if !self.device_caps.supports_geometry_shader {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "Layer input requires DeviceCaps::supports_geometry_shader",
+                    });
+                }
+                self.capabilities.enable(SpvCapabilities::GEOMETRY);
+                BUILTIN_LAYER
+            }
+            VarKey::InputViewportIndex => {
+                if !self.device_caps.supports_multi_viewport {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "ViewportIndex input requires DeviceCaps::supports_multi_viewport",
+                    });
+                }
+                self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
+                BUILTIN_VIEWPORT_INDEX
+            }
+            VarKey::InputPrimitiveId => {
+                if !self.device_caps.supports_geometry_shader {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "PrimitiveId input requires DeviceCaps::supports_geometry_shader",
+                    });
+                }
+                self.capabilities.enable(SpvCapabilities::GEOMETRY);
+                BUILTIN_PRIMITIVE_ID
+            }
+            VarKey::OutputLayer => {
+                if self.stage == ShaderStage::Vertex {
+                    if !self.device_caps.supports_shader_viewport_index_layer {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "Layer/ViewportIndex output requires DeviceCaps::supports_shader_viewport_index_layer",
+                        });
+                    }
+                    self.capabilities
+                        .enable(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                } else {
+                    self.capabilities.enable(SpvCapabilities::GEOMETRY);
+                }
+                BUILTIN_LAYER
+            }
+            VarKey::OutputViewportIndex => {
+                if self.stage == ShaderStage::Vertex {
+                    if !self.device_caps.supports_shader_viewport_index_layer {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "Layer/ViewportIndex output requires DeviceCaps::supports_shader_viewport_index_layer",
+                        });
+                    }
+                    self.capabilities
+                        .enable(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                } else {
+                    if !self.device_caps.supports_multi_viewport {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "ViewportIndex output requires DeviceCaps::supports_multi_viewport",
+                        });
+                    }
+                    self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
+                }
+                BUILTIN_VIEWPORT_INDEX
+            }
+            _ => {
+                self.capabilities.enable(SpvCapabilities::GEOMETRY);
+                BUILTIN_PRIMITIVE_ID
+            }
+        };
+        let storage = if is_output {
+            STORAGE_OUTPUT
+        } else {
+            STORAGE_INPUT
+        };
+        let ty_i32 = self.ty_i32();
+        let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+            storage,
+            pointee: ty_i32,
+        });
+        self.emit_builtin_var(
+            id,
+            builtin,
+            ptr_ty,
+            storage,
+            !is_output && self.stage == ShaderStage::Fragment,
+        );
+        Ok(())
+    }
+
     fn declare_special_builtin_var(&mut self, key: VarKey, id: u32) -> Result<(), ShaderError> {
         match key {
             VarKey::InputPointSize => {
@@ -705,96 +802,12 @@ impl<'a> SpirvBuilder<'a> {
                 let ptr_ty = self.intern_type(SpvTypeKey::Pointer { storage, pointee });
                 self.emit_builtin_var(id, BUILTIN_CLIP_DISTANCE, ptr_ty, storage, false);
             }
-            VarKey::InputLayer | VarKey::InputViewportIndex | VarKey::InputPrimitiveId => {
-                let builtin = match key {
-                    VarKey::InputLayer => {
-                        if !self.device_caps.supports_geometry_shader {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: 0,
-                                detail: "Layer input requires DeviceCaps::supports_geometry_shader",
-                            });
-                        }
-                        self.capabilities.enable(SpvCapabilities::GEOMETRY);
-                        BUILTIN_LAYER
-                    }
-                    VarKey::InputViewportIndex => {
-                        if !self.device_caps.supports_multi_viewport {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: 0,
-                                detail: "ViewportIndex input requires DeviceCaps::supports_multi_viewport",
-                            });
-                        }
-                        self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
-                        BUILTIN_VIEWPORT_INDEX
-                    }
-                    _ => {
-                        if !self.device_caps.supports_geometry_shader {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: 0,
-                                detail: "PrimitiveId input requires DeviceCaps::supports_geometry_shader",
-                            });
-                        }
-                        self.capabilities.enable(SpvCapabilities::GEOMETRY);
-                        BUILTIN_PRIMITIVE_ID
-                    }
-                };
-                let ty_i32 = self.ty_i32();
-                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
-                    storage: STORAGE_INPUT,
-                    pointee: ty_i32,
-                });
-                self.emit_builtin_var(
-                    id,
-                    builtin,
-                    ptr_ty,
-                    STORAGE_INPUT,
-                    self.stage == ShaderStage::Fragment,
-                );
-            }
-            VarKey::OutputLayer | VarKey::OutputViewportIndex | VarKey::OutputPrimitiveId => {
-                let builtin = match key {
-                    VarKey::OutputLayer => {
-                        if self.stage == ShaderStage::Vertex {
-                            if !self.device_caps.supports_shader_viewport_index_layer {
-                                return Err(ShaderError::UnsupportedFeature {
-                                    offset: 0,
-                                    detail: "Layer/ViewportIndex output requires DeviceCaps::supports_shader_viewport_index_layer",
-                                });
-                            }
-                            self.capabilities
-                                .enable(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT);
-                        } else {
-                            self.capabilities.enable(SpvCapabilities::GEOMETRY);
-                        }
-                        BUILTIN_LAYER
-                    }
-                    VarKey::OutputViewportIndex => {
-                        if self.stage == ShaderStage::Vertex {
-                            if !self.device_caps.supports_shader_viewport_index_layer {
-                                return Err(ShaderError::UnsupportedFeature {
-                                    offset: 0,
-                                    detail: "Layer/ViewportIndex output requires DeviceCaps::supports_shader_viewport_index_layer",
-                                });
-                            }
-                            self.capabilities
-                                .enable(SpvCapabilities::SHADER_VIEWPORT_INDEX_LAYER_EXT);
-                        } else {
-                            self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
-                        }
-                        BUILTIN_VIEWPORT_INDEX
-                    }
-                    _ => {
-                        self.capabilities.enable(SpvCapabilities::GEOMETRY);
-                        BUILTIN_PRIMITIVE_ID
-                    }
-                };
-                let ty_i32 = self.ty_i32();
-                let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
-                    storage: STORAGE_OUTPUT,
-                    pointee: ty_i32,
-                });
-                self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_OUTPUT, false);
-            }
+            VarKey::InputLayer
+            | VarKey::InputViewportIndex
+            | VarKey::InputPrimitiveId
+            | VarKey::OutputLayer
+            | VarKey::OutputViewportIndex
+            | VarKey::OutputPrimitiveId => self.declare_layer_viewport_prim_var(key, id)?,
             VarKey::InputSubgroupEqMask
             | VarKey::InputSubgroupLtMask
             | VarKey::InputSubgroupLeMask
@@ -1548,6 +1561,12 @@ pub fn emit_spirv_with_config(
 
     let mut b = SpirvBuilder::new(program, config, *caps);
     if program.stage == ShaderStage::Geometry {
+        if !b.device_caps.supports_geometry_shader {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "Geometry shader requires DeviceCaps::supports_geometry_shader",
+            });
+        }
         if program.geometry.is_none() {
             return Err(ShaderError::InvalidSpirv {
                 word_offset: 0,

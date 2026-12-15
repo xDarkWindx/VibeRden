@@ -9,10 +9,12 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use viberden_hos::container::{KeySet, NspProgramExtractor, PFS0_MAGIC};
+use viberden_hos::container::{
+    KeySet, NspProgramExtractor, PFS0_MAGIC, XCI_MAGIC, XCI_MAGIC_OFFSET, XciProgramExtractor,
+};
 use viberden_hos::loader::{
     AcidLayout, EXEFS_NSO_LOAD_ORDER, ExefsModuleInput, LoaderError, Mod0Header, NpdmMetadata,
     NroImage, NroSegment, NsoImage, NsoSegmentKind,
@@ -212,6 +214,27 @@ pub(crate) fn run_inspect<W: Write + ?Sized>(
             .map_err(|err| format!("failed to write inspect output: {err}"));
     }
 
+    let is_xci = File::open(&args.path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(XCI_MAGIC_OFFSET as u64))?;
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)?;
+            Ok(magic == XCI_MAGIC)
+        })
+        .unwrap_or(false);
+    if is_xci {
+        let keys_path = args.keys.as_deref().ok_or_else(|| {
+            format!(
+                "inspecting `.xci` `{}` requires `--keys <prod.keys>`",
+                args.path.display()
+            )
+        })?;
+        let rendered = inspect_xci_file(&args.path, keys_path, args.json)?;
+        return out
+            .write_all(rendered.as_bytes())
+            .map_err(|err| format!("failed to write inspect output: {err}"));
+    }
+
     let bytes = read_bounded_inspect_file(&args.path, MAX_INSPECT_FILE_BYTES)?;
     let report = inspect_bytes(&bytes)
         .map_err(|err| format!("failed to inspect `{}`: {err}", args.path.display()))?;
@@ -317,6 +340,21 @@ fn inspect_nsp_file(nsp_path: &Path, keys_path: &Path, json: bool) -> Result<Str
         .map_err(|err| format!("failed to inspect `.nsp` `{}`: {err}", nsp_path.display()))?;
     inspect_bundle_parts(
         "nsp",
+        &extracted.exefs.npdm_bytes,
+        &extracted.exefs.modules,
+        extracted.romfs_region.as_ref().map(|r| r.size),
+        json,
+    )
+}
+
+fn inspect_xci_file(xci_path: &Path, keys_path: &Path, json: bool) -> Result<String, String> {
+    let keys = load_keyset_from_path(keys_path)?;
+    let file = File::open(xci_path)
+        .map_err(|err| format!("failed to open `.xci` `{}`: {err}", xci_path.display()))?;
+    let extracted = XciProgramExtractor::extract(file, &keys)
+        .map_err(|err| format!("failed to inspect `.xci` `{}`: {err}", xci_path.display()))?;
+    inspect_bundle_parts(
+        "xci",
         &extracted.exefs.npdm_bytes,
         &extracted.exefs.modules,
         extracted.romfs_region.as_ref().map(|r| r.size),
@@ -1713,6 +1751,57 @@ pub(crate) mod tests {
         build_synthetic_pfs0(&[("program.nca", &nca)])
     }
 
+    pub(crate) fn build_synthetic_nocrypto_xci(
+        npdm: &[u8],
+        main_nso: &[u8],
+        romfs_payload: Option<&[u8]>,
+        header_key: [u8; 32],
+    ) -> Vec<u8> {
+        let nsp = build_synthetic_nocrypto_nsp(npdm, main_nso, romfs_payload, header_key);
+        let pfs0 = viberden_hos::container::Pfs0View::parse(&nsp).unwrap();
+        let nca = pfs0.file_bytes("program.nca").unwrap();
+        viberden_hos::container::build_synthetic_xci(&[("program.nca", nca)])
+    }
+
+    pub(crate) fn build_synthetic_nocrypto_dlc_nsp(
+        romfs_payload: &[u8],
+        header_key: [u8; 32],
+    ) -> Vec<u8> {
+        use viberden_hos::container::crypto::NintendoAes128Xts;
+        use viberden_hos::container::nca::{NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE, NcaContentType};
+
+        let romfs_start_mu: u32 = u32::try_from(NCA_HEADER_SIZE / 0x200).unwrap();
+        let romfs_mu = u32::try_from(romfs_payload.len().div_ceil(0x200).max(1)).unwrap();
+        let romfs_end_mu = romfs_start_mu + romfs_mu;
+        let nca_size = u64::from(romfs_end_mu) * NCA_MEDIA_UNIT_SIZE;
+
+        let mut hdr = vec![0u8; NCA_HEADER_SIZE];
+        hdr[0x200..0x204].copy_from_slice(b"NCA3");
+        hdr[0x205] = NcaContentType::PublicData as u8;
+        hdr[0x208..0x210].copy_from_slice(&nca_size.to_le_bytes());
+        hdr[0x210..0x218].copy_from_slice(&0x0100_0000_0000_009A_u64.to_le_bytes());
+        hdr[0x240..0x244].copy_from_slice(&romfs_start_mu.to_le_bytes());
+        hdr[0x244..0x248].copy_from_slice(&romfs_end_mu.to_le_bytes());
+        hdr[0x400..0x402].copy_from_slice(&2_u16.to_le_bytes());
+        hdr[0x402] = 0; // RomFS
+        hdr[0x403] = 3; // Ivfc
+        hdr[0x404] = 1; // None
+        hdr[0x408..0x40C].copy_from_slice(b"IVFC");
+        hdr[0x40C..0x410].copy_from_slice(&0x20000_u32.to_le_bytes());
+        hdr[0x414..0x418].copy_from_slice(&7_u32.to_le_bytes());
+        hdr[0x490..0x498].copy_from_slice(&0_u64.to_le_bytes());
+        hdr[0x498..0x4A0].copy_from_slice(&(romfs_payload.len() as u64).to_le_bytes());
+
+        let xts = NintendoAes128Xts::new(&header_key);
+        xts.encrypt_sectors(0, &mut hdr).unwrap();
+
+        let mut nca = vec![0u8; usize::try_from(nca_size).unwrap()];
+        nca[..NCA_HEADER_SIZE].copy_from_slice(&hdr);
+        let romfs_off = usize::try_from(u64::from(romfs_start_mu) * NCA_MEDIA_UNIT_SIZE).unwrap();
+        nca[romfs_off..romfs_off + romfs_payload.len()].copy_from_slice(romfs_payload);
+        build_synthetic_pfs0(&[("dlc.nca", &nca)])
+    }
+
     #[test]
     fn run_inspect_handles_exefs_dir_and_synthetic_nsp_without_leaking_keys() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1827,6 +1916,87 @@ pub(crate) mod tests {
         assert!(nsp_json_s.contains("\"format\":\"nsp\""));
         assert!(nsp_json_s.contains("\"romfs_size\":19"));
         assert!(!nsp_json_s.contains(&header_key_hex));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_inspect_handles_synthetic_xci_and_requires_keys() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            env::temp_dir().join(format!("viberden-inspect-xci-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let npdm = build_npdm(
+            ACID_BODY_OFFSET_SWITCH1,
+            &[(false, "fsp-srv")],
+            0x07,
+            "xci_test",
+            0x0100_0000_0000_0099,
+        );
+        let mut nso = vec![0u8; NSO_HEADER_SIZE + 16];
+        nso[0..4].copy_from_slice(b"NSO0");
+        write_u32(&mut nso, 0x10, u32::try_from(NSO_HEADER_SIZE).unwrap());
+        write_u32(&mut nso, 0x18, 16);
+
+        let header_key = [0x11_u8; 32];
+        let keys_path = dir.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "11".repeat(32),
+                "22".repeat(16)
+            ),
+        )
+        .unwrap();
+        let xci_bytes =
+            build_synthetic_nocrypto_xci(&npdm, &nso, Some(b"XCI_ROMFS_DATA"), header_key);
+        let xci_path = dir.join("synth.xci");
+        fs::write(&xci_path, &xci_bytes).unwrap();
+
+        let mut sink = Vec::new();
+        assert!(
+            run_inspect(
+                &InspectArgs {
+                    path: xci_path.clone(),
+                    keys: None,
+                    json: false,
+                },
+                &mut sink,
+            )
+            .unwrap_err()
+            .contains("--keys")
+        );
+
+        let mut txt = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: xci_path.clone(),
+                keys: Some(keys_path.clone()),
+                json: false,
+            },
+            &mut txt,
+        )
+        .unwrap();
+        let txt_s = String::from_utf8(txt).unwrap();
+        assert!(txt_s.contains("format: xci\n"));
+        assert!(txt_s.contains("romfs_size: 14\n"));
+
+        let mut json_out = Vec::new();
+        run_inspect(
+            &InspectArgs {
+                path: xci_path,
+                keys: Some(keys_path),
+                json: true,
+            },
+            &mut json_out,
+        )
+        .unwrap();
+        let json_s = String::from_utf8(json_out).unwrap();
+        assert!(json_s.contains("\"format\":\"xci\""));
+        assert!(json_s.contains("\"romfs_size\":14"));
 
         let _ = fs::remove_dir_all(&dir);
     }

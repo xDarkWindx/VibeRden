@@ -249,6 +249,12 @@ impl SessionLogWriter {
         self.push_line(&line)
     }
 
+    /// Emits the active `pl:u` shared font backing (`host` or `synthetic`) in the session header.
+    pub(crate) fn write_pl_shared_font(&mut self, source: &str) -> Result<(), String> {
+        let line = format!("[Log] pl_shared_font={source}");
+        self.push_line(&line)
+    }
+
     /// Records a single critical error or alarm.
     pub(crate) fn record_critical_error(
         &mut self,

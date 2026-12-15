@@ -95,6 +95,10 @@ pub(crate) enum RunTarget {
         nsp_path: PathBuf,
         keys_path: Option<PathBuf>,
     },
+    Xci {
+        xci_path: PathBuf,
+        keys_path: Option<PathBuf>,
+    },
     Exefs {
         exefs_dir: PathBuf,
         romfs_dir: Option<PathBuf>,
@@ -118,6 +122,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) record_trace: Option<RecordArgs>,
     pub(crate) save_dir: Option<PathBuf>,
     pub(crate) shared_font_dir: Option<PathBuf>,
+    pub(crate) update: Option<PathBuf>,
+    pub(crate) dlc: Option<PathBuf>,
 }
 
 impl RunLogArgs {
@@ -179,7 +185,7 @@ pub(crate) struct ReplayArgs {
 
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
-     viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
+     viberden-cli run (<file.nro> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
@@ -385,31 +391,13 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 parse_stats_window(next_arg(&mut it, arg)?)?,
                 arg,
             )?,
-            "--log-file" => set_once(
-                &mut log.log_file,
-                parse_path(next_arg(&mut it, arg)?, arg)?,
-                arg,
-            )?,
-            "--frametimes-csv" => set_once(
-                &mut log.frametimes_csv,
-                parse_path(next_arg(&mut it, arg)?, arg)?,
-                arg,
-            )?,
-            "--service-gaps" => set_once(
-                &mut log.service_gaps,
-                parse_path(next_arg(&mut it, arg)?, arg)?,
-                arg,
-            )?,
-            "--dump-failed-shaders" => set_once(
-                &mut log.dump_failed_shaders,
-                parse_path(next_arg(&mut it, arg)?, arg)?,
-                arg,
-            )?,
-            "--control-pipe" => set_once(
-                &mut log.control_pipe,
-                parse_path(next_arg(&mut it, arg)?, arg)?,
-                arg,
-            )?,
+            "--log-file"
+            | "--frametimes-csv"
+            | "--service-gaps"
+            | "--dump-failed-shaders"
+            | "--control-pipe"
+            | "--update"
+            | "--dlc" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--gamepad" => set_once(
                 &mut log.gamepad,
@@ -450,7 +438,14 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         out_trace,
         from_frame: record_from.unwrap_or(NonZeroU64::MIN),
     });
-    let target = resolve_run_target(pos_path, exefs_dir, romfs_dir, keys_path)?;
+    let target = resolve_run_target(
+        pos_path,
+        exefs_dir,
+        romfs_dir,
+        keys_path,
+        log.update.is_some(),
+        log.dlc.is_some(),
+    )?;
     log.gamepad_layout = gamepad_layout.unwrap_or_default();
     Ok(CliCommand::Run(Box::new(RunArgs {
         target,
@@ -464,29 +459,62 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     })))
 }
 
+fn parse_run_log_path_flag(
+    flag: &str,
+    it: &mut slice::Iter<'_, String>,
+    log: &mut RunLogArgs,
+) -> Result<(), String> {
+    let val = parse_path(next_arg(it, flag)?, flag)?;
+    let slot = match flag {
+        "--log-file" => &mut log.log_file,
+        "--frametimes-csv" => &mut log.frametimes_csv,
+        "--service-gaps" => &mut log.service_gaps,
+        "--dump-failed-shaders" => &mut log.dump_failed_shaders,
+        "--control-pipe" => &mut log.control_pipe,
+        "--update" => &mut log.update,
+        "--dlc" => &mut log.dlc,
+        _ => return Err(format!("unknown flag `{flag}`")),
+    };
+    set_once(slot, val, flag)
+}
+
 fn resolve_run_target(
     pos_path: Option<PathBuf>,
     exefs_dir: Option<PathBuf>,
     romfs_dir: Option<PathBuf>,
     keys_path: Option<PathBuf>,
+    has_update: bool,
+    has_dlc: bool,
 ) -> Result<RunTarget, String> {
     match (pos_path, exefs_dir) {
         (Some(path), None) => {
             if romfs_dir.is_some() {
                 return Err(String::from("`--romfs-dir` requires `--exefs-dir`"));
             }
-            let is_nsp = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+            let ext = path.extension().and_then(|e| e.to_str());
+            let is_nsp = ext.is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+            let is_xci = ext.is_some_and(|e| e.eq_ignore_ascii_case("xci"));
             if is_nsp {
                 Ok(RunTarget::Nsp {
                     nsp_path: path,
                     keys_path,
                 })
+            } else if is_xci {
+                Ok(RunTarget::Xci {
+                    xci_path: path,
+                    keys_path,
+                })
             } else {
                 if keys_path.is_some() {
-                    return Err(String::from("`--keys` requires an `.nsp` target"));
+                    return Err(String::from("`--keys` requires an `.nsp` or `.xci` target"));
+                }
+                if has_update {
+                    return Err(String::from(
+                        "`--update` requires an `.nsp` or `.xci` target",
+                    ));
+                }
+                if has_dlc {
+                    return Err(String::from("`--dlc` requires an `.nsp` or `.xci` target"));
                 }
                 Ok(RunTarget::Nro(path))
             }
@@ -495,6 +523,16 @@ fn resolve_run_target(
             if keys_path.is_some() {
                 return Err(String::from(
                     "`--keys` cannot be combined with `--exefs-dir`",
+                ));
+            }
+            if has_update {
+                return Err(String::from(
+                    "`--update` cannot be combined with `--exefs-dir`",
+                ));
+            }
+            if has_dlc {
+                return Err(String::from(
+                    "`--dlc` cannot be combined with `--exefs-dir`",
                 ));
             }
             Ok(RunTarget::Exefs {
@@ -506,7 +544,7 @@ fn resolve_run_target(
             "`--exefs-dir` cannot be combined with `<file.nro>`",
         )),
         (None, None) => Err(String::from(
-            "missing required `<file.nro>`, `<file.nsp>`, or `--exefs-dir <dir>`",
+            "missing required `<file.nro>`, `<file.nsp>`, `<file.xci>`, or `--exefs-dir <dir>`",
         )),
     }
 }
@@ -1299,6 +1337,56 @@ mod tests {
                 },
             }))
         );
+
+        let xci_run = parse_args(&args(&[
+            "run",
+            "cart.XCI",
+            "--keys",
+            "prod.keys",
+            "--update",
+            "upd.nsp",
+            "--dlc",
+            "dlc.nsp",
+        ]))
+        .unwrap();
+        assert_eq!(
+            xci_run,
+            CliCommand::Run(Box::new(RunArgs {
+                target: RunTarget::Xci {
+                    xci_path: PathBuf::from("cart.XCI"),
+                    keys_path: Some(PathBuf::from("prod.keys")),
+                },
+                cpu: None,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: None,
+                json: false,
+                log: RunLogArgs {
+                    update: Some(PathBuf::from("upd.nsp")),
+                    dlc: Some(PathBuf::from("dlc.nsp")),
+                    ..RunLogArgs::default()
+                },
+            }))
+        );
+
+        // Fail-closed rejections for --update / --dlc duplicates, empty values, and incompatible targets.
+        for bad in [
+            &["run", "a.nro", "--update", "upd.nsp"][..],
+            &["run", "a.nro", "--dlc", "dlc.nsp"][..],
+            &["run", "--exefs-dir", "ex", "--update", "upd.nsp"][..],
+            &["run", "--exefs-dir", "ex", "--dlc", "dlc.nsp"][..],
+            &["run", "game.xci", "--update"][..],
+            &["run", "game.xci", "--dlc"][..],
+            &["run", "game.xci", "--update", ""][..],
+            &["run", "game.xci", "--dlc", ""][..],
+            &[
+                "run", "game.xci", "--update", "u1.nsp", "--update", "u2.nsp",
+            ][..],
+            &["run", "game.xci", "--dlc", "d1.nsp", "--dlc", "d2.nsp"][..],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");
+        }
 
         let exact_argv = "a".repeat(MAX_ARGV_BYTES);
         assert!(parse_args(&args(&["run", "a.nro", "--argv", &exact_argv])).is_ok());

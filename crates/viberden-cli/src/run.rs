@@ -1182,6 +1182,8 @@ struct CliGpuExecDiagnostics {
     last_shader_watchdog: Option<String>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
+    ssbo_probed_bytes: u64,
+    ssbo_alias_rejects: u64,
     exec_errors: BTreeMap<String, u64>,
     exec_errors_overflow: u64,
 }
@@ -1222,6 +1224,8 @@ impl CliGpuExecDiagnostics {
         self.failed_shader_dump_errors = sink.failed_shader_dump_errors();
         self.last_failed_shader_dump_error =
             sink.last_failed_shader_dump_error().map(str::to_owned);
+        self.ssbo_probed_bytes = sink.ssbo_probed_bytes();
+        self.ssbo_alias_rejects = sink.ssbo_alias_rejects();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -5464,7 +5468,7 @@ fn format_run_report_text(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} pipelines_evicted={} shader_watchdog_reports={} failed_shader_dump_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} pipelines_evicted={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -5479,6 +5483,8 @@ fn format_run_report_text(
                 diag.pipelines_evicted,
                 diag.shader_watchdog_reports,
                 diag.failed_shader_dump_errors,
+                diag.ssbo_probed_bytes,
+                diag.ssbo_alias_rejects,
                 diag.exec_errors_overflow
             );
             if diag.shader_watchdog_reports > 0
@@ -5528,6 +5534,7 @@ fn format_run_report_json(
     verify_ok: bool,
     gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
     romfs_diag: Option<&CliRomFsDiagnostics>,
+    pl_shared_font: &str,
 ) -> String {
     let mut out = String::new();
     let build_line = format_build_info_line();
@@ -5635,6 +5642,11 @@ fn format_run_report_json(
     if verify_ok {
         append_json_verify_section(&mut out, report.total_steps);
     }
+    let _ = write!(
+        out,
+        ",\"pl_shared_font\":\"{}\"",
+        json_escape(pl_shared_font)
+    );
     out.push_str("}\n");
     out
 }
@@ -5642,7 +5654,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"pipelines_evicted\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -5652,7 +5664,9 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.i2m_uploads,
         diag.pipelines_evicted,
         diag.shader_watchdog_reports,
-        diag.failed_shader_dump_errors
+        diag.failed_shader_dump_errors,
+        diag.ssbo_probed_bytes,
+        diag.ssbo_alias_rejects
     );
     if diag.shader_watchdog_reports > 0
         && let Some(ref last) = diag.last_shader_watchdog
@@ -5774,57 +5788,27 @@ pub(crate) fn run_nro(
         RunTarget::Nsp {
             nsp_path,
             keys_path,
-        } => {
-            let keys_file = keys_path.as_deref().ok_or_else(|| {
-                format!(
-                    "booting `.nsp` `{}` requires `--keys <prod.keys>`",
-                    nsp_path.display()
-                )
-            })?;
-            let keys = load_keyset_from_path(keys_file)?;
-            let file = File::open(nsp_path)
-                .map_err(|err| format!("failed to open `.nsp` `{}`: {err}", nsp_path.display()))?;
-            let extracted = viberden_hos::container::NspProgramExtractor::extract(file, &keys)
-                .map_err(|err| {
-                    format!("failed to extract `.nsp` `{}`: {err}", nsp_path.display())
-                })?;
-            let romfs_storage: Option<Arc<dyn VirtualStorage>> =
-                if let Some(region) = &extracted.romfs_region {
-                    let romfs_file = File::open(nsp_path).map_err(|err| {
-                        format!(
-                            "failed to open `.nsp` `{}` for RomFS streaming: {err}",
-                            nsp_path.display()
-                        )
-                    })?;
-                    let reader = region
-                        .open_reader(romfs_file, extracted.program_nca_offset)
-                        .map_err(|err| {
-                            format!(
-                                "failed to open RomFS stream in `.nsp` `{}`: {err}",
-                                nsp_path.display()
-                            )
-                        })?;
-                    Some(Arc::new(NspRomFsStorage {
-                        size: region.size,
-                        reader: Mutex::new(reader),
-                    }))
-                } else {
-                    None
-                };
-            run_guest_image(
-                args,
-                &resolved,
-                &GuestImage::Exefs {
-                    npdm_bytes: &extracted.exefs.npdm_bytes,
-                    modules: &extracted.exefs.modules,
-                    romfs_storage,
-                },
-                None,
-                sd_fs,
-                &sd_display,
-                DEFAULT_CLI_DRAM_BYTES,
-            )
-        }
+        } => run_container_target(
+            args,
+            &resolved,
+            nsp_path,
+            false,
+            keys_path.as_deref(),
+            sd_fs,
+            &sd_display,
+        ),
+        RunTarget::Xci {
+            xci_path,
+            keys_path,
+        } => run_container_target(
+            args,
+            &resolved,
+            xci_path,
+            true,
+            keys_path.as_deref(),
+            sd_fs,
+            &sd_display,
+        ),
         RunTarget::Exefs {
             exefs_dir,
             romfs_dir,
@@ -5856,6 +5840,170 @@ pub(crate) fn run_nro(
             )
         }
     }
+}
+
+fn is_xci_container_file(path: &Path) -> bool {
+    let magic_is_xci = File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(
+                viberden_hos::container::XCI_MAGIC_OFFSET as u64,
+            ))?;
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)?;
+            Ok(magic == viberden_hos::container::XCI_MAGIC)
+        })
+        .unwrap_or(false);
+    magic_is_xci
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xci"))
+}
+
+fn open_container_romfs_storage(
+    container_path: &Path,
+    region: &viberden_hos::container::NcaRomFsRegion,
+    nca_offset: u64,
+) -> Result<Arc<dyn VirtualStorage>, String> {
+    let romfs_file = File::open(container_path).map_err(|err| {
+        format!(
+            "failed to open `{}` for RomFS streaming: {err}",
+            container_path.display()
+        )
+    })?;
+    let reader = region.open_reader(romfs_file, nca_offset).map_err(|err| {
+        format!(
+            "failed to open RomFS stream in `{}`: {err}",
+            container_path.display()
+        )
+    })?;
+    Ok(Arc::new(NspRomFsStorage {
+        size: region.size,
+        reader: Mutex::new(reader),
+    }))
+}
+
+fn extract_container_program_and_romfs(
+    path: &Path,
+    is_xci: bool,
+    keys: &viberden_hos::container::KeySet,
+) -> Result<
+    (
+        viberden_hos::container::ExtractedNspProgram,
+        Option<Arc<dyn VirtualStorage>>,
+    ),
+    String,
+> {
+    let kind = if is_xci { ".xci" } else { ".nsp" };
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open `{kind}` `{}`: {err}", path.display()))?;
+    let extracted = if is_xci {
+        viberden_hos::container::XciProgramExtractor::extract(file, keys)
+    } else {
+        viberden_hos::container::NspProgramExtractor::extract(file, keys)
+    }
+    .map_err(|err| format!("failed to extract `{kind}` `{}`: {err}", path.display()))?;
+    let romfs_storage = match &extracted.romfs_region {
+        Some(region) => Some(open_container_romfs_storage(
+            path,
+            region,
+            extracted.program_nca_offset,
+        )?),
+        None => None,
+    };
+    Ok((extracted, romfs_storage))
+}
+
+fn apply_update_and_dlc_overlays(
+    mut exefs: viberden_hos::container::ExefsExtracted,
+    base_romfs: Option<Arc<dyn VirtualStorage>>,
+    update_path: Option<&Path>,
+    dlc_path: Option<&Path>,
+    keys: &viberden_hos::container::KeySet,
+) -> Result<
+    (
+        viberden_hos::container::ExefsExtracted,
+        Option<Arc<dyn VirtualStorage>>,
+    ),
+    String,
+> {
+    let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
+    if let Some(base) = base_romfs {
+        romfs_layers.push(base);
+    }
+    if let Some(upd) = update_path {
+        let upd_is_xci = is_xci_container_file(upd);
+        let (upd_prog, upd_romfs) = extract_container_program_and_romfs(upd, upd_is_xci, keys)?;
+        exefs = viberden_hos::container::overlay_exefs(&exefs, &upd_prog.exefs);
+        if let Some(r) = upd_romfs {
+            romfs_layers.push(r);
+        }
+    }
+    if let Some(dlc) = dlc_path {
+        let dlc_is_xci = is_xci_container_file(dlc);
+        let file = File::open(dlc)
+            .map_err(|err| format!("failed to open `--dlc` `{}`: {err}", dlc.display()))?;
+        let extracted_dlc = if dlc_is_xci {
+            viberden_hos::container::XciProgramExtractor::extract_romfs_region(file, keys)
+        } else {
+            viberden_hos::container::NspProgramExtractor::extract_romfs_region(file, keys)
+        }
+        .map_err(|err| format!("failed to extract `--dlc` `{}`: {err}", dlc.display()))?;
+        let dlc_romfs =
+            open_container_romfs_storage(dlc, &extracted_dlc.region, extracted_dlc.nca_offset)?;
+        romfs_layers.push(dlc_romfs);
+    }
+    let final_romfs: Option<Arc<dyn VirtualStorage>> = match romfs_layers.len() {
+        0 => None,
+        1 => romfs_layers.pop(),
+        _ => {
+            let overlaid = viberden_hos::services::OverlayRomFsStorage::new(romfs_layers)
+                .map_err(|err| format!("failed to build RomFS overlay: {err}"))?;
+            Some(Arc::new(overlaid))
+        }
+    };
+    Ok((exefs, final_romfs))
+}
+
+fn run_container_target(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    container_path: &Path,
+    is_xci: bool,
+    keys_path: Option<&Path>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    sd_display: &str,
+) -> Result<RunCommandOutput, String> {
+    let kind = if is_xci { ".xci" } else { ".nsp" };
+    let keys_file = keys_path.ok_or_else(|| {
+        format!(
+            "booting `{kind}` `{}` requires `--keys <prod.keys>`",
+            container_path.display()
+        )
+    })?;
+    let keys = load_keyset_from_path(keys_file)?;
+    let (extracted, base_romfs) =
+        extract_container_program_and_romfs(container_path, is_xci, &keys)?;
+    let (exefs, romfs_storage) = apply_update_and_dlc_overlays(
+        extracted.exefs,
+        base_romfs,
+        args.log.update.as_deref(),
+        args.log.dlc.as_deref(),
+        &keys,
+    )?;
+    run_guest_image(
+        args,
+        resolved,
+        &GuestImage::Exefs {
+            npdm_bytes: &exefs.npdm_bytes,
+            modules: &exefs.modules,
+            romfs_storage,
+        },
+        None,
+        sd_fs,
+        sd_display,
+        DEFAULT_CLI_DRAM_BYTES,
+    )
 }
 
 #[cfg(test)]
@@ -6429,12 +6577,14 @@ fn finish_run_session_artifacts(
             viberden_policy::StatsLevel::Medium,
             false,
             &format!(
-                "submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={}",
+                "submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} ssbo_probed_bytes={} ssbo_alias_rejects={}",
                 summary.gpu_exec_diag.submits_ok,
                 summary.gpu_exec_diag.clears_3d,
                 summary.gpu_exec_diag.draws_3d,
                 summary.gpu_exec_diag.blits_2d,
-                summary.gpu_exec_diag.dma_ops
+                summary.gpu_exec_diag.dma_ops,
+                summary.gpu_exec_diag.ssbo_probed_bytes,
+                summary.gpu_exec_diag.ssbo_alias_rejects
             ),
         )?;
         writer.finish(&health)?;
@@ -6475,6 +6625,7 @@ fn open_run_session_log(
         build_info.is_benchmark_clean(),
         vk_validation,
     )?;
+    writer.write_pl_shared_font(pl_shared_font_label(args.log.shared_font_dir.is_some()))?;
     if args.log.frame_tcp.is_some() {
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Gpu,
@@ -6935,6 +7086,7 @@ fn run_guest_image(
         },
     )?;
     let exit_code = stop_reason_exit_code(report.stop_reason);
+    let pl_font_source = pl_shared_font_label(args.log.shared_font_dir.is_some());
     let mut text = if args.json {
         format_run_report_json(
             resolved,
@@ -6943,6 +7095,7 @@ fn run_guest_image(
             verify_ok,
             Some(&gpu_exec_diag),
             romfs_diag.as_ref(),
+            pl_font_source,
         )
     } else {
         format_run_report_text(
@@ -6956,11 +7109,7 @@ fn run_guest_image(
     };
     if !args.json {
         text.push_str(&format_service_diag_summary_line(&service_diag));
-        let _ = writeln!(
-            text,
-            "pl_shared_font={}",
-            pl_shared_font_label(args.log.shared_font_dir.is_some())
-        );
+        let _ = writeln!(text, "pl_shared_font={pl_font_source}");
     }
     if !args.json
         && args.log.frame_tcp.is_some()
@@ -9226,7 +9375,16 @@ mod tests {
                 nvdrv_gpfifo_entries_rejected: 11,
             },
         };
-        let json = super::format_run_report_json(&resolved, "<memory>", &report, true, None, None);
+        let json = super::format_run_report_json(
+            &resolved,
+            "<memory>",
+            &report,
+            true,
+            None,
+            None,
+            "synthetic",
+        );
+        assert!(json.contains("\"pl_shared_font\":\"synthetic\""));
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
         assert!(json.contains("\"debug_strings\":[\"a\",\"b\",\"c\"]"));
         assert!(json.contains(&format!(
@@ -9243,8 +9401,19 @@ mod tests {
             "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11\n"
         ));
 
-        // Also verify `Some(&CliGpuExecDiagnostics)` + `Some(&CliRomFsDiagnostics)` formatting in
-        // both JSON and text, including escaping, watchdogs, pipeline evictions, and RomFS I/O errors.
+        assert_gpu_and_romfs_diag_formatting(&resolved, &report);
+        assert!(json.contains("\"entries\":[{\"kind\":"));
+        assert!(!json.contains("\"entries\":[,"));
+        assert!(!json.contains("}{\"kind\":"));
+        assert!(json.contains("\"not_compared\":[{\"field\":"));
+        assert!(!json.contains("\"not_compared\":[,"));
+        assert!(!json.contains("}{\"field\":"));
+    }
+
+    fn assert_gpu_and_romfs_diag_formatting(
+        resolved: &ResolvedRunConfig,
+        report: &viberden_hos::runner::RunReport,
+    ) {
         let mut gpu_diag = super::CliGpuExecDiagnostics::new(true);
         gpu_diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
             clears_3d: 2,
@@ -9259,6 +9428,8 @@ mod tests {
         gpu_diag.shader_watchdog_reports = 2;
         gpu_diag.last_shader_watchdog =
             Some(String::from("pass=lower elapsed_ms=250 ir_nodes=9000"));
+        gpu_diag.ssbo_probed_bytes = 512;
+        gpu_diag.ssbo_alias_rejects = 3;
         gpu_diag.record_err(String::from("err_a\"quote\\slash"));
         gpu_diag.record_err(String::from("err_b"));
         gpu_diag.record_err(String::from("err_b"));
@@ -9269,29 +9440,31 @@ mod tests {
             evictions: 9,
         };
         let json_diag = super::format_run_report_json(
-            &resolved,
+            resolved,
             "<memory>",
-            &report,
+            report,
             false,
             Some(&gpu_diag),
             Some(&romfs_diag),
+            "host",
         );
+        assert!(json_diag.contains("\"pl_shared_font\":\"host\""));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"pipelines_evicted\":4,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
         ));
         let text_diag = super::format_run_report_text(
-            &resolved,
+            resolved,
             "<memory>",
-            &report,
+            report,
             false,
             Some(&gpu_diag),
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 pipelines_evicted=4 shader_watchdog_reports=2 failed_shader_dump_errors=0 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 pipelines_evicted=4 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 exec_errors_overflow=0\n"
         ));
         assert!(
             text_diag.contains("last_shader_watchdog: pass=lower elapsed_ms=250 ir_nodes=9000\n")
@@ -9303,12 +9476,6 @@ mod tests {
                 .contains("romfs_diag: romfs_io_errors=3 romfs_open_files=16 romfs_evictions=9\n")
         );
         assert!(text_diag.contains("romfs_last_io_error: read \"foo\\bar\" failed\n"));
-        assert!(json.contains("\"entries\":[{\"kind\":"));
-        assert!(!json.contains("\"entries\":[,"));
-        assert!(!json.contains("}{\"kind\":"));
-        assert!(json.contains("\"not_compared\":[{\"field\":"));
-        assert!(!json.contains("\"not_compared\":[,"));
-        assert!(!json.contains("}{\"field\":"));
     }
 
     #[test]
@@ -9337,6 +9504,8 @@ mod tests {
         zero_gpu.pipelines_evicted = 9;
         zero_gpu.shader_watchdog_reports = 5;
         zero_gpu.last_shader_watchdog = Some(String::from("stale"));
+        zero_gpu.ssbo_probed_bytes = 99;
+        zero_gpu.ssbo_alias_rejects = 7;
         let fresh_sink = viberden_gpu_vk::VkMaxwell3dSink::new(
             viberden_gpu_vk::VkMaxwell3dSinkConfig::default(),
         );
@@ -9344,6 +9513,8 @@ mod tests {
         assert_eq!(zero_gpu.pipelines_evicted, 0);
         assert_eq!(zero_gpu.shader_watchdog_reports, 0);
         assert_eq!(zero_gpu.last_shader_watchdog, None);
+        assert_eq!(zero_gpu.ssbo_probed_bytes, 0);
+        assert_eq!(zero_gpu.ssbo_alias_rejects, 0);
         zero_gpu.last_shader_watchdog = Some(String::from("ignored_when_zero"));
         let zero_romfs = super::CliRomFsDiagnostics {
             io_errors: 0,
@@ -9358,6 +9529,7 @@ mod tests {
             false,
             Some(&zero_gpu),
             Some(&zero_romfs),
+            "synthetic",
         );
         assert!(json_zero.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":0,\"romfs_open_files\":2,\"romfs_evictions\":0}"
@@ -14039,6 +14211,7 @@ mod tests {
             false,
             Some(&dump_err_diag),
             None,
+            "synthetic",
         );
         assert!(json_rep.contains("\"failed_shader_dump_errors\":2"));
         assert!(json_rep.contains("\"last_failed_shader_dump_error\":\"disk_full\""));
@@ -14062,6 +14235,7 @@ mod tests {
             false,
             Some(&zero_dump_diag),
             None,
+            "synthetic",
         );
         assert!(!json_zero.contains("last_failed_shader_dump_error"));
 
@@ -19194,5 +19368,256 @@ mod tests {
             Ok(None),
         );
         assert!(bad_verify.is_err());
+    }
+
+    #[test]
+    fn w24c_xci_boot_update_dlc_overlay_and_telemetry() {
+        use viberden_hos::services::romfs::{RomFsEntry, RomFsView, build_romfs_image};
+
+        let tmp = RunTempDir::new("w24c_xci_overlay");
+        let header_key = [0x11_u8; 32];
+        let keys_path = tmp.0.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "11".repeat(32),
+                "22".repeat(16)
+            ),
+        )
+        .unwrap();
+
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_24C0, 0x20_0000);
+        // `mov x0, #0; svc #0x07` (ExitProcess)
+        let base_code: Vec<u8> = [0xD280_0000_u32, 0xD400_00E1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let upd_code: Vec<u8> = [0xD280_0020_u32, 0xD400_00E1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let base_nso = build_uncompressed_nso(&base_code, &[], &[], 0);
+        let upd_nso = build_uncompressed_nso(&upd_code, &[], &[], 0);
+        let base_romfs = build_romfs_image(&[
+            RomFsEntry {
+                path: String::from("keep.txt"),
+                data: b"BASE_KEEP".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("cfg.bin"),
+                data: b"BASE_V1".to_vec(),
+            },
+        ])
+        .unwrap();
+        let upd_romfs = build_romfs_image(&[
+            RomFsEntry {
+                path: String::from("cfg.bin"),
+                data: b"UPDATE_V2".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("added.txt"),
+                data: b"PATCHED".to_vec(),
+            },
+        ])
+        .unwrap();
+        let dlc_romfs = build_romfs_image(&[RomFsEntry {
+            path: String::from("dlc/item.dat"),
+            data: b"DLC_ITEM".to_vec(),
+        }])
+        .unwrap();
+
+        let xci_path = tmp.0.join("base.xci");
+        fs::write(
+            &xci_path,
+            crate::inspect::tests::build_synthetic_nocrypto_xci(
+                &npdm,
+                &base_nso,
+                Some(&base_romfs),
+                header_key,
+            ),
+        )
+        .unwrap();
+        let upd_path = tmp.0.join("update.nsp");
+        fs::write(
+            &upd_path,
+            crate::inspect::tests::build_synthetic_nocrypto_nsp(
+                &npdm,
+                &upd_nso,
+                Some(&upd_romfs),
+                header_key,
+            ),
+        )
+        .unwrap();
+        let dlc_path = tmp.0.join("dlc.nsp");
+        fs::write(
+            &dlc_path,
+            crate::inspect::tests::build_synthetic_nocrypto_dlc_nsp(&dlc_romfs, header_key),
+        )
+        .unwrap();
+
+        // Direct overlay helper check: ExeFS uses updated `main`, RomFS overrides `cfg.bin`, adds
+        // `added.txt` + `dlc/item.dat`, and preserves `keep.txt`.
+        let keys = super::load_keyset_from_path(&keys_path).unwrap();
+        assert!(super::is_xci_container_file(&xci_path));
+        assert!(!super::is_xci_container_file(&upd_path));
+        let (base_prog, base_store) =
+            super::extract_container_program_and_romfs(&xci_path, true, &keys).unwrap();
+        let (merged_exefs, merged_romfs) = super::apply_update_and_dlc_overlays(
+            base_prog.exefs,
+            base_store,
+            Some(&upd_path),
+            Some(&dlc_path),
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(merged_exefs.modules[0].bytes, upd_nso);
+        let romfs = merged_romfs.unwrap();
+        let mut raw_romfs = vec![0u8; usize::try_from(romfs.size()).unwrap()];
+        romfs.read_at(0, &mut raw_romfs).unwrap();
+        let view = RomFsView::parse(&raw_romfs).unwrap();
+        assert_eq!(view.read_file("keep.txt").unwrap(), Some(&b"BASE_KEEP"[..]));
+        assert_eq!(view.read_file("cfg.bin").unwrap(), Some(&b"UPDATE_V2"[..]));
+        assert_eq!(view.read_file("added.txt").unwrap(), Some(&b"PATCHED"[..]));
+        assert_eq!(
+            view.read_file("dlc/item.dat").unwrap(),
+            Some(&b"DLC_ITEM"[..])
+        );
+
+        // E2E boot via `run_nro` with `.xci` + `--update` + `--dlc` + `--json` + `--log-file` + `--stats`.
+        let log_path = tmp.0.join("session.log");
+        let out = run_nro(
+            &RunArgs {
+                target: RunTarget::Xci {
+                    xci_path: xci_path.clone(),
+                    keys_path: Some(keys_path.clone()),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(500).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: true,
+                log: RunLogArgs {
+                    stats: Some(String::from("medium")),
+                    log_file: Some(log_path.clone()),
+                    update: Some(upd_path),
+                    dlc: Some(dlc_path),
+                    ..RunLogArgs::default()
+                },
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS);
+        assert!(out.text.contains("\"pl_shared_font\":\"synthetic\""));
+        assert!(out.text.contains("\"ssbo_probed_bytes\":0"));
+        assert!(out.text.contains("\"ssbo_alias_rejects\":0"));
+
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("[Log] pl_shared_font=synthetic"));
+        assert!(log_text.contains("ssbo_probed_bytes=0 ssbo_alias_rejects=0"));
+    }
+
+    #[test]
+    fn w24c_xci_and_overlay_fail_closed_rejections() {
+        let tmp = RunTempDir::new("w24c_xci_err");
+        let header_key = [0x11_u8; 32];
+        let keys_path = tmp.0.join("dummy.keys");
+        fs::write(
+            &keys_path,
+            format!(
+                "header_key = {}\nkey_area_key_application_00 = {}\n",
+                "11".repeat(32),
+                "22".repeat(16)
+            ),
+        )
+        .unwrap();
+        let npdm = build_synthetic_npdm_64bit(0x0100_0000_0000_24C0, 0x20_0000);
+        let code: Vec<u8> = [0xD280_0000_u32, 0xD400_00E1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let nso = build_uncompressed_nso(&code, &[], &[], 0);
+        let xci_path = tmp.0.join("base.xci");
+        fs::write(
+            &xci_path,
+            crate::inspect::tests::build_synthetic_nocrypto_xci(&npdm, &nso, None, header_key),
+        )
+        .unwrap();
+
+        // Missing --keys, corrupt/truncated XCI, missing update, and missing DLC all fail closed.
+        let run_case = |path: PathBuf, keys: Option<PathBuf>, log: RunLogArgs| {
+            run_nro(
+                &RunArgs {
+                    target: RunTarget::Xci {
+                        xci_path: path,
+                        keys_path: keys,
+                    },
+                    cpu: Some(CpuBackend::Interp),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: false,
+                    log,
+                },
+                Ok(None),
+            )
+        };
+        assert!(run_case(xci_path.clone(), None, RunLogArgs::default()).is_err());
+        let bad_xci = tmp.0.join("bad.xci");
+        fs::write(&bad_xci, b"TRUNCATED_XCI").unwrap();
+        assert!(run_case(bad_xci, Some(keys_path.clone()), RunLogArgs::default()).is_err());
+        assert!(
+            run_case(
+                xci_path.clone(),
+                Some(keys_path.clone()),
+                RunLogArgs {
+                    update: Some(tmp.0.join("missing_upd.nsp")),
+                    ..RunLogArgs::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            run_case(
+                xci_path,
+                Some(keys_path.clone()),
+                RunLogArgs {
+                    dlc: Some(tmp.0.join("missing_dlc.nsp")),
+                    ..RunLogArgs::default()
+                },
+            )
+            .is_err()
+        );
+
+        // `is_xci_container_file` matches either `HEAD` magic OR `.xci` extension (`||` vs `&&`).
+        assert!(super::is_xci_container_file(&tmp.0.join("nonexistent.xci")));
+        let magic_only_path = tmp.0.join("cart.bin");
+        let mut head_bytes = vec![0u8; 0x200];
+        head_bytes[0x100..0x104].copy_from_slice(b"HEAD");
+        fs::write(&magic_only_path, &head_bytes).unwrap();
+        assert!(super::is_xci_container_file(&magic_only_path));
+
+        // `apply_update_and_dlc_overlays` preserves 0-layer (`None`) and 1-layer passthrough
+        // without invoking `OverlayRomFsStorage::new`.
+        let keys = super::load_keyset_from_path(&keys_path).unwrap();
+        let empty_exefs = viberden_hos::container::ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: Vec::new(),
+        };
+        let (_, none_romfs) =
+            super::apply_update_and_dlc_overlays(empty_exefs.clone(), None, None, None, &keys)
+                .unwrap();
+        assert!(none_romfs.is_none());
+        let raw_single: std::sync::Arc<dyn viberden_hos::services::VirtualStorage> =
+            std::sync::Arc::new(viberden_hos::services::romfs::MemoryStorage::new(
+                b"RAW".to_vec(),
+            ));
+        let (_, single_romfs) =
+            super::apply_update_and_dlc_overlays(empty_exefs, Some(raw_single), None, None, &keys)
+                .unwrap();
+        assert_eq!(single_romfs.unwrap().size(), 3);
     }
 }

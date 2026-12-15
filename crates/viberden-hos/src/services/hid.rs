@@ -93,7 +93,15 @@ pub const HID_NPAD_PLAYER1_ENTRY_IDX: usize = 0;
 /// Entry index for Handheld (`NpadIdType::Handheld = 0x20` -> slot `8`).
 pub const HID_NPAD_HANDHELD_ENTRY_IDX: usize = 8;
 /// `NpadAttribute` bits: `IsConnected (1 << 0) | IsWired (1 << 1)`.
-pub const HID_NPAD_ATTR_CONNECTED_WIRED: u32 = 0x3;
+pub const HID_NPAD_ATTR_CONNECTED_WIRED: u32 = 0x03;
+/// `NpadAttribute` bits for `Handheld`: all 6 bits (`IsConnected | IsWired | Left/Right Connected & Wired`).
+pub const HID_NPAD_ATTR_HANDHELD: u32 = 0x3F;
+/// `NpadAttribute` bits for `JoyDual`: `IsConnected | IsLeftConnected | IsRightConnected`.
+pub const HID_NPAD_ATTR_JOY_DUAL: u32 = 0x15;
+/// `NpadAttribute` bits for `JoyLeft`: `IsConnected | IsLeftConnected`.
+pub const HID_NPAD_ATTR_JOY_LEFT: u32 = 0x05;
+/// `NpadAttribute` bits for `JoyRight`: `IsConnected | IsRightConnected`.
+pub const HID_NPAD_ATTR_JOY_RIGHT: u32 = 0x11;
 /// `NpadBatteryLevel::Full` (`4`).
 pub const HID_NPAD_BATTERY_FULL: u32 = 4;
 /// Maximum absolute analog stick axis magnitude (`32767`).
@@ -163,10 +171,18 @@ pub mod npad_button {
     pub const STICK_R_RIGHT: u64 = 0x0040_0000;
     /// Right stick virtual Down (`1 << 23`).
     pub const STICK_R_DOWN: u64 = 0x0080_0000;
-    /// Joy-Con SL side shoulder button (`1 << 24`).
-    pub const SL: u64 = 0x0100_0000;
-    /// Joy-Con SR side shoulder button (`1 << 25`).
-    pub const SR: u64 = 0x0200_0000;
+    /// Left Joy-Con SL side shoulder button (`1 << 24`).
+    pub const LEFT_SL: u64 = 0x0100_0000;
+    /// Left Joy-Con SR side shoulder button (`1 << 25`).
+    pub const LEFT_SR: u64 = 0x0200_0000;
+    /// Right Joy-Con SL side shoulder button (`1 << 26`).
+    pub const RIGHT_SL: u64 = 0x0400_0000;
+    /// Right Joy-Con SR side shoulder button (`1 << 27`).
+    pub const RIGHT_SR: u64 = 0x0800_0000;
+    /// Alias for [`LEFT_SL`] (`1 << 24`).
+    pub const SL: u64 = LEFT_SL;
+    /// Alias for [`LEFT_SR`] (`1 << 25`).
+    pub const SR: u64 = LEFT_SR;
 }
 
 /// Controller input sample written into Horizon OS `NPadGenericState` LIFO rings.
@@ -257,7 +273,7 @@ pub enum HidNpadStyle {
     JoyLeft,
     /// Single Right Joy-Con (`NpadStyleSet::JoyRight = 0x10`, ring 4).
     JoyRight,
-    /// `GameCube` controller (`NpadStyleSet::Gc = 0x20`, ring 5).
+    /// `GameCube` controller (`NpadStyleSet::Gc = 0x20`, `fullkey_lifo` ring 0).
     Gc,
 }
 
@@ -275,16 +291,30 @@ impl HidNpadStyle {
         }
     }
 
-    /// Returns the generic `Lifo<NPadGenericState, 17>` ring index (`0..=5`) for this style.
+    /// Returns the generic `Lifo<NPadGenericState, 17>` ring index (`0..=4`) for this style.
+    ///
+    /// In Horizon OS, `GameCube` (`NpadStyleSet::Gc`) shares `fullkey_lifo` (index `0`); index `5`
+    /// is reserved for `palma_lifo` (Poké Ball Plus).
     #[must_use]
     pub const fn lifo_index(self) -> usize {
         match self {
-            Self::Fullkey => 0,
+            Self::Fullkey | Self::Gc => 0,
             Self::Handheld => 1,
             Self::JoyDual => 2,
             Self::JoyLeft => 3,
             Self::JoyRight => 4,
-            Self::Gc => 5,
+        }
+    }
+
+    /// Returns the authentic Horizon OS `nn::hid::NpadAttribute` bitmask for this active style.
+    #[must_use]
+    pub const fn connection_attr(self) -> u32 {
+        match self {
+            Self::Fullkey | Self::Gc => HID_NPAD_ATTR_CONNECTED_WIRED,
+            Self::Handheld => HID_NPAD_ATTR_HANDHELD,
+            Self::JoyDual => HID_NPAD_ATTR_JOY_DUAL,
+            Self::JoyLeft => HID_NPAD_ATTR_JOY_LEFT,
+            Self::JoyRight => HID_NPAD_ATTR_JOY_RIGHT,
         }
     }
 
@@ -753,6 +783,51 @@ fn init_touch_screen_shared_memory(buf: &mut [u8]) {
     }
 }
 
+fn push_npad_sixaxis_connected(buf: &mut [u8], entry_idx: usize, connected: bool) {
+    let Some(entry_base) =
+        HID_NPAD_SHM_OFFSET.checked_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE))
+    else {
+        return;
+    };
+    let attr = u32::from(connected);
+    for ring_idx in 0..HID_NPAD_SIXAXIS_LIFO_COUNT {
+        let lifo_base = entry_base
+            .saturating_add(HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET)
+            .saturating_add(ring_idx.saturating_mul(HID_NPAD_SIXAXIS_LIFO_SIZE));
+        let prev_tail = read_i64_le(buf, lifo_base.saturating_add(0x10)).unwrap_or(0);
+        let prev_count = read_i64_le(buf, lifo_base.saturating_add(0x18)).unwrap_or(0);
+        let prev_slot_idx =
+            usize::try_from(prev_tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap_or(0);
+        let prev_slot_base = lifo_base
+            .saturating_add(0x20)
+            .saturating_add(prev_slot_idx.saturating_mul(HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE));
+        let prev_seq = read_i64_le(buf, prev_slot_base.saturating_add(0x10)).unwrap_or(0);
+        let next_seq = prev_seq.saturating_add(1);
+        let next_tail = prev_tail
+            .saturating_add(1)
+            .rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT);
+        let next_count = prev_count
+            .saturating_add(1)
+            .min(HID_LIFO_TOTAL_BUFFER_COUNT);
+        let next_slot_idx = usize::try_from(next_tail).unwrap_or(0);
+        let slot_base = lifo_base
+            .saturating_add(0x20)
+            .saturating_add(next_slot_idx.saturating_mul(HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE));
+        write_i64_le(buf, slot_base, next_seq.wrapping_shl(1));
+        write_i64_le(buf, slot_base.saturating_add(0x08), 0);
+        write_i64_le(buf, slot_base.saturating_add(0x10), next_seq);
+        write_f32_le(buf, slot_base.saturating_add(0x18), 0.0);
+        write_f32_le(buf, slot_base.saturating_add(0x1C), 0.0);
+        write_f32_le(buf, slot_base.saturating_add(0x20), -1.0);
+        write_f32_le(buf, slot_base.saturating_add(0x3C), 1.0);
+        write_f32_le(buf, slot_base.saturating_add(0x4C), 1.0);
+        write_f32_le(buf, slot_base.saturating_add(0x5C), 1.0);
+        write_u32_le(buf, slot_base.saturating_add(0x60), attr);
+        write_i64_le(buf, lifo_base.saturating_add(0x10), next_tail);
+        write_i64_le(buf, lifo_base.saturating_add(0x18), next_count);
+    }
+}
+
 fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConfig) {
     init_touch_screen_shared_memory(buf);
     init_keyboard_shared_memory(buf);
@@ -763,14 +838,13 @@ fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConf
             continue;
         };
         let active_style = cfg.effective_slot(entry_idx);
-        let connected_attr = if active_style.is_some() {
-            HID_NPAD_ATTR_CONNECTED_WIRED
-        } else {
-            0
-        };
         write_npad_entry_header(buf, entry_idx, active_style, cfg.joy_hold_horizontal);
 
         for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
+            let slot_attr = match active_style {
+                Some(style) if style.lifo_index() == lifo_idx => style.connection_attr(),
+                _ => 0,
+            };
             let lifo_base = entry_base
                 .saturating_add(HID_NPAD_FIRST_LIFO_OFFSET)
                 .saturating_add(lifo_idx.saturating_mul(HID_NPAD_GENERIC_LIFO_SIZE));
@@ -790,7 +864,7 @@ fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConf
                     .saturating_add(slot.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
                 write_i64_le(buf, slot_base, seq.wrapping_shl(1));
                 write_i64_le(buf, slot_base.saturating_add(0x08), seq);
-                write_u32_le(buf, slot_base.saturating_add(0x28), connected_attr);
+                write_u32_le(buf, slot_base.saturating_add(0x28), slot_attr);
             }
         }
         init_npad_sixaxis_lifos(
@@ -823,6 +897,12 @@ pub fn apply_hid_npad_publication(
     for entry_idx in 0..=HID_NPAD_HANDHELD_ENTRY_IDX {
         let prev_style = prev_cfg.effective_slot(entry_idx);
         let next_style = next_cfg.effective_slot(entry_idx);
+        let prev_sixaxis = prev_style.is_some_and(|s| s != HidNpadStyle::Gc);
+        let next_sixaxis = next_style.is_some_and(|s| s != HidNpadStyle::Gc);
+        if prev_sixaxis != next_sixaxis {
+            push_npad_sixaxis_connected(buf, entry_idx, next_sixaxis);
+            mutated = true;
+        }
         match (prev_style, next_style) {
             (Some(_), None) => {
                 write_npad_entry_header(buf, entry_idx, None, next_cfg.joy_hold_horizontal);
@@ -905,8 +985,27 @@ fn push_style_sample_to_entry(
     neutralize_other_rings: bool,
 ) {
     let primary_lifo = style.lifo_index();
-    let (horiz_l, vert_l, rx, ry) = sample.clamped_sticks();
-    let (lx, ly) = rotate_stick_for_single_joycon(style, horizontal, horiz_l, vert_l);
+    let conn_attr = style.connection_attr();
+    let (horiz_l, vert_l, horiz_r, vert_r) = sample.clamped_sticks();
+    let (lx, ly, rx, ry) = match style {
+        HidNpadStyle::JoyLeft => {
+            let (rot_x, rot_y) = rotate_stick_for_single_joycon(style, horizontal, horiz_l, vert_l);
+            (rot_x, rot_y, 0, 0)
+        }
+        HidNpadStyle::JoyRight => {
+            let (src_x, src_y) = if horiz_r != 0 || vert_r != 0 {
+                (horiz_r, vert_r)
+            } else {
+                (horiz_l, vert_l)
+            };
+            let (rot_x, rot_y) = rotate_stick_for_single_joycon(style, horizontal, src_x, src_y);
+            (0, 0, rot_x, rot_y)
+        }
+        HidNpadStyle::Fullkey
+        | HidNpadStyle::Handheld
+        | HidNpadStyle::JoyDual
+        | HidNpadStyle::Gc => (horiz_l, vert_l, horiz_r, vert_r),
+    };
     let eff_sample = HidInputSample {
         buttons: sample.buttons,
         left_x: lx,
@@ -919,28 +1018,10 @@ fn push_style_sample_to_entry(
         for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
             if lifo_idx == primary_lifo {
                 push_npad_entry_lifo_with_attr(
-                    buf,
-                    entry_idx,
-                    lifo_idx,
-                    buttons,
-                    lx,
-                    ly,
-                    rx,
-                    ry,
-                    HID_NPAD_ATTR_CONNECTED_WIRED,
+                    buf, entry_idx, lifo_idx, buttons, lx, ly, rx, ry, conn_attr,
                 );
             } else {
-                push_npad_entry_lifo_with_attr(
-                    buf,
-                    entry_idx,
-                    lifo_idx,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HID_NPAD_ATTR_CONNECTED_WIRED,
-                );
+                push_npad_entry_lifo_with_attr(buf, entry_idx, lifo_idx, 0, 0, 0, 0, 0, 0);
             }
         }
     } else {
@@ -953,7 +1034,7 @@ fn push_style_sample_to_entry(
             ly,
             rx,
             ry,
-            HID_NPAD_ATTR_CONNECTED_WIRED,
+            conn_attr,
         );
     }
 }
@@ -992,39 +1073,26 @@ pub fn push_hid_npad_sample(
     }
     let buttons = sample.effective_buttons();
     let (lx, ly, rx, ry) = sample.clamped_sticks();
-    let primary_lifo = usize::from(entry_idx == HID_NPAD_HANDHELD_ENTRY_IDX);
-    push_npad_entry_lifo(buf, entry_idx, primary_lifo, buttons, lx, ly, rx, ry);
+    let (primary_lifo, attr) = if entry_idx == HID_NPAD_HANDHELD_ENTRY_IDX {
+        (1, HID_NPAD_ATTR_HANDHELD)
+    } else {
+        (0, HID_NPAD_ATTR_CONNECTED_WIRED)
+    };
+    push_npad_entry_lifo_with_attr(buf, entry_idx, primary_lifo, buttons, lx, ly, rx, ry, attr);
     if mirror_handheld && entry_idx != HID_NPAD_HANDHELD_ENTRY_IDX {
-        push_npad_entry_lifo(buf, HID_NPAD_HANDHELD_ENTRY_IDX, 1, buttons, lx, ly, rx, ry);
+        push_npad_entry_lifo_with_attr(
+            buf,
+            HID_NPAD_HANDHELD_ENTRY_IDX,
+            1,
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            HID_NPAD_ATTR_HANDHELD,
+        );
     }
     true
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper writing NPadGenericState fields directly into HID shared memory"
-)]
-fn push_npad_entry_lifo(
-    buf: &mut [u8],
-    entry_idx: usize,
-    lifo_idx: usize,
-    buttons: u64,
-    lx: i32,
-    ly: i32,
-    rx: i32,
-    ry: i32,
-) {
-    push_npad_entry_lifo_with_attr(
-        buf,
-        entry_idx,
-        lifo_idx,
-        buttons,
-        lx,
-        ly,
-        rx,
-        ry,
-        HID_NPAD_ATTR_CONNECTED_WIRED,
-    );
 }
 
 #[expect(
@@ -1435,6 +1503,11 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "SendVibrationValues",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 310,
+        name: "ResetSevenSixAxisSensorTimestamp",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `hid::IAppletResource`.
@@ -1458,8 +1531,18 @@ pub const HID_MAX_SUPPORTED_NPAD_ID_TYPES: usize = 10;
 /// Default Horizon OS supported `NpadIdType` list (`Player1..Player8`, `Other`, `Handheld`).
 pub const HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES: [u32; HID_MAX_SUPPORTED_NPAD_ID_TYPES] =
     [0, 1, 2, 3, 4, 5, 6, 7, 0x10, 0x20];
+/// Horizon OS HID `ResultNpadDeviceIndexOutOfRange` (`module = 202, desc = 107`).
+pub const HID_NPAD_DEVICE_INDEX_OUT_OF_RANGE: ResultCode = match ResultCode::from_parts(202, 107) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
 /// Horizon OS HID `ResultVibrationArraySizeMismatch` (`module = 202, desc = 123`).
 pub const HID_VIBRATION_ARRAY_SIZE_MISMATCH: ResultCode = match ResultCode::from_parts(202, 123) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+/// Horizon OS HID `ResultInvalidSixAxisFusionRange` (`module = 202, desc = 423`).
+pub const HID_INVALID_SIXAXIS_FUSION_RANGE: ResultCode = match ResultCode::from_parts(202, 423) {
     Some(rc) => rc,
     None => ResultCode::KERNEL_INVALID_ARGUMENT,
 };
@@ -1859,7 +1942,6 @@ impl HidServer {
                 self.shared.bump_generation();
                 Some(IpcResponse::ok())
             }
-            122..=124 => Some(IpcResponse::ok()),
             104 => {
                 guard.active_devices_mask &= !0x08;
                 guard.npad_deactivated = true;
@@ -1976,11 +2058,22 @@ impl HidServer {
         req: &IpcRequest<'_>,
     ) -> IpcResponse {
         let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
-            return IpcResponse::ok();
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         if !is_valid_npad_id_type(npad_id) {
             return IpcResponse::err(HID_INVALID_NPAD_ID);
         }
+        let joy_device_type = if req.cmd_id == 123 {
+            let Some(dev_type) = read_u64_le(req.raw_in, 16) else {
+                return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            };
+            if dev_type > 1 {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+            }
+            dev_type
+        } else {
+            0
+        };
         let Ok(player_idx) = usize::try_from(npad_id) else {
             return IpcResponse::ok();
         };
@@ -1996,11 +2089,13 @@ impl HidServer {
             } else {
                 let target_style = match req.cmd_id {
                     122 => HidNpadStyle::JoyLeft,
-                    123 => match read_u64_le(req.raw_in, 16).unwrap_or(0) {
-                        0 => HidNpadStyle::JoyLeft,
-                        1 => HidNpadStyle::JoyRight,
-                        _ => return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE),
-                    },
+                    123 => {
+                        if joy_device_type == 0 {
+                            HidNpadStyle::JoyLeft
+                        } else {
+                            HidNpadStyle::JoyRight
+                        }
+                    }
                     124 => {
                         if (guard.supported_npad_style_set & HidNpadStyle::JoyDual.style_bit()) != 0
                         {
@@ -2137,6 +2232,17 @@ impl HidServer {
         }
     }
 
+    fn validate_sixaxis_handle(handle: u32) -> Result<(), ResultCode> {
+        let [_npad_type, npad_id, device_index, _pad] = handle.to_le_bytes();
+        if !is_valid_npad_id_type(u32::from(npad_id)) {
+            return Err(HID_INVALID_NPAD_ID);
+        }
+        if device_index >= 3 {
+            return Err(HID_NPAD_DEVICE_INDEX_OUT_OF_RANGE);
+        }
+        Ok(())
+    }
+
     fn get_or_insert_sixaxis_mut(
         &mut self,
         handle: u32,
@@ -2155,6 +2261,9 @@ impl HidServer {
                 let Some(handle) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
                         state.started = req.cmd_id == 66;
@@ -2167,6 +2276,9 @@ impl HidServer {
                 let Some(handle) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 let enabled = self
                     .sixaxis_sensors
                     .get(&handle)
@@ -2178,6 +2290,9 @@ impl HidServer {
                 else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
                         state.fusion_enabled = (flag & 1) != 0;
@@ -2194,13 +2309,15 @@ impl HidServer {
                 ) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 let param1 = f32::from_bits(p1_bits);
                 let param2 = f32::from_bits(p2_bits);
-                if !param1.is_finite()
-                    || !param2.is_finite()
-                    || !(0.0..=1.0).contains(&param1)
-                    || param2 < 0.0
-                {
+                if !param1.is_finite() || !(0.0..=1.0).contains(&param1) {
+                    return IpcResponse::err(HID_INVALID_SIXAXIS_FUSION_RANGE);
+                }
+                if !param2.is_finite() || param2 < 0.0 {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
                 }
                 match self.get_or_insert_sixaxis_mut(handle) {
@@ -2216,6 +2333,9 @@ impl HidServer {
                 let Some(handle) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 let state = self
                     .sixaxis_sensors
                     .get(&handle)
@@ -2230,8 +2350,12 @@ impl HidServer {
                 let Some(handle) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
+                        state.fusion_enabled = true;
                         state.fusion_param1 = HID_SIXAXIS_DEFAULT_FUSION_PARAM1;
                         state.fusion_param2 = HID_SIXAXIS_DEFAULT_FUSION_PARAM2;
                         IpcResponse::ok()
@@ -3700,7 +3824,7 @@ mod tests {
                 caller,
                 hid_sess,
                 &mut mem,
-                &build_cmif_req(true, &[], &[], &[], &[], &[], cmd_id, &[0u8; 16]),
+                &build_cmif_req(true, &[], &[], &[], &[], &[], cmd_id, &[0u8; 24]),
             );
             assert_eq!(resp.result, ResultCode::SUCCESS);
         }
@@ -4381,14 +4505,7 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (
-                2,
-                0x0C,
-                4,
-                npad_button::A,
-                HID_NPAD_ATTR_CONNECTED_WIRED,
-                true
-            )
+            (2, 0x0C, 4, npad_button::A, HID_NPAD_ATTR_HANDHELD, true)
         );
 
         // encode_hid_shared_memory_for_config respects disabled entries from initial boot.
@@ -4523,7 +4640,7 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (2, 0x0C, 4, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
+            (2, 0x0C, 4, 0, HID_NPAD_ATTR_HANDHELD, true)
         );
     }
 
@@ -4538,19 +4655,16 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&buf, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (2, 0x0C, 4, 0, HID_NPAD_ATTR_CONNECTED_WIRED, true)
+            (2, 0x0C, 4, 0, HID_NPAD_ATTR_HANDHELD, true)
         );
 
-        // 2. HidSharedState::generation starts at 0 and 122..=124 do not activate Npad (#220 D-W21D1-1).
+        // 2. HidSharedState::generation starts at 0 and 122..=124 are no longer in handle_activation_cmd.
         let mut srv = HidServer::new();
         let shared = srv.shared_state();
         assert_eq!(shared.generation(), 0);
         assert!(!srv.is_npad_active());
         for cmd in 122..=124_u32 {
-            assert_eq!(
-                srv.handle_activation_cmd(cmd).unwrap().result,
-                ResultCode::SUCCESS
-            );
+            assert!(srv.handle_activation_cmd(cmd).is_none());
             assert!(!srv.is_npad_active());
             assert_eq!(shared.generation(), 0);
         }
@@ -4655,14 +4769,7 @@ mod tests {
         );
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (
-                2,
-                0x0C,
-                4,
-                npad_button::A,
-                HID_NPAD_ATTR_CONNECTED_WIRED,
-                true
-            )
+            (2, 0x0C, 4, npad_button::A, HID_NPAD_ATTR_HANDHELD, true)
         );
 
         // 3. 103 reconnects previously 107-disconnected Player 1.
@@ -4777,14 +4884,7 @@ mod tests {
         ));
         assert_eq!(
             read_entry_header_and_lifos(&shm, HID_NPAD_HANDHELD_ENTRY_IDX, 1),
-            (
-                2,
-                0x0C,
-                4,
-                npad_button::A,
-                HID_NPAD_ATTR_CONNECTED_WIRED,
-                true
-            )
+            (2, 0x0C, 4, npad_button::A, HID_NPAD_ATTR_HANDHELD, true)
         );
     }
 
@@ -4840,7 +4940,7 @@ mod tests {
         );
         let gen_after_104 = shared.generation();
         for cmd in 122..=124_u32 {
-            let f_mode = build_cmif_req(true, &[], &[], &[], &[], &[], cmd, &[0_u8; 16]);
+            let f_mode = build_cmif_req(true, &[], &[], &[], &[], &[], cmd, &[0_u8; 24]);
             assert_eq!(
                 send_cmif(
                     &mut router,
@@ -5325,16 +5425,27 @@ mod tests {
                 .result,
             ResultCode::SUCCESS
         );
-        for extra in 1..MAX_SIXAXIS_SENSOR_HANDLES {
-            let eh = u32::try_from(extra.saturating_add(100))
-                .unwrap()
-                .to_le_bytes();
-            assert_eq!(
-                raw_srv
-                    .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &eh))
-                    .result,
-                ResultCode::SUCCESS
-            );
+        // Valid handles for 64-entry cap: vary (npad_type, npad_id, device_index) within valid bounds
+        let mut extra_count = 1_usize;
+        'fill: for style_idx in 3_u8..=34 {
+            for npad_id in 0_u8..=7 {
+                for dev_idx in 0_u8..=2 {
+                    let eh = u32::from_le_bytes([style_idx, npad_id, dev_idx, 0]);
+                    if eh == handle {
+                        continue;
+                    }
+                    assert_eq!(
+                        raw_srv
+                            .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &eh.to_le_bytes()))
+                            .result,
+                        ResultCode::SUCCESS
+                    );
+                    extra_count = extra_count.saturating_add(1);
+                    if extra_count >= MAX_SIXAXIS_SENSOR_HANDLES {
+                        break 'fill;
+                    }
+                }
+            }
         }
         assert_eq!(
             raw_srv
@@ -5342,11 +5453,45 @@ mod tests {
                 .result,
             ResultCode::SUCCESS
         );
+        let overflow_h = u32::from_le_bytes([33, 0x20, 2, 0]).to_le_bytes();
         assert_eq!(
             raw_srv
-                .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &9999_u32.to_le_bytes()))
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &overflow_h))
                 .result,
             ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        // Invalid SixAxisSensorHandle checks: bad npad_id -> HID_INVALID_NPAD_ID; dev_idx >= 3 -> OutOfRange
+        let bad_npad_h = u32::from_le_bytes([3, 99, 0, 0]).to_le_bytes();
+        let bad_dev_h = u32::from_le_bytes([3, 0, 3, 0]).to_le_bytes();
+        for cmd in [66_u32, 67, 68, 71, 72] {
+            assert_eq!(
+                raw_srv
+                    .handle_sixaxis_cmd(&make_sixaxis_raw_req(cmd, &bad_npad_h))
+                    .result,
+                HID_INVALID_NPAD_ID
+            );
+            assert_eq!(
+                raw_srv
+                    .handle_sixaxis_cmd(&make_sixaxis_raw_req(cmd, &bad_dev_h))
+                    .result,
+                HID_NPAD_DEVICE_INDEX_OUT_OF_RANGE
+            );
+        }
+        let mut raw_69_bad = [0u8; 8];
+        raw_69_bad[4..8].copy_from_slice(&bad_npad_h);
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(69, &raw_69_bad))
+                .result,
+            HID_INVALID_NPAD_ID
+        );
+        let mut raw_70_bad = [0u8; 12];
+        raw_70_bad[0..4].copy_from_slice(&bad_dev_h);
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(70, &raw_70_bad))
+                .result,
+            HID_NPAD_DEVICE_INDEX_OUT_OF_RANGE
         );
         for (cmd, bad_len) in [
             (66_u32, 3_usize),
@@ -5428,10 +5573,11 @@ mod tests {
             1.25
         );
 
-        // Boundary (0.0, 0.0) succeeds; out-of-range / negative / NaN fusion params fail closed
+        // Boundary (0.0, 0.0) succeeds; out-of-range param1 -> HID_INVALID_SIXAXIS_FUSION_RANGE;
+        // negative / NaN param2 -> KERNEL_INVALID_ARGUMENT
         for (p1, p2, expected_rc) in [
             (0.0_f32, 0.0_f32, ResultCode::SUCCESS),
-            (1.5_f32, 0.4_f32, ResultCode::KERNEL_INVALID_ARGUMENT),
+            (1.5_f32, 0.4_f32, HID_INVALID_SIXAXIS_FUSION_RANGE),
             (0.5_f32, -0.1_f32, ResultCode::KERNEL_INVALID_ARGUMENT),
             (0.5_f32, f32::NAN, ResultCode::KERNEL_INVALID_ARGUMENT),
         ] {
@@ -5459,6 +5605,9 @@ mod tests {
             send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f72).result,
             ResultCode::SUCCESS
         );
+        // cmd 72 also restores fusion_enabled = true
+        let r68_after_72 = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f68);
+        assert_eq!(r68_after_72.raw_out.first().copied(), Some(1));
         let r71_rst = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f71);
         assert_eq!(
             f32::from_le_bytes(r71_rst.raw_out[0..4].try_into().unwrap()),
@@ -5526,7 +5675,7 @@ mod tests {
             Some(a_sample),
             true
         ));
-        // Ring 4 (JoyRight) receives A; Ring 0 (Fullkey) is neutralized (no leak!)
+        // Ring 4 (JoyRight) receives A with HID_NPAD_ATTR_JOY_RIGHT (0x11); Ring 0 (Fullkey) neutralized (attr=0)
         assert_eq!(
             read_entry_header_and_lifos(&shm, 0, 4),
             (
@@ -5534,11 +5683,12 @@ mod tests {
                 0x20,
                 11,
                 npad_button::A,
-                HID_NPAD_ATTR_CONNECTED_WIRED,
+                HID_NPAD_ATTR_JOY_RIGHT,
                 true
             )
         );
         assert_eq!(read_entry_header_and_lifos(&shm, 0, 0).3, 0);
+        assert_eq!(read_entry_header_and_lifos(&shm, 0, 0).4, 0);
 
         // Switch Player 1 back to Dual (cmd 124 -> JoyDual since 0x04 is in style_set)
         let f124 = build_cmif_req(true, &[], &[], &[], &[], &[], 124, &[0u8; 16]);
@@ -5726,6 +5876,212 @@ mod tests {
         assert_eq!(
             shared.publication_config().players[0].style,
             HidNpadStyle::Fullkey
+        );
+    }
+
+    #[test]
+    fn w28a1_review_fixes_gc_ring0_joyright_rstick_sixaxis_transitions_and_122_124_truncation() {
+        // [B1] Gc publishes on fullkey_lifo (ring 0) with style_tag 0x20, leaving palma_lifo (ring 5) untouched
+        let mut cfg_gc = HidNpadPublicationConfig::default();
+        cfg_gc.players[0] = HidNpadSlotConfig {
+            enabled: true,
+            style: HidNpadStyle::Gc,
+        };
+        let mut shm = encode_hid_shared_memory_for_config(cfg_gc);
+        let gc_sample = HidInputSample {
+            buttons: npad_button::A,
+            left_x: 12_000,
+            left_y: -8_000,
+            right_x: 0,
+            right_y: 0,
+        };
+        assert!(push_hid_npad_sample_for_style(
+            &mut shm,
+            0,
+            HidNpadStyle::Gc,
+            gc_sample,
+            false
+        ));
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, 0, 0),
+            (
+                0x20,
+                0x01,
+                13,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+        assert_eq!(read_entry_header_and_lifos(&shm, 0, 5).3, 0);
+        assert_eq!(read_entry_header_and_lifos(&shm, 0, 5).4, 0);
+
+        // [B2] JoyRight writes rotated stick to r_stick (+0x20/+0x24) with STICK_R_* and zeros l_stick;
+        // JoyLeft zeros r_stick; RIGHT_SL/RIGHT_SR bits and per-style NpadAttribute match Horizon OS
+        assert_eq!(npad_button::LEFT_SL, 1 << 24);
+        assert_eq!(npad_button::LEFT_SR, 1 << 25);
+        assert_eq!(npad_button::RIGHT_SL, 1 << 26);
+        assert_eq!(npad_button::RIGHT_SR, 1 << 27);
+        assert_eq!(HidNpadStyle::Fullkey.connection_attr(), 0x03);
+        assert_eq!(HidNpadStyle::Gc.connection_attr(), 0x03);
+        assert_eq!(HidNpadStyle::JoyDual.connection_attr(), 0x15);
+        assert_eq!(HidNpadStyle::JoyLeft.connection_attr(), 0x05);
+        assert_eq!(HidNpadStyle::JoyRight.connection_attr(), 0x11);
+        assert_eq!(HidNpadStyle::Handheld.connection_attr(), 0x3F);
+
+        let mut cfg_jr = HidNpadPublicationConfig::default();
+        cfg_jr.players[0] = HidNpadSlotConfig {
+            enabled: true,
+            style: HidNpadStyle::JoyRight,
+        };
+        let mut shm_jr = encode_hid_shared_memory_for_config(cfg_jr);
+        let jr_sample = HidInputSample {
+            buttons: npad_button::RIGHT_SL | npad_button::RIGHT_SR,
+            left_x: 0,
+            left_y: 0,
+            right_x: 10_000,
+            right_y: 20_000,
+        };
+        assert!(push_hid_npad_sample_for_style(
+            &mut shm_jr,
+            0,
+            HidNpadStyle::JoyRight,
+            jr_sample,
+            true
+        ));
+        let ring4 =
+            HID_NPAD_SHM_OFFSET + HID_NPAD_FIRST_LIFO_OFFSET + 4 * HID_NPAD_GENERIC_LIFO_SIZE;
+        let slot2 = ring4 + 0x20 + 2 * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        let jr_btns = read_u64_le(&shm_jr, slot2 + 0x10).unwrap();
+        assert_ne!(jr_btns & npad_button::RIGHT_SL, 0);
+        assert_ne!(jr_btns & npad_button::RIGHT_SR, 0);
+        assert_ne!(jr_btns & npad_button::STICK_R_RIGHT, 0); // rotated rx = +20_000
+        assert_eq!(jr_btns & npad_button::STICK_L_RIGHT, 0);
+        assert_eq!(read_u32_le(&shm_jr, slot2 + 0x18), Some(0)); // l_stick.x == 0
+        assert_eq!(read_u32_le(&shm_jr, slot2 + 0x1C), Some(0)); // l_stick.y == 0
+        assert_eq!(
+            i32::from_le_bytes(shm_jr[slot2 + 0x20..slot2 + 0x24].try_into().unwrap()),
+            20_000
+        );
+        assert_eq!(
+            i32::from_le_bytes(shm_jr[slot2 + 0x24..slot2 + 0x28].try_into().unwrap()),
+            -10_000
+        );
+        assert_eq!(
+            read_u32_le(&shm_jr, slot2 + 0x28),
+            Some(HID_NPAD_ATTR_JOY_RIGHT)
+        );
+        // JoyRight also picks single-axis right_x/right_y independently and falls back to left_x/left_y
+        for (lx_in, ly_in, rx_in, ry_in, exp_rx, exp_ry) in [
+            (0, 0, 10_000, 0, 0, -10_000),
+            (0, 0, 0, 20_000, 20_000, 0),
+            (10_000, 20_000, 0, 0, 20_000, -10_000),
+        ] {
+            let s = HidInputSample {
+                buttons: 0,
+                left_x: lx_in,
+                left_y: ly_in,
+                right_x: rx_in,
+                right_y: ry_in,
+            };
+            assert!(push_hid_npad_sample_for_style(
+                &mut shm_jr,
+                0,
+                HidNpadStyle::JoyRight,
+                s,
+                true
+            ));
+            let tail = usize::try_from(read_i64_le(&shm_jr, ring4 + 0x10).unwrap()).unwrap();
+            let sb = ring4 + 0x20 + tail * HID_NPAD_ATOMIC_STORAGE_SIZE;
+            assert_eq!(
+                i32::from_le_bytes(shm_jr[sb + 0x20..sb + 0x24].try_into().unwrap()),
+                exp_rx
+            );
+            assert_eq!(
+                i32::from_le_bytes(shm_jr[sb + 0x24..sb + 0x28].try_into().unwrap()),
+                exp_ry
+            );
+        }
+    }
+
+    #[test]
+    fn w28a1_review_fixes_sixaxis_transitions_and_122_124_truncation() {
+        // [B3] apply_hid_npad_publication updates SixAxis LIFOs on disconnect -> reconnect and Gc swap
+        let mut cfg_gc = HidNpadPublicationConfig::default();
+        cfg_gc.players[0] = HidNpadSlotConfig {
+            enabled: true,
+            style: HidNpadStyle::Gc,
+        };
+        let cfg_fk = HidNpadPublicationConfig::default();
+        let mut shm_six = encode_hid_shared_memory_for_config(cfg_fk);
+        let six0 = HID_NPAD_SHM_OFFSET + HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET;
+        let read_six_connected = |b: &[u8]| -> (u32, f32) {
+            let tail = usize::try_from(read_i64_le(b, six0 + 0x10).unwrap()).unwrap();
+            let sbase = six0 + 0x20 + tail * HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE;
+            let z = f32::from_le_bytes(b[sbase + 0x20..sbase + 0x24].try_into().unwrap());
+            (read_u32_le(b, sbase + 0x60).unwrap(), z)
+        };
+        assert_eq!(read_six_connected(&shm_six), (1, -1.0));
+        let mut cfg_off = cfg_fk;
+        cfg_off.player1_fullkey_enabled = false;
+        assert!(apply_hid_npad_publication(
+            &mut shm_six,
+            cfg_fk,
+            cfg_off,
+            None,
+            false
+        ));
+        assert_eq!(read_six_connected(&shm_six), (0, -1.0));
+        assert!(apply_hid_npad_publication(
+            &mut shm_six,
+            cfg_off,
+            cfg_fk,
+            None,
+            false
+        ));
+        assert_eq!(read_six_connected(&shm_six), (1, -1.0));
+        assert!(apply_hid_npad_publication(
+            &mut shm_six,
+            cfg_fk,
+            cfg_gc,
+            None,
+            false
+        ));
+        assert_eq!(read_six_connected(&shm_six), (0, -1.0));
+
+        // [B4] handle_joy_assignment_mode fails closed on truncated raw_in for 122, 123, 124
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        for cmd in [122_u32, 124] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    hid_sess,
+                    &mut mem,
+                    &build_unpadded_empty_cmif(cmd)
+                )
+                .result,
+                ResultCode::CMIF_INVALID_IN_RAW_SIZE
+            );
+        }
+        let f123_short = build_cmif_req(true, &[], &[], &[], &[], &[], 123, &[0u8; 16]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f123_short
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
         );
     }
 }

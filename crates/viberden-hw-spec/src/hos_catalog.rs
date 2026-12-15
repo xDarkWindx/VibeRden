@@ -690,6 +690,7 @@ const HID_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(208, "GetActualVibrationGcErmCommand"),
     cmd!(209, "BeginPermitVibrationSession"),
     cmd!(210, "EndPermitVibrationSession"),
+    cmd!(310, "ResetSevenSixAxisSensorTimestamp"),
 ];
 
 const NVDRV_SERVICES_CMDS: &[CommandCatalogEntry] = &[

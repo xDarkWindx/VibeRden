@@ -6,7 +6,8 @@ use std::io::{Read, Seek};
 
 use crate::container::keys::KeySet;
 use crate::container::nca::{
-    ExefsExtracted, NCA_HEADER_SIZE, NcaArchive, NcaContentType, NcaRomFsRegion,
+    ExefsExtracted, NCA_HEADER_SIZE, NcaArchive, NcaContentType, NcaFsType, NcaHeaderInfo,
+    NcaRomFsRegion,
 };
 use crate::container::pfs0::Pfs0Archive;
 use crate::container::{ContainerError, read_array, read_u32_le};
@@ -194,7 +195,8 @@ impl NspProgramExtractor {
         }
 
         let min_hdr = u64::try_from(NCA_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
-        let mut candidate = None;
+        let mut data_candidate = None;
+        let mut program_fallback = None;
         for entry in &entries {
             if !has_ascii_extension(&entry.name, ".nca") {
                 continue;
@@ -205,18 +207,30 @@ impl NspProgramExtractor {
             let mut raw_header = [0u8; NCA_HEADER_SIZE];
             pfs0.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
-            if matches!(
-                hdr_info.content_type,
-                NcaContentType::Data | NcaContentType::PublicData | NcaContentType::Program
-            ) {
-                let nca_offset = pfs0.entry_stream_offset(entry)?;
-                candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
-                break;
+            if !nca_has_romfs_section(&hdr_info) {
+                continue;
+            }
+            match hdr_info.content_type {
+                NcaContentType::Data | NcaContentType::PublicData => {
+                    let nca_offset = pfs0.entry_stream_offset(entry)?;
+                    data_candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
+                    break;
+                }
+                NcaContentType::Program => {
+                    let nca_offset = pfs0.entry_stream_offset(entry)?;
+                    let _ = program_fallback.get_or_insert((
+                        nca_offset,
+                        entry.size,
+                        hdr_info.rights_id,
+                    ));
+                }
+                _ => {}
             }
         }
 
-        let (nca_offset, nca_size, rights_id) =
-            candidate.ok_or(ContainerError::InvalidField("nsp missing romfs nca"))?;
+        let (nca_offset, nca_size, rights_id) = data_candidate
+            .or(program_fallback)
+            .ok_or(ContainerError::InvalidField("nsp missing romfs nca"))?;
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
         let inner_reader = pfs0.into_inner();
         let nca = NcaArchive::open(inner_reader, nca_offset, nca_size, keys, ticket_titlekey)?;
@@ -230,6 +244,14 @@ impl NspProgramExtractor {
             region,
         })
     }
+}
+
+pub(crate) fn nca_has_romfs_section(hdr_info: &NcaHeaderInfo) -> bool {
+    hdr_info
+        .fs_headers
+        .iter()
+        .flatten()
+        .any(|h| h.fs_type == NcaFsType::RomFs)
 }
 
 pub(crate) fn find_ticket_titlekey(
@@ -1021,8 +1043,54 @@ mod tests {
         let hdr_only_nsp = build_synthetic_pfs0(&[("empty_dlc.nca", &hdr_only_nca)]);
         assert_eq!(
             NspProgramExtractor::extract_romfs_region(Cursor::new(&hdr_only_nsp), &keys),
-            Err(ContainerError::InvalidField("nca missing romfs section"))
+            Err(ContainerError::InvalidField("nsp missing romfs nca"))
         );
+
+        // (a) Program ExeFS-only before PublicData with RomFS -> skips Program and picks PublicData.
+        let prog_exefs_only = build_synthetic_nca(&SyntheticNcaSpec {
+            content_type: NcaContentType::Program,
+            title_id: 0x0100_0000_0000_24C5,
+            key_generation_old: 3,
+            key_generation_new: 0,
+            rights_id: [0u8; 16],
+            encryption_type: NcaEncryptionType::None as u8,
+            exefs_files: Some(&[("main.npdm", b"META")]),
+            romfs_payload: None,
+            section_key_plain: [0u8; 16],
+            kak_app,
+            header_key,
+        });
+        let mixed_a =
+            build_synthetic_pfs0(&[("prog.nca", &prog_exefs_only), ("dlc.nca", &dlc_nca)]);
+        let res_a =
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&mixed_a), &keys).unwrap();
+        assert_eq!(res_a.title_id, 0x0100_0000_0000_24C2);
+
+        // (b) Program with RomFS before PublicData with RomFS -> prioritizes PublicData.
+        let prog_with_romfs = build_synthetic_nca(&SyntheticNcaSpec {
+            content_type: NcaContentType::Program,
+            title_id: 0x0100_0000_0000_24C6,
+            key_generation_old: 3,
+            key_generation_new: 0,
+            rights_id: [0u8; 16],
+            encryption_type: NcaEncryptionType::None as u8,
+            exefs_files: None,
+            romfs_payload: Some(b"PROG_ROMFS"),
+            section_key_plain: [0u8; 16],
+            kak_app,
+            header_key,
+        });
+        let mixed_b =
+            build_synthetic_pfs0(&[("prog.nca", &prog_with_romfs), ("dlc.nca", &dlc_nca)]);
+        let res_b =
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&mixed_b), &keys).unwrap();
+        assert_eq!(res_b.title_id, 0x0100_0000_0000_24C2);
+
+        // (c) Program with RomFS alone -> falls back to Program.
+        let prog_only = build_synthetic_pfs0(&[("prog.nca", &prog_with_romfs)]);
+        let res_c =
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&prog_only), &keys).unwrap();
+        assert_eq!(res_c.title_id, 0x0100_0000_0000_24C6);
 
         // NSP with no RomFS NCA fails closed.
         let empty_nsp = build_synthetic_pfs0(&[("readme.txt", b"none")]);

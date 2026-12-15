@@ -9,7 +9,8 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::container::keys::KeySet;
 use crate::container::nca::{NCA_HEADER_SIZE, NcaArchive, NcaContentType};
 use crate::container::nsp::{
-    ExtractedNspProgram, ExtractedRomFs, find_ticket_titlekey, parse_common_ticket,
+    ExtractedNspProgram, ExtractedRomFs, find_ticket_titlekey, nca_has_romfs_section,
+    parse_common_ticket,
 };
 use crate::container::{ContainerError, check_range, read_array, read_u32_le, read_u64_le};
 
@@ -352,7 +353,8 @@ impl XciProgramExtractor {
         }
 
         let min_hdr = u64::try_from(NCA_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
-        let mut candidate = None;
+        let mut data_candidate = None;
+        let mut program_fallback = None;
         for entry in &entries {
             if !has_ascii_extension(&entry.name, ".nca") || entry.size < min_hdr {
                 continue;
@@ -360,18 +362,30 @@ impl XciProgramExtractor {
             let mut raw_header = [0u8; NCA_HEADER_SIZE];
             secure.read_entry_range_exact(entry, 0, &mut raw_header)?;
             let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
-            if matches!(
-                hdr_info.content_type,
-                NcaContentType::Data | NcaContentType::PublicData | NcaContentType::Program
-            ) {
-                let nca_offset = secure.entry_stream_offset(entry)?;
-                candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
-                break;
+            if !nca_has_romfs_section(&hdr_info) {
+                continue;
+            }
+            match hdr_info.content_type {
+                NcaContentType::Data | NcaContentType::PublicData => {
+                    let nca_offset = secure.entry_stream_offset(entry)?;
+                    data_candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
+                    break;
+                }
+                NcaContentType::Program => {
+                    let nca_offset = secure.entry_stream_offset(entry)?;
+                    let _ = program_fallback.get_or_insert((
+                        nca_offset,
+                        entry.size,
+                        hdr_info.rights_id,
+                    ));
+                }
+                _ => {}
             }
         }
 
-        let (nca_offset, nca_size, rights_id) =
-            candidate.ok_or(ContainerError::InvalidField("xci missing romfs nca"))?;
+        let (nca_offset, nca_size, rights_id) = data_candidate
+            .or(program_fallback)
+            .ok_or(ContainerError::InvalidField("xci missing romfs nca"))?;
         let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
         let inner_reader = secure.into_inner();
         let nca = NcaArchive::open(inner_reader, nca_offset, nca_size, keys, ticket_titlekey)?;
@@ -794,8 +808,32 @@ mod tests {
         );
         assert_eq!(
             XciProgramExtractor::extract_romfs_region(Cursor::new(&hdr_only_xci), &hdr_keys),
-            Err(ContainerError::InvalidField("nca missing romfs section"))
+            Err(ContainerError::InvalidField("xci missing romfs nca"))
         );
+
+        // (a) Program ExeFS-only before PublicData with RomFS -> skips Program and picks PublicData.
+        let (prog_exefs_only, _) = build_minimal_program_nca(
+            0x0100_0000_0000_24C5,
+            Some(&[("main.npdm", b"META")]),
+            None,
+            NcaContentType::Program,
+        );
+        let mixed_a = build_synthetic_xci(&[("prog.nca", &prog_exefs_only), ("dlc.nca", &dlc_nca)]);
+        let res_a =
+            XciProgramExtractor::extract_romfs_region(Cursor::new(&mixed_a), &dlc_keys).unwrap();
+        assert_eq!(res_a.title_id, 0x0100_0000_0000_24C1);
+
+        // (b) Program with RomFS before PublicData with RomFS -> prioritizes PublicData.
+        let mixed_b = build_synthetic_xci(&[("prog.nca", &prog_nca), ("dlc.nca", &dlc_nca)]);
+        let res_b =
+            XciProgramExtractor::extract_romfs_region(Cursor::new(&mixed_b), &dlc_keys).unwrap();
+        assert_eq!(res_b.title_id, 0x0100_0000_0000_24C1);
+
+        // (c) Program with RomFS alone -> falls back to Program.
+        let prog_only = build_synthetic_xci(&[("prog.nca", &prog_nca)]);
+        let res_c =
+            XciProgramExtractor::extract_romfs_region(Cursor::new(&prog_only), &keys).unwrap();
+        assert_eq!(res_c.title_id, 0x0100_0000_0000_24C0);
 
         // Empty HFS0 (exact HFS0_HEADER_SIZE) succeeds and tests exact strtab 32-byte alignment.
         let empty_hfs0 = build_synthetic_hfs0(&[]);

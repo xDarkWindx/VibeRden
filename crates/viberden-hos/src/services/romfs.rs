@@ -839,6 +839,19 @@ fn read_bounded_meta_table(
     Ok(buf)
 }
 
+fn validate_romfs_segment(name: &str) -> Result<(), LoaderError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(LoaderError::InvalidField("invalid RomFS entry name"));
+    }
+    Ok(())
+}
+
 fn walk_romfs_metadata(
     dir_meta: &[u8],
     file_meta: &[u8],
@@ -851,6 +864,7 @@ fn walk_romfs_metadata(
     let mut out = Vec::new();
     let mut visited_dirs = BTreeSet::new();
     let mut visited_files = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
     let mut stack = vec![(0u32, String::new())];
     visited_dirs.insert(0u32);
 
@@ -877,9 +891,7 @@ fn walk_romfs_metadata(
             )?;
             let name = std::str::from_utf8(name_bytes)
                 .map_err(|_| LoaderError::InvalidField("invalid UTF-8 RomFS filename"))?;
-            if name.is_empty() {
-                return Err(LoaderError::InvalidField("empty RomFS filename"));
-            }
+            validate_romfs_segment(name)?;
             let abs_off = data_offset
                 .checked_add(data_rel)
                 .ok_or(LoaderError::Overflow)?;
@@ -898,6 +910,9 @@ fn walk_romfs_metadata(
             } else {
                 format!("{prefix}/{name}")
             };
+            if !seen_paths.insert(path.clone()) {
+                return Err(LoaderError::InvalidField("duplicate RomFS path in layer"));
+            }
             out.push(RomFsFileSpan {
                 path,
                 data_offset: abs_off,
@@ -922,9 +937,7 @@ fn walk_romfs_metadata(
             )?;
             let name = std::str::from_utf8(name_bytes)
                 .map_err(|_| LoaderError::InvalidField("invalid UTF-8 RomFS directory name"))?;
-            if name.is_empty() {
-                return Err(LoaderError::InvalidField("empty RomFS directory name"));
-            }
+            validate_romfs_segment(name)?;
             let sub_prefix = if prefix.is_empty() {
                 name.to_owned()
             } else {
@@ -1636,6 +1649,88 @@ mod tests {
         assert!(matches!(
             read_romfs_entries_from_storage(&MemoryStorage::new(exact_end)),
             Err(LoaderError::OutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn romfs_storage_rejects_unsafe_segment_names_and_intra_layer_duplicates() {
+        use std::sync::Arc;
+
+        use super::{OverlayRomFsStorage, read_romfs_entries_from_storage};
+
+        // 1. Unsafe file segment names: empty, ".", "..", '/', '\\', '\0'.
+        for bad_bytes in [
+            &b""[..],
+            &b"."[..],
+            &b".."[..],
+            &b"a/b"[..],
+            &b"a\\b"[..],
+            &b"a\0b"[..],
+        ] {
+            let mut img = build_romfs_image(&[RomFsEntry {
+                path: String::from("abc"),
+                data: b"x".to_vec(),
+            }])
+            .unwrap();
+            let fm_ofs =
+                usize::try_from(u64::from_le_bytes(img[0x38..0x40].try_into().unwrap())).unwrap();
+            img[fm_ofs + 0x1C..fm_ofs + 0x20]
+                .copy_from_slice(&u32::try_from(bad_bytes.len()).unwrap().to_le_bytes());
+            img[fm_ofs + 0x20..fm_ofs + 0x20 + bad_bytes.len()].copy_from_slice(bad_bytes);
+            assert!(
+                matches!(
+                    read_romfs_entries_from_storage(&MemoryStorage::new(img)),
+                    Err(LoaderError::InvalidField(_))
+                ),
+                "expected InvalidField for file segment {bad_bytes:?}"
+            );
+        }
+
+        // 2. Unsafe directory segment name ("..") is also rejected fail-closed.
+        let mut bad_dir = build_romfs_image(&[RomFsEntry {
+            path: String::from("ab/f"),
+            data: b"x".to_vec(),
+        }])
+        .unwrap();
+        let dm_ofs =
+            usize::try_from(u64::from_le_bytes(bad_dir[0x18..0x20].try_into().unwrap())).unwrap();
+        // Root dir is at dm_ofs (0x18 bytes), child dir "ab" starts at dm_ofs + 0x18, name at +0x18.
+        bad_dir[dm_ofs + 0x18 + 0x18..dm_ofs + 0x18 + 0x1A].copy_from_slice(b"..");
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(bad_dir)),
+            Err(LoaderError::InvalidField(_))
+        ));
+
+        // 3. Duplicate file path within the same RomFS layer fails closed (while cross-layer
+        // override remains allowed).
+        let mut dup_img = build_romfs_image(&[
+            RomFsEntry {
+                path: String::from("a.txt"),
+                data: b"1".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("b.txt"),
+                data: b"2".to_vec(),
+            },
+        ])
+        .unwrap();
+        let fm_ofs =
+            usize::try_from(u64::from_le_bytes(dup_img[0x38..0x40].try_into().unwrap())).unwrap();
+        let first_sib = usize::try_from(u32::from_le_bytes(
+            dup_img[fm_ofs + 4..fm_ofs + 8].try_into().unwrap(),
+        ))
+        .unwrap();
+        // Overwrite second file's name to match the first file's name ("a.txt" or "b.txt").
+        let first_name = dup_img[fm_ofs + 0x20..fm_ofs + 0x25].to_vec();
+        dup_img[fm_ofs + first_sib + 0x20..fm_ofs + first_sib + 0x25].copy_from_slice(&first_name);
+        let dup_store: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(dup_img));
+        assert!(matches!(
+            read_romfs_entries_from_storage(dup_store.as_ref()),
+            Err(LoaderError::InvalidField("duplicate RomFS path in layer"))
+        ));
+        assert!(matches!(
+            OverlayRomFsStorage::new(vec![dup_store]),
+            Err(LoaderError::InvalidField("duplicate RomFS path in layer"))
         ));
     }
 }

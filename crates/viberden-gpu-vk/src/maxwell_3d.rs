@@ -13643,11 +13643,7 @@ mod tests {
             rasterizer_state: RasterizerState::default(),
         };
         session.clear_target(Some([0.0; 4]), None).unwrap();
-        for (label, vs) in [
-            ("Layer", &vs_layer),
-            ("ViewportIndex", &vs_viewport),
-            ("ClipDistance", &vs_clip),
-        ] {
+        for (label, vs) in [("Layer", &vs_layer), ("ViewportIndex", &vs_viewport)] {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: vs,
                 ..base_desc
@@ -13661,6 +13657,28 @@ mod tests {
                 "expected UnsupportedFeature fail-closed for VS {label}, got {err:?}"
             );
         }
+        // Wave 25B (#295 [D1]): with default user_clip_enable == 0, VS writes to ClipDistance[0]
+        // (-1.0) are discarded without emitting OpCapability ClipDistance, so the draw renders
+        // green cleanly with 0 VL errors. When user_clip_enable != 0 and supports_shader_clip_distance
+        // is false (#292 [B3]), translation still fails closed with UnsupportedFeature.
+        let clip_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_clip,
+            ..base_desc
+        };
+        session.draw_arrays(&clip_desc, 3, 0).unwrap();
+        let rgba = session.readback_rgba().unwrap();
+        for px in rgba.as_chunks::<4>().0 {
+            assert_eq!(px, &[0, 255, 0, 255]);
+        }
+        let clip_enabled_cfg = viberden_shader::TranslateConfig {
+            device_caps: caps,
+            user_clip_enable: 0x01,
+            ..viberden_shader::TranslateConfig::default()
+        };
+        assert!(matches!(
+            viberden_shader::translate_maxwell_to_spirv(&vs_clip, &clip_enabled_cfg),
+            Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+        ));
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 

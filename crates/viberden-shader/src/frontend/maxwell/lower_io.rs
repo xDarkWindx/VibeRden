@@ -602,6 +602,13 @@ impl LowerCtx<'_> {
                     detail: "AST Layer/ViewportIndex requires DeviceCaps::supports_shader_viewport_index_layer",
                 });
             }
+            if let AttrId::ClipDistance(idx) = attr
+                && self.header.stage == ShaderStage::Vertex
+                && (self.user_clip_enable & (1u8 << idx)) == 0
+            {
+                // Plane disabled by USER_CLIP_ENABLE: discard write without emitting ClipDistance.
+                continue;
+            }
             let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
             let val = if matches!(
                 attr,
@@ -612,6 +619,9 @@ impl LowerCtx<'_> {
                 self.read_f32(reg)
             };
             stores.push((attr, val));
+        }
+        if stores.is_empty() {
+            return Ok(());
         }
         if let Some(cond) = guard {
             let then_blk = self.program.new_block();

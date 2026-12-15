@@ -688,6 +688,12 @@ pub struct TranslateConfig {
     pub unnormalized_tex_mask: u128,
     /// Geometry shader input primitive topology (`InputPoints`/`InputLines`/`Triangles`/adjacency).
     pub geometry_input_topology: GeometryInputTopology,
+    /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#295 [D1]`).
+    /// When `0` (default), Vertex writes to `ClipDistance[0..8]` are discarded without emitting
+    /// `OpCapability ClipDistance`. When non-zero, requires `DeviceCaps::supports_shader_clip_distance`,
+    /// sizes `BuiltIn ClipDistance` to `8 - user_clip_enable.leading_zeros()`, and initializes
+    /// unwritten slots to `+1.0_f32`.
+    pub user_clip_enable: u8,
 }
 
 impl Default for TranslateConfig {
@@ -709,6 +715,7 @@ impl Default for TranslateConfig {
             mandated_early_z: false,
             unnormalized_tex_mask: 0,
             geometry_input_topology: GeometryInputTopology::Triangles,
+            user_clip_enable: 0,
         }
     }
 }
@@ -896,6 +903,9 @@ impl ShaderCacheKey {
                 {
                     hasher.write_u64(config.viewport_swizzle.packed());
                     hasher.write_u64(u64::from(config.convert_depth_mode_minus_one_to_one));
+                }
+                if config.user_clip_enable != 0 {
+                    hasher.write_u64(u64::from(config.user_clip_enable));
                 }
             }
             ShaderStage::Geometry => {

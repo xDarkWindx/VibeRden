@@ -779,10 +779,18 @@ impl<'a> SpirvBuilder<'a> {
                     });
                 }
                 self.capabilities.enable(SpvCapabilities::CLIP_DISTANCE);
-                let len8 = self.const_u32(8);
+                let arr_len = if key == VarKey::OutputClipDistance
+                    && self.stage == ShaderStage::Vertex
+                    && self.config.user_clip_enable != 0
+                {
+                    8u32.saturating_sub(self.config.user_clip_enable.leading_zeros())
+                } else {
+                    8
+                };
+                let len_const = self.const_u32(arr_len);
                 let base_arr = self.intern_type(SpvTypeKey::Array {
                     elem: self.ty_f32,
-                    len_const: len8,
+                    len_const,
                 });
                 let (storage, pointee) = if key == VarKey::InputClipDistance {
                     let ty = if self.stage == ShaderStage::Geometry {
@@ -1463,6 +1471,7 @@ fn assemble_spirv_module(
 
 struct DeclaredResources {
     fixed_ps_var: Option<u32>,
+    clip_init: Option<(u32, u32)>,
     frag_depth_vars: Option<(u32, u32)>,
     early_fragment_tests: bool,
 }
@@ -1489,6 +1498,13 @@ fn declare_program_resources(
     }
     let fixed_ps_var = if fixed_ps.is_some() {
         Some(b.declare_io_var(VarKey::OutputPointSize)?)
+    } else {
+        None
+    };
+    let clip_init = if b.stage == ShaderStage::Vertex && b.config.user_clip_enable != 0 {
+        let active_len = 8u32.saturating_sub(b.config.user_clip_enable.leading_zeros());
+        let clip_var = b.declare_io_var(VarKey::OutputClipDistance)?;
+        Some((clip_var, active_len))
     } else {
         None
     };
@@ -1538,6 +1554,7 @@ fn declare_program_resources(
     b.declare_shared_mem(program.resources.shared_mem_words);
     Ok(DeclaredResources {
         fixed_ps_var,
+        clip_init,
         frag_depth_vars,
         early_fragment_tests,
     })
@@ -1585,6 +1602,7 @@ pub fn emit_spirv_with_config(
     let main_fn_id = b.alloc_id();
     let DeclaredResources {
         fixed_ps_var,
+        clip_init,
         frag_depth_vars,
         early_fragment_tests,
     } = declare_program_resources(&mut b, program, fixed_ps, quantize_frag_depth)?;
@@ -1646,6 +1664,19 @@ pub fn emit_spirv_with_config(
             if let (Some(ps_var), Some(bits)) = (fixed_ps_var, fixed_ps) {
                 let c = b.const_f32(bits);
                 push_op(&mut b.body, OP_STORE, &[ps_var, c]);
+            }
+            if let Some((clip_var, active_len)) = clip_init {
+                let one = b.const_f32(1.0_f32.to_bits());
+                for slot in 0..active_len {
+                    let idx_id = b.const_u32(slot);
+                    let ptr_id = b.alloc_id();
+                    push_op(
+                        &mut b.body,
+                        OP_ACCESS_CHAIN,
+                        &[b.ty_ptr_out_f32, ptr_id, clip_var, idx_id],
+                    );
+                    push_op(&mut b.body, OP_STORE, &[ptr_id, one]);
+                }
             }
             if let Some((frag_coord_var, frag_depth_var)) = frag_depth_vars {
                 emit_frag_depth_unorm24_prologue(&mut b, frag_coord_var, frag_depth_var);

@@ -521,6 +521,7 @@ pub(super) fn lower_maxwell_general_cfg(
     let cfg_blocks = discoverer.discover_all()?;
 
     let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
+    ctx.user_clip_enable = config.user_clip_enable;
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);
 

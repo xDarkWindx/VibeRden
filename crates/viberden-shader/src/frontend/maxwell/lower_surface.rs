@@ -970,9 +970,13 @@ mod tests {
         }
 
         let default_cfg = TranslateConfig::default();
+        let clip_cfg = TranslateConfig {
+            user_clip_enable: 0xFF,
+            ..TranslateConfig::default()
+        };
         // ClipDistance(1) at 0x2C4 verifies `(byte_offset - 0x2C0) / 4` (kills `/` -> `%`).
         let ast_clip1 = (0xEFF0u64 << 48) | (0x2C4u64 << 20) | PRED_PT | (255u64 << 8);
-        let ir_vs = lower_stream(&build_vs(&[ast_clip1, enc_exit()]), &default_cfg).unwrap();
+        let ir_vs = lower_stream(&build_vs(&[ast_clip1, enc_exit()]), &clip_cfg).unwrap();
         assert!(ir_vs.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
             matches!(
                 i.inst,

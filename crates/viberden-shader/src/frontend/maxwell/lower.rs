@@ -108,6 +108,7 @@ pub(super) fn preds_provably_opposite(program: &IrProgram, a: ValueId, b: ValueI
 pub(super) struct LowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
     pub(super) device_caps: DeviceCaps,
+    pub(super) user_clip_enable: u8,
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     zero_u32: ValueId,
@@ -139,6 +140,7 @@ impl<'a> LowerCtx<'a> {
         Self {
             header,
             device_caps,
+            user_clip_enable: 0,
             program,
             cur_block: entry,
             zero_u32,
@@ -172,6 +174,7 @@ impl<'a> LowerCtx<'a> {
         Self {
             header,
             device_caps,
+            user_clip_enable: 0,
             program,
             cur_block: entry,
             zero_u32: ValueId(0),
@@ -1111,6 +1114,7 @@ pub fn lower_maxwell(
         return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
+    ctx.user_clip_enable = config.user_clip_enable;
     ctx.program.geometry = geometry_info;
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.

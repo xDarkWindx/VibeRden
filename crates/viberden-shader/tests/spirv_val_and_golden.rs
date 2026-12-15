@@ -4413,6 +4413,7 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
     let mut cfg = TranslateConfig::default();
     cfg.device_caps.supports_shader_viewport_index_layer = true;
     cfg.device_caps.supports_shader_clip_distance = true;
+    cfg.user_clip_enable = 0xFF;
     let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
     assert_spirv_val_ok("w23b_vs_clip_layer_viewport", &vs_res.spirv);
 
@@ -4476,11 +4477,22 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
             enc_exit(),
         ],
     );
+    // With user_clip_enable == 0, VS ClipDistance write is discarded without requiring ClipDistance cap.
+    let vs_clip_disabled =
+        translate_maxwell_to_spirv(&vs_clip_only, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w25b_vs_clip_disabled_default", &vs_clip_disabled.spirv);
+    // With user_clip_enable != 0, ClipDistance requires supports_shader_clip_distance.
+    let cfg_clip_en_no_cap = TranslateConfig {
+        user_clip_enable: 0x01,
+        ..TranslateConfig::default()
+    };
     assert!(matches!(
-        translate_maxwell_to_spirv(&vs_clip_only, &TranslateConfig::default()),
+        translate_maxwell_to_spirv(&vs_clip_only, &cfg_clip_en_no_cap),
         Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
     ));
-    let vs_clip_res = translate_maxwell_to_spirv(&vs_clip_only, &cap_clip).unwrap();
+    let mut cap_clip_vs = cap_clip;
+    cap_clip_vs.user_clip_enable = 0x01;
+    let vs_clip_res = translate_maxwell_to_spirv(&vs_clip_only, &cap_clip_vs).unwrap();
     assert_spirv_val_ok("w23_d1_vs_clip_distance_only", &vs_clip_res.spirv);
 
     // VS AST on PrimitiveId (0x60) must fail closed with UnsupportedFeature.
@@ -4813,4 +4825,91 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
     bad_topo_hdr[15] = 0x03; // unsupported output topology 3
     let gs_bad_topo = build_stream(bad_topo_hdr, &[enc_exit()]);
     assert!(translate_maxwell_to_spirv(&gs_bad_topo, &fs_geom_cfg).is_err());
+}
+
+#[test]
+fn spirv_val_validates_w25b_user_clip_enable() {
+    use viberden_shader::{ShaderCacheKey, ShaderStage};
+
+    let enc_ast = |src: u64, off: u64, elems_m1: u64| -> u64 {
+        (0xEFF0u64 << 48) | (elems_m1 << 47) | (off << 20) | PRED_PT | (255u64 << 8) | src
+    };
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    // VS writing Position + ClipDistance[0] and ClipDistance[2] (leaving plane 1 unwritten) + ClipDistance[5] (disabled).
+    let vs_stream = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(0, 0.5_f32.to_bits()),
+            enc_mov32i(1, 0.25_f32.to_bits()),
+            enc_mov32i(2, 0.75_f32.to_bits()),
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_ast(0, 0x70, 3),  // Position
+            enc_ast(0, 0x2C0, 0), // ClipDistance[0]
+            enc_ast(1, 0x2C8, 0), // ClipDistance[2]
+            enc_ast(2, 0x2D4, 0), // ClipDistance[5]
+            enc_exit(),
+        ],
+    );
+
+    // 1. user_clip_enable == 0: discards all ClipDistance writes, zero OpCapability ClipDistance (32) or BuiltIn ClipDistance (3).
+    let res0 = translate_maxwell_to_spirv(&vs_stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w25b_user_clip_0", &res0.spirv);
+    let has_cap_clip = |words: &[u32]| {
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            if (words[pos] & 0xFFFF) == 17 && wc >= 2 && words[pos + 1] == 32 {
+                return true;
+            }
+            pos += wc.max(1);
+        }
+        false
+    };
+    assert!(!has_cap_clip(&res0.spirv));
+
+    // 2. user_clip_enable == 0x05 (planes 0 and 2): active_len == 3, plane 1 initialized to +1.0_f32, plane 5 discarded.
+    let cfg_no_cap = TranslateConfig {
+        user_clip_enable: 0x05,
+        ..TranslateConfig::default()
+    };
+    assert!(matches!(
+        translate_maxwell_to_spirv(&vs_stream, &cfg_no_cap),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut cfg05 = cfg_no_cap;
+    cfg05.device_caps.supports_shader_clip_distance = true;
+    let res05 = translate_maxwell_to_spirv(&vs_stream, &cfg05).unwrap();
+    assert_spirv_val_ok("w25b_user_clip_0x05", &res05.spirv);
+    assert!(has_cap_clip(&res05.spirv));
+    // Verify OpTypeArray length constant == 3 (8 - 0x05u8.leading_zeros()).
+    let mut const3_id = None;
+    let mut has_arr3 = false;
+    let mut pos = 5usize;
+    while pos < res05.spirv.len() {
+        let wc = (res05.spirv[pos] >> 16) as usize;
+        let op = res05.spirv[pos] & 0xFFFF;
+        if op == 43 && wc == 4 && res05.spirv[pos + 3] == 3 {
+            const3_id = Some(res05.spirv[pos + 2]);
+        }
+        if op == 28 && wc == 4 && Some(res05.spirv[pos + 3]) == const3_id {
+            has_arr3 = true;
+        }
+        pos += wc.max(1);
+    }
+    assert!(has_arr3);
+
+    // 3. Cache key sensitivity on user_clip_enable.
+    let k0 = ShaderCacheKey::compute_for_config(
+        &vs_stream[80..],
+        ShaderStage::Vertex,
+        &vs_hdr,
+        &TranslateConfig::default(),
+    );
+    let k5 = ShaderCacheKey::compute_for_config(
+        &vs_stream[80..],
+        ShaderStage::Vertex,
+        &vs_hdr,
+        &cfg_no_cap,
+    );
+    assert_ne!(k0, k5);
 }

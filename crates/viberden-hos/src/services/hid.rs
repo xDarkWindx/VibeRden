@@ -27,6 +27,20 @@ use crate::result::ResultCode;
 
 /// Exact Horizon OS HID shared memory size (`0x40000` bytes = 256 KiB).
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
+/// Byte offset of `TouchScreenSharedMemoryFormat` inside `SharedMemoryFormat` (`0x0400`).
+pub const HID_TOUCH_SCREEN_SHM_OFFSET: usize = 0x0400;
+/// Byte size of `Lifo<TouchScreenState, 17>` (`0x2C38` = `0x20` header + `17 * 0x298`).
+pub const HID_TOUCH_SCREEN_LIFO_SIZE: usize = 0x2C38;
+/// Byte size of `AtomicStorage<TouchScreenState>` (`0x298` = `8` outer seq + `0x290` state).
+pub const HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE: usize = 0x298;
+/// Maximum simultaneous touch fingers per `TouchScreenState` (`16`).
+pub const HID_TOUCH_MAX_FINGERS: usize = 16;
+/// Byte size of a single `nn::hid::TouchState` (`0x28`).
+pub const HID_TOUCH_STATE_SIZE: usize = 0x28;
+/// Touch sensor width in pixels (`1280`).
+pub const HID_TOUCH_SENSOR_WIDTH: u32 = 1280;
+/// Touch sensor height in pixels (`720`).
+pub const HID_TOUCH_SENSOR_HEIGHT: u32 = 720;
 /// Byte offset of `KeyboardSharedMemoryFormat` inside `SharedMemoryFormat` (`0x3800`).
 pub const HID_KEYBOARD_SHM_OFFSET: usize = 0x3800;
 /// Byte size of `Lifo<KeyboardState, 17>` (`0x3D8` = `0x20` header + `17 * 0x38`).
@@ -37,16 +51,31 @@ pub const HID_KEYBOARD_ATOMIC_STORAGE_SIZE: usize = 0x38;
 pub const HID_NPAD_SHM_OFFSET: usize = 0x9A00;
 /// Number of `NpadSharedMemoryEntry` slots (`10`: No1..No8, Handheld, Other).
 pub const HID_NPAD_ENTRY_COUNT: usize = 10;
+/// Number of player Npad slots (`Player1..=Player8`).
+pub const HID_NPAD_PLAYER_SLOT_COUNT: usize = 8;
 /// Byte stride of each `NpadSharedMemoryEntry` (`0x5000`).
 pub const HID_NPAD_ENTRY_STRIDE: usize = 0x5000;
+/// Byte offset of `assignment_mode` inside `NpadInternalState` (`0x04`).
+pub const HID_NPAD_ASSIGNMENT_MODE_OFFSET: usize = 0x04;
 /// Byte offset of `fullkey_color` (`NpadFullKeyColorState`) inside `NpadInternalState` (`0x08`).
 pub const HID_NPAD_FULLKEY_COLOR_OFFSET: usize = 0x08;
+/// Byte offset of `joycon_color` (`NpadJoyColorState`) inside `NpadInternalState` (`0x14`).
+pub const HID_NPAD_JOYCON_COLOR_OFFSET: usize = 0x14;
 /// Byte offset of `fullkey_lifo` inside `NpadInternalState` (`0x28`).
 pub const HID_NPAD_FIRST_LIFO_OFFSET: usize = 0x28;
 /// Number of generic `Lifo<NPadGenericState, 17>` rings per `NpadInternalState` (`7`).
 pub const HID_NPAD_GENERIC_LIFO_COUNT: usize = 7;
 /// Byte size of a single `Lifo<NPadGenericState, 17>` (`0x350` = `0x20` header + `17 * 0x30`).
 pub const HID_NPAD_GENERIC_LIFO_SIZE: usize = 0x350;
+/// Byte offset of `sixaxis_fullkey_lifo` inside `NpadInternalState` (`0x1758`).
+pub const HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET: usize = 0x1758;
+/// Number of `NpadSixAxisSensorLifo` rings per `NpadInternalState` (`6`: fullkey, handheld,
+/// dual-left, dual-right, left, right).
+pub const HID_NPAD_SIXAXIS_LIFO_COUNT: usize = 6;
+/// Byte size of a single `Lifo<SixAxisSensorState, 17>` (`0x708` = `0x20` header + `17 * 0x68`).
+pub const HID_NPAD_SIXAXIS_LIFO_SIZE: usize = 0x708;
+/// Byte size of `AtomicStorage<SixAxisSensorState>` (`0x68` = `8` outer seq + `0x60` state).
+pub const HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE: usize = 0x68;
 /// Byte offset of `device_type` inside `NpadInternalState` (`0x4188`).
 pub const HID_NPAD_DEVICE_TYPE_OFFSET: usize = 0x4188;
 /// Byte offset of `system_properties` inside `NpadInternalState` (`0x4190`).
@@ -75,6 +104,14 @@ pub const HID_NPAD_STICK_DIGITAL_THRESHOLD: i32 = 16_384;
 pub const HID_NPAD_PRO_BODY_COLOR: u32 = 0xFF32_3232;
 /// Default Switch Pro Controller button RGBA color (`#E6E6E6FF`).
 pub const HID_NPAD_PRO_BUTTON_COLOR: u32 = 0xFFE6_E6E6;
+/// Authentic Nintendo Left Joy-Con Neon Blue body color (`#0AB9E6FF` in little-endian RGBA).
+pub const HID_NPAD_JOYCON_LEFT_BODY_COLOR: u32 = 0xFFE6_B90A;
+/// Authentic Nintendo Left Joy-Con Neon Blue button color (`#001E1EFF`).
+pub const HID_NPAD_JOYCON_LEFT_BUTTON_COLOR: u32 = 0xFF1E_1E00;
+/// Authentic Nintendo Right Joy-Con Neon Red body color (`#FF3C28FF` in little-endian RGBA).
+pub const HID_NPAD_JOYCON_RIGHT_BODY_COLOR: u32 = 0xFF28_3CFF;
+/// Authentic Nintendo Right Joy-Con Neon Red button color (`#1E0A0AFF`).
+pub const HID_NPAD_JOYCON_RIGHT_BUTTON_COLOR: u32 = 0xFF0A_0A1E;
 
 /// Horizon OS `nn::hid::NpadButton` bit masks (`hid_types.h`).
 pub mod npad_button {
@@ -126,6 +163,10 @@ pub mod npad_button {
     pub const STICK_R_RIGHT: u64 = 0x0040_0000;
     /// Right stick virtual Down (`1 << 23`).
     pub const STICK_R_DOWN: u64 = 0x0080_0000;
+    /// Joy-Con SL side shoulder button (`1 << 24`).
+    pub const SL: u64 = 0x0100_0000;
+    /// Joy-Con SR side shoulder button (`1 << 25`).
+    pub const SR: u64 = 0x0200_0000;
 }
 
 /// Controller input sample written into Horizon OS `NPadGenericState` LIFO rings.
@@ -202,25 +243,211 @@ fn clamp_stick(v: i32) -> i32 {
     v.clamp(-HID_NPAD_STICK_AXIS_MAX, HID_NPAD_STICK_AXIS_MAX)
 }
 
+/// Horizon OS Npad controller style written into `NpadInternalState`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HidNpadStyle {
+    /// Pro Controller (`NpadStyleSet::Fullkey = 0x01`, ring 0).
+    #[default]
+    Fullkey,
+    /// Handheld attached Joy-Cons (`NpadStyleSet::Handheld = 0x02`, ring 1).
+    Handheld,
+    /// Dual Joy-Con pair (`NpadStyleSet::JoyDual = 0x04`, ring 2).
+    JoyDual,
+    /// Single Left Joy-Con (`NpadStyleSet::JoyLeft = 0x08`, ring 3).
+    JoyLeft,
+    /// Single Right Joy-Con (`NpadStyleSet::JoyRight = 0x10`, ring 4).
+    JoyRight,
+    /// `GameCube` controller (`NpadStyleSet::Gc = 0x20`, ring 5).
+    Gc,
+}
+
+impl HidNpadStyle {
+    /// Returns the `nn::hid::NpadStyleSet` bitmask for this style.
+    #[must_use]
+    pub const fn style_bit(self) -> u32 {
+        match self {
+            Self::Fullkey => 0x01,
+            Self::Handheld => 0x02,
+            Self::JoyDual => 0x04,
+            Self::JoyLeft => 0x08,
+            Self::JoyRight => 0x10,
+            Self::Gc => 0x20,
+        }
+    }
+
+    /// Returns the generic `Lifo<NPadGenericState, 17>` ring index (`0..=5`) for this style.
+    #[must_use]
+    pub const fn lifo_index(self) -> usize {
+        match self {
+            Self::Fullkey => 0,
+            Self::Handheld => 1,
+            Self::JoyDual => 2,
+            Self::JoyLeft => 3,
+            Self::JoyRight => 4,
+            Self::Gc => 5,
+        }
+    }
+
+    /// Returns `true` for single Joy-Con styles (`JoyLeft` or `JoyRight`).
+    #[must_use]
+    pub const fn is_single_joycon(self) -> bool {
+        matches!(self, Self::JoyLeft | Self::JoyRight)
+    }
+
+    /// Returns the `nn::hid::NpadStyleIndex` byte used in `SixAxisSensorHandle`.
+    #[must_use]
+    pub const fn npad_style_index(self) -> u8 {
+        match self {
+            Self::Fullkey => 3,
+            Self::Handheld => 4,
+            Self::JoyDual => 5,
+            Self::JoyLeft => 6,
+            Self::JoyRight => 7,
+            Self::Gc => 8,
+        }
+    }
+}
+
+/// Rotates analog stick axes by 90 degrees when a single Joy-Con is held horizontally
+/// (`NpadJoyHoldType::Horizontal`).
+#[must_use]
+pub fn rotate_stick_for_single_joycon(
+    style: HidNpadStyle,
+    horizontal: bool,
+    axis_x: i32,
+    axis_y: i32,
+) -> (i32, i32) {
+    let clamped_x = clamp_stick(axis_x);
+    let clamped_y = clamp_stick(axis_y);
+    if !horizontal {
+        return (clamped_x, clamped_y);
+    }
+    match style {
+        HidNpadStyle::JoyLeft => (clamp_stick(clamped_y.saturating_neg()), clamped_x),
+        HidNpadStyle::JoyRight => (clamped_y, clamp_stick(clamped_x.saturating_neg())),
+        HidNpadStyle::Fullkey
+        | HidNpadStyle::Handheld
+        | HidNpadStyle::JoyDual
+        | HidNpadStyle::Gc => (clamped_x, clamped_y),
+    }
+}
+
+/// Encodes authentic Horizon OS `nn::hid::SixAxisSensorHandle` words for `(npad_id, style)`.
+///
+/// - `Fullkey`, `Handheld`, `JoyLeft`, `JoyRight`: 1 sensor handle.
+/// - `JoyDual`: 2 sensor handles (Left = `device_index 0`, Right = `device_index 1`).
+/// - `Gc` or invalid `npad_id`: empty list.
+#[must_use]
+pub fn get_six_axis_sensor_handles(npad_id: u32, style: HidNpadStyle) -> Vec<u32> {
+    if !is_valid_npad_id_type(npad_id) {
+        return Vec::new();
+    }
+    let Ok(id_byte) = u8::try_from(npad_id) else {
+        return Vec::new();
+    };
+    let style_idx = style.npad_style_index();
+    let pack = |dev_idx: u8| -> u32 { u32::from_le_bytes([style_idx, id_byte, dev_idx, 0]) };
+    match style {
+        HidNpadStyle::Fullkey | HidNpadStyle::Handheld | HidNpadStyle::JoyLeft => vec![pack(0)],
+        HidNpadStyle::JoyRight => vec![pack(1)],
+        HidNpadStyle::JoyDual => vec![pack(0), pack(1)],
+        HidNpadStyle::Gc => Vec::new(),
+    }
+}
+
+/// Single finger contact written into `TouchScreenSharedMemoryFormat` (`0x0400`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidTouchPoint {
+    /// Touch contact finger identifier.
+    pub finger_id: u32,
+    /// Horizontal touch coordinate in pixels (clamped to `0..=1280`).
+    pub x: u32,
+    /// Vertical touch coordinate in pixels (clamped to `0..=720`).
+    pub y: u32,
+    /// Horizontal contact diameter in pixels.
+    pub diameter_x: u32,
+    /// Vertical contact diameter in pixels.
+    pub diameter_y: u32,
+    /// Contact rotation angle in degrees.
+    pub rotation_angle: i32,
+    /// Touch attribute bitmask (`1 = start`, `2 = end`).
+    pub attribute: u32,
+}
+
+/// Per-player Npad slot publication status and active style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidNpadSlotConfig {
+    /// Whether this player slot is currently enabled for HID shared-memory publication.
+    pub enabled: bool,
+    /// Active Horizon OS controller style for this player slot.
+    pub style: HidNpadStyle,
+}
+
+impl Default for HidNpadSlotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: HidNpadStyle::Fullkey,
+        }
+    }
+}
+
 /// Pure Layer 1 snapshot of which Npad entries are currently enabled for HID shared-memory
 /// publication, tagged with the monotonic [`HidSharedState`] commit generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HidNpadPublicationConfig {
     /// Monotonic generation bumped strictly on committed Npad config/activation mutations.
     pub generation: u64,
-    /// Whether Player 1 (`NpadIdType::Player1 = 0`, `entry_idx = 0`) Pro Controller (`Fullkey`)
-    /// publication is enabled.
+    /// Whether Player 1 (`NpadIdType::Player1 = 0`, `entry_idx = 0`) publication is enabled.
     pub player1_fullkey_enabled: bool,
     /// Whether Handheld (`NpadIdType::Handheld = 0x20`, `entry_idx = 8`) publication is enabled.
     pub handheld_enabled: bool,
+    /// Per-player publication configs for `Player1..=Player8` (`entry_idx = 0..8`).
+    pub players: [HidNpadSlotConfig; HID_NPAD_PLAYER_SLOT_COUNT],
+    /// Whether `NpadJoyHoldType::Horizontal` is active (rotates single Joy-Con sticks).
+    pub joy_hold_horizontal: bool,
 }
 
 impl Default for HidNpadPublicationConfig {
     fn default() -> Self {
+        let mut players = [HidNpadSlotConfig::default(); HID_NPAD_PLAYER_SLOT_COUNT];
+        players[0] = HidNpadSlotConfig {
+            enabled: true,
+            style: HidNpadStyle::Fullkey,
+        };
         Self {
             generation: 0,
             player1_fullkey_enabled: true,
             handheld_enabled: true,
+            players,
+            joy_hold_horizontal: false,
+        }
+    }
+}
+
+impl HidNpadPublicationConfig {
+    fn effective_slot(self, entry_idx: usize) -> Option<HidNpadStyle> {
+        match entry_idx {
+            0 => {
+                if self.player1_fullkey_enabled && self.players[0].enabled {
+                    Some(self.players[0].style)
+                } else {
+                    None
+                }
+            }
+            1..=7 => self
+                .players
+                .get(entry_idx)
+                .filter(|slot| slot.enabled)
+                .map(|slot| slot.style),
+            HID_NPAD_HANDHELD_ENTRY_IDX => {
+                if self.handheld_enabled {
+                    Some(HidNpadStyle::Handheld)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 }
@@ -248,95 +475,286 @@ pub fn init_hid_shared_memory(buf: &mut [u8]) {
     init_hid_shared_memory_for_config(buf, HidNpadPublicationConfig::default());
 }
 
-fn write_npad_entry_header(buf: &mut [u8], entry_idx: usize, enabled: bool) {
+#[derive(Debug, Clone, Copy)]
+struct NpadHeaderSpec {
+    style_tag: u32,
+    assignment_mode: u32,
+    fk_color_attr: u32,
+    fk_body_color: u32,
+    fk_button_color: u32,
+    joy_color_attr: u32,
+    joy_left_body: u32,
+    joy_left_button: u32,
+    joy_right_body: u32,
+    joy_right_button: u32,
+    device_type: u32,
+    sys_props: i64,
+    battery: u32,
+    footer: u8,
+}
+
+const fn npad_header_spec(style: Option<HidNpadStyle>, horizontal: bool) -> NpadHeaderSpec {
+    match style {
+        Some(HidNpadStyle::Fullkey) => NpadHeaderSpec {
+            style_tag: 0x01,
+            assignment_mode: 0,
+            fk_color_attr: 0,
+            fk_body_color: HID_NPAD_PRO_BODY_COLOR,
+            fk_button_color: HID_NPAD_PRO_BUTTON_COLOR,
+            joy_color_attr: 2,
+            joy_left_body: 0,
+            joy_left_button: 0,
+            joy_right_body: 0,
+            joy_right_button: 0,
+            device_type: 0x01,
+            sys_props: 0x09,
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: 12, // SwitchProController
+        },
+        Some(HidNpadStyle::Handheld) => NpadHeaderSpec {
+            style_tag: 0x02,
+            assignment_mode: 0,
+            fk_color_attr: 2,
+            fk_body_color: 0,
+            fk_button_color: 0,
+            joy_color_attr: 0,
+            joy_left_body: HID_NPAD_JOYCON_LEFT_BODY_COLOR,
+            joy_left_button: HID_NPAD_JOYCON_LEFT_BUTTON_COLOR,
+            joy_right_body: HID_NPAD_JOYCON_RIGHT_BODY_COLOR,
+            joy_right_button: HID_NPAD_JOYCON_RIGHT_BUTTON_COLOR,
+            device_type: 0x0C,
+            sys_props: 0x09,
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: 4, // HandheldJoyConLeftJoyConRight
+        },
+        Some(HidNpadStyle::JoyDual) => NpadHeaderSpec {
+            style_tag: 0x04,
+            assignment_mode: 0,
+            fk_color_attr: 2,
+            fk_body_color: 0,
+            fk_button_color: 0,
+            joy_color_attr: 0,
+            joy_left_body: HID_NPAD_JOYCON_LEFT_BODY_COLOR,
+            joy_left_button: HID_NPAD_JOYCON_LEFT_BUTTON_COLOR,
+            joy_right_body: HID_NPAD_JOYCON_RIGHT_BODY_COLOR,
+            joy_right_button: HID_NPAD_JOYCON_RIGHT_BUTTON_COLOR,
+            device_type: 0x30,
+            sys_props: 0x09,
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: 5, // JoyDual
+        },
+        Some(HidNpadStyle::JoyLeft) => NpadHeaderSpec {
+            style_tag: 0x08,
+            assignment_mode: 1,
+            fk_color_attr: 2,
+            fk_body_color: 0,
+            fk_button_color: 0,
+            joy_color_attr: 0,
+            joy_left_body: HID_NPAD_JOYCON_LEFT_BODY_COLOR,
+            joy_left_button: HID_NPAD_JOYCON_LEFT_BUTTON_COLOR,
+            joy_right_body: 0,
+            joy_right_button: 0,
+            device_type: 0x10,
+            sys_props: if horizontal { 0x1012 } else { 0x0812 },
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: if horizontal { 8 } else { 9 },
+        },
+        Some(HidNpadStyle::JoyRight) => NpadHeaderSpec {
+            style_tag: 0x10,
+            assignment_mode: 1,
+            fk_color_attr: 2,
+            fk_body_color: 0,
+            fk_button_color: 0,
+            joy_color_attr: 0,
+            joy_left_body: 0,
+            joy_left_button: 0,
+            joy_right_body: HID_NPAD_JOYCON_RIGHT_BODY_COLOR,
+            joy_right_button: HID_NPAD_JOYCON_RIGHT_BUTTON_COLOR,
+            device_type: 0x20,
+            sys_props: if horizontal { 0x1024 } else { 0x0824 },
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: if horizontal { 10 } else { 11 },
+        },
+        Some(HidNpadStyle::Gc) => NpadHeaderSpec {
+            style_tag: 0x20,
+            assignment_mode: 0,
+            fk_color_attr: 0,
+            fk_body_color: HID_NPAD_PRO_BODY_COLOR,
+            fk_button_color: HID_NPAD_PRO_BUTTON_COLOR,
+            joy_color_attr: 2,
+            joy_left_body: 0,
+            joy_left_button: 0,
+            joy_right_body: 0,
+            joy_right_button: 0,
+            device_type: 0x01,
+            sys_props: 0x09,
+            battery: HID_NPAD_BATTERY_FULL,
+            footer: 13, // CompatibleProController
+        },
+        None => NpadHeaderSpec {
+            style_tag: 0,
+            assignment_mode: 0,
+            fk_color_attr: 2,
+            fk_body_color: 0,
+            fk_button_color: 0,
+            joy_color_attr: 2,
+            joy_left_body: 0,
+            joy_left_button: 0,
+            joy_right_body: 0,
+            joy_right_button: 0,
+            device_type: 0,
+            sys_props: 0,
+            battery: 0,
+            footer: 0,
+        },
+    }
+}
+
+fn write_npad_entry_header(
+    buf: &mut [u8],
+    entry_idx: usize,
+    style: Option<HidNpadStyle>,
+    horizontal: bool,
+) {
     let Some(entry_base) =
         HID_NPAD_SHM_OFFSET.checked_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE))
     else {
         return;
     };
-    let (style_tag, device_type, color_attr, body_color, button_color, sys_props, battery, footer): (
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        i64,
-        u32,
-        u8,
-    ) = if enabled {
-        match entry_idx {
-            HID_NPAD_PLAYER1_ENTRY_IDX => (
-                1,                       // NpadStyleSet::Fullkey
-                1,                       // DeviceType::FullKey
-                0,                       // ColorAttribute::Ok
-                HID_NPAD_PRO_BODY_COLOR, // #323232FF
-                HID_NPAD_PRO_BUTTON_COLOR,
-                0x09, // is_charging_joy_dual | is_powered_joy_dual
-                HID_NPAD_BATTERY_FULL,
-                12, // AppletFooterUiType::SwitchProController
-            ),
-            HID_NPAD_HANDHELD_ENTRY_IDX => (
-                2,    // NpadStyleSet::Handheld
-                0x0C, // handheld_left | handheld_right
-                2,    // ColorAttribute::NoController (fullkey color)
-                0,
-                0,
-                0x09,
-                HID_NPAD_BATTERY_FULL,
-                4, // AppletFooterUiType::HandheldJoyConLeftJoyConRight
-            ),
-            _ => (0, 0, 2, 0, 0, 0, 0, 0),
-        }
-    } else {
-        (0, 0, 2, 0, 0, 0, 0, 0)
-    };
-    write_u32_le(buf, entry_base, style_tag);
+    let spec = npad_header_spec(style, horizontal);
+    write_u32_le(buf, entry_base, spec.style_tag);
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_ASSIGNMENT_MODE_OFFSET),
+        spec.assignment_mode,
+    );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET),
-        color_attr,
+        spec.fk_color_attr,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET + 4),
-        body_color,
+        spec.fk_body_color,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_FULLKEY_COLOR_OFFSET + 8),
-        button_color,
+        spec.fk_button_color,
+    );
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_JOYCON_COLOR_OFFSET),
+        spec.joy_color_attr,
+    );
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_JOYCON_COLOR_OFFSET + 4),
+        spec.joy_left_body,
+    );
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_JOYCON_COLOR_OFFSET + 8),
+        spec.joy_left_button,
+    );
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_JOYCON_COLOR_OFFSET + 12),
+        spec.joy_right_body,
+    );
+    write_u32_le(
+        buf,
+        entry_base.saturating_add(HID_NPAD_JOYCON_COLOR_OFFSET + 16),
+        spec.joy_right_button,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_DEVICE_TYPE_OFFSET),
-        device_type,
+        spec.device_type,
     );
     write_i64_le(
         buf,
         entry_base.saturating_add(HID_NPAD_SYSTEM_PROPERTIES_OFFSET),
-        sys_props,
+        spec.sys_props,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET),
-        battery,
+        spec.battery,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 4),
-        battery,
+        spec.battery,
     );
     write_u32_le(
         buf,
         entry_base.saturating_add(HID_NPAD_BATTERY_LEVEL_DUAL_OFFSET + 8),
-        battery,
+        spec.battery,
     );
     if let Some(slot) = buf.get_mut(entry_base.saturating_add(HID_NPAD_APPLET_FOOTER_TYPE_OFFSET)) {
-        *slot = footer;
+        *slot = spec.footer;
+    }
+}
+
+fn init_npad_sixaxis_lifos(buf: &mut [u8], entry_base: usize, connected: bool) {
+    let attr = u32::from(connected);
+    for ring_idx in 0..HID_NPAD_SIXAXIS_LIFO_COUNT {
+        let lifo_base = entry_base
+            .saturating_add(HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET)
+            .saturating_add(ring_idx.saturating_mul(HID_NPAD_SIXAXIS_LIFO_SIZE));
+        write_i64_le(buf, lifo_base, 0);
+        write_i64_le(
+            buf,
+            lifo_base.saturating_add(0x08),
+            HID_LIFO_TOTAL_BUFFER_COUNT,
+        );
+        write_i64_le(buf, lifo_base.saturating_add(0x10), 1);
+        write_i64_le(buf, lifo_base.saturating_add(0x18), 2);
+
+        for slot in 0..2_usize {
+            let seq = i64::try_from(slot.saturating_add(1)).unwrap_or(1);
+            let slot_base = lifo_base
+                .saturating_add(0x20)
+                .saturating_add(slot.saturating_mul(HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE));
+            // AtomicStorage<SixAxisSensorState>: outer_seq (+0x00), delta_time (+0x08),
+            // sampling_number (+0x10), accel (+0x18), gyro (+0x24), rotation (+0x30),
+            // orientation 3x3 (+0x3C), attribute (+0x60).
+            write_i64_le(buf, slot_base, seq.wrapping_shl(1));
+            write_i64_le(buf, slot_base.saturating_add(0x08), 0);
+            write_i64_le(buf, slot_base.saturating_add(0x10), seq);
+            write_f32_le(buf, slot_base.saturating_add(0x18), 0.0);
+            write_f32_le(buf, slot_base.saturating_add(0x1C), 0.0);
+            write_f32_le(buf, slot_base.saturating_add(0x20), -1.0); // neutral gravity Z = -1g
+            // Identity orientation matrix: row0=(1,0,0), row1=(0,1,0), row2=(0,0,1)
+            write_f32_le(buf, slot_base.saturating_add(0x3C), 1.0);
+            write_f32_le(buf, slot_base.saturating_add(0x4C), 1.0);
+            write_f32_le(buf, slot_base.saturating_add(0x5C), 1.0);
+            write_u32_le(buf, slot_base.saturating_add(0x60), attr);
+        }
+    }
+}
+
+fn init_touch_screen_shared_memory(buf: &mut [u8]) {
+    let base = HID_TOUCH_SCREEN_SHM_OFFSET;
+    write_i64_le(buf, base, 0);
+    write_i64_le(buf, base.saturating_add(0x08), HID_LIFO_TOTAL_BUFFER_COUNT);
+    write_i64_le(buf, base.saturating_add(0x10), 1);
+    write_i64_le(buf, base.saturating_add(0x18), 2);
+    for slot in 0..2_usize {
+        let seq = i64::try_from(slot.saturating_add(1)).unwrap_or(1);
+        let slot_base = base
+            .saturating_add(0x20)
+            .saturating_add(slot.saturating_mul(HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE));
+        write_i64_le(buf, slot_base, seq.wrapping_shl(1));
+        write_i64_le(buf, slot_base.saturating_add(0x08), seq);
+        write_i32_le(buf, slot_base.saturating_add(0x10), 0); // entry_count = 0
     }
 }
 
 fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConfig) {
+    init_touch_screen_shared_memory(buf);
     init_keyboard_shared_memory(buf);
     for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
         let Some(entry_base) =
@@ -344,17 +762,13 @@ fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConf
         else {
             continue;
         };
-        let enabled = match entry_idx {
-            HID_NPAD_PLAYER1_ENTRY_IDX => cfg.player1_fullkey_enabled,
-            HID_NPAD_HANDHELD_ENTRY_IDX => cfg.handheld_enabled,
-            _ => false,
-        };
-        let connected_attr = if enabled {
+        let active_style = cfg.effective_slot(entry_idx);
+        let connected_attr = if active_style.is_some() {
             HID_NPAD_ATTR_CONNECTED_WIRED
         } else {
             0
         };
-        write_npad_entry_header(buf, entry_idx, enabled);
+        write_npad_entry_header(buf, entry_idx, active_style, cfg.joy_hold_horizontal);
 
         for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
             let lifo_base = entry_base
@@ -379,19 +793,20 @@ fn init_hid_shared_memory_for_config(buf: &mut [u8], cfg: HidNpadPublicationConf
                 write_u32_le(buf, slot_base.saturating_add(0x28), connected_attr);
             }
         }
+        init_npad_sixaxis_lifos(
+            buf,
+            entry_base,
+            active_style.is_some_and(|s| s != HidNpadStyle::Gc),
+        );
     }
 }
 
 /// Applies a deterministic HID Npad config transition (`prev_cfg -> next_cfg`) and/or live sample
 /// update to `buf`, returning `true` if any byte in `buf` was updated.
 ///
-/// - `enabled -> disabled`: clears entry header metadata and pushes a neutral disconnected LIFO
-///   entry (`buttons = 0`, `sticks = 0`, `attributes = 0`) to every generic LIFO ring of that entry.
-/// - `disabled -> enabled`: restores entry header metadata and pushes `sample.unwrap_or_default()`
-///   (connected) to the primary LIFO and neutral connected to the other generic LIFOs.
-/// - `enabled -> enabled`: pushes `sample.unwrap_or_default()` to the primary LIFO only when
-///   `sample_changed` is `true`.
-/// - `disabled -> disabled`: leaves the entry untouched.
+/// Supports all 8 player slots (`0..8`) plus `Handheld` (`8`) and all 6 controller styles
+/// (`Fullkey`, `Handheld`, `JoyDual`, `JoyLeft`, `JoyRight`, `Gc`), applying horizontal stick
+/// rotation for single Joy-Cons when `next_cfg.joy_hold_horizontal` is active.
 pub fn apply_hid_npad_publication(
     buf: &mut [u8],
     prev_cfg: HidNpadPublicationConfig,
@@ -403,82 +818,144 @@ pub fn apply_hid_npad_publication(
         return false;
     }
     let eff = sample.unwrap_or_default();
-    let buttons = eff.effective_buttons();
-    let (lx, ly, rx, ry) = eff.clamped_sticks();
+    let hold_changed = prev_cfg.joy_hold_horizontal != next_cfg.joy_hold_horizontal;
     let mut mutated = false;
-    for (entry_idx, primary_lifo, was_enabled, now_enabled) in [
-        (
-            HID_NPAD_PLAYER1_ENTRY_IDX,
-            0_usize,
-            prev_cfg.player1_fullkey_enabled,
-            next_cfg.player1_fullkey_enabled,
-        ),
-        (
-            HID_NPAD_HANDHELD_ENTRY_IDX,
-            1_usize,
-            prev_cfg.handheld_enabled,
-            next_cfg.handheld_enabled,
-        ),
-    ] {
-        match (was_enabled, now_enabled) {
-            (true, false) => {
-                write_npad_entry_header(buf, entry_idx, false);
+    for entry_idx in 0..=HID_NPAD_HANDHELD_ENTRY_IDX {
+        let prev_style = prev_cfg.effective_slot(entry_idx);
+        let next_style = next_cfg.effective_slot(entry_idx);
+        match (prev_style, next_style) {
+            (Some(_), None) => {
+                write_npad_entry_header(buf, entry_idx, None, next_cfg.joy_hold_horizontal);
                 for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
                     push_npad_entry_lifo_with_attr(buf, entry_idx, lifo_idx, 0, 0, 0, 0, 0, 0);
                 }
                 mutated = true;
             }
-            (false, true) => {
-                write_npad_entry_header(buf, entry_idx, true);
-                for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
-                    if lifo_idx == primary_lifo {
-                        push_npad_entry_lifo_with_attr(
-                            buf,
-                            entry_idx,
-                            lifo_idx,
-                            buttons,
-                            lx,
-                            ly,
-                            rx,
-                            ry,
-                            HID_NPAD_ATTR_CONNECTED_WIRED,
-                        );
-                    } else {
-                        push_npad_entry_lifo_with_attr(
-                            buf,
-                            entry_idx,
-                            lifo_idx,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            HID_NPAD_ATTR_CONNECTED_WIRED,
-                        );
-                    }
-                }
+            (None, Some(style)) => {
+                let is_primary_target = entry_idx == HID_NPAD_PLAYER1_ENTRY_IDX
+                    || entry_idx == HID_NPAD_HANDHELD_ENTRY_IDX;
+                let slot_sample = if is_primary_target {
+                    eff
+                } else {
+                    HidInputSample::default()
+                };
+                write_npad_entry_header(buf, entry_idx, Some(style), next_cfg.joy_hold_horizontal);
+                push_style_sample_to_entry(
+                    buf,
+                    entry_idx,
+                    style,
+                    slot_sample,
+                    next_cfg.joy_hold_horizontal,
+                    true,
+                );
                 mutated = true;
             }
-            (true, true) => {
-                if sample_changed {
-                    push_npad_entry_lifo_with_attr(
+            (Some(old_style), Some(new_style)) => {
+                let style_or_hold_changed =
+                    old_style != new_style || (hold_changed && new_style.is_single_joycon());
+                if style_or_hold_changed {
+                    write_npad_entry_header(
                         buf,
                         entry_idx,
-                        primary_lifo,
-                        buttons,
-                        lx,
-                        ly,
-                        rx,
-                        ry,
-                        HID_NPAD_ATTR_CONNECTED_WIRED,
+                        Some(new_style),
+                        next_cfg.joy_hold_horizontal,
+                    );
+                }
+                let is_primary_target = entry_idx == HID_NPAD_PLAYER1_ENTRY_IDX
+                    || entry_idx == HID_NPAD_HANDHELD_ENTRY_IDX;
+                if style_or_hold_changed {
+                    let slot_sample = if is_primary_target {
+                        eff
+                    } else {
+                        HidInputSample::default()
+                    };
+                    push_style_sample_to_entry(
+                        buf,
+                        entry_idx,
+                        new_style,
+                        slot_sample,
+                        next_cfg.joy_hold_horizontal,
+                        true,
+                    );
+                    mutated = true;
+                } else if sample_changed && is_primary_target {
+                    push_style_sample_to_entry(
+                        buf,
+                        entry_idx,
+                        new_style,
+                        eff,
+                        next_cfg.joy_hold_horizontal,
+                        false,
                     );
                     mutated = true;
                 }
             }
-            (false, false) => {}
+            (None, None) => {}
         }
     }
     mutated
+}
+
+fn push_style_sample_to_entry(
+    buf: &mut [u8],
+    entry_idx: usize,
+    style: HidNpadStyle,
+    sample: HidInputSample,
+    horizontal: bool,
+    neutralize_other_rings: bool,
+) {
+    let primary_lifo = style.lifo_index();
+    let (horiz_l, vert_l, rx, ry) = sample.clamped_sticks();
+    let (lx, ly) = rotate_stick_for_single_joycon(style, horizontal, horiz_l, vert_l);
+    let eff_sample = HidInputSample {
+        buttons: sample.buttons,
+        left_x: lx,
+        left_y: ly,
+        right_x: rx,
+        right_y: ry,
+    };
+    let buttons = eff_sample.effective_buttons();
+    if neutralize_other_rings {
+        for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
+            if lifo_idx == primary_lifo {
+                push_npad_entry_lifo_with_attr(
+                    buf,
+                    entry_idx,
+                    lifo_idx,
+                    buttons,
+                    lx,
+                    ly,
+                    rx,
+                    ry,
+                    HID_NPAD_ATTR_CONNECTED_WIRED,
+                );
+            } else {
+                push_npad_entry_lifo_with_attr(
+                    buf,
+                    entry_idx,
+                    lifo_idx,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HID_NPAD_ATTR_CONNECTED_WIRED,
+                );
+            }
+        }
+    } else {
+        push_npad_entry_lifo_with_attr(
+            buf,
+            entry_idx,
+            primary_lifo,
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            HID_NPAD_ATTR_CONNECTED_WIRED,
+        );
+    }
 }
 
 fn init_keyboard_shared_memory(buf: &mut [u8]) {
@@ -650,6 +1127,99 @@ pub fn push_hid_keyboard_sample(buf: &mut [u8], sample: HidKeyboardSample) -> bo
     true
 }
 
+/// Pushes a new controller sample into the exact style LIFO ring of `entry_idx` (`0..10`),
+/// applying single Joy-Con horizontal stick rotation when `horizontal` is `true`.
+pub fn push_hid_npad_sample_for_style(
+    buf: &mut [u8],
+    entry_idx: usize,
+    style: HidNpadStyle,
+    sample: HidInputSample,
+    horizontal: bool,
+) -> bool {
+    if entry_idx >= HID_NPAD_ENTRY_COUNT || buf.len() < HID_SHARED_MEMORY_SIZE {
+        return false;
+    }
+    push_style_sample_to_entry(buf, entry_idx, style, sample, horizontal, false);
+    true
+}
+
+/// Pushes a new touch-screen frame into `TouchScreenSharedMemoryFormat` (`0x0400`).
+///
+/// Caps contacts at [`HID_TOUCH_MAX_FINGERS`] (`16`) and clamps coordinates to `1280x720`.
+/// Returns `false` if `buf` is smaller than `HID_TOUCH_SCREEN_SHM_OFFSET + HID_TOUCH_SCREEN_LIFO_SIZE`.
+pub fn push_touch_screen_sample(buf: &mut [u8], touches: &[HidTouchPoint]) -> bool {
+    let min_len = HID_TOUCH_SCREEN_SHM_OFFSET.saturating_add(HID_TOUCH_SCREEN_LIFO_SIZE);
+    if buf.len() < min_len {
+        return false;
+    }
+    let lifo_base = HID_TOUCH_SCREEN_SHM_OFFSET;
+    let prev_tail = read_i64_le(buf, lifo_base.saturating_add(0x10)).unwrap_or(0);
+    let prev_count = read_i64_le(buf, lifo_base.saturating_add(0x18)).unwrap_or(0);
+    let prev_slot_idx =
+        usize::try_from(prev_tail.rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT)).unwrap_or(0);
+    let prev_slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(prev_slot_idx.saturating_mul(HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE));
+    let prev_seq = read_i64_le(buf, prev_slot_base.saturating_add(0x08)).unwrap_or(0);
+    let next_seq = prev_seq.saturating_add(1);
+    let next_tail = prev_tail
+        .saturating_add(1)
+        .rem_euclid(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_count = prev_count
+        .saturating_add(1)
+        .min(HID_LIFO_TOTAL_BUFFER_COUNT);
+    let next_slot_idx = usize::try_from(next_tail).unwrap_or(0);
+    let slot_base = lifo_base
+        .saturating_add(0x20)
+        .saturating_add(next_slot_idx.saturating_mul(HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE));
+
+    let count = touches.len().min(HID_TOUCH_MAX_FINGERS);
+    write_i64_le(buf, slot_base, next_seq.wrapping_shl(1));
+    write_i64_le(buf, slot_base.saturating_add(0x08), next_seq);
+    write_i32_le(
+        buf,
+        slot_base.saturating_add(0x10),
+        i32::try_from(count).unwrap_or(0),
+    );
+    // Clear all 16 TouchState slots before populating active touches.
+    let states_base = slot_base.saturating_add(0x18);
+    let states_end =
+        states_base.saturating_add(HID_TOUCH_MAX_FINGERS.saturating_mul(HID_TOUCH_STATE_SIZE));
+    if let Some(slice) = buf.get_mut(states_base..states_end) {
+        slice.fill(0);
+    }
+    for (idx, pt) in touches.iter().take(HID_TOUCH_MAX_FINGERS).enumerate() {
+        let off = states_base.saturating_add(idx.saturating_mul(HID_TOUCH_STATE_SIZE));
+        write_u64_le(buf, off, 0); // delta_time
+        write_u32_le(buf, off.saturating_add(0x08), pt.attribute);
+        write_u32_le(buf, off.saturating_add(0x0C), pt.finger_id);
+        write_u32_le(
+            buf,
+            off.saturating_add(0x10),
+            pt.x.min(HID_TOUCH_SENSOR_WIDTH),
+        );
+        write_u32_le(
+            buf,
+            off.saturating_add(0x14),
+            pt.y.min(HID_TOUCH_SENSOR_HEIGHT),
+        );
+        write_u32_le(buf, off.saturating_add(0x18), pt.diameter_x);
+        write_u32_le(buf, off.saturating_add(0x1C), pt.diameter_y);
+        write_i32_le(buf, off.saturating_add(0x20), pt.rotation_angle);
+    }
+    write_i64_le(buf, lifo_base.saturating_add(0x10), next_tail);
+    write_i64_le(buf, lifo_base.saturating_add(0x18), next_count);
+    true
+}
+
+fn write_f32_le(dst: &mut [u8], offset: usize, val: f32) {
+    if let Some(end) = offset.checked_add(4)
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
 fn write_i32_le(dst: &mut [u8], offset: usize, val: i32) {
     if let Some(end) = offset.checked_add(4)
         && let Some(slice) = dst.get_mut(offset..end)
@@ -713,6 +1283,41 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 31,
         name: "ActivateKeyboard",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 66,
+        name: "StartSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 67,
+        name: "StopSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 68,
+        name: "IsSixAxisSensorFusionEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 69,
+        name: "EnableSixAxisSensorFusion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 70,
+        name: "SetSixAxisSensorFusionParameters",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 71,
+        name: "GetSixAxisSensorFusionParameters",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 72,
+        name: "ResetSixAxisSensorFusionParameters",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -929,6 +1534,32 @@ impl VibrationValue {
     }
 }
 
+/// Default `SixAxis` sensor fusion parameter 1 (`0.03`).
+pub const HID_SIXAXIS_DEFAULT_FUSION_PARAM1: f32 = 0.03;
+/// Default `SixAxis` sensor fusion parameter 2 (`0.4`).
+pub const HID_SIXAXIS_DEFAULT_FUSION_PARAM2: f32 = 0.4;
+/// Maximum tracked `SixAxis` sensor handles per `IHidServer` session (`64`).
+pub const MAX_SIXAXIS_SENSOR_HANDLES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SixAxisSensorSessionState {
+    started: bool,
+    fusion_enabled: bool,
+    fusion_param1: f32,
+    fusion_param2: f32,
+}
+
+impl Default for SixAxisSensorSessionState {
+    fn default() -> Self {
+        Self {
+            started: false,
+            fusion_enabled: true,
+            fusion_param1: HID_SIXAXIS_DEFAULT_FUSION_PARAM1,
+            fusion_param2: HID_SIXAXIS_DEFAULT_FUSION_PARAM2,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct HidNpadConfigInner {
     supported_npad_style_set: u32,
@@ -939,12 +1570,16 @@ struct HidNpadConfigInner {
     handheld_activation_mode: u64,
     active_devices_mask: u8,
     npad_deactivated: bool,
-    player1_disconnected: bool,
+    player_connected: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
+    player_styles: [HidNpadStyle; HID_NPAD_PLAYER_SLOT_COUNT],
+    player_disconnected: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
     handheld_disconnected: bool,
 }
 
 impl Default for HidNpadConfigInner {
     fn default() -> Self {
+        let mut player_connected = [false; HID_NPAD_PLAYER_SLOT_COUNT];
+        player_connected[0] = true;
         Self {
             supported_npad_style_set: 0x07, // Fullkey | Handheld | JoyDual
             supported_npad_id_types: HID_DEFAULT_SUPPORTED_NPAD_ID_TYPES,
@@ -954,7 +1589,9 @@ impl Default for HidNpadConfigInner {
             handheld_activation_mode: 0, // Dual
             active_devices_mask: 0,
             npad_deactivated: false,
-            player1_disconnected: false,
+            player_connected,
+            player_styles: [HidNpadStyle::Fullkey; HID_NPAD_PLAYER_SLOT_COUNT],
+            player_disconnected: [false; HID_NPAD_PLAYER_SLOT_COUNT],
             handheld_disconnected: false,
         }
     }
@@ -995,6 +1632,34 @@ impl HidSharedState {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Configures a player slot (`0..8`) connection state and controller style, bumping
+    /// [`Self::generation`] if the slot changed. Returns `false` if `player_idx >= 8`.
+    pub fn set_player_slot(&self, player_idx: usize, connected: bool, style: HidNpadStyle) -> bool {
+        if player_idx >= HID_NPAD_PLAYER_SLOT_COUNT {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let Some(conn_slot) = guard.player_connected.get_mut(player_idx) else {
+            return false;
+        };
+        let prev_conn = *conn_slot;
+        *conn_slot = connected;
+        let Some(style_slot) = guard.player_styles.get_mut(player_idx) else {
+            return false;
+        };
+        let prev_style = *style_slot;
+        *style_slot = style;
+        if connected && let Some(disc) = guard.player_disconnected.get_mut(player_idx) {
+            *disc = false;
+        }
+        if prev_conn != connected || prev_style != style {
+            self.bump_generation();
+        }
+        true
+    }
+
     /// Snapshots the current [`HidNpadPublicationConfig`] consistently under the config lock.
     #[must_use]
     pub fn publication_config(&self) -> HidNpadPublicationConfig {
@@ -1005,18 +1670,33 @@ impl HidSharedState {
             .supported_npad_id_types
             .get(..guard.supported_npad_id_count)
             .unwrap_or(&[]);
-        let player1_fullkey_enabled = !guard.npad_deactivated
-            && !guard.player1_disconnected
-            && (guard.supported_npad_style_set & 0x01) != 0
-            && ids.contains(&0);
+        let mut players = [HidNpadSlotConfig::default(); HID_NPAD_PLAYER_SLOT_COUNT];
+        for (idx, dst) in players.iter_mut().enumerate() {
+            let connected = guard.player_connected.get(idx).copied().unwrap_or(false);
+            let disconnected = guard.player_disconnected.get(idx).copied().unwrap_or(false);
+            let style = guard
+                .player_styles
+                .get(idx)
+                .copied()
+                .unwrap_or(HidNpadStyle::Fullkey);
+            let npad_id = u32::try_from(idx).unwrap_or(u32::MAX);
+            let enabled = !guard.npad_deactivated
+                && connected
+                && !disconnected
+                && (guard.supported_npad_style_set & style.style_bit()) != 0
+                && ids.contains(&npad_id);
+            *dst = HidNpadSlotConfig { enabled, style };
+        }
         let handheld_enabled = !guard.npad_deactivated
             && !guard.handheld_disconnected
-            && (guard.supported_npad_style_set & 0x02) != 0
+            && (guard.supported_npad_style_set & HidNpadStyle::Handheld.style_bit()) != 0
             && ids.contains(&0x20);
         HidNpadPublicationConfig {
             generation: self.generation.load(Ordering::Acquire),
-            player1_fullkey_enabled,
+            player1_fullkey_enabled: players[0].enabled,
             handheld_enabled,
+            players,
+            joy_hold_horizontal: guard.npad_joy_hold_type == 1,
         }
     }
 
@@ -1031,6 +1711,8 @@ pub struct HidServer {
     shared: Arc<HidSharedState>,
     vibration_permitted: bool,
     vibration_values: BTreeMap<u32, VibrationValue>,
+    sixaxis_sensors: BTreeMap<u32, SixAxisSensorSessionState>,
+    seven_sixaxis_timestamp_resets: u64,
     npad_style_update_event: Option<KernelObjectHandle>,
 }
 
@@ -1054,6 +1736,8 @@ impl HidServer {
             shared,
             vibration_permitted: true,
             vibration_values: BTreeMap::new(),
+            sixaxis_sensors: BTreeMap::new(),
+            seven_sixaxis_timestamp_resets: 0,
             npad_style_update_event: None,
         }
     }
@@ -1170,7 +1854,7 @@ impl HidServer {
                 guard.npad_revision = 0;
                 guard.active_devices_mask |= 0x08;
                 guard.npad_deactivated = false;
-                guard.player1_disconnected = false;
+                guard.player_disconnected = [false; HID_NPAD_PLAYER_SLOT_COUNT];
                 guard.handheld_disconnected = false;
                 self.shared.bump_generation();
                 Some(IpcResponse::ok())
@@ -1228,7 +1912,7 @@ impl HidServer {
         guard.npad_revision = revision;
         guard.active_devices_mask |= 0x08;
         guard.npad_deactivated = false;
-        guard.player1_disconnected = false;
+        guard.player_disconnected = [false; HID_NPAD_PLAYER_SLOT_COUNT];
         guard.handheld_disconnected = false;
         self.shared.bump_generation();
         Ok(())
@@ -1246,16 +1930,24 @@ impl HidServer {
             return IpcResponse::err(HID_INVALID_NPAD_ID);
         }
         let changed = match npad_id {
-            0 => {
+            0..=7 => {
                 let Ok(mut guard) = self.shared.inner.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                if guard.player1_disconnected {
+                let idx = usize::try_from(npad_id).unwrap_or(0);
+                let connected = guard.player_connected.get(idx).copied().unwrap_or(false);
+                if !connected {
                     false
+                } else if let Some(disc) = guard.player_disconnected.get_mut(idx) {
+                    if *disc {
+                        false
+                    } else {
+                        *disc = true;
+                        self.shared.bump_generation();
+                        true
+                    }
                 } else {
-                    guard.player1_disconnected = true;
-                    self.shared.bump_generation();
-                    true
+                    false
                 }
             }
             0x20 => {
@@ -1278,11 +1970,76 @@ impl HidServer {
         IpcResponse::ok()
     }
 
+    fn handle_joy_assignment_mode(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::ok();
+        };
+        if !is_valid_npad_id_type(npad_id) {
+            return IpcResponse::err(HID_INVALID_NPAD_ID);
+        }
+        let Ok(player_idx) = usize::try_from(npad_id) else {
+            return IpcResponse::ok();
+        };
+        if player_idx >= HID_NPAD_PLAYER_SLOT_COUNT {
+            return IpcResponse::ok();
+        }
+        let changed = {
+            let Ok(mut guard) = self.shared.inner.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            if guard.npad_deactivated {
+                false
+            } else {
+                let target_style = match req.cmd_id {
+                    122 => HidNpadStyle::JoyLeft,
+                    123 => match read_u64_le(req.raw_in, 16).unwrap_or(0) {
+                        0 => HidNpadStyle::JoyLeft,
+                        1 => HidNpadStyle::JoyRight,
+                        _ => return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE),
+                    },
+                    124 => {
+                        if (guard.supported_npad_style_set & HidNpadStyle::JoyDual.style_bit()) != 0
+                        {
+                            HidNpadStyle::JoyDual
+                        } else {
+                            HidNpadStyle::Fullkey
+                        }
+                    }
+                    _ => return IpcResponse::ok(),
+                };
+                if (guard.supported_npad_style_set & target_style.style_bit()) == 0 {
+                    false
+                } else if let Some(slot) = guard.player_styles.get_mut(player_idx) {
+                    if *slot == target_style {
+                        false
+                    } else {
+                        *slot = target_style;
+                        self.shared.bump_generation();
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if changed && let Some(ev) = self.npad_style_update_event {
+            let _ = ctx.signal_event(ev);
+        }
+        IpcResponse::ok()
+    }
+
     fn handle_npad_config(
         &mut self,
         ctx: &mut IpcContext<'_>,
         req: &IpcRequest<'_>,
     ) -> IpcResponse {
+        if matches!(req.cmd_id, 122..=124) {
+            return self.handle_joy_assignment_mode(ctx, req);
+        }
         if let Some(resp) = self.handle_activation_cmd(req.cmd_id) {
             return resp;
         }
@@ -1342,7 +2099,10 @@ impl HidServer {
                 let Ok(mut guard) = self.shared.inner.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.npad_joy_hold_type = hold_type;
+                if guard.npad_joy_hold_type != hold_type {
+                    guard.npad_joy_hold_type = hold_type;
+                    self.shared.bump_generation();
+                }
                 IpcResponse::ok()
             }
             121 => {
@@ -1374,6 +2134,120 @@ impl HidServer {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+
+    fn get_or_insert_sixaxis_mut(
+        &mut self,
+        handle: u32,
+    ) -> Result<&mut SixAxisSensorSessionState, ResultCode> {
+        if !self.sixaxis_sensors.contains_key(&handle)
+            && self.sixaxis_sensors.len() >= MAX_SIXAXIS_SENSOR_HANDLES
+        {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        Ok(self.sixaxis_sensors.entry(handle).or_default())
+    }
+
+    fn handle_sixaxis_cmd(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            66 | 67 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.started = req.cmd_id == 66;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            68 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let enabled = self
+                    .sixaxis_sensors
+                    .get(&handle)
+                    .is_none_or(|s| s.fusion_enabled);
+                IpcResponse::ok_raw(vec![u8::from(enabled)])
+            }
+            69 => {
+                let (Some(&flag), Some(handle)) = (req.raw_in.first(), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.fusion_enabled = (flag & 1) != 0;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            70 => {
+                let (Some(handle), Some(p1_bits), Some(p2_bits)) = (
+                    read_u32_le(req.raw_in, 0),
+                    read_u32_le(req.raw_in, 4),
+                    read_u32_le(req.raw_in, 8),
+                ) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let param1 = f32::from_bits(p1_bits);
+                let param2 = f32::from_bits(p2_bits);
+                if !param1.is_finite()
+                    || !param2.is_finite()
+                    || !(0.0..=1.0).contains(&param1)
+                    || param2 < 0.0
+                {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+                }
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.fusion_param1 = param1;
+                        state.fusion_param2 = param2;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            71 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let state = self
+                    .sixaxis_sensors
+                    .get(&handle)
+                    .copied()
+                    .unwrap_or_default();
+                let mut out = Vec::with_capacity(8);
+                out.extend_from_slice(&state.fusion_param1.to_le_bytes());
+                out.extend_from_slice(&state.fusion_param2.to_le_bytes());
+                IpcResponse::ok_raw(out)
+            }
+            72 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.fusion_param1 = HID_SIXAXIS_DEFAULT_FUSION_PARAM1;
+                        state.fusion_param2 = HID_SIXAXIS_DEFAULT_FUSION_PARAM2;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            310 => {
+                if req.raw_in.len() < 8 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.seven_sixaxis_timestamp_resets =
+                    self.seven_sixaxis_timestamp_resets.saturating_add(1);
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
 
@@ -1518,6 +2392,7 @@ impl ServiceHandler for HidServer {
             1 | 21 | 31 | 100..=104 | 106..=109 | 120..=124 | 128 | 129 => {
                 self.handle_npad_config(ctx, req)
             }
+            66..=72 | 310 => self.handle_sixaxis_cmd(req),
             // GetVibrationDeviceInfo (200): returns 8-byte VibrationDeviceInfo (LinearResonantActuator, None).
             200 => {
                 if req.raw_in.len() < 4 {
@@ -3521,6 +4396,7 @@ mod tests {
             generation: 0,
             player1_fullkey_enabled: true,
             handheld_enabled: false,
+            ..HidNpadPublicationConfig::default()
         });
         assert_eq!(
             read_entry_header_and_lifos(&boot_p1_only, HID_NPAD_PLAYER1_ENTRY_IDX, 0),
@@ -4119,5 +4995,737 @@ mod tests {
             ResultCode::SUCCESS
         );
         assert!(shared.publication_config().player1_fullkey_enabled);
+    }
+
+    #[test]
+    fn w28a1_all_six_styles_eight_players_colors_sl_sr_and_horizontal_rotation() {
+        let mut cfg = HidNpadPublicationConfig::default();
+        let styles = [
+            HidNpadStyle::Fullkey,
+            HidNpadStyle::JoyDual,
+            HidNpadStyle::JoyLeft,
+            HidNpadStyle::JoyRight,
+            HidNpadStyle::Gc,
+            HidNpadStyle::Fullkey,
+            HidNpadStyle::JoyLeft,
+            HidNpadStyle::JoyRight,
+        ];
+        for (idx, style) in styles.into_iter().enumerate() {
+            cfg.players[idx] = HidNpadSlotConfig {
+                enabled: true,
+                style,
+            };
+        }
+        cfg.joy_hold_horizontal = true;
+        let mut shm = encode_hid_shared_memory_for_config(cfg);
+
+        // Verify all 8 player slots + Handheld (entry 8) headers & colors
+        let p2_base = HID_NPAD_SHM_OFFSET + HID_NPAD_ENTRY_STRIDE; // Player 2 = JoyDual
+        assert_eq!(read_u32_le(&shm, p2_base), Some(0x04)); // style_tag JoyDual
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_JOYCON_COLOR_OFFSET),
+            Some(0)
+        ); // Ok
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_JOYCON_COLOR_OFFSET + 4),
+            Some(HID_NPAD_JOYCON_LEFT_BODY_COLOR)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_JOYCON_COLOR_OFFSET + 8),
+            Some(HID_NPAD_JOYCON_LEFT_BUTTON_COLOR)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_JOYCON_COLOR_OFFSET + 12),
+            Some(HID_NPAD_JOYCON_RIGHT_BODY_COLOR)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_JOYCON_COLOR_OFFSET + 16),
+            Some(HID_NPAD_JOYCON_RIGHT_BUTTON_COLOR)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p2_base + HID_NPAD_DEVICE_TYPE_OFFSET),
+            Some(0x30)
+        );
+        assert_eq!(shm[p2_base + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 5);
+
+        // Player 3 = JoyLeft Horizontal (style 0x08, assignment_mode=1, footer=8)
+        let p3_base = HID_NPAD_SHM_OFFSET + 2 * HID_NPAD_ENTRY_STRIDE;
+        assert_eq!(read_u32_le(&shm, p3_base), Some(0x08));
+        assert_eq!(
+            read_u32_le(&shm, p3_base + HID_NPAD_ASSIGNMENT_MODE_OFFSET),
+            Some(1)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p3_base + HID_NPAD_DEVICE_TYPE_OFFSET),
+            Some(0x10)
+        );
+        assert_eq!(shm[p3_base + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 8);
+
+        // Player 4 = JoyRight Horizontal (style 0x10, assignment_mode=1, footer=10)
+        let p4_base = HID_NPAD_SHM_OFFSET + 3 * HID_NPAD_ENTRY_STRIDE;
+        assert_eq!(read_u32_le(&shm, p4_base), Some(0x10));
+        assert_eq!(
+            read_u32_le(&shm, p4_base + HID_NPAD_ASSIGNMENT_MODE_OFFSET),
+            Some(1)
+        );
+        assert_eq!(
+            read_u32_le(&shm, p4_base + HID_NPAD_DEVICE_TYPE_OFFSET),
+            Some(0x20)
+        );
+        assert_eq!(shm[p4_base + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 10);
+
+        // Player 5 = Gc (style 0x20, ring 5, footer=13)
+        let p5_base = HID_NPAD_SHM_OFFSET + 4 * HID_NPAD_ENTRY_STRIDE;
+        assert_eq!(read_u32_le(&shm, p5_base), Some(0x20));
+        assert_eq!(shm[p5_base + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET], 13);
+
+        // Push SL/SR + stick to JoyLeft (ring 3) and JoyRight (ring 4) with horizontal rotation
+        let sample = HidInputSample {
+            buttons: npad_button::SL | npad_button::SR,
+            left_x: 10_000,
+            left_y: 20_000,
+            right_x: 0,
+            right_y: 0,
+        };
+        assert_eq!(
+            rotate_stick_for_single_joycon(HidNpadStyle::JoyLeft, true, 10_000, 20_000),
+            (-20_000, 10_000)
+        );
+        assert_eq!(
+            rotate_stick_for_single_joycon(HidNpadStyle::JoyRight, true, 10_000, 20_000),
+            (20_000, -10_000)
+        );
+        assert_eq!(
+            rotate_stick_for_single_joycon(HidNpadStyle::JoyLeft, false, 10_000, 20_000),
+            (10_000, 20_000)
+        );
+        assert_eq!(
+            rotate_stick_for_single_joycon(HidNpadStyle::Fullkey, true, 10_000, 20_000),
+            (10_000, 20_000)
+        );
+
+        assert!(HidNpadStyle::JoyLeft.is_single_joycon());
+        assert!(HidNpadStyle::JoyRight.is_single_joycon());
+        assert!(!HidNpadStyle::Fullkey.is_single_joycon());
+        assert!(!HidNpadStyle::Handheld.is_single_joycon());
+        assert!(!HidNpadStyle::JoyDual.is_single_joycon());
+        assert!(!HidNpadStyle::Gc.is_single_joycon());
+
+        let mut p1_slot_off = HidNpadPublicationConfig::default();
+        p1_slot_off.players[0].enabled = false;
+        assert_eq!(p1_slot_off.effective_slot(0), None);
+
+        let mut tiny_buf = [0u8; 64];
+        assert!(!push_hid_npad_sample_for_style(
+            &mut tiny_buf,
+            2,
+            HidNpadStyle::JoyLeft,
+            sample,
+            true
+        ));
+        assert!(push_hid_npad_sample_for_style(
+            &mut shm,
+            2,
+            HidNpadStyle::JoyLeft,
+            sample,
+            true
+        ));
+        assert!(!push_hid_npad_sample_for_style(
+            &mut shm,
+            HID_NPAD_ENTRY_COUNT,
+            HidNpadStyle::JoyLeft,
+            sample,
+            true
+        ));
+        // Read latest slot in ring 3 of entry 2 (tail moved from 1 to 2)
+        let ring3_base = p3_base + HID_NPAD_FIRST_LIFO_OFFSET + 3 * HID_NPAD_GENERIC_LIFO_SIZE;
+        let slot2 = ring3_base + 0x20 + 2 * HID_NPAD_ATOMIC_STORAGE_SIZE;
+        let btns = read_u64_le(&shm, slot2 + 0x10).unwrap();
+        assert_ne!(btns & npad_button::SL, 0);
+        assert_ne!(btns & npad_button::SR, 0);
+        assert_ne!(btns & npad_button::STICK_L_LEFT, 0); // rotated lx = -20_000 <= -16384
+        assert_eq!(
+            i32::from_le_bytes(shm[slot2 + 0x18..slot2 + 0x1C].try_into().unwrap()),
+            -20_000
+        );
+        assert_eq!(
+            i32::from_le_bytes(shm[slot2 + 0x1C..slot2 + 0x20].try_into().unwrap()),
+            10_000
+        );
+    }
+
+    #[test]
+    fn w28a1_touch_screen_lifo_init_push_clamp_and_cap() {
+        let mut shm = encode_hid_shared_memory();
+        let base = HID_TOUCH_SCREEN_SHM_OFFSET;
+        assert_eq!(
+            read_i64_le(&shm, base + 0x08),
+            Some(HID_LIFO_TOTAL_BUFFER_COUNT)
+        );
+        assert_eq!(read_i64_le(&shm, base + 0x10), Some(1));
+        assert_eq!(read_i64_le(&shm, base + 0x18), Some(2));
+        // Slot 1 has untorn outer_seq = 4, sampling_number = 2, entry_count = 0
+        let slot1 = base + 0x20 + HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE;
+        assert_eq!(read_i64_le(&shm, slot1), Some(4));
+        assert_eq!(read_i64_le(&shm, slot1 + 0x08), Some(2));
+        assert_eq!(read_u32_le(&shm, slot1 + 0x10), Some(0));
+
+        // Too-small buffer fails closed; exact minimum buffer succeeds
+        let mut tiny = [0u8; 64];
+        assert!(!push_touch_screen_sample(&mut tiny, &[]));
+        let mut exact_touch_buf =
+            vec![0u8; HID_TOUCH_SCREEN_SHM_OFFSET + HID_TOUCH_SCREEN_LIFO_SIZE];
+        assert!(push_touch_screen_sample(&mut exact_touch_buf, &[]));
+
+        // Push 18 touches (capped to 16) with out-of-range coordinates (clamped to 1280x720)
+        let mut pts = Vec::new();
+        for idx in 0..18_u32 {
+            pts.push(HidTouchPoint {
+                finger_id: idx,
+                x: if idx == 0 {
+                    2000
+                } else {
+                    idx.saturating_mul(10)
+                },
+                y: if idx == 0 {
+                    999
+                } else {
+                    idx.saturating_mul(20)
+                },
+                diameter_x: 12,
+                diameter_y: 14,
+                rotation_angle: 45,
+                attribute: 1,
+            });
+        }
+        assert!(push_touch_screen_sample(&mut shm, &pts));
+        assert_eq!(read_i64_le(&shm, base + 0x10), Some(2));
+        assert_eq!(read_i64_le(&shm, base + 0x18), Some(3));
+        let slot2 = base + 0x20 + 2 * HID_TOUCH_SCREEN_ATOMIC_STORAGE_SIZE;
+        assert_eq!(read_i64_le(&shm, slot2), Some(6));
+        assert_eq!(read_i64_le(&shm, slot2 + 0x08), Some(3));
+        assert_eq!(read_u32_le(&shm, slot2 + 0x10), Some(16));
+        let st0 = slot2 + 0x18;
+        assert_eq!(read_u32_le(&shm, st0 + 0x08), Some(1)); // attribute
+        assert_eq!(read_u32_le(&shm, st0 + 0x0C), Some(0)); // finger_id
+        assert_eq!(read_u32_le(&shm, st0 + 0x10), Some(HID_TOUCH_SENSOR_WIDTH));
+        assert_eq!(read_u32_le(&shm, st0 + 0x14), Some(HID_TOUCH_SENSOR_HEIGHT));
+        assert_eq!(read_u32_le(&shm, st0 + 0x18), Some(12));
+        assert_eq!(read_u32_le(&shm, st0 + 0x1C), Some(14));
+        assert_eq!(
+            i32::from_le_bytes(shm[st0 + 0x20..st0 + 0x24].try_into().unwrap()),
+            45
+        );
+    }
+
+    #[test]
+    fn w28a1_sixaxis_lifo_rings_and_handles() {
+        // 1. Verify SixAxis LIFOs in SHM have neutral gravity (0, 0, -1) and identity orientation
+        let mut cfg = HidNpadPublicationConfig::default();
+        cfg.players[1] = HidNpadSlotConfig {
+            enabled: true,
+            style: HidNpadStyle::Gc,
+        };
+        let shm = encode_hid_shared_memory_for_config(cfg);
+        let p1_six = HID_NPAD_SHM_OFFSET + HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET;
+        assert_eq!(
+            read_i64_le(&shm, p1_six + 0x08),
+            Some(HID_LIFO_TOTAL_BUFFER_COUNT)
+        );
+        assert_eq!(read_i64_le(&shm, p1_six + 0x10), Some(1));
+        assert_eq!(read_i64_le(&shm, p1_six + 0x18), Some(2));
+        let s1 = p1_six + 0x20 + HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE;
+        assert_eq!(read_i64_le(&shm, s1), Some(4));
+        assert_eq!(read_i64_le(&shm, s1 + 0x10), Some(2));
+        assert_eq!(
+            f32::from_le_bytes(shm[s1 + 0x20..s1 + 0x24].try_into().unwrap()),
+            -1.0
+        );
+        assert_eq!(
+            f32::from_le_bytes(shm[s1 + 0x3C..s1 + 0x40].try_into().unwrap()),
+            1.0
+        );
+        assert_eq!(
+            f32::from_le_bytes(shm[s1 + 0x4C..s1 + 0x50].try_into().unwrap()),
+            1.0
+        );
+        assert_eq!(
+            f32::from_le_bytes(shm[s1 + 0x5C..s1 + 0x60].try_into().unwrap()),
+            1.0
+        );
+        assert_eq!(read_u32_le(&shm, s1 + 0x60), Some(1)); // connected
+
+        // Gc has no SixAxis motion -> attribute is_connected == 0
+        let p2_six =
+            HID_NPAD_SHM_OFFSET + HID_NPAD_ENTRY_STRIDE + HID_NPAD_SIXAXIS_FIRST_LIFO_OFFSET;
+        let p2_s1 = p2_six + 0x20 + HID_NPAD_SIXAXIS_ATOMIC_STORAGE_SIZE;
+        assert_eq!(read_u32_le(&shm, p2_s1 + 0x60), Some(0));
+
+        // 2. Verify get_six_axis_sensor_handles
+        assert_eq!(
+            get_six_axis_sensor_handles(0, HidNpadStyle::Fullkey).len(),
+            1
+        );
+        assert_eq!(
+            get_six_axis_sensor_handles(0, HidNpadStyle::JoyDual).len(),
+            2
+        );
+        assert_eq!(
+            get_six_axis_sensor_handles(0, HidNpadStyle::JoyRight),
+            vec![u32::from_le_bytes([7, 0, 1, 0])]
+        );
+        assert_eq!(
+            get_six_axis_sensor_handles(0, HidNpadStyle::Gc),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            get_six_axis_sensor_handles(99, HidNpadStyle::Fullkey),
+            Vec::<u32>::new()
+        );
+    }
+
+    fn make_sixaxis_raw_req(cmd_id: u32, raw_in: &[u8]) -> IpcRequest<'_> {
+        IpcRequest {
+            cmd_id,
+            raw_in,
+            caller_pid: Some(1),
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: &[],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+            is_tipc: false,
+        }
+    }
+
+    #[test]
+    fn w28a1_sixaxis_ipc_raw_boundaries_and_cap() {
+        let handle = get_six_axis_sensor_handles(0, HidNpadStyle::Fullkey)[0];
+        let h_bytes = handle.to_le_bytes();
+        let mut raw_srv = HidServer::new();
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &h_bytes))
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(raw_srv.sixaxis_sensors.get(&handle).expect("h").started);
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(67, &h_bytes))
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(!raw_srv.sixaxis_sensors.get(&handle).expect("h").started);
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(310, &[0u8; 8]))
+                .result,
+            ResultCode::SUCCESS
+        );
+        for extra in 1..MAX_SIXAXIS_SENSOR_HANDLES {
+            let eh = u32::try_from(extra.saturating_add(100))
+                .unwrap()
+                .to_le_bytes();
+            assert_eq!(
+                raw_srv
+                    .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &eh))
+                    .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &h_bytes))
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            raw_srv
+                .handle_sixaxis_cmd(&make_sixaxis_raw_req(66, &9999_u32.to_le_bytes()))
+                .result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        for (cmd, bad_len) in [
+            (66_u32, 3_usize),
+            (67, 3),
+            (68, 3),
+            (69, 7),
+            (70, 11),
+            (71, 3),
+            (72, 3),
+            (310, 7),
+        ] {
+            let bad_bytes = vec![0u8; bad_len];
+            assert_eq!(
+                raw_srv
+                    .handle_sixaxis_cmd(&make_sixaxis_raw_req(cmd, &bad_bytes))
+                    .result,
+                ResultCode::CMIF_INVALID_IN_RAW_SIZE
+            );
+        }
+    }
+
+    #[test]
+    fn w28a1_sixaxis_ipc_commands() {
+        // 3. Stateful SixAxis IPC commands (66..=72, 310)
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+        let handle = get_six_axis_sensor_handles(0, HidNpadStyle::Fullkey)[0];
+        let h_bytes = handle.to_le_bytes();
+
+        // Start(66) & Stop(67) via CMIF + exact raw_in truncation & started flag checks
+        for cmd in [66_u32, 67] {
+            let f = build_cmif_req(true, &[], &[], &[], &[], &[], cmd, &h_bytes);
+            assert_eq!(
+                send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f).result,
+                ResultCode::SUCCESS
+            );
+        }
+
+        // IsFusionEnabled(68) defaults true -> EnableFusion(69, false) -> IsFusionEnabled(68) == false
+        let f68 = build_cmif_req(true, &[], &[], &[], &[], &[], 68, &h_bytes);
+        let r68_def = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f68);
+        assert_eq!(r68_def.result, ResultCode::SUCCESS);
+        assert_eq!(r68_def.raw_out.first().copied(), Some(1));
+
+        let mut raw_69 = vec![0u8; 8];
+        raw_69[0] = 0; // disable
+        raw_69[4..8].copy_from_slice(&h_bytes);
+        let f69 = build_cmif_req(true, &[], &[], &[], &[], &[], 69, &raw_69);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f69).result,
+            ResultCode::SUCCESS
+        );
+        let r68_off = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f68);
+        assert_eq!(r68_off.raw_out.first().copied(), Some(0));
+
+        // SetFusionParameters(70) -> GetFusionParameters(71) -> ResetFusionParameters(72)
+        let mut raw_70 = Vec::new();
+        raw_70.extend_from_slice(&h_bytes);
+        raw_70.extend_from_slice(&0.5_f32.to_le_bytes());
+        raw_70.extend_from_slice(&1.25_f32.to_le_bytes());
+        let f70 = build_cmif_req(true, &[], &[], &[], &[], &[], 70, &raw_70);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f70).result,
+            ResultCode::SUCCESS
+        );
+        let f71 = build_cmif_req(true, &[], &[], &[], &[], &[], 71, &h_bytes);
+        let r71 = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f71);
+        assert_eq!(r71.result, ResultCode::SUCCESS);
+        assert_eq!(
+            f32::from_le_bytes(r71.raw_out[0..4].try_into().unwrap()),
+            0.5
+        );
+        assert_eq!(
+            f32::from_le_bytes(r71.raw_out[4..8].try_into().unwrap()),
+            1.25
+        );
+
+        // Boundary (0.0, 0.0) succeeds; out-of-range / negative / NaN fusion params fail closed
+        for (p1, p2, expected_rc) in [
+            (0.0_f32, 0.0_f32, ResultCode::SUCCESS),
+            (1.5_f32, 0.4_f32, ResultCode::KERNEL_INVALID_ARGUMENT),
+            (0.5_f32, -0.1_f32, ResultCode::KERNEL_INVALID_ARGUMENT),
+            (0.5_f32, f32::NAN, ResultCode::KERNEL_INVALID_ARGUMENT),
+        ] {
+            let mut raw_70_case = Vec::new();
+            raw_70_case.extend_from_slice(&h_bytes);
+            raw_70_case.extend_from_slice(&p1.to_le_bytes());
+            raw_70_case.extend_from_slice(&p2.to_le_bytes());
+            let f70_case = build_cmif_req(true, &[], &[], &[], &[], &[], 70, &raw_70_case);
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    hid_sess,
+                    &mut mem,
+                    &f70_case
+                )
+                .result,
+                expected_rc
+            );
+        }
+
+        let f72 = build_cmif_req(true, &[], &[], &[], &[], &[], 72, &h_bytes);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f72).result,
+            ResultCode::SUCCESS
+        );
+        let r71_rst = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f71);
+        assert_eq!(
+            f32::from_le_bytes(r71_rst.raw_out[0..4].try_into().unwrap()),
+            HID_SIXAXIS_DEFAULT_FUSION_PARAM1
+        );
+
+        // ResetSevenSixAxisSensorTimestamp(310)
+        let f310 = build_cmif_req(true, &[], &[], &[], &[], &[], 310, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f310).result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn w28a1_style_set_and_joy_assignment_single_dual_no_excluded_leak() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        // Connect Player 2 as Fullkey (only connected changes), then JoyDual (only style changes),
+        // then idempotent repeat (generation stays unchanged); reject player_idx = 8
+        let g0 = shared.generation();
+        assert!(shared.set_player_slot(1, true, HidNpadStyle::Fullkey));
+        assert_eq!(shared.generation(), g0 + 1);
+        assert!(shared.set_player_slot(1, true, HidNpadStyle::JoyDual));
+        assert_eq!(shared.generation(), g0 + 2);
+        assert!(shared.set_player_slot(1, true, HidNpadStyle::JoyDual));
+        assert_eq!(shared.generation(), g0 + 2);
+        assert!(!shared.set_player_slot(8, true, HidNpadStyle::Fullkey));
+
+        // Allow Fullkey | JoyDual | JoyLeft | JoyRight (0x1D)
+        let f100 = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x1D_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f100).result,
+            ResultCode::SUCCESS
+        );
+        let prev_cfg = shared.publication_config();
+        let mut shm = encode_hid_shared_memory_for_config(prev_cfg);
+
+        // Switch Player 1 to Single Right Joy-Con (cmd 123, npad_id=0, device_type=1)
+        let mut raw_123_right = [0u8; 24];
+        raw_123_right[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        let f123 = build_cmif_req(true, &[], &[], &[], &[], &[], 123, &raw_123_right);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f123).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_right = shared.publication_config();
+        assert_eq!(cfg_right.players[0].style, HidNpadStyle::JoyRight);
+        assert!(cfg_right.players[0].enabled);
+
+        let a_sample = HidInputSample {
+            buttons: npad_button::A,
+            ..HidInputSample::default()
+        };
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            prev_cfg,
+            cfg_right,
+            Some(a_sample),
+            true
+        ));
+        // Ring 4 (JoyRight) receives A; Ring 0 (Fullkey) is neutralized (no leak!)
+        assert_eq!(
+            read_entry_header_and_lifos(&shm, 0, 4),
+            (
+                0x10,
+                0x20,
+                11,
+                npad_button::A,
+                HID_NPAD_ATTR_CONNECTED_WIRED,
+                true
+            )
+        );
+        assert_eq!(read_entry_header_and_lifos(&shm, 0, 0).3, 0);
+
+        // Switch Player 1 back to Dual (cmd 124 -> JoyDual since 0x04 is in style_set)
+        let f124 = build_cmif_req(true, &[], &[], &[], &[], &[], 124, &[0u8; 16]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f124).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_dual = shared.publication_config();
+        assert_eq!(cfg_dual.players[0].style, HidNpadStyle::JoyDual);
+
+        // Exclude JoyDual (keep only Fullkey = 0x01) -> both P1 and P2 disable (zero leak!)
+        let f100_fk = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x01_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_fk
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg_excluded = shared.publication_config();
+        assert!(!cfg_excluded.players[0].enabled);
+        assert!(!cfg_excluded.players[1].enabled);
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            cfg_dual,
+            cfg_excluded,
+            Some(a_sample),
+            true
+        ));
+        assert_eq!(read_entry_header_and_lifos(&shm, 0, 2).0, 0);
+        assert_eq!(read_entry_header_and_lifos(&shm, 1, 2).0, 0);
+
+        // Invalid joy_device_type in cmd 123 fails closed
+        let mut raw_123_bad = [0u8; 24];
+        raw_123_bad[16..24].copy_from_slice(&2_u64.to_le_bytes());
+        let f123_bad = build_cmif_req(true, &[], &[], &[], &[], &[], 123, &raw_123_bad);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f123_bad
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+    }
+
+    #[test]
+    fn w28a1_joy_assignment_modes_and_horizontal_hold_transitions() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        set.register_into(router.registry_mut()).unwrap();
+        let shared = set.hid_state();
+        let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
+        let mut mem = MockGuestMem::new();
+
+        // Allow Fullkey | JoyLeft | JoyRight (0x19, NO JoyDual)
+        let f100_no_dual =
+            build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x19_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_no_dual
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // cmd 122 switches Player 1 to JoyLeft
+        let f122 = build_cmif_req(true, &[], &[], &[], &[], &[], 122, &[0u8; 16]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f122).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_left = shared.publication_config();
+        assert_eq!(cfg_left.players[0].style, HidNpadStyle::JoyLeft);
+
+        // Horizontal hold toggle updates JoyLeft footer (9 -> 8) even with sample_changed=false
+        let mut shm = encode_hid_shared_memory_for_config(cfg_left);
+        let mut cfg_left_horiz = cfg_left;
+        cfg_left_horiz.joy_hold_horizontal = true;
+        assert!(apply_hid_npad_publication(
+            &mut shm,
+            cfg_left,
+            cfg_left_horiz,
+            None,
+            false
+        ));
+        assert_eq!(
+            shm[HID_NPAD_SHM_OFFSET + HID_NPAD_APPLET_FOOTER_TYPE_OFFSET],
+            8
+        );
+
+        // cmd 123 with device_type=1 -> JoyRight, then device_type=0 -> JoyLeft
+        let mut raw_123_r = [0u8; 24];
+        raw_123_r[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        let f123_r = build_cmif_req(true, &[], &[], &[], &[], &[], 123, &raw_123_r);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f123_r
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            shared.publication_config().players[0].style,
+            HidNpadStyle::JoyRight
+        );
+        let f123_l = build_cmif_req(true, &[], &[], &[], &[], &[], 123, &[0u8; 24]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f123_l
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            shared.publication_config().players[0].style,
+            HidNpadStyle::JoyLeft
+        );
+
+        // cmd 124 with NO JoyDual in style_set falls back to Fullkey
+        let f124 = build_cmif_req(true, &[], &[], &[], &[], &[], 124, &[0u8; 16]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f124).result,
+            ResultCode::SUCCESS
+        );
+        let cfg_fk = shared.publication_config();
+        assert_eq!(cfg_fk.players[0].style, HidNpadStyle::Fullkey);
+
+        // Horizontal hold toggle on Fullkey with sample_changed=false is a no-op
+        let mut cfg_fk_horiz = cfg_fk;
+        cfg_fk_horiz.joy_hold_horizontal = true;
+        assert!(!apply_hid_npad_publication(
+            &mut shm,
+            cfg_fk,
+            cfg_fk_horiz,
+            None,
+            false
+        ));
+
+        // Style set without JoyLeft (0x01 only): cmd 122 must NOT switch or bump generation
+        let f100_fk = build_cmif_req(true, &[], &[], &[], &[], &[], 100, &0x01_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &f100_fk
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let g_before = shared.generation();
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &f122).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(shared.generation(), g_before);
+        assert_eq!(
+            shared.publication_config().players[0].style,
+            HidNpadStyle::Fullkey
+        );
     }
 }

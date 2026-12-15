@@ -296,6 +296,7 @@ fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
     let c16 = b.const_u32(16);
     let c23 = b.const_u32(23);
     let c_sub_min_exp = b.const_u32(102);
+    let c_sub_max_exp = b.const_u32(112);
     let c_sub_shift_base = b.const_u32(126);
     let c_sign_mask = b.const_u32(0x8000);
     let c_abs_mask = b.const_u32(0x7FFF_FFFF);
@@ -323,8 +324,21 @@ fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
     let rounded = spv_bin(b, OP_IADD, u32_ty, shifted, round_bias);
     let normal_res = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, rounded, c13);
 
-    // Subnormal / underflow path: abs < 0x3880_0000 (shift clamped to 14..=24 to avoid UB).
+    // Subnormal / underflow path: abs < 0x3880_0000 (exp clamped to 102..=112 so shift is in 14..=24).
     let exp_f32 = spv_bin(b, OP_SHIFT_RIGHT_LOGICAL, u32_ty, abs, c23);
+    let clamped_lo = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[
+            u32_ty,
+            clamped_lo,
+            b.glsl_ext_id,
+            GLSL_UMAX,
+            exp_f32,
+            c_sub_min_exp,
+        ],
+    );
     let clamped_exp = b.alloc_id();
     push_op(
         &mut b.body,
@@ -333,9 +347,9 @@ fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
             u32_ty,
             clamped_exp,
             b.glsl_ext_id,
-            GLSL_UMAX,
-            exp_f32,
-            c_sub_min_exp,
+            GLSL_UMIN,
+            clamped_lo,
+            c_sub_max_exp,
         ],
     );
     let shift = spv_bin(b, OP_ISUB, u32_ty, c_sub_shift_base, clamped_exp);
@@ -411,7 +425,7 @@ fn emit_unpack_half_2x16(
 #[cfg(test)]
 mod tests {
     use crate::backend::spirv::emit_spirv;
-    use crate::backend::spirv::ops::{GLSL_UMAX, OP_EXT_INST, OP_SELECT};
+    use crate::backend::spirv::ops::{GLSL_UMAX, GLSL_UMIN, OP_EXT_INST, OP_SELECT};
     use crate::contract::{DeviceCaps, ShaderStage};
     use crate::ir::{Inst, IrProgram, IrType};
 
@@ -446,12 +460,17 @@ mod tests {
             !ops.iter()
                 .any(|(op, args)| *op == OP_EXT_INST && args.get(3) == Some(&58))
         );
-        // Must emit GLSL UMax (clamping subnormal shift) and OpSelects for RN/subnormal/overflow/NaN.
+        // Must emit GLSL UMax (102) and UMin (112) clamping subnormal shift to 14..=24.
         let umax_cnt = ops
             .iter()
             .filter(|(op, args)| *op == OP_EXT_INST && args.get(3) == Some(&GLSL_UMAX))
             .count();
         assert_eq!(umax_cnt, 2);
+        let umin_cnt = ops
+            .iter()
+            .filter(|(op, args)| *op == OP_EXT_INST && args.get(3) == Some(&GLSL_UMIN))
+            .count();
+        assert_eq!(umin_cnt, 2);
         let sel_cnt = ops.iter().filter(|(op, _)| *op == OP_SELECT).count();
         assert!(sel_cnt >= 10, "expected >= 10 OpSelects, got {sel_cnt}");
     }

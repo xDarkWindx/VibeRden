@@ -1,13 +1,14 @@
 //! Horizon OS `nvdrv` / `nvdrv:a` / `nvdrv:s` / `nvdrv:t` pure Layer 1 service
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! Implements `nvdrv::INvDrvServices` and the 5 Tegra X1 character devices required for Phase 1
-//! homebrew and Switch 1 GPU initialization:
+//! Implements `nvdrv::INvDrvServices` and the Tegra X1 character devices required for Phase 1
+//! homebrew, Switch 1 GPU, and multimedia initialization:
 //! - `/dev/nvmap` (group `0x01`)
 //! - `/dev/nvhost-ctrl` (group `0x00`)
 //! - `/dev/nvhost-ctrl-gpu` (group `'G'` = `0x47`)
 //! - `/dev/nvhost-as-gpu` (group `'A'` = `0x41`)
 //! - `/dev/nvhost-gpu` (groups `0x00`, `'H'` = `0x48`, `'G'` = `0x47`)
+//! - `/dev/nvhost-nvdec`, `/dev/nvhost-nvdec1`, `/dev/nvhost-vic` (groups `0x00`, `'H'` = `0x48`)
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,6 +21,10 @@ use crate::ipc::{
     MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::nvdec::{
+    FailClosedNvdecSink, NullNvdecMemory, NvdecCodecId, NvdecDecodeRequest, NvdecVideoSink,
+    nvdec_method, vic_method,
+};
 
 /// Invalid file descriptor sentinel returned by `nvdrv::Open` on failure.
 pub const INVALID_NVDRV_FD: i32 = -1;
@@ -43,6 +48,13 @@ const MAPPING_FLAG_REMAP: u32 = 1 << 8;
 
 const SUBMIT_FLAG_FENCE_WAIT: u32 = 1;
 const SUBMIT_FLAG_FENCE_INCREMENT: u32 = 1 << 1;
+
+const MAX_MULTIMEDIA_MAP_ENTRIES: usize = 64;
+const MAX_MULTIMEDIA_SUBMIT_ITEMS: usize = 64;
+const MULTIMEDIA_IOVA_BASE: u32 = 0x1000_0000;
+const THI_METHOD_INC_SYNCPT: u32 = 0x00;
+const THI_METHOD_SET_METHOD0: u32 = 0x10;
+const THI_METHOD_SET_METHOD1: u32 = 0x11;
 const SUBMIT_FLAG_INCREMENT_VALUE: u32 = 1 << 8;
 
 const GPU_CHAR_STRUCT_SIZE: usize = 0xA0;
@@ -693,6 +705,68 @@ impl NvHostGpuState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultimediaDeviceKind {
+    Nvdec,
+    Nvdec1,
+    Vic,
+}
+
+impl MultimediaDeviceKind {
+    const fn is_nvdec(self) -> bool {
+        matches!(self, Self::Nvdec | Self::Nvdec1)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NvHostMultimediaState {
+    kind: MultimediaDeviceKind,
+    channel_syncpoint: u32,
+    nvmap_fd: i32,
+    timeout: u32,
+    gpfifo_allocated: bool,
+    mapped_handles: BTreeMap<u32, u32>,
+    next_iova: u32,
+    thi_method_0: u32,
+    nvdec_req: NvdecDecodeRequest,
+    vic_control_params: u32,
+    vic_config_offset: u64,
+    vic_luma_offset: u64,
+    vic_chroma_u_offset: u64,
+    vic_chroma_v_offset: u64,
+    submit_count: u64,
+}
+
+impl NvHostMultimediaState {
+    const fn new(kind: MultimediaDeviceKind, channel_syncpoint: u32) -> Self {
+        Self {
+            kind,
+            channel_syncpoint,
+            nvmap_fd: INVALID_NVDRV_FD,
+            timeout: 0,
+            gpfifo_allocated: false,
+            mapped_handles: BTreeMap::new(),
+            next_iova: MULTIMEDIA_IOVA_BASE,
+            thi_method_0: 0,
+            nvdec_req: NvdecDecodeRequest {
+                application_id: 0,
+                codec: None,
+                control_params: 0,
+                in_buf_offset: 0,
+                pic_info_offset: 0,
+                luma_out_offset: 0,
+                chroma_out_offset: 0,
+            },
+            vic_control_params: 0,
+            vic_config_offset: 0,
+            vic_luma_offset: 0,
+            vic_chroma_u_offset: 0,
+            vic_chroma_v_offset: 0,
+            submit_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum OpenDevice {
     Map,
@@ -700,6 +774,7 @@ enum OpenDevice {
     HostCtrlGpu,
     HostAsGpu(Box<NvHostAsGpuState>),
     HostGpu(Box<NvHostGpuState>),
+    HostMultimedia(Box<NvHostMultimediaState>),
 }
 
 /// Read-only view of a GPU channel's bound `/dev/nvhost-as-gpu` address space and `/dev/nvmap`
@@ -983,6 +1058,10 @@ pub struct NvDrvState {
     gpfifo_entries_rejected: u64,
     gpfifo_empty_submits: u64,
     gpu_backend: Option<SharedGpuChannelBackend>,
+    nvdec_sink: Box<dyn NvdecVideoSink>,
+    nvdec_submits: u64,
+    vic_submits: u64,
+    nvdec_errors: u64,
 }
 
 impl fmt::Debug for NvDrvState {
@@ -997,7 +1076,10 @@ impl fmt::Debug for NvDrvState {
             .field("gpfifo_entries_rejected", &self.gpfifo_entries_rejected)
             .field("gpfifo_empty_submits", &self.gpfifo_empty_submits)
             .field("gpu_backend_attached", &self.gpu_backend.is_some())
-            .finish()
+            .field("nvdec_submits", &self.nvdec_submits)
+            .field("vic_submits", &self.vic_submits)
+            .field("nvdec_errors", &self.nvdec_errors)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1021,7 +1103,35 @@ impl NvDrvState {
             gpfifo_entries_rejected: 0,
             gpfifo_empty_submits: 0,
             gpu_backend: None,
+            nvdec_sink: Box::new(FailClosedNvdecSink),
+            nvdec_submits: 0,
+            vic_submits: 0,
+            nvdec_errors: 0,
         }
+    }
+
+    /// Replaces the [`NvdecVideoSink`] invoked on `/dev/nvhost-nvdec` and `/dev/nvhost-nvdec1`
+    /// `EXECUTE` commands.
+    pub fn set_nvdec_sink(&mut self, sink: Box<dyn NvdecVideoSink>) {
+        self.nvdec_sink = sink;
+    }
+
+    /// Returns the monotonic count of NVDEC `EXECUTE` submissions processed.
+    #[must_use]
+    pub const fn nvdec_submits(&self) -> u64 {
+        self.nvdec_submits
+    }
+
+    /// Returns the monotonic count of VIC `EXECUTE` submissions processed.
+    #[must_use]
+    pub const fn vic_submits(&self) -> u64 {
+        self.vic_submits
+    }
+
+    /// Returns the monotonic count of failed NVDEC decode submissions.
+    #[must_use]
+    pub const fn nvdec_errors(&self) -> u64 {
+        self.nvdec_errors
     }
 
     /// Attaches a GPU command-channel backend for non-empty `/dev/nvhost-gpu` `SubmitGpfifo`
@@ -1086,13 +1196,49 @@ impl NvDrvState {
                 };
                 OpenDevice::HostGpu(Box::new(NvHostGpuState::new(syncpt)))
             }
+            "/dev/nvhost-nvdec" => {
+                let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
+                    return Err(NvResult::InsufficientMemory);
+                };
+                OpenDevice::HostMultimedia(Box::new(NvHostMultimediaState::new(
+                    MultimediaDeviceKind::Nvdec,
+                    syncpt,
+                )))
+            }
+            "/dev/nvhost-nvdec1" => {
+                let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
+                    return Err(NvResult::InsufficientMemory);
+                };
+                OpenDevice::HostMultimedia(Box::new(NvHostMultimediaState::new(
+                    MultimediaDeviceKind::Nvdec1,
+                    syncpt,
+                )))
+            }
+            "/dev/nvhost-vic" => {
+                let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
+                    return Err(NvResult::InsufficientMemory);
+                };
+                OpenDevice::HostMultimedia(Box::new(NvHostMultimediaState::new(
+                    MultimediaDeviceKind::Vic,
+                    syncpt,
+                )))
+            }
             _ => return Err(NvResult::FileOperationFailed),
         };
 
         let fd = self.next_fd;
         let Some(next_fd) = fd.checked_add(1) else {
-            if let OpenDevice::HostGpu(gpu) = device {
-                self.syncpoints.free_syncpoint(gpu.channel_syncpoint);
+            match device {
+                OpenDevice::HostGpu(gpu) => {
+                    self.syncpoints.free_syncpoint(gpu.channel_syncpoint);
+                }
+                OpenDevice::HostMultimedia(mm) => {
+                    self.syncpoints.free_syncpoint(mm.channel_syncpoint);
+                }
+                OpenDevice::Map
+                | OpenDevice::HostCtrl(_)
+                | OpenDevice::HostCtrlGpu
+                | OpenDevice::HostAsGpu(_) => {}
             }
             return Err(NvResult::ResourceError);
         };
@@ -1114,6 +1260,12 @@ impl NvDrvState {
             OpenDevice::HostAsGpu(as_gpu) => {
                 for mapping in as_gpu.mapping_map.values() {
                     self.nvmap.unpin(mapping.handle);
+                }
+            }
+            OpenDevice::HostMultimedia(mm) => {
+                self.syncpoints.free_syncpoint(mm.channel_syncpoint);
+                for &handle in mm.mapped_handles.keys() {
+                    self.nvmap.unpin(handle);
                 }
             }
             OpenDevice::Map | OpenDevice::HostCtrl(_) | OpenDevice::HostCtrlGpu => {}
@@ -1141,7 +1293,9 @@ impl NvDrvState {
                 1..=3 => Ok(false),
                 _ => Err(NvResult::BadParameter),
             },
-            OpenDevice::Map | OpenDevice::HostAsGpu(_) => Err(NvResult::BadParameter),
+            OpenDevice::Map | OpenDevice::HostAsGpu(_) | OpenDevice::HostMultimedia(_) => {
+                Err(NvResult::BadParameter)
+            }
         }
     }
 
@@ -1168,6 +1322,10 @@ impl NvDrvState {
             DeviceKind::HostGpu => {
                 self.nvhost_gpu_ioctl1(state_arc, fd, ioctl, input, output, gpu_time_ns)
             }
+            DeviceKind::NvHostNvdec | DeviceKind::NvHostNvdec1 | DeviceKind::NvHostVic => (
+                self.nvhost_multimedia_ioctl1(fd, ioctl, input, output),
+                None,
+            ),
         };
         (res, Some(dev_tag.path()), pending)
     }
@@ -1199,6 +1357,10 @@ impl NvDrvState {
                 output,
                 gpu_time_ns,
             ),
+            DeviceKind::NvHostNvdec | DeviceKind::NvHostNvdec1 | DeviceKind::NvHostVic => (
+                self.nvhost_multimedia_ioctl2(fd, ioctl, input, inline_input, output),
+                None,
+            ),
             DeviceKind::Map
             | DeviceKind::HostCtrl
             | DeviceKind::HostCtrlGpu
@@ -1225,9 +1387,12 @@ impl NvDrvState {
             DeviceKind::HostAsGpu => {
                 self.nvhost_as_gpu_ioctl3(fd, ioctl, input, output, inline_output)
             }
-            DeviceKind::Map | DeviceKind::HostCtrl | DeviceKind::HostGpu => {
-                NvResult::NotImplemented
-            }
+            DeviceKind::Map
+            | DeviceKind::HostCtrl
+            | DeviceKind::HostGpu
+            | DeviceKind::NvHostNvdec
+            | DeviceKind::NvHostNvdec1
+            | DeviceKind::NvHostVic => NvResult::NotImplemented,
         };
         (res, Some(dev_tag.path()))
     }
@@ -2802,6 +2967,510 @@ impl NvDrvState {
             mappings: Some(mappings),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Devices 6-8: /dev/nvhost-nvdec, /dev/nvhost-nvdec1, /dev/nvhost-vic
+    // -------------------------------------------------------------------------
+
+    fn nvhost_multimedia_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        match (ioctl.group, ioctl.cmd) {
+            (0x00, 0x01) => self.mm_submit(fd, input, None, output),
+            (0x00, 0x02) => self.mm_get_syncpoint(fd, input, output),
+            (0x00, 0x03) => {
+                let mut buf = load_fixed::<8>(input);
+                put_u32_le(&mut buf, 4, 0);
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (0x00, 0x07) | (b'H', 0x03) => {
+                let buf = load_fixed::<4>(input);
+                let timeout = get_u32_le(&buf, 0);
+                if let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) {
+                    mm.timeout = timeout;
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (0x00, 0x09) => self.mm_map_buffer(fd, input, output),
+            (0x00, 0x0A) => self.mm_unmap_buffer(fd, input, output),
+            (0x00, 0x23) => self.mm_get_clk_rate(fd, input, output),
+            (b'H', 0x01) => {
+                let buf = load_fixed::<4>(input);
+                let nvmap_fd = get_i32_le(&buf, 0);
+                if let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) {
+                    mm.nvmap_fd = nvmap_fd;
+                }
+                store_fixed(output, &buf);
+                NvResult::Success
+            }
+            (b'H', 0x08 | 0x1B) => self.mm_submit_gpfifo(fd, input, None, output),
+            (b'H', 0x18 | 0x1A) => self.mm_alloc_gpfifo_ex(fd, input, output),
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn nvhost_multimedia_ioctl2(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        inline_input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        match (ioctl.group, ioctl.cmd) {
+            (0x00, 0x01) => self.mm_submit(fd, input, Some(inline_input), output),
+            (b'H', 0x08 | 0x1B) => self.mm_submit_gpfifo(fd, input, Some(inline_input), output),
+            _ => NvResult::NotImplemented,
+        }
+    }
+
+    fn mm_get_syncpoint(&self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<8>(input);
+        let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get(&fd) else {
+            store_fixed(output, &buf);
+            return NvResult::FileNotFound;
+        };
+        put_u32_le(&mut buf, 4, mm.channel_syncpoint);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn mm_get_clk_rate(&self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<8>(input);
+        let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get(&fd) else {
+            store_fixed(output, &buf);
+            return NvResult::FileNotFound;
+        };
+        if !mm.kind.is_nvdec() {
+            store_fixed(output, &buf);
+            return NvResult::NotImplemented;
+        }
+        put_u32_le(&mut buf, 0, 0);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn mm_alloc_gpfifo_ex(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let mut buf = load_fixed::<32>(input);
+        let syncpoint_id = {
+            let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                store_fixed(output, &buf);
+                return NvResult::FileNotFound;
+            };
+            if mm.gpfifo_allocated {
+                store_fixed(output, &buf);
+                return NvResult::AlreadyAllocated;
+            }
+            mm.gpfifo_allocated = true;
+            mm.channel_syncpoint
+        };
+        let max_val = self
+            .syncpoints
+            .slot(syncpoint_id)
+            .map_or(0, |slot| slot.max_val);
+        let fence_id = i32::try_from(syncpoint_id).unwrap_or(0);
+        put_i32_le(&mut buf, 12, fence_id);
+        put_u32_le(&mut buf, 16, max_val);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn mm_map_buffer(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        if input.len() < 12 {
+            return NvResult::InvalidSize;
+        }
+        let num_entries = usize::try_from(get_u32_le(input, 0)).unwrap_or(usize::MAX);
+        if num_entries > MAX_MULTIMEDIA_MAP_ENTRIES {
+            return NvResult::BadValue;
+        }
+        let Some(needed_bytes) = num_entries.checked_mul(8).and_then(|n| n.checked_add(12)) else {
+            return NvResult::InvalidSize;
+        };
+        if input.len() < needed_bytes {
+            return NvResult::InvalidSize;
+        }
+
+        let mut handles = Vec::with_capacity(num_entries);
+        for idx in 0..num_entries {
+            let off = 12usize.saturating_add(idx.saturating_mul(8));
+            let handle = get_u32_le(input, off);
+            if handle == 0 || self.nvmap.get_public(handle).is_none() {
+                return NvResult::BadValue;
+            }
+            handles.push(handle);
+        }
+
+        let mut out_copy = input.get(..needed_bytes).unwrap_or(&[]).to_vec();
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let aligned_size = self
+                .nvmap
+                .get_public(handle)
+                .and_then(|h| u32::try_from(h.size).ok())
+                .unwrap_or(0x1000)
+                .max(0x1000);
+            let mapped_addr = {
+                let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                    return NvResult::FileNotFound;
+                };
+                if let Some(&existing) = mm.mapped_handles.get(&handle) {
+                    existing
+                } else {
+                    let addr = mm.next_iova;
+                    let Some(next_iova) = addr.checked_add(aligned_size) else {
+                        return NvResult::InsufficientMemory;
+                    };
+                    mm.next_iova = next_iova;
+                    mm.mapped_handles.insert(handle, addr);
+                    let _ = self.nvmap.pin(handle);
+                    addr
+                }
+            };
+            let addr_off = 12usize
+                .saturating_add(idx.saturating_mul(8))
+                .saturating_add(4);
+            put_u32_le(&mut out_copy, addr_off, mapped_addr);
+        }
+
+        store_fixed(output, &out_copy);
+        NvResult::Success
+    }
+
+    fn mm_unmap_buffer(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        if input.len() < 12 {
+            return NvResult::InvalidSize;
+        }
+        let num_entries = usize::try_from(get_u32_le(input, 0)).unwrap_or(usize::MAX);
+        if num_entries > MAX_MULTIMEDIA_MAP_ENTRIES {
+            return NvResult::BadValue;
+        }
+        let Some(needed_bytes) = num_entries.checked_mul(8).and_then(|n| n.checked_add(12)) else {
+            return NvResult::InvalidSize;
+        };
+        if input.len() < needed_bytes {
+            return NvResult::InvalidSize;
+        }
+
+        let mut out_copy = input.get(..needed_bytes).unwrap_or(&[]).to_vec();
+        let mut to_unpin = Vec::new();
+        {
+            let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            for idx in 0..num_entries {
+                let off = 12usize.saturating_add(idx.saturating_mul(8));
+                let handle = get_u32_le(input, off);
+                if mm.mapped_handles.remove(&handle).is_some() {
+                    to_unpin.push(handle);
+                }
+                put_u32_le(&mut out_copy, off.saturating_add(4), 0);
+            }
+        }
+        for handle in to_unpin {
+            self.nvmap.unpin(handle);
+        }
+        store_fixed(output, &out_copy);
+        NvResult::Success
+    }
+
+    fn mm_submit(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        inline_words: Option<&[u8]>,
+        output: &mut [u8],
+    ) -> NvResult {
+        if input.len() < 16 {
+            return NvResult::InvalidSize;
+        }
+        let cmd_buf_count = usize::try_from(get_u32_le(input, 0)).unwrap_or(usize::MAX);
+        let reloc_count = usize::try_from(get_u32_le(input, 4)).unwrap_or(usize::MAX);
+        let syncpt_count = usize::try_from(get_u32_le(input, 8)).unwrap_or(usize::MAX);
+        let fence_count = usize::try_from(get_u32_le(input, 12)).unwrap_or(usize::MAX);
+        if cmd_buf_count > MAX_MULTIMEDIA_SUBMIT_ITEMS
+            || reloc_count > MAX_MULTIMEDIA_SUBMIT_ITEMS
+            || syncpt_count > MAX_MULTIMEDIA_SUBMIT_ITEMS
+            || fence_count > MAX_MULTIMEDIA_SUBMIT_ITEMS
+        {
+            return NvResult::BadValue;
+        }
+
+        let cmd_bytes = cmd_buf_count.saturating_mul(12);
+        let reloc_bytes = reloc_count.saturating_mul(16);
+        let shift_bytes = reloc_count.saturating_mul(4);
+        let syncpt_bytes = syncpt_count.saturating_mul(20);
+        let fence_bytes = fence_count.saturating_mul(4);
+
+        let syncpt_off = 16usize
+            .saturating_add(cmd_bytes)
+            .saturating_add(reloc_bytes)
+            .saturating_add(shift_bytes);
+        let fence_off = syncpt_off.saturating_add(syncpt_bytes);
+        let total_needed = fence_off.saturating_add(fence_bytes);
+        if input.len() < total_needed {
+            return NvResult::InvalidSize;
+        }
+
+        // Validate every SyncptIncr before mutating any state.
+        let mut syncpt_incrs = Vec::with_capacity(syncpt_count);
+        for idx in 0..syncpt_count {
+            let off = syncpt_off.saturating_add(idx.saturating_mul(20));
+            let id = get_u32_le(input, off);
+            let increments = get_u32_le(input, off.saturating_add(4));
+            if self.syncpoints.slot(id).is_none() {
+                return NvResult::BadValue;
+            }
+            syncpt_incrs.push((id, increments));
+        }
+
+        if let Some(raw_words) = inline_words
+            && !raw_words.is_empty()
+            && let Err(err) = self.execute_multimedia_command_bytes(fd, raw_words)
+        {
+            return err;
+        }
+
+        let mut out_copy = input.get(..total_needed).unwrap_or(&[]).to_vec();
+        for (idx, (id, increments)) in syncpt_incrs.into_iter().enumerate() {
+            let new_val = self.syncpoints.increment_sync(id, increments).unwrap_or(0);
+            let dst_off = fence_off.saturating_add(idx.saturating_mul(4));
+            if let Some(slot) = out_copy.get_mut(dst_off..dst_off.saturating_add(4)) {
+                slot.copy_from_slice(&new_val.to_le_bytes());
+            }
+        }
+        if let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) {
+            mm.submit_count = mm.submit_count.saturating_add(1);
+        }
+        store_fixed(output, &out_copy);
+        NvResult::Success
+    }
+
+    fn mm_submit_gpfifo(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        inline_input: Option<&[u8]>,
+        output: &mut [u8],
+    ) -> NvResult {
+        if input.len() < 24 {
+            return NvResult::InvalidSize;
+        }
+        let mut buf = load_fixed::<24>(input);
+        let flags = get_u32_le(&buf, 12);
+        let fence_val_in = get_u32_le(&buf, 20);
+        let fence_increment = (flags & SUBMIT_FLAG_FENCE_INCREMENT) != 0;
+        let increment_value = (flags & SUBMIT_FLAG_INCREMENT_VALUE) != 0;
+
+        let cmd_bytes = match inline_input {
+            Some(inl) => inl,
+            None => input.get(24..).unwrap_or(&[]),
+        };
+        if !cmd_bytes.is_empty()
+            && let Err(err) = self.execute_multimedia_command_bytes(fd, cmd_bytes)
+        {
+            store_fixed(output, &buf);
+            return err;
+        }
+
+        let syncpoint_id = {
+            let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                store_fixed(output, &buf);
+                return NvResult::FileNotFound;
+            };
+            mm.submit_count = mm.submit_count.saturating_add(1);
+            mm.channel_syncpoint
+        };
+        let inc_base = if fence_increment { 2u32 } else { 0u32 };
+        let inc_extra = if increment_value { fence_val_in } else { 0u32 };
+        let delta = inc_base.wrapping_add(inc_extra);
+        let new_val = self
+            .syncpoints
+            .increment_sync(syncpoint_id, delta)
+            .unwrap_or(0);
+        let fence_id = i32::try_from(syncpoint_id).unwrap_or(0);
+        put_u32_le(&mut buf, 12, 0);
+        put_i32_le(&mut buf, 16, fence_id);
+        put_u32_le(&mut buf, 20, new_val);
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn execute_multimedia_command_bytes(
+        &mut self,
+        fd: i32,
+        cmd_bytes: &[u8],
+    ) -> Result<(), NvResult> {
+        if !cmd_bytes.len().is_multiple_of(4) {
+            return Err(NvResult::InvalidSize);
+        }
+        let mut count: u32 = 0;
+        let mut method_offset: u32 = 0;
+        let mut mask: u32 = 0;
+        let mut incrementing = false;
+
+        for chunk in cmd_bytes.as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(*chunk);
+            if mask != 0 {
+                let lsb = mask.trailing_zeros();
+                mask &= !(1u32 << lsb);
+                self.dispatch_thi_method(fd, method_offset.wrapping_add(lsb), word)?;
+                continue;
+            }
+            if count != 0 {
+                count = count.saturating_sub(1);
+                self.dispatch_thi_method(fd, method_offset, word)?;
+                if incrementing {
+                    method_offset = method_offset.wrapping_add(1);
+                }
+                continue;
+            }
+            let mode = word >> 28;
+            let offset = (word >> 16) & 0x0FFF;
+            let value = word & 0xFFFF;
+            match mode {
+                0 => {
+                    // SetClass
+                    mask = value & 0x3F;
+                    method_offset = offset;
+                }
+                1 | 2 => {
+                    // Incrementing (1) / NonIncrementing (2)
+                    count = value;
+                    method_offset = offset;
+                    incrementing = mode == 1;
+                }
+                3 => {
+                    // Mask
+                    mask = value;
+                    method_offset = offset;
+                }
+                4 => {
+                    // Immediate
+                    self.dispatch_thi_method(fd, offset, value & 0x0FFF)?;
+                }
+                _ => return Err(NvResult::BadValue),
+            }
+        }
+        if count != 0 || mask != 0 {
+            return Err(NvResult::InvalidSize);
+        }
+        Ok(())
+    }
+
+    fn dispatch_thi_method(&mut self, fd: i32, thi_method: u32, arg: u32) -> Result<(), NvResult> {
+        match thi_method {
+            THI_METHOD_INC_SYNCPT => {
+                let syncpt_id = arg & 0xFF;
+                if self.syncpoints.increment_sync(syncpt_id, 1).is_none() {
+                    return Err(NvResult::BadValue);
+                }
+                Ok(())
+            }
+            THI_METHOD_SET_METHOD0 => {
+                let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                    return Err(NvResult::FileNotFound);
+                };
+                mm.thi_method_0 = arg;
+                Ok(())
+            }
+            THI_METHOD_SET_METHOD1 => {
+                let (kind, dev_method) = {
+                    let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get(&fd) else {
+                        return Err(NvResult::FileNotFound);
+                    };
+                    (mm.kind, mm.thi_method_0)
+                };
+                if kind.is_nvdec() {
+                    self.dispatch_nvdec_method(fd, dev_method, arg)
+                } else {
+                    self.dispatch_vic_method(fd, dev_method, arg)
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn dispatch_nvdec_method(&mut self, fd: i32, method: u32, arg: u32) -> Result<(), NvResult> {
+        let mut execute_req: Option<NvdecDecodeRequest> = None;
+        {
+            let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                return Err(NvResult::FileNotFound);
+            };
+            match method {
+                nvdec_method::SET_APPLICATION_ID => {
+                    mm.nvdec_req.application_id = arg;
+                    mm.nvdec_req.codec = NvdecCodecId::from_application_id(arg);
+                }
+                nvdec_method::SET_CONTROL_PARAMS => {
+                    mm.nvdec_req.control_params = arg;
+                }
+                nvdec_method::SET_PICTURE_INFO_OFFSET => {
+                    mm.nvdec_req.pic_info_offset = u64::from(arg) << 8;
+                }
+                nvdec_method::SET_IN_BUF_BASE_OFFSET => {
+                    mm.nvdec_req.in_buf_offset = u64::from(arg) << 8;
+                }
+                nvdec_method::SET_OUTPUT_SURFACE_LUMA_OFFSET => {
+                    mm.nvdec_req.luma_out_offset = u64::from(arg) << 8;
+                }
+                nvdec_method::SET_OUTPUT_SURFACE_CHROMA_OFFSET => {
+                    mm.nvdec_req.chroma_out_offset = u64::from(arg) << 8;
+                }
+                nvdec_method::EXECUTE => {
+                    execute_req = Some(mm.nvdec_req);
+                }
+                _ => {}
+            }
+        }
+        if let Some(req) = execute_req {
+            self.nvdec_submits = self.nvdec_submits.saturating_add(1);
+            let mut mem = NullNvdecMemory;
+            if self.nvdec_sink.decode_frame(&req, &mut mem).is_err() {
+                self.nvdec_errors = self.nvdec_errors.saturating_add(1);
+                return Err(NvResult::NotSupported);
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_vic_method(&mut self, fd: i32, method: u32, arg: u32) -> Result<(), NvResult> {
+        let mut executed = false;
+        {
+            let Some(OpenDevice::HostMultimedia(mm)) = self.open_fds.get_mut(&fd) else {
+                return Err(NvResult::FileNotFound);
+            };
+            match method {
+                vic_method::SET_CONTROL_PARAMS => {
+                    mm.vic_control_params = arg;
+                }
+                vic_method::SET_CONFIG_STRUCT_OFFSET => {
+                    mm.vic_config_offset = u64::from(arg) << 8;
+                }
+                vic_method::SET_OUTPUT_SURFACE_LUMA_OFFSET => {
+                    mm.vic_luma_offset = u64::from(arg) << 8;
+                }
+                vic_method::SET_OUTPUT_SURFACE_CHROMA_U_OFFSET => {
+                    mm.vic_chroma_u_offset = u64::from(arg) << 8;
+                }
+                vic_method::SET_OUTPUT_SURFACE_CHROMA_V_OFFSET => {
+                    mm.vic_chroma_v_offset = u64::from(arg) << 8;
+                }
+                vic_method::EXECUTE => {
+                    executed = true;
+                }
+                _ => {}
+            }
+        }
+        if executed {
+            self.vic_submits = self.vic_submits.saturating_add(1);
+        }
+        Ok(())
+    }
 }
 
 fn apply_staged_sparse_remap(
@@ -2900,6 +3569,9 @@ enum DeviceKind {
     HostCtrlGpu,
     HostAsGpu,
     HostGpu,
+    NvHostNvdec,
+    NvHostNvdec1,
+    NvHostVic,
 }
 
 impl DeviceKind {
@@ -2910,6 +3582,9 @@ impl DeviceKind {
             Self::HostCtrlGpu => "/dev/nvhost-ctrl-gpu",
             Self::HostAsGpu => "/dev/nvhost-as-gpu",
             Self::HostGpu => "/dev/nvhost-gpu",
+            Self::NvHostNvdec => "/dev/nvhost-nvdec",
+            Self::NvHostNvdec1 => "/dev/nvhost-nvdec1",
+            Self::NvHostVic => "/dev/nvhost-vic",
         }
     }
 }
@@ -2921,6 +3596,11 @@ const fn device_kind(dev: &OpenDevice) -> DeviceKind {
         OpenDevice::HostCtrlGpu => DeviceKind::HostCtrlGpu,
         OpenDevice::HostAsGpu(_) => DeviceKind::HostAsGpu,
         OpenDevice::HostGpu(_) => DeviceKind::HostGpu,
+        OpenDevice::HostMultimedia(mm) => match mm.kind {
+            MultimediaDeviceKind::Nvdec => DeviceKind::NvHostNvdec,
+            MultimediaDeviceKind::Nvdec1 => DeviceKind::NvHostNvdec1,
+            MultimediaDeviceKind::Vic => DeviceKind::NvHostVic,
+        },
     }
 }
 
@@ -7480,5 +8160,704 @@ mod tests {
         assert_eq!(get_u32_le(&out_c, 12), 0);
         assert_eq!(get_i32_le(&out_c, 16), i32::try_from(ch_sp).expect("sp"));
         assert_eq!(get_u32_le(&out_c, 20), 6); // 3 + 1 (backend) + 2 (FENCE_INCREMENT)
+    }
+
+    fn encode_ch_cmd(mode: u32, offset: u32, value: u32) -> u32 {
+        (mode << 28) | ((offset & 0x0FFF) << 16) | (value & 0xFFFF)
+    }
+
+    fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len().saturating_mul(4));
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn push_thi_method(words: &mut Vec<u32>, dev_method: u32, arg: u32) {
+        // Incrementing write of 2 words starting at THI_METHOD_SET_METHOD0 (0x10 -> 0x11)
+        words.push(encode_ch_cmd(1, THI_METHOD_SET_METHOD0, 2));
+        words.push(dev_method);
+        words.push(arg);
+    }
+
+    struct RecordingNvdecSink {
+        requests: Arc<Mutex<Vec<NvdecDecodeRequest>>>,
+    }
+
+    impl NvdecVideoSink for RecordingNvdecSink {
+        fn decode_frame(
+            &mut self,
+            req: &NvdecDecodeRequest,
+            _mem: &mut dyn crate::services::nvdec::NvdecMemoryAccess,
+        ) -> Result<crate::services::nvdec::NvdecDecodedFrame, crate::services::nvdec::NvdecError>
+        {
+            self.requests
+                .lock()
+                .expect("recording sink lock")
+                .push(*req);
+            Ok(crate::services::nvdec::NvdecDecodedFrame {
+                width: 2,
+                height: 2,
+                luma: vec![16; 4],
+                chroma: vec![128; 2],
+            })
+        }
+    }
+
+    #[test]
+    fn multimedia_devices_open_ioctls_map_unmap_and_close() {
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut s = state.lock().expect("lock");
+
+        let nvmap_fd = s.open_device("/dev/nvmap").expect("open nvmap");
+        let nvdec_fd = s.open_device("/dev/nvhost-nvdec").expect("open nvdec");
+        let secondary_nvdec_fd = s.open_device("/dev/nvhost-nvdec1").expect("open nvdec1");
+        let vic_fd = s.open_device("/dev/nvhost-vic").expect("open vic");
+        assert_eq!(s.syncpoints().allocated_count(), 3);
+        assert_eq!(
+            s.validate_query_event(nvdec_fd, 0),
+            Err(NvResult::BadParameter)
+        );
+
+        // Create & allocate an nvmap handle for MAP_BUFFER / UNMAP_BUFFER
+        let mut out8 = [0u8; 8];
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, 0x2000);
+        let io_create = Ioctl::decode((3u32 << 30) | (8u32 << 16) | (0x01u32 << 8) | 0x01);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvmap_fd, io_create, &create_in, &mut out8, 0)
+                .0,
+            NvResult::Success
+        );
+        let handle = get_u32_le(&out8, 4);
+
+        // SET_NVMAP_FD, SET_TIMEOUT (both group 0x00 cmd 0x07 and group 'H' cmd 0x03)
+        let mut fd_in = [0u8; 4];
+        put_i32_le(&mut fd_in, 0, nvmap_fd);
+        let mut out4 = [0u8; 4];
+        let io_set_nvmap =
+            Ioctl::decode((1u32 << 30) | (4u32 << 16) | (u32::from(b'H') << 8) | 0x01);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_set_nvmap, &fd_in, &mut out4, 0)
+                .0,
+            NvResult::Success
+        );
+
+        let mut timeout_in = [0u8; 4];
+        put_u32_le(&mut timeout_in, 0, 5000);
+        let io_timeout_00 = Ioctl::decode((1u32 << 30) | (4u32 << 16) | 0x07);
+        let io_timeout_h =
+            Ioctl::decode((1u32 << 30) | (4u32 << 16) | (u32::from(b'H') << 8) | 0x03);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_timeout_00, &timeout_in, &mut out4, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, vic_fd, io_timeout_h, &timeout_in, &mut out4, 0)
+                .0,
+            NvResult::Success
+        );
+
+        // GET_SYNCPOINT & GET_WAITBASE
+        let io_get_sp = Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x02);
+        let io_get_wb = Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x03);
+        let mut sp_out = [0u8; 8];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_get_sp, &[0u8; 8], &mut sp_out, 0)
+                .0,
+            NvResult::Success
+        );
+        let nvdec_sp = get_u32_le(&sp_out, 4);
+        assert_ne!(nvdec_sp, 0);
+        let mut wb_out = [0xFFu8; 8];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_get_wb, &[0u8; 8], &mut wb_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&wb_out, 4), 0);
+
+        // GET_CLK_RATE succeeds on nvdec & nvdec1, NotImplemented on vic
+        let io_clk = Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x23);
+        let mut clk_out = [0xFFu8; 8];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_clk, &[0u8; 8], &mut clk_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&clk_out, 0), 0);
+        assert_eq!(
+            s.dispatch_ioctl1(
+                &state,
+                secondary_nvdec_fd,
+                io_clk,
+                &[0u8; 8],
+                &mut clk_out,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, vic_fd, io_clk, &[0u8; 8], &mut clk_out, 0)
+                .0,
+            NvResult::NotImplemented
+        );
+
+        // ALLOC_GPFIFO_EX2 succeeds once, AlreadyAllocated on second call
+        let io_alloc_gp =
+            Ioctl::decode((3u32 << 30) | (32u32 << 16) | (u32::from(b'H') << 8) | 0x1A);
+        let mut gp_out = [0u8; 32];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_alloc_gp, &[0u8; 32], &mut gp_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            get_i32_le(&gp_out, 12),
+            i32::try_from(nvdec_sp).expect("sp")
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_alloc_gp, &[0u8; 32], &mut gp_out, 0)
+                .0,
+            NvResult::AlreadyAllocated
+        );
+
+        // MAP_BUFFER pins handle and returns deterministic IOVA; re-mapping reuses same IOVA; UNMAP_BUFFER unpins
+        let mut map_in = vec![0u8; 20];
+        put_u32_le(&mut map_in, 0, 1);
+        put_u32_le(&mut map_in, 12, handle);
+        let mut map_out = vec![0u8; 20];
+        let io_map = Ioctl::decode((3u32 << 30) | (20u32 << 16) | 0x09);
+        let io_unmap = Ioctl::decode((3u32 << 30) | (20u32 << 16) | 0x0A);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &map_in, &mut map_out, 0)
+                .0,
+            NvResult::Success
+        );
+        let iova1 = get_u32_le(&map_out, 16);
+        assert_eq!(iova1, MULTIMEDIA_IOVA_BASE);
+        assert_eq!(s.nvmap().get(handle).expect("handle").pins, 1);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &map_in, &mut map_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&map_out, 16), iova1);
+        assert_eq!(s.nvmap().get(handle).expect("handle").pins, 1);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &map_in, &mut map_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&map_out, 16), 0);
+        assert_eq!(s.nvmap().get(handle).expect("handle").pins, 0);
+
+        // Map on vic_fd then close vic_fd -> auto-unpins handle and frees syncpoint
+        assert_eq!(
+            s.dispatch_ioctl1(&state, vic_fd, io_map, &map_in, &mut map_out, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(s.nvmap().get(handle).expect("handle").pins, 1);
+        assert_eq!(s.close_fd(vic_fd).0, NvResult::Success);
+        assert_eq!(s.nvmap().get(handle).expect("handle").pins, 0);
+        assert_eq!(s.syncpoints().allocated_count(), 2);
+    }
+
+    #[test]
+    fn nvdec_submit_decodes_methods_and_invokes_sink() {
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut s = state.lock().expect("lock");
+        let nvdec_fd = s.open_device("/dev/nvhost-nvdec").expect("open nvdec");
+        assert_eq!(s.nvdec_submits(), 0);
+        assert_eq!(s.vic_submits(), 0);
+        assert_eq!(s.nvdec_errors(), 0);
+
+        // Build NVDEC THI command stream: SET_APPLICATION_ID(H264=3), SET_CONTROL_PARAMS,
+        // SET_PICTURE_INFO_OFFSET, SET_IN_BUF_BASE_OFFSET, LUMA, CHROMA, EXECUTE, INC_SYNCPT
+        let mut nvdec_words = Vec::new();
+        nvdec_words.push(encode_ch_cmd(0, 0, 0xF0 << 6)); // SetClass NvDec
+        push_thi_method(&mut nvdec_words, nvdec_method::SET_APPLICATION_ID, 0x3);
+        push_thi_method(&mut nvdec_words, nvdec_method::SET_CONTROL_PARAMS, 0x2003);
+        push_thi_method(
+            &mut nvdec_words,
+            nvdec_method::SET_PICTURE_INFO_OFFSET,
+            0x10,
+        );
+        push_thi_method(&mut nvdec_words, nvdec_method::SET_IN_BUF_BASE_OFFSET, 0x20);
+        push_thi_method(
+            &mut nvdec_words,
+            nvdec_method::SET_OUTPUT_SURFACE_LUMA_OFFSET,
+            0x30,
+        );
+        push_thi_method(
+            &mut nvdec_words,
+            nvdec_method::SET_OUTPUT_SURFACE_CHROMA_OFFSET,
+            0x40,
+        );
+        push_thi_method(&mut nvdec_words, nvdec_method::EXECUTE, 0x1);
+        let nvdec_cmd_bytes = words_to_le_bytes(&nvdec_words);
+
+        // Default FailClosedNvdecSink must reject EXECUTE with NotSupported and increment nvdec_errors
+        let io_submit_gp =
+            Ioctl::decode((3u32 << 30) | (24u32 << 16) | (u32::from(b'H') << 8) | 0x1B);
+        let mut gp_in = [0u8; 24];
+        put_u32_le(&mut gp_in, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let mut gp_out = [0u8; 24];
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &nvdec_cmd_bytes,
+                &mut gp_out,
+                0
+            )
+            .0,
+            NvResult::NotSupported
+        );
+        assert_eq!(s.nvdec_submits(), 1);
+        assert_eq!(s.nvdec_errors(), 1);
+
+        // Attach RecordingNvdecSink -> succeeds, captures exact shifted offsets, increments syncpoint
+        s.set_nvdec_sink(Box::new(RecordingNvdecSink {
+            requests: Arc::clone(&recorded),
+        }));
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &nvdec_cmd_bytes,
+                &mut gp_out,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(s.nvdec_submits(), 2);
+        assert_eq!(s.nvdec_errors(), 1);
+        assert_eq!(get_u32_le(&gp_out, 20), 2); // SUBMIT_FLAG_FENCE_INCREMENT adds 2
+        let reqs = recorded.lock().expect("recorded");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0],
+            NvdecDecodeRequest {
+                application_id: 0x3,
+                codec: Some(NvdecCodecId::H264),
+                control_params: 0x2003,
+                in_buf_offset: 0x2000,
+                pic_info_offset: 0x1000,
+                luma_out_offset: 0x3000,
+                chroma_out_offset: 0x4000,
+            }
+        );
+        drop(reqs);
+
+        // SUBMIT_GPFIFO with flags=0 and fence_val_in=5 must add 0; SUBMIT_FLAG_INCREMENT_VALUE adds 5
+        let mut gp_zero = [0u8; 24];
+        put_u32_le(&mut gp_zero, 20, 5);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_zero,
+                &[],
+                &mut gp_out,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&gp_out, 20), 2);
+        let mut gp_inc_val = [0u8; 24];
+        put_u32_le(&mut gp_inc_val, 12, SUBMIT_FLAG_INCREMENT_VALUE);
+        put_u32_le(&mut gp_inc_val, 20, 5);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_inc_val,
+                &[],
+                &mut gp_out,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&gp_out, 20), 7);
+    }
+
+    #[test]
+    fn vic_submit_decodes_methods_and_increments_syncpoint() {
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut s = state.lock().expect("lock");
+        let vic_fd = s.open_device("/dev/nvhost-vic").expect("open vic");
+        assert_eq!(s.vic_submits(), 0);
+
+        // Build VIC command stream using Mask (mode 3), NonIncrementing (mode 2), and Immediate (mode 4)
+        let io_get_sp = Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x02);
+        let mut sp_out = [0u8; 8];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, vic_fd, io_get_sp, &[0u8; 8], &mut sp_out, 0)
+                .0,
+            NvResult::Success
+        );
+        let vic_sp = get_u32_le(&sp_out, 4);
+
+        let mut vic_words = Vec::new();
+        // Mask write to THI_METHOD_SET_METHOD0 (bit 0) and THI_METHOD_SET_METHOD1 (bit 1)
+        vic_words.push(encode_ch_cmd(3, THI_METHOD_SET_METHOD0, 0b11));
+        vic_words.push(vic_method::SET_CONFIG_STRUCT_OFFSET);
+        vic_words.push(0x50);
+        push_thi_method(
+            &mut vic_words,
+            vic_method::SET_OUTPUT_SURFACE_LUMA_OFFSET,
+            0x60,
+        );
+        push_thi_method(
+            &mut vic_words,
+            vic_method::SET_OUTPUT_SURFACE_CHROMA_U_OFFSET,
+            0x70,
+        );
+        push_thi_method(
+            &mut vic_words,
+            vic_method::SET_OUTPUT_SURFACE_CHROMA_V_OFFSET,
+            0x80,
+        );
+        push_thi_method(&mut vic_words, vic_method::SET_CONTROL_PARAMS, 0x1);
+        // NonIncrementing write to SET_METHOD0 then SET_METHOD1(EXECUTE)
+        vic_words.push(encode_ch_cmd(2, THI_METHOD_SET_METHOD0, 1));
+        vic_words.push(vic_method::EXECUTE);
+        vic_words.push(encode_ch_cmd(2, THI_METHOD_SET_METHOD1, 1));
+        vic_words.push(0x1);
+        // Immediate IncSyncpt on vic_sp
+        vic_words.push(encode_ch_cmd(4, THI_METHOD_INC_SYNCPT, vic_sp));
+        let vic_cmd_bytes = words_to_le_bytes(&vic_words);
+
+        // Submit via Host1x ioctl2 (group 0x00, cmd 0x01) with 1 SyncptIncr (+3) and 1 fence slot
+        let mut submit_in = vec![0u8; 16 + 20 + 4];
+        put_u32_le(&mut submit_in, 8, 1); // syncpoint_count = 1
+        put_u32_le(&mut submit_in, 12, 1); // fence_count = 1
+        put_u32_le(&mut submit_in, 16, vic_sp);
+        put_u32_le(&mut submit_in, 20, 3); // increments = 3
+        let mut submit_out = vec![0u8; submit_in.len()];
+        let io_submit = Ioctl::decode((3u32 << 30) | (40u32 << 16) | 0x01);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                vic_fd,
+                io_submit,
+                &submit_in,
+                &vic_cmd_bytes,
+                &mut submit_out,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(s.vic_submits(), 1);
+        // Syncpoint incremented by 1 (Immediate THI IncSyncpt) + 3 (SyncptIncr) = 4
+        assert_eq!(get_u32_le(&submit_out, 36), 4);
+        assert_eq!(s.syncpoints().slot(vic_sp).expect("vic_sp").min_val, 4);
+        let Some(OpenDevice::HostMultimedia(vic_mm)) = s.open_fds.get(&vic_fd) else {
+            panic!("expected HostMultimedia for vic_fd");
+        };
+        assert_eq!(vic_mm.vic_control_params, 0x1);
+        assert_eq!(vic_mm.vic_config_offset, 0x5000);
+        assert_eq!(vic_mm.vic_luma_offset, 0x6000);
+        assert_eq!(vic_mm.vic_chroma_u_offset, 0x7000);
+        assert_eq!(vic_mm.vic_chroma_v_offset, 0x8000);
+    }
+
+    #[test]
+    fn multimedia_devices_fail_closed_on_malformed_ioctls_and_commands() {
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut s = state.lock().expect("lock");
+        let nvdec_fd = s.open_device("/dev/nvhost-nvdec").expect("open nvdec");
+
+        let mut out = [0u8; 64];
+        let io_map = Ioctl::decode((3u32 << 30) | (20u32 << 16) | 0x09);
+        let io_unmap = Ioctl::decode((3u32 << 30) | (20u32 << 16) | 0x0A);
+        let io_submit = Ioctl::decode((3u32 << 30) | (16u32 << 16) | 0x01);
+        let io_submit_gp =
+            Ioctl::decode((3u32 << 30) | (24u32 << 16) | (u32::from(b'H') << 8) | 0x08);
+        let io_unknown = Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x7F);
+
+        // Truncated MAP_BUFFER / UNMAP_BUFFER / SUBMIT / SUBMIT_GPFIFO
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &[0u8; 8], &mut out, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &[0u8; 8], &mut out, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &[0u8; 8], &mut out, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit_gp, &[0u8; 12], &mut out, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unknown, &[0u8; 8], &mut out, 0)
+                .0,
+            NvResult::NotImplemented
+        );
+        assert_eq!(
+            s.dispatch_ioctl2(&state, nvdec_fd, io_unknown, &[0u8; 8], &[], &mut out, 0)
+                .0,
+            NvResult::NotImplemented
+        );
+        assert_eq!(
+            s.dispatch_ioctl3(nvdec_fd, io_unknown, &[0u8; 8], &mut out, &mut [])
+                .0,
+            NvResult::NotImplemented
+        );
+
+        // MAP_BUFFER with unknown handle and with num_entries > cap
+        let mut bad_map = vec![0u8; 20];
+        put_u32_le(&mut bad_map, 0, 1);
+        put_u32_le(&mut bad_map, 12, 999);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &bad_map, &mut out, 0)
+                .0,
+            NvResult::BadValue
+        );
+        put_u32_le(&mut bad_map, 0, 65);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &bad_map, &mut out, 0)
+                .0,
+            NvResult::BadValue
+        );
+
+        // SUBMIT with out-of-range syncpoint ID fails closed without mutating syncpoints
+        let mut bad_submit = vec![0u8; 16 + 20];
+        put_u32_le(&mut bad_submit, 8, 1);
+        put_u32_le(&mut bad_submit, 16, 250); // >= MAX_SYNCPOINTS (192)
+        put_u32_le(&mut bad_submit, 20, 1);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &bad_submit, &mut out, 0)
+                .0,
+            NvResult::BadValue
+        );
+
+        // Bad command stream: unaligned bytes, unknown mode (mode 7), truncated count, bad IncSyncpt ID
+        let gp_in = [0u8; 24];
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &[1, 2, 3],
+                &mut out,
+                0
+            )
+            .0,
+            NvResult::InvalidSize
+        );
+        let bad_mode = words_to_le_bytes(&[encode_ch_cmd(7, 0, 0)]);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &bad_mode,
+                &mut out,
+                0
+            )
+            .0,
+            NvResult::BadValue
+        );
+        let truncated_cmd = words_to_le_bytes(&[encode_ch_cmd(1, THI_METHOD_SET_METHOD0, 2), 0x80]);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &truncated_cmd,
+                &mut out,
+                0
+            )
+            .0,
+            NvResult::InvalidSize
+        );
+        let bad_syncpt = words_to_le_bytes(&[encode_ch_cmd(4, THI_METHOD_INC_SYNCPT, 250)]);
+        assert_eq!(
+            s.dispatch_ioctl2(
+                &state,
+                nvdec_fd,
+                io_submit_gp,
+                &gp_in,
+                &bad_syncpt,
+                &mut out,
+                0
+            )
+            .0,
+            NvResult::BadValue
+        );
+    }
+
+    #[test]
+    fn multimedia_ioctl_exact_boundary_caps_and_trailing_lengths() {
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut s = state.lock().expect("lock");
+        let nvmap_fd = s.open_device("/dev/nvmap").expect("open nvmap");
+        let nvdec_fd = s.open_device("/dev/nvhost-nvdec").expect("open nvdec");
+
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, 0x1000);
+        let mut create_out = [0u8; 8];
+        let io_create = Ioctl::decode((3u32 << 30) | (8u32 << 16) | (0x01u32 << 8) | 0x01);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvmap_fd, io_create, &create_in, &mut create_out, 0)
+                .0,
+            NvResult::Success
+        );
+        let handle = get_u32_le(&create_out, 4);
+
+        let io_map = Ioctl::decode((3u32 << 30) | (12u32 << 16) | 0x09);
+        let io_unmap = Ioctl::decode((3u32 << 30) | (12u32 << 16) | 0x0A);
+        let io_submit = Ioctl::decode((3u32 << 30) | (16u32 << 16) | 0x01);
+
+        // Exact 12-byte MAP/UNMAP (num_entries=0) and 11-byte rejection; oversized buffer (> needed)
+        let mut out_big = vec![0u8; 600];
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &[0u8; 11], &mut out_big, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &[0u8; 12], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &[0u8; 16], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &[0u8; 11], &mut out_big, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &[0u8; 12], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &[0u8; 16], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+
+        // Exact MAX_MULTIMEDIA_MAP_ENTRIES (64) succeeds for MAP & UNMAP; 65 fails with BadValue
+        let mut map64 = vec![0u8; 12 + 64 * 8];
+        put_u32_le(&mut map64, 0, 64);
+        for idx in 0..64usize {
+            put_u32_le(
+                &mut map64,
+                12usize.saturating_add(idx.saturating_mul(8)),
+                handle,
+            );
+        }
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_map, &map64, &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &map64, &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        let mut unmap65 = vec![0u8; 12];
+        put_u32_le(&mut unmap65, 0, 65);
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &unmap65, &mut out_big, 0)
+                .0,
+            NvResult::BadValue
+        );
+
+        // Exact 16-byte SUBMIT (0,0,0,0), 15-byte rejection, oversized 20-byte SUBMIT
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &[0u8; 15], &mut out_big, 0)
+                .0,
+            NvResult::InvalidSize
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &[0u8; 16], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(
+            s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &[0u8; 20], &mut out_big, 0)
+                .0,
+            NvResult::Success
+        );
+
+        // Each of the 4 SUBMIT count fields at exact cap (64) succeeds, and at 65 fails individually
+        let caps = [
+            (0usize, 16 + 64 * 12),
+            (4usize, 16 + 64 * 20),
+            (8usize, 16 + 64 * 20),
+            (12usize, 16 + 64 * 4),
+        ];
+        for (field_off, buf_len) in caps {
+            let mut ok_buf = vec![0u8; buf_len];
+            put_u32_le(&mut ok_buf, field_off, 64);
+            let mut ok_out = vec![0u8; buf_len];
+            assert_eq!(
+                s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &ok_buf, &mut ok_out, 0)
+                    .0,
+                NvResult::Success
+            );
+            let mut bad_buf = vec![0u8; 16];
+            put_u32_le(&mut bad_buf, field_off, 65);
+            assert_eq!(
+                s.dispatch_ioctl1(&state, nvdec_fd, io_submit, &bad_buf, &mut ok_out, 0)
+                    .0,
+                NvResult::BadValue
+            );
+        }
+
+        // syncpt_count=1, fence_count=0 must NOT write past fence_off (sentinel stays untouched)
+        let mut sub_no_fence = vec![0u8; 16 + 20];
+        put_u32_le(&mut sub_no_fence, 8, 1);
+        put_u32_le(&mut sub_no_fence, 16, 1);
+        put_u32_le(&mut sub_no_fence, 20, 1);
+        let mut out_sentinel = vec![0xAAu8; 40];
+        assert_eq!(
+            s.dispatch_ioctl1(
+                &state,
+                nvdec_fd,
+                io_submit,
+                &sub_no_fence,
+                &mut out_sentinel,
+                0
+            )
+            .0,
+            NvResult::Success
+        );
+        assert_eq!(&out_sentinel[36..40], &[0xAA, 0xAA, 0xAA, 0xAA]);
     }
 }

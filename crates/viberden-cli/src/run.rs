@@ -2062,8 +2062,8 @@ fn boot_exefs_guest<P: MappingPublisher>(
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
     publisher: &mut P,
 ) -> Result<BootedProcess, String> {
-    let npdm_probe = NpdmMetadata::parse(npdm_bytes)
-        .map_err(|err| format!("plan_exefs_load failed: {err}"))?;
+    let npdm_probe =
+        NpdmMetadata::parse(npdm_bytes).map_err(|err| format!("plan_exefs_load failed: {err}"))?;
     let guest_arch = if npdm_probe.header.is_64_bit {
         GuestArch::A64
     } else {
@@ -3028,7 +3028,9 @@ where
         &mut publisher,
     )?;
     if booted.guest_arch != GuestArch::A32 {
-        return Err(String::from("internal error: A32 runner invoked for non-A32 image"));
+        return Err(String::from(
+            "internal error: A32 runner invoked for non-A32 image",
+        ));
     }
     let initial_ctx_a32 = booted
         .initial_context_a32
@@ -6067,7 +6069,9 @@ fn execute_run_guest_backend(
             CpuBackend::VerifyBase => {
                 let _ = (runtime, sd_display);
                 Err((
-                    String::from("A32 `--cpu verify-base` lockstep CLI mode is scheduled for Wave A32-3"),
+                    String::from(
+                        "A32 `--cpu verify-base` lockstep CLI mode is scheduled for Wave A32-3",
+                    ),
                     0,
                 ))
             }
@@ -6267,8 +6271,14 @@ fn run_guest_image(
         || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
     let guest_arch = detect_guest_arch(image)?;
     let build_info = crate::replay::build_identity();
-    let session_log =
-        open_run_session_log(args, resolved, selection, build_info, vk_validation, guest_arch)?;
+    let session_log = open_run_session_log(
+        args,
+        resolved,
+        selection,
+        build_info,
+        vk_validation,
+        guest_arch,
+    )?;
     let control_ctx = match spawn_run_control_server(
         args,
         resolved,
@@ -15722,16 +15732,15 @@ mod tests {
         };
 
         // 1. With `--frame-tcp`: session log contains explicit non-benchmark marker and benchmark_valid=false.
-        let log_arc =
-            super::open_run_session_log(
-                &args_with_stream,
-                &resolved,
-                sel,
-                &clean_build,
-                false,
-                viberden_types::GuestArch::A64,
-            )
-                .unwrap();
+        let log_arc = super::open_run_session_log(
+            &args_with_stream,
+            &resolved,
+            sel,
+            &clean_build,
+            false,
+            viberden_types::GuestArch::A64,
+        )
+        .unwrap();
         super::finish_run_session_artifacts(&args_with_stream, log_arc.as_ref(), &summary).unwrap();
         let on_txt = fs::read_to_string(&log_on).unwrap();
         assert!(
@@ -15749,16 +15758,15 @@ mod tests {
             },
             ..args_with_stream
         };
-        let log_arc_off =
-            super::open_run_session_log(
-                &args_no_stream,
-                &resolved,
-                sel,
-                &clean_build,
-                false,
-                viberden_types::GuestArch::A64,
-            )
-                .unwrap();
+        let log_arc_off = super::open_run_session_log(
+            &args_no_stream,
+            &resolved,
+            sel,
+            &clean_build,
+            false,
+            viberden_types::GuestArch::A64,
+        )
+        .unwrap();
         super::finish_run_session_artifacts(&args_no_stream, log_arc_off.as_ref(), &summary)
             .unwrap();
         let off_txt = fs::read_to_string(&log_off).unwrap();
@@ -17334,5 +17342,237 @@ mod tests {
             hashes.contains(&format!("1 4x4 {want_hash}")),
             "hashes={hashes}"
         );
+    }
+
+    fn arm_movw(rd: u32, imm16: u16) -> u32 {
+        let imm4 = (u32::from(imm16) >> 12) & 0xF;
+        let imm12 = u32::from(imm16) & 0xFFF;
+        0xE300_0000 | (imm4 << 16) | (rd << 12) | imm12
+    }
+
+    fn arm_movt(rd: u32, imm16: u16) -> u32 {
+        let imm4 = (u32::from(imm16) >> 12) & 0xF;
+        let imm12 = u32::from(imm16) & 0xFFF;
+        0xE340_0000 | (imm4 << 16) | (rd << 12) | imm12
+    }
+
+    fn build_a32_synthetic_exefs_nso() -> Vec<u8> {
+        let mut text = vec![0_u8; 0x200];
+        let arm_main: &[u32] = &[
+            // 1. SetHeapSize(0x0020_0000) -> r8 = heap_base
+            arm_movw(1, 0x0000),
+            arm_movt(1, 0x0020),
+            0xEF00_0001, // SVC #0x01
+            0xE1A0_8001, // MOV r8, r1
+            // 2. GetSystemTick() -> (r0, r1)
+            0xEF00_001E, // SVC #0x1E
+            // 3. GetInfo(ProgramId=18, CURRENT_PROCESS=0xFFFF_8001, subtype=0) -> (r1, r2)
+            arm_movw(0, 0),
+            arm_movw(1, 18),
+            arm_movw(2, 0x8001),
+            arm_movt(2, 0xFFFF),
+            arm_movw(3, 0),
+            0xEF00_0029, // SVC #0x29
+            // 4. QueryMemory(out_info_ptr=r8, addr=0x0020_0000)
+            0xE1A0_0008, // MOV r0, r8
+            arm_movw(2, 0x0000),
+            arm_movt(2, 0x0020),
+            0xEF00_0006, // SVC #0x06
+            // 5. ConnectToNamedPort("sm:") at 0x0020_1000 -> r9 = sm_handle
+            arm_movw(1, 0x1000),
+            arm_movt(1, 0x0020),
+            0xEF00_001F, // SVC #0x1F
+            0xE1A0_9001, // MOV r9, r1
+            // 6. SendSyncRequest(sm_handle): copy 48B CMIF sm:Initialize from 0x0020_1020 to TLS
+            0xEE1D_AF70, // MRC p15, 0, r10, c13, c0, 3 (TPIDRURO)
+            arm_movw(4, 0x1020),
+            arm_movt(4, 0x0020),
+            0xE1A0_500A, // MOV r5, r10
+            arm_movw(6, 12),
+            // copy loop: [r4], #4 -> [r5], #4
+            0xE494_7004, // LDR  r7, [r4], #4
+            0xE485_7004, // STR  r7, [r5], #4
+            0xE256_6001, // SUBS r6, r6, #1
+            0x1AFF_FFFB, // BNE  -12 (back to LDR)
+            0xE1A0_0009, // MOV  r0, r9
+            0xEF00_0021, // SVC  #0x21 (SendSyncRequest)
+            // 7. CreateThread(entry=0x0020_0101 [Thumb], arg=r8, stack=r8+0x10000, prio=0x2C, core=0)
+            arm_movw(0, 0x2C),
+            arm_movw(1, 0x0101),
+            arm_movt(1, 0x0020),
+            0xE1A0_2008, // MOV r2, r8
+            0xE288_3801, // ADD r3, r8, #0x10000
+            arm_movw(4, 0),
+            0xEF00_0008, // SVC #0x08 (CreateThread)
+            0xE1A0_B001, // MOV r11, r1 (child_handle)
+            // 8. StartThread(child_handle)
+            0xE1A0_000B, // MOV r0, r11
+            0xEF00_0009, // SVC #0x09 (StartThread)
+            // 9. WaitSynchronization(handles=r8+0x200, count=1, timeout=-1 in (r0, r3))
+            0xE288_1C02, // ADD r1, r8, #0x200
+            0xE581_B000, // STR r11, [r1]
+            arm_movw(2, 1),
+            0xE3E0_0000, // MVN r0, #0 (timeout_lo = 0xFFFF_FFFF)
+            0xE3E0_3000, // MVN r3, #0 (timeout_hi = 0xFFFF_FFFF)
+            0xEF00_0018, // SVC #0x18 (WaitSynchronization)
+            // 10. OutputDebugString("A32OK", 5) at 0x0020_1008
+            arm_movw(0, 0x1008),
+            arm_movt(0, 0x0020),
+            arm_movw(1, 5),
+            0xEF00_0027, // SVC #0x27
+            // 11. ExitProcess()
+            0xEF00_0007, // SVC #0x07
+        ];
+        for (i, &w) in arm_main.iter().enumerate() {
+            text[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Thumb-2 child thread at +0x100 (entered via odd VA 0x0020_0101 -> CPSR.T=1):
+        let thumb_worker: &[u16] = &[
+            0xEE1D, 0x4F70, // MRC  p15, 0, r4, c13, c0, 3 (child TPIDRURO)
+            0x6404, // STR  r4, [r0, #0x40] (arg = heap_base)
+            0xF241, 0x0010, // MOVW r0, #0x1010 ("THMB" at 0x0020_1010)
+            0xF2C0, 0x0020, // MOVT r0, #0x0020
+            0x2104, // MOVS r1, #4
+            0xDF27, // SVC  #0x27 (OutputDebugString)
+            0xDF0A, // SVC  #0x0A (ExitThread)
+        ];
+        for (i, &h) in thumb_worker.iter().enumerate() {
+            let off = 0x100 + i * 2;
+            text[off..off + 2].copy_from_slice(&h.to_le_bytes());
+        }
+
+        let mut rodata = vec![0_u8; 0x100];
+        rodata[0x00..0x04].copy_from_slice(b"sm:\0");
+        rodata[0x08..0x0D].copy_from_slice(b"A32OK");
+        rodata[0x10..0x14].copy_from_slice(b"THMB");
+        // Pre-built CMIF `sm:Initialize` (cmd 0, send_pid=true) frame at rodata + 0x20:
+        let sm_init_words: [u32; 12] = [
+            4,              // CommandType::Request (4)
+            10 | (1 << 31), // data_words=10, enable_handle_descriptor=true
+            1,              // HandleDescriptor: send_pid=true
+            0,              // pid lo (overwritten by kernel)
+            0,              // pid hi
+            0,              // padding word to 16-byte align raw section (word 8)
+            0,              // padding
+            0,              // padding
+            0x4943_4653,    // "SFCI"
+            0,              // version
+            0,              // cmd_id = 0 (sm:Initialize)
+            0,              // token
+        ];
+        for (i, &w) in sm_init_words.iter().enumerate() {
+            let off = 0x20 + i * 4;
+            rodata[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        build_uncompressed_nso(&text, &rodata, &[], 0)
+    }
+
+    #[test]
+    fn e2e_a32_synthetic_arm_thumb2_homebrew_interp_and_dynarmic_gate() {
+        let mut npdm_32 = build_synthetic_npdm_64bit(0x0100_0000_0000_A320, 0x10_0000);
+        npdm_32[0x0C] = 0x00; // is_64_bit = false, AddressSpaceKind::Bit32 (0)
+        let main_nso = build_a32_synthetic_exefs_nso();
+
+        let tmp = RunTempDir::new("w_a32_2_gate");
+        let exefs_dir = tmp.0.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm_32).unwrap();
+        fs::write(exefs_dir.join("main"), &main_nso).unwrap();
+
+        let interp_log = tmp.0.join("interp.log");
+        let interp_args = RunArgs {
+            target: RunTarget::Exefs {
+                exefs_dir: exefs_dir.clone(),
+                romfs_dir: None,
+            },
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(50_000).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(interp_log.clone()),
+                ..RunLogArgs::default()
+            },
+        };
+        let interp_out = run_nro(&interp_args, Ok(None)).unwrap();
+        assert_eq!(interp_out.exit_code, ExitCode::SUCCESS);
+        assert!(
+            interp_out.text.contains("stop_reason: process_exited"),
+            "interp text={}",
+            interp_out.text
+        );
+        let interp_log_text = fs::read_to_string(&interp_log).unwrap();
+        assert!(
+            interp_log_text.contains("guest_arch=a32"),
+            "log must record guest_arch=a32: {interp_log_text}"
+        );
+        assert!(
+            interp_out.text.contains("THMB") && interp_out.text.contains("A32OK"),
+            "expected both Thumb-2 worker and ARM main debug strings: {}",
+            interp_out.text
+        );
+
+        for svc_tok in [
+            "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x18=1", "0x1e=1",
+            "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
+        ] {
+            assert!(
+                interp_out.text.contains(svc_tok),
+                "InterpA32 missing {svc_tok} in svc_histogram: {}",
+                interp_out.text
+            );
+        }
+
+        #[cfg(feature = "dynarmic")]
+        {
+            let jit_log = tmp.0.join("dynarmic.log");
+            let jit_args = RunArgs {
+                target: RunTarget::Exefs {
+                    exefs_dir,
+                    romfs_dir: None,
+                },
+                cpu: Some(CpuBackend::Dynarmic),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(50_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+                log: RunLogArgs {
+                    log_file: Some(jit_log.clone()),
+                    ..RunLogArgs::default()
+                },
+            };
+            let jit_out = run_nro(&jit_args, Ok(None)).unwrap();
+            assert_eq!(jit_out.exit_code, ExitCode::SUCCESS);
+            assert!(
+                jit_out.text.contains("stop_reason: process_exited"),
+                "jit text={}",
+                jit_out.text
+            );
+            assert!(
+                jit_out.text.contains("THMB") && jit_out.text.contains("A32OK"),
+                "DynarmicA32 must match InterpA32 debug output: {}",
+                jit_out.text
+            );
+            for svc_tok in [
+                "0x01=1", "0x06=1", "0x07=1", "0x08=1", "0x09=1", "0x0a=1", "0x18=1", "0x1e=1",
+                "0x1f=1", "0x21=1", "0x27=2", "0x29=1",
+            ] {
+                assert!(
+                    jit_out.text.contains(svc_tok),
+                    "DynarmicA32 missing {svc_tok} in svc_histogram: {}",
+                    jit_out.text
+                );
+            }
+            let jit_log_text = fs::read_to_string(&jit_log).unwrap();
+            assert!(
+                jit_log_text.contains("guest_arch=a32"),
+                "DynarmicA32 log must record guest_arch=a32: {jit_log_text}"
+            );
+        }
     }
 }

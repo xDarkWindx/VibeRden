@@ -605,13 +605,7 @@ fn render_outcome_digests(
     outcome: &ReplayOutcome,
     require_validation: bool,
     gpu: Option<&str>,
-    resolution_scale: viberden_session::ResolutionScale,
 ) -> Result<RenderRunDigest, String> {
-    if resolution_scale != viberden_session::ResolutionScale::Native {
-        return Err(format!(
-            "`--resolution-scale {resolution_scale}` is not supported for non-Maxwell packet traces (only 1x is supported)"
-        ));
-    }
     let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
         require_validation,
         extra_instance_extensions: Vec::new(),
@@ -711,6 +705,12 @@ pub(crate) fn run_replay(
     args: &ReplayArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
 ) -> Result<String, String> {
+    if args.resolution_scale != viberden_session::ResolutionScale::Native {
+        return Err(format!(
+            "`--resolution-scale {}` requires scaled raw RT transfers (only 1x is currently supported)",
+            args.resolution_scale
+        ));
+    }
     let policies = resolve_cli_policy(env_policy)?;
     let present_filter = policies.present_filter_mode();
     let input_file = match &args.input {
@@ -722,6 +722,16 @@ pub(crate) fn run_replay(
         &args.out_dir,
         args.record.as_ref().map(|r| r.out_trace.as_path()),
     )?;
+    if let Some(gpu_filter) = args.gpu.as_deref() {
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: args.validation,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: Some(gpu_filter.to_owned()),
+        })
+        .map_err(|e| format_vulkan_init_error("Vulkan context", &e))?;
+        let _ = ctx.finish();
+    }
     let limits = VrTraceLimits::default();
     let doc_a = match &args.input {
         TraceInput::File(path) => load_trace(path, &limits)?,
@@ -755,12 +765,7 @@ pub(crate) fn run_replay(
         if outcome_a.frames.is_empty() {
             return Err(String::from("trace produced zero presented frames"));
         }
-        let run = render_outcome_digests(
-            &outcome_a,
-            args.validation,
-            args.gpu.as_deref(),
-            args.resolution_scale,
-        )?;
+        let run = render_outcome_digests(&outcome_a, args.validation, args.gpu.as_deref())?;
         let rec = outcome_a.recorded_trace.take();
         drop(outcome_a);
         (run, rec)
@@ -788,12 +793,7 @@ pub(crate) fn run_replay(
                 } else {
                     let outcome_b = replay_doc(&doc_b, present_filter, None, None)?;
                     drop(doc_b);
-                    render_outcome_digests(
-                        &outcome_b,
-                        args.validation,
-                        args.gpu.as_deref(),
-                        args.resolution_scale,
-                    )
+                    render_outcome_digests(&outcome_b, args.validation, args.gpu.as_deref())
                 }
             })?;
         run_a.validation_report = merged_report;

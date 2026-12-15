@@ -3484,7 +3484,15 @@ struct LiveInputHub {
 }
 
 impl LiveInputHub {
+    #[cfg(test)]
     fn open(log_args: &crate::args::RunLogArgs) -> Result<Option<Self>, String> {
+        Self::open_with_filter(log_args, log_args.display.present_filter)
+    }
+
+    fn open_with_filter(
+        log_args: &crate::args::RunLogArgs,
+        effective_present_filter: viberden_policy::PresentFilterMode,
+    ) -> Result<Option<Self>, String> {
         let gamepad = log_args.effective_gamepad();
         let frame_client = match log_args.frame_tcp {
             Some(addr) => Some(crate::frame_stream::FrameStreamClient::connect(addr)?),
@@ -3493,11 +3501,13 @@ impl LiveInputHub {
         if gamepad == crate::gamepad::GamepadSelection::Off && frame_client.is_none() {
             return Ok(None);
         }
+        let mut effective_display = log_args.display;
+        effective_display.present_filter = effective_present_filter;
         let present_pipeline =
-            if frame_client.is_some() && display_uses_present_pass_chain(&log_args.display) {
+            if frame_client.is_some() && display_uses_present_pass_chain(&effective_display) {
                 Some(FrameStreamPresentPipeline::open(
                     log_args.gpu.clone(),
-                    log_args.display,
+                    effective_display,
                 )?)
             } else {
                 None
@@ -5489,6 +5499,16 @@ pub(crate) fn resolve_run_config(
             PolicyId::CpuBackend => {
                 matches!(selected, "interp" | "dynarmic-base" | "verify-base")
             }
+            PolicyId::PresentFilter => {
+                if args.log.frame_tcp.is_some() {
+                    matches!(
+                        selected,
+                        "bilinear" | "nearest" | "bicubic" | "lanczos" | "scaleforce" | "fsr1"
+                    )
+                } else {
+                    selected == default
+                }
+            }
             PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
             _ => selected == default,
         };
@@ -6198,16 +6218,6 @@ impl VirtualStorage for NspRomFsStorage {
 }
 
 fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
-    if let Some(gpu_filter) = args.log.gpu.as_deref() {
-        let ctx = viberden_gpu_vk::VkHeadlessContext::new(&viberden_gpu_vk::VkHeadlessConfig {
-            require_validation: false,
-            extra_instance_extensions: Vec::new(),
-            extra_device_extensions: Vec::new(),
-            device_name_filter: Some(gpu_filter.to_owned()),
-        })
-        .map_err(|err| format!("`--gpu {gpu_filter}` adapter selection failed: {err}"))?;
-        let _ = ctx.finish();
-    }
     if args.log.nand_dir.is_some() {
         return Err(String::from(
             "`--nand-dir` is not yet wired to `bis_nand_mount` in headless CLI execution",
@@ -6264,6 +6274,16 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
             "`--timezone {}` is not yet wired to `time_service` in headless CLI execution",
             args.log.locale.time_zone
         ));
+    }
+    if let Some(gpu_filter) = args.log.gpu.as_deref() {
+        let ctx = viberden_gpu_vk::VkHeadlessContext::new(&viberden_gpu_vk::VkHeadlessConfig {
+            require_validation: false,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: Some(gpu_filter.to_owned()),
+        })
+        .map_err(|err| format!("`--gpu {gpu_filter}` adapter selection failed: {err}"))?;
+        let _ = ctx.finish();
     }
     Ok(())
 }
@@ -7724,13 +7744,14 @@ fn run_guest_image_with_meta(
         }
     };
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
-    let live_input = match LiveInputHub::open(&args.log) {
-        Ok(hub) => hub.map(|h| Arc::new(Mutex::new(h))),
-        Err(err) => {
-            finish_session_log_on_error(session_log.as_ref(), "frame_stream", &err, 0);
-            return Err(err);
-        }
-    };
+    let live_input =
+        match LiveInputHub::open_with_filter(&args.log, resolved.policies.present_filter_mode()) {
+            Ok(hub) => hub.map(|h| Arc::new(Mutex::new(h))),
+            Err(err) => {
+                finish_session_log_on_error(session_log.as_ref(), "frame_stream", &err, 0);
+                return Err(err);
+            }
+        };
     let live_input_summary = live_input.clone();
     let trace_recorder = match open_live_trace_recorder(args, resolved, build_info) {
         Ok(rec) => rec,
@@ -20950,8 +20971,8 @@ mod tests {
         };
         assert_unconsumed_headless_flags_fail_closed(&mut base_run, nand_root);
 
-        // `#315 [B3]`: `nearest` is NOT wired in `viberden-cli run` (only in `replay`), so both
-        // `--present-filter nearest` and `VIBERDEN_POLICY="present_filter=nearest"` must fail closed.
+        // `#315 [B3]`: `nearest` is NOT wired in headless `viberden-cli run` (without `--frame-tcp`),
+        // so both `--present-filter nearest` and `VIBERDEN_POLICY="present_filter=nearest"` must fail closed.
         base_run.log.present_filter_explicit = true;
         base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Nearest;
         assert!(
@@ -21023,12 +21044,17 @@ mod tests {
         );
         base_run.log.nand_dir = None;
 
-        base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Fsr1;
-        assert!(
-            run_nro(base_run, Ok(None))
-                .unwrap_err()
-                .contains("present_pipeline")
-        );
+        for bad_filter in [
+            viberden_policy::PresentFilterMode::Nearest,
+            viberden_policy::PresentFilterMode::Fsr1,
+        ] {
+            base_run.log.display.present_filter = bad_filter;
+            assert!(
+                run_nro(base_run, Ok(None))
+                    .unwrap_err()
+                    .contains("present_pipeline")
+            );
+        }
         base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Bilinear;
 
         base_run.log.display.present_aa = viberden_session::PresentAaMode::Fxaa;
@@ -21328,12 +21354,48 @@ mod tests {
             },
         };
         assert!(super::validate_headless_run_options(&stream_run).is_ok());
+        // `[B1]`: resolve_run_config accepts all 6 present filters with --frame-tcp (CLI or env)
+        // and rejects non-default filters without --frame-tcp.
+        for mode in [
+            viberden_policy::PresentFilterMode::Bilinear,
+            viberden_policy::PresentFilterMode::Nearest,
+            viberden_policy::PresentFilterMode::Bicubic,
+            viberden_policy::PresentFilterMode::Lanczos,
+            viberden_policy::PresentFilterMode::ScaleForce,
+            viberden_policy::PresentFilterMode::Fsr1,
+        ] {
+            let mut r = stream_run.clone();
+            r.log.present_filter_explicit = true;
+            r.log.display.present_filter = mode;
+            assert_eq!(
+                resolve_run_config(&r, Ok(None))
+                    .unwrap()
+                    .policies
+                    .present_filter_mode(),
+                mode
+            );
+        }
+        let mut env_stream = stream_run.clone();
+        env_stream.log.present_filter_explicit = false;
+        env_stream.log.display = viberden_session::DisplayConfig::default();
+        assert_eq!(
+            resolve_run_config(&env_stream, Ok(Some(String::from("present_filter=fsr1"))))
+                .unwrap()
+                .policies
+                .present_filter_mode(),
+            viberden_policy::PresentFilterMode::Fsr1
+        );
+        let mut env_headless = env_stream.clone();
+        env_headless.log.frame_tcp = None;
+        for env_val in ["present_filter=fsr1", "present_filter=nearest"] {
+            assert!(resolve_run_config(&env_headless, Ok(Some(String::from(env_val)))).is_err());
+        }
         // Even with --frame-tcp, unconsumed --vsync stays fail-closed.
         stream_run.log.display.vsync = viberden_session::VSyncMode::Immediate;
         assert!(super::validate_headless_run_options(&stream_run).is_err());
         stream_run.log.display.vsync = viberden_session::VSyncMode::Fifo;
 
-        // 3. Live Vulkan PresentPassExecutor wired into LiveInputHub::send_present_frame.
+        // 3. Live Vulkan PresentPassExecutor wired into LiveInputHub::open_with_filter & send_present_frame.
         //    Without --frame-tcp, LiveInputHub::open must NOT spawn PresentPassExecutor.
         let no_tcp_hub = super::LiveInputHub::open(&RunLogArgs {
             gamepad: Some(crate::gamepad::GamepadSelection::Auto),
@@ -21354,7 +21416,16 @@ mod tests {
             sock.read_exact(&mut payload)?;
             Ok::<Vec<u8>, std::io::Error>(payload)
         });
-        let mut hub = super::LiveInputHub::open(&stream_run.log).unwrap().unwrap();
+        // Prove `VIBERDEN_POLICY=present_filter=fsr1` propagates into LiveInputHub even when
+        // `args.log.display.present_filter` stayed at default Bilinear (`[B1]`).
+        let mut env_log = stream_run.log.clone();
+        env_log.display.present_filter = viberden_policy::PresentFilterMode::Bilinear;
+        let mut hub = super::LiveInputHub::open_with_filter(
+            &env_log,
+            viberden_policy::PresentFilterMode::Fsr1,
+        )
+        .unwrap()
+        .unwrap();
         let worker_alive = std::sync::Arc::clone(
             &hub.present_pipeline
                 .as_ref()
@@ -21424,5 +21495,77 @@ mod tests {
         bad_gpu.out_dir = replay_tmp.0.join("out_gpu");
         bad_gpu.gpu = Some(String::from("NonExistentGpuAdapter9999"));
         assert!(crate::replay::run_replay(&bad_gpu, Ok(None)).is_err());
+
+        // `[B3]`: Maxwell GPFIFO trace with zero 3D ops (Present-only) still fails closed on
+        // `--resolution-scale 2x` and `--gpu NonExistentGpuAdapter9999` before lazy sink init.
+        let mut rec = viberden_gpu_core::replay::LiveTraceRecorder::new(
+            viberden_gpu_core::VrTraceMetadata {
+                title_id: viberden_types::TitleId::new(0x0100_0000_0000_27C0),
+                platform: Platform::Switch1,
+                trace_revision: 1,
+                producer_build: String::from("test"),
+                memory_layout: String::from("4gb"),
+                effective_policies: String::from("present_filter=bilinear"),
+                surface_width: 2,
+                surface_height: 2,
+            },
+            viberden_gpu_core::VrTraceLimits::default(),
+            NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap();
+        let sp = rec.primary_space();
+        rec.record_present(viberden_gpu_core::PresentLayer {
+            backing: viberden_gpu_core::SurfaceBacking::GpuVirtual {
+                address_space: sp,
+                gpu_va: viberden_types::GpuVAddr::new(0x1000),
+            },
+            layout: viberden_gpu_core::SurfaceMemoryLayout::Linear { stride_bytes: 8 },
+            width: 2,
+            height: 2,
+            format: viberden_gpu_core::PixelFormat::Rgba8Unorm,
+            crop: viberden_gpu_core::SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            transform: viberden_gpu_core::PresentTransform::Identity,
+        });
+        let maxwell_doc = rec.finish().unwrap();
+        let maxwell_path = replay_tmp.0.join("no3d_maxwell.vrtrace");
+        fs::write(
+            &maxwell_path,
+            viberden_gpu_core::encode_trace(
+                &maxwell_doc,
+                viberden_gpu_core::VrTraceCodec::Lz4Chunks,
+                &viberden_gpu_core::VrTraceLimits::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let maxwell_scale = crate::args::ReplayArgs {
+            input: crate::args::TraceInput::File(maxwell_path.clone()),
+            out_dir: replay_tmp.0.join("mw_scale"),
+            frame_limit: None,
+            validation: false,
+            record: None,
+            gpu: None,
+            resolution_scale: viberden_session::ResolutionScale::Double,
+        };
+        assert!(
+            crate::replay::run_replay(&maxwell_scale, Ok(None))
+                .unwrap_err()
+                .contains("--resolution-scale 2x")
+        );
+        let maxwell_gpu = crate::args::ReplayArgs {
+            input: crate::args::TraceInput::File(maxwell_path),
+            out_dir: replay_tmp.0.join("mw_gpu"),
+            frame_limit: None,
+            validation: false,
+            record: None,
+            gpu: Some(String::from("NonExistentGpuAdapter9999")),
+            resolution_scale: viberden_session::ResolutionScale::Native,
+        };
+        assert!(crate::replay::run_replay(&maxwell_gpu, Ok(None)).is_err());
     }
 }

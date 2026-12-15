@@ -3,7 +3,7 @@
 
 <#
 .SYNOPSIS
-    Windows helper for VibeRden: doctor, update, check, controlled build, replay, and Phase 0 GPU gate.
+    Windows helper for VibeRden: doctor, update, check, controlled build, replay, GUI launch, and Phase 0 GPU gate.
 
 .DESCRIPTION
     Single entry point for the local Windows workflow. Automatically resolves the repository root
@@ -17,6 +17,7 @@
       update  git fetch + fast-forward pull from origin/<Branch> (refuses dirty trees)
       check   run `cargo xtask check` (optional -Gpu, -WindowsOnly, -Mutants)
       build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
+      gui     build `viberden-cli` + `viberden-gui` (--release by default, or -DebugBuild; optional -Update) and launch GUI
       replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
       run     run `viberden-cli` with composable profiles (`viberden.profiles.psd1`) and external log capture
       gate    full Phase 0 Windows GPU validation (doctor + xtask check + release build + bilinear/nearest
@@ -35,11 +36,13 @@
     .\tools\windows\viberden.ps1 replay -Trace C:\traces\sample.vrtrace
     .\tools\windows\viberden.ps1 run -Profile base,guestdbg -Game C:\games\demo.nro
     .\tools\windows\viberden.ps1 build -DebugBuild
+    .\tools\windows\viberden.ps1 gui
+    .\tools\windows\viberden.ps1 gui -Update
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'replay', 'run', 'gate', 'runs')]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'replay', 'run', 'gate', 'runs')]
     [string]$Action = 'menu',
 
     [string]$Gpu = 'default',
@@ -63,6 +66,7 @@ param(
     [string]$OutDir = '',
 
     [switch]$DebugBuild,
+    [switch]$Update,
     [switch]$NoValidation,
     [switch]$WindowsOnly,
     [switch]$Mutants,
@@ -594,6 +598,46 @@ function Invoke-BuildCli {
     }
 }
 
+function Invoke-Gui {
+    param(
+        [string]$RepoRoot,
+        [switch]$UseDebug,
+        [switch]$PullFirst
+    )
+    if ($PullFirst) {
+        Invoke-Update -RepoRoot $RepoRoot
+    }
+    $profileLabel = if ($UseDebug) { 'debug' } else { 'release' }
+    Write-Section ("Build & Launch GUI ({0})" -f $profileLabel)
+    $buildArgs = New-Object System.Collections.Generic.List[string]
+    $buildArgs.Add('build')
+    if (-not $UseDebug) {
+        $buildArgs.Add('--release')
+    }
+    $buildArgs.Add('-p')
+    $buildArgs.Add('viberden-cli')
+    $buildArgs.Add('-p')
+    $buildArgs.Add('viberden-gui')
+    $res = Invoke-Captured -Exe 'cargo' -CmdArgs @($buildArgs) -WorkingDir $RepoRoot
+    if ($res.ExitCode -ne 0) {
+        throw ("cargo build ({0}) for viberden-cli + viberden-gui failed with exit code {1}" -f $profileLabel, $res.ExitCode)
+    }
+    $targetDir = Join-Path (Join-Path $RepoRoot 'target') $profileLabel
+    $cliExe = Join-Path $targetDir 'viberden-cli.exe'
+    $guiExe = Join-Path $targetDir 'viberden-gui.exe'
+    if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf)) {
+        throw ("Expected CLI binary not found at: {0}" -f $cliExe)
+    }
+    if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
+        throw ("Expected GUI binary not found at: {0}" -f $guiExe)
+    }
+    Write-Ok ("Built CLI: {0}" -f $cliExe)
+    if ($PSCmdlet.ShouldProcess($guiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
+        Write-Ok ("Launching GUI: {0} (WorkingDirectory={1})" -f $guiExe, $RepoRoot)
+        Start-Process -FilePath $guiExe -WorkingDirectory $RepoRoot
+    }
+}
+
 function Resolve-CliExeForReplay {
     param(
         [string]$RepoRoot,
@@ -1042,7 +1086,8 @@ function Show-Menu {
         Write-Host ' 5) build (controlled Release viberden-cli + build-info)'
         Write-Host ' 6) replay (synthetic or .vrtrace with filter & validation)'
         Write-Host ' 7) doctor (toolchain, rustup targets, Vulkan SDK, GPUs)'
-        Write-Host ' 8) list / open saved runs folder                                    0) exit'
+        Write-Host ' 8) list / open saved runs folder'
+        Write-Host ' 9) gui (build Release viberden-cli + viberden-gui and launch GUI)  0) exit'
         $rawChoice = Read-Host 'Choice'
         if ($null -eq $rawChoice) {
             return
@@ -1098,6 +1143,7 @@ function Show-Menu {
                         }
                     }
                 }
+                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update }
                 '0' { return }
                 default { Write-Warn 'Unknown choice.' }
             }
@@ -1137,6 +1183,7 @@ try {
             $runDir = New-RunDir -Prefix 'build' -RepoRoot $repoRoot
             [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
         }
+        'gui'    { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update }
         'replay' {
             $runDir = New-RunDir -Prefix 'replay' -RepoRoot $repoRoot
             $exe = Resolve-CliExeForReplay -RepoRoot $repoRoot -RunDir $runDir

@@ -16361,6 +16361,94 @@ mod tests {
     }
 
     #[test]
+    fn w22_ssbo_sink_alias_reject_getter_and_distinct_length_diff_match() {
+        use super::{fetch_all_draw_ssbos, write_draw_readbacks_to_bus};
+        use viberden_shader::SsboBinding;
+
+        // 1) Exercise VkMaxwell3dSink::fetch_draw_ssbos_recorded + ssbo_alias_rejects() > 0.
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let mut bus = SparseBus::default();
+        bus.map_zero(0x1_0000, 64);
+        bus.map_zero(0x2_0000, 32);
+        let mut cbuf_overlap = vec![0u8; 16];
+        cbuf_overlap[0..8].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        cbuf_overlap[8..16].copy_from_slice(&0x1_0004u64.to_le_bytes());
+        let rw_ro = [
+            SsboBinding {
+                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                writable: true,
+                min_byte_range: 4,
+            },
+            SsboBinding {
+                binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
+                cbuf_binding: 0,
+                cbuf_byte_offset: 8,
+                writable: false,
+                min_byte_range: 4,
+            },
+        ];
+        let err = sink.fetch_draw_ssbos_recorded(
+            &[],
+            &rw_ro,
+            &[(ShaderStage::Fragment, 0, cbuf_overlap)],
+            &mut bus,
+        );
+        assert_eq!(
+            err,
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            })
+        );
+        assert_eq!(sink.ssbo_alias_rejects(), 1);
+
+        // 2) Distinct-length writable SSBOs (64 B vs 32 B) prove exact binding matching in
+        //    reject_colliding_writable_ssbo_diffs (swapping binding lookup fails length check).
+        let mut cbuf_disjoint = vec![0u8; 16];
+        cbuf_disjoint[0..8].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        cbuf_disjoint[8..16].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        let both_writable = [
+            rw_ro[0],
+            SsboBinding {
+                writable: true,
+                ..rw_ro[1]
+            },
+        ];
+        let (slices, writebacks, _, probed) = fetch_all_draw_ssbos(
+            &[],
+            &both_writable,
+            &[(ShaderStage::Fragment, 0, cbuf_disjoint)],
+            16,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(probed, 96);
+        let mut rb0 = slices[0].2.clone();
+        let mut rb1 = slices[1].2.clone();
+        rb0[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        rb1[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        write_draw_readbacks_to_bus(
+            &[],
+            None,
+            &writebacks,
+            (
+                Vec::new(),
+                None,
+                None,
+                vec![
+                    (both_writable[0].binding, rb0),
+                    (both_writable[1].binding, rb1),
+                ],
+            ),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(0x1_0000, 4), 0x1122_3344u32.to_le_bytes());
+        assert_eq!(bus.read_bytes(0x2_0000, 4), 0x5566_7788u32.to_le_bytes());
+    }
+
+    #[test]
     fn w22c_tsc_full_sampler_and_custom_border_fail_closed() {
         use viberden_hw_spec::maxwell::{DepthCompareFunc, TscDescriptor};
 

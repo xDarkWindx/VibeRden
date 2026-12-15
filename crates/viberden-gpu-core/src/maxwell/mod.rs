@@ -31,8 +31,8 @@ pub use dma::{
     block_linear_footprint_bytes,
 };
 pub use engine_2d::{
-    FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOrigin,
-    Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
+    FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOperation,
+    Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
 };
 pub use engine_3d::{
     MAX_CONST_BUFFER_SLOTS, Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
@@ -45,8 +45,11 @@ pub use engine_3d::{
     Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, maxwell3d_reg,
 };
 pub use engine_compute::{
-    MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,
-    maxwell_compute_reg,
+    ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
+    KeplerComputeEngine, KeplerComputeSink, MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT,
+    MaxwellComputeEngine, NUM_COMPUTE_CONST_BUFFERS, QMD_BYTE_SIZE, QMD_WORDS, QmdConstBuffer,
+    QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion, decode_qmd,
+    decode_qmd_bytes, maxwell_compute_reg,
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,

@@ -25,6 +25,16 @@ pub mod fermi2d_reg {
     pub const DST_BASE: u16 = 0x0080;
     /// Source surface block base (`0x230 / 4`, 10 words `0x08C..=0x095`).
     pub const SRC_BASE: u16 = 0x008C;
+    /// Clip rectangle left X coordinate (`0x280 / 4`).
+    pub const CLIP_X0: u16 = 0x00A0;
+    /// Clip rectangle top Y coordinate (`0x284 / 4`).
+    pub const CLIP_Y0: u16 = 0x00A1;
+    /// Clip rectangle width in pixels (`0x288 / 4`).
+    pub const CLIP_WIDTH: u16 = 0x00A2;
+    /// Clip rectangle height in pixels (`0x28C / 4`).
+    pub const CLIP_HEIGHT: u16 = 0x00A3;
+    /// Clip rectangle enable (`0x290 / 4`, bit 0).
+    pub const CLIP_ENABLE: u16 = 0x00A4;
     /// Blit operation mode (`0x2AC / 4`).
     pub const OPERATION: u16 = 0x00AB;
     /// `PIXELS_FROM_MEMORY_SAMPLE_MODE` (`0x88C / 4`).
@@ -62,6 +72,15 @@ pub enum Fermi2dOrigin {
     Center,
     /// Pixel-corner sampling (`1`): destination pixel `d` samples at `src_0 + d * step`.
     Corner,
+}
+
+/// Supported Fermi 2D blit operations (`OPERATION`, `0x2AC / 4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fermi2dOperation {
+    /// `SrcCopyAnd` (`0`, power-on default).
+    SrcCopyAnd,
+    /// `SrcCopy` (`3`).
+    SrcCopy,
 }
 
 /// Filtering mode for Fermi 2D `PIXELS_FROM_MEMORY` blits (`sample_mode` bit 4).
@@ -172,6 +191,10 @@ pub struct Maxwell2dBlitOp {
     pub origin: Fermi2dOrigin,
     /// Blit filter (`Point` or `Bilinear`).
     pub filter: Fermi2dFilter,
+    /// Decoded blit operation (`SrcCopyAnd` or `SrcCopy`).
+    pub operation: Fermi2dOperation,
+    /// Optional destination clip rectangle when `CLIP_ENABLE` bit 0 is set.
+    pub clip_rect: Option<Fermi2dRect>,
 }
 
 /// Pure Fermi 2D (`0x902D`) blitter engine owning its `0x258`-word [`RegisterBank`].
@@ -230,6 +253,8 @@ impl Fermi2dEngine {
     ) -> Result<Maxwell2dBlitOp, MaxwellFrontError> {
         let (dst, dst_range) = self.decode_surface(fermi2d_reg::DST_BASE, "fermi2d_dst")?;
         let (src, src_range) = self.decode_surface(fermi2d_reg::SRC_BASE, "fermi2d_src")?;
+        let operation = self.decode_operation()?;
+        let clip_rect = self.decode_clip_rect()?;
 
         let sample_mode = self.regs.read(fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE);
         let origin = if (sample_mode & 1) != 0 {
@@ -262,7 +287,45 @@ impl Fermi2dEngine {
             dv_dy,
             origin,
             filter,
+            operation,
+            clip_rect,
         })
+    }
+
+    fn decode_operation(&self) -> Result<Fermi2dOperation, MaxwellFrontError> {
+        match self.regs.read(fermi2d_reg::OPERATION) {
+            0 => Ok(Fermi2dOperation::SrcCopyAnd),
+            3 => Ok(Fermi2dOperation::SrcCopy),
+            _ => Err(MaxwellFrontError::InvalidEngineConfig(
+                "unsupported 2D blit operation",
+            )),
+        }
+    }
+
+    fn decode_clip_rect(&self) -> Result<Option<Fermi2dRect>, MaxwellFrontError> {
+        if (self.regs.read(fermi2d_reg::CLIP_ENABLE) & 1) == 0 {
+            return Ok(None);
+        }
+        let x0 = self.regs.read(fermi2d_reg::CLIP_X0);
+        let y0 = self.regs.read(fermi2d_reg::CLIP_Y0);
+        let width = self.regs.read(fermi2d_reg::CLIP_WIDTH);
+        let height = self.regs.read(fermi2d_reg::CLIP_HEIGHT);
+        if width == 0 || height == 0 {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit clip rect must be non-empty",
+            ));
+        }
+        let x1 = x0
+            .checked_add(width)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit clip X overflow",
+            ))?;
+        let y1 = y0
+            .checked_add(height)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit clip Y overflow",
+            ))?;
+        Ok(Some(Fermi2dRect { x0, y0, x1, y1 }))
     }
 
     fn decode_dst_rect(
@@ -401,6 +464,11 @@ impl Fermi2dEngine {
 
         let (layout, footprint) = match linear_raw {
             0 => {
+                if (block_size & 0xF) != 0 {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D block-linear block_width_log2 must be zero",
+                    ));
+                }
                 let [block_height_log2, _, _, _] = (block_size.wrapping_shr(4) & 0xF).to_le_bytes();
                 let [block_depth_log2, _, _, _] = (block_size.wrapping_shr(8) & 0xF).to_le_bytes();
                 let bytes = block_linear_footprint_bytes(
@@ -493,8 +561,9 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
     use super::{
-        FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOrigin,
-        Fermi2dRect, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg, sample_coord_fixed_2x,
+        FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOperation,
+        Fermi2dOrigin, Fermi2dRect, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
+        sample_coord_fixed_2x,
     };
     use crate::maxwell::{EngineMethodDispatch, MaxwellFrontError, block_linear_footprint_bytes};
 
@@ -1166,6 +1235,96 @@ mod tests {
             sample_coord_fixed_2x(0, 1_i64 << 32, 2, Fermi2dOrigin::Corner),
             4_i128 << 32
         );
+        Ok(())
+    }
+
+    #[test]
+    fn operation_clip_rect_and_block_width_validation() -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        let surf = SurfaceSpec {
+            format: 0xD5,
+            linear: 1,
+            block_size: 0,
+            depth: 1,
+            layer: 0,
+            pitch: 64,
+            width: 16,
+            height: 16,
+            va: 0x10_0000,
+        };
+        write_surface(&mut eng, fermi2d_reg::SRC_BASE, surf)?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                va: 0x20_0000,
+                ..surf
+            },
+        )?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 8)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 8)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0)?;
+
+        // Default operation is SrcCopyAnd (0), clip disabled -> None.
+        let op_default = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit"))?;
+        assert_eq!(op_default.operation, Fermi2dOperation::SrcCopyAnd);
+        assert_eq!(op_default.clip_rect, None);
+
+        // SrcCopy (3) + enabled clip rect decodes cleanly.
+        call(&mut eng, fermi2d_reg::OPERATION, 3)?;
+        call(&mut eng, fermi2d_reg::CLIP_X0, 2)?;
+        call(&mut eng, fermi2d_reg::CLIP_Y0, 3)?;
+        call(&mut eng, fermi2d_reg::CLIP_WIDTH, 4)?;
+        call(&mut eng, fermi2d_reg::CLIP_HEIGHT, 5)?;
+        call(&mut eng, fermi2d_reg::CLIP_ENABLE, 1)?;
+        let op_copy = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit"))?;
+        assert_eq!(op_copy.operation, Fermi2dOperation::SrcCopy);
+        assert_eq!(
+            op_copy.clip_rect,
+            Some(Fermi2dRect {
+                x0: 2,
+                y0: 3,
+                x1: 6,
+                y1: 8,
+            })
+        );
+
+        // Unsupported operation (e.g. Blend = 2) fails closed.
+        call(&mut eng, fermi2d_reg::OPERATION, 2)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::OPERATION, 3)?;
+
+        // Empty clip width/height and X/Y overflow fail closed.
+        call(&mut eng, fermi2d_reg::CLIP_WIDTH, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::CLIP_WIDTH, 4)?;
+        call(&mut eng, fermi2d_reg::CLIP_HEIGHT, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::CLIP_HEIGHT, 5)?;
+        call(&mut eng, fermi2d_reg::CLIP_X0, u32::MAX)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::CLIP_X0, 2)?;
+        call(&mut eng, fermi2d_reg::CLIP_Y0, u32::MAX)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::CLIP_ENABLE, 0)?;
+
+        // Non-zero block_width_log2 in block-linear surface fails closed.
+        write_surface(
+            &mut eng,
+            fermi2d_reg::SRC_BASE,
+            SurfaceSpec {
+                linear: 0,
+                block_size: 0x0001,
+                ..surf
+            },
+        )?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
         Ok(())
     }
 

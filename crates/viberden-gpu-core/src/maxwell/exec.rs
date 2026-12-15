@@ -20,7 +20,7 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::{
     DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
-    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, KeplerComputeSink,
     MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp,
     Maxwell3dOpKind, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits,
     Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
@@ -211,6 +211,8 @@ pub struct SubmitStats {
     pub clears_3d: u64,
     /// Maxwell 3D draw operations dispatched to the 3D sink.
     pub draws_3d: u64,
+    /// Kepler/Maxwell Compute (`0xB1C0`) dispatches executed via a [`KeplerComputeSink`].
+    pub compute_dispatches: u64,
 }
 
 /// Tegra X1 / Maxwell block-linear surface geometry (`GOB = 64x8 = 512 B`).
@@ -657,6 +659,31 @@ impl MaxwellChannelExecutor {
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn Maxwell3dDrawSink,
     ) -> Result<SubmitStats, GpuExecError> {
+        self.submit_gpfifo_inner(work_seq, entries, bus, sink, None)
+    }
+
+    /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
+    /// exact stream order against `bus`, dispatching Maxwell 3D operations to `sink_3d` and
+    /// Kepler/Maxwell Compute (`0xB1C0`) launches to `compute_sink`.
+    pub fn submit_gpfifo_with_sinks(
+        &mut self,
+        work_seq: WorkSeq,
+        entries: &[u64],
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        compute_sink: &mut dyn KeplerComputeSink,
+    ) -> Result<SubmitStats, GpuExecError> {
+        self.submit_gpfifo_inner(work_seq, entries, bus, sink_3d, Some(compute_sink))
+    }
+
+    fn submit_gpfifo_inner(
+        &mut self,
+        work_seq: WorkSeq,
+        entries: &[u64],
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn Maxwell3dDrawSink,
+        mut compute_sink: Option<&mut dyn KeplerComputeSink>,
+    ) -> Result<SubmitStats, GpuExecError> {
         let mut stats = SubmitStats::default();
         let mut ops = Vec::new();
         let mut ops_3d = Vec::new();
@@ -702,7 +729,7 @@ impl MaxwellChannelExecutor {
                 .push_words(self.channel, work_seq, &words, &mut ops)?;
 
             for op in ops.drain(..) {
-                self.execute_op(op, &mut ops_3d, bus, sink, &mut stats)?;
+                self.execute_op(op, &mut ops_3d, bus, sink, &mut compute_sink, &mut stats)?;
             }
         }
 
@@ -716,6 +743,7 @@ impl MaxwellChannelExecutor {
         ops_3d: &mut Vec<Maxwell3dOp>,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn Maxwell3dDrawSink,
+        compute_sink: &mut Option<&mut dyn KeplerComputeSink>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         match op.kind {
@@ -798,7 +826,19 @@ impl MaxwellChannelExecutor {
                     }
                     Ok(())
                 }
-                MaxwellEngineClass::MaxwellCompute => self.maxwell_compute.call_method(dispatch),
+                MaxwellEngineClass::MaxwellCompute => {
+                    if let Some(csink) = compute_sink.as_deref_mut() {
+                        if self
+                            .maxwell_compute
+                            .call_method_with_sink(dispatch, bus, csink)?
+                        {
+                            stats.compute_dispatches = stats.compute_dispatches.saturating_add(1);
+                        }
+                        Ok(())
+                    } else {
+                        self.maxwell_compute.call_method(dispatch)
+                    }
+                }
                 _ => Err(GpuExecError::UnsupportedOp {
                     op: "unknown_engine_method",
                 }),
@@ -1414,12 +1454,24 @@ fn blit_linear_buffers_fixed(
         blit.src.format == blit.dst.format && blit.filter == Fermi2dFilter::Point;
 
     for row_idx in 0..out_rows {
-        let dest_y = usize::try_from(blit.dst_rect.y0.wrapping_add(row_idx))
+        let row_y = blit.dst_rect.y0.wrapping_add(row_idx);
+        if let Some(clip) = blit.clip_rect
+            && (row_y < clip.y0 || row_y >= clip.y1)
+        {
+            continue;
+        }
+        let dest_y = usize::try_from(row_y)
             .map_err(|_| GpuExecError::InvalidSurface("dst_y exceeds usize"))?;
         let vert_2x = sample_coord_fixed_2x(blit.src_y0, blit.dv_dy, row_idx, blit.origin);
 
         for col_idx in 0..out_cols {
-            let dest_x = usize::try_from(blit.dst_rect.x0.wrapping_add(col_idx))
+            let col_x = blit.dst_rect.x0.wrapping_add(col_idx);
+            if let Some(clip) = blit.clip_rect
+                && (col_x < clip.x0 || col_x >= clip.x1)
+            {
+                continue;
+            }
+            let dest_x = usize::try_from(col_x)
                 .map_err(|_| GpuExecError::InvalidSurface("dst_x exceeds usize"))?;
             let dst_off = dest_y
                 .checked_mul(dst_stride)
@@ -6165,5 +6217,161 @@ mod tests {
             ),
             Err(GpuExecError::Front(MaxwellFrontError::InvalidDmaConfig(_)))
         ));
+    }
+
+    #[test]
+    fn gpfifo_subchannel_b1c0_compute_launch_dispatches_to_compute_sink() {
+        use crate::maxwell::{
+            KeplerComputeDispatchSnapshot, KeplerComputeSink, QMD_WORDS, QmdVersion,
+            maxwell_compute_reg,
+        };
+
+        struct CaptureComputeSink {
+            dispatches: Vec<KeplerComputeDispatchSnapshot>,
+        }
+        impl KeplerComputeSink for CaptureComputeSink {
+            fn dispatch(
+                &mut self,
+                snapshot: &KeplerComputeDispatchSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.dispatches.push(*snapshot);
+                Ok(())
+            }
+        }
+
+        let mut bus = MockGpuBus::new(0);
+        let qmd_va = 0x2_0000_u64;
+        let pb_va = 0x1_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(qmd_va, 0x1000);
+        let mut qmd = [0_u32; QMD_WORDS];
+        qmd[8] = 0x400; // program_offset
+        qmd[12] = 4; // grid_x
+        qmd[13] = (2_u32 << 16) | 3; // grid_z=2, grid_y=3
+        qmd[18] = (8_u32 << 16) | 0x06; // block_x=8, QMD v0.6
+        qmd[19] = (1_u32 << 16) | 4; // block_z=1, block_y=4
+        bus.write_words(qmd_va, &qmd);
+
+        let mut words = Vec::new();
+        push_one(
+            &mut words,
+            1,
+            0x0000,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut words, 1, maxwell_compute_reg::PROGRAM_REGION_BASE, 0);
+        push_one(
+            &mut words,
+            1,
+            maxwell_compute_reg::PROGRAM_REGION_LOW,
+            0x4_0000,
+        );
+        push_one(
+            &mut words,
+            1,
+            maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
+            u32::try_from(qmd_va >> 8).unwrap(),
+        );
+        push_one(&mut words, 1, maxwell_compute_reg::SEND_SIGNALING_PCAS_B, 1);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink_3d = super::FailClosed3dSink;
+        let mut compute_sink = CaptureComputeSink {
+            dispatches: Vec::new(),
+        };
+        let stats = exec
+            .submit_gpfifo_with_sinks(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut compute_sink,
+            )
+            .unwrap();
+        assert_eq!(stats.compute_dispatches, 1);
+        assert_eq!(compute_sink.dispatches.len(), 1);
+        assert_eq!(compute_sink.dispatches[0].qmd.version, QmdVersion::V0_6);
+        assert_eq!(
+            compute_sink.dispatches[0].program_address,
+            GpuVAddr::new(0x4_0400)
+        );
+        assert_eq!(compute_sink.dispatches[0].qmd.cta_raster_dim, [4, 3, 2]);
+        assert_eq!(compute_sink.dispatches[0].qmd.cta_thread_dim, [8, 4, 1]);
+    }
+
+    #[test]
+    fn gpfifo_fermi2d_clip_rect_restricts_written_pixels() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x2_0000_u64;
+        let dst_va = 0x3_0000_u64;
+        let pb_va = 0x1_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+
+        // 4x4 RGBA8 source filled with 0xAABBCCDD; 4x4 dst initialized with 0x11223344.
+        let src_words = [0xAABB_CCDD_u32; 16];
+        let dst_words = [0x1122_3344_u32; 16];
+        bus.write_words(src_va, &src_words);
+        bus.write_words(dst_va, &dst_words);
+
+        let mut words = Vec::new();
+        push_one(&mut words, 3, 0x0000, MaxwellEngineClass::Fermi2d as u32);
+        for (base, va) in [
+            (fermi2d_reg::SRC_BASE, src_va),
+            (fermi2d_reg::DST_BASE, dst_va),
+        ] {
+            push_one(&mut words, 3, base, 0xD5); // R8G8B8A8_UNORM
+            push_one(&mut words, 3, base + 1, 1); // linear
+            push_one(&mut words, 3, base + 3, 1); // depth
+            push_one(&mut words, 3, base + 5, 16); // pitch = 4 * 4
+            push_one(&mut words, 3, base + 6, 4); // width
+            push_one(&mut words, 3, base + 7, 4); // height
+            push_one(&mut words, 3, base + 8, 0);
+            push_one(&mut words, 3, base + 9, va as u32);
+        }
+        // Clip to interior 2x2 rect [1, 3) x [1, 3).
+        push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
+        push_one(&mut words, 3, fermi2d_reg::CLIP_X0, 1);
+        push_one(&mut words, 3, fermi2d_reg::CLIP_Y0, 1);
+        push_one(&mut words, 3, fermi2d_reg::CLIP_WIDTH, 2);
+        push_one(&mut words, 3, fermi2d_reg::CLIP_HEIGHT, 2);
+        push_one(&mut words, 3, fermi2d_reg::CLIP_ENABLE, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(stats.blits_2d, 1);
+
+        for y in 0..4_u32 {
+            for x in 0..4_u32 {
+                let mut px = [0_u8; 4];
+                let off = u64::from((y * 4 + x) * 4);
+                bus.read_gpu(GpuVAddr::new(dst_va + off), &mut px).unwrap();
+                let got = u32::from_le_bytes(px);
+                let expected = if (1..3).contains(&x) && (1..3).contains(&y) {
+                    0xAABB_CCDD
+                } else {
+                    0x1122_3344
+                };
+                assert_eq!(got, expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }

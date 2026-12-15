@@ -435,6 +435,7 @@ struct PendingPresentSubmission {
     readback_buf: VkBufferEntry,
     src_img: ScratchImage,
     dst_img: ScratchImage,
+    test_wait_semaphore: Option<vk::Semaphore>,
 }
 
 impl PendingPresentSubmission {
@@ -444,6 +445,10 @@ impl PendingPresentSubmission {
             unsafe { dev.destroy_fence(self.fence, None) };
             // SAFETY: Caller verified fence reached `Completed` or `DeviceLost`.
             unsafe { dev.free_command_buffers(h.command_pool, &[self.cmd]) };
+            if let Some(sem) = self.test_wait_semaphore {
+                // SAFETY: Fence for the submit waiting on `sem` has completed.
+                unsafe { dev.destroy_semaphore(sem, None) };
+            }
             self.src_img.destroy(dev);
             self.dst_img.destroy(dev);
         }
@@ -1199,6 +1204,7 @@ impl PresentPassExecutor {
                     readback_buf,
                     src_img,
                     dst_img,
+                    test_wait_semaphore: None,
                 });
             return Err(wait_res
                 .err()
@@ -1215,6 +1221,7 @@ impl PresentPassExecutor {
             readback_buf,
             src_img,
             dst_img,
+            test_wait_semaphore: None,
         }
         .destroy(ctx);
         read_res
@@ -1342,14 +1349,42 @@ impl PresentPassExecutor {
     /// Destroys all cached Vulkan handles owned by this executor once no submission is in flight
     /// and `ctx` matches the owning device (`#310 [B2]`, `#311 [B2]`, `#314`).
     ///
-    /// On refusal (foreign context or an in-flight timed-out submission), returns `Err((self, err))`
-    /// so the caller retains ownership and can retry teardown on the owning context once GPU work
-    /// finishes without leaking Vulkan handles.
+    /// Non-blocking (`timeout = 0`): on refusal (foreign context or an in-flight timed-out
+    /// submission), returns `Err((self, err))` so the caller retains ownership and can retry
+    /// teardown on the owning context once GPU work finishes without leaking Vulkan handles.
     #[expect(
         clippy::result_large_err,
         reason = "returns ownership of Self on teardown refusal so caller can retry destroy without leaking Vulkan handles"
     )]
-    pub fn destroy(mut self, ctx: &VkHeadlessContext) -> Result<(), (Self, crate::VkBackendError)> {
+    pub fn destroy(self, ctx: &VkHeadlessContext) -> Result<(), (Self, crate::VkBackendError)> {
+        self.destroy_with_timeout(ctx, 0)
+    }
+
+    /// Bounded-wait shutdown teardown (`#322 [B1]`): validates `ctx` owns this executor, waits on
+    /// any in-flight pending fence for up to `timeout_ns` (never blind `vkDeviceWaitIdle`), reaps
+    /// the pending submission once on `VK_SUCCESS`/`ERROR_DEVICE_LOST`, and destroys all executor
+    /// handles. Returns `Err((self, err))` if `ctx` does not match or the wait still times out.
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns ownership of Self on teardown refusal so caller never destroys VkDevice with live children"
+    )]
+    pub fn drain_and_destroy_on_shutdown(
+        self,
+        ctx: &VkHeadlessContext,
+        timeout_ns: u64,
+    ) -> Result<(), (Self, crate::VkBackendError)> {
+        self.destroy_with_timeout(ctx, timeout_ns)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns ownership of Self on teardown refusal so caller can retry destroy without leaking Vulkan handles"
+    )]
+    fn destroy_with_timeout(
+        mut self,
+        ctx: &VkHeadlessContext,
+        timeout_ns: u64,
+    ) -> Result<(), (Self, crate::VkBackendError)> {
         if let Err(err) = self.ensure_owner_device(ctx) {
             return Err((self, err));
         }
@@ -1359,7 +1394,7 @@ impl PresentPassExecutor {
                     return Err(vk::Result::ERROR_DEVICE_LOST);
                 };
                 // SAFETY: `pending.fence` was submitted on `dev` and is still owned by `self`.
-                unsafe { dev.wait_for_fences(&[pending.fence], true, 0) }
+                unsafe { dev.wait_for_fences(&[pending.fence], true, timeout_ns) }
             },
             |pending| pending.destroy(ctx),
         );
@@ -1401,8 +1436,11 @@ impl PresentPassExecutor {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn inject_pending_submission_for_test(&mut self, ctx: &VkHeadlessContext) -> Res<vk::Fence> {
+    fn inject_pending_submission_inner(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        test_wait_semaphore: Option<vk::Semaphore>,
+    ) -> Res<vk::Fence> {
         let (h, dev) = dev_handles(ctx)?;
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
@@ -1441,7 +1479,12 @@ impl PresentPassExecutor {
         // SAFETY: `dev` and `h.command_pool` are live.
         let cmds = unsafe { dev.allocate_command_buffers(&cmd_info) }
             .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
-        let cmd = cmds[0];
+        let Some(&cmd) = cmds.first() else {
+            return Err(vk_err(
+                "vkAllocateCommandBuffers",
+                vk::Result::ERROR_UNKNOWN,
+            ));
+        };
         let fence_info = vk::FenceCreateInfo::default();
         // SAFETY: `dev` is live; creates an unsignaled fence owned by `PendingPresentSubmission`.
         let fence = unsafe { dev.create_fence(&fence_info, None) }
@@ -1454,8 +1497,64 @@ impl PresentPassExecutor {
                 readback_buf,
                 src_img,
                 dst_img,
+                test_wait_semaphore,
             });
         Ok(fence)
+    }
+
+    /// Test-only helper submitting a real Vulkan 1.3 timeline-semaphore-gated queue submission
+    /// whose fence stays genuinely in-flight until a background thread calls `vkSignalSemaphore`
+    /// after `delay` (`#322 [B1]`).
+    #[doc(hidden)]
+    pub fn inject_delayed_pending_submission_for_shutdown_test(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        delay: std::time::Duration,
+    ) -> Res<std::thread::JoinHandle<Result<(), String>>> {
+        self.ensure_owner_device(ctx)?;
+        let (h, dev) = dev_handles(ctx)?;
+        let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+        // SAFETY: `dev` is a Vulkan 1.3 device with timelineSemaphore enabled.
+        let sem = unsafe { dev.create_semaphore(&sem_info, None) }
+            .map_err(|e| vk_err("vkCreateSemaphore", e))?;
+        let fence = match self.inject_pending_submission_inner(ctx, Some(sem)) {
+            Ok(f) => f,
+            Err(err) => {
+                // SAFETY: `sem` was not submitted; safe to destroy on error.
+                unsafe { dev.destroy_semaphore(sem, None) };
+                return Err(err);
+            }
+        };
+        let wait_val = [1u64];
+        let mut tl_info =
+            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_val);
+        let wait_sems = [sem];
+        let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut tl_info);
+        // SAFETY: `h.queue`, `sem`, and `fence` belong to `dev`; `fence` stays genuinely in-flight
+        // until the spawned thread signals `sem = 1`.
+        unsafe { dev.queue_submit(h.queue, &[submit], fence) }
+            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        let dev_clone = dev.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let sig = vk::SemaphoreSignalInfo::default().semaphore(sem).value(1);
+            // SAFETY: `sem` remains alive until `fence` signals and `PendingPresentSubmission::destroy` runs.
+            unsafe { dev_clone.signal_semaphore(&sig) }
+                .map_err(|e| format!("vkSignalSemaphore failed: {e:?}"))
+        });
+        Ok(handle)
+    }
+
+    #[cfg(test)]
+    fn inject_pending_submission_for_test(&mut self, ctx: &VkHeadlessContext) -> Res<vk::Fence> {
+        self.inject_pending_submission_inner(ctx, None)
     }
 }
 
@@ -2217,5 +2316,56 @@ mod tests {
 
         exec.destroy(&ctx).unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w27_d1_b1_drain_and_destroy_on_shutdown_reaps_signaled_fence() {
+        use super::PresentPassExecutor;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let mk_ctx = || {
+            VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+                device_name_filter: None,
+            })
+            .unwrap()
+        };
+        let ctx = mk_ctx();
+        let foreign_ctx = mk_ctx();
+        let mut exec = PresentPassExecutor::new(&ctx).unwrap();
+        let signaller = exec
+            .inject_delayed_pending_submission_for_shutdown_test(
+                &ctx,
+                std::time::Duration::from_millis(40),
+            )
+            .unwrap();
+
+        // 1. Foreign context rejected before FFI, retaining ownership of `exec`.
+        let (exec, foreign_err) = exec
+            .drain_and_destroy_on_shutdown(&foreign_ctx, 1_000_000)
+            .unwrap_err();
+        assert_eq!(
+            foreign_err,
+            VkBackendError::RecorderStateViolation("present_executor_foreign_context")
+        );
+
+        // 2. Short timeout (1 ms < 40 ms) still times out cleanly, returning ownership of `exec`.
+        let (exec, timeout_err) = exec
+            .drain_and_destroy_on_shutdown(&ctx, 1_000_000)
+            .unwrap_err();
+        assert_eq!(
+            timeout_err,
+            VkBackendError::RecorderStateViolation("present_pass_submission_still_in_flight")
+        );
+
+        // 3. Shutdown drain (5 s) waits on the named fence until signaller submits, reaps once,
+        //    destroys all executor handles, and ctx.finish() reports 0 VL errors.
+        exec.drain_and_destroy_on_shutdown(&ctx, 5_000_000_000)
+            .unwrap();
+        signaller.join().unwrap().unwrap();
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+        assert_eq!(foreign_ctx.finish().unwrap().error_count, 0);
     }
 }

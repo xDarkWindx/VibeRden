@@ -3398,11 +3398,63 @@ struct PresentFrameReq {
     reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PresentPipelineTeardownState {
+    initial_destroy_deferred: bool,
+    teardown_error: Option<String>,
+    vl_error_count: Option<u64>,
+}
+
+fn finish_present_worker_teardown(
+    exec: viberden_gpu_vk::PresentPassExecutor,
+    ctx: viberden_gpu_vk::VkHeadlessContext,
+    teardown: &Arc<Mutex<PresentPipelineTeardownState>>,
+) {
+    let mut deferred = false;
+    let destroy_res = match exec.destroy(&ctx) {
+        Ok(()) => Ok(()),
+        Err((exec, _)) => {
+            deferred = true;
+            exec.drain_and_destroy_on_shutdown(&ctx, 5_000_000_000)
+        }
+    };
+    let (vl_error_count, teardown_error) = match destroy_res {
+        Ok(()) => match ctx.finish() {
+            Ok(report) => {
+                let err = (report.error_count > 0)
+                    .then(|| format!("present_pass_validation_errors={}", report.error_count));
+                (Some(report.error_count), err)
+            }
+            Err(err) => (None, Some(format!("present_pass_ctx_finish_error={err}"))),
+        },
+        Err((_exec, err)) => {
+            // Never call `ctx.finish()` while executor child handles remain live on the GPU.
+            (None, Some(format!("present_pass_teardown_error={err}")))
+        }
+    };
+    if let Some(ref msg) = teardown_error {
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("[Log] {msg}\n"));
+    }
+    if let Ok(mut guard) = teardown.lock() {
+        guard.initial_destroy_deferred = deferred;
+        guard.vl_error_count = vl_error_count;
+        guard.teardown_error = teardown_error;
+    }
+}
+
 /// Safe `Send` handle to a dedicated single-owner Vulkan thread executing
 /// [`viberden_gpu_vk::PresentPassExecutor`] for `--frame-tcp` output frames.
 struct FrameStreamPresentPipeline {
     tx: Option<std::sync::mpsc::SyncSender<PresentFrameReq>>,
     join: Option<std::thread::JoinHandle<()>>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "inspectable shared teardown state for present pipeline shutdown diagnostics"
+        )
+    )]
+    teardown: Arc<Mutex<PresentPipelineTeardownState>>,
     #[cfg(test)]
     worker_alive: Arc<AtomicBool>,
 }
@@ -3412,8 +3464,25 @@ impl FrameStreamPresentPipeline {
         gpu_adapter: Option<String>,
         display: viberden_session::DisplayConfig,
     ) -> Result<Self, String> {
+        Self::open_inner(
+            gpu_adapter,
+            display,
+            false,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_inner(
+        gpu_adapter: Option<String>,
+        display: viberden_session::DisplayConfig,
+        require_validation: bool,
+        #[cfg(test)] inject_delayed_fence: Option<std::time::Duration>,
+    ) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<PresentFrameReq>(2);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let teardown = Arc::new(Mutex::new(PresentPipelineTeardownState::default()));
+        let teardown_bg = Arc::clone(&teardown);
         #[cfg(test)]
         let worker_alive = Arc::new(AtomicBool::new(true));
         #[cfg(test)]
@@ -3423,7 +3492,7 @@ impl FrameStreamPresentPipeline {
             .spawn(move || {
                 let ctx = match viberden_gpu_vk::VkHeadlessContext::new(
                     &viberden_gpu_vk::VkHeadlessConfig {
-                        require_validation: false,
+                        require_validation,
                         extra_instance_extensions: Vec::new(),
                         extra_device_extensions: Vec::new(),
                         device_name_filter: gpu_adapter,
@@ -3450,6 +3519,25 @@ impl FrameStreamPresentPipeline {
                         return;
                     }
                 };
+                #[cfg(test)]
+                let signaller = match inject_delayed_fence {
+                    Some(delay) => {
+                        match exec.inject_delayed_pending_submission_for_shutdown_test(&ctx, delay)
+                        {
+                            Ok(h) => Some(h),
+                            Err(err) => {
+                                let _ = exec.destroy(&ctx);
+                                let _ = ctx.finish();
+                                worker_alive_bg.store(false, Ordering::Release);
+                                let _ = init_tx.send(Err(format!(
+                                    "failed to inject delayed pending fence: {err}"
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 let _ = init_tx.send(Ok(()));
                 while let Ok(req) = rx.recv() {
                     let res = exec
@@ -3459,13 +3547,11 @@ impl FrameStreamPresentPipeline {
                         .map_err(|err| format!("PresentPassExecutor failed: {err}"));
                     let _ = req.reply.send(res);
                 }
-                if let Err((_exec, err)) = exec.destroy(&ctx) {
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!("[Log] present_pass_teardown_error={err}\n"),
-                    );
+                finish_present_worker_teardown(exec, ctx, &teardown_bg);
+                #[cfg(test)]
+                if let Some(h) = signaller {
+                    let _ = h.join();
                 }
-                let _ = ctx.finish();
                 #[cfg(test)]
                 worker_alive_bg.store(false, Ordering::Release);
             })
@@ -3474,6 +3560,7 @@ impl FrameStreamPresentPipeline {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(tx),
                 join: Some(join),
+                teardown,
                 #[cfg(test)]
                 worker_alive,
             }),
@@ -3525,6 +3612,8 @@ struct LiveInputHub {
     publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
     frame_decode_errors: u64,
+    present_pass_errors: u64,
+    last_present_pass_error: Option<String>,
     disconnect_logged: bool,
 }
 
@@ -3572,6 +3661,8 @@ impl LiveInputHub {
             publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
             frame_decode_errors: 0,
+            present_pass_errors: 0,
+            last_present_pass_error: None,
             disconnect_logged: false,
         }))
     }
@@ -3744,8 +3835,9 @@ impl LiveInputHub {
                 Ok(processed) => {
                     let _ = client.send_frame(hdr, &processed);
                 }
-                Err(_) => {
-                    self.frame_decode_errors = self.frame_decode_errors.saturating_add(1);
+                Err(err) => {
+                    self.present_pass_errors = self.present_pass_errors.saturating_add(1);
+                    self.last_present_pass_error = Some(err);
                 }
             }
             return;
@@ -17031,6 +17123,8 @@ mod tests {
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
+            present_pass_errors: 0,
+            last_present_pass_error: None,
             disconnect_logged: false,
         };
         let local_a = viberden_hos::HidInputSample {
@@ -17313,6 +17407,8 @@ mod tests {
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
+            present_pass_errors: 0,
+            last_present_pass_error: None,
             disconnect_logged: false,
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
@@ -17968,6 +18064,8 @@ mod tests {
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
+            present_pass_errors: 0,
+            last_present_pass_error: None,
             disconnect_logged: false,
         }
     }
@@ -18335,6 +18433,8 @@ mod tests {
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             frame_decode_errors: 0,
+            present_pass_errors: 0,
+            last_present_pass_error: None,
             disconnect_logged: false,
         }
     }
@@ -21832,5 +21932,27 @@ mod tests {
         assert_eq!(warm.pipeline_cache_save_errors, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w27_d1_b1_frame_stream_present_pipeline_drains_in_flight_fence_on_shutdown_with_zero_vl_errors()
+     {
+        let pipe = super::FrameStreamPresentPipeline::open_inner(
+            None,
+            viberden_session::DisplayConfig::default(),
+            true,
+            Some(std::time::Duration::from_millis(50)),
+        )
+        .unwrap();
+        let teardown = std::sync::Arc::clone(&pipe.teardown);
+        let alive = std::sync::Arc::clone(&pipe.worker_alive);
+        // Drop while the real Vulkan fence is still unsignaled: initial `destroy` must defer to
+        // `drain_and_destroy_on_shutdown`, reap once when the queue signals, and finish with 0 VL.
+        drop(pipe);
+        assert!(!alive.load(Ordering::Acquire));
+        let state = teardown.lock().unwrap().clone();
+        assert!(state.initial_destroy_deferred);
+        assert_eq!(state.teardown_error, None);
+        assert_eq!(state.vl_error_count, Some(0));
     }
 }

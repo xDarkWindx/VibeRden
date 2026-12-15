@@ -15,16 +15,16 @@ use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context_probe::{
     EXT_GET_SURFACE_CAPS2, EXT_SURFACE_MAINTENANCE1, EXT_SWAPCHAIN_MAINTENANCE1, InstanceAvail,
     ValidationSinkInner, append_unique_ext, build_device_facts, check_instance_api_version,
-    check_validation_report, cstr_str, debug_messenger_info,
+    check_validation_report, cstr_str, debug_messenger_info, device_name_matches_filter,
     has_surface_maintenance1_instance_exts, has_swapchain_maintenance1_device_ext,
-    is_graphics_queue_family, merge_layer_extensions, select_headless_surface_kind,
-    select_physical_device, swapchain_maintenance1_feature_ready, to_cstrings,
-    verify_instance_reqs, vk_err,
+    is_graphics_queue_family, merge_layer_extensions, normalize_device_name_filter,
+    physical_device_rank, select_headless_surface_kind, select_physical_device,
+    swapchain_maintenance1_feature_ready, to_cstrings, verify_instance_reqs, vk_err,
 };
 #[cfg(windows)]
 use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
 use crate::{
-    DeviceFacts, DevicePolicy, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
+    DeviceFacts, DevicePolicy, DeviceType, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
     VulkanApiVersion,
 };
 
@@ -793,6 +793,153 @@ fn probe_depth_stencil_format_supported(
     // SAFETY: `instance` and `pdev` are live Vulkan handles from physical device enumeration.
     let props = unsafe { instance.get_physical_device_format_properties(pdev, vk_format) };
     depth_stencil_format_features_supported(props.optimal_tiling_features)
+}
+
+/// Lightweight summary of a selected Vulkan 1.3 physical device for session logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkAdapterSummary {
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub driver_id: u32,
+    pub driver_version_raw: u32,
+    pub driver_info: String,
+    pub api_version_major: u32,
+    pub api_version_minor: u32,
+    pub api_version_patch: u32,
+    pub vram_bytes: u64,
+}
+
+/// Sums the byte capacity of all `DEVICE_LOCAL` Vulkan memory heaps without overflowing.
+#[must_use]
+pub(crate) fn sum_device_local_vram_bytes(props: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let count = usize::try_from(props.memory_heap_count).unwrap_or(0);
+    props
+        .memory_heaps
+        .iter()
+        .take(count)
+        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .fold(0u64, |acc, heap| acc.saturating_add(heap.size))
+}
+
+/// Formats driver version metadata using `VkPhysicalDeviceDriverProperties::driver_info` when
+/// non-empty, falling back to hex `driver_version_raw`.
+#[must_use]
+pub(crate) fn format_driver_info(driver_info_raw: &str, driver_version_raw: u32) -> String {
+    let trimmed = driver_info_raw.trim();
+    if trimmed.is_empty() {
+        format!("0x{driver_version_raw:08x}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn pick_best_probe_candidate<T>(
+    candidates: Vec<(T, String, DeviceType)>,
+    device_name_filter: Option<&str>,
+) -> Res<(T, String)> {
+    let needle_lower = normalize_device_name_filter(device_name_filter)?;
+    let mut available_names: Vec<String> = Vec::new();
+    let mut matched_any = false;
+    let mut best: Option<(u8, T, String)> = None;
+    for (payload, name, dev_type) in candidates {
+        if let Some(needle) = needle_lower.as_deref() {
+            available_names.push(name.clone());
+            if !device_name_matches_filter(&name, needle) {
+                continue;
+            }
+            matched_any = true;
+        }
+        let rank = physical_device_rank(dev_type);
+        if best.as_ref().is_none_or(|(r, ..)| rank > *r) {
+            best = Some((rank, payload, name));
+        }
+    }
+    if let Some((_, payload, name)) = best {
+        Ok((payload, name))
+    } else if let Some(raw_filter) = device_name_filter
+        && !matched_any
+    {
+        Err(E::ReadbackError(format!(
+            "no Vulkan adapter matched filter `{}`; available adapters: [{}]",
+            raw_filter.trim(),
+            available_names.join(", ")
+        )))
+    } else {
+        Err(E::MissingBaselineFeature("physical_device_vulkan_1_3"))
+    }
+}
+
+fn query_probe_gpu_on_instance(
+    instance: &ash::Instance,
+    device_name_filter: Option<&str>,
+) -> Res<VkAdapterSummary> {
+    let pdevs = retry_vk_incomplete("vkEnumeratePhysicalDevices", || {
+        // SAFETY: `instance` is a valid live `VkInstance`.
+        unsafe { instance.enumerate_physical_devices() }
+    })?;
+    let mut candidates = Vec::with_capacity(pdevs.len());
+    for pdev in pdevs {
+        // SAFETY: `instance` and `pdev` are valid handles from `enumerate_physical_devices`.
+        let p10 = unsafe { instance.get_physical_device_properties(pdev) };
+        if !VulkanApiVersion::from_vk_raw(p10.api_version).meets_baseline_1_3() {
+            continue;
+        }
+        // SAFETY: `instance` and `pdev` are valid handles.
+        let qfs = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        if !qfs.iter().any(is_graphics_queue_family) {
+            continue;
+        }
+        let name = cstr_str(p10.device_name_as_c_str());
+        let dev_type =
+            DeviceType::from_vk_raw(u32::try_from(p10.device_type.as_raw()).unwrap_or(0));
+        candidates.push(((pdev, p10), name, dev_type));
+    }
+    let ((pdev, p10), device_name) = pick_best_probe_candidate(candidates, device_name_filter)?;
+    let mut drv = vk::PhysicalDeviceDriverProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining `PhysicalDeviceDriverProperties` is valid.
+    unsafe {
+        instance.get_physical_device_properties2(pdev, &mut props2);
+    }
+    // SAFETY: `instance` and `pdev` are valid handles.
+    let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+    let api = VulkanApiVersion::from_vk_raw(p10.api_version);
+    Ok(VkAdapterSummary {
+        device_name,
+        vendor_id: p10.vendor_id,
+        driver_id: u32::try_from(drv.driver_id.as_raw()).unwrap_or(0),
+        driver_version_raw: p10.driver_version,
+        driver_info: format_driver_info(&cstr_str(drv.driver_info_as_c_str()), p10.driver_version),
+        api_version_major: api.major,
+        api_version_minor: api.minor,
+        api_version_patch: api.patch,
+        vram_bytes: sum_device_local_vram_bytes(&mem_props),
+    })
+}
+
+/// Probes the highest-ranked Vulkan 1.3 graphics adapter matching `device_name_filter` using a
+/// lightweight `VkInstance`-only query (no `VkDevice`, surface, or swapchain).
+pub fn probe_selected_gpu_summary(device_name_filter: Option<&str>) -> Res<VkAdapterSummary> {
+    let _ = normalize_device_name_filter(device_name_filter)?;
+    let entry = load_vulkan_entry()?;
+    // SAFETY: `entry` is a valid loaded Vulkan entry point table.
+    let ver = unsafe { entry.try_enumerate_instance_version() }
+        .map_err(|e| vk_err("vkEnumerateInstanceVersion", e))?;
+    check_instance_api_version(ver)?;
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"VibeRden")
+        .engine_name(c"VibeRden")
+        .api_version(vk::make_api_version(0, 1, 3, 0));
+    let info = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: `entry` is loaded and `app` stays alive across `vkCreateInstance`.
+    let instance =
+        unsafe { entry.create_instance(&info, None) }.map_err(|e| vk_err("vkCreateInstance", e))?;
+    let res = query_probe_gpu_on_instance(&instance, device_name_filter);
+    // SAFETY: `instance` has no child `VkDevice` or surface handles and is destroyed once here.
+    unsafe {
+        instance.destroy_instance(None);
+    }
+    res
 }
 
 /// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
@@ -2204,6 +2351,109 @@ mod tests {
             ..VkHeadlessConfig::default()
         };
         let err = VkHeadlessContext::new(&miss_cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            VkBackendError::ReadbackError(ref msg)
+                if msg.contains("NonExistentGpuAdapter9999") && msg.contains("available adapters")
+        ));
+    }
+
+    #[test]
+    fn host_info_sum_device_local_vram_bytes_and_driver_info_pure() {
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            ..Default::default()
+        };
+        props.memory_heaps[0] = vk::MemoryHeap {
+            size: 16 * 1024 * 1024 * 1024,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        props.memory_heaps[1] = vk::MemoryHeap {
+            size: 32 * 1024 * 1024 * 1024,
+            flags: vk::MemoryHeapFlags::empty(),
+        };
+        props.memory_heaps[2] = vk::MemoryHeap {
+            size: 256 * 1024 * 1024,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        // Uncounted trailing heap must be ignored.
+        props.memory_heaps[3] = vk::MemoryHeap {
+            size: 999 * 1024 * 1024,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        assert_eq!(
+            super::sum_device_local_vram_bytes(&props),
+            (16 * 1024 * 1024 * 1024) + (256 * 1024 * 1024)
+        );
+
+        let mut sat_props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        sat_props.memory_heaps[0] = vk::MemoryHeap {
+            size: u64::MAX - 10,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        sat_props.memory_heaps[1] = vk::MemoryHeap {
+            size: 100,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        assert_eq!(super::sum_device_local_vram_bytes(&sat_props), u64::MAX);
+
+        assert_eq!(
+            super::format_driver_info("  26.1.1 (AMD proprietary)  ", 0x0080_0001),
+            "26.1.1 (AMD proprietary)"
+        );
+        assert_eq!(super::format_driver_info("   ", 0x0080_0001), "0x00800001");
+        assert_eq!(super::format_driver_info("", 0x0000_0000), "0x00000000");
+
+        // Ranking picks Discrete > Integrated > Cpu and preserves first-seen on ties.
+        let picked = super::pick_best_probe_candidate(
+            vec![
+                (1u32, s("Integrated GPU"), crate::DeviceType::IntegratedGpu),
+                (2u32, s("Discrete GPU A"), crate::DeviceType::DiscreteGpu),
+                (3u32, s("Discrete GPU B"), crate::DeviceType::DiscreteGpu),
+                (4u32, s("Software CPU"), crate::DeviceType::Cpu),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked, (2, s("Discrete GPU A")));
+
+        let filtered = super::pick_best_probe_candidate(
+            vec![
+                (1u32, s("Integrated GPU"), crate::DeviceType::IntegratedGpu),
+                (2u32, s("Discrete GPU A"), crate::DeviceType::DiscreteGpu),
+            ],
+            Some("integrated"),
+        )
+        .unwrap();
+        assert_eq!(filtered, (1, s("Integrated GPU")));
+
+        let empty_err = super::pick_best_probe_candidate::<u32>(Vec::new(), None).unwrap_err();
+        assert_eq!(
+            empty_err,
+            VkBackendError::MissingBaselineFeature("physical_device_vulkan_1_3")
+        );
+    }
+
+    #[test]
+    fn rtx_host_info_probe_selected_gpu_summary_live() {
+        let summary = super::probe_selected_gpu_summary(None).unwrap();
+        assert_ne!(summary.device_name, "");
+        assert!(summary.api_version_major >= 1);
+        assert!(summary.vram_bytes > 0);
+        assert_ne!(summary.driver_info, "");
+
+        let token = summary
+            .device_name
+            .split_whitespace()
+            .find(|tok| !tok.is_empty())
+            .unwrap_or(summary.device_name.as_str());
+        let matched = super::probe_selected_gpu_summary(Some(token)).unwrap();
+        assert_eq!(matched.device_name, summary.device_name);
+
+        let err = super::probe_selected_gpu_summary(Some("NonExistentGpuAdapter9999")).unwrap_err();
         assert!(matches!(
             err,
             VkBackendError::ReadbackError(ref msg)

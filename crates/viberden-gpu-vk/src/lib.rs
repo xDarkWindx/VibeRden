@@ -29,7 +29,10 @@ use std::{error::Error, fmt};
 use viberden_gpu_core::PixelFormat;
 use viberden_shader::ShaderError;
 
-pub use context::{HeadlessSurfaceKind, ValidationReport, VkHeadlessConfig, VkHeadlessContext};
+pub use context::{
+    HeadlessSurfaceKind, ValidationReport, VkAdapterSummary, VkHeadlessConfig, VkHeadlessContext,
+    probe_selected_gpu_summary,
+};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

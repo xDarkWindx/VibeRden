@@ -10,6 +10,7 @@ pub mod device_memory;
 pub mod error;
 pub mod exclusive;
 pub mod fastmem;
+pub mod host_info;
 pub mod host_memory;
 pub mod os_vm;
 pub mod scratch;
@@ -31,6 +32,7 @@ pub use fastmem::{
     FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageTransition,
     arena_release_failures, live_arena_count,
 };
+pub use host_info::{HostSystemInfo, probe_host_system_info};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,

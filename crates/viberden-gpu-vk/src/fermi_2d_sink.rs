@@ -1772,7 +1772,7 @@ mod tests {
                         du_dx_frac: u32,
                         du_dx_int: u32,
                         src_x0_int: u32|
-         -> (Vec<u8>, Vec<u8>) {
+         -> (Vec<u8>, Vec<u8>, u64) {
             let mut pb = Vec::new();
             pb.extend_from_slice(&[hdr_inc(0x0000, 1), 0x902D]);
             pb.push(hdr_inc(fermi2d_reg::DST_BASE, 10));
@@ -1849,23 +1849,30 @@ mod tests {
                     &mut s2d,
                 )
                 .unwrap();
+            let blits = s2d.blits_executed();
             assert_eq!(s2d.finish().unwrap().error_count, 0);
             (
                 bus_cpu.read_bytes(dst_va, dst_w as usize * 4),
                 bus_vk.read_bytes(dst_va, dst_w as usize * 4),
+                blits,
             )
         };
 
+        // 0. Vulkan-accelerated Center/Point 4->2 reduction: direct GPU vs CPU oracle parity.
+        let (cpu_center, vk_center, blits_center) = run_pair(4, 2, 0x00, 0, 2, 0);
+        assert_eq!(blits_center, 1);
+        assert_eq!(vk_center, cpu_center);
+
         // 1. 4->6 Center/Point du_dx = 2/3 (0xAAAA_AAAA).
-        let (cpu_two_thirds, vk_two_thirds) = run_pair(4, 6, 0x00, 0xAAAA_AAAA, 0, 0);
+        let (cpu_two_thirds, vk_two_thirds, _) = run_pair(4, 6, 0x00, 0xAAAA_AAAA, 0, 0);
         assert_eq!(vk_two_thirds, cpu_two_thirds);
 
         // 2. Mirrored du_dx = -1.
-        let (cpu_neg, vk_neg) = run_pair(4, 4, 0x01, 0, (-1_i32).cast_unsigned(), 3);
+        let (cpu_neg, vk_neg, _) = run_pair(4, 4, 0x01, 0, (-1_i32).cast_unsigned(), 3);
         assert_eq!(vk_neg, cpu_neg);
 
         // 3. Corner/Point 2x reduction -> red bytes [1, 21, 41, 61].
-        let (cpu_half, vk_half) = run_pair(8, 4, 0x01, 0, 2, 0);
+        let (cpu_half, vk_half, _) = run_pair(8, 4, 0x01, 0, 2, 0);
         assert_eq!(vk_half, cpu_half);
         assert_eq!(
             [vk_half[0], vk_half[4], vk_half[8], vk_half[12]],
@@ -1873,7 +1880,7 @@ mod tests {
         );
 
         // 4. Corner/Point 3x reduction -> red bytes [1, 31, 61, 91].
-        let (cpu_third, vk_third) = run_pair(12, 4, 0x01, 0, 3, 0);
+        let (cpu_third, vk_third, _) = run_pair(12, 4, 0x01, 0, 3, 0);
         assert_eq!(vk_third, cpu_third);
         assert_eq!(
             [vk_third[0], vk_third[4], vk_third[8], vk_third[12]],
@@ -1881,7 +1888,7 @@ mod tests {
         );
 
         // 5. Corner + Bilinear (0x11).
-        let (cpu_cb, vk_cb) = run_pair(8, 4, 0x11, 0, 2, 0);
+        let (cpu_cb, vk_cb, _) = run_pair(8, 4, 0x11, 0, 2, 0);
         assert_eq!(vk_cb, cpu_cb);
     }
 }

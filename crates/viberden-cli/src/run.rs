@@ -5257,7 +5257,7 @@ pub(crate) fn resolve_run_config(
                 matches!(selected, "interp" | "dynarmic-base" | "verify-base")
             }
             PolicyId::PresentFilter => {
-                matches!(selected, "bilinear" | "nearest" | "bicubic" | "fsr1")
+                matches!(selected, "bilinear" | "nearest")
             }
             PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
             _ => selected == default,
@@ -20764,6 +20764,14 @@ mod tests {
                 .contains("time_service")
         );
         base_run.log.locale.time_zone = String::from("Auto");
+
+        for unsupported_policy in ["present_filter=fsr1", "present_filter=bicubic"] {
+            assert!(
+                run_nro(base_run, Ok(Some(String::from(unsupported_policy))))
+                    .unwrap_err()
+                    .contains("VIBERDEN_POLICY: present_filter=")
+            );
+        }
     }
 
     #[test]

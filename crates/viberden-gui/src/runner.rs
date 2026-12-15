@@ -506,6 +506,7 @@ pub(crate) struct CliRunner {
     input_stream: Arc<Mutex<Option<TcpStream>>>,
     last_input: ControllerInputState,
     launch_seq: u64,
+    active_control_pipe: Option<String>,
 }
 
 impl std::fmt::Debug for CliRunner {
@@ -531,6 +532,7 @@ impl Default for CliRunner {
             input_stream: Arc::new(Mutex::new(None)),
             last_input: ControllerInputState::default(),
             launch_seq: 0,
+            active_control_pipe: None,
         }
     }
 }
@@ -632,6 +634,7 @@ impl CliRunner {
             }
         }
         if finished {
+            self.active_control_pipe = None;
             self.rx = None;
             self.started_at = None;
         }
@@ -701,9 +704,12 @@ impl CliRunner {
 
         let default_sd = ensure_default_sd_dir(settings);
         let (log_file, frametimes_csv) = prepare_session_log_paths(title, settings);
-        let control_pipe = settings
-            .debug_server_enabled
-            .then(|| format_gui_control_pipe(std::process::id(), self.launch_seq));
+        let control_pipe = if cfg!(windows) || settings.debug_server_enabled {
+            Some(format_gui_control_pipe(std::process::id(), self.launch_seq))
+        } else {
+            None
+        };
+        self.active_control_pipe.clone_from(&control_pipe);
         let extras = CliLaunchExtras {
             frame_tcp,
             default_sd_dir: default_sd,
@@ -784,13 +790,35 @@ impl CliRunner {
         });
     }
 
-    /// Terminates the running child process cleanly if active.
+    /// Requests a graceful `quit` over the active control pipe (up to 1500 ms), falling back
+    /// to hard process termination only if the child remains alive.
     pub(crate) fn stop(&mut self) {
+        const GRACEFUL_QUIT_POLL_ITERS: u32 = 60;
+        const GRACEFUL_QUIT_POLL_MS: u64 = 25;
+
+        let active_pipe = self.active_control_pipe.take();
         if let Ok(mut guard) = self.child.lock()
             && let Some(ref mut child) = *guard
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            let already_exited = child.try_wait().ok().flatten().is_some();
+            if !already_exited {
+                let mut exited_gracefully = false;
+                if let Some(ref pipe) = active_pipe
+                    && request_graceful_quit_on_pipe(pipe)
+                {
+                    for _ in 0..GRACEFUL_QUIT_POLL_ITERS {
+                        if child.try_wait().ok().flatten().is_some() {
+                            exited_gracefully = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(GRACEFUL_QUIT_POLL_MS));
+                    }
+                }
+                if !exited_gracefully {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
         if let Ok(mut s) = self.input_stream.lock() {
             *s = None;
@@ -827,6 +855,28 @@ impl CliRunner {
         }
         self.log_lines.push_back(line);
     }
+}
+
+impl Drop for CliRunner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Sends a single JSON-RPC `quit` request over the child's control pipe so `viberden-cli` can
+/// flush its session `.log` and save `VkPipelineCache` before exiting.
+fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
+    let Ok(mut pipe) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_path)
+    else {
+        return false;
+    };
+    if pipe.write_all(b"{\"id\":1,\"method\":\"quit\"}\n").is_err() {
+        return false;
+    }
+    pipe.flush().is_ok()
 }
 
 fn spawn_frame_receiver(
@@ -1932,6 +1982,112 @@ mod tests {
             let err = RuntimeSettings::from_kv_str(&kv)
                 .expect_err("NUL control char must fail from_kv_str");
             assert!(err.contains("control"), "got: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_graceful_quit_on_pipe_writes_json_rpc_quit_and_handles_missing_pipe() {
+        let dir = make_test_dir("graceful-quit-pipe");
+        let pipe_file = dir.join("mock_pipe.json");
+        fs::write(&pipe_file, b"").unwrap();
+
+        assert!(request_graceful_quit_on_pipe(pipe_file.to_str().unwrap()));
+        let written = fs::read_to_string(&pipe_file).unwrap();
+        assert_eq!(written, "{\"id\":1,\"method\":\"quit\"}\n");
+
+        let missing = dir.join("does_not_exist.pipe");
+        assert!(!request_graceful_quit_on_pipe(missing.to_str().unwrap()));
+
+        // `poll()` clears `active_control_pipe` and sets `Finished` on `RunnerEvent::Exited`.
+        let mut runner = CliRunner::default();
+        let (tx, rx) = mpsc::channel();
+        runner.rx = Some(rx);
+        runner.active_control_pipe = Some(String::from(r"\\.\pipe\test-poll"));
+        tx.send(RunnerEvent::Exited(Some(0))).unwrap();
+        runner.poll();
+        assert!(runner.active_control_pipe.is_none());
+        assert!(matches!(
+            runner.status,
+            RunStatus::Finished {
+                exit_code: Some(0),
+                ..
+            }
+        ));
+
+        // `launch()` on Windows always wires `active_control_pipe` even when `debug_server_enabled == false`.
+        let mut launched = CliRunner::default();
+        let dummy_nro = dir.join("dummy.nro");
+        fs::write(&dummy_nro, b"NRO0").unwrap();
+        let gui_settings = GuiSettings {
+            debug_server_enabled: false,
+            ..GuiSettings::default()
+        };
+        launched.launch(
+            "dummy",
+            &dummy_nro,
+            None,
+            None,
+            &gui_settings,
+            &RuntimeSettings::default(),
+            &egui::Context::default(),
+        );
+        if cfg!(windows) {
+            assert!(launched.active_control_pipe.is_some());
+        }
+        launched.stop();
+        assert!(launched.active_control_pipe.is_none());
+        assert_eq!(launched.status, RunStatus::Idle);
+
+        // `stop()` and `Drop` send graceful `quit` on the active pipe and fall back to killing a live child.
+        #[cfg(windows)]
+        {
+            let stop_pipe = dir.join("stop_pipe.json");
+            fs::write(&stop_pipe, b"").unwrap();
+            let mut r_stop = CliRunner::default();
+            let child = Command::new("cmd")
+                .args(["/C", "ping", "-n", "6", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            *r_stop.child.lock().unwrap() = Some(child);
+            r_stop.active_control_pipe = Some(stop_pipe.to_string_lossy().into_owned());
+            r_stop.stop();
+            assert_eq!(
+                fs::read_to_string(&stop_pipe).unwrap(),
+                "{\"id\":1,\"method\":\"quit\"}\n"
+            );
+            assert!(
+                r_stop
+                    .child
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_some()
+            );
+
+            let drop_pipe = dir.join("drop_pipe.json");
+            fs::write(&drop_pipe, b"").unwrap();
+            {
+                let mut r_drop = CliRunner::default();
+                let child2 = Command::new("cmd")
+                    .args(["/C", "ping", "-n", "6", "127.0.0.1"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                *r_drop.child.lock().unwrap() = Some(child2);
+                r_drop.active_control_pipe = Some(drop_pipe.to_string_lossy().into_owned());
+            }
+            assert_eq!(
+                fs::read_to_string(&drop_pipe).unwrap(),
+                "{\"id\":1,\"method\":\"quit\"}\n"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -260,6 +260,16 @@ impl SessionLogWriter {
         self.push_line(line)
     }
 
+    /// Flushes any buffered lines in `--log-file` to disk without closing the session.
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
+        if let Some(ref mut writer) = self.log_file {
+            writer
+                .flush()
+                .map_err(|err| format!("failed to flush --log-file: {err}"))?;
+        }
+        Ok(())
+    }
+
     /// Records a single critical error or alarm.
     pub(crate) fn record_critical_error(
         &mut self,
@@ -867,5 +877,22 @@ mod tests {
         assert_eq!(rows[0], "timestamp_s,frametime_ms,draws_3d,clears_3d");
         assert_eq!(rows[1], "0.016667,16.667,4,1");
         assert_eq!(rows[2], "0.033333,16.666,7,2");
+    }
+
+    #[test]
+    fn flush_persists_header_lines_before_finish_even_when_stats_off() {
+        let dir = TempDir::new("flush-before-finish");
+        let log_path = dir.0.join("session.log");
+        let mut writer =
+            SessionLogWriter::create(LogSelection::off(), Some(&log_path), None).unwrap();
+        writer
+            .write_config_line("[Log] header_flushed=true")
+            .unwrap();
+        writer.flush().unwrap();
+
+        // Must already be readable on disk BEFORE `writer.finish(...)` is called.
+        let on_disk = fs::read_to_string(&log_path).unwrap();
+        assert!(on_disk.contains("[Log] header_flushed=true"));
+        writer.finish(&HealthSummary::default()).unwrap();
     }
 }

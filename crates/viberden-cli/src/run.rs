@@ -7803,6 +7803,7 @@ fn open_run_session_log(
             "frame_stream_active=true non_benchmark=true",
         )?;
     }
+    writer.flush()?;
     Ok(Some(Arc::new(Mutex::new(writer))))
 }
 
@@ -22720,6 +22721,9 @@ mod tests {
             RunSessionMeta::default(),
         )
         .unwrap();
+        // Header must already be flushed to disk before `finish_run_session_artifacts`.
+        let pre_finish = fs::read_to_string(&empty_path).unwrap();
+        assert!(pre_finish.contains("[Log] flags:"));
         let empty_report = RunReport {
             stop_reason: StopReason::UnimplementedSvc { imm: 0x77 },
             total_steps: 0,

@@ -1370,9 +1370,105 @@ struct CliMaxwellGpuBackend {
     next_work_seq: u64,
 }
 
-/// Default on-disk `VkPipelineCache` path when `--sd-dir` is configured (`#312 [D6]`).
-fn default_pipeline_cache_path(sd_dir: Option<&Path>) -> Option<PathBuf> {
-    sd_dir.map(|dir| dir.join(".viberden-cache").join("maxwell3d.vkcache"))
+fn normalize_path_for_containment(path: &Path) -> PathBuf {
+    let base = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        }
+    });
+    let mut out = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let s = out.to_string_lossy();
+        let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(trimmed.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
+}
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI entrypoint resolves host-private pipeline cache root from OS standard cache env var (#322 B2)"
+)]
+fn host_private_pipeline_cache_root() -> PathBuf {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME");
+    host_private_pipeline_cache_root_from(base.as_deref())
+}
+
+fn host_private_pipeline_cache_root_from(env_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(dir) = env_dir.filter(|v| !v.is_empty()) {
+        #[cfg(windows)]
+        return PathBuf::from(dir).join("VibeRden").join("pipeline-cache");
+        #[cfg(not(windows))]
+        return PathBuf::from(dir).join("viberden").join("pipeline-cache");
+    }
+    std::env::temp_dir().join("viberden-pipeline-cache")
+}
+
+/// Resolves a host-private `VkPipelineCache` path keyed by canonical `sd_dir` hash, failing closed
+/// (`None`) if the resolved path falls inside any guest-visible root (`sd_dir`, `save_dir`,
+/// `nand_dir`) (`#322 [B2]`, `#323 [B1]`).
+fn resolve_private_pipeline_cache_path(
+    sd_dir: &Path,
+    guest_visible_roots: &[&Path],
+    host_cache_root: &Path,
+) -> Option<PathBuf> {
+    let norm_sd = normalize_path_for_containment(sd_dir);
+    let sd_hash = fnv1a_64_bytes(norm_sd.to_string_lossy().as_bytes());
+    let candidate = host_cache_root
+        .join(format!("{sd_hash:016x}"))
+        .join("maxwell3d.vkcache");
+    let norm_candidate = normalize_path_for_containment(&candidate);
+    for root in std::iter::once(sd_dir).chain(guest_visible_roots.iter().copied()) {
+        let norm_root = normalize_path_for_containment(root);
+        if norm_candidate.starts_with(&norm_root) {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+/// Host-private on-disk `VkPipelineCache` path when `--sd-dir` is configured (`#312 [D6]`, `#322 [B2]`, `#323 [B1]`).
+fn default_pipeline_cache_path(
+    sd_dir: Option<&Path>,
+    save_dir: Option<&Path>,
+    nand_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let sd = sd_dir?;
+    let mut guest_roots: Vec<&Path> = Vec::with_capacity(2);
+    if let Some(save) = save_dir {
+        guest_roots.push(save);
+    }
+    if let Some(nand) = nand_dir {
+        guest_roots.push(nand);
+    }
+    resolve_private_pipeline_cache_path(sd, &guest_roots, &host_private_pipeline_cache_root())
 }
 
 impl CliMaxwellGpuBackend {
@@ -3405,6 +3501,10 @@ struct PresentPipelineTeardownState {
     vl_error_count: Option<u64>,
 }
 
+fn classify_present_teardown_vl_error(error_count: u64) -> Option<String> {
+    (error_count > 0).then(|| format!("present_pass_validation_errors={error_count}"))
+}
+
 fn finish_present_worker_teardown(
     exec: viberden_gpu_vk::PresentPassExecutor,
     ctx: viberden_gpu_vk::VkHeadlessContext,
@@ -3421,8 +3521,7 @@ fn finish_present_worker_teardown(
     let (vl_error_count, teardown_error) = match destroy_res {
         Ok(()) => match ctx.finish() {
             Ok(report) => {
-                let err = (report.error_count > 0)
-                    .then(|| format!("present_pass_validation_errors={}", report.error_count));
+                let err = classify_present_teardown_vl_error(report.error_count);
                 (Some(report.error_count), err)
             }
             Err(err) => (None, Some(format!("present_pass_ctx_finish_error={err}"))),
@@ -7972,7 +8071,11 @@ fn run_guest_image_with_meta(
                 vk_validation,
                 gpu_adapter: args.log.gpu.clone(),
                 resolution_scale: args.log.display.resolution_scale,
-                pipeline_cache_path: default_pipeline_cache_path(args.sd_dir.as_deref()),
+                pipeline_cache_path: default_pipeline_cache_path(
+                    args.sd_dir.as_deref(),
+                    args.log.save_dir.as_deref(),
+                    args.log.nand_dir.as_deref(),
+                ),
                 failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
                 control: control_ref,
                 session_log: session_log.clone(),
@@ -10519,14 +10622,56 @@ mod tests {
         assert_eq!(zero_gpu.pipeline_cache_saved, 0);
         assert_eq!(zero_gpu.pipeline_cache_save_errors, 0);
         assert!(zero_gpu.last_pipeline_cache_save_error.is_none());
-        assert_eq!(super::default_pipeline_cache_path(None), None);
+        assert_eq!(super::default_pipeline_cache_path(None, None, None), None);
+        assert_eq!(super::fnv1a_64_bytes(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(super::fnv1a_64_bytes(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(super::classify_present_teardown_vl_error(0), None);
+        assert!(super::classify_present_teardown_vl_error(1).is_some());
         assert_eq!(
-            super::default_pipeline_cache_path(Some(std::path::Path::new("/sd"))),
-            Some(
-                PathBuf::from("/sd")
-                    .join(".viberden-cache")
-                    .join("maxwell3d.vkcache")
-            )
+            super::host_private_pipeline_cache_root_from(Some(std::ffi::OsStr::new(""))),
+            std::env::temp_dir().join("viberden-pipeline-cache")
+        );
+        assert_eq!(
+            super::host_private_pipeline_cache_root_from(Some(std::ffi::OsStr::new("C:\\AppData")))
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("pipeline-cache")
+        );
+        assert!(super::host_private_pipeline_cache_root().is_absolute());
+        let sd_probe = std::env::temp_dir().join("viberden_w27_d1_b2_sd_probe");
+        let resolved_pcache =
+            super::default_pipeline_cache_path(Some(&sd_probe), None, None).unwrap();
+        assert!(!resolved_pcache.starts_with(&sd_probe));
+        assert_eq!(
+            resolved_pcache.file_name().and_then(|s| s.to_str()),
+            Some("maxwell3d.vkcache")
+        );
+        // Host cache root pointed inside sd_dir, save_dir, or nand_dir MUST fail closed (None).
+        let save_probe = std::env::temp_dir().join("viberden_w27_d1_b2_save_probe");
+        let nand_probe = std::env::temp_dir().join("viberden_w27_d1_b2_nand_probe");
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &sd_probe.join("nested"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &save_probe.join("nested"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::resolve_private_pipeline_cache_path(
+                &sd_probe,
+                &[&save_probe, &nand_probe],
+                &nand_probe.join("nested"),
+            ),
+            None
         );
         assert_eq!(zero_gpu.shader_watchdog_reports, 0);
         assert_eq!(zero_gpu.last_shader_watchdog, None);
@@ -21818,7 +21963,33 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("viberden_w27f_cli_pcache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cache_path = dir.join("maxwell3d.vkcache");
+        let sd_dir = dir.join("guest_sd");
+        let host_cache_root = dir.join("host_private_cache");
+        std::fs::create_dir_all(&sd_dir).unwrap();
+        // Guest writes a poisoned `.viberden-cache/maxwell3d.vkcache` via HostSdFs inside `sd_dir`:
+        // host-private cache resolution MUST stay completely outside `sd_dir` and never load it!
+        let mut host_sd = crate::host_sd_fs::HostSdFs::new(&sd_dir).unwrap();
+        let cache_dir_sd =
+            viberden_hos::services::sd_fs::NormalizedSdPath::parse_str("/.viberden-cache").unwrap();
+        let cache_file_sd = viberden_hos::services::sd_fs::NormalizedSdPath::parse_str(
+            "/.viberden-cache/maxwell3d.vkcache",
+        )
+        .unwrap();
+        host_sd.create_dir(&cache_dir_sd).unwrap();
+        host_sd.create_file(&cache_file_sd, 20).unwrap();
+        let file_h = host_sd
+            .open_file(
+                &cache_file_sd,
+                viberden_hos::services::sd_fs::SdOpenMode::from_raw(0x3).unwrap(),
+            )
+            .unwrap();
+        host_sd
+            .write_file(file_h, 0, b"GUEST_POISONED_VBPCA", false)
+            .unwrap();
+        host_sd.close_file(file_h);
+        let cache_path =
+            super::resolve_private_pipeline_cache_path(&sd_dir, &[], &host_cache_root).unwrap();
+        assert!(!cache_path.starts_with(&sd_dir));
 
         let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
             text_insns: &[0xD65F_03C0],

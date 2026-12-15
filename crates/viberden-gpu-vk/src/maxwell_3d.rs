@@ -1356,6 +1356,8 @@ impl PipelineCacheIdentity {
 
 const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
 const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
+/// Maximum persisted `VkPipelineCache` driver payload size accepted from disk (`64 MiB`, `#322 [B2]`).
+pub const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deterministic 64-bit FNV-1a content hash used for disk cache checksums and GPU decode caches.
 #[must_use]
@@ -1425,6 +1427,9 @@ pub fn decode_pipeline_cache_blob<'a>(
         return Err("pipeline_cache_device_identity_mismatch");
     }
     let payload_len = read_u64(32)?;
+    if payload_len > u64::try_from(MAX_PIPELINE_CACHE_BYTES).unwrap_or(u64::MAX) {
+        return Err("pipeline_cache_exceeds_max_size");
+    }
     let expected_hash = read_u64(40)?;
     let payload = file_bytes
         .get(PIPELINE_CACHE_DISK_HEADER_LEN..)
@@ -1469,16 +1474,27 @@ pub fn save_pipeline_cache_to_disk(
     })
 }
 
-/// Loads and validates a persisted `VkPipelineCache` blob from `path`.
+/// Loads and validates a persisted `VkPipelineCache` blob from `path` with a bounded read cap
+/// (`MAX_PIPELINE_CACHE_BYTES + PIPELINE_CACHE_DISK_HEADER_LEN`, `#322 [B2]`).
 /// Returns `(Some(driver_blob), None)` on valid hit, `(None, None)` when absent, or
-/// `(None, Some(diagnostic))` on corruption/device mismatch so callers rebuild cleanly.
+/// `(None, Some(diagnostic))` on oversize/corruption/device mismatch so callers rebuild cleanly.
 #[must_use]
 pub fn load_pipeline_cache_from_disk(
     path: &std::path::Path,
     expected: &PipelineCacheIdentity,
 ) -> (Option<Vec<u8>>, Option<String>) {
-    let raw = match std::fs::read(path) {
-        Ok(b) => b,
+    load_pipeline_cache_from_disk_with_limit(path, expected, MAX_PIPELINE_CACHE_BYTES)
+}
+
+fn load_pipeline_cache_from_disk_with_limit(
+    path: &std::path::Path,
+    expected: &PipelineCacheIdentity,
+    max_payload_bytes: usize,
+) -> (Option<Vec<u8>>, Option<String>) {
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
         Err(e) => {
             return (
@@ -1490,6 +1506,27 @@ pub fn load_pipeline_cache_from_disk(
             );
         }
     };
+    let max_file_bytes = max_payload_bytes.saturating_add(PIPELINE_CACHE_DISK_HEADER_LEN);
+    let read_cap = u64::try_from(max_file_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut raw = Vec::new();
+    if let Err(e) = file.take(read_cap).read_to_end(&mut raw) {
+        return (
+            None,
+            Some(format!(
+                "[VkPipelineCache] rebuild clean: read error at {}: {e}",
+                path.display()
+            )),
+        );
+    }
+    if raw.len() > max_file_bytes {
+        return (
+            None,
+            Some(format!(
+                "[VkPipelineCache] rebuild clean: rejected {} (pipeline_cache_exceeds_max_size)",
+                path.display()
+            )),
+        );
+    }
     match decode_pipeline_cache_blob(expected, &raw) {
         Ok(payload) => (Some(payload.to_vec()), None),
         Err(reason) => (
@@ -17071,6 +17108,39 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("pipeline_cache_checksum_mismatch"))
         );
+
+        // Bounded read cap (#322 [B2]): exact limit passes; limit + 1 fails closed before full alloc.
+        let exact_payload = vec![0x5Au8; 64];
+        save_pipeline_cache_to_disk(&path, &id, &exact_payload).unwrap();
+        let (ok_lim, ok_diag) = super::load_pipeline_cache_from_disk_with_limit(&path, &id, 64);
+        assert_eq!(ok_lim.as_deref(), Some(exact_payload.as_slice()));
+        assert!(ok_diag.is_none());
+        let over_payload = vec![0x5Au8; 65];
+        save_pipeline_cache_to_disk(&path, &id, &over_payload).unwrap();
+        let (over_lim, over_diag) = super::load_pipeline_cache_from_disk_with_limit(&path, &id, 64);
+        assert!(over_lim.is_none());
+        assert!(
+            over_diag
+                .as_deref()
+                .is_some_and(|s| s.contains("pipeline_cache_exceeds_max_size"))
+        );
+        // Header payload_len > MAX_PIPELINE_CACHE_BYTES is rejected; exact cap reaches length check.
+        assert_eq!(super::MAX_PIPELINE_CACHE_BYTES, 64 * 1024 * 1024);
+        let mut exact_cap_hdr = encode_pipeline_cache_blob(&id, &[]);
+        let cap_len = u64::try_from(super::MAX_PIPELINE_CACHE_BYTES).unwrap();
+        exact_cap_hdr[32..40].copy_from_slice(&cap_len.to_le_bytes());
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &exact_cap_hdr),
+            Err("pipeline_cache_length_mismatch")
+        );
+        let mut huge_hdr = encode_pipeline_cache_blob(&id, &[]);
+        let huge_len = cap_len + 1;
+        huge_hdr[32..40].copy_from_slice(&huge_len.to_le_bytes());
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &huge_hdr),
+            Err("pipeline_cache_exceeds_max_size")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

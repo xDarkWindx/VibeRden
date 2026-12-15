@@ -2466,6 +2466,7 @@ impl WorkerState {
         let extra_blends = req.blend_states.get(1..).unwrap_or(&[]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &req.vs_bytecode,
+            gs_bytecode: None,
             fs_bytecode: &req.fs_bytecode,
             topology: req.topology,
             vertex_layout: &req.vertex_layout,

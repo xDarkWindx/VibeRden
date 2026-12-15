@@ -22,10 +22,10 @@ use viberden_hw_spec::maxwell::{
 use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
-    DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES, MaxwellHeader,
-    ResourceAccess, ShaderCacheKey, ShaderError, ShaderStage, SsboBinding, TranslateConfig,
-    build_binding_plan, resolve_descriptor_binding, translate_maxwell_to_spirv,
-    validate_spirv_structure,
+    DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
+    MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderCacheKey, ShaderError, ShaderStage,
+    SsboBinding, TranslateConfig, build_binding_plan, resolve_descriptor_binding,
+    translate_maxwell_to_spirv, validate_spirv_structure,
 };
 use viberden_types::GpuFenceSeq;
 
@@ -46,7 +46,7 @@ use crate::maxwell_3d_state::{
     StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_image_barrier_range, cmd_tex_to_shader_read_range,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
-    merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
+    merge_tex2d_bindings_with_gs, resolve_host_depth_vk_format, validate_clear_depth,
     validate_texture_2d_upload, z24_to_f32,
 };
 use crate::resources::{
@@ -130,6 +130,16 @@ impl Maxwell3dTopology {
             Self::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
             Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
             Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        }
+    }
+
+    /// Maps the draw primitive topology to the SPIR-V / Vulkan Geometry Shader input topology.
+    #[must_use]
+    pub const fn to_geometry_input_topology(self) -> GeometryInputTopology {
+        match self {
+            Self::PointList => GeometryInputTopology::Points,
+            Self::LineList | Self::LineStrip => GeometryInputTopology::Lines,
+            Self::TriangleList | Self::TriangleStrip => GeometryInputTopology::Triangles,
         }
     }
 }
@@ -1234,6 +1244,7 @@ pub const fn pixel_format_to_maxwell_rt(format: PixelFormat) -> Res<MaxwellRtFor
 pub struct Maxwell3dPipelineKey {
     pub binding_plan_version: u32,
     pub vs_cache_key: ShaderCacheKey,
+    pub gs_cache_key: Option<ShaderCacheKey>,
     pub fs_cache_key: ShaderCacheKey,
     pub target_formats: Vec<MaxwellRtFormat>,
     pub depth_format: MaxwellDepthFormat,
@@ -1252,6 +1263,7 @@ pub struct Maxwell3dPipelineKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineCompileRequest {
     pub vs_bytecode: Vec<u8>,
+    pub gs_bytecode: Option<Vec<u8>>,
     pub fs_bytecode: Vec<u8>,
     pub target_format: MaxwellRtFormat,
     pub depth_format: MaxwellDepthFormat,
@@ -1267,6 +1279,7 @@ pub struct PipelineCompileRequest {
 #[derive(Debug, Clone, Copy)]
 pub struct Maxwell3dDrawDesc<'a> {
     pub vs_bytecode: &'a [u8],
+    pub gs_bytecode: Option<&'a [u8]>,
     pub fs_bytecode: &'a [u8],
     pub topology: Maxwell3dTopology,
     pub vertex_layout: &'a Maxwell3dVertexLayout,
@@ -1674,13 +1687,27 @@ fn cbuf_min_bytes(max_byte_offset: u32) -> u64 {
     vec4_count.saturating_mul(16)
 }
 
+#[cfg(test)]
 pub(crate) fn merge_cbuf_bindings(
     vs_cbufs: &[CbufBinding],
+    fs_cbufs: &[CbufBinding],
+) -> Res<Vec<CbufBindingSpec>> {
+    merge_cbuf_bindings_with_gs(vs_cbufs, &[], fs_cbufs)
+}
+
+fn merge_cbuf_bindings_with_gs(
+    vs_cbufs: &[CbufBinding],
+    gs_cbufs: &[CbufBinding],
     fs_cbufs: &[CbufBinding],
 ) -> Res<Vec<CbufBindingSpec>> {
     let mut merged: BTreeMap<u32, CbufBindingSpec> = BTreeMap::new();
     for (stage, stage_flags, cbufs) in [
         (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_cbufs),
+        (
+            ShaderStage::Geometry,
+            vk::ShaderStageFlags::GEOMETRY,
+            gs_cbufs,
+        ),
         (
             ShaderStage::Fragment,
             vk::ShaderStageFlags::FRAGMENT,
@@ -2027,6 +2054,7 @@ pub(crate) fn compute_pipeline_key(
 ) -> Res<Maxwell3dPipelineKey> {
     compute_pipeline_key_with_depth_policy(
         vs_bytecode,
+        None,
         fs_bytecode,
         target_formats,
         depth_format,
@@ -2049,6 +2077,7 @@ pub(crate) fn compute_pipeline_key(
 )]
 pub(crate) fn compute_pipeline_key_with_depth_policy(
     vs_bytecode: &[u8],
+    gs_bytecode: Option<&[u8]>,
     fs_bytecode: &[u8],
     target_formats: &[MaxwellRtFormat],
     depth_format: MaxwellDepthFormat,
@@ -2084,6 +2113,25 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         ..*translate_config
     };
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
+    let gs_cache_key = match gs_bytecode {
+        Some(gs_bytes) => {
+            if !device_limits.geometry_shader {
+                return Err(E::MissingBaselineFeature(
+                    "Vulkan 1.0 geometryShader required for Geometry stage",
+                ));
+            }
+            let gs_cfg = TranslateConfig {
+                geometry_input_topology: topology.to_geometry_input_topology(),
+                ..*translate_config
+            };
+            Some(compute_shader_cache_key(
+                gs_bytes,
+                ShaderStage::Geometry,
+                &gs_cfg,
+            )?)
+        }
+        None => None,
+    };
     let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
     fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
@@ -2095,6 +2143,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
         vs_cache_key,
+        gs_cache_key,
         fs_cache_key,
         target_formats: target_formats.to_vec(),
         depth_format,
@@ -2124,6 +2173,7 @@ fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModul
 
 pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vs_bytecode: &'a [u8],
+    pub(crate) gs_bytecode: Option<&'a [u8]>,
     pub(crate) fs_bytecode: &'a [u8],
     pub(crate) target_formats: &'a [MaxwellRtFormat],
     pub(crate) depth_format: MaxwellDepthFormat,
@@ -2154,11 +2204,18 @@ fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
 
 fn merge_ssbo_bindings(
     vs_ssbos: &[SsboBinding],
+    gs_ssbos: &[SsboBinding],
     fs_ssbos: &[SsboBinding],
 ) -> Res<Vec<SsboBindingSpec>> {
-    let mut out = Vec::with_capacity(vs_ssbos.len().saturating_add(fs_ssbos.len()));
+    let mut out = Vec::with_capacity(
+        vs_ssbos
+            .len()
+            .saturating_add(gs_ssbos.len())
+            .saturating_add(fs_ssbos.len()),
+    );
     for (stage, list) in [
         (ShaderStage::Vertex, vs_ssbos),
+        (ShaderStage::Geometry, gs_ssbos),
         (ShaderStage::Fragment, fs_ssbos),
     ] {
         for (idx, ssbo) in list.iter().enumerate() {
@@ -2312,8 +2369,116 @@ fn create_set0_descriptor_layout(
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
 }
 
-/// Compiles Maxwell VS + FS bytecode to SPIR-V 1.3 and builds a Vulkan graphics pipeline
-/// completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal shader-module + pipeline creation helper with deterministic rollback"
+)]
+fn create_modules_and_build_pipeline(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    pipeline_layout: vk::PipelineLayout,
+    desc_set_layout: vk::DescriptorSetLayout,
+    vs_spirv: &[u32],
+    gs_spirv: Option<&[u32]>,
+    fs_spirv: &[u32],
+    vk_formats: &[vk::Format],
+    depth_vk_format: vk::Format,
+    inputs: &CompilePipelineInputs<'_>,
+) -> Res<vk::Pipeline> {
+    let vert_mod = match create_shader_module(dev, vs_spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+    let frag_mod = match create_shader_module(dev, fs_spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            // SAFETY: Fragment shader creation failed; `vert_mod` is unreferenced.
+            unsafe { dev.destroy_shader_module(vert_mod, None) };
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+    let geom_mod = match gs_spirv {
+        Some(words) => match create_shader_module(dev, words) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                // SAFETY: Geometry shader creation failed; roll back `frag_mod` and `vert_mod`.
+                unsafe { dev.destroy_shader_module(frag_mod, None) };
+                // SAFETY: `frag_mod` is destroyed; `vert_mod` is unreferenced.
+                unsafe { dev.destroy_shader_module(vert_mod, None) };
+                destroy_layouts(dev, pipeline_layout, desc_set_layout);
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+
+    let pipe_res = build_graphics_pipeline(
+        dev,
+        vk_pipeline_cache,
+        pipeline_layout,
+        vert_mod,
+        geom_mod,
+        frag_mod,
+        vk_formats,
+        depth_vk_format,
+        inputs.topology,
+        inputs.vertex_layout,
+        inputs.depth_state,
+        inputs.stencil_state,
+        inputs.blend_states,
+        inputs.rasterizer_state,
+        inputs.sample_count,
+    );
+    if let Some(gm) = geom_mod {
+        // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
+        unsafe { dev.destroy_shader_module(gm, None) };
+    }
+    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
+    unsafe { dev.destroy_shader_module(frag_mod, None) };
+    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
+    unsafe { dev.destroy_shader_module(vert_mod, None) };
+
+    match pipe_res {
+        Ok(p) => Ok(p),
+        Err(e) => {
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            Err(e)
+        }
+    }
+}
+
+fn translate_optional_gs(
+    gs_bytecode: Option<&[u8]>,
+    topology: Maxwell3dTopology,
+    device_limits: &Maxwell3dDeviceLimits,
+    translate_config: &TranslateConfig,
+) -> Res<Option<viberden_shader::TranslateResult>> {
+    let Some(gs_bytes) = gs_bytecode else {
+        return Ok(None);
+    };
+    if !device_limits.geometry_shader {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 geometryShader required for Geometry stage",
+        ));
+    }
+    let gs_cfg = TranslateConfig {
+        geometry_input_topology: topology.to_geometry_input_topology(),
+        ..*translate_config
+    };
+    let gs_res = translate_maxwell_to_spirv(gs_bytes, &gs_cfg).map_err(E::Shader)?;
+    if gs_res.stage != ShaderStage::Geometry {
+        return Err(E::Shader(ShaderError::UnsupportedStage(gs_res.stage)));
+    }
+    validate_spirv_structure(&gs_res.spirv).map_err(E::Shader)?;
+    Ok(Some(gs_res))
+}
+
+/// Compiles Maxwell VS (+ optional GS) + FS bytecode to SPIR-V 1.3 and builds a Vulkan graphics
+/// pipeline completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
 pub(crate) fn compile_maxwell_pipeline_unlocked(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
@@ -2387,18 +2552,36 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
     validate_graphics_subgroup_caps(&vs_res.spirv, &fs_res.spirv, inputs.device_limits)?;
 
+    let gs_res = translate_optional_gs(
+        inputs.gs_bytecode,
+        inputs.topology,
+        inputs.device_limits,
+        inputs.translate_config,
+    )?;
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
 
-    let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
-    let ssbo_bindings = merge_ssbo_bindings(&vs_res.resources.ssbos, &fs_res.resources.ssbos)?;
+    let gs_cbufs = gs_res.as_ref().map_or(&[][..], |r| &r.resources.cbufs);
+    let gs_ssbos = gs_res.as_ref().map_or(&[][..], |r| &r.resources.ssbos);
+    let gs_imgs = gs_res
+        .as_ref()
+        .map_or(&[][..], |r| &r.resources.storage_images);
+    let gs_texs = gs_res
+        .as_ref()
+        .map_or(&[][..], |r| &r.resources.textures_2d);
+    let cbuf_bindings =
+        merge_cbuf_bindings_with_gs(&vs_res.resources.cbufs, gs_cbufs, &fs_res.resources.cbufs)?;
+    let ssbo_bindings =
+        merge_ssbo_bindings(&vs_res.resources.ssbos, gs_ssbos, &fs_res.resources.ssbos)?;
     validate_ssbo_feature_gates(&ssbo_bindings, inputs.device_limits)?;
     let storage_image_bindings = merge_storage_image_bindings(&[
         (ShaderStage::Vertex, &vs_res.resources.storage_images),
+        (ShaderStage::Geometry, gs_imgs),
         (ShaderStage::Fragment, &fs_res.resources.storage_images),
     ])?;
     validate_storage_image_feature_gates(&storage_image_bindings, inputs.device_limits)?;
-    let tex2d_bindings = merge_tex2d_bindings(
+    let tex2d_bindings = merge_tex2d_bindings_with_gs(
         &vs_res.resources.textures_2d,
+        gs_texs,
         &fs_res.resources.textures_2d,
         inputs.device_limits.max_per_stage_combined_image_samplers(),
     )?;
@@ -2428,51 +2611,18 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         }
     };
 
-    let vert_mod = match create_shader_module(dev, &vs_res.spirv) {
-        Ok(m) => m,
-        Err(e) => {
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
-            return Err(e);
-        }
-    };
-    let frag_mod = match create_shader_module(dev, &fs_res.spirv) {
-        Ok(m) => m,
-        Err(e) => {
-            // SAFETY: Fragment shader creation failed; `vert_mod` is unreferenced.
-            unsafe { dev.destroy_shader_module(vert_mod, None) };
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
-            return Err(e);
-        }
-    };
-
-    let pipe_res = build_graphics_pipeline(
+    let pipeline = create_modules_and_build_pipeline(
         dev,
         vk_pipeline_cache,
         pipeline_layout,
-        vert_mod,
-        frag_mod,
+        desc_set_layout,
+        &vs_res.spirv,
+        gs_res.as_ref().map(|r| r.spirv.as_slice()),
+        &fs_res.spirv,
         &vk_formats,
         depth_vk_format,
-        inputs.topology,
-        inputs.vertex_layout,
-        inputs.depth_state,
-        inputs.stencil_state,
-        inputs.blend_states,
-        inputs.rasterizer_state,
-        inputs.sample_count,
-    );
-    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
-    unsafe { dev.destroy_shader_module(frag_mod, None) };
-    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
-    unsafe { dev.destroy_shader_module(vert_mod, None) };
-
-    let pipeline = match pipe_res {
-        Ok(p) => p,
-        Err(e) => {
-            destroy_layouts(dev, pipeline_layout, desc_set_layout);
-            return Err(e);
-        }
-    };
+        inputs,
+    )?;
 
     Ok(Maxwell3dVkPipeline {
         pipeline,
@@ -2509,6 +2659,7 @@ fn build_graphics_pipeline(
     vk_pipeline_cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     vert_mod: vk::ShaderModule,
+    geom_mod: Option<vk::ShaderModule>,
     frag_mod: vk::ShaderModule,
     color_vk_formats: &[vk::Format],
     depth_vk_format: vk::Format,
@@ -2520,16 +2671,27 @@ fn build_graphics_pipeline(
     rasterizer_state: RasterizerState,
     sample_count: Maxwell3dSampleCount,
 ) -> Res<vk::Pipeline> {
-    let stages = [
+    let mut stages = Vec::with_capacity(3);
+    stages.push(
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_mod)
             .name(c"main"),
+    );
+    if let Some(gm) = geom_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::GEOMETRY)
+                .module(gm)
+                .name(c"main"),
+        );
+    }
+    stages.push(
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag_mod)
             .name(c"main"),
-    ];
+    );
     let bindings: Vec<vk::VertexInputBindingDescription> = if vertex_layout.attributes.is_empty() {
         Vec::new()
     } else {
@@ -3558,11 +3720,11 @@ fn validate_ssbo_feature_gates(
     }
     if ssbo_bindings
         .iter()
-        .any(|s| s.writable && s.stage == ShaderStage::Vertex)
+        .any(|s| s.writable && matches!(s.stage, ShaderStage::Vertex | ShaderStage::Geometry))
         && !limits.vertex_pipeline_stores_and_atomics
     {
         return Err(E::MissingBaselineFeature(
-            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS SSBO",
+            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS/GS SSBO",
         ));
     }
     Ok(())
@@ -4182,6 +4344,7 @@ impl Maxwell3dVkSession {
     fn get_or_compile_pipeline(
         &mut self,
         vs_bytecode: &[u8],
+        gs_bytecode: Option<&[u8]>,
         fs_bytecode: &[u8],
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
@@ -4207,6 +4370,7 @@ impl Maxwell3dVkSession {
         let emulated_d24 = depth_ref.emulated_d24_via_d32;
         let pipe = self.pool.get_or_compile(
             vs_bytecode,
+            gs_bytecode,
             fs_bytecode,
             &target_formats,
             depth_format,
@@ -5564,6 +5728,7 @@ impl Maxwell3dVkSession {
         blend_states.extend_from_slice(extra_blend_states);
         let pipe = self.get_or_compile_pipeline(
             desc.vs_bytecode,
+            desc.gs_bytecode,
             desc.fs_bytecode,
             desc.topology,
             desc.vertex_layout,
@@ -6346,6 +6511,7 @@ mod tests {
             ]);
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -6399,6 +6565,7 @@ mod tests {
         let cbuf_right = encode_f32s(&[0.5, 0.5, 0.0, 0.0]);
         let desc_right = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6471,6 +6638,7 @@ mod tests {
         let cbuf = encode_f32s(&[0.0, 1.0, 0.0, 0.0]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6521,6 +6689,7 @@ mod tests {
         }
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6562,6 +6731,7 @@ mod tests {
         ]);
         let bad_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &bad_fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6613,6 +6783,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6717,6 +6888,7 @@ mod tests {
         session
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
+                gs_bytecode: None,
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -6745,6 +6917,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6776,6 +6949,7 @@ mod tests {
         let layout = pos_only_layout();
         let req = PipelineCompileRequest {
             vs_bytecode: vs.clone(),
+            gs_bytecode: None,
             fs_bytecode: fs.clone(),
             target_format: MaxwellRtFormat::A8B8G8R8Unorm,
             depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -6797,6 +6971,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -6835,6 +7010,7 @@ mod tests {
                 session
                     .prefetch_pipeline(PipelineCompileRequest {
                         vs_bytecode: vs.clone(),
+                        gs_bytecode: None,
                         fs_bytecode: fs_solid_color(r, 0.25, 0.75, 1.0),
                         target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                         depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -6856,6 +7032,7 @@ mod tests {
             session
                 .prefetch_pipeline(PipelineCompileRequest {
                     vs_bytecode: vs.clone(),
+                    gs_bytecode: None,
                     fs_bytecode: fs_solid_color(0.5, g, 0.25, 1.0),
                     target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                     depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -7004,6 +7181,7 @@ mod tests {
 
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -7237,6 +7415,7 @@ mod tests {
         for (vs, fs) in pairs {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: vs,
+                gs_bytecode: None,
                 fs_bytecode: fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -7274,6 +7453,7 @@ mod tests {
             .unwrap();
         let texs_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs_plain,
+            gs_bytecode: None,
             fs_bytecode: &fs_texs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -7302,6 +7482,7 @@ mod tests {
         // Vertex slot 0 is still unbound even though Fragment slot 0 is bound (per-stage isolation!).
         let vs_tld_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs_tld,
+            gs_bytecode: None,
             fs_bytecode: &fs_plain,
             ..texs_desc
         };
@@ -7413,6 +7594,7 @@ mod tests {
 
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -7722,6 +7904,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -7767,6 +7950,7 @@ mod tests {
             let cbuf = encode_u32s(&[in_bits, 0, 0, 0]);
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs_signed,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -7800,6 +7984,7 @@ mod tests {
             let cbuf = encode_u32s(&[in_bits, 0, 0, 0]);
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs_unsigned,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -7862,6 +8047,7 @@ mod tests {
             {
                 let desc = Maxwell3dDrawDesc {
                     vs_bytecode: &vs,
+                    gs_bytecode: None,
                     fs_bytecode: fs,
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: &layout,
@@ -7895,6 +8081,7 @@ mod tests {
             let cbuf = encode_u32s(&[0x1234_5678, 0xABCD_EF01, pack, 0]);
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs_bfi,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -7934,6 +8121,7 @@ mod tests {
         session
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
+                gs_bytecode: None,
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -7949,6 +8137,7 @@ mod tests {
         session
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
+                gs_bytecode: None,
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -7967,6 +8156,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8094,6 +8284,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8143,6 +8334,7 @@ mod tests {
         let pipe = session
             .get_or_compile_pipeline(
                 &vs,
+                None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
                 &layout,
@@ -8202,6 +8394,7 @@ mod tests {
         ]);
         let desc_near = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8370,6 +8563,7 @@ mod tests {
         ]);
         let depth_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8404,6 +8598,7 @@ mod tests {
         ]);
         let tex_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs_uv,
+            gs_bytecode: None,
             fs_bytecode: &fs_tex,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &uv_layout,
@@ -8515,6 +8710,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let write_no_test = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8581,6 +8777,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -8723,6 +8920,7 @@ mod tests {
         ]);
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -9029,6 +9227,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc_u = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_u,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -9263,6 +9462,7 @@ mod tests {
         ] {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -9294,6 +9494,7 @@ mod tests {
         ] {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs,
+                gs_bytecode: None,
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -9313,6 +9514,7 @@ mod tests {
         session.targets[0].supports_blend = false;
         let blend_on_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -9364,6 +9566,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -9400,6 +9603,7 @@ mod tests {
         assert_eq!(
             session.prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs,
+                gs_bytecode: None,
                 fs_bytecode: fs,
                 target_format: MaxwellRtFormat::X8B8G8R8Unorm,
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
@@ -9572,6 +9776,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let stencil_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -9774,6 +9979,7 @@ mod tests {
         let vbs = [(0, verts.as_slice())];
         let base_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -10214,6 +10420,7 @@ mod tests {
         };
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -10491,6 +10698,7 @@ mod tests {
         // 1. Programmable VS AST 0x6C=4.0 on PointList with large_points=false -> rejected, RT untouched.
         let desc_prog = Maxwell3dDrawDesc {
             vs_bytecode: &vs_prog_ps,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::PointList,
             vertex_layout: &layout,
@@ -10909,6 +11117,7 @@ mod tests {
         let vbs = [(0, verts.as_slice())];
         let make_desc = |ds: DepthState| Maxwell3dDrawDesc {
             vs_bytecode: vs,
+            gs_bytecode: None,
             fs_bytecode: fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: layout,
@@ -11035,6 +11244,7 @@ mod tests {
         session
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
+                gs_bytecode: None,
                 fs_bytecode: fs.clone(),
                 target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 depth_format: MaxwellDepthFormat::D24UnormS8Uint,
@@ -12287,7 +12497,7 @@ mod tests {
             writable: true,
             min_byte_range: 8,
         };
-        let merged = merge_ssbo_bindings(&[vs_s], &[fs_s]).unwrap();
+        let merged = merge_ssbo_bindings(&[vs_s], &[], &[fs_s]).unwrap();
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].stage, ShaderStage::Vertex);
         assert!(!merged[0].writable);
@@ -12297,7 +12507,7 @@ mod tests {
             binding: fs_s.binding + 1,
             ..fs_s
         };
-        assert!(merge_ssbo_bindings(&[], &[bad_s]).is_err());
+        assert!(merge_ssbo_bindings(&[], &[], &[bad_s]).is_err());
     }
 
     fn w22b_fullscreen_tri_at_z(z: f32) -> Vec<u8> {
@@ -12354,6 +12564,7 @@ mod tests {
         cbuf0[16..24].copy_from_slice(&0x10000u64.to_le_bytes());
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -12439,6 +12650,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -12529,6 +12741,7 @@ mod tests {
 
         let desc_write = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_write,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -12669,6 +12882,7 @@ mod tests {
         let verts_fail = w22b_fullscreen_tri_at_z(0.75);
         let desc_fail = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -12920,6 +13134,7 @@ mod tests {
 
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13022,6 +13237,7 @@ mod tests {
         let _ = session
             .get_or_compile_pipeline(
                 &vs,
+                None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
                 &layout,
@@ -13034,6 +13250,7 @@ mod tests {
         let _ = session
             .get_or_compile_pipeline(
                 &vs,
+                None,
                 &fs,
                 Maxwell3dTopology::TriangleList,
                 &layout,
@@ -13106,6 +13323,7 @@ mod tests {
         let verts_fail = w22b_fullscreen_tri_at_z(0.75);
         let desc_fail = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13284,6 +13502,7 @@ mod tests {
 
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13399,6 +13618,7 @@ mod tests {
         let ssbo_init = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13497,6 +13717,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: fs_bc,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13873,6 +14094,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc_vs_unnorm = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_mc,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -14090,6 +14312,7 @@ mod tests {
         let draw_with_vs_mask = |session: &mut Maxwell3dVkSession, mask: u128| -> [u8; 4] {
             let desc = Maxwell3dDrawDesc {
                 vs_bytecode: &vs_texs,
+                gs_bytecode: None,
                 fs_bytecode: &fs_pass_color,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
@@ -14241,6 +14464,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs_sust,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -14375,6 +14599,7 @@ mod tests {
         let verts = fullscreen_triangle_verts();
         let base_desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs_layer,
+            gs_bytecode: None,
             fs_bytecode: &fs_green,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -14692,6 +14917,7 @@ mod tests {
         .collect();
         let desc = Maxwell3dDrawDesc {
             vs_bytecode: &vs,
+            gs_bytecode: None,
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -14721,6 +14947,203 @@ mod tests {
         );
         assert_eq!(diag[0], diag[1]);
         assert_eq!(diag[1], diag[2]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w25a_geometry_shader_topology_key_and_feature_gate() {
+        use super::compute_pipeline_key_with_depth_policy;
+        use crate::Maxwell3dSampleCount;
+        use viberden_policy::DepthD24EarlyZMode;
+        use viberden_shader::{GeometryInputTopology, GeometryOutputTopology, TranslateConfig};
+
+        assert_eq!(
+            Maxwell3dTopology::PointList.to_geometry_input_topology(),
+            GeometryInputTopology::Points
+        );
+        assert_eq!(
+            Maxwell3dTopology::LineList.to_geometry_input_topology(),
+            GeometryInputTopology::Lines
+        );
+        assert_eq!(
+            Maxwell3dTopology::LineStrip.to_geometry_input_topology(),
+            GeometryInputTopology::Lines
+        );
+        assert_eq!(
+            Maxwell3dTopology::TriangleList.to_geometry_input_topology(),
+            GeometryInputTopology::Triangles
+        );
+        assert_eq!(
+            Maxwell3dTopology::TriangleStrip.to_geometry_input_topology(),
+            GeometryInputTopology::Triangles
+        );
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 1.0, 1.0);
+        let gs = build_stream(
+            MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0xF),
+            &[enc_exit()],
+        );
+        let layout = pos_only_layout();
+        let cfg = TranslateConfig::default();
+
+        // Fail closed when device_limits.geometry_shader == false.
+        let lim_no_gs = Maxwell3dDeviceLimits {
+            geometry_shader: false,
+            ..test_device_limits()
+        };
+        assert!(matches!(
+            compute_pipeline_key_with_depth_policy(
+                &vs,
+                Some(&gs),
+                &fs,
+                &[MaxwellRtFormat::A8B8G8R8Unorm],
+                MaxwellDepthFormat::D32SfloatS8Uint,
+                Maxwell3dTopology::PointList,
+                &layout,
+                DepthState::default(),
+                StencilState::default(),
+                &[BlendState::default()],
+                RasterizerState::default(),
+                &lim_no_gs,
+                &cfg,
+                DepthD24EarlyZMode::EarlyZPreserved,
+                Maxwell3dSampleCount::S1,
+            ),
+            Err(VkBackendError::MissingBaselineFeature(_))
+        ));
+
+        // Pipeline key distinguishes None vs Some(gs) and PointList vs TriangleList input topology.
+        let lim_gs = test_device_limits();
+        let k_none = compute_pipeline_key_with_depth_policy(
+            &vs,
+            None,
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &lim_gs,
+            &cfg,
+            DepthD24EarlyZMode::EarlyZPreserved,
+            Maxwell3dSampleCount::S1,
+        )
+        .unwrap();
+        let k_pts = compute_pipeline_key_with_depth_policy(
+            &vs,
+            Some(&gs),
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::PointList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &lim_gs,
+            &cfg,
+            DepthD24EarlyZMode::EarlyZPreserved,
+            Maxwell3dSampleCount::S1,
+        )
+        .unwrap();
+        let k_tris = compute_pipeline_key_with_depth_policy(
+            &vs,
+            Some(&gs),
+            &fs,
+            &[MaxwellRtFormat::A8B8G8R8Unorm],
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            StencilState::default(),
+            &[BlendState::default()],
+            RasterizerState::default(),
+            &lim_gs,
+            &cfg,
+            DepthD24EarlyZMode::EarlyZPreserved,
+            Maxwell3dSampleCount::S1,
+        )
+        .unwrap();
+        assert!(k_none.gs_cache_key.is_none());
+        assert!(k_pts.gs_cache_key.is_some());
+        assert_ne!(k_pts.gs_cache_key, k_tris.gs_cache_key);
+    }
+
+    #[test]
+    fn rtx_w25a_geometry_shader_triangle_strip() {
+        // Live RX 9070 XT draw: VS passes a single point vertex; GS expands it via 3x OUT.EMIT +
+        // OUT.CUT into a fullscreen TriangleStrip; FS outputs cyan [0, 255, 255, 255] with 0 VL errors.
+        use viberden_shader::GeometryOutputTopology;
+
+        let mut session = w22c_open_2x2_rgba_session();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 1.0, 1.0);
+        let enc_out = |emit: bool, cut: bool| -> u64 {
+            (0xF6E0u64 << 48)
+                | (u64::from(cut) << 40)
+                | (u64::from(emit) << 39)
+                | PRED_PT
+                | (255u64 << 8)
+                | 255
+        };
+        let gs = build_stream(
+            MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0xF),
+            &[
+                // Vertex 0: (-1.0, -1.0, 0.0, 1.0)
+                enc_mov32i(0, (-1.0_f32).to_bits()),
+                enc_mov32i(1, (-1.0_f32).to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_ast(0, 0x70, 3),
+                enc_out(true, false),
+                // Vertex 1: (3.0, -1.0, 0.0, 1.0)
+                enc_mov32i(0, 3.0_f32.to_bits()),
+                enc_mov32i(1, (-1.0_f32).to_bits()),
+                enc_ast(0, 0x70, 3),
+                enc_out(true, false),
+                // Vertex 2: (-1.0, 3.0, 0.0, 1.0) + EMIT + CUT
+                enc_mov32i(0, (-1.0_f32).to_bits()),
+                enc_mov32i(1, 3.0_f32.to_bits()),
+                enc_ast(0, 0x70, 3),
+                enc_out(true, true),
+                enc_exit(),
+            ],
+        );
+        let layout = pos_only_layout();
+        // Single point vertex at origin; GS expands it into a fullscreen triangle.
+        let one_pt: Vec<u8> = [0.0_f32, 0.0, 0.0, 1.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: Some(&gs),
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::PointList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &one_pt)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        session.draw_arrays(&desc, 1, 0).unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(pixel_at(&rgba, 2, x, y), [0, 255, 255, 255]);
+            }
+        }
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

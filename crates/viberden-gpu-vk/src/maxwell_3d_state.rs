@@ -777,14 +777,29 @@ pub(crate) struct Tex2dBindingSpec {
 }
 
 /// Validates and merges per-stage 2D combined image sampler bindings across VS and FS into set 0 specs.
+#[cfg(test)]
 pub(crate) fn merge_tex2d_bindings(
     vs_tex: &[Texture2dBinding],
+    fs_tex: &[Texture2dBinding],
+    max_per_stage_textures: u32,
+) -> Res<Vec<Tex2dBindingSpec>> {
+    merge_tex2d_bindings_with_gs(vs_tex, &[], fs_tex, max_per_stage_textures)
+}
+
+pub(crate) fn merge_tex2d_bindings_with_gs(
+    vs_tex: &[Texture2dBinding],
+    gs_tex: &[Texture2dBinding],
     fs_tex: &[Texture2dBinding],
     max_per_stage_textures: u32,
 ) -> Res<Vec<Tex2dBindingSpec>> {
     let mut merged: BTreeMap<u32, Tex2dBindingSpec> = BTreeMap::new();
     for (stage, stage_flags, texs) in [
         (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex),
+        (
+            ShaderStage::Geometry,
+            vk::ShaderStageFlags::GEOMETRY,
+            gs_tex,
+        ),
         (
             ShaderStage::Fragment,
             vk::ShaderStageFlags::FRAGMENT,

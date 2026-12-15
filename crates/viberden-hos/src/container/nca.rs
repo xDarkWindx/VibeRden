@@ -979,6 +979,26 @@ mod tests {
         assert_eq!(fallback.npdm_bytes, b"BASE_NPDM");
         let fallback_names: Vec<&str> = fallback.modules.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(fallback_names, vec!["rtld", "main", "subsdk0", "sdk"]);
+
+        // Update with only npdm_bytes (no modules) or only modules (no npdm_bytes) still replaces base.
+        let npdm_only = ExefsExtracted {
+            npdm_bytes: b"ONLY_NPDM".to_vec(),
+            modules: Vec::new(),
+        };
+        let rep_npdm = overlay_exefs(&base, &npdm_only);
+        assert_eq!(rep_npdm.npdm_bytes, b"ONLY_NPDM");
+        assert_eq!(rep_npdm.modules.len(), 0);
+
+        let mod_only = ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: vec![ExefsModuleInput {
+                name: String::from("main"),
+                bytes: b"ONLY_MAIN".to_vec(),
+            }],
+        };
+        let rep_mod = overlay_exefs(&base, &mod_only);
+        assert_eq!(rep_mod.npdm_bytes.len(), 0);
+        assert_eq!(rep_mod.modules.len(), 1);
     }
 
     #[test]
@@ -1027,18 +1047,24 @@ mod tests {
             ))
         );
 
-        // Bad magic in indirect or aes_ctr_ex header fails closed.
+        // Bad magic in indirect or aes_ctr_ex header fails closed with exact observed magic.
         let mut bad_ind_magic = hdr;
         bad_ind_magic[0x110] = b'X';
-        assert!(matches!(
+        assert_eq!(
             parse_fs_header(&bad_ind_magic),
-            Err(ContainerError::InvalidMagic { .. })
-        ));
+            Err(ContainerError::InvalidMagic {
+                expected: BKTR_MAGIC,
+                found: *b"XKTR",
+            })
+        );
         let mut bad_aes_magic = hdr;
         bad_aes_magic[0x130] = b'Y';
-        assert!(matches!(
+        assert_eq!(
             parse_fs_header(&bad_aes_magic),
-            Err(ContainerError::InvalidMagic { .. })
-        ));
+            Err(ContainerError::InvalidMagic {
+                expected: BKTR_MAGIC,
+                found: *b"YKTR",
+            })
+        );
     }
 }

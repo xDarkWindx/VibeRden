@@ -22,7 +22,7 @@ pub const IPS32_MAGIC: [u8; 5] = *b"IPS32";
 /// 4-byte ASCII end-of-patch marker for 32-bit IPS32 patches.
 pub const IPS32_EOF: [u8; 4] = *b"EEOF";
 /// Defensive upper bound on total decoded patch payload bytes across one patch file (64 MiB).
-pub const MAX_PATCH_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PATCH_OUTPUT_BYTES: usize = 0x0400_0000;
 
 /// Binary patch format discriminant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,39 +401,26 @@ fn parse_signed_hex_i64(token: &str, line_no: usize) -> Result<i64, PatchError> 
 }
 
 fn decode_hex_bytes(hex: &str, line_no: usize) -> Result<Vec<u8>, PatchError> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
         return Err(PatchError::InvalidSyntax {
             line: line_no,
-            reason: "hex payload must be non-empty with even digit count",
+            reason: "hex payload must be non-empty ASCII with even digit count",
         });
     }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut out = Vec::with_capacity(hex.len() / 2);
     let mut i = 0usize;
-    while i < bytes.len() {
-        let hi = hex_nibble(*bytes.get(i).ok_or(PatchError::Truncated)?, line_no)?;
-        let lo = hex_nibble(
-            *bytes
-                .get(i.saturating_add(1))
-                .ok_or(PatchError::Truncated)?,
-            line_no,
-        )?;
-        out.push((hi << 4) | lo);
+    while i < hex.len() {
+        let pair = hex
+            .get(i..i.saturating_add(2))
+            .ok_or(PatchError::Truncated)?;
+        let byte = u8::from_str_radix(pair, 16).map_err(|_| PatchError::InvalidSyntax {
+            line: line_no,
+            reason: "invalid hex digit",
+        })?;
+        out.push(byte);
         i = i.saturating_add(2);
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8, line_no: usize) -> Result<u8, PatchError> {
-    match b {
-        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
-        b'a'..=b'f' => Ok(b.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Ok(b.saturating_sub(b'A').saturating_add(10)),
-        _ => Err(PatchError::InvalidSyntax {
-            line: line_no,
-            reason: "invalid hex digit",
-        }),
-    }
 }
 
 #[cfg(test)]
@@ -481,9 +468,11 @@ mod tests {
             @nsobid-deadbeef01234567\n\
             // disabled before @enabled\n\
             00000000 FFFFFFFF\n\
+            @little-endian\n\
+            @big-endian\n\
             @enabled\n\
             @flag offset_shift 0x04\n\
-            00000004 1F2003D5 // inline comment\n\
+            00000004 1f2003d5 // inline comment\n\
             @disabled\n\
             00000008 DEADBEEF\n\
             @enabled\n\
@@ -547,5 +536,41 @@ mod tests {
             })
         );
         assert!(target.iter().all(|&b| b == 0x11));
+
+        // Exact end-of-buffer write succeeds (kills > vs >=).
+        let exact = parse_pchtxt("@enabled\n0000000E BBCC\n").expect("exact");
+        assert_eq!(apply_patch(&mut target, &exact).expect("exact ok"), 1);
+        assert_eq!(&target[14..16], &[0xBB, 0xCC]);
+
+        // Budget boundary checks + Display coverage.
+        assert_eq!(
+            super::check_total_budget(super::MAX_PATCH_OUTPUT_BYTES, 0),
+            Ok(super::MAX_PATCH_OUTPUT_BYTES)
+        );
+        assert!(matches!(
+            super::check_total_budget(super::MAX_PATCH_OUTPUT_BYTES, 1),
+            Err(PatchError::LimitExceeded { .. })
+        ));
+        for err in [
+            PatchError::InvalidHeader,
+            PatchError::Truncated,
+            PatchError::Overflow,
+            PatchError::LimitExceeded {
+                what: "x",
+                limit: 1,
+                actual: 2,
+            },
+            PatchError::OutOfBounds {
+                offset: 1,
+                len: 2,
+                target_len: 2,
+            },
+            PatchError::InvalidSyntax {
+                line: 1,
+                reason: "bad",
+            },
+        ] {
+            assert_ne!(format!("{err}"), "");
+        }
     }
 }

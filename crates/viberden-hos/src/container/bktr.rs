@@ -39,9 +39,22 @@ pub const BKTR_AES_CTR_EX_ENTRY_SIZE: usize = 0x10;
 pub const MAX_BKTR_ENTRIES: usize = 1_048_576;
 
 /// Defensive upper bound on a single decrypted BKTR metadata table in RAM (32 MiB).
-pub const MAX_BKTR_TABLE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_BKTR_TABLE_BYTES: usize = 0x0200_0000;
 
-const OFFSETS_PER_NODE: usize = (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / 8;
+const OFFSETS_PER_NODE: usize = 2046;
+const INDIRECT_ENTRIES_PER_NODE: usize = 818;
+const AES_CTR_EX_ENTRIES_PER_NODE: usize = 1023;
+const _: () = {
+    assert!(OFFSETS_PER_NODE == (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / 8);
+    assert!(
+        INDIRECT_ENTRIES_PER_NODE
+            == (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / BKTR_INDIRECT_ENTRY_SIZE
+    );
+    assert!(
+        AES_CTR_EX_ENTRIES_PER_NODE
+            == (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / BKTR_AES_CTR_EX_ENTRY_SIZE
+    );
+};
 
 /// One `IndirectStorage` relocation bucket entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,7 +716,7 @@ pub fn build_synthetic_bktr_indirect(
     if entries.is_empty() {
         return (hdr, Vec::new());
     }
-    let entries_per_node = (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / BKTR_INDIRECT_ENTRY_SIZE;
+    let entries_per_node = INDIRECT_ENTRIES_PER_NODE;
     let entry_set_count = entries.len().div_ceil(entries_per_node);
     let mut table =
         vec![0u8; BKTR_NODE_SIZE.saturating_mul(1usize.saturating_add(entry_set_count))];
@@ -761,7 +774,7 @@ pub fn build_synthetic_bktr_aes_ctr_ex(
     if entries.is_empty() {
         return (hdr, Vec::new());
     }
-    let entries_per_node = (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE) / BKTR_AES_CTR_EX_ENTRY_SIZE;
+    let entries_per_node = AES_CTR_EX_ENTRIES_PER_NODE;
     let entry_set_count = entries.len().div_ceil(entries_per_node);
     let mut table =
         vec![0u8; BKTR_NODE_SIZE.saturating_mul(1usize.saturating_add(entry_set_count))];
@@ -1016,6 +1029,20 @@ mod tests {
         assert_eq!(storage.size(), patched_romfs.len() as u64);
         assert_eq!(storage.indirect_table().entries().len(), 2);
         assert_eq!(storage.aes_ctr_ex_table().entries().len(), 3);
+        assert!(storage.aes_ctr_ex_table().end_offset() > 16);
+        assert!(
+            storage
+                .indirect_table()
+                .lookup(storage.indirect_table().end_offset())
+                .is_none()
+        );
+        assert!(
+            storage
+                .aes_ctr_ex_table()
+                .lookup(storage.aes_ctr_ex_table().end_offset())
+                .is_none()
+        );
+        assert!(format!("{storage:?}").contains("BktrPatchedRomFsStorage"));
 
         let spans = read_romfs_entries_from_storage(&storage).expect("read spans");
         assert_eq!(spans.len(), 3);
@@ -1234,5 +1261,171 @@ mod tests {
         let parsed_empty = BktrIndirectTable::parse(empty_hdr, &empty_bytes).expect("empty");
         assert_eq!(parsed_empty.end_offset(), 0);
         assert!(parsed_empty.lookup(0).is_none());
+        let (empty_aes_hdr, empty_aes_bytes) = build_synthetic_bktr_aes_ctr_ex(&[], 0);
+        let parsed_empty_aes =
+            BktrAesCtrExTable::parse(empty_aes_hdr, &empty_aes_bytes).expect("empty aes");
+        assert!(parsed_empty_aes.lookup(0).is_none());
+    }
+
+    #[test]
+    fn bktr_storage_and_limits_fail_closed() {
+        let (empty_hdr, _) = build_synthetic_bktr_indirect(&[], 0);
+        // Extra trailing bytes in indirect table are accepted (kills < vs > mutation).
+        let (hdr_ok, mut padded_table) = build_synthetic_bktr_indirect(
+            &[BktrRelocationEntry {
+                virt_offset: 0,
+                phys_offset: 0,
+                is_patch: false,
+            }],
+            0x100,
+        );
+        padded_table.push(0xAA);
+        assert_eq!(
+            BktrIndirectTable::parse(hdr_ok, &padded_table)
+                .expect("padded ok")
+                .end_offset(),
+            0x100
+        );
+
+        // Header entry_count boundary: MAX_BKTR_ENTRIES + 1 -> LimitExceeded; MAX_BKTR_ENTRIES -> Truncated.
+        let mut over_max = empty_hdr;
+        over_max[8..12]
+            .copy_from_slice(&(u32::try_from(super::MAX_BKTR_ENTRIES + 1).unwrap()).to_le_bytes());
+        assert!(matches!(
+            BktrIndirectTable::parse(over_max, &[]),
+            Err(ContainerError::LimitExceeded { .. })
+        ));
+        let mut at_max = empty_hdr;
+        at_max[8..12]
+            .copy_from_slice(&(u32::try_from(super::MAX_BKTR_ENTRIES).unwrap()).to_le_bytes());
+        assert!(matches!(
+            BktrIndirectTable::parse(at_max, &[]),
+            Err(ContainerError::Truncated { .. })
+        ));
+
+        // Leaf node count == 0 and count > max_entries_per_node fail closed.
+        let (hdr_leaf, mut zero_leaf) = build_synthetic_bktr_indirect(
+            &[BktrRelocationEntry {
+                virt_offset: 0,
+                phys_offset: 0,
+                is_patch: false,
+            }],
+            0x100,
+        );
+        zero_leaf[BKTR_NODE_SIZE + 4..BKTR_NODE_SIZE + 8].copy_from_slice(&0i32.to_le_bytes());
+        assert_eq!(
+            BktrIndirectTable::parse(hdr_leaf, &zero_leaf),
+            Err(ContainerError::InvalidField("bktr node count out of range"))
+        );
+        let mut over_leaf = zero_leaf;
+        over_leaf[BKTR_NODE_SIZE + 4..BKTR_NODE_SIZE + 8].copy_from_slice(&819i32.to_le_bytes());
+        assert_eq!(
+            BktrIndirectTable::parse(hdr_leaf, &over_leaf),
+            Err(ContainerError::InvalidField("bktr node count out of range"))
+        );
+        // Exact max_entries_per_node (818) is accepted by parse_leaf_node_header.
+        let mut exact_leaf = [0u8; BKTR_NODE_SIZE];
+        exact_leaf[4..8].copy_from_slice(&818i32.to_le_bytes());
+        assert_eq!(
+            super::parse_leaf_node_header(&exact_leaf, 0, 818),
+            Ok((818, 0))
+        );
+
+        // BktrPatchedRomFsStorage::open rejects romfs_end > indirect.end_offset and table > MAX_BKTR_TABLE_BYTES.
+        let base_mem: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(vec![0u8; 64]));
+        let (ind_h, ind_t) = build_synthetic_bktr_indirect(
+            &[BktrRelocationEntry {
+                virt_offset: 0,
+                phys_offset: 0,
+                is_patch: true,
+            }],
+            32,
+        );
+        let (aes_h, aes_t) = build_synthetic_bktr_aes_ctr_ex(
+            &[BktrAesCtrExEntry {
+                offset: 0,
+                encrypted: false,
+                generation: 0,
+            }],
+            0x1_0000,
+        );
+        let mut stream = vec![0x55u8; 16];
+        let ind_off = stream.len() as u64;
+        stream.extend_from_slice(&ind_t);
+        let aes_off = stream.len() as u64;
+        stream.extend_from_slice(&aes_t);
+        let mut region = NcaRomFsRegion {
+            section_index: 1,
+            nca_offset: 0,
+            size: 33, // > indirect.end_offset (32)
+            crypto: NcaSectionCrypto::None,
+            section_nca_offset: 0,
+            section_size: stream.len() as u64,
+            data_offset_in_section: 0,
+            bktr: Some(NcaBktrInfo {
+                indirect_offset: ind_off,
+                indirect_size: ind_t.len() as u64,
+                indirect_header: ind_h,
+                aes_ctr_ex_offset: aes_off,
+                aes_ctr_ex_size: aes_t.len() as u64,
+                aes_ctr_ex_header: aes_h,
+            }),
+        };
+        assert!(matches!(
+            BktrPatchedRomFsStorage::open(
+                Arc::clone(&base_mem),
+                Cursor::new(stream.clone()),
+                0,
+                region
+            ),
+            Err(ContainerError::OutOfBounds { .. })
+        ));
+        // Relocation starts at (aes_off - 16): 16 bytes reaches exact patch_data_size (ok), 17 fails closed.
+        let (tail_hdr, tail_tbl) = build_synthetic_bktr_indirect(
+            &[BktrRelocationEntry {
+                virt_offset: 0,
+                phys_offset: aes_off.saturating_sub(16),
+                is_patch: true,
+            }],
+            32,
+        );
+        let mut stream2 = vec![0x55u8; 16];
+        stream2.extend_from_slice(&tail_tbl);
+        stream2.extend_from_slice(&aes_t);
+        region.size = 32;
+        if let Some(b) = region.bktr.as_mut() {
+            b.indirect_header = tail_hdr;
+        }
+        let st =
+            BktrPatchedRomFsStorage::open(Arc::clone(&base_mem), Cursor::new(stream2), 0, region)
+                .expect("open valid");
+        let mut ok16 = [0u8; 16];
+        st.read_at(0, &mut ok16)
+            .expect("read exact patch_data_size");
+        let mut bad17 = [0u8; 17];
+        assert_eq!(st.read_at(0, &mut bad17), Err(ResultCode::FS_OUT_OF_RANGE));
+
+        // Table size exceeding MAX_BKTR_TABLE_BYTES fails closed.
+        let mut huge_region = region;
+        if let Some(b) = huge_region.bktr.as_mut() {
+            b.indirect_size = (super::MAX_BKTR_TABLE_BYTES as u64) + 1;
+        }
+        assert!(matches!(
+            BktrPatchedRomFsStorage::open(
+                Arc::clone(&base_mem),
+                Cursor::new(stream.clone()),
+                0,
+                huge_region
+            ),
+            Err(ContainerError::LimitExceeded { .. })
+        ));
+        // Exact MAX_BKTR_TABLE_BYTES passes the limit check (fails on short stream EOF, not LimitExceeded).
+        if let Some(b) = huge_region.bktr.as_mut() {
+            b.indirect_size = super::MAX_BKTR_TABLE_BYTES as u64;
+        }
+        assert!(matches!(
+            BktrPatchedRomFsStorage::open(base_mem, Cursor::new(stream), 0, huge_region),
+            Err(ContainerError::Io(_))
+        ));
     }
 }

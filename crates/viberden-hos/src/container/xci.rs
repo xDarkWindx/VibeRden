@@ -1121,6 +1121,28 @@ mod tests {
         let mut zhfs0 = Hfs0Archive::open(Cursor::new(zero_hash)).expect("open zero hash_size");
         let zentry = zhfs0.find_entry("payload.bin").expect("entry").clone();
         zhfs0.verify_entry_hash(&zentry).expect("hash_size=0 ok");
+        assert_eq!(
+            zhfs0
+                .read_entry_bounded(&zentry, 128)
+                .expect("read hash_size=0 ok")
+                .len(),
+            b"TRUSTED_HFS0_BYTES".len()
+        );
+        // hash_size exceeding MAX_HFS0_HASH_BYTES fails closed with LimitExceeded.
+        let mut fake_huge = zentry;
+        fake_huge.size = (super::MAX_HFS0_HASH_BYTES as u64) + 1;
+        fake_huge.hash_size = (super::MAX_HFS0_HASH_BYTES as u32) + 1;
+        assert!(matches!(
+            zhfs0.verify_entry_hash(&fake_huge),
+            Err(ContainerError::LimitExceeded { .. })
+        ));
+        // Exact MAX_HFS0_HASH_BYTES passes the limit check (fails on short stream EOF, not LimitExceeded).
+        fake_huge.size = super::MAX_HFS0_HASH_BYTES as u64;
+        fake_huge.hash_size = super::MAX_HFS0_HASH_BYTES as u32;
+        assert!(matches!(
+            zhfs0.verify_entry_hash(&fake_huge),
+            Err(ContainerError::Io(_))
+        ));
 
         let mut oob_hash = valid;
         oob_hash[HFS0_HEADER_SIZE + 20..HFS0_HEADER_SIZE + 24]

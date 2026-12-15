@@ -7,6 +7,7 @@ pub mod lower;
 mod lower_bitfield;
 mod lower_conv;
 mod lower_fp;
+mod lower_fp16;
 mod lower_fp_ext;
 mod lower_int;
 mod lower_int_ext;

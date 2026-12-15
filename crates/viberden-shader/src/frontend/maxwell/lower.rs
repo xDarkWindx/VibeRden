@@ -932,6 +932,25 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::F2fReg
             | MaxwellOpcode::F2fCbuf
             | MaxwellOpcode::F2fImm => self.lower_fp_op(opcode, raw, guard, off),
+            MaxwellOpcode::Hadd2Reg
+            | MaxwellOpcode::Hadd2Cbuf
+            | MaxwellOpcode::Hadd2Imm
+            | MaxwellOpcode::Hadd232i
+            | MaxwellOpcode::Hmul2Reg
+            | MaxwellOpcode::Hmul2Cbuf
+            | MaxwellOpcode::Hmul2Imm
+            | MaxwellOpcode::Hmul232i
+            | MaxwellOpcode::Hfma2Reg
+            | MaxwellOpcode::Hfma2Rc
+            | MaxwellOpcode::Hfma2Cr
+            | MaxwellOpcode::Hfma2Imm
+            | MaxwellOpcode::Hfma232i
+            | MaxwellOpcode::Hset2Reg
+            | MaxwellOpcode::Hset2Cbuf
+            | MaxwellOpcode::Hset2Imm
+            | MaxwellOpcode::Hsetp2Reg
+            | MaxwellOpcode::Hsetp2Cbuf
+            | MaxwellOpcode::Hsetp2Imm => self.lower_fp16_op(opcode, raw, guard, off),
             other => self.lower_int_op(other, raw, guard, off),
         }
     }

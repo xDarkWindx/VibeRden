@@ -3520,3 +3520,40 @@ fn spirv_val_validates_w22a_lea_hi_and_fswzadd() {
     let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
     assert_spirv_val_ok("w22a_lea_hi_and_fswzadd", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w22a_fp16_vector_ops() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // HADD2.FTZ.SAT reg (MRG_H0), HMUL2.FMZ reg, HFMA2.FMZ 32I, HSET2.BF reg, HSETP2.H_AND reg.
+    let hadd2 =
+        (0x5D10u64 << 48) | (2u64 << 49) | (1u64 << 39) | (1u64 << 32) | (1u64 << 20) | PRED_PT;
+    let hmul2 = (0x5D08u64 << 48) | (2u64 << 39) | (1u64 << 20) | PRED_PT | 1;
+    let hfma2_32i =
+        (0x2800u64 << 48) | (2u64 << 55) | (0x3C00_3C00u64 << 20) | PRED_PT | (1u64 << 8) | 2;
+    let hset2 =
+        (0x5D18u64 << 48) | (1u64 << 49) | (7u64 << 39) | (4u64 << 35) | (1u64 << 20) | PRED_PT | 3;
+    let pred_set2 = (0x5D20u64 << 48)
+        | (1u64 << 49)
+        | (7u64 << 39)
+        | (1u64 << 35)
+        | (1u64 << 20)
+        | PRED_PT
+        | (1u64 << 6)
+        | 1;
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 0x3C00_4000),
+            enc_mov32i(1, 0x3800_3C00),
+            enc_mov32i(2, 0x4200_3C00),
+            hadd2,
+            hmul2,
+            hfma2_32i,
+            hset2,
+            pred_set2,
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w22a_fp16_vector_ops", &res.spirv);
+}

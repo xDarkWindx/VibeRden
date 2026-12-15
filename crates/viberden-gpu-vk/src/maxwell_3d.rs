@@ -443,18 +443,8 @@ impl Maxwell3dDeviceLimits {
             max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
             subgroup_size: 32,
-            subgroup_supported_operations: vk::SubgroupFeatureFlags::from_raw(
-                vk::SubgroupFeatureFlags::BASIC.as_raw()
-                    | vk::SubgroupFeatureFlags::VOTE.as_raw()
-                    | vk::SubgroupFeatureFlags::BALLOT.as_raw()
-                    | vk::SubgroupFeatureFlags::SHUFFLE.as_raw()
-                    | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE.as_raw(),
-            ),
-            subgroup_supported_stages: vk::ShaderStageFlags::from_raw(
-                vk::ShaderStageFlags::VERTEX.as_raw()
-                    | vk::ShaderStageFlags::FRAGMENT.as_raw()
-                    | vk::ShaderStageFlags::COMPUTE.as_raw(),
-            ),
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
+            subgroup_supported_stages: vk::ShaderStageFlags::empty(),
         }
     }
 
@@ -501,15 +491,11 @@ impl Maxwell3dDeviceLimits {
     /// Computes the effective worst-case subgroup size from Vulkan 1.1 `subgroup_size` and
     /// Vulkan 1.3 `max_subgroup_size` so Wave64-capable GPUs always use 32-lane warp partitioning.
     #[must_use]
-    pub(crate) const fn effective_device_subgroup_size(
+    pub(crate) fn effective_device_subgroup_size(
         subgroup_size: u32,
         max_subgroup_size: u32,
     ) -> u32 {
-        if max_subgroup_size > subgroup_size {
-            max_subgroup_size
-        } else {
-            subgroup_size
-        }
+        subgroup_size.max(max_subgroup_size)
     }
 
     pub(crate) fn from_context(context: &VkHeadlessContext) -> Res<Self> {
@@ -2971,8 +2957,7 @@ pub(crate) fn validate_spirv_subgroup_caps(
 
     let mut required_ops = vk::SubgroupFeatureFlags::empty();
     let mut pos = 5usize;
-    while pos < spirv.len() {
-        let header = spirv.get(pos).copied().unwrap_or(0);
+    while let Some(&header) = spirv.get(pos) {
         let wc = usize::try_from(header >> 16).unwrap_or(0);
         if wc == 0 {
             break;
@@ -13703,6 +13688,19 @@ mod tests {
         );
         let mut lim = test_device_limits();
         assert_eq!(lim.to_shader_device_caps().subgroup_size, 32);
+        let raw_lim = Maxwell3dDeviceLimits::from_vk_limits(
+            &vk::PhysicalDeviceLimits::default(),
+            false,
+            false,
+            false,
+            super::DepthFormatSupport {
+                d24_unorm_s8: false,
+                d32_sfloat_s8: true,
+            },
+            0,
+        );
+        assert!(raw_lim.subgroup_supported_operations.is_empty());
+        assert!(raw_lim.subgroup_supported_stages.is_empty());
         lim.subgroup_size = 64;
         assert_eq!(lim.to_shader_device_caps().subgroup_size, 64);
 
@@ -13718,7 +13716,9 @@ mod tests {
             | vk::ShaderStageFlags::FRAGMENT
             | vk::ShaderStageFlags::COMPUTE;
         let make_cap_spv = |caps: &[u32]| -> Vec<u32> {
-            let mut words = vec![0x0723_0203, 0x0001_0300, 0, 1, 0];
+            // Include leading `OpCapability Shader` so instruction word-count stepping (`>> 16`)
+            // is exercised before reaching the subgroup capability word(s).
+            let mut words = vec![0x0723_0203, 0x0001_0300, 0, 1, 0, (2 << 16) | 0x0011, 1];
             for &cap in caps {
                 words.push((2u32 << 16) | 0x0011_u32);
                 words.push(cap);

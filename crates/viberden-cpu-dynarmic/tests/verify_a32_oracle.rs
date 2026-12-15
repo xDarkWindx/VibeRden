@@ -779,6 +779,40 @@ fn a32_b1_multi_inst_run_cp15_trap_preserves_fpscr_and_exact_pc_opcode_ticks() {
         env.ticks_used, 1,
         "exact ticks_used == 1 for [ADD; trapped MCR]"
     );
+
+    // [B1-res] LDC and STC to CP15 must also emit UndefinedInstruction at exact PC/opcode/ticks
+    // with FPSCR preserved in multi-instruction run() blocks.
+    for coproc_op in [0xED91_0F00_u32, 0xED81_0F00_u32] {
+        let mut env_ls = FlatA32Env::new(100);
+        env_ls.write_arm(
+            0,
+            &[
+                0xE280_0001, // ADD r0, r0, #1
+                coproc_op,   // LDC / STC p15, c0, [r1] -> UndefinedInstruction
+                0xE280_0001, // ADD r0, r0, #1 (must NOT execute)
+            ],
+        );
+        let (_mon_ls, mut jit_ls) = make_dynarmic_a32(false);
+        let mut init_ls = CpuContextA32::default();
+        init_ls.set_pc(CODE_BASE);
+        init_ls.r[1] = DATA_BASE;
+        init_ls.fpscr = Fpscr::from_raw(0x0180_0000);
+        jit_ls.set_context(&init_ls).expect("set_context");
+
+        let halt_ls = jit_ls.run(&mut env_ls);
+        assert_eq!(
+            halt_ls,
+            HaltReason::UndefinedInstruction {
+                pc: GuestVAddr::new(u64::from(CODE_BASE + 4)),
+                opcode: coproc_op,
+            }
+        );
+        let out_ls = jit_ls.context().expect("context");
+        assert_eq!(out_ls.r[0], 1);
+        assert_eq!(out_ls.pc(), CODE_BASE + 4);
+        assert_eq!(out_ls.fpscr.raw(), 0x0180_0000);
+        assert_eq!(env_ls.ticks_used, 1);
+    }
 }
 
 #[test]

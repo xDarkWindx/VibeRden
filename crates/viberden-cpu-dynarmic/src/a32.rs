@@ -81,6 +81,13 @@ impl<E: CpuEnv> DynarmicA32<E> {
         mode: CoreExecutionMode,
         arena: Arc<dyn FastmemArenaOwner>,
     ) -> Result<Self, DynarmicCoreError> {
+        if mode == CoreExecutionMode::Exact || mode == CoreExecutionMode::Verify {
+            return Err(DynarmicCoreError::Validation(
+                AbiValidationError::InvalidConfig {
+                    reason: "A32 fastmem is disallowed in Exact/Verify modes until PageLedger coherence is proven",
+                },
+            ));
+        }
         let arena_ptr = arena.arena_ptr();
         if arena_ptr.is_null() {
             return Err(DynarmicCoreError::Validation(
@@ -1040,6 +1047,35 @@ mod tests {
     }
 
     #[test]
+    fn a32_fastmem_disallowed_in_exact_and_verify_modes() {
+        let reg = ImageRegistry::new();
+        let image = reg
+            .load_from_path(DynarmicImageKind::Base, base_library_path())
+            .expect("load base");
+        let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+        let cfg = base_a32_config(&monitor);
+        let ok_owner = Arc::new(BadFastmemOwner {
+            bits: 32,
+            buf: Box::new([0; 64]),
+        });
+        for disallowed_mode in [CoreExecutionMode::Exact, CoreExecutionMode::Verify] {
+            assert_eq!(
+                DynarmicA32::<MiniA32Env>::new_with_fastmem(
+                    image.clone(),
+                    &monitor,
+                    &cfg,
+                    disallowed_mode,
+                    Arc::clone(&ok_owner) as Arc<dyn FastmemArenaOwner>,
+                )
+                .unwrap_err(),
+                DynarmicCoreError::Validation(AbiValidationError::InvalidConfig {
+                    reason: "A32 fastmem is disallowed in Exact/Verify modes until PageLedger coherence is proven",
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a32_wrapper_lifecycle_errors_control_ops_and_debug() {
         let reg = ImageRegistry::new();
         let image = reg
@@ -1058,7 +1094,7 @@ mod tests {
                 image.clone(),
                 &monitor,
                 &cfg,
-                CoreExecutionMode::Exact,
+                CoreExecutionMode::Fast,
                 bad_owner,
             )
             .unwrap_err(),

@@ -32,11 +32,18 @@ bool TranslatorVisitor::thumb32_MRRC(bool two, Reg t2, Reg t, size_t coproc_no, 
 }
 
 bool TranslatorVisitor::thumb32_STC(bool two, bool p, bool u, bool d, bool w, Reg n, CoprocReg CRd, size_t coproc_no, Imm<8> imm8) {
+    const bool has_option = !p && !w && u;
+    if (options.coprocessors != nullptr) {
+        const auto& coproc = (*options.coprocessors)[coproc_no];
+        const auto option = has_option ? std::optional<u8>{imm8.ZeroExtend<u8>()} : std::nullopt;
+        if (!coproc || !coproc->CompileStoreWords(two, d, CRd, option)) {
+            return RaiseException(Exception::UndefinedInstruction);
+        }
+    }
     const u32 imm32 = imm8.ZeroExtend() << 2;
     const bool index = p;
     const bool add = u;
     const bool wback = w;
-    const bool has_option = !p && !w && u;
     const IR::U32 reg_n = ir.GetRegister(n);
     const IR::U32 offset_address = add ? ir.Add(reg_n, ir.Imm32(imm32)) : ir.Sub(reg_n, ir.Imm32(imm32));
     const IR::U32 address = index ? offset_address : reg_n;
@@ -48,11 +55,18 @@ bool TranslatorVisitor::thumb32_STC(bool two, bool p, bool u, bool d, bool w, Re
 }
 
 bool TranslatorVisitor::thumb32_LDC(bool two, bool p, bool u, bool d, bool w, Reg n, CoprocReg CRd, size_t coproc_no, Imm<8> imm8) {
+    const bool has_option = !p && !w && u;
+    if (options.coprocessors != nullptr) {
+        const auto& coproc = (*options.coprocessors)[coproc_no];
+        const auto option = has_option ? std::optional<u8>{imm8.ZeroExtend<u8>()} : std::nullopt;
+        if (!coproc || !coproc->CompileLoadWords(two, d, CRd, option)) {
+            return RaiseException(Exception::UndefinedInstruction);
+        }
+    }
     const u32 imm32 = imm8.ZeroExtend() << 2;
     const bool index = p;
     const bool add = u;
     const bool wback = w;
-    const bool has_option = !p && !w && u;
     const IR::U32 reg_n = ir.GetRegister(n);
     const IR::U32 offset_address = add ? ir.Add(reg_n, ir.Imm32(imm32)) : ir.Sub(reg_n, ir.Imm32(imm32));
     const IR::U32 address = index ? offset_address : reg_n;

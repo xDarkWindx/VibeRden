@@ -64,6 +64,7 @@ struct PendingJoin {
     branch_blk: BlockId,
     saved_regs: [Option<ValueId>; 256],
     saved_preds: [Option<ValueId>; 8],
+    saved_cc_carry: Option<ValueId>,
 }
 
 pub(super) struct LowerCtx<'a> {
@@ -75,13 +76,16 @@ pub(super) struct LowerCtx<'a> {
     false_u1: ValueId,
     regs: [Option<ValueId>; 256],
     preds: [Option<ValueId>; 8],
+    cc_carry: Option<ValueId>,
     pending_joins: BTreeMap<u32, PendingJoin>,
     unknown_mitigated: u32,
     use_locals: bool,
     reg_locals: [Option<LocalId>; 256],
     pred_locals: [Option<LocalId>; 8],
+    cc_carry_local: Option<LocalId>,
     dirty_regs: [bool; 256],
     dirty_preds: [bool; 8],
+    dirty_cc_carry: bool,
     bindless_budget: IrPassBudget,
     bindless_memo: MemoCache<CbufBinding>,
 }
@@ -103,13 +107,16 @@ impl<'a> LowerCtx<'a> {
             false_u1,
             regs: [None; 256],
             preds: [None; 8],
+            cc_carry: None,
             pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
             use_locals: false,
             reg_locals: [None; 256],
             pred_locals: [None; 8],
+            cc_carry_local: None,
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
+            dirty_cc_carry: false,
             bindless_budget: IrPassBudget::new(ir_visit_budget),
             bindless_memo: MemoCache::default(),
         }
@@ -133,13 +140,16 @@ impl<'a> LowerCtx<'a> {
             false_u1: ValueId(0),
             regs: [None; 256],
             preds: [None; 8],
+            cc_carry: None,
             pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
             use_locals: true,
             reg_locals: [None; 256],
             pred_locals: [None; 8],
+            cc_carry_local: None,
             dirty_regs: [false; 256],
             dirty_preds: [false; 8],
+            dirty_cc_carry: false,
             bindless_budget: IrPassBudget::new(ir_visit_budget),
             bindless_memo: MemoCache::default(),
         }
@@ -217,11 +227,22 @@ impl<'a> LowerCtx<'a> {
         loc
     }
 
+    fn ensure_cc_carry_local(&mut self) -> LocalId {
+        if let Some(loc) = self.cc_carry_local {
+            return loc;
+        }
+        let loc = self.program.new_local(IrType::U1);
+        self.cc_carry_local = Some(loc);
+        loc
+    }
+
     pub(super) fn reset_block_cache(&mut self) {
         self.regs = [None; 256];
         self.preds = [None; 8];
+        self.cc_carry = None;
         self.dirty_regs = [false; 256];
         self.dirty_preds = [false; 8];
+        self.dirty_cc_carry = false;
     }
 
     pub(super) fn flush_dirty_locals(&mut self) {
@@ -253,8 +274,21 @@ impl<'a> LowerCtx<'a> {
                 );
             }
         }
+        if self.dirty_cc_carry
+            && let Some(val) = self.cc_carry
+        {
+            let loc = self.ensure_cc_carry_local();
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: loc,
+                    value: val,
+                },
+            );
+        }
         self.dirty_regs = [false; 256];
         self.dirty_preds = [false; 8];
+        self.dirty_cc_carry = false;
     }
 
     pub(super) fn init_cfg_entry_locals(&mut self, pc_local: LocalId, loop_header: BlockId) {
@@ -285,6 +319,15 @@ impl<'a> LowerCtx<'a> {
                 },
             );
         }
+        if let Some(loc) = self.cc_carry_local {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: loc,
+                    value: f_val,
+                },
+            );
+        }
         self.emit(None, Inst::Branch(loop_header));
     }
 
@@ -301,6 +344,7 @@ impl<'a> LowerCtx<'a> {
             if fall_terminated {
                 self.regs = join.saved_regs;
                 self.preds = join.saved_preds;
+                self.cc_carry = join.saved_cc_carry;
             } else {
                 for r in 0..256 {
                     let v_br = join.saved_regs.get(r).copied().flatten();
@@ -339,6 +383,22 @@ impl<'a> LowerCtx<'a> {
                             *slot = Some(phi);
                         }
                     }
+                }
+                if join.saved_cc_carry != self.cc_carry {
+                    let phi = self.emit(
+                        Some(IrType::U1),
+                        Inst::Phi {
+                            ty: IrType::U1,
+                            incoming: vec![
+                                (
+                                    join.branch_blk,
+                                    join.saved_cc_carry.unwrap_or(self.false_u1),
+                                ),
+                                (fall_blk, self.cc_carry.unwrap_or(self.false_u1)),
+                            ],
+                        },
+                    );
+                    self.cc_carry = Some(phi);
                 }
             }
         }
@@ -480,6 +540,40 @@ impl<'a> LowerCtx<'a> {
             && let Some(dirty) = self.dirty_preds.get_mut(idx)
         {
             *dirty = true;
+        }
+    }
+
+    pub(super) fn read_cc_carry(&mut self) -> ValueId {
+        if let Some(v) = self.cc_carry {
+            v
+        } else if self.use_locals {
+            let loc = self.ensure_cc_carry_local();
+            let v = self.emit(Some(IrType::U1), Inst::LoadLocal(loc));
+            self.cc_carry = Some(v);
+            v
+        } else {
+            self.const_bool(false)
+        }
+    }
+
+    pub(super) fn write_cc_carry(&mut self, val: ValueId, guard: Option<ValueId>) {
+        let final_val = if let Some(cond) = guard {
+            let old = self.read_cc_carry();
+            self.emit(
+                Some(IrType::U1),
+                Inst::Select {
+                    cond,
+                    if_true: val,
+                    if_false: old,
+                    ty: IrType::U1,
+                },
+            )
+        } else {
+            val
+        };
+        self.cc_carry = Some(final_val);
+        if self.use_locals {
+            self.dirty_cc_carry = true;
         }
     }
 
@@ -730,6 +824,7 @@ impl LowerCtx<'_> {
                 branch_blk: self.cur_block,
                 saved_regs: self.regs,
                 saved_preds: self.preds,
+                saved_cc_carry: self.cc_carry,
             },
         );
         if let Some(cond) = guard {
@@ -1192,7 +1287,6 @@ mod tests {
             (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 47) | PT, // LOP CC
             (0x5C40u64 << 48) | (2u64 << 48) | PT,       // LOP dest_pred != 7
             (0x5BE0u64 << 48) | (7u64 << 48) | (1u64 << 38) | PT, // LOP3_reg X
-            (0x5BE0u64 << 48) | (2u64 << 48) | PT,       // LOP3_reg dest_pred != 7
         ];
         for &w in bad_words {
             assert!(

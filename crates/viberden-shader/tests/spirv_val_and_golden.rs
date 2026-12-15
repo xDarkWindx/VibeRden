@@ -904,8 +904,9 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT,                 // FADD CC
         (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT,                 // FMUL CC
         (0x5980u64 << 48) | (1u64 << 47) | PRED_PT,                 // FFMA CC
-        (0x5C10u64 << 48) | (1u64 << 43) | PRED_PT,                 // IADD X
-        (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT,                 // IADD CC
+        (0x5C10u64 << 48) | (1u64 << 43) | (1u64 << 47) | PRED_PT,  // IADD CC+X
+        (0x5C10u64 << 48) | (1u64 << 47) | (3u64 << 48) | PRED_PT,  // IADD CC+PO
+        (0x5C10u64 << 48) | (1u64 << 43) | (3u64 << 48) | PRED_PT,  // IADD X+PO
         (0x5C10u64 << 48) | (1u64 << 50) | PRED_PT,                 // IADD SAT
         (0x5CC0u64 << 48) | (1u64 << 47) | PRED_PT,                 // IADD3 CC
         (0x5CC0u64 << 48) | (1u64 << 48) | PRED_PT,                 // IADD3 X
@@ -3443,4 +3444,37 @@ fn spirv_val_validates_w22b_ssbo_ldg64_stg64_subword_and_predicated_atom() {
     assert_eq!(res.resources.ssbos.len(), 1);
     assert_eq!(res.resources.ssbos[0].min_byte_range, 8);
     assert_spirv_val_ok("w22b_ssbo_ldg64_stg64_subword_pred_atom", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_w22a_lop3_dest_pred_and_iadd_cc_x() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // LOP3.LUT P0, R2, R0, R1, RZ, 0xEA, NZ (pred_op=3, dest_pred=P0)
+    let lop3_nz = (0x5BE0u64 << 48)
+        | (255u64 << 39)
+        | (3u64 << 36)
+        | (0xEAu64 << 28)
+        | (1u64 << 20)
+        | PRED_PT
+        | 2;
+    // IADD.CC R0, R0, R1 -> IADD.X R1, R2, RZ -> IADD32I.CC -> IADD32I.X
+    let iadd_cc = (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT | (1u64 << 20);
+    let iadd_x = (0x5C10u64 << 48) | (1u64 << 43) | PRED_PT | (255u64 << 20) | (2u64 << 8) | 1;
+    let iadd32i_cc = (0x1C00u64 << 48) | (1u64 << 52) | (0xFFFF_FFFFu64 << 20) | PRED_PT | 2;
+    let iadd32i_x = (0x1C00u64 << 48) | (1u64 << 53) | (1u64 << 20) | PRED_PT | (2u64 << 8) | 3;
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 0xFFFF_FFF0),
+            enc_mov32i(1, 0x20),
+            lop3_nz,
+            iadd_cc,
+            iadd_x,
+            iadd32i_cc,
+            iadd32i_x,
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+    assert_spirv_val_ok("w22a_lop3_dest_pred_and_iadd_cc_x", &res.spirv);
 }

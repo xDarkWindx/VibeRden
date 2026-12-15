@@ -7,6 +7,20 @@ use crate::frontend::maxwell::decode::MaxwellOpcode;
 use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IaddMods {
+    pub(super) neg_a: bool,
+    pub(super) neg_b: bool,
+    pub(super) po: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IaddCarry {
+    pub(super) sat: bool,
+    pub(super) x: bool,
+    pub(super) cc: bool,
+}
+
 impl LowerCtx<'_> {
     fn bit_mux(&mut self, sel: ValueId, hi: ValueId, lo: ValueId) -> ValueId {
         if hi == lo {
@@ -41,24 +55,57 @@ impl LowerCtx<'_> {
         &mut self,
         dest: u8,
         (mut op_a, mut op_b): (ValueId, ValueId),
-        neg_a: bool,
-        neg_b: bool,
-        po: bool,
+        mods: IaddMods,
+        carry: IaddCarry,
         guard: Option<ValueId>,
-    ) {
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if carry.sat || (carry.x && mods.po) || (carry.cc && mods.po) || (carry.cc && carry.x) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IADD SAT or unsupported X/CC/PO combination",
+            });
+        }
         let zero = self.const_u32(0);
-        if !po && neg_b {
+        if !mods.po && mods.neg_b {
             op_b = self.emit(Some(IrType::U32), Inst::ISub(zero, op_b));
         }
-        if !po && neg_a {
+        if !mods.po && mods.neg_a {
             op_a = self.emit(Some(IrType::U32), Inst::ISub(zero, op_a));
         }
         let mut res = self.emit(Some(IrType::U32), Inst::IAdd(op_a, op_b));
-        if po {
+        if carry.cc {
+            let carry_out = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: false,
+                    lhs: res,
+                    rhs: op_a,
+                },
+            );
+            self.write_cc_carry(carry_out, guard);
+        }
+        if carry.x {
+            let carry_u1 = self.read_cc_carry();
+            let one = self.const_u32(1);
+            let carry_u32 = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: carry_u1,
+                    if_true: one,
+                    if_false: zero,
+                    ty: IrType::U32,
+                },
+            );
+            res = self.emit(Some(IrType::U32), Inst::IAdd(res, carry_u32));
+        }
+        if mods.po {
             let one = self.const_u32(1);
             res = self.emit(Some(IrType::U32), Inst::IAdd(res, one));
         }
         self.write_u32(dest, res, guard);
+        Ok(())
     }
 
     fn lower_iadd(
@@ -68,19 +115,22 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 || ((raw >> 50) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "IADD X/CC/SAT not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));
+        let x = ((raw >> 43) & 1) != 0;
+        let cc = ((raw >> 47) & 1) != 0;
         let neg_b = ((raw >> 48) & 1) != 0;
         let neg_a = ((raw >> 49) & 1) != 0;
+        let sat = ((raw >> 50) & 1) != 0;
         let po = neg_a && neg_b;
-        self.lower_iadd_core(dest, (op_a, op_b), neg_a, neg_b, po, guard);
-        Ok(())
+        self.lower_iadd_core(
+            dest,
+            (op_a, op_b),
+            IaddMods { neg_a, neg_b, po },
+            IaddCarry { sat, x, cc },
+            guard,
+            offset,
+        )
     }
 
     fn lower_iadd3(
@@ -354,28 +404,222 @@ impl LowerCtx<'_> {
         }
         let a = self.read_u32(reg_field(raw, 8));
         let c = self.read_u32(reg_field(raw, 39));
-        let (b, lut) = match opcode {
+        let (b, lut, dest_pred) = match opcode {
             MaxwellOpcode::Lop3Reg => {
-                if ((raw >> 38) & 1) != 0 || ((raw >> 48) & 7) != 7 {
+                if ((raw >> 38) & 1) != 0 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "LOP3 X or dest_pred not supported",
+                        detail: "LOP3 X not supported",
                     });
                 }
                 let lut = u8::try_from((raw >> 28) & 0xFF).unwrap_or(0);
-                (self.read_u32(reg_field(raw, 20)), lut)
+                let dp = u8::try_from((raw >> 48) & 7).unwrap_or(PRED_PT);
+                (self.read_u32(reg_field(raw, 20)), lut, Some(dp))
             }
             MaxwellOpcode::Lop3Cbuf => {
                 let lut = u8::try_from((raw >> 48) & 0xFF).unwrap_or(0);
-                (self.read_cbuf_u32(raw, off)?, lut)
+                (self.read_cbuf_u32(raw, off)?, lut, None)
             }
             _ => {
                 let lut = u8::try_from((raw >> 48) & 0xFF).unwrap_or(0);
-                (self.read_imm20_u32(raw), lut)
+                (self.read_imm20_u32(raw), lut, None)
             }
         };
         let res = self.eval_lop3(a, b, c, lut);
         self.write_u32(reg_field(raw, 0), res, guard);
+        if let Some(dp) = dest_pred
+            && dp != PRED_PT
+        {
+            let zero = self.const_u32(0);
+            let pred_val = match (raw >> 36) & 3 {
+                0 => self.const_bool(false),
+                1 => self.const_bool(true),
+                2 => self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: res,
+                        rhs: zero,
+                    },
+                ),
+                _ => self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Ne,
+                        signed: false,
+                        lhs: res,
+                        rhs: zero,
+                    },
+                ),
+            };
+            self.write_pred(dp, pred_val, guard);
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::contract::{ShaderError, TranslateConfig};
+    use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
+    use crate::header::MaxwellHeader;
+    use crate::ir::{CmpOp, Inst};
+
+    const PT: u64 = 7 << 16;
+    const EXIT: u64 = (0xE300u64 << 48) | PT | 0x0F;
+
+    fn lower_fs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let out = lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())?;
+        Ok(out
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect())
+    }
+
+    #[test]
+    fn lop3_reg_dest_pred_all_four_ops_and_fail_closed() {
+        let mov32i = |dst: u64, val: u32| {
+            (0x0100u64 << 48) | (u64::from(val) << 20) | PT | (0xFu64 << 12) | dst
+        };
+        // LOP3.LUT P0, R3, R0, R1, R2, 0xEA, pred_op
+        let lop3_p = |dp: u64, pop: u64| {
+            (0x5BE0u64 << 48)
+                | (dp << 48)
+                | (2u64 << 39)
+                | (pop << 36)
+                | (0xEAu64 << 28)
+                | (1u64 << 20)
+                | PT
+                | 3
+        };
+        let sel_from_p0 = (0x5CA0u64 << 48) | PT | (1u64 << 20); // SEL R0, R0, R1, P0
+
+        let f_insts = lower_fs(&[mov32i(0, 5), lop3_p(0, 0), sel_from_p0, EXIT]).unwrap();
+        assert!(f_insts.contains(&Inst::ConstBool(false)));
+        assert!(!f_insts.iter().any(|i| matches!(i, Inst::CmpU32 { .. })));
+
+        let t_insts = lower_fs(&[mov32i(0, 5), lop3_p(0, 1), sel_from_p0, EXIT]).unwrap();
+        assert!(t_insts.contains(&Inst::ConstBool(true)));
+        assert!(!t_insts.iter().any(|i| matches!(i, Inst::CmpU32 { .. })));
+
+        let z_insts = lower_fs(&[mov32i(0, 5), lop3_p(0, 2), sel_from_p0, EXIT]).unwrap();
+        assert!(z_insts.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                signed: false,
+                ..
+            }
+        )));
+
+        let nz_insts = lower_fs(&[mov32i(0, 5), lop3_p(0, 3), sel_from_p0, EXIT]).unwrap();
+        assert!(nz_insts.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                ..
+            }
+        )));
+
+        // dest_pred == PT (7) emits no predicate compare.
+        let pt_insts = lower_fs(&[mov32i(0, 5), lop3_p(7, 2), EXIT]).unwrap();
+        assert!(!pt_insts.iter().any(|i| matches!(i, Inst::CmpU32 { .. })));
+
+        // X (bit 38) and CC (bit 47) stay fail-closed.
+        assert!(lower_fs(&[lop3_p(0, 2) | (1u64 << 38), EXIT]).is_err());
+        assert!(lower_fs(&[lop3_p(0, 2) | (1u64 << 47), EXIT]).is_err());
+    }
+
+    #[test]
+    fn iadd_cc_and_x_track_carry_across_straight_line_branch_and_cfg() {
+        let mov32i = |dst: u64, val: u32| {
+            (0x0100u64 << 48) | (u64::from(val) << 20) | PT | (0xFu64 << 12) | dst
+        };
+        // IADD.CC R2, R0, R1 (bit 47 = CC)
+        let iadd_cc = (0x5C10u64 << 48) | (1u64 << 47) | PT | (1u64 << 20) | 2;
+        // IADD.X R3, R4, R5 (bit 43 = X)
+        let iadd_x = (0x5C10u64 << 48) | (1u64 << 43) | PT | (5u64 << 20) | (4u64 << 8) | 3;
+
+        // Straight-line CC -> X + predicated CC.
+        let iadd_cc_p0 = (0x5C10u64 << 48) | (1u64 << 47) | (1u64 << 20) | 2; // @P0 IADD.CC
+        let sl = lower_fs(&[
+            mov32i(0, u32::MAX),
+            mov32i(1, 1),
+            iadd_cc,
+            iadd_cc_p0,
+            iadd_x,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(sl.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                ..
+            }
+        )));
+        assert!(
+            sl.iter()
+                .filter(|i| matches!(i, Inst::Select { .. }))
+                .count()
+                >= 2
+        );
+
+        // Forward branch joining divergent CC.C must emit a U1 Phi.
+        let bra_p0_skip1 = (0xE240u64 << 48) | (16u64 << 20) | 0x0F;
+        let br = lower_fs(&[
+            mov32i(0, u32::MAX),
+            mov32i(1, 1),
+            bra_p0_skip1,
+            iadd_cc,
+            iadd_x,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(br.iter().any(|i| matches!(
+            i,
+            Inst::Phi {
+                ty: crate::ir::IrType::U1,
+                ..
+            }
+        )));
+
+        // General CFG loop (backward BRA) must persist CC.C via StoreLocal/LoadLocal.
+        let bra_back = (0xE240u64 << 48) | (0xFF_FFF0u64 << 20) | 0x0F; // @P0 BRA -16
+        let cfg_insts = lower_fs(&[
+            mov32i(0, u32::MAX),
+            mov32i(1, 1),
+            iadd_cc,
+            iadd_x,
+            bra_back,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(
+            cfg_insts
+                .iter()
+                .any(|i| matches!(i, Inst::StoreLocal { .. }))
+        );
+        assert!(cfg_insts.iter().any(|i| matches!(i, Inst::LoadLocal(_))));
+
+        // Fail-closed combinations: SAT, CC+X, CC+PO, X+PO.
+        for bad_mask in [
+            1u64 << 50,
+            (1u64 << 47) | (1u64 << 43),
+            (1u64 << 47) | (3u64 << 48),
+            (1u64 << 43) | (3u64 << 48),
+        ] {
+            assert!(matches!(
+                lower_fs(&[(0x5C10u64 << 48) | bad_mask | PT, EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
     }
 }

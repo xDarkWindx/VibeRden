@@ -5,6 +5,7 @@
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
 use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower_int::{IaddCarry, IaddMods};
 use crate::ir::{Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -453,19 +454,26 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 || ((raw >> 53) & 1) != 0 || ((raw >> 54) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "IADD32I CC/X/SAT not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));
         let op_b = self.read_imm32_u32(raw);
+        let cc = ((raw >> 52) & 1) != 0;
+        let x = ((raw >> 53) & 1) != 0;
+        let sat = ((raw >> 54) & 1) != 0;
         let po = ((raw >> 55) & 3) == 3;
         let neg_a = !po && ((raw >> 56) & 1) != 0;
-        self.lower_iadd_core(dest, (op_a, op_b), neg_a, false, po, guard);
-        Ok(())
+        self.lower_iadd_core(
+            dest,
+            (op_a, op_b),
+            IaddMods {
+                neg_a,
+                neg_b: false,
+                po,
+            },
+            IaddCarry { sat, x, cc },
+            guard,
+            offset,
+        )
     }
 
     fn lower_lop32i(
@@ -1099,9 +1107,26 @@ mod tests {
             2
         );
 
-        for bit in [52u32, 53, 54] {
+        // IADD32I.CC sets carry and IADD32I.X consumes it; SAT and CC+X/CC+PO/X+PO fail closed.
+        let cc_x = lower_fs(&[iadd_base | (1u64 << 52), iadd_base | (1u64 << 53), EXIT]).unwrap();
+        assert!(cc_x.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: crate::ir::CmpOp::Lt,
+                signed: false,
+                ..
+            }
+        )));
+        assert!(cc_x.iter().any(|i| matches!(i, Inst::Select { .. })));
+
+        for bad_mask in [
+            1u64 << 54,                  // SAT
+            (1u64 << 52) | (1u64 << 53), // CC + X
+            (1u64 << 52) | (3u64 << 55), // CC + PO
+            (1u64 << 53) | (3u64 << 55), // X + PO
+        ] {
             assert!(matches!(
-                lower_fs(&[iadd_base | (1u64 << bit), EXIT]),
+                lower_fs(&[iadd_base | bad_mask, EXIT]),
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }

@@ -392,6 +392,7 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 | `AddressSpace` (GMMU/SMMU), Engines, Macros, Caches GPU, `VkCommandBuffer` | **Exclusivamente GPU Reference Thread** | **Nenhuma outra thread acessa diretamente** | Outras threads recebem apenas publicações (`PublishSeq`, `GpuFenceSeq`, `DepTicket`, snapshots) |
 | Tarefas de compilação de shader | GPU Reference Thread envia; Shader Pool produz | GPU Reference Thread consome | Mensagem por valor: `(ShaderKey, Bytes, TranslateConfig) → CompiledSpirv/Pipeline` |
 | Fila de Present (`PresentQueue`) | GPU Reference Thread produz; Compositor/Swapchain consome (fora da trava de syncpoint; `Vibeden f43c9dce`) | Guest (`vi`/`vi2`) recebe liberação | Token de backpressure (`PresentSlotId`, `GpuFenceSeq`): slot só volta ao guest após leitura concluir |
+| Pós-processamento de stream (`FrameStreamPresentPipeline`) | Thread dedicada `"viberden-present-pass"` (dona exclusiva de `VkHeadlessContext` + `PresentPassExecutor`) | `viberden-cli` (`LiveInputHub` / `--frame-tcp`) | `SyncSender<PresentFrameReq>` síncrono por valor + `Drop` determinístico com `exec.destroy(&ctx)` + `ctx.finish()` + `join` |
 | Métricas e estado para UI/CLI | Cada thread atualiza seus contadores locais/atômicos | Control / UI Thread | Snapshot imutável `TelemetrySnapshot` (`PublishSeq`) lido em baixa frequência |
 
 ### 5.3 Regras de espera e evolução pós-trace

@@ -22,6 +22,9 @@ pub const SSL_RESULT_NO_SOCKET: ResultCode = ResultCode::from_raw(0x0000_CE7B);
 /// Horizon OS `ssl` result code: invalid socket descriptor (`module = 123, desc = 106`).
 pub const SSL_RESULT_INVALID_SOCKET: ResultCode = ResultCode::from_raw(0x0000_D47B);
 
+/// Horizon OS `ssl` result code: invalid argument (`module = 123, desc = 200`).
+pub const SSL_RESULT_INVALID_ARGUMENT: ResultCode = ResultCode::from_raw(0x0001_907B);
+
 /// Maximum stored TLS SNI hostname length in bytes.
 const SSL_MAX_HOSTNAME_BYTES: usize = 256;
 
@@ -403,9 +406,11 @@ impl SslConnection {
     fn handle_set_host_name(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
         let raw = req.buffers_a.first().map_or(&[][..], Vec::as_slice);
         let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        let len = nul.min(SSL_MAX_HOSTNAME_BYTES);
+        if nul > SSL_MAX_HOSTNAME_BYTES {
+            return IpcResponse::err(SSL_RESULT_INVALID_ARGUMENT);
+        }
         self.hostname.clear();
-        if let Some(slice) = raw.get(..len) {
+        if let Some(slice) = raw.get(..nul) {
             self.hostname.extend_from_slice(slice);
         }
         IpcResponse::ok()
@@ -846,5 +851,112 @@ mod tests {
                 ResultCode::CMIF_INVALID_IN_RAW_SIZE
             );
         }
+    }
+
+    #[test]
+    fn ssl_set_host_name_rejects_overlong_without_mutating_stored_hostname() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("ssl", || Box::new(SslService::new()))
+            .expect("register ssl");
+        let (_gh, ssl_sess) = open_direct_session(&mut kernel, &mut router, "ssl");
+        let mut mem = MockGuestMem::new();
+        let r0 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ssl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[0_u8; 16]),
+        );
+        let ctx_sess = resolve_move_session(&kernel, r0.move_handles[0]);
+        let r_conn = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ctx_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        let conn_sess = resolve_move_session(&kernel, r_conn.move_handles[0]);
+
+        // Exact SSL_MAX_HOSTNAME_BYTES (256) succeeds and is stored verbatim.
+        let (hn_in, hn_out) = (0x0010_0000_u64, 0x0010_1000_u64);
+        let exact = vec![b'a'; SSL_MAX_HOSTNAME_BYTES];
+        mem.write_raw(hn_in, &exact);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                conn_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[desc(hn_in, SSL_MAX_HOSTNAME_BYTES as u64)],
+                    &[],
+                    &[],
+                    1,
+                    &[],
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Overlong (SSL_MAX_HOSTNAME_BYTES + 1) fails closed with SSL_RESULT_INVALID_ARGUMENT
+        // and leaves stored hostname untouched.
+        let overlong = vec![b'z'; SSL_MAX_HOSTNAME_BYTES + 1];
+        mem.write_raw(hn_in, &overlong);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                conn_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[desc(hn_in, (SSL_MAX_HOSTNAME_BYTES + 1) as u64)],
+                    &[],
+                    &[],
+                    1,
+                    &[],
+                ),
+            )
+            .result,
+            SSL_RESULT_INVALID_ARGUMENT
+        );
+        assert_eq!(SSL_RESULT_INVALID_ARGUMENT.raw(), 0x0001_907B);
+
+        let r_get = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            conn_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[desc(hn_out, SSL_MAX_HOSTNAME_BYTES as u64)],
+                &[],
+                5,
+                &[],
+            ),
+        );
+        assert_eq!(r_get.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(r_get.raw_out[..4].try_into().expect("u32")),
+            u32::try_from(SSL_MAX_HOSTNAME_BYTES).expect("u32")
+        );
+        assert_eq!(mem.read_raw(hn_out, SSL_MAX_HOSTNAME_BYTES), exact);
     }
 }

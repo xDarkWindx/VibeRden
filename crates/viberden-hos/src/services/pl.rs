@@ -31,6 +31,9 @@ const PL_SHARED_MEMORY_PAGE_MASK: u64 = 0xFFF;
 /// Number of built-in Horizon OS shared font types (`0..6`).
 pub const PL_SHARED_FONT_COUNT: usize = 6;
 
+/// `nn::pl::LoadState::NotLoaded` (`0`).
+pub const PL_LOAD_STATE_NOT_LOADED: u32 = 0;
+
 /// `nn::pl::LoadState::Loaded` (`1`).
 pub const PL_LOAD_STATE_LOADED: u32 = 1;
 
@@ -174,6 +177,7 @@ pub struct PlState {
     regions: [FontRegion; PL_SHARED_FONT_COUNT],
     shared_memory_paddr: Option<GuestPAddr>,
     load_requests: [u64; PL_SHARED_FONT_COUNT],
+    unprovisioned_rejects: u64,
 }
 
 impl Default for PlState {
@@ -191,6 +195,7 @@ impl PlState {
             regions: default_shared_font_regions(),
             shared_memory_paddr: None,
             load_requests: [0; PL_SHARED_FONT_COUNT],
+            unprovisioned_rejects: 0,
         }
     }
 
@@ -236,6 +241,17 @@ impl PlState {
             .get(font_type.index())
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Returns the number of `pl:u` commands rejected fail-closed because no shared-font backing
+    /// physical memory address was provisioned (`shared_memory_paddr == None`).
+    #[must_use]
+    pub const fn unprovisioned_rejects(&self) -> u64 {
+        self.unprovisioned_rejects
+    }
+
+    const fn record_unprovisioned_reject(&mut self) {
+        self.unprovisioned_rejects = self.unprovisioned_rejects.saturating_add(1);
     }
 }
 
@@ -288,11 +304,19 @@ impl SharedFontManager {
         IpcResponse::ok()
     }
 
-    fn handle_get_load_state(req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_get_load_state(&self, req: &IpcRequest<'_>) -> IpcResponse {
         if let Err(rc) = Self::parse_font_type(req.raw_in) {
             return IpcResponse::err(rc);
         }
-        IpcResponse::ok_raw(PL_LOAD_STATE_LOADED.to_le_bytes().to_vec())
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let state = if guard.shared_memory_paddr().is_some() {
+            PL_LOAD_STATE_LOADED
+        } else {
+            PL_LOAD_STATE_NOT_LOADED
+        };
+        IpcResponse::ok_raw(state.to_le_bytes().to_vec())
     }
 
     fn handle_get_size(&self, req: &IpcRequest<'_>) -> IpcResponse {
@@ -300,9 +324,13 @@ impl SharedFontManager {
             Ok(ft) => ft,
             Err(rc) => return IpcResponse::err(rc),
         };
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
+        if guard.shared_memory_paddr().is_none() {
+            guard.record_unprovisioned_reject();
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
         IpcResponse::ok_raw(guard.region(font_type).size.to_le_bytes().to_vec())
     }
 
@@ -311,9 +339,13 @@ impl SharedFontManager {
             Ok(ft) => ft,
             Err(rc) => return IpcResponse::err(rc),
         };
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
+        if guard.shared_memory_paddr().is_none() {
+            guard.record_unprovisioned_reject();
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
         IpcResponse::ok_raw(guard.region(font_type).offset.to_le_bytes().to_vec())
     }
 
@@ -322,10 +354,11 @@ impl SharedFontManager {
             existing
         } else {
             let paddr = {
-                let Ok(guard) = self.state.lock() else {
+                let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 let Some(paddr) = guard.shared_memory_paddr() else {
+                    guard.record_unprovisioned_reject();
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 paddr
@@ -366,9 +399,13 @@ impl SharedFontManager {
         ) else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         };
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
+        if guard.shared_memory_paddr().is_none() {
+            guard.record_unprovisioned_reject();
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
         let max_count = PL_SHARED_FONT_COUNT
             .min(types_cap / 4)
             .min(offsets_cap / 4)
@@ -414,7 +451,7 @@ impl ServiceHandler for SharedFontManager {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             0 => self.handle_request_load(req),
-            1 => Self::handle_get_load_state(req),
+            1 => self.handle_get_load_state(req),
             2 => self.handle_get_size(req),
             3 => self.handle_get_shared_memory_offset(req),
             4 => self.handle_get_shared_memory_handle(ctx),
@@ -637,9 +674,18 @@ mod tests {
     fn pl_shared_font_manager_rejects_invalid_font_type_and_truncated_buffers() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(PlState::new()));
+        state
+            .lock()
+            .expect("lock")
+            .set_shared_memory_paddr(GuestPAddr::new(0x0200_0000))
+            .expect("valid aligned paddr");
+        let st_clone = Arc::clone(&state);
         router
             .registry_mut()
-            .register("pl:u", || Box::new(SharedFontManager::new()))
+            .register("pl:u", move || {
+                Box::new(SharedFontManager::with_state(Arc::clone(&st_clone)))
+            })
             .expect("register pl:u");
         let (_gh, pl_sess) = open_direct_session(&mut kernel, &mut router, "pl:u");
         let mut mem = MockGuestMem::new();
@@ -665,7 +711,7 @@ mod tests {
         }
 
         // cmd 5 with truncated raw_in (< 8 bytes) rejected.
-        let mgr_direct = SharedFontManager::new();
+        let mgr_direct = SharedFontManager::with_state(Arc::clone(&state));
         let short_req = IpcRequest {
             is_tipc: false,
             cmd_id: 5,
@@ -787,15 +833,54 @@ mod tests {
     fn pl_shared_memory_paddr_validation_and_unconfigured_fail_closed() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(PlState::new()));
+        let st_clone = Arc::clone(&state);
         router
             .registry_mut()
-            .register("pl:u", || Box::new(SharedFontManager::new()))
+            .register("pl:u", move || {
+                Box::new(SharedFontManager::with_state(Arc::clone(&st_clone)))
+            })
             .expect("register pl:u");
         let (_gh, pl_sess) = open_direct_session(&mut kernel, &mut router, "pl:u");
         let mut mem = MockGuestMem::new();
 
-        // cmd 4 fails closed with KERNEL_INVALID_STATE when no backing paddr is configured.
-        let no_paddr_r4 = send_cmif(
+        // cmd 1 returns NotLoaded (0) when no backing paddr is provisioned (does not increment rejects).
+        let r1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &0_u32.to_le_bytes()),
+        );
+        assert_eq!(r1.result, ResultCode::SUCCESS);
+        assert_eq!(read_u32(&r1.raw_out, 0), PL_LOAD_STATE_NOT_LOADED);
+        assert_eq!(state.lock().expect("lock").unprovisioned_rejects(), 0);
+
+        // cmds 2, 3, 4, 5, 6 fail closed with KERNEL_INVALID_STATE and increment unprovisioned_rejects.
+        let r2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &0_u32.to_le_bytes()),
+        );
+        assert_eq!(r2.result, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(state.lock().expect("lock").unprovisioned_rejects(), 1);
+
+        let r3 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            pl_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &0_u32.to_le_bytes()),
+        );
+        assert_eq!(r3.result, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(state.lock().expect("lock").unprovisioned_rejects(), 2);
+
+        let r4 = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -803,7 +888,37 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
         );
-        assert_eq!(no_paddr_r4.result, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(r4.result, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(state.lock().expect("lock").unprovisioned_rejects(), 3);
+
+        for (cmd, expected_rejects) in [(5_u32, 4_u64), (6, 5)] {
+            let r5 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                pl_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[
+                        b_desc(0x0010_0000, 24),
+                        b_desc(0x0010_1000, 24),
+                        b_desc(0x0010_2000, 24),
+                    ],
+                    &[],
+                    cmd,
+                    &[0_u8; 8],
+                ),
+            );
+            assert_eq!(r5.result, ResultCode::KERNEL_INVALID_STATE);
+            assert_eq!(
+                state.lock().expect("lock").unprovisioned_rejects(),
+                expected_rejects
+            );
+        }
 
         // set_shared_memory_paddr rejects unaligned and overflowing addresses fail-closed.
         let mut pl_st = PlState::default();

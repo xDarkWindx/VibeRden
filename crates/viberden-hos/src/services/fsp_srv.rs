@@ -49,15 +49,31 @@ pub trait SaveDataBackend: Send + Sync {
     fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode>;
 }
 
-/// Formats the deterministic, traversal-free relative directory pair `(title_id_16hex, user_id_32hex)`
-/// from a Horizon `SaveDataAttribute` (`0x40` bytes: `program_id` at `0x00..0x08`, `user_id` at
-/// `0x08..0x18`).
+/// Horizon OS `SaveDataSpaceId::Temporary` (`3`, non-persistent across sessions).
+pub const SAVE_DATA_SPACE_TEMPORARY: u8 = 3;
+/// Horizon OS `SaveDataType::Temporary` (`4`, non-persistent across sessions).
+pub const SAVE_DATA_TYPE_TEMPORARY: u8 = 4;
+
+/// Returns `true` when `key` identifies a Horizon OS temporary save-data namespace
+/// (`SaveDataSpaceId::Temporary == 3` or `SaveDataType::Temporary == 4`), which must never
+/// persist to host disk across sessions.
+#[must_use]
+pub const fn is_temporary_save_data(key: SaveDataKey) -> bool {
+    key.0 == SAVE_DATA_SPACE_TEMPORARY || key.1[0x20] == SAVE_DATA_TYPE_TEMPORARY
+}
+
+/// Formats a deterministic, traversal-free 2-component relative directory pair
+/// `(title_id_16hex, namespace_leaf)` from `(space_id, SaveDataAttribute)` (`0x40` bytes:
+/// `program_id` at `0x00..0x08`, `user_id` at `0x08..0x18`, `system_save_data_id` at
+/// `0x18..0x20`, `save_data_type` at `0x20`, `rank` at `0x21`, `index` at `0x22..0x24`).
 ///
+/// Encoding all `SaveDataKey` fields guarantees that `Account`, `Device`, `BCAT`, `Cache`
+/// (distinct indices), and `System` saves with `user_id == 0` never collide on host disk.
 /// When `attribute.program_id == 0`, substitutes `fallback_program_id` (the running process's
 /// program ID).
 #[must_use]
 pub fn format_save_data_subpath(key: SaveDataKey, fallback_program_id: u64) -> (String, String) {
-    let (_, attr) = key;
+    let (space_id, attr) = key;
     let raw_pid = u64::from_le_bytes([
         attr[0], attr[1], attr[2], attr[3], attr[4], attr[5], attr[6], attr[7],
     ]);
@@ -66,13 +82,23 @@ pub fn format_save_data_subpath(key: SaveDataKey, fallback_program_id: u64) -> (
     } else {
         raw_pid
     };
+    let sys_id = u64::from_le_bytes([
+        attr[0x18], attr[0x19], attr[0x1A], attr[0x1B], attr[0x1C], attr[0x1D], attr[0x1E],
+        attr[0x1F],
+    ]);
+    let save_type = attr[0x20];
+    let rank = attr[0x21];
+    let index = u16::from_le_bytes([attr[0x22], attr[0x23]]);
     let title_hex = format!("{effective_pid:016x}");
     let mut user_hex = String::with_capacity(32);
     for &b in &attr[8..24] {
         use std::fmt::Write as _;
         let _ = write!(&mut user_hex, "{b:02x}");
     }
-    (title_hex, user_hex)
+    let leaf = format!(
+        "s{space_id:02x}_t{save_type:02x}_r{rank:02x}_i{index:04x}_sys{sys_id:016x}_u{user_hex}"
+    );
+    (title_hex, leaf)
 }
 
 /// Wire byte size of a single Horizon OS `FsDirectoryEntry` (`0x310` bytes).
@@ -422,9 +448,13 @@ impl FileSystemProxy {
         if map.len() >= MAX_EPHEMERAL_SAVE_DATA_NAMESPACES {
             return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         }
-        let fs_box: Box<dyn VirtualSdFs> = match &self.save_data_backend {
-            Some(backend) => backend.open_save_data(key)?,
-            None => Box::new(MemorySdFs::new()),
+        let fs_box: Box<dyn VirtualSdFs> = if is_temporary_save_data(key) {
+            Box::new(MemorySdFs::new())
+        } else {
+            match &self.save_data_backend {
+                Some(backend) => backend.open_save_data(key)?,
+                None => Box::new(MemorySdFs::new()),
+            }
         };
         let fs = Arc::new(Mutex::new(fs_box));
         map.insert(key, Arc::clone(&fs));
@@ -2960,14 +2990,58 @@ mod tests {
         for (i, slot) in attr[8..24].iter_mut().enumerate() {
             *slot = u8::try_from(i.saturating_add(1)).unwrap();
         }
-        let (title_hex, user_hex) = format_save_data_subpath((1, attr), 0x0100_9999_0000_0000);
+        attr[0x18..0x20].copy_from_slice(&0x8000_0000_0000_0010_u64.to_le_bytes());
+        attr[0x20] = 5; // Cache
+        attr[0x21] = 1; // Secondary
+        attr[0x22..0x24].copy_from_slice(&0x0002_u16.to_le_bytes());
+        let (title_hex, leaf_hex) = format_save_data_subpath((1, attr), 0x0100_9999_0000_0000);
         assert_eq!(title_hex, "0100abcdef123456");
-        assert_eq!(user_hex, "0102030405060708090a0b0c0d0e0f10");
+        assert_eq!(
+            leaf_hex,
+            "s01_t05_r01_i0002_sys8000000000000010_u0102030405060708090a0b0c0d0e0f10"
+        );
 
         let mut attr_zero = attr;
         attr_zero[0..8].fill(0);
         let (fallback_hex, _) = format_save_data_subpath((1, attr_zero), 0x0100_9999_0000_0000);
         assert_eq!(fallback_hex, "0100999900000000");
+
+        // Every distinct SaveDataKey field (space_id, type, rank, index, sys_id, user_id) produces a distinct leaf.
+        let mut base = [0_u8; 0x40];
+        base[0..8].copy_from_slice(&0x0100_1111_0000_0000_u64.to_le_bytes());
+        let mut leaves = std::collections::BTreeSet::new();
+        for (space, ty, rank, idx, sys_id) in [
+            (1u8, 3u8, 0u8, 0u16, 0u64),    // Device
+            (1, 2, 0, 0, 0),                // BCAT
+            (1, 5, 0, 0, 0),                // Cache index 0
+            (1, 5, 0, 1, 0),                // Cache index 1
+            (1, 5, 1, 0, 0),                // Cache secondary rank
+            (0, 0, 0, 0, 0x8000_0000_0001), // System
+            (0, 0, 0, 0, 0x8000_0000_0002), // System distinct id
+            (4, 3, 0, 0, 0),                // SdUser space
+        ] {
+            let mut a = base;
+            a[0x18..0x20].copy_from_slice(&sys_id.to_le_bytes());
+            a[0x20] = ty;
+            a[0x21] = rank;
+            a[0x22..0x24].copy_from_slice(&idx.to_le_bytes());
+            let (_, leaf) = format_save_data_subpath((space, a), 0);
+            assert!(
+                leaves.insert(leaf),
+                "duplicate save leaf for ({space},{ty},{rank},{idx},{sys_id})"
+            );
+        }
+        assert_eq!(leaves.len(), 8);
+
+        // Temporary save detection covers both SaveDataSpaceId::Temporary (3) and SaveDataType::Temporary (4),
+        // while Device (type 3 in User space 1) is persistent.
+        let mut dev_attr = base;
+        dev_attr[0x20] = 3; // Device
+        assert!(!is_temporary_save_data((1, dev_attr)));
+        let mut tmp_attr = base;
+        tmp_attr[0x20] = SAVE_DATA_TYPE_TEMPORARY;
+        assert!(is_temporary_save_data((1, tmp_attr)));
+        assert!(is_temporary_save_data((SAVE_DATA_SPACE_TEMPORARY, base)));
     }
 
     #[test]
@@ -3166,6 +3240,36 @@ mod tests {
             &open_req,
         );
         assert_eq!(open_resp2.result, ResultCode::SUCCESS);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        // Temporary saves (SaveDataType::Temporary = 4 and SaveDataSpaceId::Temporary = 3) must
+        // stay ephemeral in MemorySdFs and NEVER invoke SaveDataBackend::open_save_data.
+        let mut raw_tmp_type = raw_open.clone();
+        raw_tmp_type[8 + 0x20] = SAVE_DATA_TYPE_TEMPORARY;
+        let tmp_type_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_tmp_type);
+        let tmp_type_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &tmp_type_req,
+        );
+        assert_eq!(tmp_type_resp.result, ResultCode::SUCCESS);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        let mut raw_tmp_space = raw_open.clone();
+        raw_tmp_space[0] = SAVE_DATA_SPACE_TEMPORARY;
+        let tmp_space_req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, &raw_tmp_space);
+        let tmp_space_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &tmp_space_req,
+        );
+        assert_eq!(tmp_space_resp.result, ResultCode::SUCCESS);
         assert_eq!(opens.load(Ordering::Relaxed), 1);
 
         // Backend error propagates fail-closed.

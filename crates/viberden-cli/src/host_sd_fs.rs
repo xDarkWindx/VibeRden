@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use viberden_hos::result::ResultCode;
-use viberden_hos::services::fsp_srv::{SaveDataBackend, SaveDataKey, format_save_data_subpath};
+use viberden_hos::services::fsp_srv::{
+    SaveDataBackend, SaveDataKey, format_save_data_subpath, is_temporary_save_data,
+};
 use viberden_hos::services::sd_fs::{
-    DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
+    DEFAULT_MAX_OPEN_FILES, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
     SdFileTimeStampRaw, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 use viberden_hos::services::time::DEFAULT_BASE_POSIX_SECS;
@@ -746,10 +748,13 @@ impl HostSaveDataBackend {
 
 impl SaveDataBackend for HostSaveDataBackend {
     fn open_save_data(&self, key: SaveDataKey) -> Result<Box<dyn VirtualSdFs>, ResultCode> {
-        let (title_hex, user_hex) = format_save_data_subpath(key, self.fallback_program_id);
+        if is_temporary_save_data(key) {
+            return Ok(Box::new(MemorySdFs::new()));
+        }
+        let (title_hex, leaf_hex) = format_save_data_subpath(key, self.fallback_program_id);
         let title_dir = self.ensure_contained_subdir(&self.canonical_save_root, &title_hex)?;
-        let user_dir = self.ensure_contained_subdir(&title_dir, &user_hex)?;
-        let host_fs = HostSdFs::new(&user_dir).map_err(|err| map_io_error(&err))?;
+        let leaf_dir = self.ensure_contained_subdir(&title_dir, &leaf_hex)?;
+        let host_fs = HostSdFs::new(&leaf_dir).map_err(|err| map_io_error(&err))?;
         Ok(Box::new(host_fs))
     }
 }
@@ -1351,10 +1356,12 @@ mod tests {
             fs1.close_file(fid);
         }
 
-        // Verify exact host directory layout `<save_root>/<title_id_16hex>/<user_id_32hex>/slot0.bin`.
+        // Verify exact host directory layout `<save_root>/<title_id_16hex>/<namespace_leaf>/slot0.bin`.
+        let expected_leaf =
+            "s01_t00_r00_i0000_sys0000000000000000_uabababababababababababababababab";
         let expected_host_file = save_root
             .join("0100000000005a7e")
-            .join("abababababababababababababababab")
+            .join(expected_leaf)
             .join("slot0.bin");
         assert_eq!(fs::read(&expected_host_file).unwrap(), b"SAVE23C!");
 
@@ -1373,12 +1380,8 @@ mod tests {
 
         // Direct HostSdFs::commit increments commit_count and handles both open read-only and
         // open writable handles cleanly without Windows `ERROR_ACCESS_DENIED` on read-only handles.
-        let mut direct_fs = HostSdFs::new(
-            save_root
-                .join("0100000000005a7e")
-                .join("abababababababababababababababab"),
-        )
-        .unwrap();
+        let mut direct_fs =
+            HostSdFs::new(save_root.join("0100000000005a7e").join(expected_leaf)).unwrap();
         assert_eq!(direct_fs.commit_count(), 0);
         let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
         let readonly_fid = direct_fs.open_file(&save_path, ro).unwrap();
@@ -1446,5 +1449,98 @@ mod tests {
             backend_guard.ensure_contained_subdir(&tmp.0.join("missing_parent"), "child"),
             Err(ResultCode::FS_PATH_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn host_save_data_backend_isolates_all_save_types_and_keeps_temporary_ephemeral() {
+        use super::HostSaveDataBackend;
+        use viberden_hos::services::fsp_srv::{
+            SAVE_DATA_SPACE_TEMPORARY, SAVE_DATA_TYPE_TEMPORARY, SaveDataBackend,
+        };
+
+        let tmp = SdTempDir::new("save_isolation");
+        let save_root = tmp.0.join("saves");
+        let pid: u64 = 0x0100_0000_0000_BEEF;
+        let rw = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+        let data_path = sd_path("/data.bin");
+
+        let make_attr = |ty: u8, idx: u16, sys_id: u64| -> [u8; 0x40] {
+            let mut a = [0_u8; 0x40];
+            a[0..8].copy_from_slice(&pid.to_le_bytes());
+            a[0x18..0x20].copy_from_slice(&sys_id.to_le_bytes());
+            a[0x20] = ty;
+            a[0x22..0x24].copy_from_slice(&idx.to_le_bytes());
+            a
+        };
+
+        // 1. Device, BCAT, Cache(0), Cache(1), and System (all with user_id == 0) are strictly isolated.
+        let persistent_cases: [(&str, super::SaveDataKey, &[u8; 8]); 5] = [
+            ("device", (1, make_attr(3, 0, 0)), b"DEV_DATA"),
+            ("bcat", (1, make_attr(2, 0, 0)), b"BCATDATA"),
+            ("cache0", (1, make_attr(5, 0, 0)), b"CACHE_00"),
+            ("cache1", (1, make_attr(5, 1, 0)), b"CACHE_01"),
+            (
+                "system",
+                (0, make_attr(0, 0, 0x8000_0000_0000_0001)),
+                b"SYS_DATA",
+            ),
+        ];
+        let backend = HostSaveDataBackend::new(&save_root, pid).unwrap();
+        for (_, key, payload) in persistent_cases {
+            let mut fs_i = backend.open_save_data(key).unwrap();
+            fs_i.create_file(&data_path, 8).unwrap();
+            let fid = fs_i.open_file(&data_path, rw).unwrap();
+            fs_i.write_file(fid, 0, payload, false).unwrap();
+            fs_i.commit().unwrap();
+            fs_i.close_file(fid);
+        }
+        // Deleting `/data.bin` in Cache(0) must NOT affect Device, BCAT, Cache(1), or System.
+        let mut cache0_fs = backend.open_save_data(persistent_cases[2].1).unwrap();
+        cache0_fs.delete_file(&data_path).unwrap();
+        for (label, key, payload) in [
+            persistent_cases[0],
+            persistent_cases[1],
+            persistent_cases[3],
+            persistent_cases[4],
+        ] {
+            let mut fs_i = backend.open_save_data(key).unwrap();
+            let fid = fs_i.open_file(&data_path, rw).unwrap();
+            let mut buf = [0_u8; 8];
+            assert_eq!(fs_i.read_file(fid, 0, &mut buf).unwrap(), 8);
+            assert_eq!(&buf, payload, "{label} must remain intact");
+            fs_i.close_file(fid);
+        }
+
+        // 2. Temporary saves (both SaveDataType::Temporary = 4 and SaveDataSpaceId::Temporary = 3)
+        //    must stay ephemeral in MemorySdFs and NEVER persist to host disk across sessions.
+        let tmp_root = tmp.0.join("tmp_saves");
+        let tmp_keys = [
+            (1u8, make_attr(SAVE_DATA_TYPE_TEMPORARY, 0, 0)),
+            (SAVE_DATA_SPACE_TEMPORARY, make_attr(0, 0, 0)),
+        ];
+        {
+            let tmp_backend = HostSaveDataBackend::new(&tmp_root, pid).unwrap();
+            for key in tmp_keys {
+                let mut fs_t = tmp_backend.open_save_data(key).unwrap();
+                fs_t.create_file(&data_path, 4).unwrap();
+                let fid = fs_t.open_file(&data_path, rw).unwrap();
+                fs_t.write_file(fid, 0, b"TMP!", false).unwrap();
+                fs_t.commit().unwrap();
+                fs_t.close_file(fid);
+            }
+        }
+        // Host `tmp_root` must still have ZERO subdirectories created for temporary saves.
+        assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 0);
+        // Fresh session sees empty Temporary namespaces (no `/data.bin`).
+        {
+            let tmp_backend2 = HostSaveDataBackend::new(&tmp_root, pid).unwrap();
+            for key in tmp_keys {
+                let mut fs_t = tmp_backend2.open_save_data(key).unwrap();
+                assert_eq!(
+                    fs_t.open_file(&data_path, rw),
+                    Err(ResultCode::FS_PATH_NOT_FOUND)
+                );
+            }
+        }
     }
 }

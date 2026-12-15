@@ -98,6 +98,7 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) work_group_invocations: u32,
     pub(crate) shared_memory_size: u32,
     pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) min_subgroup_size: u32,
     pub(crate) subgroup_size: u32,
     pub(crate) subgroup_supported_operations: vk::SubgroupFeatureFlags,
     pub(crate) subgroup_supported_stages: vk::ShaderStageFlags,
@@ -112,6 +113,7 @@ impl Default for ComputeDeviceLimits {
             work_group_invocations: 128,
             shared_memory_size: 16_384,
             sampler_mirror_clamp_to_edge: false,
+            min_subgroup_size: 32,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
                 | vk::SubgroupFeatureFlags::VOTE
@@ -127,6 +129,7 @@ impl ComputeDeviceLimits {
     fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
+        min_subgroup_size: u32,
         subgroup_size: u32,
         subgroup_supported_operations: vk::SubgroupFeatureFlags,
         subgroup_supported_stages: vk::ShaderStageFlags,
@@ -137,6 +140,7 @@ impl ComputeDeviceLimits {
             work_group_invocations: limits.max_compute_work_group_invocations,
             shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_mirror_clamp_to_edge,
+            min_subgroup_size,
             subgroup_size,
             subgroup_supported_operations,
             subgroup_supported_stages,
@@ -1822,6 +1826,7 @@ impl VkKeplerComputeSink {
                                 ComputeDeviceLimits::from_vk_limits(
                                     &props.limits,
                                     lim.sampler_mirror_clamp_to_edge,
+                                    lim.min_subgroup_size,
                                     lim.subgroup_size,
                                     lim.subgroup_supported_operations,
                                     lim.subgroup_supported_stages,
@@ -1946,6 +1951,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         if let Err(e) = validate_spirv_subgroup_caps(
             &tr.spirv,
             ShaderStage::Compute,
+            self.compute_limits.min_subgroup_size,
             self.compute_limits.subgroup_size,
             self.compute_limits.subgroup_supported_operations,
             self.compute_limits.subgroup_supported_stages,
@@ -2784,6 +2790,7 @@ mod tests {
         let lim = ComputeDeviceLimits::from_vk_limits(
             &vk_lim,
             true,
+            32,
             64,
             vk::SubgroupFeatureFlags::BASIC,
             vk::ShaderStageFlags::COMPUTE,

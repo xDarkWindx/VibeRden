@@ -342,7 +342,10 @@ pub struct Maxwell3dDeviceLimits {
     pub framebuffer_stencil_sample_counts: u32,
     /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`, `bit 4 = textureCompressionBC`, `bit 5 = samplerAnisotropy`, `bit 6 = imageCubeArray`, `bit 7 = shaderImageGatherExtended`).
     pub extra_features: u8,
-    /// Physical-device `VkPhysicalDeviceSubgroupProperties::subgroupSize` (`32` on NVIDIA, `64` on AMD RDNA Wave64).
+    /// Physical-device `VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize`
+    /// (falling back to `VkPhysicalDeviceSubgroupProperties::subgroupSize` when zero).
+    pub min_subgroup_size: u32,
+    /// Physical-device effective max subgroup size (`max(subgroupSize, maxSubgroupSize)`).
     pub subgroup_size: u32,
     /// Physical-device `VkPhysicalDeviceSubgroupProperties::supportedOperations`.
     pub subgroup_supported_operations: vk::SubgroupFeatureFlags,
@@ -487,6 +490,7 @@ impl Maxwell3dDeviceLimits {
             framebuffer_depth_sample_counts: limits.framebuffer_depth_sample_counts.as_raw(),
             framebuffer_stencil_sample_counts: limits.framebuffer_stencil_sample_counts.as_raw(),
             extra_features,
+            min_subgroup_size: 32,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
             subgroup_supported_stages: vk::ShaderStageFlags::empty(),
@@ -542,6 +546,17 @@ impl Maxwell3dDeviceLimits {
         max_subgroup_size: u32,
     ) -> u32 {
         subgroup_size.max(max_subgroup_size)
+    }
+
+    /// Computes the guaranteed minimum subgroup size from Vulkan 1.1 `subgroup_size` and
+    /// Vulkan 1.3 `min_subgroup_size` (falling back to `subgroup_size` when `min_subgroup_size == 0`).
+    #[must_use]
+    pub(crate) fn effective_min_subgroup_size(subgroup_size: u32, min_subgroup_size: u32) -> u32 {
+        if min_subgroup_size != 0 {
+            min_subgroup_size.min(subgroup_size)
+        } else {
+            subgroup_size
+        }
     }
 
     pub(crate) fn from_context(context: &VkHeadlessContext) -> Res<Self> {
@@ -609,6 +624,10 @@ impl Maxwell3dDeviceLimits {
         out.shader_clip_distance = context.shader_clip_distance_enabled();
         out.geometry_shader = context.geometry_shader_enabled();
         out.multi_viewport = context.multi_viewport_enabled();
+        out.min_subgroup_size = Self::effective_min_subgroup_size(
+            subgroup_props.subgroup_size,
+            subgroup_size_ctrl.min_subgroup_size,
+        );
         out.subgroup_size = Self::effective_device_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.max_subgroup_size,
@@ -3572,6 +3591,7 @@ fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemo
 pub(crate) fn validate_spirv_subgroup_caps(
     spirv: &[u32],
     stage: ShaderStage,
+    min_subgroup_size: u32,
     subgroup_size: u32,
     supported_ops: vk::SubgroupFeatureFlags,
     supported_stages: vk::ShaderStageFlags,
@@ -3620,9 +3640,13 @@ pub(crate) fn validate_spirv_subgroup_caps(
     if required_ops.is_empty() {
         return Ok(());
     }
-    if subgroup_size < 32 || !subgroup_size.is_power_of_two() {
+    if min_subgroup_size < 32
+        || !min_subgroup_size.is_power_of_two()
+        || subgroup_size < min_subgroup_size
+        || !subgroup_size.is_power_of_two()
+    {
         return Err(E::MissingBaselineFeature(
-            "VkPhysicalDeviceSubgroupProperties::subgroupSize must be a power of two >= 32",
+            "VkPhysicalDeviceSubgroupSizeControlProperties::minSubgroupSize and subgroupSize must be powers of two >= 32",
         ));
     }
     let stage_flag = match stage {
@@ -3652,6 +3676,7 @@ fn validate_graphics_subgroup_caps(
     validate_spirv_subgroup_caps(
         vs_spirv,
         ShaderStage::Vertex,
+        limits.min_subgroup_size,
         limits.subgroup_size,
         limits.subgroup_supported_operations,
         limits.subgroup_supported_stages,
@@ -3659,6 +3684,7 @@ fn validate_graphics_subgroup_caps(
     validate_spirv_subgroup_caps(
         fs_spirv,
         ShaderStage::Fragment,
+        limits.min_subgroup_size,
         limits.subgroup_size,
         limits.subgroup_supported_operations,
         limits.subgroup_supported_stages,
@@ -7260,6 +7286,7 @@ mod tests {
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
+            min_subgroup_size: 32,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
                 | vk::SubgroupFeatureFlags::VOTE
@@ -14923,6 +14950,7 @@ mod tests {
                 &no_sg,
                 ShaderStage::Compute,
                 16,
+                16,
                 vk::SubgroupFeatureFlags::empty(),
                 vk::ShaderStageFlags::empty(),
             )
@@ -14932,16 +14960,37 @@ mod tests {
         // 3. Invalid subgroup_size (< 32 or non-power-of-two) fails closed.
         let sg_basic = make_cap_spv(&[61]);
         assert!(
-            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 16, all_ops, all_stages)
-                .is_err()
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                16,
+                16,
+                all_ops,
+                all_stages
+            )
+            .is_err()
         );
         assert!(
-            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 48, all_ops, all_stages)
-                .is_err()
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                32,
+                48,
+                all_ops,
+                all_stages
+            )
+            .is_err()
         );
         assert!(
-            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Compute, 64, all_ops, all_stages)
-                .is_ok()
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                32,
+                64,
+                all_ops,
+                all_stages
+            )
+            .is_ok()
         );
 
         // 4. Missing stage flag fails closed for Vertex, Fragment, Compute, and unsupported stage.
@@ -14951,14 +15000,21 @@ mod tests {
             (ShaderStage::Compute, vk::ShaderStageFlags::COMPUTE),
         ] {
             assert!(
-                validate_spirv_subgroup_caps(&sg_basic, stage, 32, all_ops, all_stages & !flag)
+                validate_spirv_subgroup_caps(&sg_basic, stage, 32, 32, all_ops, all_stages & !flag)
                     .is_err()
             );
-            assert!(validate_spirv_subgroup_caps(&sg_basic, stage, 32, all_ops, flag).is_ok());
+            assert!(validate_spirv_subgroup_caps(&sg_basic, stage, 32, 32, all_ops, flag).is_ok());
         }
         assert!(
-            validate_spirv_subgroup_caps(&sg_basic, ShaderStage::Geometry, 32, all_ops, all_stages)
-                .is_err()
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Geometry,
+                32,
+                32,
+                all_ops,
+                all_stages
+            )
+            .is_err()
         );
 
         // 5. Missing any required subgroup operation flag fails closed individually.
@@ -14977,6 +15033,7 @@ mod tests {
                 validate_spirv_subgroup_caps(
                     &spv,
                     ShaderStage::Compute,
+                    32,
                     64,
                     all_ops & !flag,
                     all_stages,
@@ -14985,11 +15042,89 @@ mod tests {
                 "cap {cap} must fail without {flag:?}"
             );
             assert!(
-                validate_spirv_subgroup_caps(&spv, ShaderStage::Compute, 64, flag, all_stages)
+                validate_spirv_subgroup_caps(&spv, ShaderStage::Compute, 32, 64, flag, all_stages)
                     .is_ok(),
                 "cap {cap} must pass with {flag:?}"
             );
         }
+    }
+
+    #[test]
+    fn w26a1_min_subgroup_size_validation_enforces_ge_32() {
+        use super::validate_spirv_subgroup_caps;
+
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_min_subgroup_size(32, 16),
+            16
+        );
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_min_subgroup_size(32, 0),
+            32
+        );
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_min_subgroup_size(64, 32),
+            32
+        );
+
+        let all_ops = vk::SubgroupFeatureFlags::BASIC;
+        let all_stages = vk::ShaderStageFlags::COMPUTE;
+        let sg_basic = vec![
+            0x0723_0203,
+            0x0001_0300,
+            0,
+            1,
+            0,
+            (2 << 16) | 0x0011,
+            1,
+            (2 << 16) | 0x0011,
+            61,
+        ];
+        // min=16, max=32 must fail closed even though max >= 32 (#300 [D], #301 [D1]).
+        assert!(
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                16,
+                32,
+                all_ops,
+                all_stages
+            )
+            .is_err()
+        );
+        // Non-power-of-two min or min > max fails closed.
+        assert!(
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                48,
+                64,
+                all_ops,
+                all_stages
+            )
+            .is_err()
+        );
+        assert!(
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                64,
+                32,
+                all_ops,
+                all_stages
+            )
+            .is_err()
+        );
+        assert!(
+            validate_spirv_subgroup_caps(
+                &sg_basic,
+                ShaderStage::Compute,
+                32,
+                64,
+                all_ops,
+                all_stages
+            )
+            .is_ok()
+        );
     }
 
     #[test]

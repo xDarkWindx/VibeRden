@@ -297,6 +297,24 @@ fn create_instance_and_surface(
     Ok(guard)
 }
 
+/// Retries Vulkan enumeration calls up to 4 times on `VK_INCOMPLETE` (`code: 5`), per Vulkan
+/// spec when layer/extension counts race concurrently.
+fn retry_vk_incomplete<T>(
+    op: &'static str,
+    mut f: impl FnMut() -> ash::prelude::VkResult<T>,
+) -> Res<T> {
+    const MAX_ATTEMPTS: usize = 4;
+    let mut last_err = vk::Result::INCOMPLETE;
+    for _ in 0..MAX_ATTEMPTS {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(vk::Result::INCOMPLETE) => last_err = vk::Result::INCOMPLETE,
+            Err(e) => return Err(vk_err(op, e)),
+        }
+    }
+    Err(vk_err(op, last_err))
+}
+
 fn query_physical_device(
     h: &VkContextHandles,
     pdev: vk::PhysicalDevice,
@@ -330,9 +348,10 @@ fn query_physical_device(
     let Some(qfi) = found_qfi else {
         return Ok(None);
     };
-    // SAFETY: `h.instance` and `pdev` are valid handles.
-    let raw_exts = unsafe { h.instance.enumerate_device_extension_properties(pdev) }
-        .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
+    let raw_exts = retry_vk_incomplete("vkEnumerateDeviceExtensionProperties", || {
+        // SAFETY: `h.instance` and `pdev` are valid handles.
+        unsafe { h.instance.enumerate_device_extension_properties(pdev) }
+    })?;
     let exts: Vec<String> = raw_exts
         .iter()
         .map(|e| cstr_str(e.extension_name_as_c_str()))
@@ -583,9 +602,10 @@ fn probe_optional_ssbo_atomic_features(
     multi_viewport_10: vk::Bool32,
     allow_features: LogicalDeviceFeatureFlags,
 ) -> Res<ProbedOptionalFeatures> {
-    // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
-    let raw_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }
-        .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
+    let raw_exts = retry_vk_incomplete("vkEnumerateDeviceExtensionProperties", || {
+        // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
+        unsafe { instance.enumerate_device_extension_properties(pdev) }
+    })?;
     let has_robust2_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_ROBUSTNESS2);
@@ -894,12 +914,14 @@ impl VkHeadlessContext {
             &extra_inst,
             &extra_dev,
         )?;
-        // SAFETY: `entry` is valid; returns owned layer property structs.
-        let raw_layers = unsafe { entry.enumerate_instance_layer_properties() }
-            .map_err(|e| vk_err("vkEnumerateInstanceLayerProperties", e))?;
-        // SAFETY: `entry` is valid; `None` enumerates all loader/implicit instance extensions.
-        let raw_exts = unsafe { entry.enumerate_instance_extension_properties(None) }
-            .map_err(|e| vk_err("vkEnumerateInstanceExtensionProperties", e))?;
+        let raw_layers = retry_vk_incomplete("vkEnumerateInstanceLayerProperties", || {
+            // SAFETY: `entry` is valid; returns owned layer property structs.
+            unsafe { entry.enumerate_instance_layer_properties() }
+        })?;
+        let raw_exts = retry_vk_incomplete("vkEnumerateInstanceExtensionProperties", || {
+            // SAFETY: `entry` is valid; `None` enumerates all loader/implicit instance extensions.
+            unsafe { entry.enumerate_instance_extension_properties(None) }
+        })?;
         let layers: Vec<String> = raw_layers
             .iter()
             .map(|l| cstr_str(l.layer_name_as_c_str()))
@@ -909,11 +931,15 @@ impl VkHeadlessContext {
             .map(|e| cstr_str(e.extension_name_as_c_str()))
             .collect();
         let exts = merge_layer_extensions(&layers, base_exts, || {
-            // SAFETY: `entry` is valid and `VK_LAYER_KHRONOS_validation` was enumerated above.
-            let raw_val_exts = unsafe {
-                entry.enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation"))
-            }
-            .map_err(|e| vk_err("vkEnumerateInstanceExtensionProperties", e))?;
+            let raw_val_exts =
+                retry_vk_incomplete("vkEnumerateInstanceExtensionProperties", || {
+                    // SAFETY: `entry` is valid and `VK_LAYER_KHRONOS_validation` was enumerated above.
+                    unsafe {
+                        entry.enumerate_instance_extension_properties(Some(
+                            c"VK_LAYER_KHRONOS_validation",
+                        ))
+                    }
+                })?;
             Ok(raw_val_exts
                 .iter()
                 .map(|e| cstr_str(e.extension_name_as_c_str()))
@@ -2051,5 +2077,62 @@ mod tests {
         assert!(!ctx_off.geometry_shader_enabled());
         assert!(!ctx_off.multi_viewport_enabled());
         assert_eq!(ctx_off.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w26a1_retry_vk_incomplete_retries_bounded_and_fails_closed() {
+        use super::retry_vk_incomplete;
+
+        let mut calls = 0usize;
+        let ok_first = retry_vk_incomplete("test_op", || {
+            calls += 1;
+            Ok::<u32, vk::Result>(42)
+        })
+        .unwrap();
+        assert_eq!(ok_first, 42);
+        assert_eq!(calls, 1);
+
+        let mut calls = 0usize;
+        let ok_fourth = retry_vk_incomplete("test_op", || {
+            calls += 1;
+            if calls < 4 {
+                Err(vk::Result::INCOMPLETE)
+            } else {
+                Ok::<u32, vk::Result>(99)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok_fourth, 99);
+        assert_eq!(calls, 4);
+
+        let mut calls = 0usize;
+        let err_exhausted = retry_vk_incomplete("test_op", || {
+            calls += 1;
+            Err::<u32, vk::Result>(vk::Result::INCOMPLETE)
+        })
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert!(matches!(
+            err_exhausted,
+            VkBackendError::VulkanApi {
+                op: "test_op",
+                code: 5,
+            }
+        ));
+
+        let mut calls = 0usize;
+        let err_fatal = retry_vk_incomplete("test_op", || {
+            calls += 1;
+            Err::<u32, vk::Result>(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            err_fatal,
+            VkBackendError::VulkanApi {
+                op: "test_op",
+                code: -1,
+            }
+        ));
     }
 }

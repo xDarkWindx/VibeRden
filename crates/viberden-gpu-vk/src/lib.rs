@@ -39,10 +39,10 @@ pub use kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
 pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,
-    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
-    Maxwell3dVkSession, PipelineCompileRequest, color_output_type_for_rt, map_rt_format_to_vk,
-    pixel_format_to_maxwell_rt,
+    Maxwell3dStorageImageInput, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
+    Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
+    Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
+    color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
 };
 pub use maxwell_3d_pool::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH};
 pub use maxwell_3d_sink::{

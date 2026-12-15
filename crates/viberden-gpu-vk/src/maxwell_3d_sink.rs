@@ -39,13 +39,17 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
+use crate::kepler_compute_sink::{
+    StorageImageWriteback, compute_tic_guest_footprint, validate_compute_tic_view,
+    validate_storage_image_format_compat, write_storage_image_readback_to_bus,
+};
 use crate::maxwell_3d::{
     MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType,
-    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
-    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
-    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_astc_2d_tic_format,
-    is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
-    translate_config_for_rts, validate_texture_view_geometry,
+    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dStorageImageInput, Maxwell3dTopology,
+    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
+    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
+    is_astc_2d_tic_format, is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth,
+    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -107,6 +111,7 @@ pub struct DecodedTexture2d {
     pub swizzle: [vk::ComponentSwizzle; 4],
     pub mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pub normalized_coords: bool,
+    pub guest_range: Option<viberden_gpu_core::GpuVAddrRange>,
     pub pixels: Vec<u8>,
     pub sampler: Maxwell3dSamplerConfig,
 }
@@ -1611,6 +1616,11 @@ pub fn fetch_maxwell_textures_2d(
             ));
         }
         let sampler = build_sampler_from_tsc(&tsc)?;
+        let guest_range = u64::try_from(decoded.pixels.len().max(1))
+            .ok()
+            .and_then(|len| {
+                viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(len)).ok()
+            });
         out.push(DecodedTexture2d {
             stage,
             slot,
@@ -1627,6 +1637,7 @@ pub fn fetch_maxwell_textures_2d(
             swizzle: decoded.swizzle,
             mip_regions: decoded.mip_regions,
             normalized_coords: tic.normalized_coords,
+            guest_range,
             pixels: decoded.pixels,
             sampler,
         });
@@ -2216,6 +2227,16 @@ enum WorkerDrawKind {
     },
 }
 
+struct WorkerStorageImage {
+    stage: ShaderStage,
+    binding: u32,
+    vk_format: vk::Format,
+    width: u32,
+    height: u32,
+    writable: bool,
+    pixels: Vec<u8>,
+}
+
 struct WorkerDrawReq {
     target: ActiveSessionKey,
     initial_rt_pixels: Vec<Vec<u8>>,
@@ -2230,6 +2251,7 @@ struct WorkerDrawReq {
     vertex_buffers: Vec<(u32, Vec<u8>)>,
     cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
     ssbos: Vec<(ShaderStage, u32, Vec<u8>)>,
+    storage_images: Vec<WorkerStorageImage>,
     textures_2d: Vec<DecodedTexture2d>,
     viewport: Maxwell3dViewport,
     scissor: Maxwell3dScissor,
@@ -2249,6 +2271,7 @@ type WorkerDrawReply = Result<
         Vec<Vec<u8>>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        Vec<(u32, Vec<u8>)>,
         Vec<(u32, Vec<u8>)>,
     ),
     VkBackendError,
@@ -2273,6 +2296,23 @@ enum WorkerMsg {
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
+}
+
+fn map_worker_storage_images(
+    storage_images: &[WorkerStorageImage],
+) -> Vec<Maxwell3dStorageImageInput<'_>> {
+    storage_images
+        .iter()
+        .map(|si| Maxwell3dStorageImageInput {
+            stage: si.stage,
+            descriptor_binding: si.binding,
+            vk_format: si.vk_format,
+            width: si.width,
+            height: si.height,
+            writable: si.writable,
+            pixels: si.pixels.as_slice(),
+        })
+        .collect()
 }
 
 struct WorkerState {
@@ -2443,16 +2483,18 @@ impl WorkerState {
             .iter()
             .map(|(stage, binding, bytes)| (*stage, *binding, bytes.as_slice()))
             .collect();
+        let si_refs = map_worker_storage_images(&req.storage_images);
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
-        let ssbo_readbacks = match &req.kind {
+        let (ssbo_readbacks, storage_image_readbacks) = match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
-            } => session.draw_arrays_instanced_mrt_with_ssbos(
+            } => session.draw_arrays_instanced_mrt_with_resources(
                 &desc,
                 extra_blends,
                 &ssbo_refs,
+                &si_refs,
                 *vertex_count,
                 req.instance_count,
                 *first_vertex,
@@ -2464,10 +2506,11 @@ impl WorkerState {
                 index_count,
                 first_index,
                 vertex_offset,
-            } => session.draw_indexed_instanced_mrt_with_ssbos(
+            } => session.draw_indexed_instanced_mrt_with_resources(
                 &desc,
                 extra_blends,
                 &ssbo_refs,
+                &si_refs,
                 indices,
                 *index_type,
                 *index_count,
@@ -2508,7 +2551,13 @@ impl WorkerState {
                 .unwrap_or_else(PoisonError::into_inner);
             merge_depth_fallback_logs(&mut logs, &session_logs);
         }
-        Ok((color_raw, depth, stencil, ssbo_readbacks))
+        Ok((
+            color_raw,
+            depth,
+            stencil,
+            ssbo_readbacks,
+            storage_image_readbacks,
+        ))
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -4167,6 +4216,221 @@ fn resolve_lower_left_frag_coord_height_bits(
     Ok(Some(flip_sum.to_bits()))
 }
 
+type FetchedDrawStorageImages = (
+    Vec<WorkerStorageImage>,
+    Vec<StorageImageWriteback>,
+    Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+);
+
+#[derive(Default)]
+struct StageStorageImageAcc {
+    images: Vec<WorkerStorageImage>,
+    writebacks: Vec<StorageImageWriteback>,
+    ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+}
+
+fn fetch_stage_graphics_storage_images(
+    stage: ShaderStage,
+    bindings: &[viberden_shader::ir::StorageImageBinding],
+    stage_cbufs: &[Option<viberden_gpu_core::Maxwell3dConstBufferBinding>],
+    bindless_cb_slot: u32,
+    tic_pool: viberden_gpu_core::Maxwell3dDescriptorPool,
+    bus: &mut dyn GpuMemoryBus,
+    acc: &mut StageStorageImageAcc,
+) -> Result<(), GpuExecError> {
+    for img in bindings {
+        if img.dim != viberden_shader::ir::StorageImageDim::Dim2D {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_storage_image_dim",
+            });
+        }
+        let cb_slot = img.handle.cbuf_binding.unwrap_or(bindless_cb_slot);
+        let cb_slot_idx = usize::try_from(cb_slot)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_cbuf_oob"))?;
+        let cb = stage_cbufs.get(cb_slot_idx).and_then(|opt| *opt).ok_or(
+            GpuExecError::InvalidSurface("maxwell3d_storage_image_unbound_cbuf"),
+        )?;
+        let mut word_bytes = [0u8; 4];
+        let handle_va = cb
+            .address
+            .checked_add(ByteLen::new(u64::from(img.handle.cbuf_byte_offset)))
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_storage_image_cbuf_oob",
+            ))?;
+        bus.read_gpu(handle_va, &mut word_bytes)?;
+        let tic_index = u32::from_le_bytes(word_bytes) & 0x000F_FFFF;
+        if tic_index > tic_pool.limit {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tic_pool_oob"));
+        }
+        let tic_va = tic_pool
+            .address
+            .checked_add(ByteLen::new(
+                u64::from(tic_index).saturating_mul(DESCRIPTOR_BYTES),
+            ))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_pool_oob"))?;
+        let mut tic_raw = [0u8; 32];
+        bus.read_gpu(tic_va, &mut tic_raw)?;
+        let mut tic_words = [0u32; 8];
+        for (dst, &chunk) in tic_words.iter_mut().zip(tic_raw.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(chunk);
+        }
+        let tic = TicDescriptor::decode(tic_words)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic_descriptor"))?;
+        if tic.format.format_info().is_none_or(|i| i.is_compressed) {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_storage_image_compressed_unsupported",
+            });
+        }
+        let decoded = read_tic_texture_data(&tic, bus)?;
+        validate_compute_tic_view(&tic, &decoded)?;
+        let bpp = validate_storage_image_format_compat(img.format, decoded.vk_format)?;
+        let row_bytes = decoded
+            .width
+            .checked_mul(bpp)
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_storage_image_overflow",
+            ))?;
+        let footprint = compute_tic_guest_footprint(&tic, row_bytes, decoded.height)?;
+        let footprint_usize = usize::try_from(footprint)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
+        check_surface_limit(footprint_usize)?;
+        let range = viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
+        acc.ranges.push((range, img.writable));
+        if img.writable {
+            acc.writebacks.push(StorageImageWriteback {
+                binding: img.binding,
+                tic,
+                width: decoded.width,
+                height: decoded.height,
+                bpp,
+            });
+        }
+        acc.images.push(WorkerStorageImage {
+            stage,
+            binding: img.binding,
+            vk_format: decoded.vk_format,
+            width: decoded.width,
+            height: decoded.height,
+            writable: img.writable,
+            pixels: decoded.pixels,
+        });
+    }
+    Ok(())
+}
+
+fn fetch_all_draw_storage_images(
+    vs_imgs: &[viberden_shader::ir::StorageImageBinding],
+    fs_imgs: &[viberden_shader::ir::StorageImageBinding],
+    cmd: &Maxwell3dDrawSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<FetchedDrawStorageImages, GpuExecError> {
+    let mut acc = StageStorageImageAcc::default();
+    fetch_stage_graphics_storage_images(
+        ShaderStage::Vertex,
+        vs_imgs,
+        &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+        cmd.bindless_texture_cb_slot,
+        cmd.tic_pool,
+        bus,
+        &mut acc,
+    )?;
+    fetch_stage_graphics_storage_images(
+        ShaderStage::Fragment,
+        fs_imgs,
+        &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+        cmd.bindless_texture_cb_slot,
+        cmd.tic_pool,
+        bus,
+        &mut acc,
+    )?;
+    Ok((acc.images, acc.writebacks, acc.ranges))
+}
+
+fn check_cross_class_storage_image_aliases(
+    storage_img_ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    ssbo_writebacks: &[SsboWritebackEntry],
+    textures_2d: &[DecodedTexture2d],
+    bus: &dyn GpuMemoryBus,
+    alias_rejects: &mut u64,
+) -> Result<(), GpuExecError> {
+    if storage_img_ranges.is_empty() {
+        return Ok(());
+    }
+    let mut all_ranges = storage_img_ranges;
+    for wb in ssbo_writebacks {
+        if let Ok(len) = u64::try_from(wb.upload_logical.len().max(1))
+            && let Ok(r) = viberden_gpu_core::GpuVAddrRange::new(wb.guest_va, ByteLen::new(len))
+        {
+            all_ranges.push((r, true));
+        }
+    }
+    for tex in textures_2d {
+        if let Some(r) = tex.guest_range {
+            all_ranges.push((r, false));
+        }
+    }
+    record_ssbo_alias_reject(
+        reject_overlapping_writable_ssbos(&all_ranges, bus),
+        alias_rejects,
+    )
+}
+
+type InitialZetaState = (
+    Option<(
+        viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
+        MaxwellZetaFormat,
+        Vec<u8>,
+    )>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    MaxwellDepthFormat,
+);
+
+fn fetch_initial_zeta_for_draw(
+    cmd: &Maxwell3dDrawSnapshot,
+    depth_state: DepthState,
+    stencil_enable: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<InitialZetaState, GpuExecError> {
+    let need_depth =
+        depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
+    let (zeta_state, initial_depth_d32, initial_stencil_u8) = if need_depth || stencil_enable {
+        let zeta = cmd
+            .zeta
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+        let (zeta_fmt, raw_zeta) = read_zeta_raw_from_bus(&zeta, bus)?;
+        let (d32, s8) = unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, need_depth, stencil_enable)?;
+        (Some((zeta, zeta_fmt, raw_zeta)), d32, s8)
+    } else {
+        (None, None, None)
+    };
+    let depth_format = zeta_state
+        .as_ref()
+        .map_or(Ok(MaxwellDepthFormat::D32SfloatS8Uint), |(_, fmt, _)| {
+            map_zeta_host_depth(*fmt)
+        })?;
+    Ok((
+        zeta_state,
+        initial_depth_d32,
+        initial_stencil_u8,
+        depth_format,
+    ))
+}
+
+fn write_storage_image_readbacks_to_bus(
+    writebacks: &[StorageImageWriteback],
+    readbacks: &[(u32, Vec<u8>)],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    for (binding, pixels) in readbacks {
+        if let Some(wb) = writebacks.iter().find(|e| e.binding == *binding) {
+            write_storage_image_readback_to_bus(wb, pixels, bus)?;
+        }
+    }
+    Ok(())
+}
+
 fn fetch_all_draw_textures_2d(
     vs_tex: &[viberden_shader::Texture2dBinding],
     fs_tex: &[viberden_shader::Texture2dBinding],
@@ -4595,6 +4859,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut self.ssbo_cap_logs,
         );
 
+        let (storage_images, storage_img_writebacks, storage_img_ranges) =
+            fetch_all_draw_storage_images(
+                &vs_tr.resources.storage_images,
+                &fs_tr.resources.storage_images,
+                cmd,
+                bus,
+            )?;
+
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
             &fs_tr.resources.textures_2d,
@@ -4602,31 +4874,21 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.via_header_index,
             bus,
         )?;
+        check_cross_class_storage_image_aliases(
+            storage_img_ranges,
+            &ssbo_writebacks,
+            &textures_2d,
+            bus,
+            &mut self.ssbo_alias_rejects,
+        )?;
 
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
 
         let kind = resolve_worker_draw_kind(cmd, bus)?;
 
         let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
-        let need_depth =
-            depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
-        let need_stencil = ctx.stencil_state.enable;
-        let (zeta_state, initial_depth_d32, initial_stencil_u8) = if need_depth || need_stencil {
-            let zeta = cmd
-                .zeta
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-            let (zeta_fmt, raw_zeta) = read_zeta_raw_from_bus(&zeta, bus)?;
-            let (d32, s8) =
-                unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, need_depth, need_stencil)?;
-            (Some((zeta, zeta_fmt, raw_zeta)), d32, s8)
-        } else {
-            (None, None, None)
-        };
-        let depth_format = zeta_state
-            .as_ref()
-            .map_or(Ok(MaxwellDepthFormat::D32SfloatS8Uint), |(_, fmt, _)| {
-                map_zeta_host_depth(*fmt)
-            })?;
+        let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
+            fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
@@ -4659,6 +4921,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             vertex_buffers,
             cbufs,
             ssbos,
+            storage_images,
             textures_2d,
             viewport,
             scissor,
@@ -4682,8 +4945,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let reply = self.finish_worker_reply(reply_rx.recv())?;
-        write_draw_readbacks_to_bus(&ctx.rts, zeta_state, &ssbo_writebacks, reply, bus)
+        let (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks, storage_img_readbacks) =
+            self.finish_worker_reply(reply_rx.recv())?;
+        write_draw_readbacks_to_bus(
+            &ctx.rts,
+            zeta_state,
+            &ssbo_writebacks,
+            (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks),
+            bus,
+        )?;
+        write_storage_image_readbacks_to_bus(&storage_img_writebacks, &storage_img_readbacks, bus)
     }
 }
 
@@ -17108,6 +17379,7 @@ mod tests {
             sampler: Maxwell3dSamplerConfig::default(),
             mip_regions: Vec::new(),
             pixels: Vec::new(),
+            guest_range: None,
             normalized_coords,
         };
         let (vs_m, fs_m) = super::compute_unnormalized_tex_masks(&[
@@ -17376,7 +17648,7 @@ mod tests {
             depth: 1,
             format: 0x0A,
             layout: viberden_gpu_core::Maxwell3dSurfaceLayout::Linear,
-            block_height_log2: 0,
+            enabled: true,
             range: viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(0x4000), ByteLen::new(64))
                 .unwrap(),
         };

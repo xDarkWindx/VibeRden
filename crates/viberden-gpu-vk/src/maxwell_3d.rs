@@ -34,6 +34,7 @@ use crate::cmd_ops::{
     wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
+use crate::kepler_compute_sink::validate_storage_image_format_compat;
 use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
 };
@@ -55,6 +56,9 @@ use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
 type Res<T> = Result<T, E>;
+
+/// `(ssbo_readbacks, storage_image_readbacks)` returned by graphics draws with writable resources.
+pub type Maxwell3dResourceReadbacks = (Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>);
 
 /// Maximum simultaneous color attachments supported in Maxwell 3D MRT (`RT0..RT7`).
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
@@ -1362,6 +1366,28 @@ pub(crate) struct SsboBindingSpec {
     pub(crate) min_bytes: u64,
 }
 
+/// Borrowed 2D storage image input for graphics draws (`SULD`/`SUST`/`SUATOM` in set 0).
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dStorageImageInput<'a> {
+    pub stage: ShaderStage,
+    pub descriptor_binding: u32,
+    pub vk_format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub writable: bool,
+    pub pixels: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StorageImageBindingSpec {
+    pub(crate) stage: ShaderStage,
+    pub(crate) slot: u32,
+    pub(crate) descriptor_binding: u32,
+    pub(crate) format: viberden_shader::ir::StorageImageFormat,
+    pub(crate) readable: bool,
+    pub(crate) writable: bool,
+}
+
 /// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 resource specs.
 pub struct Maxwell3dVkPipeline {
     pub(crate) pipeline: vk::Pipeline,
@@ -1370,6 +1396,7 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
     pub(crate) ssbo_bindings: Vec<SsboBindingSpec>,
     pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
+    pub(crate) storage_image_bindings: Vec<StorageImageBindingSpec>,
 }
 
 impl fmt::Debug for Maxwell3dVkPipeline {
@@ -1562,11 +1589,38 @@ impl MaxwellColorTarget {
     }
 }
 
+struct TransientGraphicsStorageImage {
+    binding: u32,
+    writable: bool,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    staging: VkBufferEntry,
+}
+
+impl TransientGraphicsStorageImage {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+            unsafe { dev.destroy_image_view(self.view, None) };
+            // SAFETY: `self.view` is destroyed; `self.image` belongs to `dev`.
+            unsafe { dev.destroy_image(self.image, None) };
+            // SAFETY: `self.image` is destroyed; `self.memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+        self.staging.destroy(ctx);
+    }
+}
+
 struct DrawTransient {
     vbs: Vec<(u32, VkBufferEntry)>,
     ib: Option<VkBufferEntry>,
     ubos: Vec<VkBufferEntry>,
     ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
+    storage_images: Vec<TransientGraphicsStorageImage>,
     desc_pool: vk::DescriptorPool,
 }
 
@@ -1577,6 +1631,7 @@ impl DrawTransient {
             ib: None,
             ubos: Vec::new(),
             ssbos: Vec::new(),
+            storage_images: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
         }
     }
@@ -1587,6 +1642,9 @@ impl DrawTransient {
         {
             // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
             unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+        }
+        for si in self.storage_images {
+            si.destroy(ctx);
         }
         for (_, _, _, ssbo) in self.ssbos {
             ssbo.destroy(ctx);
@@ -2125,20 +2183,66 @@ fn merge_ssbo_bindings(
     Ok(out)
 }
 
+fn merge_storage_image_bindings(
+    stage_lists: &[(ShaderStage, &[viberden_shader::ir::StorageImageBinding])],
+) -> Res<Vec<StorageImageBindingSpec>> {
+    let mut out = Vec::new();
+    for &(stage, list) in stage_lists {
+        for (idx, img) in list.iter().enumerate() {
+            if img.dim != viberden_shader::ir::StorageImageDim::Dim2D {
+                return Err(E::Shader(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "graphics storage image dimension other than 2D is unsupported",
+                }));
+            }
+            if img.format.needs_extended_formats() {
+                return Err(E::Shader(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "graphics storage image extended format is unsupported",
+                }));
+            }
+            let slot = u32::try_from(idx)
+                .map_err(|_| E::RecorderStateViolation("storage_image_slot_overflow"))?;
+            let expected = resolve_descriptor_binding(stage, BindingClass::StorageImage, slot)
+                .map_err(E::Shader)?;
+            if img.binding != expected {
+                return Err(E::Shader(ShaderError::ResourceBindingError {
+                    reason: "storage image binding does not match deterministic binding plan",
+                }));
+            }
+            out.push(StorageImageBindingSpec {
+                stage,
+                slot,
+                descriptor_binding: img.binding,
+                format: img.format,
+                readable: img.readable,
+                writable: img.writable,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn create_set0_descriptor_layout(
     dev: &ash::Device,
     cbuf_bindings: &[CbufBindingSpec],
     ssbo_bindings: &[SsboBindingSpec],
     tex2d_bindings: &[Tex2dBindingSpec],
+    storage_image_bindings: &[StorageImageBindingSpec],
 ) -> Res<vk::DescriptorSetLayout> {
-    if cbuf_bindings.is_empty() && ssbo_bindings.is_empty() && tex2d_bindings.is_empty() {
+    if cbuf_bindings.is_empty()
+        && ssbo_bindings.is_empty()
+        && tex2d_bindings.is_empty()
+        && storage_image_bindings.is_empty()
+    {
         return Ok(vk::DescriptorSetLayout::null());
     }
     let mut plan_entries = Vec::with_capacity(
         cbuf_bindings
             .len()
             .saturating_add(ssbo_bindings.len())
-            .saturating_add(tex2d_bindings.len()),
+            .saturating_add(tex2d_bindings.len())
+            .saturating_add(storage_image_bindings.len()),
     );
     for spec in cbuf_bindings {
         plan_entries.push(BindingPlanEntry {
@@ -2172,6 +2276,20 @@ fn create_set0_descriptor_layout(
             logical_index: spec.slot,
             range_bytes: 0,
             access: ResourceAccess::ReadOnly,
+        });
+    }
+    for spec in storage_image_bindings {
+        plan_entries.push(BindingPlanEntry {
+            binding: spec.descriptor_binding,
+            class: BindingClass::StorageImage,
+            stage: spec.stage,
+            logical_index: spec.slot,
+            range_bytes: 0,
+            access: if spec.writable {
+                ResourceAccess::ReadWrite
+            } else {
+                ResourceAccess::ReadOnly
+            },
         });
     }
     let plan = build_binding_plan(plan_entries).map_err(E::Shader)?;
@@ -2270,21 +2388,27 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     validate_graphics_subgroup_caps(&vs_res.spirv, &fs_res.spirv, inputs.device_limits)?;
 
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
-    validate_no_graphics_storage_images(
-        &vs_res.resources.storage_images,
-        &fs_res.resources.storage_images,
-    )?;
 
     let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
     let ssbo_bindings = merge_ssbo_bindings(&vs_res.resources.ssbos, &fs_res.resources.ssbos)?;
     validate_ssbo_feature_gates(&ssbo_bindings, inputs.device_limits)?;
+    let storage_image_bindings = merge_storage_image_bindings(&[
+        (ShaderStage::Vertex, &vs_res.resources.storage_images),
+        (ShaderStage::Fragment, &fs_res.resources.storage_images),
+    ])?;
+    validate_storage_image_feature_gates(&storage_image_bindings, inputs.device_limits)?;
     let tex2d_bindings = merge_tex2d_bindings(
         &vs_res.resources.textures_2d,
         &fs_res.resources.textures_2d,
         inputs.device_limits.max_per_stage_combined_image_samplers(),
     )?;
-    let desc_set_layout =
-        create_set0_descriptor_layout(dev, &cbuf_bindings, &ssbo_bindings, &tex2d_bindings)?;
+    let desc_set_layout = create_set0_descriptor_layout(
+        dev,
+        &cbuf_bindings,
+        &ssbo_bindings,
+        &tex2d_bindings,
+        &storage_image_bindings,
+    )?;
 
     let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
         Vec::new()
@@ -2357,6 +2481,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         cbuf_bindings,
         ssbo_bindings,
         tex2d_bindings,
+        storage_image_bindings,
     })
 }
 
@@ -2815,9 +2940,218 @@ fn record_draw_invocation(
     Ok(())
 }
 
+fn prepare_graphics_storage_images(
+    ctx: &VkHeadlessContext,
+    dev: &ash::Device,
+    specs: &[StorageImageBindingSpec],
+    inputs: &[Maxwell3dStorageImageInput<'_>],
+    host_flags: Mpf,
+    transient: &mut DrawTransient,
+) -> Res<Vec<(u32, vk::DescriptorImageInfo)>> {
+    // TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) | STORAGE (0x8) = 0xB
+    const IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_000B);
+    // TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) = 0x3
+    const STAGING_USAGE: BufUse = BufUse::from_raw(0x0000_0003);
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let input = inputs
+            .iter()
+            .find(|i| i.stage == spec.stage && i.descriptor_binding == spec.descriptor_binding)
+            .ok_or(E::RecorderStateViolation("missing_storage_image_binding"))?;
+        if input.width == 0 || input.height == 0 {
+            return Err(E::RecorderStateViolation("storage_image_zero_extent"));
+        }
+        let bpp = validate_storage_image_format_compat(spec.format, input.vk_format)
+            .map_err(|_| E::UnsupportedPacket("unsupported_graphics_storage_image_format"))?;
+        let expected_bytes = usize::try_from(input.width)
+            .ok()
+            .and_then(|w| w.checked_mul(usize::try_from(input.height).ok()?))
+            .and_then(|px| px.checked_mul(usize::try_from(bpp).ok()?))
+            .ok_or(E::RecorderStateViolation("storage_image_size_overflow"))?;
+        if input.pixels.len() != expected_bytes {
+            return Err(E::RecorderStateViolation("storage_image_size_mismatch"));
+        }
+        let (image, memory) =
+            create_2d_image_and_mem(ctx, input.width, input.height, input.vk_format, IMG_USAGE)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(input.vk_format)
+            .subresource_range(COLOR_RANGE);
+        // SAFETY: `image` is bound to valid device memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: View creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        let staging_len = u64::try_from(expected_bytes.max(4)).unwrap_or(4);
+        let staging = match VkBufferEntry::create(ctx, staging_len, STAGING_USAGE, host_flags, true)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Staging creation failed; roll back `view`, `image`, `memory`.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: `view` is destroyed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(e);
+            }
+        };
+        let idx = transient.storage_images.len();
+        transient
+            .storage_images
+            .push(TransientGraphicsStorageImage {
+                binding: spec.descriptor_binding,
+                writable: spec.writable && input.writable,
+                width: input.width,
+                height: input.height,
+                byte_len: expected_bytes,
+                image,
+                memory,
+                view,
+                staging,
+            });
+        if let Some(entry) = transient.storage_images.get(idx) {
+            entry.staging.write_host(ctx, input.pixels)?;
+            let info = vk::DescriptorImageInfo::default()
+                .image_view(entry.view)
+                .image_layout(Lay::GENERAL);
+            out.push((spec.descriptor_binding, info));
+        }
+    }
+    Ok(out)
+}
+
+fn record_storage_images_upload(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    storage_images: &[TransientGraphicsStorageImage],
+) -> Res<()> {
+    // SHADER_READ (0x20) | SHADER_WRITE (0x40) = 0x60
+    const SHADER_RW: Acc = Acc::from_raw(0x0000_0060);
+    for si in storage_images {
+        cmd_image_barrier(dev, cb, si.image, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
+        let copy = [vk::BufferImageCopy {
+            image_subresource: COLOR_LAYERS,
+            image_extent: vk::Extent3D {
+                width: si.width,
+                height: si.height,
+                depth: 1,
+            },
+            ..Default::default()
+        }];
+        // SAFETY: `si.image` is in `TRANSFER_DST_OPTIMAL` and `si.staging` holds `si.byte_len`.
+        unsafe {
+            dev.cmd_copy_buffer_to_image(
+                cb,
+                si.staging.buffer,
+                si.image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+        }
+        let bar = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFER_WRITE)
+            .dst_access_mask(SHADER_RW)
+            .old_layout(Lay::TRANSFER_DST_OPTIMAL)
+            .new_layout(Lay::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(si.image)
+            .subresource_range(COLOR_RANGE)];
+        // SAFETY: `cb` is outside a render pass; transitions storage image to `GENERAL`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                Stg::ALL_GRAPHICS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &bar,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn record_storage_images_readback(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    storage_images: &[TransientGraphicsStorageImage],
+) {
+    for si in storage_images {
+        if !si.writable {
+            continue;
+        }
+        let to_src = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(Acc::SHADER_WRITE)
+            .dst_access_mask(Acc::TRANSFER_READ)
+            .old_layout(Lay::GENERAL)
+            .new_layout(Lay::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(si.image)
+            .subresource_range(COLOR_RANGE)];
+        // SAFETY: `cb` is outside a render pass; makes graphics shader image writes visible to transfer.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::ALL_GRAPHICS,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_src,
+            );
+        }
+        let copy = [vk::BufferImageCopy {
+            image_subresource: COLOR_LAYERS,
+            image_extent: vk::Extent3D {
+                width: si.width,
+                height: si.height,
+                depth: 1,
+            },
+            ..Default::default()
+        }];
+        // SAFETY: `si.image` is in `TRANSFER_SRC_OPTIMAL` and `si.staging` covers `si.byte_len`.
+        unsafe {
+            dev.cmd_copy_image_to_buffer(
+                cb,
+                si.image,
+                Lay::TRANSFER_SRC_OPTIMAL,
+                si.staging.buffer,
+                &copy,
+            );
+        }
+        let post_bar = [host_readback_buffer_barrier(
+            si.staging.buffer,
+            u64::try_from(si.byte_len).unwrap_or(u64::MAX),
+        )];
+        // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                Stg::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &post_bar,
+                &[],
+            );
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal descriptor-set preparation helper receives UBO, SSBO, and texture inputs"
+    reason = "internal descriptor-set preparation helper receives UBO, SSBO, texture, and storage image inputs"
 )]
 fn prepare_descriptors(
     ctx: &VkHeadlessContext,
@@ -2825,6 +3159,7 @@ fn prepare_descriptors(
     pipe: &Maxwell3dVkPipeline,
     cbufs: &[(ShaderStage, u32, &[u8])],
     ssbos: &[(ShaderStage, u32, &[u8])],
+    storage_images: &[Maxwell3dStorageImageInput<'_>],
     textures_2d: &BTreeMap<(u8, u32), MaxwellTexture2d>,
     max_uniform_buffer_range: u32,
     transient: &mut DrawTransient,
@@ -2833,6 +3168,7 @@ fn prepare_descriptors(
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
+        && pipe.storage_image_bindings.is_empty()
     {
         return Ok(None);
     }
@@ -2893,34 +3229,62 @@ fn prepare_descriptors(
             .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL);
         image_infos.push((spec.descriptor_binding, info));
     }
+    let storage_img_infos = prepare_graphics_storage_images(
+        ctx,
+        dev,
+        &pipe.storage_image_bindings,
+        storage_images,
+        host_flags,
+        transient,
+    )?;
+    allocate_and_write_set0_descriptor_set(
+        dev,
+        pipe,
+        &buffer_infos,
+        &ssbo_infos,
+        &image_infos,
+        &storage_img_infos,
+        transient,
+    )
+    .map(Some)
+}
 
-    let mut pool_sizes = Vec::with_capacity(3);
-    if !pipe.cbuf_bindings.is_empty() {
-        let desc_count = u32::try_from(pipe.cbuf_bindings.len())
-            .map_err(|_| E::RecorderStateViolation("cbuf_count_overflow"))?;
-        pool_sizes.push(
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(desc_count),
-        );
-    }
-    if !pipe.ssbo_bindings.is_empty() {
-        let ssbo_count = u32::try_from(pipe.ssbo_bindings.len())
-            .map_err(|_| E::RecorderStateViolation("ssbo_count_overflow"))?;
-        pool_sizes.push(
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(ssbo_count),
-        );
-    }
-    if !pipe.tex2d_bindings.is_empty() {
-        let tex_count = u32::try_from(pipe.tex2d_bindings.len())
-            .map_err(|_| E::RecorderStateViolation("texture_2d_count_overflow"))?;
-        pool_sizes.push(
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(tex_count),
-        );
+fn allocate_and_write_set0_descriptor_set(
+    dev: &ash::Device,
+    pipe: &Maxwell3dVkPipeline,
+    buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+    ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+    image_infos: &[(u32, vk::DescriptorImageInfo)],
+    storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    transient: &mut DrawTransient,
+) -> Res<vk::DescriptorSet> {
+    let mut pool_sizes = Vec::with_capacity(4);
+    for (count, ty, err_tag) in [
+        (
+            pipe.cbuf_bindings.len(),
+            vk::DescriptorType::UNIFORM_BUFFER,
+            "cbuf_count_overflow",
+        ),
+        (
+            pipe.ssbo_bindings.len(),
+            vk::DescriptorType::STORAGE_BUFFER,
+            "ssbo_count_overflow",
+        ),
+        (
+            pipe.tex2d_bindings.len(),
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            "texture_2d_count_overflow",
+        ),
+        (
+            pipe.storage_image_bindings.len(),
+            vk::DescriptorType::STORAGE_IMAGE,
+            "storage_image_count_overflow",
+        ),
+    ] {
+        if count > 0 {
+            let n = u32::try_from(count).map_err(|_| E::RecorderStateViolation(err_tag))?;
+            pool_sizes.push(vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n));
+        }
     }
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(1)
@@ -2948,9 +3312,10 @@ fn prepare_descriptors(
         buffer_infos
             .len()
             .saturating_add(ssbo_infos.len())
-            .saturating_add(image_infos.len()),
+            .saturating_add(image_infos.len())
+            .saturating_add(storage_img_infos.len()),
     );
-    for (binding, buf_info) in &buffer_infos {
+    for (binding, buf_info) in buffer_infos {
         writes.push(
             vk::WriteDescriptorSet::default()
                 .dst_set(desc_set)
@@ -2959,7 +3324,7 @@ fn prepare_descriptors(
                 .buffer_info(std::slice::from_ref(buf_info)),
         );
     }
-    for (binding, sb_info) in &ssbo_infos {
+    for (binding, sb_info) in ssbo_infos {
         writes.push(
             vk::WriteDescriptorSet::default()
                 .dst_set(desc_set)
@@ -2968,7 +3333,7 @@ fn prepare_descriptors(
                 .buffer_info(std::slice::from_ref(sb_info)),
         );
     }
-    for (binding, img_info) in &image_infos {
+    for (binding, img_info) in image_infos {
         writes.push(
             vk::WriteDescriptorSet::default()
                 .dst_set(desc_set)
@@ -2977,9 +3342,18 @@ fn prepare_descriptors(
                 .image_info(std::slice::from_ref(img_info)),
         );
     }
-    // SAFETY: `desc_set`, UBO buffers, and sampled texture views/samplers are valid and idle.
+    for (binding, si_info) in storage_img_infos {
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(*binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(std::slice::from_ref(si_info)),
+        );
+    }
+    // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
     unsafe { dev.update_descriptor_sets(&writes, &[]) };
-    Ok(Some(desc_set))
+    Ok(desc_set)
 }
 
 fn upload_transient_vertex_buffers(
@@ -3115,15 +3489,48 @@ fn validate_graphics_subgroup_caps(
     )
 }
 
-fn validate_no_graphics_storage_images(
-    vs_storage_images: &[viberden_shader::ir::StorageImageBinding],
-    fs_storage_images: &[viberden_shader::ir::StorageImageBinding],
+fn validate_storage_image_feature_gates(
+    bindings: &[StorageImageBindingSpec],
+    limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
-    if !vs_storage_images.is_empty() || !fs_storage_images.is_empty() {
-        return Err(E::Shader(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "graphics storage images (SULD/SUST/SUATOM) are not yet wired to Maxwell 3D descriptor set 0",
-        }));
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    if bindings
+        .iter()
+        .any(|s| s.writable && s.stage == ShaderStage::Fragment)
+        && !limits.fragment_stores_and_atomics
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 fragmentStoresAndAtomics required for writable FS storage image",
+        ));
+    }
+    if bindings
+        .iter()
+        .any(|s| s.writable && matches!(s.stage, ShaderStage::Vertex | ShaderStage::Geometry))
+        && !limits.vertex_pipeline_stores_and_atomics
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 vertexPipelineStoresAndAtomics required for writable VS/GS storage image",
+        ));
+    }
+    if bindings
+        .iter()
+        .any(|s| s.readable && s.format == viberden_shader::ir::StorageImageFormat::Unknown)
+        && !limits.storage_image_read_without_format
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 shaderStorageImageReadWithoutFormat required for formatless storage image read",
+        ));
+    }
+    if bindings
+        .iter()
+        .any(|s| s.writable && s.format == viberden_shader::ir::StorageImageFormat::Unknown)
+        && !limits.storage_image_write_without_format
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 shaderStorageImageWriteWithoutFormat required for formatless storage image write",
+        ));
     }
     Ok(())
 }
@@ -4888,10 +5295,41 @@ impl Maxwell3dVkSession {
         first_vertex: u32,
         first_instance: u32,
     ) -> Res<Vec<(u32, Vec<u8>)>> {
+        self.draw_arrays_instanced_mrt_with_resources(
+            desc,
+            extra_blend_states,
+            ssbos,
+            &[],
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        )
+        .map(|(ssbo_rb, _)| ssbo_rb)
+    }
+
+    /// Executes an instanced non-indexed Maxwell 3D draw with bound SSBOs and 2D storage images,
+    /// returning `(ssbo_readbacks, storage_image_readbacks)` for every writable binding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDraw parameters plus MRT blend states, SSBOs, and storage images"
+    )]
+    pub fn draw_arrays_instanced_mrt_with_resources(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
             extra_blend_states,
             ssbos,
+            storage_images,
             DrawKind::Arrays {
                 vertex_count,
                 instance_count,
@@ -5005,10 +5443,47 @@ impl Maxwell3dVkSession {
         vertex_offset: i32,
         first_instance: u32,
     ) -> Res<Vec<(u32, Vec<u8>)>> {
+        self.draw_indexed_instanced_mrt_with_resources(
+            desc,
+            extra_blend_states,
+            ssbos,
+            &[],
+            indices,
+            index_type,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        )
+        .map(|(ssbo_rb, _)| ssbo_rb)
+    }
+
+    /// Executes an instanced indexed Maxwell 3D draw with bound SSBOs and 2D storage images,
+    /// returning `(ssbo_readbacks, storage_image_readbacks)` for every writable binding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDrawIndexed parameters plus MRT blend states, SSBOs, and storage images"
+    )]
+    pub fn draw_indexed_instanced_mrt_with_resources(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
             extra_blend_states,
             ssbos,
+            storage_images,
             DrawKind::Indexed {
                 indices,
                 index_type,
@@ -5026,8 +5501,9 @@ impl Maxwell3dVkSession {
         desc: &Maxwell3dDrawDesc<'_>,
         extra_blend_states: &[BlendState],
         ssbos: &[(ShaderStage, u32, &[u8])],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
-    ) -> Res<Vec<(u32, Vec<u8>)>> {
+    ) -> Res<Maxwell3dResourceReadbacks> {
         let vk_vp = desc.viewport.to_vk_against(&self.device_limits)?;
         let vk_sc = desc.scissor.to_vk()?;
         let (bias_const, bias_clamp, bias_slope) = validate_depth_bias_params(
@@ -5109,6 +5585,7 @@ impl Maxwell3dVkSession {
         let draw_res = self.execute_draw_with_transient(
             desc,
             ssbos,
+            storage_images,
             kind,
             &pipe,
             vk_vp,
@@ -5130,13 +5607,14 @@ impl Maxwell3dVkSession {
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
         ssbos: &[(ShaderStage, u32, &[u8])],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
         pipe: &Maxwell3dVkPipeline,
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
         depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
-    ) -> Res<Vec<(u32, Vec<u8>)>> {
+    ) -> Res<Maxwell3dResourceReadbacks> {
         let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
             let t0 = self.targets.first().ok_or_else(finished_err)?;
             let mut list = Vec::with_capacity(self.targets.len());
@@ -5194,6 +5672,7 @@ impl Maxwell3dVkSession {
                 pipe,
                 desc.cbufs,
                 ssbos,
+                storage_images,
                 &self.textures_2d,
                 self.device_limits.max_uniform_buffer_range,
                 transient,
@@ -5216,6 +5695,7 @@ impl Maxwell3dVkSession {
                 );
             }
             cmd_depth_barrier_to_attachment(dev, cb, depth_image, depth_old_layout);
+            record_storage_images_upload(dev, cb, &transient.storage_images)?;
             let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
             let depth_att = vk::RenderingAttachmentInfo::default()
                 .image_view(depth_view)
@@ -5276,16 +5756,35 @@ impl Maxwell3dVkSession {
             // SAFETY: Dynamic rendering pass was opened in this function.
             unsafe { dev.cmd_end_rendering(cb) };
             cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
+            record_storage_images_readback(dev, cb, &transient.storage_images);
         }
         self.submit_and_wait(cb)?;
         let ssbo_readbacks = self.readback_writable_ssbos(&transient.ssbos)?;
+        let storage_image_readbacks =
+            self.readback_writable_storage_images(&transient.storage_images)?;
         for t in &mut self.targets {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
         }
         if let Some(d) = self.depth_target.as_mut() {
             d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
-        Ok(ssbo_readbacks)
+        Ok((ssbo_readbacks, storage_image_readbacks))
+    }
+
+    fn readback_writable_storage_images(
+        &self,
+        storage_images: &[TransientGraphicsStorageImage],
+    ) -> Res<Vec<(u32, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if let Some(ctx) = self.context.as_ref() {
+            for si in storage_images {
+                if si.writable {
+                    let bytes = si.staging.read_host(ctx, si.byte_len)?;
+                    out.push((si.binding, bytes));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn readback_writable_ssbos(
@@ -13644,14 +14143,15 @@ mod tests {
     }
 
     #[test]
-    fn w23_b5_validate_no_graphics_storage_images_rejects_vs_and_fs() {
-        use super::validate_no_graphics_storage_images;
+    fn w25a_graphics_storage_image_binding_and_feature_gates() {
+        use super::{merge_storage_image_bindings, validate_storage_image_feature_gates};
         use viberden_shader::ir::{
             StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
         };
+        use viberden_shader::storage_image_descriptor_binding;
 
-        let sample = StorageImageBinding {
-            binding: 1248,
+        let fs_b = StorageImageBinding {
+            binding: storage_image_descriptor_binding(ShaderStage::Fragment, 0),
             handle: StorageImageHandle {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
@@ -13661,18 +14161,61 @@ mod tests {
             writable: true,
             readable: false,
         };
-        assert!(validate_no_graphics_storage_images(&[], &[]).is_ok());
-        assert!(validate_no_graphics_storage_images(&[sample], &[]).is_err());
-        assert!(validate_no_graphics_storage_images(&[], &[sample]).is_err());
+        let specs = merge_storage_image_bindings(&[(ShaderStage::Fragment, &[fs_b])]).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].descriptor_binding, fs_b.binding);
+
+        // Unsupported dim, extended format, and binding mismatch all fail closed.
+        let mut bad_dim = fs_b;
+        bad_dim.dim = StorageImageDim::Dim3D;
+        assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_dim])]).is_err());
+
+        let mut bad_ext = fs_b;
+        bad_ext.format = StorageImageFormat::R8ui;
+        assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_ext])]).is_err());
+
+        let mut bad_bind = fs_b;
+        bad_bind.binding = 999;
+        assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_bind])]).is_err());
+
+        // Feature gates: fragmentStoresAndAtomics, vertexPipelineStoresAndAtomics,
+        // shaderStorageImageReadWithoutFormat, shaderStorageImageWriteWithoutFormat.
+        let mut lim = test_device_limits();
+        assert!(validate_storage_image_feature_gates(&[], &lim).is_ok());
+        assert!(validate_storage_image_feature_gates(&specs, &lim).is_ok());
+        lim.fragment_stores_and_atomics = false;
+        assert!(validate_storage_image_feature_gates(&specs, &lim).is_err());
+
+        let vs_b = StorageImageBinding {
+            binding: storage_image_descriptor_binding(ShaderStage::Vertex, 0),
+            format: StorageImageFormat::Unknown,
+            readable: true,
+            writable: true,
+            ..fs_b
+        };
+        let vs_specs = merge_storage_image_bindings(&[(ShaderStage::Vertex, &[vs_b])]).unwrap();
+        lim = test_device_limits();
+        lim.vertex_pipeline_stores_and_atomics = false;
+        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
+        lim = test_device_limits();
+        lim.storage_image_read_without_format = false;
+        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
+        lim = test_device_limits();
+        lim.storage_image_write_without_format = false;
+        assert!(validate_storage_image_feature_gates(&vs_specs, &lim).is_err());
     }
 
     #[test]
-    fn rtx_w23_b5_sust_d_fails_closed_without_vl_errors() {
-        // #292 [B5]: A fragment shader using typed bound SUST.D (R32ui, 2D) translates cleanly
-        // under default DeviceCaps, and MUST fail closed in Maxwell3dVkSession BEFORE
-        // vkCreateGraphicsPipelines with 0 Vulkan Validation Layer errors.
+    fn rtx_w25a_graphics_storage_image_sust_d() {
+        // Live RX 9070 XT draw: fragment shader executes typed bound SUST.D.2D (R32ui) writing
+        // 0xDEAD_BEEF to pixel (0, 0) of a 2x2 storage image in descriptor set 0, verifying
+        // exact readback bytes and missing-binding fail-closed with 0 VL errors.
+        use crate::Maxwell3dStorageImageInput;
+        use viberden_shader::storage_image_descriptor_binding;
+
         let mut session = w22c_open_2x2_rgba_session();
         let vs = vs_passthrough_pos();
+        // R0 = 0xDEAD_BEEF, R4 = 0 (x), R5 = 0 (y), SUST.D.2D [R4, R5], R0 (R32ui, bound off 0).
         let sust_d = (0xEB20u64 << 48)
             | (1u64 << 52)
             | (1u64 << 51)
@@ -13682,7 +14225,17 @@ mod tests {
             | (4u64 << 8);
         let fs_sust = build_stream(
             MaxwellHeader::synthetic_fragment(&[], 0xF, false),
-            &[enc_mov32i(4, 0), enc_mov32i(5, 0), sust_d, enc_exit()],
+            &[
+                enc_mov32i(0, 0xDEAD_BEEF),
+                enc_mov32i(4, 0),
+                enc_mov32i(5, 0),
+                sust_d,
+                enc_mov32i(0, 0.0_f32.to_bits()),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
         );
         let layout = pos_only_layout();
         let verts = fullscreen_triangle_verts();
@@ -13700,14 +14253,33 @@ mod tests {
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
-        let err = session.draw_arrays(&desc, 3, 0).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
-            ),
-            "expected UnsupportedFeature fail-closed for SUST.D, got {err:?}"
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+
+        // Missing storage image binding fails closed before submission with 0 VL errors.
+        assert_eq!(
+            session.draw_arrays(&desc, 3, 0).unwrap_err(),
+            VkBackendError::RecorderStateViolation("missing_storage_image_binding")
         );
+
+        let initial_img = [0u8; 2 * 2 * 4];
+        let binding = storage_image_descriptor_binding(ShaderStage::Fragment, 0);
+        let si_input = Maxwell3dStorageImageInput {
+            stage: ShaderStage::Fragment,
+            descriptor_binding: binding,
+            vk_format: vk::Format::R32_UINT,
+            width: 2,
+            height: 2,
+            writable: true,
+            pixels: &initial_img,
+        };
+        let (ssbo_rb, img_rb) = session
+            .draw_arrays_instanced_mrt_with_resources(&desc, &[], &[], &[si_input], 3, 1, 0, 0)
+            .unwrap();
+        assert_eq!(ssbo_rb.len(), 0);
+        assert_eq!(img_rb.len(), 1);
+        assert_eq!(img_rb[0].0, binding);
+        assert_eq!(&img_rb[0].1[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&img_rb[0].1[4..16], &[0u8; 12]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 

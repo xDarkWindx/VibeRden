@@ -507,12 +507,12 @@ struct ComputeStorageImageReq {
 }
 
 #[derive(Debug, Clone)]
-struct StorageImageWriteback {
-    binding: u32,
-    tic: TicDescriptor,
-    width: u32,
-    height: u32,
-    bpp: u32,
+pub(crate) struct StorageImageWriteback {
+    pub(crate) binding: u32,
+    pub(crate) tic: TicDescriptor,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bpp: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -686,7 +686,7 @@ fn fetch_compute_textures_2d(
     Ok((reqs, ranges))
 }
 
-fn write_storage_image_readback_to_bus(
+pub(crate) fn write_storage_image_readback_to_bus(
     wb: &StorageImageWriteback,
     pixels: &[u8],
     bus: &mut dyn GpuMemoryBus,

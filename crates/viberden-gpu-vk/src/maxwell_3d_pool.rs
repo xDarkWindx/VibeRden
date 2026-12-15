@@ -721,6 +721,7 @@ mod tests {
             cbuf_bindings: Vec::new(),
             ssbo_bindings: Vec::new(),
             tex2d_bindings: Vec::new(),
+            storage_image_bindings: Vec::new(),
         });
         let held = Arc::clone(&dummy);
         st.retired.push(dummy);

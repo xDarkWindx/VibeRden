@@ -190,8 +190,9 @@ pub trait GpuMemoryBus {
 pub trait Fermi2dBlitSink {
     /// Returns `true` if this sink can execute `op` with exact Maxwell semantics.
     ///
-    /// When `false` and both surfaces are pitch-linear, [`MaxwellChannelExecutor`] falls back
-    /// to the exact Layer 1 CPU linear blitter; otherwise `blit_2d` is invoked to fail closed.
+    /// When `false`, [`MaxwellChannelExecutor`] falls back to the exact Layer 1 CPU blitter
+    /// (for both pitch-linear and `BlockLinear` surfaces) and increments
+    /// [`SubmitStats::blits_2d_cpu_fallback`].
     fn can_execute_2d_blit(&self, _op: &Maxwell2dBlitOp) -> bool {
         true
     }
@@ -244,6 +245,9 @@ pub struct SubmitStats {
     pub dma_clears: u64,
     /// Fermi 2D surface blits executed.
     pub blits_2d: u64,
+    /// Fermi 2D blits routed to the exact Layer 1 CPU fallback after a connected
+    /// [`Fermi2dBlitSink::can_execute_2d_blit`] returned `false`.
+    pub blits_2d_cpu_fallback: u64,
     /// Inline Maxwell 3D constant buffer word updates written to GPU memory.
     pub cbuf_updates: u64,
     /// Maxwell 3D `CLEAR_SURFACE` operations dispatched to the 3D sink.
@@ -880,10 +884,14 @@ impl MaxwellChannelExecutor {
             MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
                 MaxwellEngineClass::Fermi2d => {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
-                        if let Some(sink_2d) = sinks.sink_2d.as_deref_mut()
-                            && sink_2d.can_execute_2d_blit(&blit)
-                        {
-                            sink_2d.blit_2d(&blit, bus)?;
+                        if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
+                            if sink_2d.can_execute_2d_blit(&blit) {
+                                sink_2d.blit_2d(&blit, bus)?;
+                            } else {
+                                self.execute_blit2d(&blit, bus)?;
+                                stats.blits_2d_cpu_fallback =
+                                    stats.blits_2d_cpu_fallback.saturating_add(1);
+                            }
                         } else {
                             self.execute_blit2d(&blit, bus)?;
                         }
@@ -6565,6 +6573,16 @@ mod tests {
                 })
             }
         }
+        struct Accept2dSink;
+        impl super::Fermi2dBlitSink for Accept2dSink {
+            fn blit_2d(
+                &mut self,
+                _op: &Maxwell2dBlitOp,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+        }
         let mut bus = MockGpuBus::new(0);
         let src_va = 0x2_0000_u64;
         let dst_va = 0x3_0000_u64;
@@ -6616,10 +6634,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stats_fb.blits_2d, 1);
+        assert_eq!(stats_fb.blits_2d_cpu_fallback, 1);
         let mut dst_px = [0_u8; 4];
         bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_px).unwrap();
         assert_eq!(dst_px, [0xAA, 0xBB, 0xCC, 0xDD]);
 
+        // BlockLinear destination also falls back cleanly to CPU `execute_blit2d` and increments
+        // `blits_2d_cpu_fallback` (#315 [B1], #316 [B1]).
+        bus.map_region(dst_va, 512);
         let mut bl_words = Vec::new();
         push_one(&mut bl_words, 3, fermi2d_reg::DST_BASE + 1, 0);
         push_one(
@@ -6629,8 +6651,8 @@ mod tests {
             0,
         );
         bus.write_words(pb_va, &bl_words);
-        assert_eq!(
-            exec.submit_gpfifo_with_all_sinks(
+        let stats_bl = exec
+            .submit_gpfifo_with_all_sinks(
                 WorkSeq::new(2),
                 &[make_gpfifo_entry(pb_va, bl_words.len())],
                 &mut bus,
@@ -6638,10 +6660,26 @@ mod tests {
                 &mut sink_compute,
                 &mut fb_sink,
             )
-            .unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "reject_fallback_2d_bl",
-            }
-        );
+            .unwrap();
+        assert_eq!(stats_bl.blits_2d, 1);
+        assert_eq!(stats_bl.blits_2d_cpu_fallback, 1);
+        let mut dst_bl_px = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_bl_px).unwrap();
+        assert_eq!(dst_bl_px, [0xAA, 0xBB, 0xCC, 0xDD]);
+
+        // When a connected sink accepts the blit (`can_execute_2d_blit == true`), fallback count is 0.
+        let mut ok_sink = Accept2dSink;
+        let stats_ok = exec
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(3),
+                &[make_gpfifo_entry(pb_va, bl_words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut ok_sink,
+            )
+            .unwrap();
+        assert_eq!(stats_ok.blits_2d, 1);
+        assert_eq!(stats_ok.blits_2d_cpu_fallback, 0);
     }
 }

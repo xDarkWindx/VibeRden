@@ -1530,7 +1530,7 @@ pub(super) fn emit_store_attr_inst(
 pub(super) fn emit_store_attr_vertex_inst(
     b: &mut SpirvBuilder<'_>,
     attr: AttrId,
-    vertex: ValueId,
+    _vertex: ValueId,
     value: ValueId,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<(), ShaderError> {
@@ -1545,21 +1545,25 @@ pub(super) fn emit_store_attr_vertex_inst(
         reason: "invalid per-vertex output attribute for tessellation control stage",
     })?;
     let var_id = b.declare_io_var(key)?;
-    let v_id = lookup_val(vertex, val_map)?;
+    // Per Vulkan/SPIR-V TessellationControl rules (`Vibeden OutputAccessChain`), per-vertex
+    // outputs must be indexed by `BuiltIn InvocationId` rather than an unbounded guest register.
+    let inv_var = b.declare_io_var(VarKey::InputInvocationId)?;
+    let inv_id = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[b.ty_u32, inv_id, inv_var]);
     let src_id = lookup_val(value, val_map)?;
     let ptr_id = b.alloc_id();
     if key == VarKey::OutputPointSize {
         push_op(
             &mut b.body,
             OP_ACCESS_CHAIN,
-            &[b.ty_ptr_out_f32, ptr_id, var_id, v_id],
+            &[b.ty_ptr_out_f32, ptr_id, var_id, inv_id],
         );
     } else {
         let comp_id = b.const_u32(comp);
         push_op(
             &mut b.body,
             OP_ACCESS_CHAIN,
-            &[b.ty_ptr_out_f32, ptr_id, var_id, v_id, comp_id],
+            &[b.ty_ptr_out_f32, ptr_id, var_id, inv_id, comp_id],
         );
     }
     push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
@@ -2836,7 +2840,10 @@ mod tests {
 
     #[test]
     fn w25b_laneid_wave64_mask_and_load_attr_vertex_clamp() {
-        use crate::backend::spirv::ops::{OP_BITWISE_AND, OP_CONSTANT, OP_EXT_INST};
+        use crate::backend::spirv::ops::{
+            BUILTIN_INVOCATION_ID, DEC_BUILT_IN, OP_ACCESS_CHAIN, OP_BITWISE_AND, OP_CONSTANT,
+            OP_DECORATE, OP_EXT_INST, OP_LOAD,
+        };
         use crate::contract::DeviceCaps;
         use crate::ir::{AttrId, SysVal, TessControlInfo};
 
@@ -2913,17 +2920,38 @@ mod tests {
         let tcs_load_spv = emit_spirv_with_config(&tcs_load, &tess_caps, &tess_cfg).unwrap();
         assert!(has_opcode(&tcs_load_spv, OP_EXT_INST));
         let mut has_const_31 = false;
+        let mut inv_var_id = None;
+        let mut inv_loaded_id = None;
+        let mut store_chain_uses_inv = false;
         let mut p = 5usize;
         while p < tcs_load_spv.len() {
             let wc = (tcs_load_spv[p] >> 16) as usize;
-            if (tcs_load_spv[p] & 0xFFFF) as u16 == OP_CONSTANT
-                && wc == 4
-                && tcs_load_spv[p.saturating_add(3)] == 31
-            {
+            let op = (tcs_load_spv[p] & 0xFFFF) as u16;
+            if op == OP_CONSTANT && wc == 4 && tcs_load_spv[p.saturating_add(3)] == 31 {
                 has_const_31 = true;
+            }
+            if op == OP_DECORATE
+                && wc == 4
+                && tcs_load_spv[p.saturating_add(2)] == DEC_BUILT_IN
+                && tcs_load_spv[p.saturating_add(3)] == BUILTIN_INVOCATION_ID
+            {
+                inv_var_id = Some(tcs_load_spv[p.saturating_add(1)]);
+            }
+            if op == OP_LOAD && wc >= 4 && inv_var_id == Some(tcs_load_spv[p.saturating_add(3)]) {
+                inv_loaded_id = Some(tcs_load_spv[p.saturating_add(2)]);
+            }
+            if op == OP_ACCESS_CHAIN
+                && wc >= 5
+                && inv_loaded_id == Some(tcs_load_spv[p.saturating_add(4)])
+            {
+                store_chain_uses_inv = true;
             }
             p = p.saturating_add(wc.max(1));
         }
         assert!(has_const_31);
+        assert!(
+            store_chain_uses_inv,
+            "TCS StoreAttrVertex must index output array by BuiltIn InvocationId (#304 [D5])"
+        );
     }
 }

@@ -471,7 +471,7 @@ impl LowerCtx<'_> {
         let vertex_reg = reg_field(raw, 39);
         let patch = ((raw >> 31) & 1) != 0;
         let output_read = ((raw >> 32) & 1) != 0;
-        if (usize::from(index_reg) != REG_RZ && self.header.stage != ShaderStage::Geometry)
+        if usize::from(index_reg) != REG_RZ
             || (patch && self.header.stage != ShaderStage::TessEval)
             || output_read
         {
@@ -529,15 +529,10 @@ impl LowerCtx<'_> {
                         self.header.stage,
                         ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
                     ) {
-                        let v_reg = if self.header.stage == ShaderStage::Geometry {
-                            index_reg
-                        } else {
-                            vertex_reg
-                        };
-                        let vertex = if usize::from(v_reg) == REG_RZ {
+                        let vertex = if usize::from(vertex_reg) == REG_RZ {
                             self.const_u32(0)
                         } else {
-                            self.read_u32(v_reg)
+                            self.read_u32(vertex_reg)
                         };
                         let val =
                             self.emit(Some(IrType::F32), Inst::LoadAttrVertex { attr, vertex });

@@ -583,8 +583,17 @@ mod tests {
                 | (255u64 << 8)
                 | 255
         };
-        let ald_r10 = (0xEFD8u64 << 48) | (0x70u64 << 20) | PRED_PT | (10u64 << 8);
-        let ald_rz = (0xEFD8u64 << 48) | (0x70u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        // GS ALD vertex index uses vertex_reg (bit 39..46), NOT index_reg (bit 8..15) (#304 [D1]).
+        let ald_r10 = (0xEFD8u64 << 48) | (10u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+        let ald_rz =
+            (0xEFD8u64 << 48) | (255u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let ald_bad_idx =
+            (0xEFD8u64 << 48) | (255u64 << 39) | (0x70u64 << 20) | PRED_PT | (10u64 << 8);
+        let gs_bad_idx = build_gs(&[enc_mov32i(10, 2), ald_bad_idx, enc_exit()]);
+        assert!(matches!(
+            lower_maxwell(&gs_hdr, &gs_bad_idx[80..], &cfg32),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
         let gs_s = build_gs(&[
             enc_mov32i(10, 2),
             ald_r10,

@@ -31,6 +31,7 @@ use viberden_hw_spec::maxwell::{
     TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor, WrapMode,
 };
 use viberden_policy::PolicySet;
+use viberden_session::ResolutionScale;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
@@ -92,6 +93,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub validation: bool,
     /// Optional ASCII case-insensitive substring filter for Vulkan adapter selection (`--gpu`).
     pub device_name_filter: Option<String>,
+    /// Internal rendering resolution scale (`--resolution-scale`, default `1x`).
+    pub resolution_scale: ResolutionScale,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -100,6 +103,7 @@ impl Default for VkMaxwell3dSinkConfig {
             policies: PolicySet::resolve(&[], None).effective,
             validation: false,
             device_name_filter: None,
+            resolution_scale: ResolutionScale::Native,
         }
     }
 }
@@ -2616,6 +2620,11 @@ impl WorkerState {
         {
             let _ = old.finish()?;
         }
+        if self.config.resolution_scale != ResolutionScale::Native {
+            return Err(VkBackendError::UnsupportedPacket(
+                "maxwell3d_sink_scaled_raw_transfer_unsupported",
+            ));
+        }
         if self.session.is_none() {
             let vk_cfg = VkHeadlessConfig {
                 require_validation: self.config.validation,
@@ -2632,7 +2641,8 @@ impl WorkerState {
                 target.height,
                 first_fmt,
                 &self.config.policies,
-            );
+            )
+            .with_resolution_scale(self.config.resolution_scale);
             session_cfg.depth_format = target
                 .depth_format
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
@@ -5563,6 +5573,7 @@ mod tests {
     use viberden_gpu_core::pipeline::GpuVAddrRange;
     use viberden_hw_spec::maxwell::{MaxwellRtFormat, i2m_reg};
     use viberden_policy::PolicySet;
+    use viberden_session::ResolutionScale;
     use viberden_shader::frontend::maxwell::pack_bundles;
     use viberden_shader::{
         CbufBinding, MaxwellHeader, PixelImap, ShaderStage, Texture2dBinding,
@@ -13931,6 +13942,7 @@ mod tests {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
                 device_name_filter: None,
+                ..VkMaxwell3dSinkConfig::default()
             }),
             rt_va: 0x0010_0000,
             cb_va,
@@ -14587,6 +14599,7 @@ mod tests {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
                 device_name_filter: None,
+                ..VkMaxwell3dSinkConfig::default()
             },
             false,
         );
@@ -18231,6 +18244,7 @@ mod tests {
                 policies: PolicySet::resolve(&[], None).effective,
                 validation: true,
                 device_name_filter: None,
+                ..VkMaxwell3dSinkConfig::default()
             },
             false,
         );
@@ -19170,5 +19184,119 @@ mod tests {
         );
         assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 0, 255, 255]);
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w27c_sink_forwards_resolution_scale_and_device_filter() {
+        assert_eq!(
+            VkMaxwell3dSinkConfig::default().resolution_scale,
+            ResolutionScale::Native
+        );
+
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs);
+        let pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (w, h), 0, 0, true);
+        bus.write_words(cmd_va, &pb);
+
+        // 1. ResolutionScale::Native renders & reads back cleanly with 0 VL errors.
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink_1x = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            resolution_scale: ResolutionScale::Native,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(cmd_va, pb.len())],
+            &mut bus,
+            &mut sink_1x,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 255, 0, 255]);
+        assert_eq!(sink_1x.finish().unwrap().error_count, 0);
+
+        // 2. Non-native ResolutionScale fails closed explicitly until Maxwell3dVkSession exposes
+        //    native-extent scaled raw RT upload/readback transfers.
+        let mut exec_2x = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(3, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink_2x = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            resolution_scale: ResolutionScale::Double,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(
+            exec_2x
+                .submit_gpfifo_with_3d_sink(
+                    WorkSeq::new(1),
+                    &[make_gpfifo_entry(cmd_va, pb.len())],
+                    &mut bus,
+                    &mut sink_2x,
+                )
+                .is_err()
+        );
+        assert!(
+            sink_2x
+                .last_vk_error()
+                .is_some_and(|e| e.contains("maxwell3d_sink_scaled_raw_transfer_unsupported"))
+        );
+
+        // 3. Non-matching `--gpu` device_name_filter fails closed cleanly.
+        let mut exec_bad = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(2, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink_bad = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            device_name_filter: Some(String::from("NonExistentGpuAdapter9999")),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(
+            exec_bad
+                .submit_gpfifo_with_3d_sink(
+                    WorkSeq::new(1),
+                    &[make_gpfifo_entry(cmd_va, pb.len())],
+                    &mut bus,
+                    &mut sink_bad,
+                )
+                .is_err()
+        );
     }
 }

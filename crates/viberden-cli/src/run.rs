@@ -1352,6 +1352,7 @@ impl CliMaxwellGpuBackend {
             policies: policies.clone(),
             validation: vk_validation,
             device_name_filter: None,
+            ..VkMaxwell3dSinkConfig::default()
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {

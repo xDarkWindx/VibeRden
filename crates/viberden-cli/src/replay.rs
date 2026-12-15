@@ -660,6 +660,7 @@ fn replay_maxwell_doc(
         policies: policies.clone(),
         validation: require_validation,
         device_name_filter: None,
+        ..VkMaxwell3dSinkConfig::default()
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;

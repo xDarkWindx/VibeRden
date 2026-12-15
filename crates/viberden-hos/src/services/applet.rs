@@ -38,6 +38,10 @@ pub const MAX_ALLOWED_VOLUME: f32 = 1.0;
 pub const DEFAULT_MAIN_APPLET_VOLUME: f32 = 0.25;
 /// Horizon OS `AppletMessage::FocusStateChanged` (`15`, `am_types.h`).
 pub const APPLET_MESSAGE_FOCUS_STATE_CHANGED: u32 = 15;
+/// Horizon OS `AppletId::Application` (`0x01`, `am_types.h`).
+pub const APPLET_ID_APPLICATION: u32 = 0x01;
+/// Horizon OS `HdcpAuthenticationState::Authenticated` (`1`).
+pub const HDCP_AUTHENTICATION_STATE_AUTHENTICATED: i32 = 1;
 /// Horizon OS `Set::PlatformRegion::Global` (`1`, `i32` wire value).
 pub const PLATFORM_REGION_GLOBAL: i32 = 1;
 /// Maximum byte capacity of a single `am::IStorage` created via `CreateStorage` (`16 MiB`).
@@ -124,6 +128,10 @@ struct AppletSystemEventState {
 
 /// Per-session mutable applet state shared across `appletOE`/`appletAE` sub-interfaces.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Horizon OS AppletState tracks independent boolean session flags across am sub-interfaces"
+)]
 pub struct AppletState {
     /// Deterministic Applet Resource User ID (`ARUID`).
     pub aruid: u64,
@@ -150,6 +158,20 @@ pub struct AppletState {
     pub message_queue: VecDeque<u32>,
     /// Lifecycle system-event state (`ICommonStateGetter::GetEventHandle` / `ReceiveMessage`).
     system_event: AppletSystemEventState,
+    /// Whether the applet currently holds the sleep lock (`RequestToAcquireSleepLock`).
+    pub sleep_lock_acquired: bool,
+    /// Shared sleep-lock event state (`ICommonStateGetter::GetAcquiredSleepLockEvent`).
+    sleep_lock_event: AppletSystemEventState,
+    /// Shared HDCP authentication state-change event (`GetHdcpAuthenticationStateChangeEvent`).
+    hdcp_state_changed_event: AppletSystemEventState,
+    /// Whether LCD backlight-off mode is enabled (`SetLcdBacklightOffEnabled`).
+    pub lcd_backlight_off_enabled: bool,
+    /// Whether short-pressing the HOME button is blocked (`!SetHandlingHomeButtonShortPressedEnabled`).
+    pub home_button_short_pressed_blocked: bool,
+    /// Set to `true` by `SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled` (cmd `900`).
+    pub request_exit_to_library_applet_at_execute_next_program_enabled: bool,
+    /// Whether 3D VR mode is enabled (`BeginVrMode3d` / `EndVrMode3d` / `IsVrModeEnabled3d`).
+    pub vr_mode_enabled_3d: bool,
     /// Power and VR mode flags (`vr_mode_enabled`, `auto_sleep_disabled`).
     pub power_flags: AppletPowerFlags,
     /// Idle-time detection extension (`0` = Disabled, `1` = Extended, `2` = `ExtendedUnsafe`).
@@ -234,6 +256,21 @@ impl AppletState {
                 handle: None,
                 holders: 0,
             },
+            sleep_lock_acquired: false,
+            sleep_lock_event: AppletSystemEventState {
+                focus_state_changed_pending: false,
+                handle: None,
+                holders: 0,
+            },
+            hdcp_state_changed_event: AppletSystemEventState {
+                focus_state_changed_pending: false,
+                handle: None,
+                holders: 0,
+            },
+            lcd_backlight_off_enabled: false,
+            home_button_short_pressed_blocked: false,
+            request_exit_to_library_applet_at_execute_next_program_enabled: false,
+            vr_mode_enabled_3d: false,
             power_flags: AppletPowerFlags {
                 vr_mode_enabled: false,
                 auto_sleep_disabled: false,
@@ -405,6 +442,26 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 10,
+        name: "RequestToAcquireSleepLock",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "ReleaseSleepLock",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "ReleaseSleepLockTransiently",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 13,
+        name: "GetAcquiredSleepLockEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 30,
         name: "GetHomeButtonReaderLockAccessor",
         status: ServiceCmdStatus::Implemented,
@@ -430,6 +487,21 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 52,
+        name: "SetLcdBacklighOffEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 53,
+        name: "BeginVrModeEx",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 54,
+        name: "EndVrModeEx",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 55,
         name: "IsInControllerFirmwareUpdateSection",
         status: ServiceCmdStatus::Implemented,
@@ -445,13 +517,63 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 62,
+        name: "GetHdcpAuthenticationState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 63,
+        name: "GetHdcpAuthenticationStateChangeEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 66,
         name: "SetCpuBoostMode",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 68,
+        name: "GetBuiltInDisplayType",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "SetHandlingHomeButtonShortPressedEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 120,
+        name: "GetAppletLaunchedHistory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 200,
+        name: "GetOperationModeSystemInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 300,
         name: "GetSettingsPlatformRegion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 900,
+        name: "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1000,
+        name: "BeginVrMode3d",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1001,
+        name: "EndVrMode3d",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1002,
+        name: "IsVrModeEnabled3d",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -924,6 +1046,8 @@ pub struct CommonStateGetter {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
     event_handle: Option<KernelObjectHandle>,
+    sleep_lock_event: Option<KernelObjectHandle>,
+    hdcp_state_changed_event: Option<KernelObjectHandle>,
     resolution_change_event: Option<KernelObjectHandle>,
 }
 
@@ -935,8 +1059,130 @@ impl CommonStateGetter {
             service,
             state,
             event_handle: None,
+            sleep_lock_event: None,
+            hdcp_state_changed_event: None,
             resolution_change_event: None,
         }
+    }
+
+    fn acquire_shared_event(
+        state: &Arc<Mutex<AppletState>>,
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+        select: fn(&mut AppletState) -> (&mut AppletSystemEventState, bool),
+    ) -> IpcResponse {
+        let obj_h = {
+            let Ok(mut guard) = state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            if let Some(existing) = *slot {
+                existing
+            } else {
+                let (ev_state, initial_signal) = select(&mut guard);
+                if let Some(shared) = ev_state.handle {
+                    ev_state.holders = ev_state.holders.saturating_add(1);
+                    *slot = Some(shared);
+                    shared
+                } else {
+                    match ctx.create_owned_event(initial_signal) {
+                        Ok(h) => {
+                            ev_state.handle = Some(h);
+                            ev_state.holders = ev_state.holders.saturating_add(1);
+                            *slot = Some(h);
+                            h
+                        }
+                        Err(rc) => return IpcResponse::err(rc),
+                    }
+                }
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
+    fn release_shared_event(
+        state: &Arc<Mutex<AppletState>>,
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+        select: fn(&mut AppletState) -> &mut AppletSystemEventState,
+    ) {
+        if let Some(obj_h) = slot.take() {
+            let release = if let Ok(mut guard) = state.lock() {
+                let ev_state = select(&mut guard);
+                ev_state.holders = ev_state.holders.saturating_sub(1);
+                if ev_state.holders == 0 {
+                    ev_state.handle = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if release {
+                let _ = ctx.release_service_ref(obj_h);
+            }
+        }
+    }
+
+    fn handle_sleep_lock_update(&self, ctx: &mut IpcContext<'_>, acquire: bool) -> IpcResponse {
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        guard.sleep_lock_acquired = acquire;
+        if let Some(ev) = guard.sleep_lock_event.handle {
+            if acquire {
+                let _ = ctx.signal_event(ev);
+            } else {
+                let _ = ctx.clear_event(ev);
+            }
+        }
+        IpcResponse::ok()
+    }
+
+    fn handle_applet_launched_history(req: &IpcRequest<'_>) -> IpcResponse {
+        let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        if out_cap >= 4 {
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: 1_i32.to_le_bytes().to_vec(),
+                out_buffers_b: vec![(0, APPLET_ID_APPLICATION.to_le_bytes().to_vec())],
+                out_buffers_c: Vec::new(),
+                out_objects: Vec::new(),
+                always_move_handles: false,
+            }
+        } else {
+            IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec())
+        }
+    }
+
+    fn handle_bool_state_cmd(
+        &self,
+        req: &IpcRequest<'_>,
+        apply: fn(&mut AppletState, bool),
+    ) -> IpcResponse {
+        let Some(&flag) = req.raw_in.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        apply(&mut guard, flag != 0);
+        IpcResponse::ok()
+    }
+
+    fn handle_unit_state_cmd(&self, apply: fn(&mut AppletState)) -> IpcResponse {
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        apply(&mut guard);
+        IpcResponse::ok()
     }
 
     fn get_or_create_event(
@@ -1031,40 +1277,10 @@ impl ServiceHandler for CommonStateGetter {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => {
-                let obj_h = {
-                    let Ok(mut guard) = self.state.lock() else {
-                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                    };
-                    if let Some(existing) = self.event_handle {
-                        existing
-                    } else if let Some(shared) = guard.system_event.handle {
-                        guard.system_event.holders = guard.system_event.holders.saturating_add(1);
-                        self.event_handle = Some(shared);
-                        shared
-                    } else {
-                        let initial_signal = guard.should_signal_system_event();
-                        match ctx.create_owned_event(initial_signal) {
-                            Ok(h) => {
-                                guard.system_event.handle = Some(h);
-                                guard.system_event.holders =
-                                    guard.system_event.holders.saturating_add(1);
-                                self.event_handle = Some(h);
-                                h
-                            }
-                            Err(rc) => return IpcResponse::err(rc),
-                        }
-                    }
-                };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::CopyHandle(obj_h)],
-                    always_move_handles: false,
-                }
-            }
+            0 => Self::acquire_shared_event(&self.state, &mut self.event_handle, ctx, |s| {
+                let initial = s.should_signal_system_event();
+                (&mut s.system_event, initial)
+            }),
             1 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -1102,6 +1318,12 @@ impl ServiceHandler for CommonStateGetter {
                 };
                 IpcResponse::ok_raw(vec![guard.focus_state as u8])
             }
+            10 => self.handle_sleep_lock_update(ctx, true),
+            11 | 12 => self.handle_sleep_lock_update(ctx, false),
+            13 => Self::acquire_shared_event(&self.state, &mut self.sleep_lock_event, ctx, |s| {
+                let initial = s.sleep_lock_acquired;
+                (&mut s.sleep_lock_event, initial)
+            }),
             30 => self.make_lock_accessor(),
             31 | 32 => {
                 if read_u32_le(req.raw_in, 0).is_none() {
@@ -1115,20 +1337,42 @@ impl ServiceHandler for CommonStateGetter {
                 };
                 IpcResponse::ok_raw(vec![u8::from(guard.power_flags.vr_mode_enabled)])
             }
-            51 => {
-                let Some(&enabled) = req.raw_in.first() else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                guard.power_flags.vr_mode_enabled = enabled != 0;
-                IpcResponse::ok()
-            }
+            51 => self.handle_bool_state_cmd(req, |s, en| s.power_flags.vr_mode_enabled = en),
+            52 => self.handle_bool_state_cmd(req, |s, en| s.lcd_backlight_off_enabled = en),
+            53 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = true),
+            54 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = false),
             60 => self.handle_default_display_resolution(),
             61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
+            62 => IpcResponse::ok_raw(
+                HDCP_AUTHENTICATION_STATE_AUTHENTICATED
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            63 => Self::acquire_shared_event(
+                &self.state,
+                &mut self.hdcp_state_changed_event,
+                ctx,
+                |s| (&mut s.hdcp_state_changed_event, false),
+            ),
             66 => self.handle_set_cpu_boost_mode(req),
+            68 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
+            100 => {
+                self.handle_bool_state_cmd(req, |s, en| s.home_button_short_pressed_blocked = !en)
+            }
+            120 => Self::handle_applet_launched_history(req),
+            200 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
             300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
+            900 => self.handle_unit_state_cmd(|s| {
+                s.request_exit_to_library_applet_at_execute_next_program_enabled = true;
+            }),
+            1000 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = true),
+            1001 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = false),
+            1002 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(vec![u8::from(guard.vr_mode_enabled_3d)])
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1137,22 +1381,15 @@ impl ServiceHandler for CommonStateGetter {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
-        if let Some(obj_h) = self.event_handle.take() {
-            let release = if let Ok(mut guard) = self.state.lock() {
-                guard.system_event.holders = guard.system_event.holders.saturating_sub(1);
-                if guard.system_event.holders == 0 {
-                    guard.system_event.handle = None;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if release {
-                let _ = ctx.release_service_ref(obj_h);
-            }
-        }
+        Self::release_shared_event(&self.state, &mut self.event_handle, ctx, |s| {
+            &mut s.system_event
+        });
+        Self::release_shared_event(&self.state, &mut self.sleep_lock_event, ctx, |s| {
+            &mut s.sleep_lock_event
+        });
+        Self::release_shared_event(&self.state, &mut self.hdcp_state_changed_event, ctx, |s| {
+            &mut s.hdcp_state_changed_event
+        });
         if let Some(obj_h) = self.resolution_change_event.take() {
             let _ = ctx.release_service_ref(obj_h);
         }
@@ -5022,5 +5259,388 @@ mod tests {
 
         router.reclaim_session(&mut kernel, sc);
         assert_eq!(kernel.service_ref_count(obj1), 0);
+    }
+
+    fn setup_applet_csg_test() -> (
+        KernelState,
+        KernelObjectHandle,
+        Arc<Mutex<AppletState>>,
+        IpcRouter,
+        MockGuestMem,
+        KernelObjectHandle,
+    ) {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let state = Arc::new(Mutex::new(AppletState::new()));
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        let oe_state = Arc::clone(&state);
+        reg.register("appletOE", move || {
+            Box::new(ApplicationProxyService::with_state(Arc::clone(&oe_state)))
+        })
+        .expect("register appletOE");
+        let mut router = IpcRouter::with_registry_and_sd(
+            reg,
+            Box::new(crate::services::sd_fs::MemorySdFs::new()),
+        )
+        .expect("router");
+        let mut mem = MockGuestMem::new();
+        let (_oe_gh, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &0_u64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(proxy_resp.result, ResultCode::SUCCESS);
+        let proxy = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+        (kernel, caller, state, router, mem, proxy)
+    }
+
+    #[test]
+    fn common_state_getter_sleep_lock_and_hdcp_events_lifecycle() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let csg_req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+        let csg1_h =
+            send_cmif(&mut router, &mut kernel, caller, proxy, &mut mem, &csg_req).move_handles[0];
+        let csg1 = resolve_move_session(&kernel, csg1_h);
+        let csg2_h =
+            send_cmif(&mut router, &mut kernel, caller, proxy, &mut mem, &csg_req).move_handles[0];
+        let csg2 = resolve_move_session(&kernel, csg2_h);
+
+        let call = |r: &mut IpcRouter,
+                    k: &mut KernelState,
+                    m: &mut MockGuestMem,
+                    sess: KernelObjectHandle,
+                    cmd: u32| {
+            send_cmif(
+                r,
+                k,
+                caller,
+                sess,
+                m,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            )
+        };
+
+        // Cmd 10 before cmd 13 -> event created initially signaled.
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, csg1, 10).result,
+            ResultCode::SUCCESS
+        );
+        assert!(state.lock().expect("lock").sleep_lock_acquired);
+
+        let ev_a = call(&mut router, &mut kernel, &mut mem, csg1, 13);
+        let ev_a2 = call(&mut router, &mut kernel, &mut mem, csg1, 13);
+        let ev_b = call(&mut router, &mut kernel, &mut mem, csg2, 13);
+        assert_eq!(ev_a.result, ResultCode::SUCCESS);
+        let sl_obj = kernel
+            .handle_table()
+            .resolve_without_pseudo(ev_a.copy_handles[0])
+            .expect("sl_obj");
+        assert_eq!(
+            kernel
+                .handle_table()
+                .resolve_without_pseudo(ev_a2.copy_handles[0])
+                .expect("sl_a2"),
+            sl_obj
+        );
+        assert_eq!(
+            kernel
+                .handle_table()
+                .resolve_without_pseudo(ev_b.copy_handles[0])
+                .expect("sl_b"),
+            sl_obj
+        );
+        assert_eq!(
+            kernel.objects().get(sl_obj).expect("ev").is_signaled(),
+            Some(true)
+        );
+
+        // Cmd 11 clears sleep lock + event; cmd 10 re-signals; cmd 12 clears transiently.
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, csg1, 11).result,
+            ResultCode::SUCCESS
+        );
+        assert!(!state.lock().expect("lock").sleep_lock_acquired);
+        assert_eq!(
+            kernel.objects().get(sl_obj).expect("ev").is_signaled(),
+            Some(false)
+        );
+
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, csg1, 10).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            kernel.objects().get(sl_obj).expect("ev").is_signaled(),
+            Some(true)
+        );
+
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, csg1, 12).result,
+            ResultCode::SUCCESS
+        );
+        assert!(!state.lock().expect("lock").sleep_lock_acquired);
+        assert_eq!(
+            kernel.objects().get(sl_obj).expect("ev").is_signaled(),
+            Some(false)
+        );
+
+        // Cmd 62 (GetHdcpAuthenticationState == 1) and Cmd 63 (shared event, initially unsignaled).
+        let hdcp_state = call(&mut router, &mut kernel, &mut mem, csg1, 62);
+        assert_eq!(hdcp_state.result, ResultCode::SUCCESS);
+        assert_eq!(&hdcp_state.raw_out[..4], &1_i32.to_le_bytes());
+
+        let hdcp_ev1 = call(&mut router, &mut kernel, &mut mem, csg1, 63);
+        let hdcp_ev2 = call(&mut router, &mut kernel, &mut mem, csg2, 63);
+        let hdcp_obj = kernel
+            .handle_table()
+            .resolve_without_pseudo(hdcp_ev1.copy_handles[0])
+            .expect("hdcp_obj");
+        assert_eq!(
+            kernel
+                .handle_table()
+                .resolve_without_pseudo(hdcp_ev2.copy_handles[0])
+                .expect("hdcp2"),
+            hdcp_obj
+        );
+        assert_eq!(
+            kernel.objects().get(hdcp_obj).expect("ev").is_signaled(),
+            Some(false)
+        );
+
+        // Reclaiming csg1 keeps refcount == 1 while csg2 holds both events; reclaiming csg2 drops to 0.
+        router.reclaim_session(&mut kernel, csg1);
+        assert_eq!(kernel.service_ref_count(sl_obj), 1);
+        assert_eq!(kernel.service_ref_count(hdcp_obj), 1);
+        router.reclaim_session(&mut kernel, csg2);
+        assert_eq!(kernel.service_ref_count(sl_obj), 0);
+        assert_eq!(kernel.service_ref_count(hdcp_obj), 0);
+    }
+
+    #[test]
+    fn common_state_getter_display_vr_history_and_exit_to_library_applet() {
+        use crate::services::test_harness::{BUF_B0_VA, resolve_move_session};
+
+        let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let csg_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let csg = resolve_move_session(&kernel, csg_resp.move_handles[0]);
+
+        let build_exact_empty = |cmd_id: u32| {
+            let mut buf = build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, &[]);
+            let w1 = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            buf[4..8].copy_from_slice(&((w1 & !0x3FF) | 6).to_le_bytes());
+            buf
+        };
+        let call =
+            |r: &mut IpcRouter, k: &mut KernelState, m: &mut MockGuestMem, cmd: u32, raw: &[u8]| {
+                send_cmif(
+                    r,
+                    k,
+                    caller,
+                    csg,
+                    m,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+                )
+            };
+
+        // Cmd 52 (SetLcdBacklightOffEnabled): fail-closed on empty, stores bool otherwise.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg,
+                &mut mem,
+                &build_exact_empty(52)
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 52, &[1]).result,
+            ResultCode::SUCCESS
+        );
+        assert!(state.lock().expect("lock").lcd_backlight_off_enabled);
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 52, &[0]).result,
+            ResultCode::SUCCESS
+        );
+        assert!(!state.lock().expect("lock").lcd_backlight_off_enabled);
+
+        // Cmd 53 / 54 (BeginVrModeEx / EndVrModeEx) + Cmd 50 (IsVrModeEnabled).
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 53, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 50, &[]).raw_out[0],
+            1
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 54, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 50, &[]).raw_out[0],
+            0
+        );
+
+        // Cmd 68 (GetBuiltInDisplayType == 0) & Cmd 200 (GetOperationModeSystemInfo == 0).
+        let disp = call(&mut router, &mut kernel, &mut mem, 68, &[]);
+        assert_eq!(disp.result, ResultCode::SUCCESS);
+        assert_eq!(&disp.raw_out[..4], &0_i32.to_le_bytes());
+        let sys_info = call(&mut router, &mut kernel, &mut mem, 200, &[]);
+        assert_eq!(sys_info.result, ResultCode::SUCCESS);
+        assert_eq!(&sys_info.raw_out[..4], &0_u32.to_le_bytes());
+
+        // Cmd 100 (SetHandlingHomeButtonShortPressedEnabled): fail-closed on empty, stores !enabled.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg,
+                &mut mem,
+                &build_exact_empty(100)
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 100, &[0]).result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            state
+                .lock()
+                .expect("lock")
+                .home_button_short_pressed_blocked
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 100, &[1]).result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            !state
+                .lock()
+                .expect("lock")
+                .home_button_short_pressed_blocked
+        );
+
+        // Cmd 120 (GetAppletLaunchedHistory): buffer < 4 B -> count=0; >= 4 B -> count=1 + Application.
+        let h_empty = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[crate::ipc::wire::BufferDescriptorABW {
+                    address: BUF_B0_VA,
+                    size: 3,
+                    flags: 0,
+                }],
+                &[],
+                120,
+                &[],
+            ),
+        );
+        assert_eq!(h_empty.result, ResultCode::SUCCESS);
+        assert_eq!(&h_empty.raw_out[..4], &0_i32.to_le_bytes());
+
+        mem.write_raw(BUF_B0_VA, &[0xFF; 8]);
+        let h_ok = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[crate::ipc::wire::BufferDescriptorABW {
+                    address: BUF_B0_VA,
+                    size: 4,
+                    flags: 0,
+                }],
+                &[],
+                120,
+                &[],
+            ),
+        );
+        assert_eq!(h_ok.result, ResultCode::SUCCESS);
+        assert_eq!(&h_ok.raw_out[..4], &1_i32.to_le_bytes());
+        assert_eq!(
+            mem.read_raw(BUF_B0_VA, 4),
+            APPLET_ID_APPLICATION.to_le_bytes()
+        );
+
+        // Cmd 900 (0x384, SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled).
+        assert!(
+            !state
+                .lock()
+                .expect("lock")
+                .request_exit_to_library_applet_at_execute_next_program_enabled
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 900, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            state
+                .lock()
+                .expect("lock")
+                .request_exit_to_library_applet_at_execute_next_program_enabled
+        );
+
+        // Cmd 1000 / 1001 / 1002 (BeginVrMode3d / EndVrMode3d / IsVrModeEnabled3d).
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 1002, &[]).raw_out[0],
+            0
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 1000, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 1002, &[]).raw_out[0],
+            1
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 1001, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut router, &mut kernel, &mut mem, 1002, &[]).raw_out[0],
+            0
+        );
     }
 }

@@ -182,7 +182,16 @@ const AM_COMMON_STATE_GETTER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(90, "SetPerformanceConfigurationChangedNotification"),
     cmd!(91, "GetCurrentPerformanceConfiguration"),
     cmd!(100, "SetHandlingHomeButtonShortPressedEnabled"),
+    cmd!(120, "GetAppletLaunchedHistory"),
+    cmd!(200, "GetOperationModeSystemInfo"),
     cmd!(300, "GetSettingsPlatformRegion"),
+    cmd!(
+        900,
+        "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled"
+    ),
+    cmd!(1000, "BeginVrMode3d"),
+    cmd!(1001, "EndVrMode3d"),
+    cmd!(1002, "IsVrModeEnabled3d"),
 ];
 
 const AM_DEBUG_FUNCTIONS_CMDS: &[CommandCatalogEntry] = &[

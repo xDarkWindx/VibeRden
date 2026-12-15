@@ -89,7 +89,7 @@ pub enum PresentAaMode {
     None,
     /// Fast Approximate Anti-Aliasing (1 pass).
     Fxaa,
-    /// Subpixel Morphological Anti-Aliasing (3 passes).
+    /// Subpixel Morphological Anti-Aliasing (single-pass `SmaaLuma`).
     Smaa,
 }
 
@@ -118,10 +118,11 @@ const PRESENT_AA_SPEC_FXAA: PresentAaSpec = PresentAaSpec {
     pass_count: 1,
     requires_linear_filtering: true,
 };
+/// Single-pass luma edge-guided anti-aliasing (`SmaaLuma` in `present_passes.rs`).
 const PRESENT_AA_SPEC_SMAA: PresentAaSpec = PresentAaSpec {
     mode: PresentAaMode::Smaa,
     display_name: "SMAA",
-    pass_count: 3,
+    pass_count: 1,
     requires_linear_filtering: true,
 };
 
@@ -1123,7 +1124,7 @@ mod tests {
         assert!(!PresentAaMode::None.spec().requires_linear_filtering);
         assert_eq!(PresentAaMode::Fxaa.spec().pass_count, 1);
         assert!(PresentAaMode::Fxaa.spec().requires_linear_filtering);
-        assert_eq!(PresentAaMode::Smaa.spec().pass_count, 3);
+        assert_eq!(PresentAaMode::Smaa.spec().pass_count, 1);
         assert!(PresentAaMode::Smaa.spec().requires_linear_filtering);
         assert_eq!(
             PresentAaMode::from_str("bogus"),

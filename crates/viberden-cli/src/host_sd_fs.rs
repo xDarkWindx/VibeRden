@@ -242,21 +242,28 @@ impl HostSdFs {
         }
     }
 
-    fn rebase_dir_dirty_paths(&mut self, old: &NormalizedSdPath, new: &NormalizedSdPath) {
-        let keys: Vec<NormalizedSdPath> = self
-            .dirty_paths
-            .iter()
-            .filter(|k| k.is_descendant_of(old))
-            .cloned()
-            .collect();
-        for key in keys {
-            if self.dirty_paths.remove(&key)
-                && let Some(suffix) = key.as_str().strip_prefix(old.as_str())
-                && let Ok(rebased) =
-                    NormalizedSdPath::parse_str(&format!("{}{suffix}", new.as_str()))
-            {
-                let _ = self.dirty_paths.insert(rebased);
-            }
+    fn plan_rebase_dir_dirty_paths(
+        &self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<Vec<(NormalizedSdPath, NormalizedSdPath)>, ResultCode> {
+        let mut plan = Vec::new();
+        for key in self.dirty_paths.iter().filter(|k| k.is_descendant_of(old)) {
+            let suffix = key
+                .as_str()
+                .strip_prefix(old.as_str())
+                .ok_or(ResultCode::FS_INVALID_PATH)?;
+            let rebased = NormalizedSdPath::parse_str(&format!("{}{suffix}", new.as_str()))
+                .map_err(|_| ResultCode::FS_INVALID_PATH)?;
+            plan.push((key.clone(), rebased));
+        }
+        Ok(plan)
+    }
+
+    fn apply_rebase_dir_dirty_paths(&mut self, plan: Vec<(NormalizedSdPath, NormalizedSdPath)>) {
+        for (old_key, new_key) in plan {
+            let _ = self.dirty_paths.remove(&old_key);
+            let _ = self.dirty_paths.insert(new_key);
         }
     }
 }
@@ -458,9 +465,10 @@ impl VirtualSdFs for HostSdFs {
         if self.has_open_descendant(old) {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
+        let rebased_dirty = self.plan_rebase_dir_dirty_paths(old, new)?;
         fs::rename(&src, &dst).map_err(|e| map_io_error(&e))?;
         self.rebase_dir_timestamps(old, new);
-        self.rebase_dir_dirty_paths(old, new);
+        self.apply_rebase_dir_dirty_paths(rebased_dirty);
         Ok(())
     }
 
@@ -1712,5 +1720,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rename_dir_prevalidates_dirty_paths_atomically_before_host_rename() {
+        let tmp = SdTempDir::new("w25_d1_b2_rename_dir_atomic");
+        let mut sdfs = HostSdFs::new(&tmp.0).unwrap();
+
+        let seg_a = "d".repeat(200);
+        let seg_b = "e".repeat(200);
+        let seg_c = "f".repeat(200);
+        let dir_a = NormalizedSdPath::parse_str("/a").unwrap();
+        let dir_1 = NormalizedSdPath::parse_str(&format!("/a/{seg_a}")).unwrap();
+        let dir_2 = NormalizedSdPath::parse_str(&format!("/a/{seg_a}/{seg_b}")).unwrap();
+        let file_p = NormalizedSdPath::parse_str(&format!("/a/{seg_a}/{seg_b}/{seg_c}")).unwrap();
+        sdfs.create_dir(&dir_a).unwrap();
+        sdfs.create_dir(&dir_1).unwrap();
+        sdfs.create_dir(&dir_2).unwrap();
+        sdfs.create_file(&file_p, 4).unwrap();
+        let rw = SdOpenMode::from_raw(3).unwrap();
+        let fid = sdfs.open_file(&file_p, rw).unwrap();
+        sdfs.write_file(fid, 0, b"SYNC", false).unwrap();
+        sdfs.close_file(fid);
+        assert_eq!(sdfs.dirty_path_count(), 1);
+
+        // Renaming `/a` to `/<220-byte-name>` would push the dirty descendant past 0x300 (768) bytes.
+        // Must fail closed BEFORE touching the host filesystem or dirty_paths (#303 [B2]).
+        let long_dir = NormalizedSdPath::parse_str(&format!("/{}", "x".repeat(220))).unwrap();
+        assert_eq!(
+            sdfs.rename_dir(&dir_a, &long_dir),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(sdfs.entry_type(&dir_a), Ok(SdEntryType::Directory));
+        assert_eq!(
+            sdfs.entry_type(&long_dir),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        assert_eq!(sdfs.dirty_path_count(), 1);
+
+        // Valid rename rebases dirty_paths atomically, and commit() syncs the rebased file cleanly.
+        let dir_b = NormalizedSdPath::parse_str("/b").unwrap();
+        sdfs.rename_dir(&dir_a, &dir_b).unwrap();
+        assert_eq!(sdfs.dirty_path_count(), 1);
+        let before_syncs = sdfs.closed_dirty_syncs();
+        sdfs.commit().unwrap();
+        assert_eq!(sdfs.dirty_path_count(), 0);
+        assert_eq!(sdfs.closed_dirty_syncs(), before_syncs + 1);
     }
 }

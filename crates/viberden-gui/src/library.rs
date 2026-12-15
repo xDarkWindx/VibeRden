@@ -1,6 +1,6 @@
 //! Game library directory scanner for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,10 +38,10 @@ impl GameKind {
         }
     }
 
-    /// Returns true if `viberden-cli run` can execute this format directly (`.nro`, `ExeFS`, `.nsp`).
+    /// Returns true if `viberden-cli run` can execute this format directly (`.nro`, `ExeFS`, `.nsp`, `.xci`).
     #[must_use]
     pub(crate) const fn is_runnable_phase1(self) -> bool {
-        matches!(self, Self::Nro | Self::ExeFs | Self::Nsp)
+        matches!(self, Self::Nro | Self::ExeFs | Self::Nsp | Self::Xci)
     }
 }
 
@@ -62,11 +62,51 @@ pub(crate) struct GameEntry {
     pub(crate) metadata: LibraryMetadata,
     /// Lazy artwork sources (decoded on-demand when visible).
     pub(crate) artwork: GameArtwork,
+    /// Optional auto-associated title update package (`...800`) sharing the base Title ID.
+    pub(crate) update_path: Option<PathBuf>,
+    /// Optional auto-associated DLC package (`...001+`) sharing the base Title ID.
+    pub(crate) dlc_path: Option<PathBuf>,
+}
+
+/// Companion update and DLC packages discovered during a library scan, keyed by base Title ID.
+#[derive(Default)]
+struct CompanionPackages {
+    /// Highest-version update `(version_num, path)` per formatted base Title ID.
+    updates: BTreeMap<String, (u64, PathBuf)>,
+    /// First deterministically ordered DLC path per formatted base Title ID.
+    dlcs: BTreeMap<String, PathBuf>,
+}
+
+impl CompanionPackages {
+    fn record(&mut self, tid: u64, stem: &str, path: PathBuf) {
+        let base_tid = format_title_id(tid & !0xFFF);
+        if (tid & 0xFFF) == 0x800 {
+            let ver = extract_version_from_name(stem).unwrap_or(0);
+            let replace = match self.updates.get(&base_tid) {
+                None => true,
+                Some((cur_ver, cur_path)) => {
+                    ver > *cur_ver || (ver == *cur_ver && path > *cur_path)
+                }
+            };
+            if replace {
+                self.updates.insert(base_tid, (ver, path));
+            }
+        } else {
+            let replace = match self.dlcs.get(&base_tid) {
+                None => true,
+                Some(cur_path) => path < *cur_path,
+            };
+            if replace {
+                self.dlcs.insert(base_tid, path);
+            }
+        }
+    }
 }
 
 /// Scans `dirs` (up to 2 levels deep) for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
 ///
-/// Updates/DLCs (`(title_id & 0xFFF) != 0`) are skipped so they never duplicate base games.
+/// Updates (`...800`) and DLCs (`...001+`) are associated with their matching base title by
+/// base Title ID (`tid & !0xFFF`) instead of duplicating base entries.
 #[must_use]
 pub(crate) fn scan_game_dirs(
     dirs: &[String],
@@ -76,6 +116,7 @@ pub(crate) fn scan_game_dirs(
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut companions = CompanionPackages::default();
 
     for raw in dirs {
         let root = Path::new(raw);
@@ -85,8 +126,20 @@ pub(crate) fn scan_game_dirs(
             meta_root.as_deref(),
             &mut seen,
             &mut entries,
+            &mut companions,
             &mut diagnostics,
         );
+    }
+
+    for entry in &mut entries {
+        if let Some(ref tid) = entry.title_id {
+            if let Some((_, upd)) = companions.updates.get(tid) {
+                entry.update_path = Some(upd.clone());
+            }
+            if let Some(dlc) = companions.dlcs.get(tid) {
+                entry.dlc_path = Some(dlc.clone());
+            }
+        }
     }
 
     entries.sort_by_key(|e| e.title.to_lowercase());
@@ -99,6 +152,7 @@ fn scan_dir_recursive(
     meta_root: Option<&Path>,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<GameEntry>,
+    companions: &mut CompanionPackages,
     diagnostics: &mut Vec<String>,
 ) {
     const MAX_SCAN_DEPTH: usize = 2;
@@ -134,7 +188,7 @@ fn scan_dir_recursive(
                     GameKind::Xci
                 };
                 if seen.insert(path.clone())
-                    && let Some(entry) = build_package_entry(&path, kind, meta_root)
+                    && let Some(entry) = build_package_entry(&path, kind, meta_root, companions)
                 {
                     out.push(entry);
                 }
@@ -146,6 +200,7 @@ fn scan_dir_recursive(
                 meta_root,
                 seen,
                 out,
+                companions,
                 diagnostics,
             );
         }
@@ -190,6 +245,8 @@ fn build_nro_entry(path: &Path, meta_root: Option<&Path>) -> GameEntry {
         size_bytes,
         metadata,
         artwork,
+        update_path: None,
+        dlc_path: None,
     }
 }
 
@@ -229,16 +286,24 @@ fn build_exefs_entry(dir: &Path, meta_root: Option<&Path>) -> GameEntry {
         size_bytes,
         metadata,
         artwork,
+        update_path: None,
+        dlc_path: None,
     }
 }
 
-fn build_package_entry(path: &Path, kind: GameKind, meta_root: Option<&Path>) -> Option<GameEntry> {
+fn build_package_entry(
+    path: &Path,
+    kind: GameKind,
+    meta_root: Option<&Path>,
+    companions: &mut CompanionPackages,
+) -> Option<GameEntry> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Jogo");
     let tid_u64 = extract_title_id_from_name(stem);
     if let Some(tid) = tid_u64
         && !is_base_title_id(tid)
     {
-        // Skip updates (...800) and DLCs (...001+) so they never duplicate base games.
+        // Associate updates (...800) and DLCs (...001+) with their base game by base Title ID.
+        companions.record(tid, stem, path.to_path_buf());
         return None;
     }
     let title_id = tid_u64.map(format_title_id);
@@ -261,7 +326,29 @@ fn build_package_entry(path: &Path, kind: GameKind, meta_root: Option<&Path>) ->
         size_bytes,
         metadata,
         artwork,
+        update_path: None,
+        dlc_path: None,
     })
+}
+
+/// Extracts numeric version from `[v131072]` tags in Switch package filenames.
+fn extract_version_from_name(stem: &str) -> Option<u64> {
+    let mut rest = stem;
+    while let Some((_, after)) = rest.split_once('[') {
+        let Some((inner, tail)) = after.split_once(']') else {
+            break;
+        };
+        let inner = inner.trim();
+        if let Some(digits) = inner.strip_prefix('v').or_else(|| inner.strip_prefix('V'))
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(ver) = digits.parse::<u64>()
+        {
+            return Some(ver);
+        }
+        rest = tail;
+    }
+    None
 }
 
 fn is_exefs_dir(dir: &Path) -> bool {
@@ -321,7 +408,10 @@ mod tests {
         fs::write(tmp.join("my_exefs/main"), b"NSO01234").unwrap();
         fs::write(tmp.join("my_exefs/main.npdm"), b"META").unwrap();
         fs::write(tmp.join("Zelda [0100ABCDEF000000][v0].nsp"), b"NSP").unwrap();
-        fs::write(tmp.join("Zelda [0100ABCDEF000800][v65536].nsp"), b"UPD").unwrap();
+        fs::write(tmp.join("Zelda [0100ABCDEF000800][v65536].nsp"), b"UPD1").unwrap();
+        fs::write(tmp.join("Zelda [0100ABCDEF000800][v131072].nsp"), b"UPD2").unwrap();
+        fs::write(tmp.join("Zelda [0100ABCDEF000001][v0].nsp"), b"DLC1").unwrap();
+        fs::write(tmp.join("Mario [0100123456780000][v0].xci"), b"XCI").unwrap();
 
         let missing = tmp.join("missing_dir");
         let (games, diags) = scan_game_dirs(
@@ -331,16 +421,26 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(games.len(), 3);
+        assert_eq!(games.len(), 4);
         assert_eq!(games[0].title, "demo");
         assert_eq!(games[0].kind, GameKind::Nro);
-        assert_eq!(games[1].title, "my_exefs");
-        assert_eq!(games[1].kind, GameKind::ExeFs);
-        assert_eq!(games[2].title, "Zelda");
-        assert_eq!(games[2].kind, GameKind::Nsp);
-        assert_eq!(games[2].title_id.as_deref(), Some("0100ABCDEF000000"));
-        assert!(games[2].kind.is_runnable_phase1());
-        assert!(!GameKind::Xci.is_runnable_phase1());
+        assert_eq!(games[1].title, "Mario");
+        assert_eq!(games[1].kind, GameKind::Xci);
+        assert!(games[1].kind.is_runnable_phase1());
+        assert_eq!(games[2].title, "my_exefs");
+        assert_eq!(games[2].kind, GameKind::ExeFs);
+        assert_eq!(games[3].title, "Zelda");
+        assert_eq!(games[3].kind, GameKind::Nsp);
+        assert_eq!(games[3].title_id.as_deref(), Some("0100ABCDEF000000"));
+        assert!(games[3].kind.is_runnable_phase1());
+        assert_eq!(
+            games[3].update_path.as_deref(),
+            Some(tmp.join("Zelda [0100ABCDEF000800][v131072].nsp").as_path())
+        );
+        assert_eq!(
+            games[3].dlc_path.as_deref(),
+            Some(tmp.join("Zelda [0100ABCDEF000001][v0].nsp").as_path())
+        );
         assert_eq!(diags.len(), 1);
         let _ = fs::remove_dir_all(&tmp);
     }

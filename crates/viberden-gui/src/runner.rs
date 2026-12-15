@@ -478,7 +478,7 @@ pub(crate) struct CliRunner {
     /// Rolling stdout/stderr tail lines.
     pub(crate) log_lines: VecDeque<String>,
     started_at: Option<Instant>,
-    last_target: Option<(String, PathBuf)>,
+    last_target: Option<(String, PathBuf, Option<PathBuf>, Option<PathBuf>)>,
     rx: Option<Receiver<RunnerEvent>>,
     child: Arc<Mutex<Option<Child>>>,
     latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
@@ -622,11 +622,17 @@ impl CliRunner {
         self.push_line(format!("[ERRO] {msg}"));
     }
 
-    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming and Wave 16/17 flags.
+    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming and Wave 16/17/27 flags.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "launch takes target path, optional auto-associated update/DLC paths, GUI/runtime settings, and egui context"
+    )]
     pub(crate) fn launch(
         &mut self,
         title: &str,
         target: &Path,
+        update_path: Option<&Path>,
+        dlc_path: Option<&Path>,
         settings: &GuiSettings,
         runtime: &RuntimeSettings,
         egui_ctx: &egui::Context,
@@ -644,7 +650,12 @@ impl CliRunner {
         }
         self.last_input = ControllerInputState::default();
         self.launch_seq = self.launch_seq.saturating_add(1);
-        self.last_target = Some((title.to_owned(), target.to_path_buf()));
+        self.last_target = Some((
+            title.to_owned(),
+            target.to_path_buf(),
+            update_path.map(Path::to_path_buf),
+            dlc_path.map(Path::to_path_buf),
+        ));
         self.started_at = Some(Instant::now());
         self.status = RunStatus::Running {
             title: title.to_owned(),
@@ -680,6 +691,8 @@ impl CliRunner {
             log_file,
             frametimes_csv,
             control_pipe,
+            update_path: update_path.map(Path::to_path_buf),
+            dlc_path: dlc_path.map(Path::to_path_buf),
         };
 
         let cli_bin = locate_cli_binary();
@@ -775,8 +788,16 @@ impl CliRunner {
         runtime: &RuntimeSettings,
         egui_ctx: &egui::Context,
     ) {
-        if let Some((title, path)) = self.last_target.clone() {
-            self.launch(&title, &path, settings, runtime, egui_ctx);
+        if let Some((title, path, update_path, dlc_path)) = self.last_target.clone() {
+            self.launch(
+                &title,
+                &path,
+                update_path.as_deref(),
+                dlc_path.as_deref(),
+                settings,
+                runtime,
+                egui_ctx,
+            );
         }
     }
 
@@ -930,6 +951,8 @@ pub(crate) struct CliLaunchExtras {
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) frametimes_csv: Option<PathBuf>,
     pub(crate) control_pipe: Option<String>,
+    pub(crate) update_path: Option<PathBuf>,
+    pub(crate) dlc_path: Option<PathBuf>,
 }
 
 /// Formats a unique Windows Debug Server named pipe path per GUI launch.
@@ -1006,11 +1029,17 @@ pub(crate) fn build_cli_run_args(
     extras: &CliLaunchExtras,
 ) -> Vec<OsString> {
     let mut args = vec![OsString::from("run")];
-    let is_nro = !target.is_dir()
+    let is_nsp = !target.is_dir()
         && target
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("nro"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
+    let is_xci = !target.is_dir()
+        && target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xci"));
+    let supports_mods = target.is_dir() || is_nsp || is_xci;
     if target.is_dir() {
         let nested_exefs = target.join("exefs");
         if nested_exefs.is_dir() {
@@ -1035,11 +1064,7 @@ pub(crate) fn build_cli_run_args(
         }
     } else {
         args.push(target.as_os_str().to_os_string());
-        let is_nsp = target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
-        if is_nsp
+        if (is_nsp || is_xci)
             && let Some(keys) = settings
                 .prod_keys_path
                 .as_deref()
@@ -1048,6 +1073,16 @@ pub(crate) fn build_cli_run_args(
         {
             args.push(OsString::from("--keys"));
             args.push(OsString::from(keys));
+        }
+        if is_nsp || is_xci {
+            if let Some(ref upd) = extras.update_path {
+                args.push(OsString::from("--update"));
+                args.push(upd.as_os_str().to_os_string());
+            }
+            if let Some(ref dlc) = extras.dlc_path {
+                args.push(OsString::from("--dlc"));
+                args.push(dlc.as_os_str().to_os_string());
+            }
         }
     }
 
@@ -1067,7 +1102,7 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
-    append_runtime_cli_args(&mut args, runtime, is_nro);
+    append_runtime_cli_args(&mut args, runtime, supports_mods);
     if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
@@ -1103,7 +1138,11 @@ pub(crate) fn build_cli_run_args(
     args
 }
 
-fn append_runtime_cli_args(args: &mut Vec<OsString>, runtime: &RuntimeSettings, is_nro: bool) {
+fn append_runtime_cli_args(
+    args: &mut Vec<OsString>,
+    runtime: &RuntimeSettings,
+    supports_mods: bool,
+) {
     let gpu = runtime.gpu_filter.trim();
     if !gpu.is_empty() {
         args.push(OsString::from("--gpu"));
@@ -1152,7 +1191,7 @@ fn append_runtime_cli_args(args: &mut Vec<OsString>, runtime: &RuntimeSettings, 
         args.push(OsString::from("--nand-dir"));
         args.push(OsString::from(dir.trim()));
     }
-    if !is_nro
+    if supports_mods
         && let Some(ref dir) = runtime.mod_dir
         && !dir.trim().is_empty()
     {

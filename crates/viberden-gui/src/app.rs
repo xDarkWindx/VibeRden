@@ -171,7 +171,9 @@ impl VibeRdenApp {
             self.status_banner = Some(msg);
             return;
         }
-        if game.kind == GameKind::Nsp && !self.validate_prod_keys_for_nsp() {
+        if matches!(game.kind, GameKind::Nsp | GameKind::Xci)
+            && !self.validate_prod_keys_for_package()
+        {
             return;
         }
         self.status_banner = None;
@@ -180,13 +182,15 @@ impl VibeRdenApp {
         self.runner.launch(
             &game.title,
             &game.path,
+            game.update_path.as_deref(),
+            game.dlc_path.as_deref(),
             &self.settings,
             &self.runtime_settings,
             ctx,
         );
     }
 
-    fn validate_prod_keys_for_nsp(&mut self) -> bool {
+    fn validate_prod_keys_for_package(&mut self) -> bool {
         let valid = self
             .settings
             .prod_keys_path
@@ -196,7 +200,7 @@ impl VibeRdenApp {
             .is_some_and(|p| std::path::Path::new(p).is_file());
         if !valid {
             let msg = String::from(
-                "Arquivo prod.keys não configurado ou não encontrado. Configure prod.keys em Ajustes → Emulação para abrir títulos .nsp.",
+                "Arquivo prod.keys não configurado ou não encontrado. Configure prod.keys em Ajustes → Emulação para abrir títulos .nsp/.xci.",
             );
             self.runner.push_error_line(&msg);
             self.status_banner = Some(msg);
@@ -206,14 +210,14 @@ impl VibeRdenApp {
 
     fn open_file_and_run(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Switch (.nro / .nsp)", &["nro", "nsp"])
+            .add_filter("Switch (.nro / .nsp / .xci)", &["nro", "nsp", "xci"])
             .pick_file()
         {
-            let is_nsp = path
+            let needs_keys = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
-            if is_nsp && !self.validate_prod_keys_for_nsp() {
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsp") || e.eq_ignore_ascii_case("xci"));
+            if needs_keys && !self.validate_prod_keys_for_package() {
                 return;
             }
             let title = path
@@ -225,8 +229,15 @@ impl VibeRdenApp {
             self.persist_settings();
             self.live_texture = None;
             self.show_console_log = false;
-            self.runner
-                .launch(&title, &path, &self.settings, &self.runtime_settings, ctx);
+            self.runner.launch(
+                &title,
+                &path,
+                None,
+                None,
+                &self.settings,
+                &self.runtime_settings,
+                ctx,
+            );
         }
     }
 

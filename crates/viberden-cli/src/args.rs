@@ -111,6 +111,10 @@ pub(crate) enum RunTarget {
 
 /// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flag presence booleans for independent display and security options"
+)]
 pub(crate) struct RunLogArgs {
     pub(crate) stats: Option<String>,
     pub(crate) stats_window: Option<u32>,
@@ -132,6 +136,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) nand_dir: Option<PathBuf>,
     pub(crate) gpu: Option<String>,
     pub(crate) present_filter_explicit: bool,
+    pub(crate) fsr_sharpness_explicit: bool,
+    pub(crate) speed_limit_explicit: bool,
     pub(crate) display: DisplayConfig,
     pub(crate) locale: SystemLocaleConfig,
 }
@@ -618,6 +624,7 @@ fn finalize_display_locale(
     }
     if let Some(s) = scratch.fsr_sharpness {
         log.display.fsr_sharpness_percent = s;
+        log.fsr_sharpness_explicit = true;
     }
     if let Some(v) = scratch.vsync {
         log.display.vsync = v;
@@ -627,6 +634,7 @@ fn finalize_display_locale(
     }
     if let Some(sl) = scratch.speed_limit {
         log.display.speed_limiter.limit_percent = sl;
+        log.speed_limit_explicit = true;
     }
     log.display
         .validate()

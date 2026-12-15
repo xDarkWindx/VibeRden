@@ -5959,29 +5959,73 @@ impl VirtualStorage for NspRomFsStorage {
     }
 }
 
+fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
+    if args.log.gpu.is_some() {
+        return Err(String::from(
+            "`--gpu` adapter selection is not yet wired to the Vulkan headless backend",
+        ));
+    }
+    if args.log.nand_dir.is_some() {
+        return Err(String::from(
+            "`--nand-dir` is not yet wired to `bis_nand_mount` in headless CLI execution",
+        ));
+    }
+    let display = &args.log.display;
+    if !matches!(
+        display.present_filter,
+        viberden_policy::PresentFilterMode::Bilinear | viberden_policy::PresentFilterMode::Nearest
+    ) {
+        return Err(format!(
+            "`--present-filter {}` is not yet wired to `present_pipeline` in headless CLI execution",
+            display.present_filter
+        ));
+    }
+    if display.present_aa != viberden_session::PresentAaMode::None {
+        return Err(format!(
+            "`--present-aa {}` is not yet wired to `present_pipeline` in headless CLI execution",
+            display.present_aa
+        ));
+    }
+    if args.log.fsr_sharpness_explicit
+        || display.fsr_sharpness_percent != viberden_session::DEFAULT_FSR_SHARPNESS_PERCENT
+    {
+        return Err(String::from(
+            "`--fsr-sharpness` is not yet wired to `present_pipeline` in headless CLI execution",
+        ));
+    }
+    if display.vsync != viberden_session::VSyncMode::Fifo {
+        return Err(format!(
+            "`--vsync {}` is not yet wired to `present_pipeline` in headless CLI execution",
+            display.vsync
+        ));
+    }
+    if display.aspect_ratio != viberden_session::AspectRatioMode::Default16x9 {
+        return Err(format!(
+            "`--aspect-ratio {}` is not yet wired to `present_pipeline` in headless CLI execution",
+            display.aspect_ratio
+        ));
+    }
+    if args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100 {
+        return Err(String::from(
+            "`--speed-limit` is not yet wired to `frame_pacer` in headless CLI execution",
+        ));
+    }
+    if args.log.locale.time_zone != "Auto" {
+        return Err(format!(
+            "`--timezone {}` is not yet wired to `time_service` in headless CLI execution",
+            args.log.locale.time_zone
+        ));
+    }
+    Ok(())
+}
+
 /// Executes `viberden-cli run (<file.nro> | <file.nsp> [--keys <prod.keys>] | --exefs-dir <dir> [--romfs-dir <dir>]) ...`
 /// and returns the formatted text or `--json` report paired with its exit status.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
 ) -> Result<RunCommandOutput, String> {
-    if args.log.gpu.is_some() {
-        return Err(String::from(
-            "`--gpu` adapter selection is not yet wired to the Vulkan headless backend",
-        ));
-    }
-    if let Some(nand_dir) = args.log.nand_dir.as_deref() {
-        let meta = fs::symlink_metadata(nand_dir)
-            .map_err(|err| format!("invalid `--nand-dir` `{}`: {err}", nand_dir.display()))?;
-        if !meta.file_type().is_dir() {
-            return Err(format!(
-                "invalid `--nand-dir` `{}`: must be a real directory",
-                nand_dir.display()
-            ));
-        }
-        let _ = fs::canonicalize(nand_dir)
-            .map_err(|err| format!("invalid `--nand-dir` `{}`: {err}", nand_dir.display()))?;
-    }
+    validate_headless_run_options(args)?;
     let resolved = resolve_run_config(args, env_policy)?;
 
     let (sd_fs, sd_display): (Box<dyn VirtualSdFs>, String) = match args.sd_dir.as_deref() {
@@ -20562,6 +20606,8 @@ mod tests {
         let nand_root = tmp_dir.join("nand");
         fs::create_dir_all(&nand_root).unwrap();
         let log_path = tmp_dir.join("w26c.log");
+        let mut locale_br_kr_hh = locale_br_kr_hh;
+        locale_br_kr_hh.time_zone = String::from("Auto");
         let disp_nearest = viberden_session::DisplayConfig {
             present_filter: viberden_policy::PresentFilterMode::Nearest,
             ..viberden_session::DisplayConfig::default()
@@ -20581,7 +20627,6 @@ mod tests {
                 log: RunLogArgs {
                     log_file: Some(log_path.clone()),
                     mod_dir: Some(mod_root),
-                    nand_dir: Some(nand_root),
                     present_filter_explicit: true,
                     display: disp_nearest,
                     locale: locale_br_kr_hh,
@@ -20593,12 +20638,10 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
         assert!(out.text.contains("mods: mods_loaded=1"));
-        assert!(out.text.contains("nand_dir="));
         let log_txt = fs::read_to_string(&log_path).unwrap();
         assert!(log_txt.contains("present_filter=nearest"));
         assert!(log_txt.contains("[Log] display: filter=nearest"));
         assert!(log_txt.contains("[Log] locale: language=brazilian_portuguese region=korea"));
-        assert!(log_txt.contains("[Log] nand_dir="));
         assert!(log_txt.contains("[Log] mods: mods_loaded=1"));
 
         let mut base_run = RunArgs {
@@ -20614,25 +20657,7 @@ mod tests {
             json: false,
             log: RunLogArgs::default(),
         };
-        base_run.log.gpu = Some(String::from("Radeon"));
-        assert!(run_nro(&base_run, Ok(None)).unwrap_err().contains("--gpu"));
-        base_run.log.gpu = None;
-
-        base_run.log.nand_dir = Some(tmp_dir.join("missing_nand"));
-        assert!(
-            run_nro(&base_run, Ok(None))
-                .unwrap_err()
-                .contains("--nand-dir")
-        );
-        let nand_file = tmp_dir.join("nand_file");
-        fs::write(&nand_file, b"not_a_dir").unwrap();
-        base_run.log.nand_dir = Some(nand_file);
-        assert!(
-            run_nro(&base_run, Ok(None))
-                .unwrap_err()
-                .contains("real directory")
-        );
-        base_run.log.nand_dir = None;
+        assert_unconsumed_headless_flags_fail_closed(&mut base_run, nand_root);
 
         base_run.log.present_filter_explicit = true;
         base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Nearest;
@@ -20658,6 +20683,87 @@ mod tests {
                 .unwrap_err()
                 .contains("conflicting present filter")
         );
+    }
+
+    fn assert_unconsumed_headless_flags_fail_closed(base_run: &mut RunArgs, nand_root: PathBuf) {
+        base_run.log.gpu = Some(String::from("Radeon"));
+        assert!(run_nro(base_run, Ok(None)).unwrap_err().contains("--gpu"));
+        base_run.log.gpu = None;
+
+        base_run.log.nand_dir = Some(nand_root);
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("bis_nand_mount")
+        );
+        base_run.log.nand_dir = None;
+
+        base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Fsr1;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("present_pipeline")
+        );
+        base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Bilinear;
+
+        base_run.log.display.present_aa = viberden_session::PresentAaMode::Fxaa;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--present-aa")
+        );
+        base_run.log.display.present_aa = viberden_session::PresentAaMode::None;
+
+        base_run.log.fsr_sharpness_explicit = true;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--fsr-sharpness")
+        );
+        base_run.log.fsr_sharpness_explicit = false;
+        base_run.log.display.fsr_sharpness_percent = 50;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--fsr-sharpness")
+        );
+        base_run.log.display.fsr_sharpness_percent =
+            viberden_session::DEFAULT_FSR_SHARPNESS_PERCENT;
+
+        base_run.log.display.vsync = viberden_session::VSyncMode::Mailbox;
+        assert!(run_nro(base_run, Ok(None)).unwrap_err().contains("--vsync"));
+        base_run.log.display.vsync = viberden_session::VSyncMode::Fifo;
+
+        base_run.log.display.aspect_ratio = viberden_session::AspectRatioMode::Force4x3;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("--aspect-ratio")
+        );
+        base_run.log.display.aspect_ratio = viberden_session::AspectRatioMode::Default16x9;
+
+        base_run.log.speed_limit_explicit = true;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("frame_pacer")
+        );
+        base_run.log.speed_limit_explicit = false;
+        base_run.log.display.speed_limiter.limit_percent = 120;
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("frame_pacer")
+        );
+        base_run.log.display.speed_limiter.limit_percent = 100;
+
+        base_run.log.locale.time_zone = String::from("America/Sao_Paulo");
+        assert!(
+            run_nro(base_run, Ok(None))
+                .unwrap_err()
+                .contains("time_service")
+        );
+        base_run.log.locale.time_zone = String::from("Auto");
     }
 
     #[test]

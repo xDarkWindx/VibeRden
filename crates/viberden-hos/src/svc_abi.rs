@@ -16,8 +16,8 @@
 
 use viberden_memory_model::{GuestAccessError, GuestMemoryAccess, GuestPod, KernelZeroKind};
 use viberden_types::{
-    ByteLen, CpuContext, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr,
-    KernelObjectHandle, WriterId,
+    ByteLen, CpuContext, CpuContextA32, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestArch, GuestPAddr,
+    GuestVAddr, KernelObjectHandle, WriterId,
 };
 
 use crate::homebrew::{TLS_MAIN_THREAD_HANDLE_OFFSET, TLS_SLOT_SIZE};
@@ -31,6 +31,9 @@ use crate::scheduler::ThreadCreateParams;
 use crate::svc::{
     BreakEvent, KernelState, MAX_DEBUG_STRING_BYTES, MAX_WAIT_HANDLES, SvcEffect, SvcId,
     SvcPayload, SvcRequest,
+};
+use crate::svc_table::{
+    SvcAbiSpec, SvcRegFile, read_svc_inputs, svc_abi_spec, write_svc_outputs,
 };
 use crate::user_mutex::UserWordMemory;
 
@@ -288,10 +291,7 @@ impl TlsSlotAllocator {
 }
 
 /// Dispatches an AArch64 `SVC #imm16` trap against [`KernelState`], mutating `ctx` according to
-/// Horizon OS 64-bit register ABI conventions (`fase1-r2-runner-cli.md §3.1`).
-///
-/// All guest RAM reads and writes run through `hle_mem` (`WriterId::HleService(0)`), outside
-/// `KernelLock`, with strict upper bounds on pre-copied buffers.
+/// the single declarative [`crate::svc_table::SVC_ABI_TABLE`].
 #[expect(
     clippy::too_many_arguments,
     reason = "pure SVC ABI dispatcher separates kernel, guest RAM, host ops, IPC bridge, and TLS allocator cleanly without bundling"
@@ -308,7 +308,73 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
     tls_allocator: &mut TlsSlotAllocator,
     halt_on_unimplemented_svc: bool,
 ) -> Result<SvcOutcome, H::Error> {
-    let Some(svc_id) = u8::try_from(imm).ok().and_then(SvcId::from_imm) else {
+    handle_svc_with_regs(
+        imm,
+        caller,
+        tls_va,
+        ctx,
+        kernel,
+        hle_mem,
+        host,
+        ipc,
+        tls_allocator,
+        halt_on_unimplemented_svc,
+    )
+}
+
+/// Dispatches an AArch32 `SVC #imm16` trap against [`KernelState`], mutating `ctx` according to
+/// the single declarative [`crate::svc_table::SVC_ABI_TABLE`] (`*64From32` wrappers).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure SVC ABI dispatcher separates kernel, guest RAM, host ops, IPC bridge, and TLS allocator cleanly without bundling"
+)]
+pub fn handle_svc_a32<H: SvcHostOps, I: IpcBridge>(
+    imm: u16,
+    caller: KernelObjectHandle,
+    tls_va: GuestVAddr,
+    ctx: &mut CpuContextA32,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
+    ipc: &mut I,
+    tls_allocator: &mut TlsSlotAllocator,
+    halt_on_unimplemented_svc: bool,
+) -> Result<SvcOutcome, H::Error> {
+    handle_svc_with_regs(
+        imm,
+        caller,
+        tls_va,
+        ctx,
+        kernel,
+        hle_mem,
+        host,
+        ipc,
+        tls_allocator,
+        halt_on_unimplemented_svc,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared generic A64/A32 SVC ABI dispatcher driven by SVC_ABI_TABLE"
+)]
+fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
+    imm: u16,
+    caller: KernelObjectHandle,
+    tls_va: GuestVAddr,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
+    ipc: &mut I,
+    tls_allocator: &mut TlsSlotAllocator,
+    halt_on_unimplemented_svc: bool,
+) -> Result<SvcOutcome, H::Error> {
+    let Some(spec) = u8::try_from(imm)
+        .ok()
+        .and_then(SvcId::from_imm)
+        .and_then(svc_abi_spec)
+    else {
         return Ok(handle_unimplemented_svc(
             imm,
             caller,
@@ -318,25 +384,42 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
             halt_on_unimplemented_svc,
         ));
     };
+    if ctx.guest_arch() == GuestArch::A32 && !spec.a32_supported {
+        return Ok(handle_unimplemented_svc(
+            imm,
+            caller,
+            ctx,
+            kernel,
+            ipc,
+            halt_on_unimplemented_svc,
+        ));
+    }
 
-    match svc_id {
-        SvcId::SetHeapSize => handle_set_heap_size(caller, ctx, kernel, host),
-        SvcId::SetMemoryPermission => handle_set_memory_permission(caller, ctx, kernel, host),
-        SvcId::SetMemoryAttribute => handle_set_memory_attribute(caller, ctx, kernel, host),
-        SvcId::MapMemory => handle_map_memory(caller, ctx, kernel, host),
-        SvcId::UnmapMemory => handle_unmap_memory(caller, ctx, kernel, host),
+    let ins = read_svc_inputs(spec, ctx);
+    match spec.id {
+        SvcId::SetHeapSize => handle_set_heap_size(spec, &ins, caller, ctx, kernel, host),
+        SvcId::SetMemoryPermission => {
+            handle_set_memory_permission(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::SetMemoryAttribute => {
+            handle_set_memory_attribute(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::MapMemory => handle_map_memory(spec, &ins, caller, ctx, kernel, host),
+        SvcId::UnmapMemory => handle_unmap_memory(spec, &ins, caller, ctx, kernel, host),
         SvcId::QueryMemory => {
-            handle_query_memory(caller, ctx, kernel, hle_mem);
+            handle_query_memory(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::MapSharedMemory => handle_map_shared_memory(caller, ctx, kernel, host),
-        SvcId::UnmapSharedMemory => handle_unmap_shared_memory(caller, ctx, kernel, host),
+        SvcId::MapSharedMemory => handle_map_shared_memory(spec, &ins, caller, ctx, kernel, host),
+        SvcId::UnmapSharedMemory => {
+            handle_unmap_shared_memory(spec, &ins, caller, ctx, kernel, host)
+        }
         SvcId::CreateTransferMemory => {
-            handle_create_transfer_memory(caller, ctx, kernel);
+            handle_create_transfer_memory(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
         SvcId::CreateThread => {
-            handle_create_thread(caller, ctx, kernel, hle_mem, host, tls_allocator)
+            handle_create_thread(spec, &ins, caller, ctx, kernel, hle_mem, host, tls_allocator)
         }
         SvcId::ExitThread => {
             let resp = kernel.dispatch_svc(caller, SvcRequest::ExitThread, None);
@@ -354,7 +437,7 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
         | SvcId::SetThreadCoreMask
         | SvcId::GetCurrentProcessorNumber
         | SvcId::GetThreadId => {
-            dispatch_thread_abi(svc_id, caller, ctx, kernel);
+            dispatch_thread_abi(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
         SvcId::SignalEvent
@@ -363,18 +446,18 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
         | SvcId::WaitSynchronization
         | SvcId::CancelSynchronization
         | SvcId::CreateEvent => {
-            dispatch_sync_abi(svc_id, caller, ctx, kernel, hle_mem);
+            dispatch_sync_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
         SvcId::ArbitrateLock
         | SvcId::ArbitrateUnlock
         | SvcId::WaitProcessWideKeyAtomic
         | SvcId::SignalProcessWideKey => {
-            dispatch_user_mutex_abi(svc_id, caller, ctx, kernel, hle_mem);
+            dispatch_user_mutex_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
         SvcId::SendSyncRequest => {
-            handle_send_sync_request(caller, tls_va, ctx, kernel, hle_mem, host, ipc);
+            handle_send_sync_request(spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc);
             Ok(SvcOutcome::Continue)
         }
         SvcId::ExitProcess
@@ -384,53 +467,58 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
         | SvcId::GetProcessId
         | SvcId::Break
         | SvcId::OutputDebugString
-        | SvcId::GetInfo => Ok(dispatch_misc_abi(svc_id, caller, ctx, kernel, hle_mem, ipc)),
+        | SvcId::GetInfo => Ok(dispatch_misc_abi(
+            spec, &ins, caller, ctx, kernel, hle_mem, ipc,
+        )),
     }
 }
 
-fn handle_create_transfer_memory(
+fn handle_create_transfer_memory<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
 ) {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::CreateTransferMemory {
-            addr: GuestVAddr::new(reg_x(ctx, 1)),
-            size: ByteLen::new(reg_x(ctx, 2)),
-            permission: MemoryPermission::from_raw(reg_w(ctx, 3)),
+            addr: GuestVAddr::new(ins[0]),
+            size: ByteLen::new(ins[1]),
+            permission: MemoryPermission::from_raw(as_u32(ins[2])),
         },
         None,
     );
-    set_w(ctx, 0, resp.result.raw());
     if let SvcPayload::Handle(gh) = resp.payload {
-        set_w(ctx, 1, gh.raw());
+        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
+    } else {
+        ctx.set_result_code(resp.result);
     }
 }
 
-fn dispatch_thread_abi(
-    svc_id: SvcId,
+fn dispatch_thread_abi<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
 ) {
-    match svc_id {
+    match spec.id {
         SvcId::StartThread => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::StartThread {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::SleepThread => {
-            // Horizon `svcSleepThread` returns void and preserves `X0`.
             let _ = kernel.dispatch_svc(
                 caller,
                 SvcRequest::SleepThread {
-                    timeout_ns: reg_i64(ctx, 0),
+                    timeout_ns: as_i64(ins[0]),
                 },
                 None,
             );
@@ -439,200 +527,217 @@ fn dispatch_thread_abi(
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::GetThreadPriority {
-                    handle: reg_w(ctx, 1),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::U32(prio) = resp.payload {
-                set_w(ctx, 1, prio);
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(prio)]);
+            } else {
+                ctx.set_result_code(resp.result);
             }
         }
         SvcId::SetThreadPriority => {
-            let prio_u32 = reg_w(ctx, 1);
-            let priority = u8::try_from(prio_u32).unwrap_or(u8::MAX);
+            let priority = u8::try_from(as_u32(ins[1])).unwrap_or(u8::MAX);
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::SetThreadPriority {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                     priority,
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::GetThreadCoreMask => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::GetThreadCoreMask {
-                    handle: reg_w(ctx, 2),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::CoreMask {
                 ideal_core,
                 affinity_mask,
             } = resp.payload
             {
-                set_w(ctx, 1, ideal_core);
-                set_x(ctx, 2, affinity_mask);
+                write_svc_outputs(
+                    spec,
+                    ctx,
+                    &[
+                        u64::from(resp.result.raw()),
+                        u64::from(ideal_core),
+                        affinity_mask,
+                    ],
+                );
+            } else {
+                ctx.set_result_code(resp.result);
             }
         }
         SvcId::SetThreadCoreMask => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::SetThreadCoreMask {
-                    handle: reg_w(ctx, 0),
-                    ideal_core: reg_i32(ctx, 1),
-                    affinity_mask: reg_x(ctx, 2),
+                    handle: as_u32(ins[0]),
+                    ideal_core: as_i32(ins[1]),
+                    affinity_mask: ins[2],
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::GetCurrentProcessorNumber => {
-            // No ResultCode; core index is returned directly in W0.
             let resp = kernel.dispatch_svc(caller, SvcRequest::GetCurrentProcessorNumber, None);
             if let SvcPayload::U32(core_id) = resp.payload {
-                set_w(ctx, 0, core_id);
+                write_svc_outputs(spec, ctx, &[u64::from(core_id)]);
             }
         }
         SvcId::GetThreadId => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::GetThreadId {
-                    handle: reg_w(ctx, 1),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::U64(tid) = resp.payload {
-                set_x(ctx, 1, tid);
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), tid]);
+            } else {
+                ctx.set_result_code(resp.result);
             }
         }
         _ => {}
     }
 }
 
-fn dispatch_sync_abi(
-    svc_id: SvcId,
+fn dispatch_sync_abi<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
 ) {
-    match svc_id {
+    match spec.id {
         SvcId::SignalEvent => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::SignalEvent {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::ClearEvent => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::ClearEvent {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::ResetSignal => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::ResetSignal {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::WaitSynchronization => {
-            handle_wait_synchronization(caller, ctx, kernel, hle_mem);
+            handle_wait_synchronization(spec, ins, caller, ctx, kernel, hle_mem);
         }
         SvcId::CancelSynchronization => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::CancelSynchronization {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::CreateEvent => {
             let resp = kernel.dispatch_svc(caller, SvcRequest::CreateEvent, None);
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::HandlePair { first, second } = resp.payload {
-                set_w(ctx, 1, first.raw());
-                set_w(ctx, 2, second.raw());
+                write_svc_outputs(
+                    spec,
+                    ctx,
+                    &[
+                        u64::from(resp.result.raw()),
+                        u64::from(first.raw()),
+                        u64::from(second.raw()),
+                    ],
+                );
+            } else {
+                ctx.set_result_code(resp.result);
             }
         }
         _ => {}
     }
 }
 
-fn dispatch_user_mutex_abi(
-    svc_id: SvcId,
+fn dispatch_user_mutex_abi<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
 ) {
     let mut word_mem = GuestWordMemory::new(hle_mem);
-    match svc_id {
+    match spec.id {
         SvcId::ArbitrateLock => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::ArbitrateLock {
-                    holding_handle: reg_w(ctx, 0),
-                    mutex_addr: GuestVAddr::new(reg_x(ctx, 1)),
-                    requesting_handle: reg_w(ctx, 2),
+                    holding_handle: as_u32(ins[0]),
+                    mutex_addr: GuestVAddr::new(ins[1]),
+                    requesting_handle: as_u32(ins[2]),
                 },
                 Some(&mut word_mem),
             );
             if thread_state(kernel, caller) != Some(ThreadState::WaitingMutex) {
-                set_w(ctx, 0, resp.result.raw());
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
             }
         }
         SvcId::ArbitrateUnlock => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::ArbitrateUnlock {
-                    mutex_addr: GuestVAddr::new(reg_x(ctx, 0)),
+                    mutex_addr: GuestVAddr::new(ins[0]),
                 },
                 Some(&mut word_mem),
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
         }
         SvcId::WaitProcessWideKeyAtomic => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::WaitProcessWideKeyAtomic {
-                    mutex_addr: GuestVAddr::new(reg_x(ctx, 0)),
-                    condvar_addr: GuestVAddr::new(reg_x(ctx, 1)),
-                    thread_handle: reg_w(ctx, 2),
-                    timeout_ns: reg_i64(ctx, 3),
+                    mutex_addr: GuestVAddr::new(ins[0]),
+                    condvar_addr: GuestVAddr::new(ins[1]),
+                    thread_handle: as_u32(ins[2]),
+                    timeout_ns: as_i64(ins[3]),
                 },
                 Some(&mut word_mem),
             );
             if thread_state(kernel, caller) != Some(ThreadState::WaitingCondVar) {
-                set_w(ctx, 0, resp.result.raw());
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
             }
         }
         SvcId::SignalProcessWideKey => {
-            // Horizon `svcSignalProcessWideKey` returns void and preserves `X0`.
             let _ = kernel.dispatch_svc(
                 caller,
                 SvcRequest::SignalProcessWideKey {
-                    condvar_addr: GuestVAddr::new(reg_x(ctx, 0)),
-                    count: reg_i32(ctx, 1),
+                    condvar_addr: GuestVAddr::new(ins[0]),
+                    count: as_i32(ins[1]),
                 },
                 Some(&mut word_mem),
             );
@@ -641,10 +746,16 @@ fn dispatch_user_mutex_abi(
     }
 }
 
-fn handle_send_sync_request<H: SvcHostOps, I: IpcBridge>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "IPC sync request handler separates spec/inputs, caller, TLS, register file, kernel, RAM, host ops, and IPC bridge"
+)]
+fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
     tls_va: GuestVAddr,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
@@ -653,7 +764,7 @@ fn handle_send_sync_request<H: SvcHostOps, I: IpcBridge>(
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SendSyncRequest {
-            session_handle: reg_w(ctx, 0),
+            session_handle: as_u32(ins[0]),
         },
         None,
     );
@@ -676,18 +787,19 @@ fn handle_send_sync_request<H: SvcHostOps, I: IpcBridge>(
     } else {
         resp.result
     };
-    set_w(ctx, 0, final_rc.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
 }
 
-fn dispatch_misc_abi<I: IpcBridge>(
-    svc_id: SvcId,
+fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
     ipc: &mut I,
 ) -> SvcOutcome {
-    match svc_id {
+    match spec.id {
         SvcId::ExitProcess => {
             let _ = kernel.dispatch_svc(caller, SvcRequest::ExitProcess, None);
             SvcOutcome::ProcessExited
@@ -696,11 +808,11 @@ fn dispatch_misc_abi<I: IpcBridge>(
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::CloseHandle {
-                    handle: reg_w(ctx, 0),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
             match resp.effect {
                 SvcEffect::SessionClosed { session } => {
                     ipc.reclaim_session(kernel, session);
@@ -711,49 +823,50 @@ fn dispatch_misc_abi<I: IpcBridge>(
             }
         }
         SvcId::GetSystemTick => {
-            // No ResultCode; 64-bit tick count is returned directly in X0.
             let resp = kernel.dispatch_svc(caller, SvcRequest::GetSystemTick, None);
             if let SvcPayload::U64(tick) = resp.payload {
-                set_x(ctx, 0, tick);
+                write_svc_outputs(spec, ctx, &[tick]);
             }
             SvcOutcome::Continue
         }
         SvcId::ConnectToNamedPort => {
-            handle_connect_to_named_port(caller, ctx, kernel, hle_mem, ipc);
+            handle_connect_to_named_port(spec, ins, caller, ctx, kernel, hle_mem, ipc);
             SvcOutcome::Continue
         }
         SvcId::GetProcessId => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::GetProcessId {
-                    handle: reg_w(ctx, 1),
+                    handle: as_u32(ins[0]),
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::U64(pid) = resp.payload {
-                set_x(ctx, 1, pid);
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), pid]);
+            } else {
+                ctx.set_result_code(resp.result);
             }
             SvcOutcome::Continue
         }
-        SvcId::Break => handle_break_svc(caller, ctx, kernel, hle_mem, ipc),
+        SvcId::Break => handle_break_svc(ins, caller, kernel, hle_mem, ipc),
         SvcId::OutputDebugString => {
-            handle_output_debug_string(caller, ctx, kernel, hle_mem);
+            handle_output_debug_string(spec, ins, caller, ctx, kernel, hle_mem);
             SvcOutcome::Continue
         }
         SvcId::GetInfo => {
             let resp = kernel.dispatch_svc(
                 caller,
                 SvcRequest::GetInfo {
-                    info_type: reg_w(ctx, 1),
-                    handle: reg_w(ctx, 2),
-                    info_sub_id: reg_x(ctx, 3),
+                    info_type: as_u32(ins[0]),
+                    handle: as_u32(ins[1]),
+                    info_sub_id: ins[2],
                 },
                 None,
             );
-            set_w(ctx, 0, resp.result.raw());
             if let SvcPayload::U64(val) = resp.payload {
-                set_x(ctx, 1, val);
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), val]);
+            } else {
+                ctx.set_result_code(resp.result);
             }
             SvcOutcome::Continue
         }
@@ -762,14 +875,14 @@ fn dispatch_misc_abi<I: IpcBridge>(
 }
 
 fn handle_break_svc<I: IpcBridge>(
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &CpuContext,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
     ipc: &mut I,
 ) -> SvcOutcome {
-    let address = reg_x(ctx, 1);
-    let size = reg_x(ctx, 2);
+    let address = ins[1];
+    let size = ins[2];
     let payload_u32 = if size == 4 {
         let mut buf = [0_u8; 4];
         if hle_mem
@@ -784,7 +897,7 @@ fn handle_break_svc<I: IpcBridge>(
         None
     };
     let ev = BreakEvent {
-        reason: reg_w(ctx, 0),
+        reason: as_u32(ins[0]),
         address,
         size,
         payload_u32,
@@ -803,14 +916,17 @@ fn handle_break_svc<I: IpcBridge>(
     SvcOutcome::GuestBreak(ev)
 }
 
-fn handle_unimplemented_svc<I: IpcBridge>(
+fn handle_unimplemented_svc<R: SvcRegFile, I: IpcBridge>(
     imm: u16,
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     ipc: &mut I,
     halt_on_unimplemented_svc: bool,
 ) -> SvcOutcome {
+    if ctx.guest_arch() == GuestArch::A32 {
+        kernel.record_unimplemented_a32_svc();
+    }
     if let Ok(imm_u8) = u8::try_from(imm) {
         let _ = kernel.dispatch_svc(caller, SvcRequest::Unknown { imm: imm_u8 }, None);
         let _ = ipc.gaps_mut().record_unimplemented_svc(imm_u8);
@@ -825,7 +941,7 @@ fn handle_unimplemented_svc<I: IpcBridge>(
             None,
         );
     }
-    set_w(ctx, 0, ResultCode::KERNEL_NOT_IMPLEMENTED.raw());
+    ctx.set_result_code(ResultCode::KERNEL_NOT_IMPLEMENTED);
     if halt_on_unimplemented_svc {
         SvcOutcome::UnimplementedSvc { imm }
     } else {
@@ -833,13 +949,15 @@ fn handle_unimplemented_svc<I: IpcBridge>(
     }
 }
 
-fn handle_set_heap_size<H: SvcHostOps>(
+fn handle_set_heap_size<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
-    let size = ByteLen::new(reg_x(ctx, 1));
+    let size = ByteLen::new(ins[0]);
     let resp = kernel.dispatch_svc(caller, SvcRequest::SetHeapSize { size }, None);
 
     if let SvcEffect::HeapGrowthRequired { target_size, .. } = resp.effect {
@@ -849,7 +967,7 @@ fn handle_set_heap_size<H: SvcHostOps>(
         {
             Ok(res) => res,
             Err(err) => {
-                set_w(ctx, 0, err.to_result_code().raw());
+                ctx.set_result_code(err.to_result_code());
                 return Ok(SvcOutcome::Continue);
             }
         };
@@ -873,18 +991,21 @@ fn handle_set_heap_size<H: SvcHostOps>(
             Ok(ok) => ok,
             Err((res, err)) => {
                 let _ = kernel.page_table_mut().abort_heap_growth(res);
-                set_w(ctx, 0, err.to_result_code().raw());
+                ctx.set_result_code(err.to_result_code());
                 return Ok(SvcOutcome::Continue);
             }
         };
 
         if let Err(err) = kernel.published_page_table_mut().apply_batch(&batch) {
-            set_w(ctx, 0, err.to_result_code().raw());
+            ctx.set_result_code(err.to_result_code());
             return Ok(SvcOutcome::Continue);
         }
         host.publish_batch(&batch)?;
-        set_w(ctx, 0, ResultCode::SUCCESS.raw());
-        set_x(ctx, 1, outcome.heap_base.get());
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(ResultCode::SUCCESS.raw()), outcome.heap_base.get()],
+        );
         return Ok(SvcOutcome::Continue);
     }
 
@@ -897,22 +1018,25 @@ fn handle_set_heap_size<H: SvcHostOps>(
         }
     }
 
-    set_w(ctx, 0, resp.result.raw());
     if let SvcPayload::U64(heap_base) = resp.payload {
-        set_x(ctx, 1, heap_base);
+        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), heap_base]);
+    } else {
+        ctx.set_result_code(resp.result);
     }
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_set_memory_permission<H: SvcHostOps>(
+fn handle_set_memory_permission<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
-    let addr = GuestVAddr::new(reg_x(ctx, 0));
-    let size = ByteLen::new(reg_x(ctx, 1));
-    let permission = MemoryPermission::from_raw(reg_w(ctx, 2));
+    let addr = GuestVAddr::new(ins[0]);
+    let size = ByteLen::new(ins[1]);
+    let permission = MemoryPermission::from_raw(as_u32(ins[2]));
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SetMemoryPermission {
@@ -926,105 +1050,115 @@ fn handle_set_memory_permission<H: SvcHostOps>(
         host.publish_batch(&batch)?;
         host.invalidate_icache_range(addr, size)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_set_memory_attribute<H: SvcHostOps>(
+fn handle_set_memory_attribute<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SetMemoryAttribute {
-            addr: GuestVAddr::new(reg_x(ctx, 0)),
-            size: ByteLen::new(reg_x(ctx, 1)),
-            mask: MemoryAttribute::from_raw(reg_w(ctx, 2)),
-            value: MemoryAttribute::from_raw(reg_w(ctx, 3)),
+            addr: GuestVAddr::new(ins[0]),
+            size: ByteLen::new(ins[1]),
+            mask: MemoryAttribute::from_raw(as_u32(ins[2])),
+            value: MemoryAttribute::from_raw(as_u32(ins[3])),
         },
         None,
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_map_memory<H: SvcHostOps>(
+fn handle_map_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::MapMemory {
-            dst: GuestVAddr::new(reg_x(ctx, 0)),
-            src: GuestVAddr::new(reg_x(ctx, 1)),
-            size: ByteLen::new(reg_x(ctx, 2)),
+            dst: GuestVAddr::new(ins[0]),
+            src: GuestVAddr::new(ins[1]),
+            size: ByteLen::new(ins[2]),
         },
         None,
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_unmap_memory<H: SvcHostOps>(
+fn handle_unmap_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
-    let dst = GuestVAddr::new(reg_x(ctx, 0));
-    let src = GuestVAddr::new(reg_x(ctx, 1));
-    let size = ByteLen::new(reg_x(ctx, 2));
+    let dst = GuestVAddr::new(ins[0]);
+    let src = GuestVAddr::new(ins[1]);
+    let size = ByteLen::new(ins[2]);
     let resp = kernel.dispatch_svc(caller, SvcRequest::UnmapMemory { dst, src, size }, None);
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
         host.invalidate_icache_range(dst, size)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_map_shared_memory<H: SvcHostOps>(
+fn handle_map_shared_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::MapSharedMemory {
-            handle: reg_w(ctx, 0),
-            addr: GuestVAddr::new(reg_x(ctx, 1)),
-            size: ByteLen::new(reg_x(ctx, 2)),
-            permission: MemoryPermission::from_raw(reg_w(ctx, 3)),
+            handle: as_u32(ins[0]),
+            addr: GuestVAddr::new(ins[1]),
+            size: ByteLen::new(ins[2]),
+            permission: MemoryPermission::from_raw(as_u32(ins[3])),
         },
         None,
     );
     if let Some(batch) = resp.mapping_batch {
         host.publish_batch(&batch)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_unmap_shared_memory<H: SvcHostOps>(
+fn handle_unmap_shared_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     host: &mut H,
 ) -> Result<SvcOutcome, H::Error> {
-    let handle = reg_w(ctx, 0);
-    let addr = GuestVAddr::new(reg_x(ctx, 1));
-    let size = ByteLen::new(reg_x(ctx, 2));
+    let handle = as_u32(ins[0]);
+    let addr = GuestVAddr::new(ins[1]);
+    let size = ByteLen::new(ins[2]);
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::UnmapSharedMemory { handle, addr, size },
@@ -1034,19 +1168,20 @@ fn handle_unmap_shared_memory<H: SvcHostOps>(
         host.publish_batch(&batch)?;
         host.invalidate_icache_range(addr, size)?;
     }
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_query_memory(
+fn handle_query_memory<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
 ) {
-    // Per Horizon A64 ABI (`svc.cpp:1300-1307`), X0 = out_info_ptr, X2 = addr (X1 is unused).
-    let out_info_ptr = GuestVAddr::new(reg_x(ctx, 0));
-    let addr = GuestVAddr::new(reg_x(ctx, 2));
+    let out_info_ptr = GuestVAddr::new(ins[0]);
+    let addr = GuestVAddr::new(ins[1]);
     let resp = kernel.dispatch_svc(caller, SvcRequest::QueryMemory { addr }, None);
     if let SvcPayload::QueryMemory { info, page_info } = resp.payload {
         let mut raw = [0_u8; MemoryInfo::SIZE];
@@ -1055,31 +1190,39 @@ fn handle_query_memory(
                 .write_bytes(out_info_ptr, WriterId::HleService(0), &raw)
                 .is_err()
         {
-            set_w(ctx, 0, ResultCode::KERNEL_INVALID_POINTER.raw());
+            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
             return;
         }
-        set_w(ctx, 0, resp.result.raw());
-        set_w(ctx, 1, page_info.flags);
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(resp.result.raw()), u64::from(page_info.flags)],
+        );
     } else {
-        set_w(ctx, 0, resp.result.raw());
+        ctx.set_result_code(resp.result);
     }
 }
 
-fn handle_create_thread<H: SvcHostOps>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CreateThread handler separates spec/inputs, caller, register file, kernel, RAM, host ops, and TLS allocator"
+)]
+fn handle_create_thread<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
     tls_allocator: &mut TlsSlotAllocator,
 ) -> Result<SvcOutcome, H::Error> {
-    let entry = GuestVAddr::new(reg_x(ctx, 1));
-    let arg = reg_x(ctx, 2);
-    let stack_top = GuestVAddr::new(reg_x(ctx, 3));
-    let prio_u32 = reg_w(ctx, 4);
-    let ideal_core = reg_i32(ctx, 5);
+    let entry = GuestVAddr::new(ins[0]);
+    let arg = ins[1];
+    let stack_top = GuestVAddr::new(ins[2]);
+    let prio_u32 = as_u32(ins[3]);
+    let ideal_core = as_i32(ins[4]);
 
-    // Validate priority before reserving a TLS slot so invalid calls never allocate pages.
     let priority = u8::try_from(prio_u32).unwrap_or(u8::MAX);
     if priority > MAX_THREAD_PRIORITY {
         let resp = kernel.dispatch_svc(
@@ -1095,14 +1238,14 @@ fn handle_create_thread<H: SvcHostOps>(
             }),
             None,
         );
-        set_w(ctx, 0, resp.result.raw());
+        ctx.set_result_code(resp.result);
         return Ok(SvcOutcome::Continue);
     }
 
     let tls_va = match tls_allocator.allocate_slot(kernel, host)? {
         Ok(va) => va,
         Err(rc) => {
-            set_w(ctx, 0, rc.raw());
+            ctx.set_result_code(rc);
             return Ok(SvcOutcome::Continue);
         }
     };
@@ -1121,9 +1264,6 @@ fn handle_create_thread<H: SvcHostOps>(
         None,
     );
     if let SvcPayload::Handle(gh) = resp.payload {
-        // Zero the 512-byte TLS slot (important when reusing a released slot) and write the
-        // thread's own guest handle at `TLS+0x110`. On any guest memory failure, roll back the
-        // created thread handle/object/quota and release the TLS slot so no partial thread leaks.
         let tls_slot_len = ByteLen::new(u64::try_from(TLS_SLOT_SIZE).unwrap_or(0));
         let handle_offset = ByteLen::new(u64::try_from(TLS_MAIN_THREAD_HANDLE_OFFSET).unwrap_or(0));
         let tls_init = hle_mem
@@ -1141,12 +1281,11 @@ fn handle_create_thread<H: SvcHostOps>(
         if let Err(err) = tls_init {
             let _ = kernel.close_ipc_handles_rollback(&[gh]);
             tls_allocator.release_slot(tls_va);
-            set_w(ctx, 0, map_guest_access_error(err).raw());
+            ctx.set_result_code(map_guest_access_error(err));
             return Ok(SvcOutcome::Continue);
         }
 
-        set_w(ctx, 0, resp.result.raw());
-        set_w(ctx, 1, gh.raw());
+        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
         if let Ok(thread_handle) = kernel.handle_table().resolve_without_pseudo(gh.raw()) {
             return Ok(SvcOutcome::ThreadCreated {
                 thread_handle,
@@ -1157,41 +1296,43 @@ fn handle_create_thread<H: SvcHostOps>(
             });
         }
     } else {
-        set_w(ctx, 0, resp.result.raw());
+        ctx.set_result_code(resp.result);
         tls_allocator.release_slot(tls_va);
     }
 
     Ok(SvcOutcome::Continue)
 }
 
-fn handle_wait_synchronization(
+fn handle_wait_synchronization<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
 ) {
-    let handles_ptr = GuestVAddr::new(reg_x(ctx, 1));
-    let count_i32 = reg_i32(ctx, 2);
-    let timeout_ns = reg_i64(ctx, 3);
+    let handles_ptr = GuestVAddr::new(ins[0]);
+    let count_i32 = as_i32(ins[1]);
+    let timeout_ns = as_i64(ins[2]);
 
     let Ok(count) = usize::try_from(count_i32) else {
-        set_w(ctx, 0, ResultCode::KERNEL_OUT_OF_RANGE.raw());
+        ctx.set_result_code(ResultCode::KERNEL_OUT_OF_RANGE);
         return;
     };
     if count > MAX_WAIT_HANDLES {
-        set_w(ctx, 0, ResultCode::KERNEL_OUT_OF_RANGE.raw());
+        ctx.set_result_code(ResultCode::KERNEL_OUT_OF_RANGE);
         return;
     }
 
     let mut handles = Vec::with_capacity(count);
     if count > 0 {
         let Some(byte_len) = count.checked_mul(4) else {
-            set_w(ctx, 0, ResultCode::KERNEL_OUT_OF_RANGE.raw());
+            ctx.set_result_code(ResultCode::KERNEL_OUT_OF_RANGE);
             return;
         };
         let mut raw_bytes = vec![0_u8; byte_len];
         if hle_mem.read_bytes(handles_ptr, &mut raw_bytes).is_err() {
-            set_w(ctx, 0, ResultCode::KERNEL_INVALID_POINTER.raw());
+            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
             return;
         }
         let (chunks, _) = raw_bytes.as_chunks::<4>();
@@ -1209,36 +1350,39 @@ fn handle_wait_synchronization(
         None,
     );
     if thread_state(kernel, caller) != Some(ThreadState::WaitingSync) {
-        set_w(ctx, 0, resp.result.raw());
         if let SvcPayload::U32(idx) = resp.payload {
-            set_w(ctx, 1, idx);
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(idx)]);
+        } else {
+            ctx.set_result_code(resp.result);
         }
     }
 }
 
-fn handle_connect_to_named_port<I: IpcBridge>(
+fn handle_connect_to_named_port<R: SvcRegFile, I: IpcBridge>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
     ipc: &mut I,
 ) {
-    let name_ptr = GuestVAddr::new(reg_x(ctx, 1));
+    let name_ptr = GuestVAddr::new(ins[0]);
     let mut name_bytes = Vec::with_capacity(MAX_PORT_NAME_LEN);
     let mut found_nul = false;
 
     for offset in 0..MAX_PORT_NAME_LEN {
         let Some(offset_u64) = u64::try_from(offset).ok() else {
-            set_w(ctx, 0, ResultCode::KERNEL_OUT_OF_RANGE.raw());
+            ctx.set_result_code(ResultCode::KERNEL_OUT_OF_RANGE);
             return;
         };
         let Some(addr) = name_ptr.checked_add(ByteLen::new(offset_u64)) else {
-            set_w(ctx, 0, ResultCode::KERNEL_INVALID_POINTER.raw());
+            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
             return;
         };
         let mut byte = [0_u8; 1];
         if hle_mem.read_bytes(addr, &mut byte).is_err() {
-            set_w(ctx, 0, ResultCode::KERNEL_INVALID_POINTER.raw());
+            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
             return;
         }
         if byte[0] == 0 {
@@ -1249,7 +1393,7 @@ fn handle_connect_to_named_port<I: IpcBridge>(
     }
 
     if !found_nul {
-        set_w(ctx, 0, ResultCode::KERNEL_OUT_OF_RANGE.raw());
+        ctx.set_result_code(ResultCode::KERNEL_OUT_OF_RANGE);
         return;
     }
 
@@ -1261,35 +1405,38 @@ fn handle_connect_to_named_port<I: IpcBridge>(
         if let SvcPayload::Handle(gh) = resp.payload {
             let _ = kernel.close_ipc_handles_rollback(&[gh]);
         }
-        set_w(ctx, 0, err.raw());
+        ctx.set_result_code(err);
         return;
     }
-    set_w(ctx, 0, resp.result.raw());
     if let SvcPayload::Handle(gh) = resp.payload {
-        set_w(ctx, 1, gh.raw());
+        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
+    } else {
+        ctx.set_result_code(resp.result);
     }
 }
 
-fn handle_output_debug_string(
+fn handle_output_debug_string<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
     caller: KernelObjectHandle,
-    ctx: &mut CpuContext,
+    ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
 ) {
-    let ptr = GuestVAddr::new(reg_x(ctx, 0));
-    let raw_len = reg_x(ctx, 1);
+    let ptr = GuestVAddr::new(ins[0]);
+    let raw_len = ins[1];
     let clamped_len = usize::try_from(raw_len)
         .unwrap_or(MAX_DEBUG_STRING_BYTES)
         .min(MAX_DEBUG_STRING_BYTES);
 
     let mut bytes = vec![0_u8; clamped_len];
     if clamped_len > 0 && hle_mem.read_bytes(ptr, &mut bytes).is_err() {
-        set_w(ctx, 0, ResultCode::KERNEL_INVALID_POINTER.raw());
+        ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
         return;
     }
 
     let resp = kernel.dispatch_svc(caller, SvcRequest::OutputDebugString { bytes }, None);
-    set_w(ctx, 0, resp.result.raw());
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
 }
 
 fn find_free_kernel_map_page(kernel: &KernelState) -> Option<GuestVAddr> {
@@ -1339,30 +1486,18 @@ const fn map_guest_access_error(err: GuestAccessError) -> ResultCode {
     }
 }
 
-fn reg_x(ctx: &CpuContext, index: u8) -> u64 {
-    ctx.gpr(index).unwrap_or(0)
-}
-
-fn reg_w(ctx: &CpuContext, index: u8) -> u32 {
-    let [b0, b1, b2, b3, ..] = reg_x(ctx, index).to_le_bytes();
+const fn as_u32(val: u64) -> u32 {
+    let [b0, b1, b2, b3, ..] = val.to_le_bytes();
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
-fn reg_i32(ctx: &CpuContext, index: u8) -> i32 {
-    let [b0, b1, b2, b3, ..] = reg_x(ctx, index).to_le_bytes();
+const fn as_i32(val: u64) -> i32 {
+    let [b0, b1, b2, b3, ..] = val.to_le_bytes();
     i32::from_le_bytes([b0, b1, b2, b3])
 }
 
-fn reg_i64(ctx: &CpuContext, index: u8) -> i64 {
-    i64::from_le_bytes(reg_x(ctx, index).to_le_bytes())
-}
-
-fn set_w(ctx: &mut CpuContext, index: u8, value: u32) {
-    let _ = ctx.set_gpr(index, u64::from(value));
-}
-
-fn set_x(ctx: &mut CpuContext, index: u8, value: u64) {
-    let _ = ctx.set_gpr(index, value);
+const fn as_i64(val: u64) -> i64 {
+    i64::from_le_bytes(val.to_le_bytes())
 }
 
 #[cfg(test)]
@@ -3905,5 +4040,179 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_STATE.raw()));
         assert_eq!(services.clock().snapshot().unwrap(), before);
+    }
+
+    #[test]
+    fn a32_svc_abi_end_to_end_marshaling_and_unimplemented_counter() {
+        use super::handle_svc_a32;
+        use crate::page_table::HOS_ASLR_START_32;
+        use viberden_types::CpuContextA32;
+
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit32,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_32),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+            max_threads: 32,
+            program_id: TitleId::new(0x0100_0000_0000_3232),
+            process_id: 32,
+        };
+        let mut kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let tls_va = kernel.page_table().kernel_map_region().start;
+        let stack_top = kernel
+            .page_table()
+            .stack_region()
+            .start
+            .checked_add(ByteLen::new(0x10_0000))
+            .unwrap();
+        let dummy_caller = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let create_resp = kernel.dispatch_svc(
+            dummy_caller,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: GuestVAddr::new(HOS_ASLR_START_32),
+                arg: 0,
+                stack_top,
+                tls_addr: tls_va,
+                priority: 0x2C,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = create_resp.payload else {
+            panic!("expected main thread handle");
+        };
+        let main_h = kernel
+            .handle_table()
+            .resolve_without_pseudo(gh.raw())
+            .unwrap();
+        let _ = kernel.dispatch_svc(main_h, SvcRequest::StartThread { handle: gh.raw() }, None);
+        let mut mem = MockMemory::default();
+        mem.write_raw(tls_va, &[0u8; 0x1000]);
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+        let mut ctx = CpuContextA32::default();
+
+        // 1. GetSystemTick -> 64-bit split in (r0, r1).
+        kernel.set_system_tick(0x0000_0003_ABCD_1234);
+        assert_eq!(
+            handle_svc_a32(
+                u16::from(SvcId::GetSystemTick.as_u8()),
+                main_h,
+                tls_va,
+                &mut ctx,
+                &mut kernel,
+                &mut mem,
+                &mut host,
+                &mut ipc,
+                &mut tls_alloc,
+                false,
+            )
+            .unwrap(),
+            SvcOutcome::Continue
+        );
+        assert_eq!(ctx.r[0], 0xABCD_1234);
+        assert_eq!(ctx.r[1], 0x0000_0003);
+
+        // 2. GetInfo(ProgramId = 18, CURRENT_PROCESS, subtype=0) -> r0=0, (r1, r2)=title_id.
+        ctx.r[0] = 0; // subtype lo
+        ctx.r[1] = 18; // InfoType::ProgramId
+        ctx.r[2] = crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+        ctx.r[3] = 0; // subtype hi
+        handle_svc_a32(
+            u16::from(SvcId::GetInfo.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.r[0], 0);
+        let pid_out = u64::from(ctx.r[1]) | (u64::from(ctx.r[2]) << 32);
+        assert_eq!(pid_out, kernel.program_id().get());
+
+        // 3. CreateThread: r1=entry, r2=arg, r3=stack, r0=prio, r4=core -> r0=0, r1=handle.
+        ctx.r[0] = 0x2C; // priority
+        ctx.r[1] = 0x0020_1001; // Thumb entry
+        ctx.r[2] = 0xCAFE_0001; // arg
+        ctx.r[3] = 0x0030_0000; // stack_top
+        ctx.r[4] = 1; // ideal_core
+        let outcome = handle_svc_a32(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.r[0], 0);
+        assert_ne!(ctx.r[1], 0);
+        assert!(matches!(
+            outcome,
+            SvcOutcome::ThreadCreated {
+                entry,
+                arg: 0xCAFE_0001,
+                ..
+            } if entry == GuestVAddr::new(0x0020_1001)
+        ));
+
+        // 4. WaitSynchronization with 0 handles and 0 timeout in (r0, r3) -> TIMED_OUT.
+        ctx.r[0] = 0; // timeout lo
+        ctx.r[1] = 0; // handles ptr
+        ctx.r[2] = 0; // count
+        ctx.r[3] = 0; // timeout hi
+        handle_svc_a32(
+            u16::from(SvcId::WaitSynchronization.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.r[0], ResultCode::KERNEL_TIMED_OUT.raw());
+
+        // 5. Unknown A32 SVC -> KERNEL_NOT_IMPLEMENTED + observable counter incremented.
+        assert_eq!(kernel.unimplemented_a32_svc_count(), 0);
+        let unk = handle_svc_a32(
+            0x7E,
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            true,
+        )
+        .unwrap();
+        assert_eq!(unk, SvcOutcome::UnimplementedSvc { imm: 0x7E });
+        assert_eq!(ctx.r[0], ResultCode::KERNEL_NOT_IMPLEMENTED.raw());
+        assert_eq!(kernel.unimplemented_a32_svc_count(), 1);
     }
 }

@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod services;
 pub mod svc;
 pub mod svc_abi;
+pub mod svc_table;
 pub mod user_mutex;
 
 pub use container::{
@@ -119,6 +120,11 @@ pub use svc::{
 };
 pub use svc_abi::{
     GuestWordMemory, MAX_PORT_NAME_LEN, SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc,
+    handle_svc_a32,
+};
+pub use svc_table::{
+    SVC_ABI_TABLE, SvcAbiSpec, SvcRegFile, SvcRegSlot, SvcValueKind, apply_pending_writeback_a32,
+    svc_abi_spec,
 };
 pub use user_mutex::{
     HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,

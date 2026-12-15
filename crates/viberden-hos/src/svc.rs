@@ -715,6 +715,7 @@ pub struct KernelState {
     max_threads: u32,
     active_thread_count: u32,
     svc_counts: [u64; 256],
+    unimplemented_a32_svc_count: u64,
     break_events: Vec<BreakEvent>,
     debug_log: Vec<String>,
     named_ports: BTreeMap<String, KernelObjectHandle>,
@@ -749,6 +750,7 @@ impl KernelState {
             max_threads: config.max_threads,
             active_thread_count: 0,
             svc_counts: [0; 256],
+            unimplemented_a32_svc_count: 0,
             break_events: Vec::new(),
             debug_log: Vec::new(),
             named_ports: BTreeMap::new(),
@@ -761,6 +763,17 @@ impl KernelState {
     #[must_use]
     pub const fn platform(&self) -> PlatformFacts {
         self.platform
+    }
+
+    /// Increments the observable counter for A32 SVCs without a declared A32 entry.
+    pub fn record_unimplemented_a32_svc(&mut self) {
+        self.unimplemented_a32_svc_count = self.unimplemented_a32_svc_count.saturating_add(1);
+    }
+
+    /// Returns the cumulative count of unimplemented A32 SVC invocations.
+    #[must_use]
+    pub const fn unimplemented_a32_svc_count(&self) -> u64 {
+        self.unimplemented_a32_svc_count
     }
 
     /// Returns the configured [`DramLayout`].

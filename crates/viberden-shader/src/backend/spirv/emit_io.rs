@@ -2150,12 +2150,20 @@ mod tests {
         fs_layer.emit(b, None, Inst::Return);
         let mut budget = IrPassBudget::new(1024);
         collect_resources(&mut fs_layer, &mut budget).unwrap();
-        let frag_spv = emit_spirv_with_config(
-            &fs_layer,
-            &DeviceCaps::default(),
-            &TranslateConfig::default(),
-        )
-        .unwrap();
+        assert!(
+            emit_spirv_with_config(
+                &fs_layer,
+                &DeviceCaps::default(),
+                &TranslateConfig::default(),
+            )
+            .is_err()
+        );
+        let geom_caps = DeviceCaps {
+            supports_geometry_shader: true,
+            ..DeviceCaps::default()
+        };
+        let frag_spv =
+            emit_spirv_with_config(&fs_layer, &geom_caps, &TranslateConfig::default()).unwrap();
         assert!(has_builtin(&frag_spv, BUILTIN_LAYER));
         assert!(!has_builtin(&frag_spv, BUILTIN_VIEWPORT_INDEX));
         let mut has_cap_geometry = false;
@@ -2206,12 +2214,20 @@ mod tests {
         );
         vs_clip.emit(b, None, Inst::Return);
         collect_resources(&mut vs_clip, &mut budget).unwrap();
-        let clip_spv = emit_spirv_with_config(
-            &vs_clip,
-            &DeviceCaps::default(),
-            &TranslateConfig::default(),
-        )
-        .unwrap();
+        assert!(
+            emit_spirv_with_config(
+                &vs_clip,
+                &DeviceCaps::default(),
+                &TranslateConfig::default(),
+            )
+            .is_err()
+        );
+        let clip_caps = DeviceCaps {
+            supports_shader_clip_distance: true,
+            ..DeviceCaps::default()
+        };
+        let clip_spv =
+            emit_spirv_with_config(&vs_clip, &clip_caps, &TranslateConfig::default()).unwrap();
         let mut has_cap_clip = false;
         let mut cpos = 5usize;
         while cpos < clip_spv.len() {

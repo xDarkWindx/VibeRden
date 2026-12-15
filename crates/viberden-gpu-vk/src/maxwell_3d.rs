@@ -451,6 +451,9 @@ impl Maxwell3dDeviceLimits {
             supports_shader_viewport_index_layer: false,
             supports_storage_image_read_without_format: false,
             supports_storage_image_write_without_format: false,
+            supports_shader_clip_distance: false,
+            supports_geometry_shader: false,
+            supports_multi_viewport: false,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: 32,
         }
@@ -10951,6 +10954,9 @@ mod tests {
         let caps = lim.to_shader_device_caps();
         assert!(caps.supports_image_cube_array);
         assert!(caps.supports_image_gather_extended);
+        assert!(!caps.supports_shader_clip_distance);
+        assert!(!caps.supports_geometry_shader);
+        assert!(!caps.supports_multi_viewport);
     }
 
     #[test]

@@ -617,6 +617,12 @@ impl<'a> SpirvBuilder<'a> {
                 self.emit_builtin_var(id, BUILTIN_POINT_COORD, ptr_ty, STORAGE_INPUT, false);
             }
             VarKey::InputClipDistance | VarKey::OutputClipDistance => {
+                if !self.device_caps.supports_shader_clip_distance {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "ClipDistance requires DeviceCaps::supports_shader_clip_distance",
+                    });
+                }
                 self.capabilities.enable(SpvCapabilities::CLIP_DISTANCE);
                 let len8 = self.const_u32(8);
                 let arr_ty = self.intern_type(SpvTypeKey::Array {
@@ -636,9 +642,21 @@ impl<'a> SpirvBuilder<'a> {
             }
             VarKey::InputLayer | VarKey::InputViewportIndex => {
                 let builtin = if key == VarKey::InputLayer {
+                    if !self.device_caps.supports_geometry_shader {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "Layer input requires DeviceCaps::supports_geometry_shader",
+                        });
+                    }
                     self.capabilities.enable(SpvCapabilities::GEOMETRY);
                     BUILTIN_LAYER
                 } else {
+                    if !self.device_caps.supports_multi_viewport {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "ViewportIndex input requires DeviceCaps::supports_multi_viewport",
+                        });
+                    }
                     self.capabilities.enable(SpvCapabilities::MULTI_VIEWPORT);
                     BUILTIN_VIEWPORT_INDEX
                 };

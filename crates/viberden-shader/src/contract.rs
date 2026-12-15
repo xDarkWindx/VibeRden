@@ -307,6 +307,12 @@ pub struct DeviceCaps {
     pub supports_storage_image_read_without_format: bool,
     /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat` (gates `SUST.P` `Unknown`).
     pub supports_storage_image_write_without_format: bool,
+    /// `VkPhysicalDeviceFeatures::shaderClipDistance` (gates `OpCapability ClipDistance` for VS/FS `ClipDistance`).
+    pub supports_shader_clip_distance: bool,
+    /// `VkPhysicalDeviceFeatures::geometryShader` (gates `OpCapability Geometry` for FS `Layer`).
+    pub supports_geometry_shader: bool,
+    /// `VkPhysicalDeviceFeatures::multiViewport` (gates `OpCapability MultiViewport` for FS `ViewportIndex`).
+    pub supports_multi_viewport: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -330,6 +336,9 @@ impl Default for DeviceCaps {
             supports_shader_viewport_index_layer: false,
             supports_storage_image_read_without_format: false,
             supports_storage_image_write_without_format: false,
+            supports_shader_clip_distance: false,
+            supports_geometry_shader: false,
+            supports_multi_viewport: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -391,6 +400,15 @@ impl DeviceCaps {
         }
         if self.supports_storage_image_write_without_format {
             bits = bits.wrapping_add(1 << 12);
+        }
+        if self.supports_shader_clip_distance {
+            bits = bits.wrapping_add(1 << 13);
+        }
+        if self.supports_geometry_shader {
+            bits = bits.wrapping_add(1 << 14);
+        }
+        if self.supports_multi_viewport {
+            bits = bits.wrapping_add(1 << 15);
         }
         bits
     }
@@ -1126,12 +1144,15 @@ mod tests {
             supports_shader_viewport_index_layer: true,
             supports_storage_image_read_without_format: true,
             supports_storage_image_write_without_format: true,
+            supports_shader_clip_distance: true,
+            supports_geometry_shader: true,
+            supports_multi_viewport: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
         assert_eq!(
             custom_caps.caps_bits(),
-            (64u64 << 32) | (64u64 << 16) | 0x1FFF
+            (64u64 << 32) | (64u64 << 16) | 0xFFFF
         );
         assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
         for (raw_align, expected) in [
@@ -1820,5 +1841,48 @@ mod tests {
         assert_ne!(k_lo, k_hi);
         assert_ne!(k_both, k_lo);
         assert_ne!(k_both, k_hi);
+    }
+
+    #[test]
+    fn device_caps_clip_geometry_multi_viewport_affect_shader_cache_key() {
+        let code = [0u8; 8];
+        let hdr = [0u8; 80];
+        let base_cfg = TranslateConfig::default();
+        let base_key =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &base_cfg);
+
+        let mut clip_cfg = base_cfg;
+        clip_cfg.device_caps.supports_shader_clip_distance = true;
+        let clip_key =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &clip_cfg);
+
+        let mut geom_cfg = base_cfg;
+        geom_cfg.device_caps.supports_geometry_shader = true;
+        let geom_key =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &geom_cfg);
+
+        let mut mvp_cfg = base_cfg;
+        mvp_cfg.device_caps.supports_multi_viewport = true;
+        let mvp_key =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &mvp_cfg);
+
+        assert_ne!(base_key, clip_key);
+        assert_ne!(base_key, geom_key);
+        assert_ne!(base_key, mvp_key);
+        assert_ne!(clip_key, geom_key);
+        assert_ne!(clip_key, mvp_key);
+        assert_ne!(geom_key, mvp_key);
+        assert_eq!(
+            clip_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
+            1 << 13
+        );
+        assert_eq!(
+            geom_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
+            1 << 14
+        );
+        assert_eq!(
+            mvp_cfg.device_caps.caps_bits() ^ base_cfg.device_caps.caps_bits(),
+            1 << 15
+        );
     }
 }

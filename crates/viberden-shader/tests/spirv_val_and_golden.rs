@@ -4412,6 +4412,7 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
 
     let mut cfg = TranslateConfig::default();
     cfg.device_caps.supports_shader_viewport_index_layer = true;
+    cfg.device_caps.supports_shader_clip_distance = true;
     let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
     assert_spirv_val_ok("w23b_vs_clip_layer_viewport", &vs_res.spirv);
 
@@ -4427,8 +4428,60 @@ fn spirv_val_validates_w23b_clip_distance_layer_and_viewport_index() {
             enc_exit(),
         ],
     );
-    let fs_res = translate_maxwell_to_spirv(&fs_stream, &TranslateConfig::default()).unwrap();
+    let mut fs_cfg = TranslateConfig::default();
+    fs_cfg.device_caps.supports_shader_clip_distance = true;
+    fs_cfg.device_caps.supports_geometry_shader = true;
+    fs_cfg.device_caps.supports_multi_viewport = true;
+    let fs_res = translate_maxwell_to_spirv(&fs_stream, &fs_cfg).unwrap();
     assert_spirv_val_ok("w23b_fs_clip_layer_viewport", &fs_res.spirv);
+
+    // Isolated capability gates (#290 [B1]): each builtin must fail closed with default caps
+    // and pass spirv-val when its exact Vulkan DeviceCaps gate is enabled.
+    let fs_clip_only = build_stream(fs_hdr, &[enc_ald(0, 0x2C0, 0), enc_exit()]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(&fs_clip_only, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut cap_clip = TranslateConfig::default();
+    cap_clip.device_caps.supports_shader_clip_distance = true;
+    let fs_clip_res = translate_maxwell_to_spirv(&fs_clip_only, &cap_clip).unwrap();
+    assert_spirv_val_ok("w23_d1_fs_clip_distance_only", &fs_clip_res.spirv);
+
+    let fs_layer_only = build_stream(fs_hdr, &[enc_ald(0, 0x64, 0), enc_exit()]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(&fs_layer_only, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut cap_geom = TranslateConfig::default();
+    cap_geom.device_caps.supports_geometry_shader = true;
+    let fs_layer_res = translate_maxwell_to_spirv(&fs_layer_only, &cap_geom).unwrap();
+    assert_spirv_val_ok("w23_d1_fs_layer_only", &fs_layer_res.spirv);
+
+    let fs_vp_only = build_stream(fs_hdr, &[enc_ald(0, 0x68, 0), enc_exit()]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(&fs_vp_only, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let mut cap_mvp = TranslateConfig::default();
+    cap_mvp.device_caps.supports_multi_viewport = true;
+    let fs_vp_res = translate_maxwell_to_spirv(&fs_vp_only, &cap_mvp).unwrap();
+    assert_spirv_val_ok("w23_d1_fs_viewport_index_only", &fs_vp_res.spirv);
+
+    let vs_clip_only = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(0, 1.0f32.to_bits()),
+            enc_ast(0, 0x70, 3),
+            enc_ast(0, 0x2C0, 0),
+            enc_exit(),
+        ],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&vs_clip_only, &TranslateConfig::default()),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+    let vs_clip_res = translate_maxwell_to_spirv(&vs_clip_only, &cap_clip).unwrap();
+    assert_spirv_val_ok("w23_d1_vs_clip_distance_only", &vs_clip_res.spirv);
 
     // PrimitiveId (0x60) is not modeled and must fail closed with UnsupportedFeature.
     let fs_prim_id = build_stream(fs_hdr, &[enc_ald(0, 0x60, 0), enc_exit()]);

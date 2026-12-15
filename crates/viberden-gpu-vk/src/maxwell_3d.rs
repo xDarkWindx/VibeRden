@@ -1298,6 +1298,167 @@ pub struct PipelineCompileRequest {
     pub rasterizer_state: RasterizerState,
 }
 
+/// Shared-backing SSBO group coalescing overlapping intra-class GPU VA bindings into a single
+/// `vk::Buffer` so coherent reads/writes/atomics share identical device memory (`#286(a)`).
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dSharedSsboGroup<'a> {
+    /// Representative descriptor binding used as the key in returned `ssbo_readbacks`.
+    pub readback_binding: u32,
+    /// Whether any member binding in this coalesced group is writable.
+    pub writable: bool,
+    /// Initial coalesced byte contents of the shared `vk::Buffer`.
+    pub bytes: &'a [u8],
+    /// Member bindings `(stage, descriptor_binding, byte_offset, byte_range)` mapped into `bytes`.
+    pub members: &'a [(ShaderStage, u32, u64, u64)],
+}
+
+/// Physical-device identity header embedded in persisted disk `VkPipelineCache` blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineCacheIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub pipeline_cache_uuid: [u8; 16],
+}
+
+const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
+const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
+
+/// Deterministic 64-bit FNV-1a content hash used for disk cache checksums and GPU decode caches.
+#[must_use]
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Serializes a driver `VkPipelineCache` blob with magic, device identity, length, and 64-bit
+/// integrity checksum for safe on-disk persistence.
+#[must_use]
+pub fn encode_pipeline_cache_blob(identity: &PipelineCacheIdentity, driver_blob: &[u8]) -> Vec<u8> {
+    let payload_len = u64::try_from(driver_blob.len()).unwrap_or(u64::MAX);
+    let checksum = fnv1a_64(driver_blob);
+    let mut out =
+        Vec::with_capacity(PIPELINE_CACHE_DISK_HEADER_LEN.saturating_add(driver_blob.len()));
+    out.extend_from_slice(&PIPELINE_CACHE_DISK_MAGIC);
+    out.extend_from_slice(&identity.vendor_id.to_le_bytes());
+    out.extend_from_slice(&identity.device_id.to_le_bytes());
+    out.extend_from_slice(&identity.pipeline_cache_uuid);
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(driver_blob);
+    out
+}
+
+/// Validates a persisted disk `VkPipelineCache` blob against `expected` device identity and
+/// integrity checksum, failing closed on any truncation, magic/UUID mismatch, or corruption.
+pub fn decode_pipeline_cache_blob<'a>(
+    expected: &PipelineCacheIdentity,
+    file_bytes: &'a [u8],
+) -> Result<&'a [u8], &'static str> {
+    let header = file_bytes
+        .get(0..PIPELINE_CACHE_DISK_HEADER_LEN)
+        .ok_or("pipeline_cache_truncated_header")?;
+    if header.get(0..8) != Some(&PIPELINE_CACHE_DISK_MAGIC[..]) {
+        return Err("pipeline_cache_bad_magic");
+    }
+    let read_u32 = |off: usize| -> Result<u32, &'static str> {
+        let bytes: [u8; 4] = header
+            .get(off..off.saturating_add(4))
+            .and_then(|s| s.try_into().ok())
+            .ok_or("pipeline_cache_truncated_header")?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let read_u64 = |off: usize| -> Result<u64, &'static str> {
+        let bytes: [u8; 8] = header
+            .get(off..off.saturating_add(8))
+            .and_then(|s| s.try_into().ok())
+            .ok_or("pipeline_cache_truncated_header")?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let vendor_id = read_u32(8)?;
+    let device_id = read_u32(12)?;
+    let uuid: [u8; 16] = header
+        .get(16..32)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("pipeline_cache_truncated_header")?;
+    if vendor_id != expected.vendor_id
+        || device_id != expected.device_id
+        || uuid != expected.pipeline_cache_uuid
+    {
+        return Err("pipeline_cache_device_identity_mismatch");
+    }
+    let payload_len = read_u64(32)?;
+    let expected_hash = read_u64(40)?;
+    let payload = file_bytes
+        .get(PIPELINE_CACHE_DISK_HEADER_LEN..)
+        .ok_or("pipeline_cache_truncated_header")?;
+    if u64::try_from(payload.len()).ok() != Some(payload_len) {
+        return Err("pipeline_cache_length_mismatch");
+    }
+    if fnv1a_64(payload) != expected_hash {
+        return Err("pipeline_cache_checksum_mismatch");
+    }
+    Ok(payload)
+}
+
+/// Atomically writes a validated `VkPipelineCache` blob to `path` (via sibling `.tmp` + rename).
+pub fn save_pipeline_cache_to_disk(
+    path: &std::path::Path,
+    identity: &PipelineCacheIdentity,
+    driver_blob: &[u8],
+) -> Res<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| E::ReadbackError(format!("pipeline cache mkdir failed: {e}")))?;
+    }
+    let encoded = encode_pipeline_cache_blob(identity, driver_blob);
+    let tmp_path = path.with_extension("vbpca.tmp");
+    std::fs::write(&tmp_path, &encoded)
+        .map_err(|e| E::ReadbackError(format!("pipeline cache write failed: {e}")))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        E::ReadbackError(format!("pipeline cache rename failed: {e}"))
+    })
+}
+
+/// Loads and validates a persisted `VkPipelineCache` blob from `path`.
+/// Returns `(Some(driver_blob), None)` on valid hit, `(None, None)` when absent, or
+/// `(None, Some(diagnostic))` on corruption/device mismatch so callers rebuild cleanly.
+#[must_use]
+pub fn load_pipeline_cache_from_disk(
+    path: &std::path::Path,
+    expected: &PipelineCacheIdentity,
+) -> (Option<Vec<u8>>, Option<String>) {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            return (
+                None,
+                Some(format!(
+                    "[VkPipelineCache] rebuild clean: read error at {}: {e}",
+                    path.display()
+                )),
+            );
+        }
+    };
+    match decode_pipeline_cache_blob(expected, &raw) {
+        Ok(payload) => (Some(payload.to_vec()), None),
+        Err(reason) => (
+            None,
+            Some(format!(
+                "[VkPipelineCache] rebuild clean: rejected {} ({reason})",
+                path.display()
+            )),
+        ),
+    }
+}
+
 /// Borrowed draw descriptor for `draw_arrays` and `draw_indexed`.
 #[derive(Debug, Clone, Copy)]
 pub struct Maxwell3dDrawDesc<'a> {
@@ -3344,9 +3505,84 @@ fn record_storage_images_readback(
     }
 }
 
+fn prepare_ssbo_descriptors(
+    ctx: &VkHeadlessContext,
+    specs: &[SsboBindingSpec],
+    ssbos: &[(ShaderStage, u32, &[u8])],
+    shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+    host_flags: Mpf,
+    transient: &mut DrawTransient,
+) -> Res<Vec<(u32, vk::DescriptorBufferInfo)>> {
+    let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
+    for group in shared_ssbos {
+        if group.bytes.is_empty() {
+            return Err(E::RecorderStateViolation("shared_ssbo_group_empty"));
+        }
+        let group_len = u64::try_from(group.bytes.len())
+            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        if group_len > MAX_SSBO_BIND_RANGE {
+            return Err(E::RecorderStateViolation("ssbo_range_overflow"));
+        }
+        let sb = VkBufferEntry::create(ctx, group_len, BufUse::STORAGE_BUFFER, host_flags, false)?;
+        if let Err(e) = sb.write_host(ctx, group.bytes) {
+            sb.destroy(ctx);
+            return Err(e);
+        }
+        let vk_buf = sb.buffer;
+        transient.ssbos.push((
+            group.readback_binding,
+            group.writable,
+            group.bytes.len(),
+            sb,
+        ));
+        for &(stage, binding, offset, range) in group.members {
+            let end = offset
+                .checked_add(range)
+                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+            if range == 0 || end > group_len {
+                return Err(E::RecorderStateViolation("shared_ssbo_member_oob"));
+            }
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(vk_buf)
+                .offset(offset)
+                .range(range);
+            if shared_member_map
+                .insert((stage.as_u8(), binding), info)
+                .is_some()
+            {
+                return Err(E::RecorderStateViolation("duplicate_shared_ssbo_member"));
+            }
+        }
+    }
+
+    let mut ssbo_infos = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some(&info) = shared_member_map.get(&(spec.stage.as_u8(), spec.descriptor_binding)) {
+            ssbo_infos.push((spec.descriptor_binding, info));
+            continue;
+        }
+        let (data, len_u64) =
+            validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
+        let sb = VkBufferEntry::create(ctx, len_u64, BufUse::STORAGE_BUFFER, host_flags, false)?;
+        if let Err(e) = sb.write_host(ctx, data) {
+            sb.destroy(ctx);
+            return Err(e);
+        }
+        let info = vk::DescriptorBufferInfo::default()
+            .buffer(sb.buffer)
+            .offset(0)
+            .range(len_u64);
+        transient
+            .ssbos
+            .push((spec.descriptor_binding, spec.writable, data.len(), sb));
+        ssbo_infos.push((spec.descriptor_binding, info));
+    }
+    Ok(ssbo_infos)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal descriptor-set preparation helper receives UBO, SSBO, texture, and storage image inputs"
+    reason = "internal descriptor-set preparation helper receives UBO, SSBO, shared-SSBO, texture, and storage image inputs"
 )]
 fn prepare_descriptors(
     ctx: &VkHeadlessContext,
@@ -3354,6 +3590,7 @@ fn prepare_descriptors(
     pipe: &Maxwell3dVkPipeline,
     cbufs: &[(ShaderStage, u32, &[u8])],
     ssbos: &[(ShaderStage, u32, &[u8])],
+    shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
     storage_images: &[Maxwell3dStorageImageInput<'_>],
     textures_2d: &BTreeMap<(u8, u32), MaxwellTexture2d>,
     max_uniform_buffer_range: u32,
@@ -3394,24 +3631,14 @@ fn prepare_descriptors(
         buffer_infos.push((spec.descriptor_binding, info));
     }
 
-    let mut ssbo_infos = Vec::with_capacity(pipe.ssbo_bindings.len());
-    for spec in &pipe.ssbo_bindings {
-        let (data, len_u64) =
-            validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
-        let sb = VkBufferEntry::create(ctx, len_u64, BufUse::STORAGE_BUFFER, host_flags, false)?;
-        if let Err(e) = sb.write_host(ctx, data) {
-            sb.destroy(ctx);
-            return Err(e);
-        }
-        let info = vk::DescriptorBufferInfo::default()
-            .buffer(sb.buffer)
-            .offset(0)
-            .range(len_u64);
-        transient
-            .ssbos
-            .push((spec.descriptor_binding, spec.writable, data.len(), sb));
-        ssbo_infos.push((spec.descriptor_binding, info));
-    }
+    let ssbo_infos = prepare_ssbo_descriptors(
+        ctx,
+        &pipe.ssbo_bindings,
+        ssbos,
+        shared_ssbos,
+        host_flags,
+        transient,
+    )?;
 
     let mut image_infos = Vec::with_capacity(pipe.tex2d_bindings.len());
     for spec in &pipe.tex2d_bindings {
@@ -4236,6 +4463,20 @@ impl Maxwell3dVkSession {
             verify_color_target_format_supported(ctx, map_rt_format_to_vk(req.target_format))?;
         validate_rt_blend_support(req.blend_state.enable, req.target_format, supports_blend)?;
         self.pool.prefetch(req)
+    }
+
+    /// Returns the physical-device identity (`vendor_id`, `device_id`, `pipeline_cache_uuid`)
+    /// used to validate persisted disk `VkPipelineCache` blobs.
+    pub fn pipeline_cache_identity(&self) -> Res<PipelineCacheIdentity> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, _) = dev_handles(ctx)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        Ok(PipelineCacheIdentity {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
+        })
     }
 
     /// Exports the driver `VkPipelineCache` binary blob for future disk-cache persistence.
@@ -5531,10 +5772,42 @@ impl Maxwell3dVkSession {
         first_vertex: u32,
         first_instance: u32,
     ) -> Res<Maxwell3dResourceReadbacks> {
+        self.draw_arrays_instanced_mrt_with_shared_resources(
+            desc,
+            extra_blend_states,
+            ssbos,
+            &[],
+            storage_images,
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced non-indexed Maxwell 3D draw with individual SSBOs, shared-backing
+    /// coalesced SSBO groups (`#286(a)`), and 2D storage images.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDraw parameters plus MRT blend states, SSBOs, shared SSBOs, and storage images"
+    )]
+    pub fn draw_arrays_instanced_mrt_with_shared_resources(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
             extra_blend_states,
             ssbos,
+            shared_ssbos,
             storage_images,
             DrawKind::Arrays {
                 vertex_count,
@@ -5685,10 +5958,48 @@ impl Maxwell3dVkSession {
         vertex_offset: i32,
         first_instance: u32,
     ) -> Res<Maxwell3dResourceReadbacks> {
+        self.draw_indexed_instanced_mrt_with_shared_resources(
+            desc,
+            extra_blend_states,
+            ssbos,
+            &[],
+            storage_images,
+            indices,
+            index_type,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        )
+    }
+
+    /// Executes an instanced indexed Maxwell 3D draw with individual SSBOs, shared-backing
+    /// coalesced SSBO groups (`#286(a)`), and 2D storage images.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDrawIndexed parameters plus MRT blend states, SSBOs, shared SSBOs, and storage images"
+    )]
+    pub fn draw_indexed_instanced_mrt_with_shared_resources(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        extra_blend_states: &[BlendState],
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Res<Maxwell3dResourceReadbacks> {
         self.draw_common(
             desc,
             extra_blend_states,
             ssbos,
+            shared_ssbos,
             storage_images,
             DrawKind::Indexed {
                 indices,
@@ -5707,6 +6018,7 @@ impl Maxwell3dVkSession {
         desc: &Maxwell3dDrawDesc<'_>,
         extra_blend_states: &[BlendState],
         ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
         storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
     ) -> Res<Maxwell3dResourceReadbacks> {
@@ -5792,6 +6104,7 @@ impl Maxwell3dVkSession {
         let draw_res = self.execute_draw_with_transient(
             desc,
             ssbos,
+            shared_ssbos,
             storage_images,
             kind,
             &pipe,
@@ -5814,6 +6127,7 @@ impl Maxwell3dVkSession {
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
         ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
         storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
         pipe: &Maxwell3dVkPipeline,
@@ -5879,6 +6193,7 @@ impl Maxwell3dVkSession {
                 pipe,
                 desc.cbufs,
                 ssbos,
+                shared_ssbos,
                 storage_images,
                 &self.textures_2d,
                 self.device_limits.max_uniform_buffer_range,
@@ -15613,5 +15928,231 @@ mod tests {
         async_session.clear_target(Some([0.0; 4]), None).unwrap();
         async_session.draw_arrays(&desc, 1, 0).unwrap();
         assert_eq!(async_session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn w26a1_pipeline_cache_disk_roundtrip_and_corruption_fail_closed() {
+        use super::{
+            PipelineCacheIdentity, decode_pipeline_cache_blob, encode_pipeline_cache_blob,
+            load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
+        };
+
+        let id = PipelineCacheIdentity {
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            pipeline_cache_uuid: [0xA5; 16],
+        };
+        let payload = b"vk-driver-cache-blob-v1";
+        let encoded = encode_pipeline_cache_blob(&id, payload);
+        assert_eq!(decode_pipeline_cache_blob(&id, &encoded), Ok(&payload[..]));
+
+        // Truncated header, bad magic, wrong vendor/device/UUID, length mismatch, checksum mismatch.
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &encoded[..16]),
+            Err("pipeline_cache_truncated_header")
+        );
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &bad_magic),
+            Err("pipeline_cache_bad_magic")
+        );
+        let other_vendor = PipelineCacheIdentity {
+            vendor_id: 0x10DE,
+            ..id
+        };
+        assert_eq!(
+            decode_pipeline_cache_blob(&other_vendor, &encoded),
+            Err("pipeline_cache_device_identity_mismatch")
+        );
+        let mut bad_len = encoded.clone();
+        bad_len.push(0x99);
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &bad_len),
+            Err("pipeline_cache_length_mismatch")
+        );
+        let mut bad_crc = encoded.clone();
+        *bad_crc.last_mut().unwrap() ^= 0x01;
+        assert_eq!(
+            decode_pipeline_cache_blob(&id, &bad_crc),
+            Err("pipeline_cache_checksum_mismatch")
+        );
+
+        // Disk save/load roundtrip + absent file + corrupted file fail-closed with diagnostic.
+        let path = std::env::temp_dir().join(format!(
+            "viberden-w26a1-pcache-{}.vbpca",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_pipeline_cache_from_disk(&path, &id), (None, None));
+
+        save_pipeline_cache_to_disk(&path, &id, payload).unwrap();
+        let (loaded, diag) = load_pipeline_cache_from_disk(&path, &id);
+        assert_eq!(loaded.as_deref(), Some(&payload[..]));
+        assert!(diag.is_none());
+
+        std::fs::write(&path, &bad_crc).unwrap();
+        let (loaded_bad, diag_bad) = load_pipeline_cache_from_disk(&path, &id);
+        assert!(loaded_bad.is_none());
+        assert!(
+            diag_bad
+                .as_deref()
+                .is_some_and(|s| s.contains("pipeline_cache_checksum_mismatch"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rtx_w26a1_shared_backing_ssbo_aliasing() {
+        use super::{
+            Maxwell3dSharedSsboGroup, load_pipeline_cache_from_disk, save_pipeline_cache_to_disk,
+        };
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set(1, 1, PixelFormat::Rgba8Unorm, &policies);
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+
+        // FS with TWO RW SSBO bindings (c[0][0..8] and c[0][8..16]) pointing to the SAME shared
+        // VkBuffer: writes 0x1234_5678 through SSBO 0, reads it back through SSBO 1, ORs 0x0000_0001
+        // (via LOP32I/IADD32I -> 0x1234_5679), and stores back through SSBO 1.
+        let enc_ldc64 = |dest: u8, cb: u8, off: u16| -> u64 {
+            (0xEF90_u64 << 48)
+                | (5u64 << 48)
+                | (u64::from(cb & 0x1F) << 36)
+                | (u64::from(off) << 20)
+                | PRED_PT
+                | (0xFFu64 << 8)
+                | u64::from(dest)
+        };
+        let ldg_u32 = |dest: u8, addr: u8, off: u32| -> u64 {
+            (0xEED4_u64 << 48)
+                | (1u64 << 45)
+                | (u64::from(off & 0x00FF_FFFF) << 20)
+                | PRED_PT
+                | (u64::from(addr) << 8)
+                | u64::from(dest)
+        };
+        let stg_u32 = |addr: u8, val: u8, off: u32| -> u64 {
+            (0xEEDC_u64 << 48)
+                | (1u64 << 45)
+                | (u64::from(off & 0x00FF_FFFF) << 20)
+                | PRED_PT
+                | (u64::from(addr) << 8)
+                | u64::from(val)
+        };
+        let iadd32i = |dest: u8, src: u8, imm: u32| -> u64 {
+            (0x1C00_u64 << 48)
+                | (u64::from(imm) << 20)
+                | PRED_PT
+                | (u64::from(src) << 8)
+                | u64::from(dest)
+        };
+
+        let vs = vs_passthrough_pos();
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ldc64(2, 0, 0),         // R2..R3 = SSBO 0 ptr
+                enc_ldc64(4, 0, 8),         // R4..R5 = SSBO 1 ptr (same shared VkBuffer!)
+                enc_mov32i(6, 0x1234_5678), // R6 = 0x1234_5678
+                stg_u32(2, 6, 0),           // SSBO0[0] = 0x1234_5678
+                ldg_u32(7, 4, 0),           // R7 = SSBO1[0] (reads 0x1234_5678 coherently!)
+                iadd32i(7, 7, 1),           // R7 = 0x1234_5679
+                stg_u32(4, 7, 4),           // SSBO1[1] = 0x1234_5679
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+
+        let layout = Maxwell3dVertexLayout {
+            streams: vec![Maxwell3dVertexStreamLayout {
+                binding: 0,
+                stride: 8,
+                input_rate: super::Maxwell3dVertexInputRate::Vertex,
+            }],
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: Maxwell3dVertexFormat::Float2,
+                offset: 0,
+            }],
+        };
+        let tri: Vec<u8> = [-1.0_f32, -1.0, 3.0, -1.0, -1.0, 3.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let cb0 = vec![0u8; 32];
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &tri)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cb0)],
+            viewport: Maxwell3dViewport::full_target(1, 1).unwrap(),
+            scissor: Maxwell3dScissor::full_target(1, 1),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let b0 = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0);
+        let b1 = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1);
+        let shared_bytes = vec![0u8; 64];
+        let members = [
+            (ShaderStage::Fragment, b0, 0u64, 64u64),
+            (ShaderStage::Fragment, b1, 0u64, 64u64),
+        ];
+        let shared_groups = [Maxwell3dSharedSsboGroup {
+            readback_binding: b0,
+            writable: true,
+            bytes: &shared_bytes,
+            members: &members,
+        }];
+        session.clear_target(Some([0.0; 4]), None).unwrap();
+        let (ssbo_rb, _) = session
+            .draw_arrays_instanced_mrt_with_shared_resources(
+                &desc,
+                &[],
+                &[],
+                &shared_groups,
+                &[],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(ssbo_rb.len(), 1);
+        assert_eq!(ssbo_rb[0].0, b0);
+        let w0 = u32::from_le_bytes(ssbo_rb[0].1[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(ssbo_rb[0].1[4..8].try_into().unwrap());
+        assert_eq!(w0, 0x1234_5678);
+        assert_eq!(w1, 0x1234_5679);
+
+        // Also verify pipeline_cache_identity + export + disk round-trip on live RX 9070 XT.
+        let ident = session.pipeline_cache_identity().unwrap();
+        let driver_blob = session.export_pipeline_cache_bytes().unwrap();
+        let cache_path = std::env::temp_dir().join(format!(
+            "viberden-w26a1-live-pcache-{}.vbpca",
+            std::process::id()
+        ));
+        save_pipeline_cache_to_disk(&cache_path, &ident, &driver_blob).unwrap();
+        let (reloaded, diag) = load_pipeline_cache_from_disk(&cache_path, &ident);
+        assert_eq!(reloaded.as_deref(), Some(driver_blob.as_slice()));
+        assert!(diag.is_none());
+        let _ = std::fs::remove_file(&cache_path);
+
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

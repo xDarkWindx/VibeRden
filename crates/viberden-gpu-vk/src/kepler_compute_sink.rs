@@ -1700,6 +1700,38 @@ impl ComputeWorker {
     }
 }
 
+const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ComputeTranslateCacheKey {
+    code_hash: u64,
+    caps_bits: u64,
+    local_size: [u16; 3],
+    shared_mem_bytes: u32,
+}
+
+fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
+    let mut bits = 0u64;
+    if caps.supports_robust_buffer_access2 {
+        bits |= 1 << 0;
+    }
+    if caps.supports_buffer_f32_atomic_add {
+        bits |= 1 << 1;
+    }
+    if caps.supports_buffer_i64_atomics {
+        bits |= 1 << 2;
+    }
+    if caps.supports_storage_image_read_without_format {
+        bits |= 1 << 3;
+    }
+    if caps.supports_storage_image_write_without_format {
+        bits |= 1 << 4;
+    }
+    bits |= u64::from(caps.min_storage_buffer_offset_align) << 16;
+    bits |= u64::from(caps.subgroup_size) << 40;
+    bits
+}
+
 /// Dedicated Vulkan 1.3+ compute sink implementing [`KeplerComputeSink`].
 pub struct VkKeplerComputeSink {
     config: VkKeplerComputeSinkConfig,
@@ -1712,6 +1744,10 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
+    translation_cache: HashMap<ComputeTranslateCacheKey, (u64, viberden_shader::TranslateResult)>,
+    translation_cache_seq: u64,
+    translation_cache_hits: u64,
+    translation_cache_misses: u64,
     last_vk_error: Option<String>,
 }
 
@@ -1749,6 +1785,10 @@ impl VkKeplerComputeSink {
             dispatches_executed: 0,
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
+            translation_cache: HashMap::new(),
+            translation_cache_seq: 0,
+            translation_cache_hits: 0,
+            translation_cache_misses: 0,
             last_vk_error: None,
         }
     }
@@ -1783,10 +1823,83 @@ impl VkKeplerComputeSink {
         self.ssbo_probed_bytes
     }
 
+    /// Cumulative compute shader translation cache hits (`#298 [D5]`).
+    #[must_use]
+    pub const fn translation_cache_hits(&self) -> u64 {
+        self.translation_cache_hits
+    }
+
+    /// Cumulative compute shader translation cache misses (`#298 [D5]`).
+    #[must_use]
+    pub const fn translation_cache_misses(&self) -> u64 {
+        self.translation_cache_misses
+    }
+
     /// Most recent Vulkan backend error message recorded by this sink, if any.
     #[must_use]
     pub fn last_vk_error(&self) -> Option<&str> {
         self.last_vk_error.as_deref()
+    }
+
+    fn translate_compute_cached(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &[u8],
+    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+        let key = ComputeTranslateCacheKey {
+            code_hash: crate::maxwell_3d::fnv1a_64(code),
+            caps_bits: pack_compute_caps_bits(&self.translate_config.device_caps),
+            local_size: qmd.cta_thread_dim,
+            shared_mem_bytes: qmd.shared_memory_size,
+        };
+        self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
+        let seq = self.translation_cache_seq;
+        if let Some((last_used, cached)) = self.translation_cache.get_mut(&key) {
+            *last_used = seq;
+            self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
+            return Ok(cached.clone());
+        }
+        let header = synthesize_compute_header(qmd);
+        let mut tr = match translate_maxwell_parts(&header, code, &self.translate_config) {
+            Ok(tr) => tr,
+            Err(e) => {
+                self.last_vk_error = Some(e.to_string());
+                return Err(GpuExecError::InvalidSurface(
+                    "kepler_compute_shader_translate_failed",
+                ));
+            }
+        };
+        if let Err(e) = validate_spirv_subgroup_caps(
+            &tr.spirv,
+            ShaderStage::Compute,
+            self.compute_limits.min_subgroup_size,
+            self.compute_limits.subgroup_size,
+            self.compute_limits.subgroup_supported_operations,
+            self.compute_limits.subgroup_supported_stages,
+        ) {
+            self.last_vk_error = Some(e.to_string());
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_subgroup_unsupported",
+            });
+        }
+        patch_spirv_compute_local_size(&mut tr.spirv, qmd.cta_thread_dim)?;
+        validate_compute_shader_resources(
+            &tr.resources,
+            &self.translate_config.device_caps,
+            &self.compute_limits,
+        )?;
+        self.translation_cache_misses = self.translation_cache_misses.saturating_add(1);
+        if self.translation_cache.len() >= MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES
+            && let Some(evict_key) = self
+                .translation_cache
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| *k)
+        {
+            self.translation_cache.remove(&evict_key);
+        }
+        self.translation_cache.insert(key, (seq, tr.clone()));
+        Ok(tr)
     }
 
     fn ensure_worker(&mut self) -> Result<&mpsc::Sender<ComputeWorkerMsg>, GpuExecError> {
@@ -1938,35 +2051,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         let _ = self.ensure_worker()?;
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
         let code = fetch_maxwell_sass_bundles(snapshot.program_address, bus)?;
-        let header = synthesize_compute_header(&snapshot.qmd);
-        let mut tr = match translate_maxwell_parts(&header, &code, &self.translate_config) {
-            Ok(tr) => tr,
-            Err(e) => {
-                self.last_vk_error = Some(e.to_string());
-                return Err(GpuExecError::InvalidSurface(
-                    "kepler_compute_shader_translate_failed",
-                ));
-            }
-        };
-        if let Err(e) = validate_spirv_subgroup_caps(
-            &tr.spirv,
-            ShaderStage::Compute,
-            self.compute_limits.min_subgroup_size,
-            self.compute_limits.subgroup_size,
-            self.compute_limits.subgroup_supported_operations,
-            self.compute_limits.subgroup_supported_stages,
-        ) {
-            self.last_vk_error = Some(e.to_string());
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_subgroup_unsupported",
-            });
-        }
-        patch_spirv_compute_local_size(&mut tr.spirv, snapshot.qmd.cta_thread_dim)?;
-        validate_compute_shader_resources(
-            &tr.resources,
-            &self.translate_config.device_caps,
-            &self.compute_limits,
-        )?;
+        let tr = self.translate_compute_cached(&snapshot.qmd, &code)?;
 
         let cbufs = fetch_compute_cbufs(
             &tr.resources,
@@ -3796,5 +3881,38 @@ mod tests {
         );
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn w26a1_compute_translation_cache_hits_and_key_isolation() {
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        assert_eq!(sink.translation_cache_hits(), 0);
+        assert_eq!(sink.translation_cache_misses(), 0);
+
+        let code_a = pack_bundles(&[enc_mov32i(0, 1), enc_exit()]);
+        let code_b = pack_bundles(&[enc_mov32i(0, 2), enc_exit()]);
+        let qmd_1 = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        let qmd_2 = sample_qmd([1, 1, 1], [2, 1, 1], 0);
+
+        let t1 = sink.translate_compute_cached(&qmd_1, &code_a).unwrap();
+        assert_eq!(sink.translation_cache_misses(), 1);
+        assert_eq!(sink.translation_cache_hits(), 0);
+
+        // Identical code + QMD local_size hits cache.
+        let t2 = sink.translate_compute_cached(&qmd_1, &code_a).unwrap();
+        assert_eq!(sink.translation_cache_misses(), 1);
+        assert_eq!(sink.translation_cache_hits(), 1);
+        assert_eq!(t1.spirv, t2.spirv);
+
+        // Different local_size misses cache and patches new LocalSize.
+        let t3 = sink.translate_compute_cached(&qmd_2, &code_a).unwrap();
+        assert_eq!(sink.translation_cache_misses(), 2);
+        assert_eq!(sink.translation_cache_hits(), 1);
+        assert_ne!(t1.spirv, t3.spirv);
+
+        // Different code bytes miss cache.
+        let _t4 = sink.translate_compute_cached(&qmd_1, &code_b).unwrap();
+        assert_eq!(sink.translation_cache_misses(), 3);
+        assert_eq!(sink.translation_cache_hits(), 1);
     }
 }

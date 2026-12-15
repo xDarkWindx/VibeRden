@@ -11018,4 +11018,176 @@ mod tests {
         );
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
+
+    #[test]
+    fn rtx_w22b_ssbo_logical_bounds_and_prefix_sentinels() {
+        use super::Maxwell3dClearColor;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            1,
+            1,
+            MaxwellRtFormat::R32G32B32A32Uint,
+            &policies,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        session
+            .clear_target_typed(Some(Maxwell3dClearColor::Uint([0; 4])), None)
+            .unwrap();
+
+        // Exact #249 [B1] + #253 scenario:
+        // guest_va = 0x1000C, logical_size = 8, align = 16 -> aligned_base = 0x10000, sub_offset = 12,
+        // physical_range = 20 bytes:
+        //   [0..4]   = 0xDEAD_0000 (prefix sentinel)
+        //   [4..8]   = 0xDEAD_0004 (prefix sentinel)
+        //   [8..12]  = 0xDEAD_0008 (prefix sentinel at relative -4!)
+        //   [12..16] = 0x0000_0100 (logical +0)
+        //   [16..20] = 0x0000_0200 (logical +4, last valid u32)
+        let ldc64_r6 =
+            (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8) | 6;
+        let mov_reg =
+            |dst: u64, src: u64| (0x5C98u64 << 48) | PRED_PT | (0xFu64 << 39) | (src << 20) | dst;
+        let neg4_24 = 0xFF_FFFCu64;
+        let neg4_20 = 0xF_FFFCu64;
+        let ldg_sz = |sz: u64, dst: u64, addr: u64, off: u64| {
+            (0xEED0u64 << 48)
+                | (sz << 48)
+                | (1u64 << 45)
+                | PRED_PT
+                | (off << 20)
+                | (addr << 8)
+                | dst
+        };
+        let stg_sz = |sz: u64, data: u64, addr: u64, off: u64| {
+            (0xEED8u64 << 48)
+                | (sz << 48)
+                | (1u64 << 45)
+                | PRED_PT
+                | (off << 20)
+                | (addr << 8)
+                | data
+        };
+        let red_add = |addr: u64, off20: u64, val: u64| {
+            (0xEBF8u64 << 48) | (1u64 << 48) | (off20 << 28) | PRED_PT | (addr << 8) | val
+        };
+        let atom_add = |dst: u64, addr: u64, off20: u64, val: u64| {
+            (0xED00u64 << 48)
+                | (1u64 << 48)
+                | (off20 << 28)
+                | (val << 20)
+                | PRED_PT
+                | (addr << 8)
+                | dst
+        };
+        // Dynamic base R8:R9 = R6:R7 + (-4) via IADD R8, R6, R10; MOV R9, R7.
+        let iadd_r8_r6_r10 = (0x5C10u64 << 48) | PRED_PT | (10u64 << 20) | (6u64 << 8) | 8;
+
+        let fs = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                ldc64_r6,
+                enc_mov32i(10, (-4i32).cast_unsigned()),
+                enc_mov32i(12, 0xBAD0_1111),
+                enc_mov32i(13, 0xBAD0_2222),
+                enc_mov32i(14, 1),
+                iadd_r8_r6_r10,
+                mov_reg(9, 7),
+                // Static & dynamic prefix (-4 -> physical +8): must ALL be dropped / return 0!
+                stg_sz(4, 12, 6, neg4_24),    // static STG.32 [R6 - 4]
+                stg_sz(4, 12, 8, 0),          // dynamic STG.32 [R8 + 0]
+                stg_sz(5, 12, 6, neg4_24), // static STG.64 [R6 - 4] (must NOT wrap lane 1 to +0!)
+                red_add(6, neg4_20, 14),   // static RED [R6 - 4]
+                red_add(8, 0, 14),         // dynamic RED [R8 + 0]
+                atom_add(15, 6, neg4_20, 14), // static ATOM [R6 - 4] -> R15 must be 0
+                // Upper-bound straddle (#253): STG.64 at +4 (bytes 16..24 > 20) must leave +4 intact!
+                stg_sz(5, 12, 6, 4),
+                // Upper OOB (+8 -> physical +20): must be dropped!
+                stg_sz(4, 12, 6, 8),
+                red_add(6, 8, 14),
+                // Valid +0: RED adds 1 (0x100 -> 0x101).
+                red_add(6, 0, 14),
+                // Outputs:
+                // R0 = LDG.32 [R6 - 4] (must be 0)
+                // R1 = LDG.32 [R6 + 8] (must be 0)
+                // R2:R3 = LDG.64 [R6 + 4] (upper-bound straddle -> BOTH lanes must be 0!)
+                ldg_sz(4, 0, 6, neg4_24),
+                ldg_sz(4, 1, 6, 8),
+                ldg_sz(5, 2, 6, 4),
+                enc_exit(),
+            ],
+        );
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let mut cbuf0 = vec![0u8; 32];
+        cbuf0[16..24].copy_from_slice(&0x1000Cu64.to_le_bytes());
+        let ssbo_binding = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0);
+        let ssbo_init: Vec<u8> = [0xDEAD_0000u32, 0xDEAD_0004, 0xDEAD_0008, 0x100, 0x200]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cbuf0)],
+            viewport: Maxwell3dViewport::full_target(1, 1).unwrap(),
+            scissor: Maxwell3dScissor::full_target(1, 1),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let rb = session
+            .draw_arrays_instanced_mrt_with_ssbos(
+                &desc,
+                &[],
+                &[(ShaderStage::Fragment, ssbo_binding, &ssbo_init)],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        let out_words: Vec<u32> = rb[0]
+            .1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            out_words,
+            vec![
+                0xDEAD_0000,
+                0xDEAD_0004,
+                0xDEAD_0008,
+                0x0000_0101,
+                0x0000_0200
+            ],
+            "prefix sentinels + straddling STG.64 +4 untouched; only valid RED +0 applied"
+        );
+        let rt_raw = session.readback_color_raw().unwrap();
+        let rt_words: Vec<u32> = rt_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            rt_words,
+            vec![0, 0, 0, 0],
+            "LDG -4, LDG +8, LDG.64 +4 all 0"
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
 }

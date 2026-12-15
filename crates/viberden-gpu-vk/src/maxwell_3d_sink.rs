@@ -1954,6 +1954,8 @@ pub struct VkMaxwell3dSink {
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
+    ssbo_bind_range_cap_hits: u64,
+    ssbo_cap_logs: Vec<String>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
@@ -2007,6 +2009,8 @@ impl VkMaxwell3dSink {
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
             ssbo_conservative_dirty_bytes: Arc::new(AtomicU64::new(0)),
+            ssbo_bind_range_cap_hits: 0,
+            ssbo_cap_logs: Vec::new(),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
@@ -2060,6 +2064,18 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn ssbo_conservative_dirty_bytes(&self) -> u64 {
         self.ssbo_conservative_dirty_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Number of times raw-pointer SSBO probing hit the 16 MiB [`MAX_SSBO_BIND_RANGE`] cap (`#249 [B1]`).
+    #[must_use]
+    pub const fn ssbo_bind_range_cap_hits(&self) -> u64 {
+        self.ssbo_bind_range_cap_hits
+    }
+
+    /// Deduplicated diagnostic logs recorded when raw-pointer SSBO probing hits the 16 MiB cap.
+    #[must_use]
+    pub fn ssbo_cap_logs(&self) -> &[String] {
+        &self.ssbo_cap_logs
     }
 
     /// Returns `true` if `VK_LAYER_KHRONOS_validation` is enabled for this sink.
@@ -2537,14 +2553,33 @@ fn fetch_stage_cbufs(
     Ok(())
 }
 
+pub(crate) const SSBO_BIND_RANGE_CAP_LOG: &str =
+    "[VkSsboCap] range_clamped_to=16777216 reason=max_ssbo_bind_range_exceeded";
+
+fn record_ssbo_bind_range_cap_hit(cap_hit: bool, count: &mut u64, logs: &mut Vec<String>) {
+    if cap_hit {
+        *count = count.saturating_add(1);
+        if !logs.iter().any(|l| l == SSBO_BIND_RANGE_CAP_LOG) {
+            logs.push(String::from(SSBO_BIND_RANGE_CAP_LOG));
+        }
+    }
+}
+
 /// Probes the contiguous mapped guest VA region starting at `aligned_base` (at least `min_bytes`,
-/// clamped to [`MAX_SSBO_BIND_RANGE`]), failing closed if `aligned_base` is null or unmapped.
+/// clamped to [`MAX_SSBO_BIND_RANGE`]), failing closed if `aligned_base` is null/unmapped or if
+/// `min_bytes` exceeds [`MAX_SSBO_BIND_RANGE`]. Returns `(bytes, cap_hit)` where `cap_hit` is true
+/// when mapped guest memory continues past the 16 MiB cap (`#249 [B1]`).
 fn probe_contiguous_mapped_ssbo(
     aligned_base: u64,
     min_bytes: u64,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<Vec<u8>, GpuExecError> {
-    if aligned_base == 0 || min_bytes == 0 || min_bytes > MAX_SSBO_BIND_RANGE {
+) -> Result<(Vec<u8>, bool), GpuExecError> {
+    if min_bytes > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_ssbo_exceeds_16mib_cap",
+        });
+    }
+    if aligned_base == 0 || min_bytes == 0 {
         return Err(GpuExecError::UnmappedGpuVa {
             gpu_va: GpuVAddr::new(aligned_base),
             len: ByteLen::new(min_bytes.max(4)),
@@ -2603,16 +2638,25 @@ fn probe_contiguous_mapped_ssbo(
         }
     }
 
+    let cap_hit = lo == MAX_SSBO_BIND_RANGE
+        && aligned_base
+            .checked_add(MAX_SSBO_BIND_RANGE)
+            .is_some_and(|beyond| bus.read_gpu(GpuVAddr::new(beyond), &mut probe).is_ok());
+
     if lo == min_aligned {
-        return Ok(initial);
+        return Ok((initial, cap_hit));
     }
     let total_usize = usize::try_from(lo)
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
     let mut full = vec![0u8; total_usize];
     bus.read_gpu(GpuVAddr::new(aligned_base), &mut full)?;
-    Ok(full)
+    Ok((full, cap_hit))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SSBO stage fetcher outputs slices, writebacks, and cap-hit flag"
+)]
 fn fetch_stage_ssbos(
     stage: ShaderStage,
     ssbos: &[SsboBinding],
@@ -2620,7 +2664,8 @@ fn fetch_stage_ssbos(
     effective_align: u32,
     bus: &mut dyn GpuMemoryBus,
     out_slices: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
-    out_writebacks: &mut Vec<(u32, GpuVAddr)>,
+    out_writebacks: &mut Vec<(u32, GpuVAddr, usize)>,
+    any_cap_hit: &mut bool,
 ) -> Result<(), GpuExecError> {
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
@@ -2644,18 +2689,26 @@ fn fetch_stage_ssbos(
         let aligned_base = guest_va & !align_mask;
         let sub_offset = guest_va & align_mask;
         let min_bytes = u64::from(ssbo.min_byte_range)
-            .saturating_add(sub_offset)
+            .checked_add(sub_offset)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
-        let bytes = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+        let (bytes, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+        *any_cap_hit |= cap_hit;
         out_slices.push((stage, ssbo.binding, bytes));
         if ssbo.writable {
-            out_writebacks.push((ssbo.binding, GpuVAddr::new(aligned_base)));
+            let sub_usize = usize::try_from(sub_offset)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            out_writebacks.push((ssbo.binding, GpuVAddr::new(guest_va), sub_usize));
         }
     }
     Ok(())
 }
 
-type FetchedDrawSsbos = (Vec<(ShaderStage, u32, Vec<u8>)>, Vec<(u32, GpuVAddr)>);
+type FetchedDrawSsbos = (
+    Vec<(ShaderStage, u32, Vec<u8>)>,
+    Vec<(u32, GpuVAddr, usize)>,
+    bool,
+);
 
 fn fetch_all_draw_ssbos(
     vs_ssbos: &[SsboBinding],
@@ -2666,6 +2719,7 @@ fn fetch_all_draw_ssbos(
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut ssbos = Vec::new();
     let mut writebacks = Vec::new();
+    let mut any_cap_hit = false;
     fetch_stage_ssbos(
         ShaderStage::Vertex,
         vs_ssbos,
@@ -2674,6 +2728,7 @@ fn fetch_all_draw_ssbos(
         bus,
         &mut ssbos,
         &mut writebacks,
+        &mut any_cap_hit,
     )?;
     fetch_stage_ssbos(
         ShaderStage::Fragment,
@@ -2683,8 +2738,9 @@ fn fetch_all_draw_ssbos(
         bus,
         &mut ssbos,
         &mut writebacks,
+        &mut any_cap_hit,
     )?;
-    Ok((ssbos, writebacks))
+    Ok((ssbos, writebacks, any_cap_hit))
 }
 
 fn read_bounded_gpu_buffer(
@@ -3690,7 +3746,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut cbufs,
         )?;
 
-        let (ssbos, ssbo_writebacks) = fetch_all_draw_ssbos(
+        let (ssbos, ssbo_writebacks, ssbo_cap_hit) = fetch_all_draw_ssbos(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             &cbufs,
@@ -3699,6 +3755,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 .effective_ssbo_offset_align(),
             bus,
         )?;
+        record_ssbo_bind_range_cap_hit(
+            ssbo_cap_hit,
+            &mut self.ssbo_bind_range_cap_hits,
+            &mut self.ssbo_cap_logs,
+        );
 
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
@@ -3803,13 +3864,20 @@ fn write_draw_readbacks_to_bus(
         MaxwellZetaFormat,
         Vec<u8>,
     )>,
-    ssbo_writebacks: &[(u32, GpuVAddr)],
+    ssbo_writebacks: &[(u32, GpuVAddr, usize)],
     (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks): DrawReplyPayload,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     for (binding, bytes) in ssbo_readbacks {
-        if let Some(&(_, aligned_base)) = ssbo_writebacks.iter().find(|(b, _)| *b == binding) {
-            bus.write_gpu(aligned_base, &bytes)?;
+        if let Some(&(_, guest_va, sub_offset)) =
+            ssbo_writebacks.iter().find(|(b, _, _)| *b == binding)
+        {
+            // Publish ONLY the logical range [sub_offset..] to guest_va, never overwriting
+            // prefix bytes [aligned_base .. guest_va) in guest RAM (#249 [B1]).
+            let logical = bytes
+                .get(sub_offset..)
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
+            bus.write_gpu(guest_va, logical)?;
         }
     }
     for (rt, raw) in rts.iter().zip(rt_pixels_out.iter()) {
@@ -14848,14 +14916,6 @@ mod tests {
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
         assert!(matches!(
-            probe_contiguous_mapped_ssbo(
-                0x2_0000,
-                viberden_shader::MAX_SSBO_BIND_RANGE + 4,
-                &mut bus
-            ),
-            Err(GpuExecError::UnmappedGpuVa { .. })
-        ));
-        assert!(matches!(
             probe_contiguous_mapped_ssbo(0x9_0000, 16, &mut bus),
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
@@ -14865,7 +14925,9 @@ mod tests {
                 viberden_shader::MAX_SSBO_BIND_RANGE + 1,
                 &mut bus
             ),
-            Err(GpuExecError::UnmappedGpuVa { .. })
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_exceeds_16mib_cap"
+            })
         ));
         // 6-byte mapped region with min_bytes = 5 rounds up to 8 -> fails closed on unmapped bytes 6..8.
         let mut bus6 = SparseBus::default();
@@ -14876,12 +14938,14 @@ mod tests {
         ));
 
         // Contiguous probe finds exact 48-byte mapped region even from unaligned min_bytes = 5.
-        let probed = probe_contiguous_mapped_ssbo(0x2_0000, 5, &mut bus).unwrap();
+        let (probed, cap_hit) = probe_contiguous_mapped_ssbo(0x2_0000, 5, &mut bus).unwrap();
+        assert!(!cap_hit);
         assert_eq!(probed.len(), 48);
         assert_eq!(&probed[0..4], &0xAAAA_BBBBu32.to_le_bytes());
         assert_eq!(&probed[44..48], &0xCCCC_DDDDu32.to_le_bytes());
 
-        // fetch_stage_ssbos aligns guest VA 0x2_0004 down to 0x2_0000 (align=16) and records writable base.
+        // fetch_stage_ssbos aligns guest VA 0x2_0004 down to 0x2_0000 (align=16) and records
+        // logical writeback (binding, guest_va=0x2_0004, sub_offset=4).
         let mut cbuf0 = vec![0u8; 32];
         cbuf0[16..24].copy_from_slice(&0x2_0004u64.to_le_bytes());
         let ssbo = SsboBinding {
@@ -14893,6 +14957,7 @@ mod tests {
         };
         let mut out_slices = Vec::new();
         let mut out_wb = Vec::new();
+        let mut any_cap = false;
         let cbufs_both = vec![
             (ShaderStage::Vertex, 0, vec![0u8; 32]),
             (ShaderStage::Fragment, 0, cbuf0),
@@ -14905,21 +14970,25 @@ mod tests {
             &mut bus,
             &mut out_slices,
             &mut out_wb,
+            &mut any_cap,
         )
         .unwrap();
+        assert!(!any_cap);
         assert_eq!(out_slices.len(), 1);
         assert_eq!(out_slices[0].0, ShaderStage::Fragment);
         assert_eq!(out_slices[0].1, ssbo.binding);
         assert_eq!(out_slices[0].2.len(), 48);
-        assert_eq!(out_wb, vec![(ssbo.binding, GpuVAddr::new(0x2_0000))]);
+        assert_eq!(out_wb, vec![(ssbo.binding, GpuVAddr::new(0x2_0004), 4)]);
 
-        let (all_s, all_wb) =
+        let (all_s, all_wb, all_cap) =
             fetch_all_draw_ssbos(&[], &[ssbo], &cbufs_both, 16, &mut bus).unwrap();
+        assert!(!all_cap);
         assert_eq!(all_s.len(), 1);
         assert_eq!(all_wb, out_wb);
 
-        // write_draw_readbacks_to_bus publishes SSBO bytes back to guest bus.
+        // write_draw_readbacks_to_bus publishes ONLY [sub_offset..] to guest_va, leaving prefix untouched!
         let mut updated = vec![0u8; 48];
+        updated[0..4].copy_from_slice(&0xBAD0_BAD0u32.to_le_bytes());
         updated[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         write_draw_readbacks_to_bus(
             &[],
@@ -14929,6 +14998,11 @@ mod tests {
             &mut bus,
         )
         .unwrap();
+        assert_eq!(
+            bus.read_bytes(0x2_0000, 4),
+            0xAAAA_BBBBu32.to_le_bytes(),
+            "prefix [aligned_base..guest_va) in guest RAM must never be overwritten"
+        );
         assert_eq!(bus.read_bytes(0x2_0004, 4), 0x1234_5678u32.to_le_bytes());
 
         // resolve_draw_rasterizer_and_bias propagates mandated_early_z.
@@ -14997,13 +15071,14 @@ mod tests {
         page12k[12_284..12_288].copy_from_slice(&0x99AA_BBCCu32.to_le_bytes());
         bus32.write_bytes(0x1_0000, &page12k);
         // [B7] probe_contiguous_mapped_ssbo exponential expansion > 4096 B discovers full 12 KiB span.
-        let probed_12k = probe_contiguous_mapped_ssbo(0x1_0000, 16, &mut bus32).unwrap();
+        let (probed_12k, cap_12k) = probe_contiguous_mapped_ssbo(0x1_0000, 16, &mut bus32).unwrap();
+        assert!(!cap_12k);
         assert_eq!(probed_12k.len(), 12_288);
         assert_eq!(&probed_12k[12_284..12_288], &0x99AA_BBCCu32.to_le_bytes());
 
         let mut cbuf32 = vec![0u8; 32];
         cbuf32[16..24].copy_from_slice(&0x1_0010u64.to_le_bytes());
-        let (s32, wb32) = fetch_all_draw_ssbos(
+        let (s32, wb32, cap32) = fetch_all_draw_ssbos(
             &[],
             &[ssbo],
             &[(ShaderStage::Fragment, 0, cbuf32)],
@@ -15013,12 +15088,143 @@ mod tests {
             &mut bus32,
         )
         .unwrap();
-        assert_eq!(wb32, vec![(ssbo.binding, GpuVAddr::new(0x1_0000))]);
+        assert!(!cap32);
+        assert_eq!(wb32, vec![(ssbo.binding, GpuVAddr::new(0x1_0010), 16)]);
         assert_eq!(s32[0].2.len(), 12_288);
         assert_eq!(
             &s32[0].2[16..20],
             &0x5566_7788u32.to_le_bytes(),
             "sub_offset = 16 inside 32B-aligned SSBO base 0x10000"
+        );
+    }
+
+    #[test]
+    fn w22b_b1_ssbo_16mib_cap_hit_and_log_dedup() {
+        use super::{
+            SSBO_BIND_RANGE_CAP_LOG, probe_contiguous_mapped_ssbo, record_ssbo_bind_range_cap_hit,
+        };
+        struct VirtualWideBus {
+            base: u64,
+            len: u64,
+        }
+        impl GpuMemoryBus for VirtualWideBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                let off =
+                    gpu_va
+                        .get()
+                        .checked_sub(self.base)
+                        .ok_or(GpuExecError::UnmappedGpuVa {
+                            gpu_va,
+                            len: ByteLen::new(u64::try_from(dst.len()).unwrap_or(4)),
+                        })?;
+                let end = off
+                    .checked_add(u64::try_from(dst.len()).unwrap_or(u64::MAX))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(u64::try_from(dst.len()).unwrap_or(4)),
+                    })?;
+                if end > self.len {
+                    return Err(GpuExecError::UnmappedGpuVa {
+                        gpu_va,
+                        len: ByteLen::new(u64::try_from(dst.len()).unwrap_or(4)),
+                    });
+                }
+                dst.fill(0);
+                Ok(())
+            }
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+        }
+        let mut wide_bus = VirtualWideBus {
+            base: 0x10_0000,
+            len: viberden_shader::MAX_SSBO_BIND_RANGE + 16,
+        };
+        let (wide_bytes, wide_cap) =
+            probe_contiguous_mapped_ssbo(0x10_0000, 16, &mut wide_bus).unwrap();
+        assert_eq!(
+            wide_bytes.len(),
+            usize::try_from(viberden_shader::MAX_SSBO_BIND_RANGE).unwrap()
+        );
+        assert!(wide_cap);
+        // Exact 16 MiB min_bytes is allowed (not > cap); exact 16 MiB backing does NOT hit cap.
+        let (max_min_bytes, max_min_cap) = probe_contiguous_mapped_ssbo(
+            0x10_0000,
+            viberden_shader::MAX_SSBO_BIND_RANGE,
+            &mut wide_bus,
+        )
+        .unwrap();
+        assert_eq!(
+            max_min_bytes.len(),
+            usize::try_from(viberden_shader::MAX_SSBO_BIND_RANGE).unwrap()
+        );
+        assert!(max_min_cap);
+        let mut exact_bus = VirtualWideBus {
+            base: 0x10_0000,
+            len: viberden_shader::MAX_SSBO_BIND_RANGE,
+        };
+        let (_, exact_cap) = probe_contiguous_mapped_ssbo(
+            0x10_0000,
+            viberden_shader::MAX_SSBO_BIND_RANGE,
+            &mut exact_bus,
+        )
+        .unwrap();
+        assert!(!exact_cap);
+        // fetch_stage_ssbos propagates cap_hit via `|=`, flipping `false` -> `true`.
+        let mut addr_buf = vec![0u8; 16];
+        addr_buf[0..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let cbufs = vec![(ShaderStage::Fragment, 0u32, addr_buf)];
+        let ssbos = vec![viberden_shader::SsboBinding {
+            binding: 160,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            min_byte_range: 16,
+            writable: false,
+        }];
+        let mut slices = Vec::new();
+        let mut writebacks = Vec::new();
+        let mut any_cap_hit = false;
+        super::fetch_stage_ssbos(
+            ShaderStage::Fragment,
+            &ssbos,
+            &cbufs,
+            16,
+            &mut wide_bus,
+            &mut slices,
+            &mut writebacks,
+            &mut any_cap_hit,
+        )
+        .unwrap();
+        assert!(any_cap_hit);
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert_eq!(sink.ssbo_bind_range_cap_hits(), 0);
+        assert_eq!(sink.ssbo_cap_logs(), &[] as &[String]);
+        record_ssbo_bind_range_cap_hit(
+            false,
+            &mut sink.ssbo_bind_range_cap_hits,
+            &mut sink.ssbo_cap_logs,
+        );
+        assert_eq!(sink.ssbo_bind_range_cap_hits(), 0);
+        record_ssbo_bind_range_cap_hit(
+            true,
+            &mut sink.ssbo_bind_range_cap_hits,
+            &mut sink.ssbo_cap_logs,
+        );
+        record_ssbo_bind_range_cap_hit(
+            true,
+            &mut sink.ssbo_bind_range_cap_hits,
+            &mut sink.ssbo_cap_logs,
+        );
+        assert_eq!(sink.ssbo_bind_range_cap_hits(), 2);
+        assert_eq!(
+            sink.ssbo_cap_logs(),
+            &[String::from(SSBO_BIND_RANGE_CAP_LOG)]
         );
     }
 }

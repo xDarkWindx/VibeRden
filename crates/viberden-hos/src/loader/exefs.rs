@@ -888,6 +888,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mismatched_is_64_bit_and_address_space_combinations() {
+        let npdm_64 = build_synthetic_npdm(true);
+        let main_only = vec![ExefsModuleInput {
+            name: String::from("main"),
+            bytes: build_synthetic_nso(&[0x1F, 0x20, 0x03, 0xD5], &[], &[], 0, false),
+        }];
+        for bad_flags in [
+            0x01_u8,         // is_64_bit=true, Bit32 (0)
+            0x01 | (2 << 1), // is_64_bit=true, Bit32WithoutAlias (2)
+            0x01 | (1 << 1), // is_64_bit=true, Bit64Deprecated (1)
+            1 << 1,          // is_64_bit=false, Bit64Deprecated (1)
+        ] {
+            let mut bad_npdm = npdm_64.clone();
+            bad_npdm[0x0C] = bad_flags;
+            assert!(
+                matches!(
+                    plan_exefs_load(
+                        GuestVAddr::new(0x0020_0000),
+                        ByteLen::new(0x0001_0000),
+                        &bad_npdm,
+                        &main_only,
+                    ),
+                    Err(LoaderError::InvalidField(_))
+                ),
+                "expected fail-closed for NPDM flags=0x{bad_flags:02x}"
+            );
+        }
+    }
+
+    #[test]
     fn load_exefs_rollback_and_fail_closed_paths() {
         let npdm_64 = build_synthetic_npdm(true);
         let main_bytes = build_synthetic_nso(&[0xAA; 16], &[], &[], 0, false);

@@ -1,7 +1,8 @@
-//! Horizon OS 39-bit A64 process page table ([`KPageTable`]).
+//! Horizon OS process page table ([`KPageTable`], 39-bit A64 and 32-bit A32).
 //!
 //! Pure Layer 1 model (`#![forbid(unsafe_code)]`) enforcing:
-//! - Fail-closed rejection of 36-bit A64 (`AddressSpaceKind::Bit64Deprecated`) and 32-bit layouts.
+//! - Fail-closed rejection of 36-bit A64 (`AddressSpaceKind::Bit64Deprecated`) and 32-bit layouts
+//!   on Switch 2 (`Platform::Switch2`).
 //! - Strict separation (`[B9]`) between pure alias transitions (`map_memory_alias` /
 //!   `unmap_memory_alias` targeting `stack_region` with `MemoryState::Stack` and `0` zeroed bytes)
 //!   and real zeroing obligations via the 3-step `PendingZero` protocol (`reserve` -> zero outside
@@ -123,7 +124,7 @@ pub enum PageTableError {
         /// Platform upper bound for `(platform, dram_layout)`.
         platform_limit: ByteLen,
     },
-    /// `code_range` is empty, misaligned, overflowing, or outside `[HOS_ASLR_START_39, 512 GiB)`.
+    /// `code_range` is empty, misaligned, overflowing, or outside the configured code space.
     InvalidCodeRange {
         /// Configured code start address.
         start: GuestVAddr,
@@ -160,7 +161,7 @@ pub enum PageTableError {
         /// Requested byte length.
         len: ByteLen,
     },
-    /// Virtual range exceeds the 39-bit address-space limit.
+    /// Virtual range exceeds the configured process address-space limit.
     OutOfAddressSpace {
         /// Starting virtual address.
         addr: GuestVAddr,
@@ -303,7 +304,10 @@ impl fmt::Display for PageTableError {
                 write!(f, "physical range ({paddr}, {len}) overflows 64-bit space")
             }
             Self::OutOfAddressSpace { addr, len } => {
-                write!(f, "virtual range ({addr}, {len}) exceeds 39-bit space")
+                write!(
+                    f,
+                    "virtual range ({addr}, {len}) exceeds process address space"
+                )
             }
             Self::InvalidMemoryRegion { addr, len } => {
                 write!(f, "invalid memory region ({addr}, {len})")
@@ -524,11 +528,17 @@ pub struct KPageTable {
 }
 
 impl KPageTable {
-    /// Creates a 39-bit A64 (`Bit64`) or 32-bit A32 (`Bit32` / `Bit32WithoutAlias`) page table,
-    /// rejecting 36-bit (`Bit64Deprecated`), invalid `(platform, dram_layout)`, `max_regions == 0`,
-    /// and invalid `code_range` fail-closed.
+    /// Creates a 39-bit A64 (`Bit64`) or Switch 1 32-bit A32 (`Bit32` / `Bit32WithoutAlias`) page
+    /// table, rejecting 36-bit (`Bit64Deprecated`), 32-bit on Switch 2, invalid
+    /// `(platform, dram_layout)`, `max_regions == 0`, and invalid `code_range` fail-closed.
     pub fn new(config: PageTableConfig, clock: MappingEpochClock) -> Result<Self, PageTableError> {
-        if config.address_space_kind == AddressSpaceKind::Bit64Deprecated {
+        let is_32_bit = matches!(
+            config.address_space_kind,
+            AddressSpaceKind::Bit32 | AddressSpaceKind::Bit32WithoutAlias
+        );
+        if config.address_space_kind == AddressSpaceKind::Bit64Deprecated
+            || (is_32_bit && config.platform.platform == Platform::Switch2)
+        {
             return Err(PageTableError::UnsupportedAddressSpace {
                 kind: config.address_space_kind,
                 bits: config.address_space_kind.bits(),
@@ -560,10 +570,6 @@ impl KPageTable {
             None => platform_app_limit,
         };
 
-        let is_32_bit = matches!(
-            config.address_space_kind,
-            AddressSpaceKind::Bit32 | AddressSpaceKind::Bit32WithoutAlias
-        );
         let aslr_start = if is_32_bit {
             HOS_ASLR_START_32
         } else {
@@ -2267,6 +2273,18 @@ mod tests {
             KPageTable::new(bad_code_32, clock.clone()),
             Err(PageTableError::InvalidCodeRange { .. })
         ));
+
+        // 32-bit address spaces are rejected fail-closed on Switch 2 (architecture.md §6.4).
+        for kind in [AddressSpaceKind::Bit32, AddressSpaceKind::Bit32WithoutAlias] {
+            let mut s2_32 = default_config(PlatformFacts::SWITCH2, DramLayout::Gb12);
+            s2_32.address_space_kind = kind;
+            s2_32.code_range =
+                RegionBounds::new(GuestVAddr::new(HOS_ASLR_START_32), ByteLen::new(0x1000));
+            assert_eq!(
+                KPageTable::new(s2_32, clock.clone()).unwrap_err(),
+                PageTableError::UnsupportedAddressSpace { kind, bits: 32 }
+            );
+        }
 
         // Invalid (Platform, DramLayout) pairs rejected fail-closed.
         let err_s1_12 = KPageTable::new(

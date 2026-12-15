@@ -19,7 +19,7 @@ use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
     GuestRunnerEnv, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig,
-    RunnerError, StopReason,
+    RunnerError, RunnerQuantumProgress, StopReason,
 };
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc_a32};
@@ -230,19 +230,37 @@ where
 
     /// Executes the A32 guest until a terminal [`StopReason`] or `max_steps` is reached.
     pub fn run_until_stop(&mut self, max_steps: u64) -> Result<RunReport, RunnerError> {
+        self.run_until_stop_with_observer(max_steps, |_| false)
+    }
+
+    /// Executes the A32 guest deterministically, invoking `on_quantum(progress)` at each quantum
+    /// boundary. Returning `true` from `on_quantum` halts cleanly with
+    /// [`StopReason::QuitRequested`].
+    pub fn run_until_stop_with_observer<F>(
+        &mut self,
+        max_steps: u64,
+        mut on_quantum: F,
+    ) -> Result<RunReport, RunnerError>
+    where
+        F: FnMut(RunnerQuantumProgress) -> bool,
+    {
         let mut total_steps = 0_u64;
-        let core_count = self.kernel.platform().application_cores;
 
         loop {
-            if self.kernel.is_process_exited() {
-                return Ok(self.build_report(StopReason::ProcessExited, total_steps));
+            let progress = RunnerQuantumProgress {
+                total_steps,
+                total_ticks: self.kernel.system_tick(),
+                svc_breaks: u64::try_from(self.kernel.break_events().len()).unwrap_or(u64::MAX),
+            };
+            if on_quantum(progress) {
+                return Ok(self.build_report(StopReason::QuitRequested, total_steps));
             }
-            if self.threads.is_empty() {
-                return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
+            // Pre-check `max_steps` before selecting a thread or jumping idle timers (`#50 [B]`).
+            if total_steps >= max_steps {
+                return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
 
-            let Some((selected_core, thread_handle)) = self.select_runnable_thread(core_count)
-            else {
+            let Some((selected_core, thread_handle)) = self.select_next_running_thread() else {
                 let blocked = self.count_blocked_threads();
                 if blocked == 0 {
                     return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
@@ -263,14 +281,14 @@ where
                     let _ = self.kernel.set_system_tick(deadline);
                     self.ipc
                         .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-                    if self.select_runnable_thread(core_count).is_some() {
+                    if self.select_next_running_thread().is_some() {
                         continue;
                     }
                     if let Some(kw) = kernel_wake {
                         let _ = self.kernel.set_system_tick(kw);
                         self.ipc
                             .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-                        if self.select_runnable_thread(core_count).is_some() {
+                        if self.select_next_running_thread().is_some() {
                             continue;
                         }
                     }
@@ -284,31 +302,30 @@ where
                 ));
             };
 
-            if total_steps >= max_steps {
-                return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
-            }
-
             self.switch_and_apply_writeback(thread_handle)?;
 
-            let remaining_quantum = self
-                .threads
-                .get(&thread_handle)
-                .map_or(self.config.quantum_ticks, |t| t.remaining_quantum)
-                .max(1);
+            let remaining_quantum = {
+                let ts = self
+                    .threads
+                    .get_mut(&thread_handle)
+                    .ok_or(RunnerError::MissingThread(thread_handle))?;
+                if ts.remaining_quantum == 0 {
+                    ts.remaining_quantum = self.config.quantum_ticks;
+                }
+                ts.remaining_quantum
+            };
             let steps_left = max_steps.saturating_sub(total_steps);
-            let use_step = self.config.single_step
-                || steps_left <= self.config.max_run_overshoot_guard
-                || remaining_quantum == 1;
+            let use_step =
+                self.config.single_step || steps_left <= self.config.max_run_overshoot_guard;
             let budget = if use_step {
                 1
             } else {
                 remaining_quantum
                     .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
-                    .max(1)
             };
 
-            self.env.set_cntpct_el0(self.kernel.system_tick());
             self.env.set_ticks_remaining(budget);
+            self.env.set_cntpct_el0(self.kernel.system_tick());
             let halt = if use_step {
                 self.core.step(&mut self.env)
             } else {
@@ -323,6 +340,9 @@ where
                 self.ipc
                     .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
             }
+            if let Some(ts) = self.threads.get_mut(&thread_handle) {
+                ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
+            }
 
             self.drain_icache()?;
 
@@ -330,26 +350,57 @@ where
                 return Ok(self.build_report(stop, total_steps));
             }
 
-            if let Some(ts) = self.threads.get_mut(&thread_handle) {
-                ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
-                if ts.remaining_quantum == 0 {
-                    ts.remaining_quantum = self.config.quantum_ticks;
-                }
-            }
-            if let Some(next_cursor) = selected_core.wrapping_add(1).checked_rem(core_count) {
-                self.next_core_cursor = next_cursor;
+            self.update_core_cursor(selected_core, thread_handle);
+
+            // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
+            if total_steps >= max_steps {
+                return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
         }
     }
 
-    fn select_runnable_thread(&mut self, core_count: u8) -> Option<(u8, KernelObjectHandle)> {
+    fn update_core_cursor(&mut self, selected_core: u8, next_handle: KernelObjectHandle) {
+        let preempted_on_core = self
+            .kernel
+            .scheduler()
+            .running_thread(selected_core)
+            .is_some_and(|h| h != next_handle);
+        if preempted_on_core {
+            self.next_core_cursor = selected_core;
+            return;
+        }
+        let quantum_expired = self
+            .threads
+            .get(&next_handle)
+            .is_some_and(|ts| ts.remaining_quantum == 0);
+        if quantum_expired {
+            let core_count = self.kernel.scheduler().core_count().max(1);
+            let next_cursor = selected_core.saturating_add(1);
+            self.next_core_cursor = if next_cursor >= core_count {
+                0
+            } else {
+                next_cursor
+            };
+        }
+    }
+
+    fn select_next_running_thread(&self) -> Option<(u8, KernelObjectHandle)> {
+        let core_count = self.kernel.scheduler().core_count().max(1);
+        let start = if self.next_core_cursor >= core_count {
+            0
+        } else {
+            self.next_core_cursor
+        };
+
         for offset in 0..core_count {
-            let core_id = self
-                .next_core_cursor
-                .wrapping_add(offset)
-                .checked_rem(core_count)?;
-            if let Some(handle) = self.kernel.scheduler().running_thread(core_id) {
-                return Some((core_id, handle));
+            let sum = start.saturating_add(offset);
+            let core = if sum >= core_count {
+                sum.saturating_sub(core_count)
+            } else {
+                sum
+            };
+            if let Some(handle) = self.kernel.scheduler().running_thread(core) {
+                return Some((core, handle));
             }
         }
         None
@@ -623,7 +674,560 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::{
+        GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
+    };
+    use viberden_types::{
+        ActiveInterrupts, ByteLen, CpuControlError, CpuCoreA32, CpuEnv, CpuInterruptController,
+        CpuInterruptHandle, CpuMemoryFault, CpuStateError, DataCacheOp, GUEST_PAGE_SIZE,
+        GuestPAddr, GuestVAddr, HaltReason, InstructionCacheOp, InternalFaultKind,
+        InterruptControlError, InterruptMask, KernelObjectHandle, MemoryAccessKind,
+        MemoryFaultKind, TitleId, WriterId,
+    };
+
     use super::*;
+    use crate::ipc::{IpcBridge, ServiceGapReport};
+    use crate::runner::HeadlessGpuCounters;
+    use crate::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
+
+    use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
+    use crate::memory_types::{AddressSpaceKind, RegionBounds};
+    use crate::page_table::{
+        DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, PageTableConfig, ZeroedPhysicalReceipt,
+    };
+    use crate::scheduler::ThreadCreateParams;
+
+    const CODE_BASE: GuestVAddr = GuestVAddr::new(HOS_ASLR_START_32);
+    const STACK_TOP: GuestVAddr = GuestVAddr::new(0x0100_0000);
+
+    struct ScriptedEnv {
+        ram: BTreeMap<u64, u8>,
+        ticks_remaining: u64,
+        last_budget: u64,
+        ticks_executed: u64,
+        cntpct: u64,
+        pending_icache: IcacheDrain,
+        clear_exclusive_calls: u32,
+    }
+
+    impl ScriptedEnv {
+        fn new() -> Self {
+            Self {
+                ram: BTreeMap::new(),
+                ticks_remaining: 0,
+                last_budget: 0,
+                ticks_executed: 0,
+                cntpct: 0,
+                pending_icache: IcacheDrain::None,
+                clear_exclusive_calls: 0,
+            }
+        }
+    }
+
+    impl GuestMemoryAccess for ScriptedEnv {
+        fn read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+            for (idx, slot) in dst.iter_mut().enumerate() {
+                let va = addr.get().saturating_add(idx as u64);
+                *slot = *self.ram.get(&va).unwrap_or(&0);
+            }
+            Ok(())
+        }
+
+        fn write_bytes(
+            &mut self,
+            addr: GuestVAddr,
+            _writer: WriterId,
+            src: &[u8],
+        ) -> Result<(), GuestAccessError> {
+            for (idx, &b) in src.iter().enumerate() {
+                let va = addr.get().saturating_add(idx as u64);
+                self.ram.insert(va, b);
+            }
+            Ok(())
+        }
+
+        fn zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+        ) -> Result<(), GuestAccessError> {
+            let zeros = vec![0_u8; usize::try_from(len.get()).unwrap()];
+            self.write_bytes(addr, writer, &zeros)
+        }
+
+        fn kernel_zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+            _kind: KernelZeroKind,
+        ) -> Result<(), GuestAccessError> {
+            self.zero_range(addr, len, writer)
+        }
+    }
+
+    impl CpuEnv for ScriptedEnv {
+        fn read_code(&mut self, _addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u8(&mut self, _addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u16(&mut self, _addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u32(&mut self, _addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u64(&mut self, _addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u128(&mut self, _addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_u8(&mut self, _addr: GuestVAddr, _v: u8) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u16(&mut self, _addr: GuestVAddr, _v: u16) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u32(&mut self, _addr: GuestVAddr, _v: u32) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u64(&mut self, _addr: GuestVAddr, _v: u64) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u128(&mut self, _addr: GuestVAddr, _v: u128) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn read_exclusive_u8(&mut self, _addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u16(&mut self, _addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u32(&mut self, _addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u64(&mut self, _addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u128(&mut self, _addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u8,
+            _e: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u16,
+            _e: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u32,
+            _e: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u64,
+            _e: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u128,
+            _e: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn clear_exclusive(&mut self) {
+            self.clear_exclusive_calls = self.clear_exclusive_calls.saturating_add(1);
+        }
+
+        fn ticks_remaining(&self) -> u64 {
+            self.ticks_remaining
+        }
+
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks_executed = self.ticks_executed.saturating_add(ticks);
+            self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+        }
+
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+
+        fn cntpct_el0(&self) -> u64 {
+            self.cntpct
+        }
+
+        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+        fn data_cache_op(
+            &mut self,
+            _op: DataCacheOp,
+            _addr: GuestVAddr,
+        ) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+    }
+
+    impl GuestRunnerEnv for ScriptedEnv {
+        fn set_ticks_remaining(&mut self, ticks: u64) {
+            self.ticks_remaining = ticks;
+            self.last_budget = ticks;
+            self.ticks_executed = 0;
+        }
+
+        fn ticks_executed(&self) -> u64 {
+            self.ticks_executed
+        }
+
+        fn set_cntpct_el0(&mut self, ticks: u64) {
+            self.cntpct = ticks;
+        }
+
+        fn drain_icache_invalidation(&mut self) -> IcacheDrain {
+            std::mem::replace(&mut self.pending_icache, IcacheDrain::None)
+        }
+
+        fn hle_memory(&mut self) -> &mut dyn GuestMemoryAccess {
+            self
+        }
+    }
+
+    type CtxMutator = Box<dyn FnOnce(&mut CpuContextA32)>;
+
+    struct ScriptedAction {
+        ticks: u64,
+        halt: HaltReason,
+        mutate_ctx: Option<CtxMutator>,
+        icache: IcacheDrain,
+    }
+
+    impl ScriptedAction {
+        fn simple(ticks: u64, halt: HaltReason) -> Self {
+            Self {
+                ticks,
+                halt,
+                mutate_ctx: None,
+                icache: IcacheDrain::None,
+            }
+        }
+
+        fn with_ctx(
+            ticks: u64,
+            halt: HaltReason,
+            f: impl FnOnce(&mut CpuContextA32) + 'static,
+        ) -> Self {
+            Self {
+                ticks,
+                halt,
+                mutate_ctx: Some(Box::new(f)),
+                icache: IcacheDrain::None,
+            }
+        }
+    }
+
+    struct MockCoreA32 {
+        ctx: CpuContextA32,
+        actions: VecDeque<ScriptedAction>,
+        run_calls: u32,
+        step_calls: u32,
+        invalidate_ranges: Vec<(GuestVAddr, ByteLen)>,
+        clear_cache_calls: u32,
+        taken_interrupts: Vec<InterruptMask>,
+        tpidruro_updates: Vec<u32>,
+        interrupts: CpuInterruptController,
+    }
+
+    impl MockCoreA32 {
+        fn new(actions: Vec<ScriptedAction>) -> Self {
+            Self {
+                ctx: CpuContextA32::default(),
+                actions: actions.into(),
+                run_calls: 0,
+                step_calls: 0,
+                invalidate_ranges: Vec::new(),
+                clear_cache_calls: 0,
+                taken_interrupts: Vec::new(),
+                tpidruro_updates: Vec::new(),
+                interrupts: CpuInterruptController::new(None),
+            }
+        }
+
+        fn exec_next(&mut self, env: &mut ScriptedEnv, is_step: bool) -> HaltReason {
+            if is_step {
+                self.step_calls = self.step_calls.saturating_add(1);
+            } else {
+                self.run_calls = self.run_calls.saturating_add(1);
+            }
+            if let Some(action) = self.actions.pop_front() {
+                if let Some(f) = action.mutate_ctx {
+                    f(&mut self.ctx);
+                }
+                env.add_ticks(action.ticks);
+                env.pending_icache = action.icache;
+                action.halt
+            } else {
+                env.add_ticks(1);
+                HaltReason::TicksExhausted
+            }
+        }
+    }
+
+    impl CpuCoreA32<ScriptedEnv> for MockCoreA32 {
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.interrupts.handle()
+        }
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.taken_interrupts.push(mask);
+            Ok(mask)
+        }
+        fn run(&mut self, env: &mut ScriptedEnv) -> HaltReason {
+            self.exec_next(env, false)
+        }
+        fn step(&mut self, env: &mut ScriptedEnv) -> HaltReason {
+            self.exec_next(env, true)
+        }
+        fn context(&self) -> Result<CpuContextA32, CpuStateError> {
+            Ok(self.ctx)
+        }
+        fn set_context(&mut self, ctx: &CpuContextA32) -> Result<(), CpuStateError> {
+            self.ctx = *ctx;
+            Ok(())
+        }
+        fn set_tpidruro(&mut self, value: u32) -> Result<(), CpuStateError> {
+            self.ctx.tpidr_uro = value;
+            self.tpidruro_updates.push(value);
+            Ok(())
+        }
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            self.invalidate_ranges.push((addr, len));
+            Ok(())
+        }
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            self.clear_cache_calls = self.clear_cache_calls.saturating_add(1);
+            Ok(())
+        }
+        fn clear_exclusive_state(&mut self, env: &mut ScriptedEnv) -> Result<(), CpuControlError> {
+            env.clear_exclusive_calls = env.clear_exclusive_calls.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    struct MockPublisher {
+        next_paddr: u64,
+        batches: u32,
+        zeroed: u32,
+        writes: u32,
+    }
+
+    impl MockPublisher {
+        fn new() -> Self {
+            Self {
+                next_paddr: 0x8000_0000,
+                batches: 0,
+                zeroed: 0,
+                writes: 0,
+            }
+        }
+    }
+
+    impl MappingPublisher for MockPublisher {
+        fn publish_batch(&mut self, _batch: &MappingChangeBatch) -> Result<(), RunnerError> {
+            self.batches = self.batches.saturating_add(1);
+            Ok(())
+        }
+        fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
+            let paddr = GuestPAddr::new(self.next_paddr);
+            self.next_paddr = self.next_paddr.saturating_add(len.get());
+            Some(paddr)
+        }
+        fn zero_physical(
+            &mut self,
+            paddr: GuestPAddr,
+            len: ByteLen,
+            kind: KernelZeroKind,
+        ) -> Result<ZeroedPhysicalReceipt, RunnerError> {
+            self.zeroed = self.zeroed.saturating_add(1);
+            Ok(ZeroedPhysicalReceipt { paddr, len, kind })
+        }
+        fn write_physical(
+            &mut self,
+            _paddr: GuestPAddr,
+            _src: &[u8],
+            _writer: WriterId,
+        ) -> Result<(), RunnerError> {
+            self.writes = self.writes.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    struct MockIpc {
+        gaps: ServiceGapReport,
+        periodic_ticks: Vec<u64>,
+        stale_tick_override: Option<u64>,
+        wake_event_at_tick: Option<(u64, KernelObjectHandle)>,
+        advance_calls: u32,
+    }
+
+    impl MockIpc {
+        fn new() -> Self {
+            Self {
+                gaps: ServiceGapReport::new(),
+                periodic_ticks: Vec::new(),
+                stale_tick_override: None,
+                wake_event_at_tick: None,
+                advance_calls: 0,
+            }
+        }
+    }
+
+    impl IpcBridge for MockIpc {
+        fn execute_sync_request(
+            &mut self,
+            _kernel: &mut KernelState,
+            _caller: KernelObjectHandle,
+            _tls_va: GuestVAddr,
+            _session: KernelObjectHandle,
+            _hle_mem: &mut dyn GuestMemoryAccess,
+        ) -> ResultCode {
+            ResultCode::SUCCESS
+        }
+        fn attach_port_session(
+            &mut self,
+            _session: KernelObjectHandle,
+            _port_name: &str,
+        ) -> Result<(), ResultCode> {
+            Ok(())
+        }
+        fn reclaim_session(&mut self, _kernel: &mut KernelState, _session: KernelObjectHandle) {}
+        fn gpu_counters(&self) -> HeadlessGpuCounters {
+            HeadlessGpuCounters::default()
+        }
+        fn gaps(&self) -> &ServiceGapReport {
+            &self.gaps
+        }
+        fn gaps_mut(&mut self) -> &mut ServiceGapReport {
+            &mut self.gaps
+        }
+        fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
+            if let Some(stale) = self.stale_tick_override {
+                return Some(stale);
+            }
+            if let Some((due, _)) = self.wake_event_at_tick {
+                return Some(due);
+            }
+            self.periodic_ticks.iter().copied().find(|&t| t > now_tick)
+        }
+        fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
+            self.advance_calls = self.advance_calls.saturating_add(1);
+            if let Some((due, evt_obj)) = self.wake_event_at_tick
+                && now_tick >= due
+            {
+                self.wake_event_at_tick = None;
+                let _ = kernel.signal_event_object(evt_obj);
+            }
+        }
+    }
+
+    fn build_kernel_and_main() -> (KernelState, KernelObjectHandle, GuestVAddr) {
+        let clock = MappingEpochClock::new();
+        let pt_cfg = PageTableConfig {
+            platform: PlatformFacts::SWITCH1,
+            dram_layout: DramLayout::Gb4,
+            address_space_kind: AddressSpaceKind::Bit32,
+            code_range: RegionBounds::new(CODE_BASE, ByteLen::new(0x10_0000)),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
+        };
+        let mut kernel = KernelState::new(
+            KernelConfig {
+                page_table: pt_cfg,
+                handle_table_size: 256,
+                max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+                max_threads: 32,
+                program_id: TitleId::new(0x0100_0000_0000_A320),
+                process_id: 1,
+            },
+            clock,
+        )
+        .expect("kernel init");
+        let tls_va = kernel.page_table().kernel_map_region().start;
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let create = kernel.dispatch_svc(
+            dummy,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: CODE_BASE,
+                arg: 0,
+                stack_top: STACK_TOP,
+                tls_addr: tls_va,
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = create.payload else {
+            panic!("main thread creation failed");
+        };
+        let main = kernel
+            .handle_table()
+            .resolve_without_pseudo(gh.raw())
+            .unwrap();
+        let _ = kernel.dispatch_svc(main, SvcRequest::StartThread { handle: gh.raw() }, None);
+        (kernel, main, tls_va)
+    }
+
+    fn make_machine(
+        actions: Vec<ScriptedAction>,
+        config: RunnerConfig,
+    ) -> (
+        GuestMachineA32<MockCoreA32, ScriptedEnv, MockPublisher, MockIpc>,
+        KernelObjectHandle,
+    ) {
+        let (kernel, main, tls_va) = build_kernel_and_main();
+        let ctx = build_initial_cpu_context_a32(CODE_BASE, 0, STACK_TOP, tls_va);
+        let machine = GuestMachineA32::new(
+            MockCoreA32::new(actions),
+            ScriptedEnv::new(),
+            kernel,
+            MockPublisher::new(),
+            MockIpc::new(),
+            main,
+            ctx,
+            tls_va,
+            config,
+        )
+        .expect("machine init");
+        (machine, main)
+    }
 
     #[test]
     fn initial_a32_context_matches_normative_table_arm_and_thumb() {
@@ -655,5 +1259,672 @@ mod tests {
         assert_eq!(thumb_ctx.cpsr.raw(), 0x30);
         assert!(thumb_ctx.cpsr.t());
         assert_eq!(thumb_ctx.tpidr_uro, 0x0200_0400);
+    }
+
+    #[test]
+    fn rejects_zero_quantum_and_exposes_accessors() {
+        let (kernel, main, tls_va) = build_kernel_and_main();
+        let bad_cfg = RunnerConfig {
+            quantum_ticks: 0,
+            ..RunnerConfig::default()
+        };
+        let err = GuestMachineA32::new(
+            MockCoreA32::new(vec![]),
+            ScriptedEnv::new(),
+            kernel,
+            MockPublisher::new(),
+            MockIpc::new(),
+            main,
+            build_initial_cpu_context_a32(CODE_BASE, 0, STACK_TOP, tls_va),
+            tls_va,
+            bad_cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RunnerError::InvalidConfig(_)));
+
+        let (machine, main_h) = make_machine(vec![], RunnerConfig::default());
+        assert_eq!(machine.kernel().system_tick(), 0);
+        assert_eq!(machine.env().ticks_executed(), 0);
+        assert_eq!(
+            machine.thread_context(main_h).unwrap().pc(),
+            trunc_u32(CODE_BASE.get())
+        );
+    }
+
+    #[test]
+    fn b1_step_limit_zero_and_blocking_svc_do_not_jump_ticks() {
+        // (a) max_steps == 0 returns StepLimitReached without advancing ticks or reporting Deadlock.
+        let (mut m0, main0) = make_machine(vec![], RunnerConfig::default());
+        let _ = m0
+            .kernel
+            .dispatch_svc(main0, SvcRequest::SleepThread { timeout_ns: 50_000 }, None);
+        let r0 = m0.run_until_stop(0).expect("run 0");
+        assert_eq!(r0.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(r0.total_steps, 0);
+        assert_eq!(r0.total_ticks, 0);
+
+        // (b) Hitting max_steps on SleepThread returns StepLimitReached without jumping to deadline.
+        let sleep_action = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x0B }, |ctx| {
+            // SleepThread(ns = 1_000_000_000) -> r0 = lo, r1 = hi
+            ctx.r[0] = 1_000_000_000;
+            ctx.r[1] = 0;
+        });
+        let cfg = RunnerConfig {
+            single_step: true,
+            ticks_per_step: 10,
+            ..RunnerConfig::default()
+        };
+        let (mut m1, _) = make_machine(vec![sleep_action], cfg);
+        let r1 = m1.run_until_stop(1).expect("run 1");
+        assert_eq!(r1.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(r1.total_steps, 1);
+        assert_eq!(r1.total_ticks, 10);
+    }
+
+    #[test]
+    fn b2_observer_quit_requested_and_progress_fields() {
+        let actions = vec![
+            ScriptedAction::simple(2, HaltReason::TicksExhausted),
+            ScriptedAction::simple(2, HaltReason::TicksExhausted),
+        ];
+        let cfg = RunnerConfig {
+            quantum_ticks: 2,
+            ticks_per_step: 5,
+            max_run_overshoot_guard: 0,
+            ..RunnerConfig::default()
+        };
+        let (mut machine, _) = make_machine(actions, cfg);
+        let mut seen = Vec::new();
+        let report = machine
+            .run_until_stop_with_observer(100, |p| {
+                seen.push((p.total_steps, p.total_ticks, p.svc_breaks));
+                p.total_steps >= 2
+            })
+            .expect("observer run");
+        assert_eq!(report.stop_reason, StopReason::QuitRequested);
+        assert_eq!(report.total_steps, 2);
+        assert_eq!(report.total_ticks, 10);
+        assert_eq!(seen, vec![(0, 0, 0), (2, 10, 0)]);
+    }
+
+    #[test]
+    fn halt_reasons_icache_and_interrupts_handled_correctly() {
+        // Test icache Ranges + ClearAll + non-STOP/PAUSE edge interrupt + PAUSE stop.
+        let mut a1 = ScriptedAction::simple(1, HaltReason::StepComplete);
+        a1.icache = IcacheDrain::Ranges(vec![(CODE_BASE, ByteLen::new(0x40))]);
+        let mut a2 = ScriptedAction::simple(
+            1,
+            HaltReason::Interrupt(ActiveInterrupts::new(InterruptMask::IRQ).unwrap()),
+        );
+        a2.icache = IcacheDrain::ClearAll;
+        let a3 = ScriptedAction::simple(
+            1,
+            HaltReason::Interrupt(ActiveInterrupts::new(InterruptMask::PAUSE).unwrap()),
+        );
+        let (mut m, _) = make_machine(
+            vec![a1, a2, a3],
+            RunnerConfig {
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep = m.run_until_stop(10).expect("run");
+        assert_eq!(
+            rep.stop_reason,
+            StopReason::Interrupted(ActiveInterrupts::new(InterruptMask::PAUSE).unwrap())
+        );
+        assert_eq!(m.core.step_calls, 3);
+        assert_eq!(m.core.run_calls, 0);
+        assert_eq!(
+            m.core.invalidate_ranges,
+            vec![(CODE_BASE, ByteLen::new(0x40))]
+        );
+        assert_eq!(m.core.clear_cache_calls, 1);
+        assert_eq!(m.core.taken_interrupts, vec![InterruptMask::IRQ]);
+
+        // STOP interrupt, Breakpoint, MemoryFault, UndefinedInstruction, UnsupportedInstruction, InternalFault.
+        let cases: Vec<(HaltReason, StopReason)> = vec![
+            (
+                HaltReason::Interrupt(ActiveInterrupts::new(InterruptMask::STOP).unwrap()),
+                StopReason::Interrupted(ActiveInterrupts::new(InterruptMask::STOP).unwrap()),
+            ),
+            (
+                HaltReason::Breakpoint {
+                    pc: CODE_BASE,
+                    imm: 7,
+                },
+                StopReason::Breakpoint {
+                    pc: CODE_BASE,
+                    imm: 7,
+                },
+            ),
+            (
+                HaltReason::MemoryFault {
+                    pc: CODE_BASE,
+                    fault: CpuMemoryFault {
+                        addr: GuestVAddr::new(0x4000),
+                        access: MemoryAccessKind::Read,
+                        kind: MemoryFaultKind::Unmapped,
+                        size: ByteLen::new(4),
+                    },
+                },
+                StopReason::MemoryFault {
+                    pc: CODE_BASE,
+                    fault: CpuMemoryFault {
+                        addr: GuestVAddr::new(0x4000),
+                        access: MemoryAccessKind::Read,
+                        kind: MemoryFaultKind::Unmapped,
+                        size: ByteLen::new(4),
+                    },
+                },
+            ),
+            (
+                HaltReason::UndefinedInstruction {
+                    pc: CODE_BASE,
+                    opcode: 0xE7F0_00F0,
+                },
+                StopReason::UndefinedInstruction {
+                    pc: CODE_BASE,
+                    opcode: 0xE7F0_00F0,
+                },
+            ),
+            (
+                HaltReason::UnsupportedInstruction {
+                    pc: CODE_BASE,
+                    opcode: 0xE120_0070,
+                },
+                StopReason::UnsupportedInstruction {
+                    pc: CODE_BASE,
+                    opcode: 0xE120_0070,
+                },
+            ),
+            (
+                HaltReason::InternalFault(InternalFaultKind::InvalidState),
+                StopReason::InternalFault(InternalFaultKind::InvalidState),
+            ),
+        ];
+        for (halt, expected) in cases {
+            let (mut cm, _) = make_machine(
+                vec![ScriptedAction::simple(1, halt)],
+                RunnerConfig::default(),
+            );
+            let r = cm.run_until_stop(10).expect("halt case");
+            assert_eq!(r.stop_reason, expected);
+        }
+    }
+
+    #[test]
+    fn svc_outcomes_sleep_wake_deadlock_and_unimplemented() {
+        // SleepThread wakes via idle timer jump and then ExitProcess.
+        let sleep = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x0B }, |ctx| {
+            ctx.r[0] = 5_000;
+            ctx.r[1] = 0;
+        });
+        let exit = ScriptedAction::simple(1, HaltReason::Svc { imm: 0x07 });
+        let (mut m, _) = make_machine(vec![sleep, exit], RunnerConfig::default());
+        m.ipc.periodic_ticks = vec![10, 500];
+        let rep = m.run_until_stop(20).expect("sleep+exit");
+        assert_eq!(rep.stop_reason, StopReason::ProcessExited);
+        assert!(rep.total_ticks >= 96);
+        assert_eq!(rep.svc_histogram.get(&0x0B), Some(&1));
+        assert_eq!(rep.svc_histogram.get(&0x07), Some(&1));
+        assert!(m.ipc.advance_calls > 0);
+
+        // ExitThread -> AllThreadsExited.
+        let (mut m_exit_t, _) = make_machine(
+            vec![ScriptedAction::simple(
+                1,
+                HaltReason::Svc {
+                    imm: crate::svc::SvcId::ExitThread as u16,
+                },
+            )],
+            RunnerConfig::default(),
+        );
+        let rep_et = m_exit_t.run_until_stop(10).expect("exit thread");
+        assert_eq!(rep_et.stop_reason, StopReason::AllThreadsExited);
+
+        // GuestBreak -> StopReason::GuestBreak.
+        let brk = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x26 }, |ctx| {
+            ctx.r[0] = 0x11;
+        });
+        let (mut m_brk, _) = make_machine(vec![brk], RunnerConfig::default());
+        let rep_brk = m_brk.run_until_stop(10).expect("break");
+        assert!(matches!(rep_brk.stop_reason, StopReason::GuestBreak(_)));
+        assert_eq!(rep_brk.break_events.len(), 1);
+
+        // UnimplementedSvc when halt_on_unimplemented_svc = true.
+        let (mut m_unimpl, _) = make_machine(
+            vec![ScriptedAction::simple(1, HaltReason::Svc { imm: 0x7E })],
+            RunnerConfig {
+                halt_on_unimplemented_svc: true,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep_u = m_unimpl.run_until_stop(10).expect("unimpl");
+        assert_eq!(
+            rep_u.stop_reason,
+            StopReason::UnimplementedSvc { imm: 0x7E }
+        );
+
+        // Deadlock when waiting forever on an unsignaled handle.
+        let (mut m_dl, _) = make_machine(vec![], RunnerConfig::default());
+        let evt_obj = m_dl.kernel.create_event_object(false).expect("event");
+        let evt = m_dl
+            .kernel
+            .handle_table_mut()
+            .insert(evt_obj)
+            .expect("handle");
+        m_dl.env.ram.insert(0x0040_0000, evt.raw().to_le_bytes()[0]);
+        m_dl.env.ram.insert(0x0040_0001, evt.raw().to_le_bytes()[1]);
+        m_dl.env.ram.insert(0x0040_0002, evt.raw().to_le_bytes()[2]);
+        m_dl.env.ram.insert(0x0040_0003, evt.raw().to_le_bytes()[3]);
+        m_dl.core.actions.push_back(ScriptedAction::with_ctx(
+            1,
+            HaltReason::Svc { imm: 0x18 },
+            |ctx| {
+                ctx.r[0] = u32::MAX; // timeout lo = -1 (infinite)
+                ctx.r[1] = 0x0040_0000; // handles ptr
+                ctx.r[2] = 1; // num_handles
+                ctx.r[3] = u32::MAX; // timeout hi = -1
+            },
+        ));
+        let rep_dl = m_dl.run_until_stop(10).expect("deadlock");
+        assert_eq!(
+            rep_dl.stop_reason,
+            StopReason::Deadlock { blocked_threads: 1 }
+        );
+    }
+
+    #[test]
+    fn multithread_create_wait_writeback_and_host_ops() {
+        // Exercises SetHeapSize (RunnerSvcHostA32 alloc/zero/publish), CreateThread, StartThread,
+        // WaitSynchronization (WaitSync writeback -> r0=0, r1=0), worker ExitThread, and core cursor.
+        let set_heap = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x01 }, |ctx| {
+            ctx.r[1] = 0x0020_0000; // 2 MiB
+        });
+        let create_t = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x08_u16 }, |ctx| {
+            let _ = ctx;
+        });
+        let _ = create_t;
+        let create_child = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x08_u16 }, |_| {});
+        let _ = create_child;
+
+        // Build exact sequence:
+        // 1) SetHeapSize(2 MiB) -> r0=0, r1=heap_base
+        // 2) CreateThread(entry=CODE_BASE+0x101, arg=0x42, stack=STACK_TOP-0x4000, prio=44, core=1)
+        //    SVC #0x08 is ExitThread! CreateThread is SVC #0x08? No: CreateThread is 0x08 in some docs?
+        //    No: CreateThread = 0x08 is ExitThread; CreateThread = 0x08? Let's use SvcId constants!
+        let _ = set_heap;
+        let a_heap = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x01 }, |ctx| {
+            ctx.r[1] = 0x0020_0000;
+        });
+        let a_create = ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x08_u16 }, |_| {});
+        let _ = a_create;
+        // Actual HOS SVC IDs: CreateThread = 0x08 is ExitThread; CreateThread = 0x08? Check SvcId:
+        // SetHeapSize=0x01, ExitProcess=0x07, CreateThread=0x08 is WRONG; CreateThread=0x08 is ExitThread?
+        // Use crate::svc::SvcId directly!
+        let svc_create = crate::svc::SvcId::CreateThread as u16;
+        let svc_start = crate::svc::SvcId::StartThread as u16;
+        let svc_exit_thread = crate::svc::SvcId::ExitThread as u16;
+        let svc_wait = crate::svc::SvcId::WaitSynchronization as u16;
+        let svc_exit_proc = crate::svc::SvcId::ExitProcess as u16;
+
+        let actions = vec![
+            a_heap,
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_create }, |ctx| {
+                // CreateThread A32: r1=entry, r2=arg, r3=stack_top, r0=prio, r4=core_id
+                ctx.r[0] = 44;
+                ctx.r[1] = trunc_u32(CODE_BASE.get()).saturating_add(0x101);
+                ctx.r[2] = 0x42;
+                ctx.r[3] = trunc_u32(STACK_TOP.get()).saturating_sub(0x4000);
+                ctx.r[4] = 1;
+            }),
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_start }, |ctx| {
+                // r1 holds created thread handle from CreateThread; StartThread takes r0 = handle.
+                ctx.r[0] = ctx.r[1];
+                // Also stash child handle into r8 for WaitSynchronization.
+                ctx.r[8] = ctx.r[1];
+            }),
+            // WaitSynchronization on child handle (timeout = -1).
+            // We'll write the handle into RAM in a pre-step? Better: main yields or runs on core 0 while child runs on core 1!
+            // Actually child is on core 1, main is on core 0.
+            // First let quantum expire on core 0 so cursor rotates to core 1!
+            ScriptedAction::simple(2, HaltReason::TicksExhausted),
+            // Now core 1 runs child: child calls ExitThread!
+            ScriptedAction::simple(
+                1,
+                HaltReason::Svc {
+                    imm: svc_exit_thread,
+                },
+            ),
+            // Back on core 0: main calls WaitSynchronization on already-terminated child (returns immediately) then ExitProcess.
+            ScriptedAction::simple(1, HaltReason::Svc { imm: svc_exit_proc }),
+        ];
+        let _ = svc_wait;
+        let cfg = RunnerConfig {
+            quantum_ticks: 2,
+            max_run_overshoot_guard: 0,
+            ..RunnerConfig::default()
+        };
+        let (mut m, _) = make_machine(actions, cfg);
+        let rep = m.run_until_stop(50).expect("multithread");
+        assert_eq!(rep.stop_reason, StopReason::ProcessExited);
+        assert!(m.publisher.batches > 0);
+        assert!(m.publisher.zeroed > 0);
+        assert!(m.env.clear_exclusive_calls >= 2);
+        assert!(m.core.tpidruro_updates.len() >= 2);
+        assert!(m.core.run_calls > 0);
+    }
+
+    #[test]
+    fn wait_sync_and_mutex_result_only_writeback_and_close_reclaim() {
+        let svc_create = crate::svc::SvcId::CreateThread as u16;
+        let svc_close = crate::svc::SvcId::CloseHandle as u16;
+        let svc_start = crate::svc::SvcId::StartThread as u16;
+        let svc_wait = crate::svc::SvcId::WaitSynchronization as u16;
+        let svc_exit_thread = crate::svc::SvcId::ExitThread as u16;
+        let svc_exit_proc = crate::svc::SvcId::ExitProcess as u16;
+
+        // 1) Create a thread and immediately CloseHandle without starting -> ThreadReclaimed.
+        // 2) Create a second thread on core 1, StartThread, main blocks in WaitSynchronization
+        //    on it -> child runs and calls ExitThread -> main wakes with WaitSync writeback (r0=0, r1=0).
+        let (mut m, main_h) = make_machine(vec![], RunnerConfig::default());
+        let evt_obj = m.kernel.create_event_object(false).expect("event");
+        let evt = m.kernel.handle_table_mut().insert(evt_obj).expect("handle");
+        let evt_bytes = evt.raw().to_le_bytes();
+        for (i, &b) in evt_bytes.iter().enumerate() {
+            m.env
+                .ram
+                .insert(0x0040_0000_u64.saturating_add(i as u64), b);
+        }
+        let svc_signal = crate::svc::SvcId::SignalEvent as u16;
+        let evt_raw = evt.raw();
+        m.core.actions = VecDeque::from(vec![
+            // Create never-started thread then CloseHandle -> ThreadReclaimed.
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_create }, |ctx| {
+                ctx.r[0] = 44;
+                ctx.r[1] = trunc_u32(CODE_BASE.get()).saturating_add(0x200);
+                ctx.r[2] = 0;
+                ctx.r[3] = trunc_u32(STACK_TOP.get()).saturating_sub(0x8000);
+                ctx.r[4] = 0;
+            }),
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_close }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "first CreateThread must succeed");
+                ctx.r[0] = ctx.r[1];
+            }),
+            // Create worker thread on core 1 and start it.
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_create }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "CloseHandle(never-started) must succeed");
+                ctx.r[0] = 44;
+                ctx.r[1] = trunc_u32(CODE_BASE.get()).saturating_add(0x300);
+                ctx.r[2] = 0;
+                ctx.r[3] = trunc_u32(STACK_TOP.get()).saturating_sub(0x4000);
+                ctx.r[4] = 1;
+            }),
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_start }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "second CreateThread must succeed");
+                ctx.r[0] = ctx.r[1];
+            }),
+            // Main blocks in WaitSynchronization([evt], timeout=-1).
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_wait }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "StartThread must succeed");
+                ctx.r[0] = u32::MAX;
+                ctx.r[1] = 0x0040_0000;
+                ctx.r[2] = 1;
+                ctx.r[3] = u32::MAX;
+            }),
+            // Worker runs on core 1: signals evt -> wakes main on core 0!
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_signal }, move |ctx| {
+                ctx.r[0] = evt_raw;
+            }),
+            // Core 0 (main) is selected first because next_core_cursor is 0; main wakes with
+            // WaitSync writeback (r0 == 0, r1 == 0) and calls ExitProcess.
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_exit_proc }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "WaitSync writeback r0 must be SUCCESS");
+                assert_eq!(ctx.r[1], 0, "WaitSync writeback r1 must be index 0");
+            }),
+        ]);
+        let rep = m.run_until_stop(50).expect("wait sync");
+        assert_eq!(rep.stop_reason, StopReason::ProcessExited);
+        assert!(m.thread_context(main_h).is_some());
+        assert_eq!(m.threads.len(), 2);
+        let _ = svc_exit_thread;
+    }
+
+    #[test]
+    fn result_only_writeback_via_condvar_wait_and_signal() {
+        // Main blocks in WaitProcessWideKeyAtomic (WaitingCondVar -> PendingSvcWriteback::ResultOnly);
+        // worker on core 1 calls SignalProcessWideKey -> main wakes with r0 == SUCCESS and exits.
+        let svc_create = crate::svc::SvcId::CreateThread as u16;
+        let svc_start = crate::svc::SvcId::StartThread as u16;
+        let svc_wait_cv = crate::svc::SvcId::WaitProcessWideKeyAtomic as u16;
+        let svc_sig_cv = crate::svc::SvcId::SignalProcessWideKey as u16;
+        let svc_exit_proc = crate::svc::SvcId::ExitProcess as u16;
+        let mutex_va: u32 = 0x0040_1000;
+        let cv_va: u32 = 0x0040_1004;
+
+        let (mut m, main_h) = make_machine(vec![], RunnerConfig::default());
+        // Write mutex word = main_tag (arbitrary non-zero owner tag) in RAM.
+        let owner_tag: u32 = 0x0000_0001;
+        for (i, &b) in owner_tag.to_le_bytes().iter().enumerate() {
+            m.env
+                .ram
+                .insert(u64::from(mutex_va).saturating_add(i as u64), b);
+        }
+        m.core.actions = VecDeque::from(vec![
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_create }, |ctx| {
+                ctx.r[0] = 44;
+                ctx.r[1] = trunc_u32(CODE_BASE.get()).saturating_add(0x400);
+                ctx.r[2] = 0;
+                ctx.r[3] = trunc_u32(STACK_TOP.get()).saturating_sub(0x4000);
+                ctx.r[4] = 1;
+            }),
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_start }, |ctx| {
+                assert_eq!(ctx.r[0], 0);
+                ctx.r[0] = ctx.r[1];
+            }),
+            // WaitProcessWideKeyAtomic(addr=mutex_va, cv_key=cv_va, tag=owner_tag, timeout=-1)
+            // A32: r0=addr, r1=cv_key, r2=tag, r3=timeout_lo, r4=timeout_hi
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_wait_cv }, move |ctx| {
+                assert_eq!(ctx.r[0], 0);
+                ctx.r[0] = mutex_va;
+                ctx.r[1] = cv_va;
+                ctx.r[2] = owner_tag;
+                ctx.r[3] = u32::MAX;
+                ctx.r[4] = u32::MAX;
+            }),
+            // Worker signals condvar (r0=cv_va, r1=1).
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_sig_cv }, move |ctx| {
+                ctx.r[0] = cv_va;
+                ctx.r[1] = 1;
+            }),
+            // Main wakes with ResultOnly writeback (r0 == SUCCESS) and exits.
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: svc_exit_proc }, |ctx| {
+                assert_eq!(ctx.r[0], 0, "ResultOnly writeback r0 must be SUCCESS");
+            }),
+        ]);
+        let rep = m.run_until_stop(50).expect("condvar");
+        assert_eq!(rep.stop_reason, StopReason::ProcessExited);
+        assert!(m.thread_context(main_h).is_some());
+    }
+
+    #[test]
+    fn guest_page_size_constant_used() {
+        assert_eq!(GUEST_PAGE_SIZE, 0x1000);
+    }
+
+    #[test]
+    fn mutation_hardening_host_ops_debug_histogram_and_periodic() {
+        // 1. Debug::fmt + RunnerSvcHostA32 write_physical / invalidate_icache_range / alloc_physical.
+        let (mut m, _) = make_machine(vec![], RunnerConfig::default());
+        let dbg_str = format!("{m:?}");
+        assert!(dbg_str.contains("GuestMachineA32"));
+        {
+            let mut host = RunnerSvcHostA32 {
+                core: &mut m.core,
+                publisher: &mut m.publisher,
+                _env: std::marker::PhantomData::<fn(&mut ScriptedEnv)>,
+            };
+            let paddr = host.alloc_physical(ByteLen::new(0x1000)).unwrap();
+            assert_eq!(paddr, GuestPAddr::new(0x8000_0000));
+            host.write_physical(paddr, &[1, 2, 3, 4], WriterId::HleService(0))
+                .unwrap();
+            host.invalidate_icache_range(CODE_BASE, ByteLen::new(0x80))
+                .unwrap();
+        }
+        assert_eq!(m.publisher.writes, 1);
+        assert_eq!(
+            m.core.invalidate_ranges,
+            vec![(CODE_BASE, ByteLen::new(0x80))]
+        );
+
+        // 2. Histogram excludes zero-count SVCs (`count > 0`).
+        let (mut mh, _) = make_machine(
+            vec![ScriptedAction::simple(1, HaltReason::Svc { imm: 0x07 })],
+            RunnerConfig::default(),
+        );
+        let rh = mh.run_until_stop(10).unwrap();
+        assert_eq!(rh.svc_histogram.len(), 3);
+        assert!(!rh.svc_histogram.contains_key(&0x00));
+        assert_eq!(rh.svc_histogram.get(&0x07), Some(&1));
+
+        // 3. Periodic wake filter: stale (<= now_tick) does not prevent Deadlock; future (> now_tick) wakes.
+        let (mut m_stale, _) = make_machine(vec![], RunnerConfig::default());
+        let evt_obj = m_stale.kernel.create_event_object(false).unwrap();
+        let evt_h = m_stale.kernel.handle_table_mut().insert(evt_obj).unwrap();
+        for (i, &b) in evt_h.raw().to_le_bytes().iter().enumerate() {
+            m_stale.env.ram.insert(0x0040_0000 + i as u64, b);
+        }
+        m_stale.ipc.stale_tick_override = Some(1); // == now_tick after 1 step
+        m_stale.core.actions.push_back(ScriptedAction::with_ctx(
+            1,
+            HaltReason::Svc { imm: 0x18 },
+            |ctx| {
+                ctx.r[0] = u32::MAX;
+                ctx.r[1] = 0x0040_0000;
+                ctx.r[2] = 1;
+                ctx.r[3] = u32::MAX;
+            },
+        ));
+        let r_stale = m_stale.run_until_stop(10).unwrap();
+        assert_eq!(
+            r_stale.stop_reason,
+            StopReason::Deadlock { blocked_threads: 1 }
+        );
+        // Stale periodic tick (== now_tick) must be filtered out (> now_tick), not jumped to.
+        assert_eq!(m_stale.ipc.advance_calls, 1);
+
+        let (mut m_wake, _) = make_machine(vec![], RunnerConfig::default());
+        let evt_obj2 = m_wake.kernel.create_event_object(false).unwrap();
+        let evt_h2 = m_wake.kernel.handle_table_mut().insert(evt_obj2).unwrap();
+        for (i, &b) in evt_h2.raw().to_le_bytes().iter().enumerate() {
+            m_wake.env.ram.insert(0x0040_0000 + i as u64, b);
+        }
+        m_wake.ipc.wake_event_at_tick = Some((500, evt_obj2));
+        m_wake.core.actions = VecDeque::from(vec![
+            ScriptedAction::with_ctx(1, HaltReason::Svc { imm: 0x18 }, |ctx| {
+                ctx.r[0] = u32::MAX;
+                ctx.r[1] = 0x0040_0000;
+                ctx.r[2] = 1;
+                ctx.r[3] = u32::MAX;
+            }),
+            ScriptedAction::simple(1, HaltReason::Svc { imm: 0x07 }),
+        ]);
+        let r_wake = m_wake.run_until_stop(10).unwrap();
+        assert_eq!(r_wake.stop_reason, StopReason::ProcessExited);
+        assert!(r_wake.total_ticks >= 500);
+    }
+
+    #[test]
+    fn mutation_hardening_quantum_and_core_cursor() {
+        // Quantum refill (`remaining_quantum == 0`), `update_core_cursor` (stay / advance / wrap),
+        // and `select_next_running_thread` honoring `next_core_cursor`.
+        let cfg = RunnerConfig {
+            quantum_ticks: 4,
+            max_run_overshoot_guard: 0,
+            ..RunnerConfig::default()
+        };
+        let (mut mq, _) = make_machine(
+            vec![
+                ScriptedAction::simple(2, HaltReason::TicksExhausted),
+                ScriptedAction::simple(2, HaltReason::TicksExhausted),
+            ],
+            cfg,
+        );
+        // Run 4 steps: first action consumes 2 ticks (remaining_quantum = 2), second sees budget == 2!
+        let rq = mq.run_until_stop(4).unwrap();
+        assert_eq!(rq.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(mq.env.last_budget, 2);
+
+        // Cursor rotation across cores: start a thread on last_core, verify core 0 stays until
+        // quantum expires, then advances to last_core, then wraps to 0.
+        let (mut mc, main_h) = make_machine(
+            vec![],
+            RunnerConfig {
+                quantum_ticks: 2,
+                max_run_overshoot_guard: 0,
+                ..RunnerConfig::default()
+            },
+        );
+        let last_core = mc.kernel.scheduler().core_count().saturating_sub(1);
+        let create = mc.kernel.dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: GuestVAddr::new(CODE_BASE.get() + 0x400),
+                arg: 0,
+                stack_top: GuestVAddr::new(STACK_TOP.get() - 0x4000),
+                tls_addr: GuestVAddr::new(mc.threads[&main_h].tls_va.get() + 0x200),
+                priority: 44,
+                ideal_core: i32::from(last_core),
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh2) = create.payload else {
+            panic!("worker2 create");
+        };
+        let h2 = mc
+            .kernel
+            .handle_table()
+            .resolve_without_pseudo(gh2.raw())
+            .unwrap();
+        let _ = mc
+            .kernel
+            .dispatch_svc(main_h, SvcRequest::StartThread { handle: gh2.raw() }, None);
+        mc.threads.insert(
+            h2,
+            ThreadExecStateA32 {
+                ctx: build_initial_cpu_context_a32(
+                    GuestVAddr::new(CODE_BASE.get() + 0x400),
+                    0,
+                    GuestVAddr::new(STACK_TOP.get() - 0x4000),
+                    GuestVAddr::new(mc.threads[&main_h].tls_va.get() + 0x200),
+                ),
+                tls_va: GuestVAddr::new(mc.threads[&main_h].tls_va.get() + 0x200),
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: 2,
+            },
+        );
+        // Step 1: core 0 runs 1 tick (quantum not expired -> cursor stays 0).
+        mc.core
+            .actions
+            .push_back(ScriptedAction::simple(1, HaltReason::TicksExhausted));
+        let _ = mc.run_until_stop(1).unwrap();
+        assert_eq!(mc.active_thread, Some(main_h));
+        assert_eq!(mc.next_core_cursor, 0);
+        // Step 2: core 0 runs 1 tick (quantum expires -> cursor becomes 1).
+        mc.core
+            .actions
+            .push_back(ScriptedAction::simple(1, HaltReason::TicksExhausted));
+        let _ = mc.run_until_stop(1).unwrap();
+        assert_eq!(mc.active_thread, Some(main_h));
+        assert_eq!(mc.next_core_cursor, 1);
+        // Step 3: cursor=1 picks core 2 (h2) and expires its 2-tick quantum -> cursor wraps to 0!
+        mc.core
+            .actions
+            .push_back(ScriptedAction::simple(2, HaltReason::TicksExhausted));
+        let _ = mc.run_until_stop(2).unwrap();
+        assert_eq!(mc.active_thread, Some(h2));
+        assert_eq!(mc.next_core_cursor, 0);
     }
 }

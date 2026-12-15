@@ -428,10 +428,11 @@ impl BufferDescriptorABW {
     }
 }
 
-/// Decoded HIPC `BufferDescriptorC` (2 words = 8 bytes, 48-bit address validated against 39-bit HOS VA).
+/// Decoded HIPC `BufferDescriptorC` (2 words = 8 bytes, 48-bit address validated against the
+/// process address-space limit: `HOS_VA_LIMIT_39` for A64, `HOS_VA_LIMIT_32` for A32).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferDescriptorC {
-    /// Guest virtual address (validated `< HOS_VA_LIMIT_39`).
+    /// Guest virtual address (validated against `address_limit` without overflow).
     pub address: u64,
     /// 16-bit byte length.
     pub size: u16,

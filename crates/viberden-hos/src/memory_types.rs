@@ -10,13 +10,13 @@ use viberden_types::{ByteLen, GuestVAddr};
 /// Process address space width encoded in Horizon `CreateProcessFlag` bits `[1..4)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AddressSpaceKind {
-    /// 32-bit address space (`CreateProcessFlag::AddressSpace32Bit`, rejected in Phase 1).
+    /// 32-bit address space (`CreateProcessFlag::AddressSpace32Bit`, Switch 1 A32).
     Bit32,
     /// Deprecated 36-bit A64 address space (`AddressSpace64BitDeprecated`, rejected fail-closed).
     Bit64Deprecated,
-    /// 32-bit address space without alias region (rejected in Phase 1).
+    /// 32-bit address space without alias region (`AddressSpace32BitWithoutAlias`, Switch 1 A32).
     Bit32WithoutAlias,
-    /// Standard 39-bit A64 address space (`AddressSpace64Bit`, only accepted kind in Phase 1).
+    /// Standard 39-bit A64 address space (`AddressSpace64Bit`).
     Bit64,
 }
 

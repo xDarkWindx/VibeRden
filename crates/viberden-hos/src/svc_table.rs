@@ -95,10 +95,7 @@ const K_I64: SvcValueKind = SvcValueKind::I64;
 const OUT_RES: &[SvcRegSlot] = &[SvcRegSlot::same(K_U32, 0)];
 const OUT_RES_U32: &[SvcRegSlot] = &[SvcRegSlot::same(K_U32, 0), SvcRegSlot::same(K_U32, 1)];
 const OUT_RES_USIZE: &[SvcRegSlot] = &[SvcRegSlot::same(K_U32, 0), SvcRegSlot::same(K_USIZE, 1)];
-const OUT_RES_U64: &[SvcRegSlot] = &[
-    SvcRegSlot::same(K_U32, 0),
-    SvcRegSlot::wide(K_U64, 1, 1, 2),
-];
+const OUT_RES_U64: &[SvcRegSlot] = &[SvcRegSlot::same(K_U32, 0), SvcRegSlot::wide(K_U64, 1, 1, 2)];
 const OUT_RES_U32_U32: &[SvcRegSlot] = &[
     SvcRegSlot::same(K_U32, 0),
     SvcRegSlot::same(K_U32, 1),
@@ -749,8 +746,16 @@ mod tests {
                 spec.inputs.iter().map(|s| (s.a32_lo, s.a32_hi)).collect();
             let actual_out: Vec<(u8, Option<u8>)> =
                 spec.outputs.iter().map(|s| (s.a32_lo, s.a32_hi)).collect();
-            assert_eq!(actual_in, expected.in_regs, "input mismatch for {:?}", expected.id);
-            assert_eq!(actual_out, expected.out_regs, "output mismatch for {:?}", expected.id);
+            assert_eq!(
+                actual_in, expected.in_regs,
+                "input mismatch for {:?}",
+                expected.id
+            );
+            assert_eq!(
+                actual_out, expected.out_regs,
+                "output mismatch for {:?}",
+                expected.id
+            );
         }
     }
 
@@ -777,7 +782,12 @@ mod tests {
 
         // PendingSvcWriteback: WaitSync writes (r0, r1); ResultOnly writes ONLY r0.
         a32.r[1] = 0x1234_5678;
-        apply_pending_writeback_a32(&mut a32, PendingSvcWriteback::None, ResultCode::KERNEL_TIMED_OUT, Some(2));
+        apply_pending_writeback_a32(
+            &mut a32,
+            PendingSvcWriteback::None,
+            ResultCode::KERNEL_TIMED_OUT,
+            Some(2),
+        );
         assert_eq!(a32.r[0], 0);
         assert_eq!(a32.r[1], 0x1234_5678);
         apply_pending_writeback_a32(

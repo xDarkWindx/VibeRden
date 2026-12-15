@@ -2411,7 +2411,9 @@ mod tests {
             size: 16,
         }
         .encode();
-        assert!(BufferDescriptorC::decode_with_address_limit(ok_c[0], ok_c[1], HOS_VA_LIMIT_32).is_ok());
+        assert!(
+            BufferDescriptorC::decode_with_address_limit(ok_c[0], ok_c[1], HOS_VA_LIMIT_32).is_ok()
+        );
         let bad_c = BufferDescriptorC {
             address: 0xFFFF_FFF0,
             size: 32,
@@ -2447,7 +2449,9 @@ mod tests {
             flags: 0,
         }
         .encode();
-        let words = [hdr[0], hdr[1], x_ok[0], x_ok[1], a_bad[0], a_bad[1], a_bad[2]];
+        let words = [
+            hdr[0], hdr[1], x_ok[0], x_ok[1], a_bad[0], a_bad[1], a_bad[2],
+        ];
         for (idx, w) in words.into_iter().enumerate() {
             frame[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
@@ -2457,6 +2461,8 @@ mod tests {
             Err(WireError::InvalidBufferAddress(0xFFFF_FFF0))
         );
         // Same frame fits under 39-bit limit!
-        assert!(preparse_descriptors_with_address_limit(&frame, HOS_VA_LIMIT_39, &mut counters).is_ok());
+        assert!(
+            preparse_descriptors_with_address_limit(&frame, HOS_VA_LIMIT_39, &mut counters).is_ok()
+        );
     }
 }

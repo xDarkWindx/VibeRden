@@ -1,4 +1,4 @@
-//! Pure Layer 1 multi-thread AArch32 guest execution loop ([`GuestMachineA32`]) and normative
+//! Pure Layer 1 multi-thread `AArch32` guest execution loop ([`GuestMachineA32`]) and normative
 //! §6.4.3 A32 initial thread context builder ([`build_initial_cpu_context_a32`]).
 //!
 //! Static dispatch (`C: CpuCoreA32<E>`, `E: GuestRunnerEnv`, `P: MappingPublisher`, `I: IpcBridge`)
@@ -64,7 +64,7 @@ pub const fn build_initial_cpu_context_a32(
 /// Per-thread A32 architectural execution state owned by [`GuestMachineA32`].
 #[derive(Debug, Clone)]
 pub struct ThreadExecStateA32 {
-    /// Saved AArch32 register context.
+    /// Saved `AArch32` register context.
     pub ctx: CpuContextA32,
     /// Thread-local storage (`TPIDRURO`) virtual address (`0x200`-byte slot).
     pub tls_va: GuestVAddr,
@@ -125,7 +125,7 @@ where
     }
 }
 
-/// Pure Layer 1 multi-thread AArch32 guest execution loop with static dispatch.
+/// Pure Layer 1 multi-thread `AArch32` guest execution loop with static dispatch.
 pub struct GuestMachineA32<C, E, P, I>
 where
     C: CpuCoreA32<E>,
@@ -336,15 +336,18 @@ where
                     ts.remaining_quantum = self.config.quantum_ticks;
                 }
             }
-            if core_count > 0 {
-                self.next_core_cursor = selected_core.wrapping_add(1) % core_count;
+            if let Some(next_cursor) = selected_core.wrapping_add(1).checked_rem(core_count) {
+                self.next_core_cursor = next_cursor;
             }
         }
     }
 
     fn select_runnable_thread(&mut self, core_count: u8) -> Option<(u8, KernelObjectHandle)> {
         for offset in 0..core_count {
-            let core_id = self.next_core_cursor.wrapping_add(offset) % core_count;
+            let core_id = self
+                .next_core_cursor
+                .wrapping_add(offset)
+                .checked_rem(core_count)?;
             if let Some(handle) = self.kernel.scheduler().running_thread(core_id) {
                 return Some((core_id, handle));
             }
@@ -531,7 +534,7 @@ where
         };
 
         if let Some(ts) = self.threads.get_mut(&caller) {
-            ts.ctx = ctx.clone();
+            ts.ctx = ctx;
         }
 
         match outcome {

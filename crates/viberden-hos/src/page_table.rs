@@ -601,77 +601,9 @@ impl KPageTable {
         }
 
         let (alias_region, heap_region, stack_region, kernel_map_region) = if is_32_bit {
-            // 32-bit Horizon layout (docs/architecture.md §6.4.5):
-            // MapSmall = [2 MiB, 1 GiB): code_region, stack_region, kernel_map_region.
-            // MapLarge = [1 GiB, 4 GiB):
-            //   Bit32:             alias [1 GiB, 2 GiB) (1 GiB), heap [2 GiB, 3 GiB) (1 GiB).
-            //   Bit32WithoutAlias: alias empty (0),              heap [1 GiB, 3 GiB) (2 GiB).
-            let mut small_cursor = HOS_ASLR_START_32;
-            let stack_region = Self::place_region(
-                &mut small_cursor,
-                STACK_REGION_SIZE_32,
-                code_start,
-                code_end,
-                HOS_MAP_SMALL_END_32,
-            )?;
-            let kernel_map_region = Self::place_region(
-                &mut small_cursor,
-                KERNEL_MAP_REGION_SIZE_32,
-                code_start,
-                code_end,
-                HOS_MAP_SMALL_END_32,
-            )?;
-            let (alias_region, heap_region) =
-                if config.address_space_kind == AddressSpaceKind::Bit32 {
-                    (
-                        RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(GIB)),
-                        RegionBounds::new(
-                            GuestVAddr::new(HOS_MAP_SMALL_END_32.saturating_add(GIB)),
-                            ByteLen::new(GIB),
-                        ),
-                    )
-                } else {
-                    (
-                        RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::ZERO),
-                        RegionBounds::new(
-                            GuestVAddr::new(HOS_MAP_SMALL_END_32),
-                            ByteLen::new(2 * GIB),
-                        ),
-                    )
-                };
-            (alias_region, heap_region, stack_region, kernel_map_region)
+            Self::build_regions_32(config.address_space_kind, code_start, code_end)?
         } else {
-            let dram_clamped = config
-                .dram_layout
-                .total_bytes()
-                .get()
-                .min(MAX_HEAP_REGION_SIZE);
-            let heap_size = ByteLen::new(dram_clamped)
-                .align_up(GIB)
-                .map_or(MAX_HEAP_REGION_SIZE, ByteLen::get)
-                .clamp(MIN_HEAP_REGION_SIZE, MAX_HEAP_REGION_SIZE);
-            let alias_size = heap_size.saturating_mul(8).min(MAX_ALIAS_REGION_SIZE);
-
-            let mut cursor = HOS_ASLR_START_39;
-            let alias_region =
-                Self::place_region(&mut cursor, alias_size, code_start, code_end, HOS_VA_LIMIT_39)?;
-            let heap_region =
-                Self::place_region(&mut cursor, heap_size, code_start, code_end, HOS_VA_LIMIT_39)?;
-            let stack_region = Self::place_region(
-                &mut cursor,
-                STACK_REGION_SIZE_39,
-                code_start,
-                code_end,
-                HOS_VA_LIMIT_39,
-            )?;
-            let kernel_map_region = Self::place_region(
-                &mut cursor,
-                KERNEL_MAP_REGION_SIZE_39,
-                code_start,
-                code_end,
-                HOS_VA_LIMIT_39,
-            )?;
-            (alias_region, heap_region, stack_region, kernel_map_region)
+            Self::build_regions_39(config.dram_layout, code_start, code_end)?
         };
 
         Ok(Self {
@@ -1767,6 +1699,92 @@ impl KPageTable {
         Ok(out)
     }
 
+    fn build_regions_32(
+        kind: AddressSpaceKind,
+        code_start: u64,
+        code_end: u64,
+    ) -> Result<(RegionBounds, RegionBounds, RegionBounds, RegionBounds), PageTableError> {
+        // 32-bit Horizon layout (docs/architecture.md §6.4.5):
+        // MapSmall = [2 MiB, 1 GiB): code_region, stack_region, kernel_map_region.
+        // MapLarge = [1 GiB, 4 GiB):
+        //   Bit32:             alias [1 GiB, 2 GiB) (1 GiB), heap [2 GiB, 3 GiB) (1 GiB).
+        //   Bit32WithoutAlias: alias empty (0),              heap [1 GiB, 3 GiB) (2 GiB).
+        let mut small_cursor = HOS_ASLR_START_32;
+        let stack_region = Self::place_region(
+            &mut small_cursor,
+            STACK_REGION_SIZE_32,
+            code_start,
+            code_end,
+            HOS_MAP_SMALL_END_32,
+        )?;
+        let kernel_map_region = Self::place_region(
+            &mut small_cursor,
+            KERNEL_MAP_REGION_SIZE_32,
+            code_start,
+            code_end,
+            HOS_MAP_SMALL_END_32,
+        )?;
+        let (alias_region, heap_region) = if kind == AddressSpaceKind::Bit32 {
+            (
+                RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(GIB)),
+                RegionBounds::new(
+                    GuestVAddr::new(HOS_MAP_SMALL_END_32.saturating_add(GIB)),
+                    ByteLen::new(GIB),
+                ),
+            )
+        } else {
+            (
+                RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::ZERO),
+                RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(2 * GIB)),
+            )
+        };
+        Ok((alias_region, heap_region, stack_region, kernel_map_region))
+    }
+
+    fn build_regions_39(
+        dram_layout: DramLayout,
+        code_start: u64,
+        code_end: u64,
+    ) -> Result<(RegionBounds, RegionBounds, RegionBounds, RegionBounds), PageTableError> {
+        let dram_clamped = dram_layout.total_bytes().get().min(MAX_HEAP_REGION_SIZE);
+        let heap_size = ByteLen::new(dram_clamped)
+            .align_up(GIB)
+            .map_or(MAX_HEAP_REGION_SIZE, ByteLen::get)
+            .clamp(MIN_HEAP_REGION_SIZE, MAX_HEAP_REGION_SIZE);
+        let alias_size = heap_size.saturating_mul(8).min(MAX_ALIAS_REGION_SIZE);
+
+        let mut cursor = HOS_ASLR_START_39;
+        let alias_region = Self::place_region(
+            &mut cursor,
+            alias_size,
+            code_start,
+            code_end,
+            HOS_VA_LIMIT_39,
+        )?;
+        let heap_region = Self::place_region(
+            &mut cursor,
+            heap_size,
+            code_start,
+            code_end,
+            HOS_VA_LIMIT_39,
+        )?;
+        let stack_region = Self::place_region(
+            &mut cursor,
+            STACK_REGION_SIZE_39,
+            code_start,
+            code_end,
+            HOS_VA_LIMIT_39,
+        )?;
+        let kernel_map_region = Self::place_region(
+            &mut cursor,
+            KERNEL_MAP_REGION_SIZE_39,
+            code_start,
+            code_end,
+            HOS_VA_LIMIT_39,
+        )?;
+        Ok((alias_region, heap_region, stack_region, kernel_map_region))
+    }
+
     fn place_region(
         cursor: &mut u64,
         size: u64,
@@ -2097,8 +2115,7 @@ mod tests {
     use super::{
         DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
         HOS_REGION_ALIGNMENT, HOS_VA_BITS_39, HOS_VA_LIMIT_32, HOS_VA_LIMIT_39, HeapGrowthError,
-        KPageTable, PageTableConfig, PageTableError,
-        ZeroedPhysicalReceipt,
+        KPageTable, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
     };
     use crate::memory_types::{
         AddressSpaceKind, MemoryAttribute, MemoryPermission, MemoryState, RegionBounds,
@@ -2208,19 +2225,25 @@ mod tests {
             ByteLen::new(16 * 1024 * 1024),
         );
         let pt32 = KPageTable::new(cfg_32, clock.clone()).unwrap();
+        assert_eq!(HOS_ASLR_START_32, 0x0020_0000);
         assert_eq!(pt32.address_limit(), HOS_VA_LIMIT_32);
         assert_eq!(pt32.aslr_region().start, GuestVAddr::new(HOS_ASLR_START_32));
         assert_eq!(
             pt32.aslr_region().size,
             ByteLen::new(HOS_VA_LIMIT_32 - HOS_ASLR_START_32)
         );
-        assert_eq!(pt32.alias_region().start, GuestVAddr::new(HOS_MAP_SMALL_END_32));
+        assert_eq!(
+            pt32.alias_region().start,
+            GuestVAddr::new(HOS_MAP_SMALL_END_32)
+        );
         assert_eq!(pt32.alias_region().size, ByteLen::new(GIB));
         assert_eq!(
             pt32.heap_region().start,
             GuestVAddr::new(HOS_MAP_SMALL_END_32 + GIB)
         );
         assert_eq!(pt32.heap_region().size, ByteLen::new(GIB));
+        assert_eq!(pt32.stack_region().size, ByteLen::new(0x1000_0000));
+        assert_eq!(pt32.kernel_map_region().size, ByteLen::new(0x1000_0000));
         assert!(pt32.stack_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
         assert!(pt32.kernel_map_region().end().unwrap().get() <= HOS_MAP_SMALL_END_32);
         let (inacc32, _) = pt32.query_memory(GuestVAddr::new(HOS_VA_LIMIT_32));
@@ -2238,10 +2261,8 @@ mod tests {
         assert_eq!(pt32_na.heap_region().size, ByteLen::new(2 * GIB));
         // Code range past MapSmall (1 GiB) fails closed for 32-bit.
         let mut bad_code_32 = cfg_32;
-        bad_code_32.code_range = RegionBounds::new(
-            GuestVAddr::new(HOS_MAP_SMALL_END_32),
-            ByteLen::new(0x1000),
-        );
+        bad_code_32.code_range =
+            RegionBounds::new(GuestVAddr::new(HOS_MAP_SMALL_END_32), ByteLen::new(0x1000));
         assert!(matches!(
             KPageTable::new(bad_code_32, clock.clone()),
             Err(PageTableError::InvalidCodeRange { .. })

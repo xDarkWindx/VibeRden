@@ -32,9 +32,7 @@ use crate::svc::{
     BreakEvent, KernelState, MAX_DEBUG_STRING_BYTES, MAX_WAIT_HANDLES, SvcEffect, SvcId,
     SvcPayload, SvcRequest,
 };
-use crate::svc_table::{
-    SvcAbiSpec, SvcRegFile, read_svc_inputs, svc_abi_spec, write_svc_outputs,
-};
+use crate::svc_table::{SvcAbiSpec, SvcRegFile, read_svc_inputs, svc_abi_spec, write_svc_outputs};
 use crate::user_mutex::UserWordMemory;
 
 /// Maximum byte length (including trailing NUL terminator) read by `svcConnectToNamedPort`.
@@ -322,7 +320,7 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
     )
 }
 
-/// Dispatches an AArch32 `SVC #imm16` trap against [`KernelState`], mutating `ctx` according to
+/// Dispatches an `AArch32` `SVC #imm16` trap against [`KernelState`], mutating `ctx` according to
 /// the single declarative [`crate::svc_table::SVC_ABI_TABLE`] (`*64From32` wrappers).
 #[expect(
     clippy::too_many_arguments,
@@ -352,6 +350,10 @@ pub fn handle_svc_a32<H: SvcHostOps, I: IpcBridge>(
         tls_allocator,
         halt_on_unimplemented_svc,
     )
+}
+
+const fn is_svc_supported_for_arch(spec: &SvcAbiSpec, arch: GuestArch) -> bool {
+    spec.a32_supported || !matches!(arch, GuestArch::A32)
 }
 
 #[expect(
@@ -384,7 +386,7 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             halt_on_unimplemented_svc,
         ));
     };
-    if ctx.guest_arch() == GuestArch::A32 && !spec.a32_supported {
+    if !is_svc_supported_for_arch(spec, ctx.guest_arch()) {
         return Ok(handle_unimplemented_svc(
             imm,
             caller,
@@ -418,9 +420,16 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             handle_create_transfer_memory(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::CreateThread => {
-            handle_create_thread(spec, &ins, caller, ctx, kernel, hle_mem, host, tls_allocator)
-        }
+        SvcId::CreateThread => handle_create_thread(
+            spec,
+            &ins,
+            caller,
+            ctx,
+            kernel,
+            hle_mem,
+            host,
+            tls_allocator,
+        ),
         SvcId::ExitThread => {
             let resp = kernel.dispatch_svc(caller, SvcRequest::ExitThread, None);
             if resp.result == ResultCode::SUCCESS {
@@ -490,7 +499,11 @@ fn handle_create_transfer_memory<R: SvcRegFile>(
         None,
     );
     if let SvcPayload::Handle(gh) = resp.payload {
-        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(resp.result.raw()), u64::from(gh.raw())],
+        );
     } else {
         ctx.set_result_code(resp.result);
     }
@@ -1004,7 +1017,10 @@ fn handle_set_heap_size<R: SvcRegFile, H: SvcHostOps>(
         write_svc_outputs(
             spec,
             ctx,
-            &[u64::from(ResultCode::SUCCESS.raw()), outcome.heap_base.get()],
+            &[
+                u64::from(ResultCode::SUCCESS.raw()),
+                outcome.heap_base.get(),
+            ],
         );
         return Ok(SvcOutcome::Continue);
     }
@@ -1285,7 +1301,11 @@ fn handle_create_thread<R: SvcRegFile, H: SvcHostOps>(
             return Ok(SvcOutcome::Continue);
         }
 
-        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(resp.result.raw()), u64::from(gh.raw())],
+        );
         if let Ok(thread_handle) = kernel.handle_table().resolve_without_pseudo(gh.raw()) {
             return Ok(SvcOutcome::ThreadCreated {
                 thread_handle,
@@ -1409,7 +1429,11 @@ fn handle_connect_to_named_port<R: SvcRegFile, I: IpcBridge>(
         return;
     }
     if let SvcPayload::Handle(gh) = resp.payload {
-        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), u64::from(gh.raw())]);
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(resp.result.raw()), u64::from(gh.raw())],
+        );
     } else {
         ctx.set_result_code(resp.result);
     }
@@ -1430,7 +1454,7 @@ fn handle_output_debug_string<R: SvcRegFile>(
         .min(MAX_DEBUG_STRING_BYTES);
 
     let mut bytes = vec![0_u8; clamped_len];
-    if clamped_len > 0 && hle_mem.read_bytes(ptr, &mut bytes).is_err() {
+    if !bytes.is_empty() && hle_mem.read_bytes(ptr, &mut bytes).is_err() {
         ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
         return;
     }
@@ -4042,11 +4066,8 @@ mod tests {
         assert_eq!(services.clock().snapshot().unwrap(), before);
     }
 
-    #[test]
-    fn a32_svc_abi_end_to_end_marshaling_and_unimplemented_counter() {
-        use super::handle_svc_a32;
+    fn make_a32_kernel_and_main() -> (KernelState, KernelObjectHandle, GuestVAddr) {
         use crate::page_table::HOS_ASLR_START_32;
-        use viberden_types::CpuContextA32;
 
         let cfg = KernelConfig {
             page_table: PageTableConfig {
@@ -4096,6 +4117,15 @@ mod tests {
             .resolve_without_pseudo(gh.raw())
             .unwrap();
         let _ = kernel.dispatch_svc(main_h, SvcRequest::StartThread { handle: gh.raw() }, None);
+        (kernel, main_h, tls_va)
+    }
+
+    #[test]
+    fn a32_svc_abi_end_to_end_marshaling_and_unimplemented_counter() {
+        use super::handle_svc_a32;
+        use viberden_types::CpuContextA32;
+
+        let (mut kernel, main_h, tls_va) = make_a32_kernel_and_main();
         let mut mem = MockMemory::default();
         mem.write_raw(tls_va, &[0u8; 0x1000]);
         let mut host = MockHost::new();
@@ -4196,7 +4226,41 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.r[0], ResultCode::KERNEL_TIMED_OUT.raw());
 
-        // 5. Unknown A32 SVC -> KERNEL_NOT_IMPLEMENTED + observable counter incremented.
+        // 5. OutputDebugString with len=0 and unmapped ptr=0 succeeds without reading guest RAM.
+        ctx.r[0] = 0;
+        ctx.r[1] = 0;
+        handle_svc_a32(
+            u16::from(SvcId::OutputDebugString.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.r[0], 0);
+
+        // 6. Spec without A32 support is allowed on A64 and rejected on A32.
+        let a64_only = crate::svc_table::SvcAbiSpec {
+            id: SvcId::ExitProcess,
+            a32_supported: false,
+            inputs: &[],
+            outputs: &[],
+        };
+        assert!(super::is_svc_supported_for_arch(
+            &a64_only,
+            viberden_types::GuestArch::A64
+        ));
+        assert!(!super::is_svc_supported_for_arch(
+            &a64_only,
+            viberden_types::GuestArch::A32
+        ));
+
+        // 7. Unknown A32 SVC -> KERNEL_NOT_IMPLEMENTED + observable counter incremented.
         assert_eq!(kernel.unimplemented_a32_svc_count(), 0);
         let unk = handle_svc_a32(
             0x7E,

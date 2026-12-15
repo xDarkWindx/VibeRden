@@ -2994,10 +2994,6 @@ where
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal single-CPU host runner helper wiring runtime diagnostics and control metrics"
-)]
-#[expect(
-    clippy::too_many_arguments,
     reason = "mirrors execute_single_cpu_on_host_with_control for static-dispatch A32 cores"
 )]
 fn execute_single_cpu_a32_on_host<'a, C>(
@@ -3094,6 +3090,10 @@ where
     Ok((report, gpu_exec_diag, service_diag))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds host memory, guest image, platform, DRAM layout, policy set, CLI args, SD FS, control/log hooks, and CPU constructor"
+)]
 fn execute_single_cpu_on_host_with_control<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -6002,7 +6002,7 @@ struct GuestBackendExecParams<'a> {
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
-fn execute_run_guest_backend(
+fn execute_run_guest_backend_a32(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
 ) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics, bool), (String, u64)> {
@@ -6010,73 +6010,89 @@ fn execute_run_guest_backend(
         args,
         resolved,
         image,
-        guest_arch,
+        guest_arch: _,
         sd_display,
         dram_bytes,
         runtime,
     } = params;
-    if guest_arch == GuestArch::A32 {
-        return match resolved.cpu {
-            CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
-                execute_single_cpu_a32_on_host(
-                    host,
-                    image,
-                    resolved.platform,
-                    resolved.dram_layout,
-                    &resolved.policies,
-                    args.argv.as_deref(),
-                    args.max_steps.get(),
-                    0,
-                    sd_fs,
-                    runtime,
-                    |_facts| Ok(InterpA32::new()),
-                )
-            })
-            .map(|(r, g, s)| (r, g, s, false))
-            .map_err(|e| (e, 0)),
-            CpuBackend::Dynarmic => {
-                #[cfg(feature = "dynarmic")]
-                {
-                    run_with_single_host(dram_bytes, |host| {
-                        execute_single_cpu_a32_on_host(
-                            host,
-                            image,
-                            resolved.platform,
-                            resolved.dram_layout,
-                            &resolved.policies,
-                            args.argv.as_deref(),
-                            args.max_steps.get(),
-                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
-                            sd_fs,
-                            runtime,
-                            |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
-                        )
-                    })
-                    .map(|(r, g, s)| (r, g, s, false))
-                    .map_err(|e| (e, 0))
-                }
-                #[cfg(not(feature = "dynarmic"))]
-                {
-                    let _ = (runtime, sd_display);
-                    Err((
-                        String::from(
-                            "`--cpu dynarmic` requires building `viberden-cli` with the `dynarmic` feature enabled",
-                        ),
-                        0,
-                    ))
-                }
+    match resolved.cpu {
+        CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
+            execute_single_cpu_a32_on_host(
+                host,
+                image,
+                resolved.platform,
+                resolved.dram_layout,
+                &resolved.policies,
+                args.argv.as_deref(),
+                args.max_steps.get(),
+                0,
+                sd_fs,
+                runtime,
+                |_facts| Ok(InterpA32::new()),
+            )
+        })
+        .map(|(r, g, s)| (r, g, s, false))
+        .map_err(|e| (e, 0)),
+        CpuBackend::Dynarmic => {
+            #[cfg(feature = "dynarmic")]
+            {
+                run_with_single_host(dram_bytes, |host| {
+                    execute_single_cpu_a32_on_host(
+                        host,
+                        image,
+                        resolved.platform,
+                        resolved.dram_layout,
+                        &resolved.policies,
+                        args.argv.as_deref(),
+                        args.max_steps.get(),
+                        DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                        sd_fs,
+                        runtime,
+                        |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
+                    )
+                })
+                .map(|(r, g, s)| (r, g, s, false))
+                .map_err(|e| (e, 0))
             }
-            CpuBackend::VerifyBase => {
+            #[cfg(not(feature = "dynarmic"))]
+            {
                 let _ = (runtime, sd_display);
                 Err((
                     String::from(
-                        "A32 `--cpu verify-base` lockstep CLI mode is scheduled for Wave A32-3",
+                        "`--cpu dynarmic` requires building `viberden-cli` with the `dynarmic` feature enabled",
                     ),
                     0,
                 ))
             }
-        };
+        }
+        CpuBackend::VerifyBase => {
+            let _ = (runtime, sd_display);
+            Err((
+                String::from(
+                    "A32 `--cpu verify-base` lockstep CLI mode is scheduled for Wave A32-3",
+                ),
+                0,
+            ))
+        }
     }
+}
+
+fn execute_run_guest_backend(
+    params: GuestBackendExecParams<'_>,
+    sd_fs: Box<dyn VirtualSdFs>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics, bool), (String, u64)> {
+    if params.guest_arch == GuestArch::A32 {
+        return execute_run_guest_backend_a32(params, sd_fs);
+    }
+    let GuestBackendExecParams {
+        args,
+        resolved,
+        image,
+        guest_arch: _,
+        sd_display,
+        dram_bytes,
+        runtime,
+    } = params;
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
             execute_single_cpu_on_host_with_control(
@@ -17448,18 +17464,18 @@ mod tests {
         rodata[0x10..0x14].copy_from_slice(b"THMB");
         // Pre-built CMIF `sm:Initialize` (cmd 0, send_pid=true) frame at rodata + 0x20:
         let sm_init_words: [u32; 12] = [
-            4,              // CommandType::Request (4)
-            10 | (1 << 31), // data_words=10, enable_handle_descriptor=true
-            1,              // HandleDescriptor: send_pid=true
-            0,              // pid lo (overwritten by kernel)
-            0,              // pid hi
-            0,              // padding word to 16-byte align raw section (word 8)
-            0,              // padding
-            0,              // padding
-            0x4943_4653,    // "SFCI"
-            0,              // version
-            0,              // cmd_id = 0 (sm:Initialize)
-            0,              // token
+            4,                  // CommandType::Request (4)
+            0x000A | (1 << 31), // data_words=10, enable_handle_descriptor=true
+            1,                  // HandleDescriptor: send_pid=true
+            0,                  // pid lo (overwritten by kernel)
+            0,                  // pid hi
+            0,                  // padding word to 16-byte align raw section (word 8)
+            0,                  // padding
+            0,                  // padding
+            0x4943_4653,        // "SFCI"
+            0,                  // version
+            0,                  // cmd_id = 0 (sm:Initialize)
+            0,                  // token
         ];
         for (i, &w) in sm_init_words.iter().enumerate() {
             let off = 0x20 + i * 4;

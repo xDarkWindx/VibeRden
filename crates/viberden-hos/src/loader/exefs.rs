@@ -765,7 +765,10 @@ mod tests {
         )
         .unwrap();
         assert!(!plan_32.npdm.header.is_64_bit);
-        assert_eq!(plan_32.npdm.header.address_space_kind, AddressSpaceKind::Bit32);
+        assert_eq!(
+            plan_32.npdm.header.address_space_kind,
+            AddressSpaceKind::Bit32
+        );
         let mut npdm_32_no_alias = npdm_32.clone();
         npdm_32_no_alias[0x0C] = 0x04; // is_64_bit = false, AddressSpaceKind::Bit32WithoutAlias (2 << 1)
         let plan_32_na = plan_exefs_load(

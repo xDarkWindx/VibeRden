@@ -552,6 +552,7 @@ fn probe_optional_ssbo_atomic_features(
     instance: &ash::Instance,
     pdev: vk::PhysicalDevice,
     robust_10: vk::Bool32,
+    multi_viewport_10: vk::Bool32,
     allow_features: LogicalDeviceFeatureFlags,
 ) -> Res<ProbedOptionalFeatures> {
     // SAFETY: `instance` and `pdev` are valid handles from physical device enumeration.
@@ -579,7 +580,9 @@ fn probe_optional_ssbo_atomic_features(
 
     let mirror_clamp_ok = vk12.sampler_mirror_clamp_to_edge == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
-    let viewport_index_layer_ok = vk12.shader_output_viewport_index == vk::TRUE
+    // VUID-VkPhysicalDeviceVulkan12Features-shaderOutputViewportIndex-03097 requires multiViewport.
+    let viewport_index_layer_ok = multi_viewport_10 == vk::TRUE
+        && vk12.shader_output_viewport_index == vk::TRUE
         && vk12.shader_output_layer == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER);
     let (en_robust2, f32_add_ok, i64_atom_ok) = select_optional_ssbo_atomic_features(
@@ -614,6 +617,7 @@ fn init_logical_device(
         &h.instance,
         pdev,
         supported_10.robust_buffer_access,
+        supported_10.multi_viewport,
         allow_features,
     )?;
     let mut final_exts = dev_exts.to_vec();
@@ -648,6 +652,7 @@ fn init_logical_device(
     }
     if opt.shader_viewport_index_layer {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER;
+        en10 = en10.multi_viewport(true);
     }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)

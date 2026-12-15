@@ -29,7 +29,8 @@ use viberden_gpu_core::{
     VrTraceCodec, VrTraceLimits, VrTraceMetadata, encode_trace,
 };
 use viberden_gpu_vk::{
-    VkKeplerComputeSink, VkKeplerComputeSinkConfig, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
+    VkMaxwell3dSink, VkMaxwell3dSinkConfig,
 };
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -1263,6 +1264,7 @@ fn format_gpu_exec_error_label(
     err: &GpuExecError,
     vk_3d_error: Option<&str>,
     vk_compute_error: Option<&str>,
+    vk_2d_error: Option<&str>,
 ) -> String {
     match err {
         GpuExecError::InvalidSurface(
@@ -1283,6 +1285,21 @@ fn format_gpu_exec_error_label(
             | "vk_compute_worker_disconnected"),
         ) => {
             if let Some(detail) = vk_compute_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::UnsupportedOp {
+            op:
+                tag @ ("fermi2d_vk_init"
+                | "fermi2d_vk_blit"
+                | "fermi2d_worker_spawn"
+                | "fermi2d_worker_send"
+                | "fermi2d_worker_recv"
+                | "fermi2d_worker_dead"),
+        } => {
+            if let Some(detail) = vk_2d_error {
                 format!("{tag}: {detail}")
             } else {
                 err.to_string()
@@ -1310,6 +1327,7 @@ struct CliMaxwellGpuBackend {
     executors: BTreeMap<i32, MaxwellChannelExecutor>,
     sink_3d: VkMaxwell3dSink,
     sink_compute: VkKeplerComputeSink,
+    sink_2d: VkFermi2dSink,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -1339,6 +1357,9 @@ impl CliMaxwellGpuBackend {
             policies,
             validation: vk_validation,
         });
+        let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+            validation: vk_validation,
+        });
         let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
             sink_3d.validation_enabled(),
         )));
@@ -1347,6 +1368,7 @@ impl CliMaxwellGpuBackend {
             executors: BTreeMap::new(),
             sink_3d,
             sink_compute,
+            sink_2d,
             diag,
             live_control,
             trace_recorder,
@@ -1417,12 +1439,13 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             },
             recorder: self.trace_recorder.as_ref(),
         };
-        match executor.submit_gpfifo_with_sinks(
+        match executor.submit_gpfifo_with_all_sinks(
             work_seq,
             entries,
             &mut bus,
             &mut self.sink_3d,
             &mut self.sink_compute,
+            &mut self.sink_2d,
         ) {
             Ok(stats) => {
                 if let Some(rec_arc) = &self.trace_recorder
@@ -1442,6 +1465,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                     &err,
                     self.sink_3d.last_vk_error(),
                     self.sink_compute.last_vk_error(),
+                    self.sink_2d.last_vk_error(),
                 );
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_err(label);
@@ -13267,13 +13291,14 @@ mod tests {
         assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
         assert_eq!(diag.exec_errors_overflow, 2);
 
-        // format_gpu_exec_error_label routes 3D errors to vk_3d_error and compute errors to
-        // vk_compute_error without cross-sink masking.
+        // format_gpu_exec_error_label routes 3D errors to vk_3d_error, compute errors to
+        // vk_compute_error, and 2D errors to vk_2d_error without cross-sink masking.
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
                 Some("Vulkan `vkCreateImage` failed: VkResult(-2)"),
                 Some("stale_compute_detail"),
+                Some("stale_2d_detail"),
             ),
             "maxwell3d_vk_backend_error: Vulkan `vkCreateImage` failed: VkResult(-2)"
         );
@@ -13281,6 +13306,7 @@ mod tests {
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed"),
                 Some("unsupported Maxwell opcode 0xFFFF"),
+                None,
                 None,
             ),
             "maxwell3d_vs_translate_failed: unsupported Maxwell opcode 0xFFFF"
@@ -13290,6 +13316,7 @@ mod tests {
                 &GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed"),
                 Some("invalid fragment header"),
                 None,
+                None,
             ),
             "maxwell3d_fs_translate_failed: invalid fragment header"
         );
@@ -13298,6 +13325,7 @@ mod tests {
                 &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
                 None,
                 Some("stale_compute_detail"),
+                Some("stale_2d_detail"),
             ),
             "invalid Maxwell surface configuration: maxwell3d_vk_backend_error"
         );
@@ -13312,6 +13340,7 @@ mod tests {
                     &GpuExecError::InvalidSurface(compute_tag),
                     Some("stale_3d_detail"),
                     Some("compute_detail"),
+                    Some("stale_2d_detail"),
                 ),
                 format!("{compute_tag}: compute_detail")
             );
@@ -13320,8 +13349,36 @@ mod tests {
                     &GpuExecError::InvalidSurface(compute_tag),
                     Some("stale_3d_detail"),
                     None,
+                    Some("stale_2d_detail"),
                 ),
                 format!("invalid Maxwell surface configuration: {compute_tag}")
+            );
+        }
+        for tag_2d in [
+            "fermi2d_vk_init",
+            "fermi2d_vk_blit",
+            "fermi2d_worker_spawn",
+            "fermi2d_worker_send",
+            "fermi2d_worker_recv",
+            "fermi2d_worker_dead",
+        ] {
+            assert_eq!(
+                super::format_gpu_exec_error_label(
+                    &GpuExecError::UnsupportedOp { op: tag_2d },
+                    Some("stale_3d_detail"),
+                    Some("stale_compute_detail"),
+                    Some("vk_2d_detail"),
+                ),
+                format!("{tag_2d}: vk_2d_detail")
+            );
+            assert_eq!(
+                super::format_gpu_exec_error_label(
+                    &GpuExecError::UnsupportedOp { op: tag_2d },
+                    Some("stale_3d_detail"),
+                    Some("stale_compute_detail"),
+                    None,
+                ),
+                GpuExecError::UnsupportedOp { op: tag_2d }.to_string()
             );
         }
         assert_eq!(
@@ -13329,6 +13386,7 @@ mod tests {
                 &GpuExecError::InvalidSurface("other_surface_err"),
                 Some("stale_detail"),
                 Some("stale_compute_detail"),
+                Some("stale_2d_detail"),
             ),
             "invalid Maxwell surface configuration: other_surface_err"
         );
@@ -20635,5 +20693,148 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn w26e_cli_nvdrv_fermi2d_blit_and_diag_telemetry() {
+        use std::sync::Arc;
+        use viberden_gpu_core::maxwell::fermi2d_reg;
+        use viberden_hos::ipc::IpcBridge as _;
+        use viberden_hos::services::nvdrv::NvResult;
+
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x2E; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+
+        run_with_single_host(TEST_DRAM_BYTES, |host| {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )?;
+            let policies = PolicySet::resolve(&[], None).effective;
+            let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+                &booted.nvdrv_state,
+                vec![Arc::clone(host)],
+                &policies,
+                false,
+                None,
+                None,
+                None,
+            )?;
+
+            let base_va = booted.plan.stack_base_va.get();
+            let gpu_mem_guest_va = base_va + 0x1000;
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+            let tls_va = booted.plan.tls_va;
+            let mut client = NvDrvTestClient {
+                booted: &mut booted,
+                hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                host_ops: SingleHostOps {
+                    publisher: &mut publisher,
+                },
+                tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1),
+                nv_gh,
+                a_addr: base_va,
+                inline_addr: base_va + 0x400,
+                b_addr: base_va + 0x800,
+            };
+            let (gpu_fd, gpu_base) =
+                client.setup_gpu_channel_and_map(tmem_gh, gpu_mem_guest_va, 0x3000);
+
+            // Page 0: 2x2 RGBA8 source pattern; Page 1: zeroed 2x2 destination.
+            let src_pixels: [u8; 16] = [
+                0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB,
+                0xCC, 0xFF,
+            ];
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(gpu_mem_guest_va),
+                    WriterId::HleService(0),
+                    &src_pixels,
+                )
+                .unwrap();
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(gpu_mem_guest_va + 0x1000),
+                    WriterId::HleService(0),
+                    &[0_u8; 16],
+                )
+                .unwrap();
+
+            // Page 2: Fermi2D (0x902D) pitch-to-pitch 2x2 SrcCopy blit on subchannel 3.
+            let src_gpu = gpu_base;
+            let dst_gpu = gpu_base + 0x1000;
+            let hdr_inc = |subch: u32, method: u16, count: u32| -> u32 {
+                (1_u32 << 29) | (count << 16) | (subch << 13) | u32::from(method)
+            };
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(3, 0x0000, 1), 0x902D]);
+            pb.push(hdr_inc(3, fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                8,
+                2,
+                2,
+                u32::try_from(dst_gpu >> 32).unwrap(),
+                dst_gpu as u32,
+            ]);
+            pb.push(hdr_inc(3, fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xD5,
+                1,
+                0,
+                1,
+                0,
+                8,
+                2,
+                2,
+                u32::try_from(src_gpu >> 32).unwrap(),
+                src_gpu as u32,
+            ]);
+            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::OPERATION, 1), 3]);
+            pb.push(hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[0, 0, 2, 2, 0, 1, 0, 1, 0, 0, 0, 0]);
+
+            assert_eq!(
+                client.submit_words(gpu_fd, gpu_mem_guest_va + 0x2000, gpu_base + 0x2000, &pb,),
+                NvResult::Success.as_u32()
+            );
+
+            let mut dst_readback = [0_u8; 16];
+            client
+                .hle
+                .read_bytes(
+                    GuestVAddr::new(gpu_mem_guest_va + 0x1000),
+                    &mut dst_readback,
+                )
+                .unwrap();
+            assert_eq!(dst_readback, src_pixels);
+            let snap = super::snapshot_gpu_exec_diag(&gpu_diag);
+            assert_eq!(snap.blits_2d, 1);
+            Ok(())
+        })
+        .unwrap();
     }
 }

@@ -244,7 +244,7 @@ pub fn parse_pchtxt(text: &str) -> Result<ParsedPatch, PatchError> {
             None => raw_line,
         };
         let line = without_comment.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(directive) = line.strip_prefix('@') {
@@ -255,6 +255,12 @@ pub fn parse_pchtxt(text: &str) -> Result<ParsedPatch, PatchError> {
                     return Err(PatchError::InvalidSyntax {
                         line: line_no,
                         reason: "invalid @nsobid hex",
+                    });
+                }
+                if nso_build_id.is_some() {
+                    return Err(PatchError::InvalidSyntax {
+                        line: line_no,
+                        reason: "duplicate @nsobid directive",
                     });
                 }
                 nso_build_id = Some(trimmed.to_ascii_uppercase());
@@ -573,5 +579,24 @@ mod tests {
         ] {
             assert_ne!(format!("{err}"), "");
         }
+
+        // #312 [B3]: duplicate @nsobid directive in the same PCHTXT fails closed.
+        assert_eq!(
+            parse_pchtxt("@nsobid-DEADBEEF\n@nsobid-CAFEBABE\n@enabled\n00000000 AA\n"),
+            Err(PatchError::InvalidSyntax {
+                line: 2,
+                reason: "duplicate @nsobid directive",
+            })
+        );
+
+        // #312 [D2]: `#` and `//` comment lines inside `@enabled` blocks are ignored cleanly.
+        let with_comments = parse_pchtxt(
+            "@nsobid-DEADBEEF\n@enabled\n# hash comment inside enabled block\n// slash comment\n00000004 AABB // trailing comment\n",
+        )
+        .expect("comments inside @enabled");
+        assert_eq!(with_comments.nso_build_id.as_deref(), Some("DEADBEEF"));
+        assert_eq!(with_comments.chunks.len(), 1);
+        assert_eq!(with_comments.chunks[0].offset, 4);
+        assert_eq!(with_comments.chunks[0].data, vec![0xAA, 0xBB]);
     }
 }

@@ -1099,10 +1099,10 @@ pub(crate) fn build_cli_run_args(
                 args.push(OsString::from("--update"));
                 args.push(upd.as_os_str().to_os_string());
             }
-            if let Some(ref dlc) = extras.dlc_path {
-                args.push(OsString::from("--dlc"));
-                args.push(dlc.as_os_str().to_os_string());
-            }
+            // `--dlc` is currently rejected fail-closed by `viberden-cli` until `aoc:u` +
+            // `OpenDataStorageByDataId` is wired; keep companion DLC hidden in library without
+            // passing `--dlc` so base titles with companion DLCs still boot cleanly.
+            let _ = &extras.dlc_path;
         }
     }
 
@@ -1174,13 +1174,15 @@ fn append_runtime_cli_args(
         args.push(OsString::from("--gpu"));
         args.push(OsString::from(gpu));
     }
-    args.push(OsString::from("--resolution-scale"));
-    args.push(OsString::from(runtime.display.resolution_scale.as_str()));
-    args.push(OsString::from("--present-filter"));
-    args.push(OsString::from(runtime.display.present_filter.as_str()));
-    args.push(OsString::from("--present-aa"));
-    args.push(OsString::from(runtime.display.present_aa.as_str()));
+    if runtime.display.resolution_scale == ResolutionScale::Native {
+        args.push(OsString::from("--resolution-scale"));
+        args.push(OsString::from(runtime.display.resolution_scale.as_str()));
+    }
     if has_frame_tcp {
+        args.push(OsString::from("--present-filter"));
+        args.push(OsString::from(runtime.display.present_filter.as_str()));
+        args.push(OsString::from("--present-aa"));
+        args.push(OsString::from(runtime.display.present_aa.as_str()));
         args.push(OsString::from("--fsr-sharpness"));
         args.push(OsString::from(
             runtime.display.fsr_sharpness_percent.to_string(),
@@ -1715,9 +1717,11 @@ mod tests {
         };
         assert!(has_pair(&xci_args, "--keys", "D:/Keys/prod.keys"));
         assert!(has_pair(&xci_args, "--update", upd.to_str().unwrap()));
-        assert!(has_pair(&xci_args, "--dlc", dlc.to_str().unwrap()));
+        // `--dlc` is intentionally omitted until `aoc:u` is wired in `viberden-cli`.
+        assert!(!xci_args.contains(&OsString::from("--dlc")));
         assert!(has_pair(&xci_args, "--gpu", "Radeon"));
-        assert!(has_pair(&xci_args, "--resolution-scale", "2x"));
+        // Non-native `ResolutionScale::Double` is intentionally omitted until scaled RT transfers land.
+        assert!(!xci_args.contains(&OsString::from("--resolution-scale")));
         assert!(has_pair(&xci_args, "--present-filter", "fsr1"));
         assert!(has_pair(&xci_args, "--present-aa", "smaa"));
         assert!(has_pair(&xci_args, "--fsr-sharpness", "72"));
@@ -1739,15 +1743,20 @@ mod tests {
         assert!(!xci_args.contains(&OsString::from("--timezone")));
         assert!(!xci_args.contains(&OsString::from("--nand-dir")));
 
-        // Without --frame-tcp, --fsr-sharpness and --aspect-ratio MUST be omitted;
+        // Without --frame-tcp, ALL 4 present-pipeline flags MUST be omitted;
         // NRO target MUST also omit --mod-dir, --keys, --update, --dlc, and empty GPU omits --gpu.
         let mut rt_nro = rt.clone();
         rt_nro.gpu_filter.clear();
+        rt_nro.display.resolution_scale = ResolutionScale::Native;
         let nro_args =
             build_cli_run_args(&nro, &gui_with_keys, &rt_nro, &CliLaunchExtras::default());
         assert!(!nro_args.contains(&OsString::from("--mod-dir")));
         assert!(!nro_args.contains(&OsString::from("--keys")));
+        assert!(!nro_args.contains(&OsString::from("--dlc")));
         assert!(!nro_args.contains(&OsString::from("--gpu")));
+        assert!(has_pair(&nro_args, "--resolution-scale", "1x"));
+        assert!(!nro_args.contains(&OsString::from("--present-filter")));
+        assert!(!nro_args.contains(&OsString::from("--present-aa")));
         assert!(!nro_args.contains(&OsString::from("--fsr-sharpness")));
         assert!(!nro_args.contains(&OsString::from("--aspect-ratio")));
         assert!(!nro_args.contains(&OsString::from("--speed-limit")));

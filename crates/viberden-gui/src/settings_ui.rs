@@ -180,22 +180,29 @@ fn render_graphics_section(
             ui.end_row();
 
             ui.label("Escala de Resolução:");
-            egui::ComboBox::from_id_salt("cfg_resolution_scale")
-                .selected_text(runtime.display.resolution_scale.spec().display_name)
-                .show_ui(ui, |ui| {
-                    for spec in ResolutionScale::SPECS {
-                        if ui
-                            .selectable_value(
-                                &mut runtime.display.resolution_scale,
-                                spec.scale,
-                                spec.display_name,
-                            )
-                            .changed()
-                        {
-                            actions.save_settings = true;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("cfg_resolution_scale")
+                    .selected_text(runtime.display.resolution_scale.spec().display_name)
+                    .show_ui(ui, |ui| {
+                        for spec in ResolutionScale::SPECS {
+                            if ui
+                                .selectable_value(
+                                    &mut runtime.display.resolution_scale,
+                                    spec.scale,
+                                    spec.display_name,
+                                )
+                                .changed()
+                            {
+                                actions.save_settings = true;
+                            }
                         }
-                    }
-                });
+                    });
+                ui.label(
+                    RichText::new("(em breve / CLI headless)")
+                        .small()
+                        .color(Color32::from_rgb(150, 155, 168)),
+                );
+            });
             ui.end_row();
 
             ui.label("Modo VSync:");

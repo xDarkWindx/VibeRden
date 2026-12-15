@@ -39,6 +39,7 @@ impl GameKind {
     }
 
     /// Returns true if `viberden-cli run` can execute this format directly (`.nro`, `ExeFS`, `.nsp`, `.xci`).
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn is_runnable_phase1(self) -> bool {
         matches!(self, Self::Nro | Self::ExeFs | Self::Nsp | Self::Xci)

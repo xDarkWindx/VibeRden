@@ -163,14 +163,6 @@ impl VibeRdenApp {
         let Some(game) = self.games.get(idx).cloned() else {
             return;
         };
-        if !game.kind.is_runnable_phase1() {
-            let msg = String::from(
-                "Arquivos .xci ainda requerem extração para ExeFS ou conversão para .nsp.",
-            );
-            self.runner.push_error_line(&msg);
-            self.status_banner = Some(msg);
-            return;
-        }
         if matches!(game.kind, GameKind::Nsp | GameKind::Xci)
             && !self.validate_prod_keys_for_package()
         {

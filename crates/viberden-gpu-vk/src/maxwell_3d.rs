@@ -12970,4 +12970,121 @@ mod tests {
         assert_eq!([px_vs[0], px_vs[1], px_vs[2], px_vs[3]], [0, 255, 0, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
+
+    #[test]
+    fn rtx_w22c_d6_vs_texs_unnormalized_tex_mask() {
+        // Wave 22C [D6]: Live RX 9070 XT draw with TEXS in Vertex Shader directly exercising
+        // `vs_cfg.unnormalized_tex_mask` (1 = divide by textureSize, 0 = normalized coords).
+        let mut session = w22c_open_2x2_rgba_session();
+        let id_swiz = [
+            vk::ComponentSwizzle::R,
+            vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::A,
+        ];
+        // 2x2 RGBA8 texture: (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=white.
+        let tex_2x2: [u8; 16] = [
+            255, 0, 0, 255, // (0,0)
+            0, 255, 0, 255, // (1,0)
+            0, 0, 255, 255, // (0,1)
+            255, 255, 255, 255, // (1,1)
+        ];
+        let reg_2x2 = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 2,
+            height: 2,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let sampler = Maxwell3dSamplerConfig {
+            address_u: Maxwell3dAddressMode::ClampToEdge,
+            address_v: Maxwell3dAddressMode::ClampToEdge,
+            address_w: Maxwell3dAddressMode::ClampToEdge,
+            ..Maxwell3dSamplerConfig::default()
+        };
+        let upload = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            2,
+            2,
+            1,
+            id_swiz,
+            sampler,
+            reg_2x2,
+            &tex_2x2,
+        );
+        session
+            .upload_texture(ShaderStage::Vertex, 0, &upload)
+            .unwrap();
+
+        // VS: read position, sample VS texture slot 0 at (0.75, 1.5), pass sampled RGBA in Generic0.
+        // - Unnormalized (mask = 1): (0.75, 1.5) / (2.0, 2.0) = (0.375, 0.75) -> texel (0,1) = blue.
+        // - Normalized (mask = 0): ClampToEdge((0.75, 1.5)) = (0.75, 1.0) -> texel (1,1) = white.
+        let texs_2d_lz = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (2u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (5u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let vs_texs = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(4, 0.75_f32.to_bits()),
+                enc_mov32i(5, 1.5_f32.to_bits()),
+                texs_2d_lz,
+                enc_ast(0, 0x80, 3),
+                enc_exit(),
+            ],
+        );
+        let fs_pass_color = build_stream(
+            MaxwellHeader::synthetic_fragment(
+                &[(0, [viberden_shader::PixelImap::Perspective; 4])],
+                0xF,
+                false,
+            ),
+            &[
+                enc_ipa(0, 0x20),
+                enc_ipa(1, 0x21),
+                enc_ipa(2, 0x22),
+                enc_ipa(3, 0x23),
+                enc_exit(),
+            ],
+        );
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let draw_with_vs_mask = |session: &mut Maxwell3dVkSession, mask: u128| -> [u8; 4] {
+            let desc = Maxwell3dDrawDesc {
+                vs_bytecode: &vs_texs,
+                fs_bytecode: &fs_pass_color,
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: &layout,
+                vertex_buffers: &[(0, &verts)],
+                cbufs: &[],
+                viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+                scissor: Maxwell3dScissor::full_target(2, 2),
+                depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
+                blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState {
+                    vs_unnormalized_tex_mask: mask,
+                    ..RasterizerState::default()
+                },
+            };
+            session.clear_target(Some([0.0; 4]), None).unwrap();
+            session.draw_arrays(&desc, 3, 0).unwrap();
+            let px = session.readback_rgba().unwrap();
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        assert_eq!(draw_with_vs_mask(&mut session, 1), [0, 0, 255, 255]);
+        assert_eq!(draw_with_vs_mask(&mut session, 0), [255, 255, 255, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
 }

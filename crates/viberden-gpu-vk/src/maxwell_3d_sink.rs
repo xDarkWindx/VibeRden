@@ -772,11 +772,19 @@ fn map_tsc_mipmap_mode(filter: TextureMipmapFilter) -> Maxwell3dMipmapMode {
     }
 }
 
-fn map_tsc_wrap(mode: WrapMode) -> Result<Maxwell3dAddressMode, GpuExecError> {
+fn map_tsc_wrap(mode: WrapMode, is_linear: bool) -> Result<Maxwell3dAddressMode, GpuExecError> {
     match mode {
         WrapMode::Wrap => Ok(Maxwell3dAddressMode::Repeat),
         WrapMode::Mirror => Ok(Maxwell3dAddressMode::MirroredRepeat),
-        WrapMode::ClampToEdge | WrapMode::Clamp => Ok(Maxwell3dAddressMode::ClampToEdge),
+        WrapMode::ClampToEdge => Ok(Maxwell3dAddressMode::ClampToEdge),
+        // Per Vibeden `maxwell_to_vk.cpp:65-71` (GL_CLAMP): Linear -> ClampToBorder, Nearest -> ClampToEdge.
+        WrapMode::Clamp => {
+            if is_linear {
+                Ok(Maxwell3dAddressMode::ClampToBorder)
+            } else {
+                Ok(Maxwell3dAddressMode::ClampToEdge)
+            }
+        }
         WrapMode::Border => Ok(Maxwell3dAddressMode::ClampToBorder),
         WrapMode::MirrorOnceClampToEdge | WrapMode::MirrorOnceClampOgl => {
             Ok(Maxwell3dAddressMode::MirrorClampToEdge)
@@ -846,9 +854,11 @@ fn build_sampler_from_tsc(tsc: &TscDescriptor) -> Result<Maxwell3dSamplerConfig,
             op: "maxwell3d_tsc_sampler_reduction_unsupported",
         });
     }
-    let address_u = map_tsc_wrap(tsc.wrap[0])?;
-    let address_v = map_tsc_wrap(tsc.wrap[1])?;
-    let address_w = map_tsc_wrap(tsc.wrap[2])?;
+    // Per Vibeden `vk_texture_cache.cpp:4211-4219` (#280 [D4]), `WrapMode::Clamp` uses mag_filter.
+    let is_linear = tsc.mag_filter == TextureFilter::Linear;
+    let address_u = map_tsc_wrap(tsc.wrap[0], is_linear)?;
+    let address_v = map_tsc_wrap(tsc.wrap[1], is_linear)?;
+    let address_w = map_tsc_wrap(tsc.wrap[2], is_linear)?;
     let uses_border = matches!(address_u, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_v, Maxwell3dAddressMode::ClampToBorder)
         || matches!(address_w, Maxwell3dAddressMode::ClampToBorder);
@@ -2196,9 +2206,7 @@ impl WorkerState {
                 .depth_fallback_logs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if logs.len() != session_logs.len() {
-                *logs = session_logs.to_vec();
-            }
+            merge_depth_fallback_logs(&mut logs, session_logs);
         }
         Ok(session)
     }
@@ -2355,9 +2363,7 @@ impl WorkerState {
                 .depth_fallback_logs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if logs.len() != session_logs.len() {
-                *logs = session_logs;
-            }
+            merge_depth_fallback_logs(&mut logs, &session_logs);
         }
         Ok((color_raw, depth, stencil, ssbo_readbacks))
     }
@@ -3296,6 +3302,14 @@ fn diff_changed_byte_spans(
         Ok(())
     })?;
     Ok(spans)
+}
+
+fn merge_depth_fallback_logs(dst: &mut Vec<String>, src: &[String]) {
+    for log in src {
+        if !dst.iter().any(|existing| existing == log) {
+            dst.push(log.clone());
+        }
+    }
 }
 
 fn record_ssbo_alias_reject<T>(
@@ -17022,5 +17036,67 @@ mod tests {
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn w22c_d2_d5_clamp_linear_border_mirror_once_and_monotonic_depth_logs() {
+        use viberden_hw_spec::maxwell::TscDescriptor;
+
+        // [D2] WrapMode::Clamp (4) under Nearest (mag=1, min=1) -> ClampToEdge, does NOT validate border color.
+        let mut w_nearest = [0u32; 8];
+        w_nearest[0] = 4; // address_u = Clamp(4), v/w = Wrap(0)
+        w_nearest[1] = 1 | (1 << 4) | (1 << 6); // mag=Nearest(1), min=Nearest(1), mip=None(1)
+        w_nearest[4] = 0.25_f32.to_bits(); // custom border ignored when uses_border=false
+        let tsc_nearest = TscDescriptor::decode(w_nearest).unwrap();
+        let cfg_nearest = super::build_sampler_from_tsc(&tsc_nearest).unwrap();
+        assert_eq!(cfg_nearest.address_u, Maxwell3dAddressMode::ClampToEdge);
+
+        // [D2] WrapMode::Clamp (4) under mag_filter=Linear -> ClampToBorder + validates border color!
+        let mut w_linear = w_nearest;
+        w_linear[1] = 2 | (1 << 4) | (1 << 6); // mag=Linear(2), min=Nearest(1), mip=None(1)
+        let tsc_linear_custom = TscDescriptor::decode(w_linear).unwrap();
+        assert_eq!(
+            super::build_sampler_from_tsc(&tsc_linear_custom),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tsc_custom_border_color"
+            })
+        );
+        w_linear[4] = 0.0_f32.to_bits(); // standard transparent black passes
+        let tsc_linear_ok = TscDescriptor::decode(w_linear).unwrap();
+        let cfg_linear = super::build_sampler_from_tsc(&tsc_linear_ok).unwrap();
+        assert_eq!(cfg_linear.address_u, Maxwell3dAddressMode::ClampToBorder);
+
+        // When mag_filter=Nearest and only min_filter=Linear, WrapMode::Clamp stays ClampToEdge:
+        let mut w_min_linear = w_linear;
+        w_min_linear[1] = 1 | (2 << 4) | (1 << 6); // mag=Nearest(1), min=Linear(2), mip=None(1)
+        let tsc_min_linear = TscDescriptor::decode(w_min_linear).unwrap();
+        assert_eq!(
+            super::build_sampler_from_tsc(&tsc_min_linear)
+                .unwrap()
+                .address_u,
+            Maxwell3dAddressMode::ClampToEdge
+        );
+
+        // MirrorOnceBorder (6) stays fail-closed per Wave 22C Delta-1 (c3df890).
+        let mut w_mob = [0u32; 8];
+        w_mob[0] = 6 << 3; // address_v = MirrorOnceBorder(6)
+        w_mob[1] = 1 | (1 << 4) | (1 << 6); // Nearest, mip=None(1)
+        let tsc_mob = TscDescriptor::decode(w_mob).unwrap();
+        assert_eq!(
+            super::build_sampler_from_tsc(&tsc_mob),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tsc_mirror_once_border_unsupported"
+            })
+        );
+
+        // [D5] merge_depth_fallback_logs is monotonic and deduplicated across session recreations.
+        let mut merged = vec![String::from("log_a"), String::from("log_b")];
+        super::merge_depth_fallback_logs(&mut merged, &[String::from("log_b")]);
+        assert_eq!(merged, vec!["log_a", "log_b"]);
+        super::merge_depth_fallback_logs(
+            &mut merged,
+            &[String::from("log_a"), String::from("log_c")],
+        );
+        assert_eq!(merged, vec!["log_a", "log_b", "log_c"]);
     }
 }

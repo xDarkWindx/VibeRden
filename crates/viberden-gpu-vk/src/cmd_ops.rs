@@ -95,9 +95,10 @@ pub(crate) const fn map_present_filter(filter: PresentFilterMode) -> Res<vk::Fil
     match filter {
         PresentFilterMode::Bilinear => Ok(vk::Filter::LINEAR),
         PresentFilterMode::Nearest => Ok(vk::Filter::NEAREST),
-        PresentFilterMode::Lanczos | PresentFilterMode::Fsr1 => {
-            Err(E::UnsupportedPacket("unsupported_present_filter"))
-        }
+        PresentFilterMode::Bicubic
+        | PresentFilterMode::Lanczos
+        | PresentFilterMode::ScaleForce
+        | PresentFilterMode::Fsr1 => Err(E::UnsupportedPacket("unsupported_present_filter")),
     }
 }
 
@@ -905,7 +906,12 @@ mod tests {
             map_present_filter(PresentFilterMode::Nearest),
             Ok(vk::Filter::NEAREST)
         );
-        for unsupported in [PresentFilterMode::Lanczos, PresentFilterMode::Fsr1] {
+        for unsupported in [
+            PresentFilterMode::Bicubic,
+            PresentFilterMode::Lanczos,
+            PresentFilterMode::ScaleForce,
+            PresentFilterMode::Fsr1,
+        ] {
             assert_eq!(
                 map_present_filter(unsupported),
                 Err(VkBackendError::UnsupportedPacket(

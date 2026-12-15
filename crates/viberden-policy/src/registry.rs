@@ -275,15 +275,66 @@ pub enum PresentFilterMode {
     Bilinear,
     /// Nearest-neighbor point sampling (`VK_FILTER_NEAREST`).
     Nearest,
-    /// Lanczos resampling filter (reserved for future phases).
+    /// Bicubic resampling filter.
+    Bicubic,
+    /// Lanczos resampling filter.
     Lanczos,
-    /// AMD FSR 1.0 spatial edge-adaptive upscaler (reserved for future phases).
+    /// Edge-preserving `ScaleForce` resampling filter.
+    ScaleForce,
+    /// AMD FSR 1.0 spatial edge-adaptive upscaler (EASU + RCAS).
     Fsr1,
+}
+
+/// Static declarative metadata describing a [`PresentFilterMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentFilterSpec {
+    /// Mode described by this table entry.
+    pub mode: PresentFilterMode,
+    /// Human-readable filter label for diagnostics and frontends.
+    pub display_name: &'static str,
+    /// Number of GPU passes required to apply this filter (`>= 1`).
+    pub pass_count: u8,
+    /// Whether this filter accepts a configurable sharpness parameter.
+    pub supports_sharpness: bool,
+    /// Whether this filter requires a compute pass.
+    pub requires_compute: bool,
+    /// Whether this filter requires linear texture filtering on the source surface.
+    pub requires_linear_filtering: bool,
 }
 
 impl PresentFilterMode {
     /// Every declared `present_filter` mode in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Bilinear, Self::Nearest, Self::Lanczos, Self::Fsr1];
+    pub const ALL: &'static [Self] = &[
+        Self::Bilinear,
+        Self::Nearest,
+        Self::Bicubic,
+        Self::Lanczos,
+        Self::ScaleForce,
+        Self::Fsr1,
+    ];
+
+    /// Static declarative specification table aligned 1:1 with [`Self::ALL`].
+    pub const SPECS: &'static [PresentFilterSpec] = &[
+        PRESENT_FILTER_SPEC_BILINEAR,
+        PRESENT_FILTER_SPEC_NEAREST,
+        PRESENT_FILTER_SPEC_BICUBIC,
+        PRESENT_FILTER_SPEC_LANCZOS,
+        PRESENT_FILTER_SPEC_SCALEFORCE,
+        PRESENT_FILTER_SPEC_FSR1,
+    ];
+
+    /// Returns the static declarative [`PresentFilterSpec`] for this mode.
+    #[must_use]
+    pub const fn spec(self) -> &'static PresentFilterSpec {
+        match self {
+            Self::Bilinear => &PRESENT_FILTER_SPEC_BILINEAR,
+            Self::Nearest => &PRESENT_FILTER_SPEC_NEAREST,
+            Self::Bicubic => &PRESENT_FILTER_SPEC_BICUBIC,
+            Self::Lanczos => &PRESENT_FILTER_SPEC_LANCZOS,
+            Self::ScaleForce => &PRESENT_FILTER_SPEC_SCALEFORCE,
+            Self::Fsr1 => &PRESENT_FILTER_SPEC_FSR1,
+        }
+    }
 
     /// Canonical lowercase mode token matching `PolicyId::PresentFilter`.
     #[must_use]
@@ -291,7 +342,9 @@ impl PresentFilterMode {
         match self {
             Self::Bilinear => "bilinear",
             Self::Nearest => "nearest",
+            Self::Bicubic => "bicubic",
             Self::Lanczos => "lanczos",
+            Self::ScaleForce => "scaleforce",
             Self::Fsr1 => "fsr1",
         }
     }
@@ -309,6 +362,55 @@ impl fmt::Display for PresentFilterMode {
     }
 }
 
+const PRESENT_FILTER_SPEC_BILINEAR: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::Bilinear,
+    display_name: "Bilinear",
+    pass_count: 1,
+    supports_sharpness: false,
+    requires_compute: false,
+    requires_linear_filtering: true,
+};
+const PRESENT_FILTER_SPEC_NEAREST: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::Nearest,
+    display_name: "Nearest",
+    pass_count: 1,
+    supports_sharpness: false,
+    requires_compute: false,
+    requires_linear_filtering: false,
+};
+const PRESENT_FILTER_SPEC_BICUBIC: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::Bicubic,
+    display_name: "Bicubic",
+    pass_count: 1,
+    supports_sharpness: false,
+    requires_compute: false,
+    requires_linear_filtering: true,
+};
+const PRESENT_FILTER_SPEC_LANCZOS: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::Lanczos,
+    display_name: "Lanczos",
+    pass_count: 1,
+    supports_sharpness: false,
+    requires_compute: false,
+    requires_linear_filtering: true,
+};
+const PRESENT_FILTER_SPEC_SCALEFORCE: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::ScaleForce,
+    display_name: "ScaleForce",
+    pass_count: 1,
+    supports_sharpness: false,
+    requires_compute: false,
+    requires_linear_filtering: true,
+};
+const PRESENT_FILTER_SPEC_FSR1: PresentFilterSpec = PresentFilterSpec {
+    mode: PresentFilterMode::Fsr1,
+    display_name: "AMD FidelityFX Super Resolution",
+    pass_count: 2,
+    supports_sharpness: true,
+    requires_compute: true,
+    requires_linear_filtering: true,
+};
+
 const PRESENT_FILTER_EXACT: PolicyModeSpec =
     PolicyModeSpec::exact(PresentFilterMode::Bilinear.as_str());
 const PRESENT_FILTER_SPEC: PolicySpec = PolicySpec {
@@ -316,7 +418,9 @@ const PRESENT_FILTER_SPEC: PolicySpec = PolicySpec {
     modes: &[
         PRESENT_FILTER_EXACT,
         PolicyModeSpec::alternative(PresentFilterMode::Nearest.as_str(), false),
+        PolicyModeSpec::alternative(PresentFilterMode::Bicubic.as_str(), false),
         PolicyModeSpec::alternative(PresentFilterMode::Lanczos.as_str(), false),
+        PolicyModeSpec::alternative(PresentFilterMode::ScaleForce.as_str(), false),
         PolicyModeSpec::alternative(PresentFilterMode::Fsr1.as_str(), false),
     ],
     default_mode: PresentFilterMode::Bilinear.as_str(),
@@ -2160,11 +2264,17 @@ mod tests {
         assert_eq!(PresentFilterMode::default(), PresentFilterMode::Bilinear);
         assert_eq!(PresentFilterMode::from_mode_name("unknown"), None);
 
+        assert_eq!(PresentFilterMode::SPECS.len(), PresentFilterMode::ALL.len());
         let mut policies = PolicySet::default();
         assert_eq!(policies.present_filter_mode(), PresentFilterMode::Bilinear);
-        for &mode in PresentFilterMode::ALL {
+        for (idx, &mode) in PresentFilterMode::ALL.iter().enumerate() {
             assert_eq!(mode.to_string(), mode.as_str());
             assert_eq!(PresentFilterMode::from_mode_name(mode.as_str()), Some(mode));
+            let spec = mode.spec();
+            assert_eq!(spec, &PresentFilterMode::SPECS[idx]);
+            assert_eq!(spec.mode, mode);
+            assert!(spec.pass_count >= 1);
+            assert_ne!(spec.display_name, "");
             let problems = policies
                 .set_quiescent(
                     PolicyId::PresentFilter,
@@ -2175,6 +2285,53 @@ mod tests {
             assert_eq!(problems, Vec::new());
             assert_eq!(policies.present_filter_mode(), mode);
         }
+
+        let bilinear = PresentFilterMode::Bilinear.spec();
+        assert_eq!(
+            (
+                bilinear.pass_count,
+                bilinear.supports_sharpness,
+                bilinear.requires_compute,
+                bilinear.requires_linear_filtering,
+            ),
+            (1, false, false, true)
+        );
+        let nearest = PresentFilterMode::Nearest.spec();
+        assert_eq!(
+            (
+                nearest.pass_count,
+                nearest.supports_sharpness,
+                nearest.requires_compute,
+                nearest.requires_linear_filtering,
+            ),
+            (1, false, false, false)
+        );
+        for mode in [
+            PresentFilterMode::Bicubic,
+            PresentFilterMode::Lanczos,
+            PresentFilterMode::ScaleForce,
+        ] {
+            let spec = mode.spec();
+            assert_eq!(
+                (
+                    spec.pass_count,
+                    spec.supports_sharpness,
+                    spec.requires_compute,
+                    spec.requires_linear_filtering,
+                ),
+                (1, false, false, true)
+            );
+        }
+        let fsr1 = PresentFilterMode::Fsr1.spec();
+        assert_eq!(
+            (
+                fsr1.pass_count,
+                fsr1.supports_sharpness,
+                fsr1.requires_compute,
+                fsr1.requires_linear_filtering,
+            ),
+            (2, true, true, true)
+        );
     }
 
     #[test]

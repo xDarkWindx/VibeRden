@@ -39,14 +39,15 @@ pub use engine_3d::{
     DrawArraysIndirectCommand, DrawElementsIndirectCommand, MAX_CONST_BUFFER_SLOTS,
     Maxwell3dAlphaTestState, Maxwell3dBlendState, Maxwell3dClearTargets,
     Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawState,
-    Maxwell3dEngine, Maxwell3dLogicOpState, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dPipelineStage,
-    Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
-    Maxwell3dScissor, Maxwell3dShaderSlot, Maxwell3dStencilFaceState, Maxwell3dStencilState,
-    Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dTessDomain,
-    Maxwell3dTessOutputPrimitives, Maxwell3dTessSpacing, Maxwell3dTessellationState,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl,
-    Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
-    NUM_RENDER_TARGETS, maxwell3d_reg, validate_indirect_draw_range,
+    Maxwell3dEngine, Maxwell3dLogicOpState, Maxwell3dMsaaMode, Maxwell3dMsaaState, Maxwell3dOp,
+    Maxwell3dOpKind, Maxwell3dPipelineStage, Maxwell3dPolygonOffsetState,
+    Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dShaderSlot,
+    Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+    Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives, Maxwell3dTessSpacing,
+    Maxwell3dTessellationState, Maxwell3dUserClipState, Maxwell3dVertexAttrib,
+    Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl, Maxwell3dWindowOrigin,
+    Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
+    maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
     ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
@@ -57,9 +58,10 @@ pub use engine_compute::{
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
-    DEFAULT_MAX_SURFACE_BYTES, GpuExecError, GpuExecLimits, GpuMemoryBus, MaxwellChannelExecutor,
-    SignedBlitRect, SignedPitchedCopy, SubmitStats, block_linear_byte_offset, execute_blit2d_rect,
-    execute_pitched_copy_signed, swizzle_subrect, unswizzle_subrect,
+    DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
+    GpuMemoryBus, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, SubmitStats,
+    block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed, swizzle_subrect,
+    unswizzle_subrect,
 };
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,

@@ -146,12 +146,18 @@ pub mod maxwell3d_reg {
     pub const GLOBAL_BASE_VERTEX_INDEX: u16 = 0x050D;
     /// `GLOBAL_BASE_INSTANCE_INDEX` (`0x1438 / 4`).
     pub const GLOBAL_BASE_INSTANCE_INDEX: u16 = 0x050E;
+    /// `USER_CLIP_ENABLE` (`0x1510 / 4`: bits `[7:0]` = clip/cull plane `0..8` enable).
+    pub const USER_CLIP_ENABLE: u16 = 0x0544;
     /// `POINT_SIZE` (`0x1518 / 4`, IEEE-754 `f32`, power-on default `1.0`).
     pub const POINT_SIZE: u16 = 0x0546;
     /// `POINT_SPRITE_ENABLE` (`0x1520 / 4`).
     pub const POINT_SPRITE_ENABLE: u16 = 0x0548;
+    /// `ANTI_ALIAS_ENABLE` (`0x1534 / 4`).
+    pub const ANTI_ALIAS_ENABLE: u16 = 0x054D;
     /// `ZETA_ENABLE` (`0x1538 / 4`).
     pub const ZETA_ENABLE: u16 = 0x054E;
+    /// `ANTI_ALIAS_ALPHA_CONTROL` (`0x153C / 4`: bit 0 = `alpha_to_coverage`, bit 4 = `alpha_to_one`).
+    pub const ANTI_ALIAS_ALPHA_CONTROL: u16 = 0x054F;
     /// `TEX_SAMPLER` (TSC pool) base (`0x155C / 4`: `addr_hi`, `addr_lo`, `limit`).
     pub const TEX_SAMPLER_BASE: u16 = 0x0557;
     /// `SLOPE_SCALE_DEPTH_BIAS` (`0x156C / 4`, IEEE-754 `f32`).
@@ -172,6 +178,8 @@ pub mod maxwell3d_reg {
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
     /// `DEPTH_BIAS` (`0x15BC / 4`, IEEE-754 `f32`, 2x Vulkan constant depth bias factor).
     pub const DEPTH_BIAS: u16 = 0x056F;
+    /// `ANTI_ALIAS_SAMPLES_MODE` (`0x15D0 / 4`, Maxwell `MsaaMode`).
+    pub const ANTI_ALIAS_SAMPLES_MODE: u16 = 0x0574;
     /// `POINT_SPRITE` (`0x1604 / 4`: bit 2 = `origin`, `0 = Bottom`, `1 = Top`).
     pub const POINT_SPRITE: u16 = 0x0581;
     /// `PROGRAM_REGION` base (`0x1608 / 4`: `addr_hi`, `addr_lo`).
@@ -204,6 +212,8 @@ pub mod maxwell3d_reg {
     pub const VIEWPORT_SCALE_OFFSET_ENABLED: u16 = 0x064B;
     /// `VIEWPORT_CLIP_CONTROL` (`0x193C / 4`, power-on default `FrustumXYZ` = `3 << 11`).
     pub const VIEWPORT_CLIP_CONTROL: u16 = 0x064F;
+    /// `USER_CLIP_OP` (`0x1940 / 4`: 8 planes at bit `plane * 4`, `0 = Clip`, `1 = Cull`).
+    pub const USER_CLIP_OP: u16 = 0x0650;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `LOGIC_OP.enable` (`0x19C4 / 4`).
@@ -809,6 +819,101 @@ pub fn validate_indirect_draw_range(
         base_va,
         ByteLen::new(total_bytes),
     )
+}
+
+/// Decoded Maxwell 3D `USER_CLIP_ENABLE` (`0x0544`) and `USER_CLIP_OP` (`0x0650`) state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Maxwell3dUserClipState {
+    /// Bitmask of enabled user clip/cull planes (`0..8`, bits `[7:0]` of `USER_CLIP_ENABLE`).
+    pub enable_mask: u8,
+    /// Raw `USER_CLIP_OP` register (`bit plane * 4`: `0 = Clip`, `1 = Cull`).
+    pub op_raw: u32,
+}
+
+impl Maxwell3dUserClipState {
+    /// Returns `true` if user clip/cull plane `plane` (`0..8`) is enabled.
+    #[must_use]
+    pub const fn is_plane_enabled(self, plane: u8) -> bool {
+        plane < 8 && (self.enable_mask.wrapping_shr(plane as u32) & 1) != 0
+    }
+
+    /// Returns `true` if plane `plane` (`0..8`) is configured as `Cull` (`1`) rather than `Clip` (`0`).
+    #[must_use]
+    pub const fn is_plane_cull(self, plane: u8) -> bool {
+        plane < 8 && (self.op_raw.wrapping_shr((plane as u32).wrapping_mul(4)) & 1) != 0
+    }
+}
+
+/// Maxwell 3D MSAA sample layout (`ANTI_ALIAS_SAMPLES_MODE`, `0x15D0 / 4 = 0x0574`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dMsaaMode {
+    /// 1x1 (1 sample, non-MSAA).
+    Ms1x1,
+    /// 2x1 (2 samples, including D3D variant).
+    Ms2x1,
+    /// 2x2 (4 samples, including VC4/VC12 variants).
+    Ms2x2,
+    /// 4x2 (8 samples, including D3D/VC8/VC24 variants).
+    Ms4x2,
+    /// 4x4 (16 samples).
+    Ms4x4,
+}
+
+impl Maxwell3dMsaaMode {
+    /// Decodes a raw `ANTI_ALIAS_SAMPLES_MODE` (`MsaaMode`) register value, failing closed on
+    /// reserved encodings (`7`, `>= 12`).
+    pub fn from_raw(raw: u32) -> Result<Self, MaxwellFrontError> {
+        match raw {
+            0 => Ok(Self::Ms1x1),
+            1 | 5 => Ok(Self::Ms2x1),
+            2 | 8 | 9 => Ok(Self::Ms2x2),
+            3 | 4 | 10 | 11 => Ok(Self::Ms4x2),
+            6 => Ok(Self::Ms4x4),
+            _ => Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "anti_alias_samples_mode",
+                    raw,
+                },
+            )),
+        }
+    }
+
+    /// Returns the number of color/depth samples per pixel (`1`, `2`, `4`, `8`, or `16`).
+    #[must_use]
+    pub const fn sample_count(self) -> u8 {
+        match self {
+            Self::Ms1x1 => 1,
+            Self::Ms2x1 => 2,
+            Self::Ms2x2 => 4,
+            Self::Ms4x2 => 8,
+            Self::Ms4x4 => 16,
+        }
+    }
+
+    /// Returns the `(x_scale, y_scale)` multisample grid dimensions.
+    #[must_use]
+    pub const fn scale_xy(self) -> (u32, u32) {
+        match self {
+            Self::Ms1x1 => (1, 1),
+            Self::Ms2x1 => (2, 1),
+            Self::Ms2x2 => (2, 2),
+            Self::Ms4x2 => (4, 2),
+            Self::Ms4x4 => (4, 4),
+        }
+    }
+}
+
+/// Decoded Maxwell 3D MSAA sample and alpha-coverage state (`0x054D`, `0x054F`, `0x0574`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dMsaaState {
+    /// `ANTI_ALIAS_ENABLE` (`0x054D` bit 0).
+    pub anti_alias_enable: bool,
+    /// Decoded `ANTI_ALIAS_SAMPLES_MODE` (`0x0574`).
+    pub samples_mode: Maxwell3dMsaaMode,
+    /// `ANTI_ALIAS_ALPHA_CONTROL.alpha_to_coverage` (`0x054F` bit 0).
+    pub alpha_to_coverage: bool,
+    /// `ANTI_ALIAS_ALPHA_CONTROL.alpha_to_one` (`0x054F` bit 4).
+    pub alpha_to_one: bool,
 }
 
 /// Decoded Maxwell 3D `SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL` (`0x03FD` / `0x03FE`).
@@ -2279,6 +2384,45 @@ impl Maxwell3dEngine {
                 self.regs.read(inner_base.wrapping_add(1)),
             ],
             patch_vertices: self.regs.read(maxwell3d_reg::PATCH_VERTICES),
+        })
+    }
+
+    /// Returns the 8-bit `USER_CLIP_ENABLE` (`0x0544`) plane enable mask (bits `[7:0]`).
+    #[must_use]
+    pub fn user_clip_enable(&self) -> u8 {
+        let [lo, _, _, _] = self
+            .regs
+            .read(maxwell3d_reg::USER_CLIP_ENABLE)
+            .to_le_bytes();
+        lo
+    }
+
+    /// Returns the raw `USER_CLIP_OP` (`0x0650`) register word (`0 = Clip`, `1 = Cull` at `plane * 4`).
+    #[must_use]
+    pub fn user_clip_op(&self) -> u32 {
+        self.regs.read(maxwell3d_reg::USER_CLIP_OP)
+    }
+
+    /// Returns the decoded [`Maxwell3dUserClipState`] (`USER_CLIP_ENABLE` + `USER_CLIP_OP`).
+    #[must_use]
+    pub fn user_clip_state(&self) -> Maxwell3dUserClipState {
+        Maxwell3dUserClipState {
+            enable_mask: self.user_clip_enable(),
+            op_raw: self.user_clip_op(),
+        }
+    }
+
+    /// Decodes Maxwell 3D MSAA sample and alpha-coverage state (`0x054D`, `0x054F`, `0x0574`),
+    /// failing closed on reserved `ANTI_ALIAS_SAMPLES_MODE` encodings.
+    pub fn decode_msaa_state(&self) -> Result<Maxwell3dMsaaState, MaxwellFrontError> {
+        let alpha_ctrl = self.regs.read(maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL);
+        let samples_mode =
+            Maxwell3dMsaaMode::from_raw(self.regs.read(maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE))?;
+        Ok(Maxwell3dMsaaState {
+            anti_alias_enable: (self.regs.read(maxwell3d_reg::ANTI_ALIAS_ENABLE) & 1) != 0,
+            samples_mode,
+            alpha_to_coverage: (alpha_ctrl & 1) != 0,
+            alpha_to_one: (alpha_ctrl.wrapping_shr(4) & 1) != 0,
         })
     }
 
@@ -5491,6 +5635,102 @@ mod tests {
         assert!(validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 1, 12, 16).is_err());
         assert!(validate_indirect_draw_range(GpuVAddr::new(0x10_0000), 1, 16, 0).is_err());
         assert!(validate_indirect_draw_range(GpuVAddr::new(0x00FF_FFFF_FFF0), 2, 16, 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn user_clip_and_msaa_state_decoding() -> Result<(), MaxwellFrontError> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+
+        // Power-on defaults: clip disabled, MSAA 1x1.
+        assert_eq!(eng.user_clip_enable(), 0);
+        assert_eq!(eng.user_clip_op(), 0);
+        let msaa_def = eng.decode_msaa_state()?;
+        assert!(!msaa_def.anti_alias_enable);
+        assert_eq!(msaa_def.samples_mode, super::Maxwell3dMsaaMode::Ms1x1);
+        assert!(!msaa_def.alpha_to_coverage);
+        assert!(!msaa_def.alpha_to_one);
+
+        // User clip planes: enable planes 0, 3, 7; mark planes 3 and 7 as Cull (bit 12 and bit 28).
+        write_reg(&mut eng, maxwell3d_reg::USER_CLIP_ENABLE, 0x1089, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::USER_CLIP_OP,
+            (1 << 12) | (1 << 28),
+            &mut ops,
+        )?;
+        assert_eq!(eng.user_clip_enable(), 0x89);
+        assert_eq!(eng.user_clip_op(), (1 << 12) | (1 << 28));
+        let uc = eng.user_clip_state();
+        for p in 0..8_u8 {
+            assert_eq!(uc.is_plane_enabled(p), matches!(p, 0 | 3 | 7));
+            assert_eq!(uc.is_plane_cull(p), matches!(p, 3 | 7));
+        }
+        assert!(!uc.is_plane_enabled(8));
+        assert!(!uc.is_plane_cull(8));
+        // With bit 0 set in op_raw, plane == 8 would wrap shift 32 -> 0 if `< 8` became `<= 8`.
+        let uc_bit0 = super::Maxwell3dUserClipState {
+            enable_mask: 0x01,
+            op_raw: 0x01,
+        };
+        assert!(uc_bit0.is_plane_cull(0));
+        assert!(!uc_bit0.is_plane_cull(8));
+
+        // MSAA modes + sample_count + scale_xy + reserved rejection.
+        for (raw, expected, samples, scale) in [
+            (0_u32, super::Maxwell3dMsaaMode::Ms1x1, 1_u8, (1_u32, 1_u32)),
+            (1, super::Maxwell3dMsaaMode::Ms2x1, 2, (2, 1)),
+            (5, super::Maxwell3dMsaaMode::Ms2x1, 2, (2, 1)),
+            (2, super::Maxwell3dMsaaMode::Ms2x2, 4, (2, 2)),
+            (8, super::Maxwell3dMsaaMode::Ms2x2, 4, (2, 2)),
+            (9, super::Maxwell3dMsaaMode::Ms2x2, 4, (2, 2)),
+            (3, super::Maxwell3dMsaaMode::Ms4x2, 8, (4, 2)),
+            (4, super::Maxwell3dMsaaMode::Ms4x2, 8, (4, 2)),
+            (10, super::Maxwell3dMsaaMode::Ms4x2, 8, (4, 2)),
+            (11, super::Maxwell3dMsaaMode::Ms4x2, 8, (4, 2)),
+            (6, super::Maxwell3dMsaaMode::Ms4x4, 16, (4, 4)),
+        ] {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE,
+                raw,
+                &mut ops,
+            )?;
+            let st = eng.decode_msaa_state()?;
+            assert_eq!(st.samples_mode, expected);
+            assert_eq!(st.samples_mode.sample_count(), samples);
+            assert_eq!(st.samples_mode.scale_xy(), scale);
+        }
+        write_reg(&mut eng, maxwell3d_reg::ANTI_ALIAS_ENABLE, 1, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::ANTI_ALIAS_ALPHA_CONTROL,
+            0x11,
+            &mut ops,
+        )?;
+        let st = eng.decode_msaa_state()?;
+        assert!(st.anti_alias_enable);
+        assert!(st.alpha_to_coverage);
+        assert!(st.alpha_to_one);
+
+        for bad in [7_u32, 12, 0xFF] {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::ANTI_ALIAS_SAMPLES_MODE,
+                bad,
+                &mut ops,
+            )?;
+            assert!(matches!(
+                eng.decode_msaa_state(),
+                Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "anti_alias_samples_mode",
+                        raw,
+                    }
+                )) if raw == bad
+            ));
+        }
         Ok(())
     }
 

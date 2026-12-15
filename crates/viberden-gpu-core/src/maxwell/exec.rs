@@ -186,6 +186,37 @@ pub trait GpuMemoryBus {
     }
 }
 
+/// Pure Layer 1 execution sink for Fermi 2D (`0x902D`) blit operations.
+pub trait Fermi2dBlitSink {
+    /// Executes or records a single validated Fermi 2D blit operation.
+    fn blit_2d(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError>;
+}
+
+/// Default fail-closed Fermi 2D blit sink rejecting all `0x902D` blits with
+/// [`GpuExecError::UnsupportedOp`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FailClosedFermi2dSink;
+
+impl Fermi2dBlitSink for FailClosedFermi2dSink {
+    fn blit_2d(
+        &mut self,
+        _op: &Maxwell2dBlitOp,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        Err(GpuExecError::UnsupportedOp { op: "fermi2d_blit" })
+    }
+}
+
+struct ChannelSinks<'a> {
+    sink_3d: &'a mut dyn Maxwell3dDrawSink,
+    compute_sink: Option<&'a mut dyn KeplerComputeSink>,
+    sink_2d: Option<&'a mut dyn Fermi2dBlitSink>,
+}
+
 /// Deterministic execution statistics returned by [`MaxwellChannelExecutor::submit_gpfifo`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubmitStats {
@@ -659,7 +690,12 @@ impl MaxwellChannelExecutor {
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn Maxwell3dDrawSink,
     ) -> Result<SubmitStats, GpuExecError> {
-        self.submit_gpfifo_inner(work_seq, entries, bus, sink, None)
+        let mut sinks = ChannelSinks {
+            sink_3d: sink,
+            compute_sink: None,
+            sink_2d: None,
+        };
+        self.submit_gpfifo_inner(work_seq, entries, bus, &mut sinks)
     }
 
     /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
@@ -673,7 +709,33 @@ impl MaxwellChannelExecutor {
         sink_3d: &mut dyn Maxwell3dDrawSink,
         compute_sink: &mut dyn KeplerComputeSink,
     ) -> Result<SubmitStats, GpuExecError> {
-        self.submit_gpfifo_inner(work_seq, entries, bus, sink_3d, Some(compute_sink))
+        let mut sinks = ChannelSinks {
+            sink_3d,
+            compute_sink: Some(compute_sink),
+            sink_2d: None,
+        };
+        self.submit_gpfifo_inner(work_seq, entries, bus, &mut sinks)
+    }
+
+    /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
+    /// exact stream order against `bus`, dispatching Maxwell 3D operations to `sink_3d`,
+    /// Kepler/Maxwell Compute (`0xB1C0`) launches to `compute_sink`, and Fermi 2D (`0x902D`)
+    /// blits to `sink_2d`.
+    pub fn submit_gpfifo_with_all_sinks(
+        &mut self,
+        work_seq: WorkSeq,
+        entries: &[u64],
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        compute_sink: &mut dyn KeplerComputeSink,
+        sink_2d: &mut dyn Fermi2dBlitSink,
+    ) -> Result<SubmitStats, GpuExecError> {
+        let mut sinks = ChannelSinks {
+            sink_3d,
+            compute_sink: Some(compute_sink),
+            sink_2d: Some(sink_2d),
+        };
+        self.submit_gpfifo_inner(work_seq, entries, bus, &mut sinks)
     }
 
     fn submit_gpfifo_inner(
@@ -681,8 +743,7 @@ impl MaxwellChannelExecutor {
         work_seq: WorkSeq,
         entries: &[u64],
         bus: &mut dyn GpuMemoryBus,
-        sink: &mut dyn Maxwell3dDrawSink,
-        mut compute_sink: Option<&mut dyn KeplerComputeSink>,
+        sinks: &mut ChannelSinks<'_>,
     ) -> Result<SubmitStats, GpuExecError> {
         let mut stats = SubmitStats::default();
         let mut ops = Vec::new();
@@ -729,7 +790,7 @@ impl MaxwellChannelExecutor {
                 .push_words(self.channel, work_seq, &words, &mut ops)?;
 
             for op in ops.drain(..) {
-                self.execute_op(op, &mut ops_3d, bus, sink, &mut compute_sink, &mut stats)?;
+                self.execute_op(op, &mut ops_3d, bus, sinks, &mut stats)?;
             }
         }
 
@@ -742,8 +803,7 @@ impl MaxwellChannelExecutor {
         op: MaxwellOp,
         ops_3d: &mut Vec<Maxwell3dOp>,
         bus: &mut dyn GpuMemoryBus,
-        sink: &mut dyn Maxwell3dDrawSink,
-        compute_sink: &mut Option<&mut dyn KeplerComputeSink>,
+        sinks: &mut ChannelSinks<'_>,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         match op.kind {
@@ -812,7 +872,11 @@ impl MaxwellChannelExecutor {
             MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
                 MaxwellEngineClass::Fermi2d => {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
-                        self.execute_blit2d(&blit, bus)?;
+                        if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
+                            sink_2d.blit_2d(&blit, bus)?;
+                        } else {
+                            self.execute_blit2d(&blit, bus)?;
+                        }
                         stats.blits_2d = stats.blits_2d.saturating_add(1);
                     }
                     Ok(())
@@ -822,12 +886,12 @@ impl MaxwellChannelExecutor {
                     self.maxwell_3d
                         .call_method(op.pos, op.channel, dispatch, ops_3d)?;
                     for op_3d in ops_3d.drain(..) {
-                        self.execute_3d_op(op_3d, bus, sink, stats)?;
+                        self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats)?;
                     }
                     Ok(())
                 }
                 MaxwellEngineClass::MaxwellCompute => {
-                    if let Some(csink) = compute_sink.as_deref_mut() {
+                    if let Some(csink) = sinks.compute_sink.as_deref_mut() {
                         if self
                             .maxwell_compute
                             .call_method_with_sink(dispatch, bus, csink)?
@@ -6383,5 +6447,92 @@ mod tests {
                 assert_eq!(got, expected, "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn gpfifo_with_all_sinks_routes_fermi2d_to_sink_and_fail_closed_sink_rejects() {
+        use super::{FailClosedFermi2dSink, Fermi2dBlitSink};
+        use crate::maxwell::{FailClosedComputeSink, Maxwell2dBlitOp};
+
+        struct Capture2dSink {
+            blits: Vec<Maxwell2dBlitOp>,
+        }
+        impl Fermi2dBlitSink for Capture2dSink {
+            fn blit_2d(
+                &mut self,
+                op: &Maxwell2dBlitOp,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.blits.push(op.clone());
+                Ok(())
+            }
+        }
+
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x2_0000_u64;
+        let dst_va = 0x3_0000_u64;
+        let pb_va = 0x1_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+
+        let mut words = Vec::new();
+        push_one(&mut words, 3, 0x0000, MaxwellEngineClass::Fermi2d as u32);
+        for (base, va) in [
+            (fermi2d_reg::SRC_BASE, src_va),
+            (fermi2d_reg::DST_BASE, dst_va),
+        ] {
+            push_one(&mut words, 3, base, 0xD5);
+            push_one(&mut words, 3, base + 1, 1);
+            push_one(&mut words, 3, base + 3, 1);
+            push_one(&mut words, 3, base + 5, 16);
+            push_one(&mut words, 3, base + 6, 4);
+            push_one(&mut words, 3, base + 7, 4);
+            push_one(&mut words, 3, base + 8, 0);
+            push_one(&mut words, 3, base + 9, va as u32);
+        }
+        push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink_3d = super::FailClosed3dSink;
+        let mut sink_compute = FailClosedComputeSink;
+        let mut sink_2d = Capture2dSink { blits: Vec::new() };
+        let stats = exec
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut sink_2d,
+            )
+            .unwrap();
+        assert_eq!(stats.blits_2d, 1);
+        assert_eq!(sink_2d.blits.len(), 1);
+        assert_eq!(sink_2d.blits[0].src.address, GpuVAddr::new(src_va));
+        assert_eq!(sink_2d.blits[0].dst.address, GpuVAddr::new(dst_va));
+
+        // FailClosedFermi2dSink rejects with UnsupportedOp { op: "fermi2d_blit" }.
+        let mut fail_2d = FailClosedFermi2dSink;
+        let err = exec
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut fail_2d,
+            )
+            .unwrap_err();
+        assert_eq!(err, GpuExecError::UnsupportedOp { op: "fermi2d_blit" });
     }
 }

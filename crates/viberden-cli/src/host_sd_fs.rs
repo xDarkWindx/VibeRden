@@ -241,6 +241,24 @@ impl HostSdFs {
             }
         }
     }
+
+    fn rebase_dir_dirty_paths(&mut self, old: &NormalizedSdPath, new: &NormalizedSdPath) {
+        let keys: Vec<NormalizedSdPath> = self
+            .dirty_paths
+            .iter()
+            .filter(|k| k.is_descendant_of(old))
+            .cloned()
+            .collect();
+        for key in keys {
+            if self.dirty_paths.remove(&key)
+                && let Some(suffix) = key.as_str().strip_prefix(old.as_str())
+                && let Ok(rebased) =
+                    NormalizedSdPath::parse_str(&format!("{}{suffix}", new.as_str()))
+            {
+                let _ = self.dirty_paths.insert(rebased);
+            }
+        }
+    }
 }
 
 fn map_io_error(err: &io::Error) -> ResultCode {
@@ -335,6 +353,8 @@ impl VirtualSdFs for HostSdFs {
         fs::remove_dir_all(&target).map_err(|e| map_io_error(&e))?;
         self.file_timestamps
             .retain(|k, _| !k.is_same_or_descendant_of(path));
+        self.dirty_paths
+            .retain(|k| !k.is_same_or_descendant_of(path));
         Ok(())
     }
 
@@ -359,6 +379,7 @@ impl VirtualSdFs for HostSdFs {
         }
         self.file_timestamps
             .retain(|k, _| !k.is_descendant_of(path));
+        self.dirty_paths.retain(|k| !k.is_descendant_of(path));
         Ok(())
     }
 
@@ -439,6 +460,7 @@ impl VirtualSdFs for HostSdFs {
         }
         fs::rename(&src, &dst).map_err(|e| map_io_error(&e))?;
         self.rebase_dir_timestamps(old, new);
+        self.rebase_dir_dirty_paths(old, new);
         Ok(())
     }
 
@@ -714,14 +736,18 @@ impl VirtualSdFs for HostSdFs {
                 file.flush().map_err(|err| map_io_error(&err))?;
             }
         }
-        let pending = std::mem::take(&mut self.dirty_paths);
+        let pending: Vec<NormalizedSdPath> = self.dirty_paths.iter().cloned().collect();
         for path in pending {
             if synced_open.contains(&path) {
+                let _ = self.dirty_paths.remove(&path);
                 continue;
             }
             let target = match self.resolve_existing(&path) {
                 Ok(p) => p,
-                Err(ResultCode::FS_PATH_NOT_FOUND) => continue,
+                Err(ResultCode::FS_PATH_NOT_FOUND) => {
+                    let _ = self.dirty_paths.remove(&path);
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             let file = OpenOptions::new()
@@ -729,6 +755,7 @@ impl VirtualSdFs for HostSdFs {
                 .open(&target)
                 .map_err(|err| map_io_error(&err))?;
             file.sync_data().map_err(|err| map_io_error(&err))?;
+            let _ = self.dirty_paths.remove(&path);
             self.closed_dirty_syncs = self.closed_dirty_syncs.saturating_add(1);
         }
         self.commit_count = self.commit_count.saturating_add(1);
@@ -1528,6 +1555,70 @@ mod tests {
             backend_guard.ensure_contained_subdir(&tmp.0.join("missing_parent"), "child"),
             Err(ResultCode::FS_PATH_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn host_sd_fs_dirty_paths_lifecycle_rename_dir_recursive_delete_and_retry() {
+        let tmp = SdTempDir::new("dirty_lifecycle");
+        let mut hfs = HostSdFs::new(&tmp.0).unwrap();
+        let rw = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+
+        // 1. `rename_dir` rebases dirty descendant paths so `commit()` syncs the renamed file.
+        let d_old = NormalizedSdPath::parse_str("/dir_old").unwrap();
+        let d_new = NormalizedSdPath::parse_str("/dir_new").unwrap();
+        let f_old = NormalizedSdPath::parse_str("/dir_old/a.bin").unwrap();
+        hfs.create_dir(&d_old).unwrap();
+        hfs.create_file(&f_old, 4).unwrap();
+        let fid = hfs.open_file(&f_old, rw).unwrap();
+        hfs.write_file(fid, 0, b"MOV!", false).unwrap();
+        hfs.close_file(fid);
+        hfs.rename_dir(&d_old, &d_new).unwrap();
+        assert_eq!(hfs.dirty_path_count(), 1);
+        hfs.commit().unwrap();
+        assert_eq!(hfs.closed_dirty_syncs(), 1);
+        assert_eq!(hfs.dirty_path_count(), 0);
+
+        // 2. `delete_dir_recursively` and `clean_dir_recursively` prune dirty descendants so
+        // recreating the same path as a directory never breaks `commit()`.
+        let d_del = NormalizedSdPath::parse_str("/d_del").unwrap();
+        let f_del = NormalizedSdPath::parse_str("/d_del/sub").unwrap();
+        hfs.create_dir(&d_del).unwrap();
+        hfs.create_file(&f_del, 4).unwrap();
+        hfs.delete_dir_recursively(&d_del).unwrap();
+        assert_eq!(hfs.dirty_path_count(), 0);
+        hfs.create_dir(&d_del).unwrap();
+        hfs.create_dir(&f_del).unwrap();
+        hfs.commit().unwrap();
+        assert_eq!(hfs.closed_dirty_syncs(), 1);
+
+        let d_clean = NormalizedSdPath::parse_str("/d_clean").unwrap();
+        let f_clean = NormalizedSdPath::parse_str("/d_clean/sub").unwrap();
+        hfs.create_dir(&d_clean).unwrap();
+        hfs.create_file(&f_clean, 4).unwrap();
+        hfs.clean_dir_recursively(&d_clean).unwrap();
+        assert_eq!(hfs.dirty_path_count(), 0);
+        hfs.create_dir(&f_clean).unwrap();
+        hfs.commit().unwrap();
+        assert_eq!(hfs.closed_dirty_syncs(), 1);
+
+        // 3. Partial commit error (read-only file) preserves remaining dirty paths for retry.
+        let f_a = NormalizedSdPath::parse_str("/retry_a.bin").unwrap();
+        let f_b = NormalizedSdPath::parse_str("/retry_b.bin").unwrap();
+        hfs.create_file(&f_a, 4).unwrap();
+        hfs.create_file(&f_b, 4).unwrap();
+        let host_a = tmp.0.join("retry_a.bin");
+        let orig_perms = fs::metadata(&host_a).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&host_a, ro_perms).unwrap();
+        assert_eq!(hfs.commit(), Err(ResultCode::FS_PERMISSION_DENIED));
+        // Both `retry_a.bin` and `retry_b.bin` remain dirty for retry!
+        assert_eq!(hfs.dirty_path_count(), 2);
+
+        fs::set_permissions(&host_a, orig_perms).unwrap();
+        hfs.commit().unwrap();
+        assert_eq!(hfs.dirty_path_count(), 0);
+        assert_eq!(hfs.closed_dirty_syncs(), 3);
     }
 
     #[test]

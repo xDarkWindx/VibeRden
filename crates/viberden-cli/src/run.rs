@@ -1260,17 +1260,36 @@ impl CliGpuExecDiagnostics {
     }
 }
 
-fn format_gpu_exec_error_label(err: &GpuExecError, last_vk_error: Option<&str>) -> String {
-    if let GpuExecError::InvalidSurface(
-        tag @ ("maxwell3d_vk_backend_error"
-        | "maxwell3d_vs_translate_failed"
-        | "maxwell3d_fs_translate_failed"),
-    ) = err
-        && let Some(detail) = last_vk_error
-    {
-        format!("{tag}: {detail}")
-    } else {
-        err.to_string()
+fn format_gpu_exec_error_label(
+    err: &GpuExecError,
+    vk_3d_error: Option<&str>,
+    vk_compute_error: Option<&str>,
+) -> String {
+    match err {
+        GpuExecError::InvalidSurface(
+            tag @ ("maxwell3d_vk_backend_error"
+            | "maxwell3d_vs_translate_failed"
+            | "maxwell3d_fs_translate_failed"),
+        ) => {
+            if let Some(detail) = vk_3d_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::InvalidSurface(
+            tag @ ("vk_compute_init_failed"
+            | "kepler_compute_shader_translate_failed"
+            | "vk_compute_dispatch_failed"
+            | "vk_compute_worker_disconnected"),
+        ) => {
+            if let Some(detail) = vk_compute_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        _ => err.to_string(),
     }
 }
 
@@ -1420,11 +1439,11 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                 NvResult::Success
             }
             Err(err) => {
-                let last_vk_err = self
-                    .sink_3d
-                    .last_vk_error()
-                    .or_else(|| self.sink_compute.last_vk_error());
-                let label = format_gpu_exec_error_label(&err, last_vk_err);
+                let label = format_gpu_exec_error_label(
+                    &err,
+                    self.sink_3d.last_vk_error(),
+                    self.sink_compute.last_vk_error(),
+                );
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_err(label);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
@@ -12854,39 +12873,68 @@ mod tests {
         assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
         assert_eq!(diag.exec_errors_overflow, 2);
 
-        // format_gpu_exec_error_label appends last_vk_error for vk backend and shader translate errors.
+        // format_gpu_exec_error_label routes 3D errors to vk_3d_error and compute errors to
+        // vk_compute_error without cross-sink masking.
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
-                Some("Vulkan `vkCreateImage` failed: VkResult(-2)")
+                Some("Vulkan `vkCreateImage` failed: VkResult(-2)"),
+                Some("stale_compute_detail"),
             ),
             "maxwell3d_vk_backend_error: Vulkan `vkCreateImage` failed: VkResult(-2)"
         );
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed"),
-                Some("unsupported Maxwell opcode 0xFFFF")
+                Some("unsupported Maxwell opcode 0xFFFF"),
+                None,
             ),
             "maxwell3d_vs_translate_failed: unsupported Maxwell opcode 0xFFFF"
         );
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed"),
-                Some("invalid fragment header")
+                Some("invalid fragment header"),
+                None,
             ),
             "maxwell3d_fs_translate_failed: invalid fragment header"
         );
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
-                None
+                None,
+                Some("stale_compute_detail"),
             ),
             "invalid Maxwell surface configuration: maxwell3d_vk_backend_error"
         );
+        for compute_tag in [
+            "vk_compute_init_failed",
+            "kepler_compute_shader_translate_failed",
+            "vk_compute_dispatch_failed",
+            "vk_compute_worker_disconnected",
+        ] {
+            assert_eq!(
+                super::format_gpu_exec_error_label(
+                    &GpuExecError::InvalidSurface(compute_tag),
+                    Some("stale_3d_detail"),
+                    Some("compute_detail"),
+                ),
+                format!("{compute_tag}: compute_detail")
+            );
+            assert_eq!(
+                super::format_gpu_exec_error_label(
+                    &GpuExecError::InvalidSurface(compute_tag),
+                    Some("stale_3d_detail"),
+                    None,
+                ),
+                format!("invalid Maxwell surface configuration: {compute_tag}")
+            );
+        }
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("other_surface_err"),
-                Some("stale_detail")
+                Some("stale_detail"),
+                Some("stale_compute_detail"),
             ),
             "invalid Maxwell surface configuration: other_surface_err"
         );

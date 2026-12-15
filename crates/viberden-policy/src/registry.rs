@@ -428,69 +428,6 @@ const DETACHED_SURFACE_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
-/// Typed modes declared for `PolicyId::DepthD24EarlyZ` (`D-W22P1-3`).
-///
-/// Controls how fragment shaders requesting `mandated_early_z` behave over emulated D24-via-D32
-/// depth attachments (`emulated_d24_via_d32`):
-/// - `exact` (default): conservative/exact depth semantics (disables `EarlyFragmentTests` when
-///   D24 quantization conflicts with hardware early-Z).
-/// - `relaxed_early_z`: preserves `EarlyFragmentTests` over emulated D24-via-D32 without depth
-///   quantization (explicit opt-in; enters the shader cache key).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DepthD24EarlyZMode {
-    /// Conservative/exact default (`depth_d24_early_z=exact`).
-    #[default]
-    Exact,
-    /// Relaxed opt-in preserving `EarlyFragmentTests` over emulated D24 (`depth_d24_early_z=relaxed_early_z`).
-    RelaxedEarlyZ,
-}
-
-impl DepthD24EarlyZMode {
-    /// Every declared `depth_d24_early_z` mode in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Exact, Self::RelaxedEarlyZ];
-
-    /// Canonical lowercase mode token matching `PolicyId::DepthD24EarlyZ`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::RelaxedEarlyZ => "relaxed_early_z",
-        }
-    }
-
-    /// Parses a `depth_d24_early_z` mode token.
-    #[must_use]
-    pub fn from_mode_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|m| m.as_str() == name)
-    }
-}
-
-impl fmt::Display for DepthD24EarlyZMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-const DEPTH_D24_EARLY_Z_EXACT: PolicyModeSpec =
-    PolicyModeSpec::exact(DepthD24EarlyZMode::Exact.as_str());
-const DEPTH_D24_EARLY_Z_SPEC: PolicySpec = PolicySpec {
-    name: "depth_d24_early_z",
-    modes: &[
-        DEPTH_D24_EARLY_Z_EXACT,
-        PolicyModeSpec::relaxed(
-            DepthD24EarlyZMode::RelaxedEarlyZ.as_str(),
-            "preserves EarlyFragmentTests over emulated D24-via-D32 without depth quantization; may diverge on depth-precision edge cases",
-            None,
-            false,
-        ),
-    ],
-    default_mode: DepthD24EarlyZMode::Exact.as_str(),
-    boundary: PolicyBoundary::Session,
-    requirements: &[],
-    affects_shader_cache: true,
-    supports_verify: false,
-};
-
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -598,8 +535,6 @@ define_policy_ids! {
     TelemetryLevel => (telemetry_level, TELEMETRY_LEVEL_SPEC, TELEMETRY_LEVEL_EXACT),
     /// Session behavior while no presentation surface is attached (`pause | discard`, §15).
     DetachedSurface => (detached_surface, DETACHED_SURFACE_SPEC, DETACHED_SURFACE_EXACT),
-    /// Emulated D24-via-D32 depth fallback when `mandated_early_z` is set (`exact | relaxed_early_z`, enters shader cache key).
-    DepthD24EarlyZ => (depth_d24_early_z, DEPTH_D24_EARLY_Z_SPEC, DEPTH_D24_EARLY_Z_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -808,13 +743,6 @@ impl PolicySet {
     #[must_use]
     pub fn detached_surface_mode(&self) -> DetachedSurfaceMode {
         DetachedSurfaceMode::from_mode_name(self.mode_name(PolicyId::DetachedSurface))
-            .unwrap_or_default()
-    }
-
-    /// Returns the typed [`DepthD24EarlyZMode`] selected for `PolicyId::DepthD24EarlyZ`.
-    #[must_use]
-    pub fn depth_d24_early_z_mode(&self) -> DepthD24EarlyZMode {
-        DepthD24EarlyZMode::from_mode_name(self.mode_name(PolicyId::DepthD24EarlyZ))
             .unwrap_or_default()
     }
 
@@ -1440,10 +1368,10 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        DepthD24EarlyZMode, DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS,
-        MemoryLayoutMode, PolicyId, PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode,
-        RequirementResolutionAction, apply_downgrade_and_enforce, decide_requirement_action,
-        enforce_requirements_on_specs, fnv1a_update, read_env_policy,
+        DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, MemoryLayoutMode, PolicyId,
+        PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode, RequirementResolutionAction,
+        apply_downgrade_and_enforce, decide_requirement_action, enforce_requirements_on_specs,
+        fnv1a_update, read_env_policy,
     };
     use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
     use crate::spec::{
@@ -2083,53 +2011,6 @@ mod tests {
             assert_eq!(problems, Vec::new());
             assert_eq!(set.read_trap_mode(), mode);
             assert_eq!(ReadTrapMode::from_policy(&set), mode);
-        }
-    }
-
-    #[test]
-    fn depth_d24_early_z_mode_enum_resolution_and_shader_cache_key() {
-        let spec_modes: Vec<&str> = PolicyId::DepthD24EarlyZ
-            .spec()
-            .modes
-            .iter()
-            .map(|m| m.name)
-            .collect();
-        let enum_modes: Vec<&str> = DepthD24EarlyZMode::ALL.iter().map(|m| m.as_str()).collect();
-        assert_eq!(spec_modes, enum_modes);
-        assert_eq!(DepthD24EarlyZMode::default(), DepthD24EarlyZMode::Exact);
-        assert_eq!(DepthD24EarlyZMode::from_mode_name("invalid"), None);
-        assert_eq!(
-            PolicyId::from_name("depth_d24_early_z"),
-            Some(PolicyId::DepthD24EarlyZ)
-        );
-
-        let defaults = PolicySet::defaults();
-        assert_eq!(defaults.depth_d24_early_z_mode(), DepthD24EarlyZMode::Exact);
-        let default_fp = defaults.shader_cache_policy_bits();
-
-        for &mode in DepthD24EarlyZMode::ALL {
-            assert_eq!(mode.to_string(), mode.as_str());
-            assert_eq!(
-                DepthD24EarlyZMode::from_mode_name(mode.as_str()),
-                Some(mode)
-            );
-            let mut problems: Vec<PolicyProblem> = Vec::new();
-            let mut set = PolicySet::defaults();
-            set.apply_title_profile(
-                &[(
-                    String::from("depth_d24_early_z"),
-                    String::from(mode.as_str()),
-                )],
-                &[],
-                &mut problems,
-            );
-            assert_eq!(problems, Vec::new());
-            assert_eq!(set.depth_d24_early_z_mode(), mode);
-            if mode == DepthD24EarlyZMode::RelaxedEarlyZ {
-                assert_ne!(set.shader_cache_policy_bits(), default_fp);
-            } else {
-                assert_eq!(set.shader_cache_policy_bits(), default_fp);
-            }
         }
     }
 

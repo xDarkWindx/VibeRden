@@ -19,9 +19,9 @@ pub use log_selection::{
     read_env_stats,
 };
 pub use registry::{
-    DepthD24EarlyZMode, DetachedSurfaceMode, ENV_POLICY_VAR, MemoryLayoutMode, PolicyId,
-    PolicyResolution, PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode,
-    RequirementResolutionAction, decide_requirement_action, read_env_policy,
+    DetachedSurfaceMode, ENV_POLICY_VAR, MemoryLayoutMode, PolicyId, PolicyResolution,
+    PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode, RequirementResolutionAction,
+    decide_requirement_action, read_env_policy,
 };
 pub use spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,

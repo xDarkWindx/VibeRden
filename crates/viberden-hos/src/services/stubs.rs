@@ -426,6 +426,26 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "ectx:aw",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "ectx:r",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "ectx:w",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "erpt:c",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "erpt:r",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "friend:u",
         status: ServiceSupportStatus::Implemented,
     },
@@ -471,6 +491,26 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     },
     DeclaredServiceEntry {
         name: "pl:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "prepo:a",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "prepo:a2",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "prepo:m",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "prepo:s",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "prepo:u",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {

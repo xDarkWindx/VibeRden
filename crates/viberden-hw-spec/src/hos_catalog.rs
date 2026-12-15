@@ -1015,6 +1015,55 @@ const VI_SYSTEM_ROOT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(3, "GetDisplayServiceWithProxyNameExchange"),
 ];
 
+const ECTX_CONTEXT_REGISTRAR_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "Complete")];
+
+const ECTX_AW_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "CreateContextRegistrar"), cmd!(1, "CommitContext")];
+
+const ECTX_W_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateContextRegistrar"),
+    cmd!(1, "CommitContext"),
+    cmd!(2, "RemoveContext"),
+];
+
+const ECTX_R_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetContextInfo"),
+    cmd!(1, "PullContext"),
+    cmd!(2, "ListContextDescriptorWithResultForDebug"),
+];
+
+const ERPT_C_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "SubmitContext"),
+    cmd!(1, "CreateReportV0"),
+    cmd!(5, "UpdateAwakeTime"),
+    cmd!(11, "CreateReportV1"),
+    cmd!(12, "CreateReport"),
+];
+
+const ERPT_R_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "OpenReport"),
+    cmd!(1, "OpenManager"),
+    cmd!(2, "OpenAttachment"),
+];
+
+const PREPO_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(10100, "SaveReportOld"),
+    cmd!(10101, "SaveReportWithUserOld"),
+    cmd!(10102, "SaveReportOld2"),
+    cmd!(10103, "SaveReportWithUserOld2"),
+    cmd!(10104, "SaveReportOld3"),
+    cmd!(10105, "SaveReportWithUserOld3"),
+    cmd!(10106, "SaveReport"),
+    cmd!(10107, "SaveReportWithUser"),
+    cmd!(10200, "RequestImmediateTransmission"),
+    cmd!(10300, "GetTransmissionStatus"),
+    cmd!(10400, "GetSystemSessionId"),
+    cmd!(20100, "SaveSystemReportOld"),
+    cmd!(20101, "SaveSystemReportWithUserOld"),
+    cmd!(20102, "SaveSystemReport"),
+    cmd!(20103, "SaveSystemReportWithUser"),
+];
+
 /// Named HOS services strictly sorted by [`ServiceCatalogEntry::name`].
 pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
@@ -1058,6 +1107,31 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "ectx:aw",
+        root_interface: "ectx:aw::IApplicationWriter",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ectx:r",
+        root_interface: "ectx:r::IContextReader",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ectx:w",
+        root_interface: "ectx:w::IContextWriter",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "erpt:c",
+        root_interface: "erpt::IContext",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "erpt:r",
+        root_interface: "erpt::ISession",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "fsp-srv",
         root_interface: "fsp-srv::IFileSystemProxy",
         tipc_interface: None,
@@ -1095,6 +1169,31 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "pl:u",
         root_interface: "pl::ISharedFontManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "prepo:a",
+        root_interface: "prepo::IPlayReportService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "prepo:a2",
+        root_interface: "prepo::IPlayReportService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "prepo:m",
+        root_interface: "prepo::IPlayReportService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "prepo:s",
+        root_interface: "prepo::IPlayReportService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "prepo:u",
+        root_interface: "prepo::IPlayReportService",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1236,6 +1335,26 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: CLKRST_SESSION_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "ectx:aw::IApplicationWriter",
+        commands: ECTX_AW_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ectx:r::IContextReader",
+        commands: ECTX_R_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ectx:w::IContextWriter",
+        commands: ECTX_W_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "erpt::IContext",
+        commands: ERPT_C_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "erpt::ISession",
+        commands: ERPT_R_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "fsp-srv::IDirectory",
         commands: FSP_DIRECTORY_CMDS,
     },
@@ -1260,6 +1379,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: HID_SERVER_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "nn::err::context::IContextRegistrar",
+        commands: ECTX_CONTEXT_REGISTRAR_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "nvdrv::INvDrvServices",
         commands: NVDRV_SERVICES_CMDS,
     },
@@ -1270,6 +1393,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "pl::ISharedFontManager",
         commands: PL_SHARED_FONT_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "prepo::IPlayReportService",
+        commands: PREPO_SERVICE_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "set::ISettingsServer",

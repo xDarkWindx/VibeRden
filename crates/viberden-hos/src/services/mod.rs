@@ -25,6 +25,7 @@ pub mod set;
 pub mod sfdnsres;
 pub mod ssl;
 pub mod stubs;
+pub mod telemetry;
 pub mod time;
 pub mod vi;
 
@@ -154,6 +155,12 @@ pub use stubs::{
     DEFAULT_BOOST_PERF_CONFIG, DEFAULT_NORMAL_PERF_CONFIG, DeclaredServiceEntry,
     PERF_CONFIG_FAST_LOAD, PERF_CONFIG_PARTIAL, ServiceSupportStatus, service_status,
 };
+pub use telemetry::{
+    ContextRegistrar, ECTX_AW_COMMANDS, ECTX_CONTEXT_REGISTRAR_COMMANDS, ECTX_R_COMMANDS,
+    ECTX_W_COMMANDS, ERPT_C_COMMANDS, ERPT_R_COMMANDS, EctxApplicationWriterService,
+    EctxReaderService, EctxWriterService, ErrorReportContextService, ErrorReportSessionService,
+    PREPO_COMMANDS, PlayReportService, TelemetryState,
+};
 pub use time::{
     CLOCK_SNAPSHOT_SIZE, DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, RULE_VERSION_SIZE,
     SESSION_CLOCK_SOURCE_ID, SessionClock, SteadyClock, SystemClock, SystemClockState,
@@ -239,6 +246,7 @@ pub struct ServiceSet {
     ssl_state: Arc<Mutex<SslState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     pl_state: Arc<Mutex<PlState>>,
+    telemetry_state: Arc<Mutex<TelemetryState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
     serial_number: String,
@@ -283,6 +291,7 @@ impl ServiceSet {
             ssl_state: Arc::new(Mutex::new(SslState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             pl_state: Arc::new(Mutex::new(PlState::new())),
+            telemetry_state: Arc::new(Mutex::new(TelemetryState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
             ))),
@@ -327,6 +336,12 @@ impl ServiceSet {
     #[must_use]
     pub fn apm_state(&self) -> Arc<Mutex<ApmState>> {
         Arc::clone(&self.apm_state)
+    }
+
+    /// Returns a shared handle to the per-session [`TelemetryState`].
+    #[must_use]
+    pub fn telemetry_state(&self) -> Arc<Mutex<TelemetryState>> {
+        Arc::clone(&self.telemetry_state)
     }
 
     /// Returns a shared handle to the per-session [`AudioState`].
@@ -523,6 +538,7 @@ impl ServiceSet {
         })?;
 
         self.register_offline_network_services(registry)?;
+        self.register_telemetry_services(registry)?;
 
         for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
             let pctl_state = Arc::clone(&self.pctl_state);
@@ -583,6 +599,36 @@ impl ServiceSet {
             )))
         })?;
 
+        Ok(())
+    }
+
+    fn register_telemetry_services(
+        &self,
+        registry: &mut ServiceRegistry,
+    ) -> Result<(), ResultCode> {
+        let ectx_aw_state = Arc::clone(&self.telemetry_state);
+        registry.register("ectx:aw", move || {
+            Box::new(EctxApplicationWriterService::with_state(Arc::clone(
+                &ectx_aw_state,
+            )))
+        })?;
+        registry.register("ectx:w", || Box::new(EctxWriterService::new()))?;
+        registry.register("ectx:r", || Box::new(EctxReaderService::new()))?;
+
+        let erpt_c_state = Arc::clone(&self.telemetry_state);
+        registry.register("erpt:c", move || {
+            Box::new(ErrorReportContextService::with_state(Arc::clone(
+                &erpt_c_state,
+            )))
+        })?;
+        registry.register("erpt:r", || Box::new(ErrorReportSessionService::new()))?;
+
+        for name in ["prepo:a", "prepo:a2", "prepo:u", "prepo:m", "prepo:s"] {
+            let prepo_state = Arc::clone(&self.telemetry_state);
+            registry.register(name, move || {
+                Box::new(PlayReportService::new(name, Arc::clone(&prepo_state)))
+            })?;
+        }
         Ok(())
     }
 
@@ -1047,7 +1093,8 @@ mod tests {
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
             "hid", "apm", "apm:sys", "csrng", "pl:u", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv",
-            "nvdrv:a", "nvdrv:s", "nvdrv:t",
+            "nvdrv:a", "nvdrv:s", "nvdrv:t", "ectx:aw", "ectx:w", "ectx:r", "erpt:c", "erpt:r",
+            "prepo:a", "prepo:a2", "prepo:u", "prepo:m", "prepo:s",
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
@@ -1135,6 +1182,16 @@ mod tests {
                 vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
             ),
             ("nvdrv::INvDrvServices", nvdrv::NVDRV_COMMANDS),
+            (
+                "nn::err::context::IContextRegistrar",
+                telemetry::ECTX_CONTEXT_REGISTRAR_COMMANDS,
+            ),
+            ("ectx:aw::IApplicationWriter", telemetry::ECTX_AW_COMMANDS),
+            ("ectx:w::IContextWriter", telemetry::ECTX_W_COMMANDS),
+            ("ectx:r::IContextReader", telemetry::ECTX_R_COMMANDS),
+            ("erpt::IContext", telemetry::ERPT_C_COMMANDS),
+            ("erpt::ISession", telemetry::ERPT_R_COMMANDS),
+            ("prepo::IPlayReportService", telemetry::PREPO_COMMANDS),
         ];
 
         for &(iface, cmds) in tables {

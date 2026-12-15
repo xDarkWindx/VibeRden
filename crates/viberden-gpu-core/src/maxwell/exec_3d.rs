@@ -423,7 +423,8 @@ fn build_draw_snapshot_common(
     vertex_first: u32,
     vertex_count: u32,
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-    if state.shader_offsets[2].is_some()
+    if state.shader_offsets[0].is_some()
+        || state.shader_offsets[2].is_some()
         || state.shader_offsets[3].is_some()
         || state.shader_offsets[4].is_some()
     {
@@ -2062,8 +2063,10 @@ mod tests {
         assert_eq!(run_draw(&mut bus, None, false).unwrap(), 1);
         assert_eq!(run_draw(&mut bus, None, true).unwrap(), 1);
 
-        // Active TCS (slot 2), TES (slot 3), or GS (slot 4) fails closed in BOTH DrawArrays and DrawIndexed.
+        // Active VertexA (slot 0), TCS (slot 2), TES (slot 3), or GS (slot 4) fails closed in
+        // BOTH DrawArrays and DrawIndexed (#297 [B3], #298 [B3]).
         for opt_reg in [
+            maxwell3d_reg::PIPELINES_BASE,
             maxwell3d_reg::PIPELINE_TCS_BASE,
             maxwell3d_reg::PIPELINE_TES_BASE,
             maxwell3d_reg::PIPELINE_GS_BASE,

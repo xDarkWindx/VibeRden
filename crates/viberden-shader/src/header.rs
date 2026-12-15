@@ -620,5 +620,22 @@ mod tests {
         let fp64_hdr = MaxwellHeader::parse(&ls_raw).unwrap();
         assert!(!fp64_hdr.does_load_or_store);
         assert!(fp64_hdr.does_fp64);
+
+        let tcs_raw = MaxwellHeader::synthetic_tess_control(5);
+        let tcs_c0 = u32::from_le_bytes(tcs_raw[0..4].try_into().unwrap());
+        assert_eq!((tcs_c0 >> 5) & 0x1F, 3);
+        assert_eq!((tcs_c0 >> 17) & 0xF, 1);
+        let tcs_hdr = MaxwellHeader::parse(&tcs_raw).unwrap();
+        assert_eq!(tcs_hdr.stage, ShaderStage::TessControl);
+        assert_eq!(tcs_hdr.gs_threads_per_input_primitive, 5);
+
+        let eval_raw = MaxwellHeader::synthetic_tess_eval(0xF);
+        let eval_c0 = u32::from_le_bytes(eval_raw[0..4].try_into().unwrap());
+        assert_eq!((eval_c0 >> 5) & 0x1F, 3);
+        assert_eq!((eval_c0 >> 17) & 0xF, 1);
+        assert_eq!(eval_raw[53], 0xF0);
+        let eval_hdr = MaxwellHeader::parse(&eval_raw).unwrap();
+        assert_eq!(eval_hdr.stage, ShaderStage::TessEval);
+        assert_eq!(eval_hdr.omap_position_mask, 0xF);
     }
 }

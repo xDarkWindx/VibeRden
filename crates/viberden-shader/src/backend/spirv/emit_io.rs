@@ -2676,4 +2676,161 @@ mod tests {
         let vertex_spv = emit_spirv_with_config(&vs_ps, &cfg32.device_caps, &cfg32).unwrap();
         assert!(has_op(&vertex_spv, OP_STORE));
     }
+
+    #[test]
+    fn w25b_tess_var_keys_execution_modes_clip_bounds_and_store_attr_vertex() {
+        use super::{input_var_key, output_var_key};
+        use crate::backend::spirv::ops::{
+            BUILTIN_CLIP_DISTANCE, EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_TRIANGLES, OP_CONSTANT,
+            OP_DECORATE, OP_EXECUTION_MODE, OP_STORE, OP_TYPE_ARRAY,
+        };
+        use crate::contract::{
+            DeviceCaps, TessellationDomain, TessellationSpacing, TessellationWinding,
+        };
+        use crate::ir::{AttrId, TessControlInfo, TessEvalInfo};
+
+        // Exact component bounds for tessellation input/output var keys.
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessCoord(2)).is_some());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessCoord(3)).is_none());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessLevelOuter(3)).is_some());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessLevelOuter(4)).is_none());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessLevelInner(1)).is_some());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::TessLevelInner(2)).is_none());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::PatchGeneric(0, 3)).is_some());
+        assert!(input_var_key(ShaderStage::TessEval, AttrId::PatchGeneric(0, 4)).is_none());
+
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::TessLevelOuter(3)).is_some());
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::TessLevelOuter(4)).is_none());
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::TessLevelInner(1)).is_some());
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::TessLevelInner(2)).is_none());
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::PatchGeneric(0, 3)).is_some());
+        assert!(output_var_key(ShaderStage::TessControl, AttrId::PatchGeneric(0, 4)).is_none());
+
+        let has_exec_mode = |words: &[u32], mode: u32| -> bool {
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                if (words[pos] & 0xFFFF) as u16 == OP_EXECUTION_MODE
+                    && wc >= 3
+                    && words[pos.saturating_add(2)] == mode
+                {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        };
+        let has_arr_len = |words: &[u32], target_len: u32| -> bool {
+            let mut cid = None;
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                let op = (words[pos] & 0xFFFF) as u16;
+                if op == OP_CONSTANT && wc == 4 && words[pos.saturating_add(3)] == target_len {
+                    cid = Some(words[pos.saturating_add(2)]);
+                }
+                if op == OP_TYPE_ARRAY && wc == 4 && Some(words[pos.saturating_add(3)]) == cid {
+                    return true;
+                }
+                pos = pos.saturating_add(wc.max(1));
+            }
+            false
+        };
+
+        let mut budget = IrPassBudget::new(1024);
+        let tess_caps = DeviceCaps {
+            supports_tessellation_shader: true,
+            supports_shader_clip_distance: true,
+            ..DeviceCaps::default()
+        };
+        let tess_cfg = TranslateConfig {
+            device_caps: tess_caps,
+            ..TranslateConfig::default()
+        };
+
+        // 1. TCS with output_vertices == 3: OpTypeArray len == 3, OP_STORE emitted, OutputVertices exec mode.
+        let mut tcs = IrProgram::new(ShaderStage::TessControl);
+        tcs.tess_control = Some(TessControlInfo { output_vertices: 3 });
+        let bt = tcs.new_block();
+        let v0 = tcs.emit(bt, Some(IrType::U32), Inst::ConstU32(0));
+        let f1 = tcs.emit(bt, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        tcs.emit(
+            bt,
+            None,
+            Inst::StoreAttrVertex {
+                attr: AttrId::Position(0),
+                vertex: v0,
+                value: f1,
+            },
+        );
+        tcs.emit(bt, None, Inst::Return);
+        collect_resources(&mut tcs, &mut budget).unwrap();
+        let tcs_spv = emit_spirv_with_config(&tcs, &tess_caps, &tess_cfg).unwrap();
+        assert!(has_arr_len(&tcs_spv, 3));
+        assert!(has_opcode(&tcs_spv, OP_STORE));
+        assert!(has_exec_mode(&tcs_spv, EXEC_MODE_OUTPUT_VERTICES));
+
+        // 2. TES direct metadata validation + Triangles execution mode.
+        let mut tes = IrProgram::new(ShaderStage::TessEval);
+        let be = tes.new_block();
+        tes.emit(be, None, Inst::Return);
+        // Missing caps -> UnsupportedFeature; missing tess_eval metadata -> InvalidSpirv.
+        assert!(matches!(
+            emit_spirv_with_config(&tes, &DeviceCaps::default(), &TranslateConfig::default()),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            emit_spirv_with_config(&tes, &tess_caps, &tess_cfg),
+            Err(ShaderError::InvalidSpirv { .. })
+        ));
+        tes.tess_eval = Some(TessEvalInfo {
+            domain: TessellationDomain::Triangles,
+            spacing: TessellationSpacing::Equal,
+            winding: TessellationWinding::Ccw,
+            point_mode: false,
+        });
+        let eval_spv = emit_spirv_with_config(&tes, &tess_caps, &tess_cfg).unwrap();
+        assert!(has_exec_mode(&eval_spv, EXEC_MODE_TRIANGLES));
+
+        // 3. Fragment shader with user_clip_enable = 0x01:
+        //    - does NOT declare ClipDistance when not read;
+        //    - when InputClipDistance IS read, its array length remains 8 (not 1).
+        let mut fs_no_clip = IrProgram::new(ShaderStage::Fragment);
+        let bf0 = fs_no_clip.new_block();
+        fs_no_clip.emit(bf0, None, Inst::Return);
+        let clip_cfg = TranslateConfig {
+            device_caps: tess_caps,
+            user_clip_enable: 0x01,
+            ..TranslateConfig::default()
+        };
+        let fs0_spv = emit_spirv_with_config(&fs_no_clip, &tess_caps, &clip_cfg).unwrap();
+        let mut has_clip_builtin = false;
+        let mut pos = 5usize;
+        while pos < fs0_spv.len() {
+            let wc = (fs0_spv[pos] >> 16) as usize;
+            if (fs0_spv[pos] & 0xFFFF) as u16 == OP_DECORATE
+                && wc >= 4
+                && fs0_spv[pos.saturating_add(3)] == BUILTIN_CLIP_DISTANCE
+            {
+                has_clip_builtin = true;
+            }
+            pos = pos.saturating_add(wc.max(1));
+        }
+        assert!(!has_clip_builtin);
+
+        let mut fs_in_clip = IrProgram::new(ShaderStage::Fragment);
+        let bf1 = fs_in_clip.new_block();
+        fs_in_clip.emit(
+            bf1,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::ClipDistance(0),
+            },
+        );
+        fs_in_clip.emit(bf1, None, Inst::Return);
+        collect_resources(&mut fs_in_clip, &mut budget).unwrap();
+        let fs1_spv = emit_spirv_with_config(&fs_in_clip, &tess_caps, &clip_cfg).unwrap();
+        assert!(has_arr_len(&fs1_spv, 8));
+        assert!(!has_arr_len(&fs1_spv, 1));
+    }
 }

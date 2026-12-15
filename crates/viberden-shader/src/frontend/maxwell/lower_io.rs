@@ -831,3 +831,92 @@ impl LowerCtx<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::patch_from_byte_offset;
+    use crate::contract::{DeviceCaps, TranslateConfig};
+    use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
+    use crate::header::MaxwellHeader;
+    use crate::ir::{AttrId, Inst};
+
+    const PRED_PT: u64 = 7 << 16;
+    const EXIT: u64 = (0xE300u64 << 48) | PRED_PT | 0x0F;
+
+    #[test]
+    fn w25b_patch_offsets_and_tess_lowering_boundaries() {
+        assert_eq!(
+            patch_from_byte_offset(0x04, 0).unwrap(),
+            AttrId::TessLevelOuter(1)
+        );
+        assert_eq!(
+            patch_from_byte_offset(0x0C, 0).unwrap(),
+            AttrId::TessLevelOuter(3)
+        );
+        assert_eq!(
+            patch_from_byte_offset(0x14, 0).unwrap(),
+            AttrId::TessLevelInner(1)
+        );
+        assert_eq!(
+            patch_from_byte_offset(0x2C, 0).unwrap(),
+            AttrId::PatchGeneric(1, 1)
+        );
+        assert_eq!(
+            patch_from_byte_offset(0x38, 0).unwrap(),
+            AttrId::PatchGeneric(2, 0)
+        );
+
+        let cfg = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_tessellation_shader: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+
+        // output_vertices == 32 is the inclusive upper bound and must succeed.
+        let tcs32_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_tess_control(32)).unwrap();
+        let tcs32_code = pack_bundles(&[EXIT]);
+        let lowered32 = lower_maxwell(&tcs32_hdr, &tcs32_code, &cfg).unwrap();
+        assert_eq!(lowered32.program.tess_control.unwrap().output_vertices, 32);
+
+        // ALD TessCoord (0x2F0) in Vertex stage must fail closed.
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let ald_tess_coord = (0xEFD8u64 << 48) | (0x2F0u64 << 20) | PRED_PT | (255u64 << 8);
+        let vs_bad = pack_bundles(&[ald_tess_coord, EXIT]);
+        assert!(lower_maxwell(&vs_hdr, &vs_bad, &cfg).is_err());
+
+        // Vertex AST emits StoreAttr (NOT StoreAttrVertex), while TCS non-patch AST emits StoreAttrVertex.
+        let ast_pos = (0xEFF0u64 << 48) | (1u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+        let vs_ast = pack_bundles(&[ast_pos, EXIT]);
+        let vs_prog = lower_maxwell(&vs_hdr, &vs_ast, &cfg).unwrap().program;
+        assert!(vs_prog.blocks.iter().any(|b| {
+            b.insts.iter().any(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttr {
+                        attr: AttrId::Position(0),
+                        ..
+                    }
+                )
+            })
+        }));
+        assert!(!vs_prog.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreAttrVertex { .. }))
+        }));
+        let tcs_prog = lower_maxwell(&tcs32_hdr, &vs_ast, &cfg).unwrap().program;
+        assert!(tcs_prog.blocks.iter().any(|b| {
+            b.insts.iter().any(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttrVertex {
+                        attr: AttrId::Position(0),
+                        ..
+                    }
+                )
+            })
+        }));
+    }
+}

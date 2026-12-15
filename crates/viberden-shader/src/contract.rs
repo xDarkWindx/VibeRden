@@ -2075,4 +2075,39 @@ mod tests {
             1 << 15
         );
     }
+
+    #[test]
+    fn tessellation_config_packing_and_user_clip_cache_keys() {
+        assert_eq!(TessellationSpacing::Equal.as_u8(), 0);
+        assert_eq!(TessellationSpacing::FractionalEven.as_u8(), 1);
+        assert_eq!(TessellationSpacing::FractionalOdd.as_u8(), 2);
+        assert_eq!(TessellationWinding::Cw.as_u8(), 0);
+        assert_eq!(TessellationWinding::Ccw.as_u8(), 1);
+
+        let cfg = TessellationConfig {
+            domain: TessellationDomain::Isolines,
+            spacing: TessellationSpacing::FractionalOdd,
+            winding: TessellationWinding::Ccw,
+            point_mode: true,
+            output_vertices: 7,
+        };
+        assert_eq!(
+            cfg.packed(),
+            2u64 | (2u64 << 4) | (1u64 << 8) | (1u64 << 12) | (7u64 << 16)
+        );
+
+        let code = [0u8; 8];
+        let hdr = [0u8; 80];
+        let cfg1 = TranslateConfig {
+            user_clip_enable: 0x01,
+            ..TranslateConfig::default()
+        };
+        let cfg5 = TranslateConfig {
+            user_clip_enable: 0x05,
+            ..TranslateConfig::default()
+        };
+        let k1 = ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg1);
+        let k5 = ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg5);
+        assert_ne!(k1, k5);
+    }
 }

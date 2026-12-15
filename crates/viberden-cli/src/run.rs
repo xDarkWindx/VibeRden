@@ -1041,6 +1041,14 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
 
 type SharedLiveTraceRecorder = Arc<Mutex<Option<LiveTraceRecorder>>>;
 
+fn record_live_trace_drop(recorder: &SharedLiveTraceRecorder) {
+    if let Ok(mut guard) = recorder.lock()
+        && let Some(rec) = guard.as_mut()
+    {
+        rec.record_capture_drop();
+    }
+}
+
 struct RecordingGpuBus<'a> {
     inner: CliGpuMemoryBus<'a>,
     recorder: Option<&'a SharedLiveTraceRecorder>,
@@ -1049,9 +1057,6 @@ struct RecordingGpuBus<'a> {
 impl RecordingGpuBus<'_> {
     fn sync_gpu_access(&self, gpu_va: GpuVAddr, data: &[u8], is_gpu_write: bool) {
         let Some(rec_arc) = self.recorder else {
-            return;
-        };
-        let Some(primary) = self.inner.guards.first() else {
             return;
         };
         if data.is_empty() {
@@ -1063,6 +1068,10 @@ impl RecordingGpuBus<'_> {
         let Some(rec) = guard.as_mut() else {
             return;
         };
+        let Some(primary) = self.inner.guards.first() else {
+            rec.record_capture_drop();
+            return;
+        };
         let mut cur_va = gpu_va.get();
         let mut off = 0_usize;
         let mut rem = u64::try_from(data.len()).unwrap_or(0);
@@ -1070,6 +1079,7 @@ impl RecordingGpuBus<'_> {
         while rem != 0 {
             let Some((guest_va, chunk_u64)) = self.inner.as_space.translate_gpu_va(cur_va, rem)
             else {
+                rec.record_capture_drop();
                 break;
             };
             phys_segs.clear();
@@ -1077,6 +1087,7 @@ impl RecordingGpuBus<'_> {
                 .translate_guest_range(guest_va, ByteLen::new(chunk_u64), &mut phys_segs)
                 .is_err()
             {
+                rec.record_capture_drop();
                 break;
             }
             let mut seg_va = cur_va;
@@ -1090,6 +1101,8 @@ impl RecordingGpuBus<'_> {
                     } else {
                         rec.sync_cpu_bytes(seg.paddr, slice);
                     }
+                } else {
+                    rec.record_capture_drop();
                 }
                 off = off.saturating_add(take);
                 seg_va = seg_va.saturating_add(seg_len);
@@ -5729,29 +5742,35 @@ fn record_vi_present_for_trace(
     recorder: &SharedLiveTraceRecorder,
 ) {
     let Some(tiled_size) = crate::frame_stream::presented_frame_tiled_size(info) else {
+        record_live_trace_drop(recorder);
         return;
     };
     let Some(guest_va) = nvdrv_state.lock().ok().and_then(|nv| {
         let handle = nv.nvmap().get(info.buffer_handle)?;
         resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)
     }) else {
+        record_live_trace_drop(recorder);
         return;
     };
     let Ok(mut guard) = host.open_producer_view(GPU_WRITER_ID) else {
+        record_live_trace_drop(recorder);
         return;
     };
     let mut raw = vec![0_u8; tiled_size];
     if guard.read_bytes(guest_va, &mut raw).is_err() {
+        record_live_trace_drop(recorder);
         return;
     }
     let mut phys_segs = Vec::new();
     let Ok(tiled_len) = u64::try_from(tiled_size) else {
+        record_live_trace_drop(recorder);
         return;
     };
     if guard
         .translate_guest_range(guest_va, ByteLen::new(tiled_len), &mut phys_segs)
         .is_err()
     {
+        record_live_trace_drop(recorder);
         return;
     }
     drop(guard);
@@ -5787,6 +5806,8 @@ fn record_vi_present_for_trace(
     };
     if let Some(layer) = presented_frame_to_layer(info, backing) {
         rec.record_present(layer);
+    } else {
+        rec.record_capture_drop();
     }
 }
 
@@ -17955,5 +17976,94 @@ mod tests {
         .unwrap();
         assert_eq!(rep_loop.stop_reason, StopReason::StepLimitReached);
         assert_eq!(rep_loop.total_steps, 2);
+    }
+
+    #[test]
+    fn recording_gpu_bus_and_vi_present_record_capture_drops_and_fail_finish_closed() {
+        use viberden_hos::services::nvdrv::{NvDrvState, SyncpointTable};
+        use viberden_types::GpuVAddr;
+
+        let tmp = RunTempDir::new("w22p1_capture_drops");
+        let (rec_args, _resolved, recorder) = open_test_live_recorder(tmp.0.join("drop.vrtrace"));
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let nvdrv_state = std::sync::Arc::new(std::sync::Mutex::new(NvDrvState::new()));
+
+        // 1. RecordingGpuBus with empty guards records a capture drop instead of silent return.
+        let as_space = super::OwnedNvGpuAsView::default();
+        let mut syncpoints = SyncpointTable::new();
+        let bus_empty = super::RecordingGpuBus {
+            inner: super::CliGpuMemoryBus {
+                guards: Vec::new(),
+                as_space: &as_space,
+                syncpoints: &mut syncpoints,
+                gpu_time_ns: 0,
+            },
+            recorder: Some(&recorder),
+        };
+        bus_empty.sync_gpu_access(GpuVAddr::new(0x10_0000), &[1, 2, 3, 4], false);
+        drop(bus_empty);
+        assert_eq!(
+            recorder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .trace_capture_drops(),
+            1
+        );
+
+        // 2. RecordingGpuBus with unmapped GPU VA records a capture drop.
+        let guard = host.open_producer_view(super::GPU_WRITER_ID).unwrap();
+        let bus_unmapped = super::RecordingGpuBus {
+            inner: super::CliGpuMemoryBus {
+                guards: vec![guard],
+                as_space: &as_space,
+                syncpoints: &mut syncpoints,
+                gpu_time_ns: 0,
+            },
+            recorder: Some(&recorder),
+        };
+        bus_unmapped.sync_gpu_access(GpuVAddr::new(0x20_0000), &[5, 6, 7, 8], true);
+        drop(bus_unmapped);
+        assert_eq!(
+            recorder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .trace_capture_drops(),
+            2
+        );
+
+        // 3. record_vi_present_for_trace with unknown nvmap handle records a capture drop.
+        let bad_info = viberden_hos::PresentedFrameInfo {
+            frame_number: 1,
+            width: 4,
+            height: 2,
+            stride: 4,
+            format: crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            buffer_handle: 0xDEAD_BEEF,
+            offset: 0,
+            transform: 0,
+            crop: [0; 4],
+        };
+        super::record_vi_present_for_trace(&host, &nvdrv_state, bad_info, &recorder);
+        assert_eq!(
+            recorder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .trace_capture_drops(),
+            3
+        );
+
+        // 4. finish_and_publish_live_trace fails closed when trace_capture_drops > 0.
+        let err =
+            super::finish_and_publish_live_trace(Some(&rec_args), Some(recorder)).unwrap_err();
+        assert!(err.contains("dropped"), "err={err}");
+        assert!(!rec_args.out_trace.exists());
+        teardown_host_memory(&host).unwrap();
     }
 }

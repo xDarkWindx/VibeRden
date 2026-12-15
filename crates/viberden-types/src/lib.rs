@@ -29,9 +29,10 @@ pub use addr::{
 };
 pub use cache_padded::CachePadded;
 pub use cpu::{
-    ActiveInterrupts, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
-    CpuInterruptHandle, CpuMemoryFault, CpuStateError, DataCacheOp, FpRoundingMode, Fpcr, Fpsr,
-    GPR_COUNT, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptControlError,
+    A32_EXT_REG_COUNT, A32_GPR_COUNT, ActiveInterrupts, Cpsr, CpuContext, CpuContextA32,
+    CpuControlError, CpuCore, CpuCoreA32, CpuEnv, CpuInterruptController, CpuInterruptHandle,
+    CpuMemoryFault, CpuStateError, DataCacheOp, FpRoundingMode, Fpcr, Fpscr, Fpsr, GPR_COUNT,
+    GuestArch, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptControlError,
     InterruptMask, InterruptWake, MemoryAccessKind, MemoryFaultKind, Pstate, SIMD_COUNT,
     u128_from_le_u64_pair, u128_to_le_u64_pair,
 };

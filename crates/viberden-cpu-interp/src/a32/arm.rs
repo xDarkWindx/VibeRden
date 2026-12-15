@@ -84,7 +84,7 @@ fn exec_arm_uncond<E: CpuEnv>(
     if (opcode & 0xFE00_0000) == 0xFA00_0000 {
         let half_bit = (opcode >> 23) & 2;
         let imm24 = opcode & 0x00FF_FFFF;
-        let offset = sign_extend_32((imm24 << 2) | half_bit, 26).cast_unsigned();
+        let offset = sign_extend_32((imm24 << 2).wrapping_add(half_bit), 26).cast_unsigned();
         core.set_reg(14, pc.wrapping_add(4));
         core.ctx.cpsr.set_t(true);
         core.set_reg(15, pc.wrapping_add(8).wrapping_add(offset) & !1);
@@ -100,7 +100,10 @@ fn exec_arm_group0<E: CpuEnv>(
     opcode: u32,
 ) -> Option<HaltReason> {
     if (opcode & 0x0FF0_00F0) == 0x0120_0070 {
-        let imm16 = trunc_u16(((opcode >> 4) & 0xFFF0) | (opcode & 0xF));
+        if (opcode >> 28) != 0xE {
+            return Some(arm_unsupported(pc, opcode));
+        }
+        let imm16 = trunc_u16(((opcode >> 4) & 0xFFF0).wrapping_add(opcode & 0xF));
         return Some(HaltReason::Breakpoint {
             pc: GuestVAddr::new(u64::from(pc)),
             imm: imm16,
@@ -116,7 +119,7 @@ fn exec_arm_group0<E: CpuEnv>(
         core.write_pc_interwork(target);
         return None;
     }
-    if (opcode & 0x0F80_00F0) == 0x0180_0090 {
+    if (opcode & 0x0F80_0FF0) == 0x0180_0F90 {
         return exec_arm_exclusive(core, env, pc, opcode);
     }
     if (opcode & 0x0FC0_00F0) == 0x0000_0090 {
@@ -142,7 +145,7 @@ fn exec_arm_group0<E: CpuEnv>(
         core.set_reg(15, pc.wrapping_add(4));
         return None;
     }
-    if (opcode & 0x0E00_0090) == 0x0000_0090 && ((opcode >> 5) & 0x3) != 0 {
+    if (opcode & 0x0E00_0090) == 0x0000_0090 {
         return exec_arm_ldst_extra(core, env, pc, opcode);
     }
     if (opcode & (1 << 4)) == 0 {
@@ -164,9 +167,9 @@ fn exec_arm_group1<E: CpuEnv>(core: &mut InterpA32<E>, pc: u32, opcode: u32) -> 
     if (opcode & 0x0FB0_0000) == 0x0300_0000 {
         let is_top = (opcode & (1 << 22)) != 0;
         let rd = ((opcode >> 12) & 0xF) as usize;
-        let imm16 = ((opcode >> 4) & 0xF000) | (opcode & 0xFFF);
+        let imm16 = ((opcode >> 4) & 0xF000).wrapping_add(opcode & 0xFFF);
         if is_top {
-            let merged = (core.reg(rd) & 0x0000_FFFF) | (imm16 << 16);
+            let merged = (core.reg(rd) & 0x0000_FFFF).wrapping_add(imm16 << 16);
             core.set_reg(rd, merged);
         } else {
             core.set_reg(rd, imm16);
@@ -238,16 +241,19 @@ fn exec_arm_dp<E: CpuEnv>(
         _ => (!rhs, true, shifter_c, old_v),
     };
 
-    if set_flags && rd != 15 {
+    if write_rd && rd == 15 {
+        if set_flags {
+            return Some(arm_unsupported(pc, opcode));
+        }
+        core.write_pc_interwork(result);
+        return None;
+    }
+    if set_flags {
         core.ctx
             .cpsr
             .set_nzcv((result >> 31) != 0, result == 0, new_c, new_v);
     }
     if write_rd {
-        if rd == 15 {
-            core.set_reg(15, result & !3);
-            return None;
-        }
         core.set_reg(rd, result);
     }
     core.set_reg(15, pc.wrapping_add(4));
@@ -368,7 +374,7 @@ fn exec_arm_ldst_extra<E: CpuEnv>(
     let op2 = (opcode >> 5) & 0x3;
 
     let offset = if imm_flag {
-        ((opcode >> 4) & 0xF0) | (opcode & 0xF)
+        ((opcode >> 4) & 0xF0).wrapping_add(opcode & 0xF)
     } else {
         core.reg((opcode & 0xF) as usize)
     };
@@ -581,7 +587,7 @@ fn exec_arm_exclusive<E: CpuEnv>(
             }
             (1, Some(r)) if r.addr == addr && r.width == 8 => {
                 let hi = core.reg(rt.saturating_add(1));
-                let val = u64::from(core.reg(rt)) | (u64::from(hi) << 32);
+                let val = u64::from(core.reg(rt)).wrapping_add(u64::from(hi) << 32);
                 match env.write_exclusive_u64(va, val, r.expected) {
                     Ok(ok) => ok,
                     Err(fault) => return Some(mem_fault(pc, fault)),
@@ -647,6 +653,7 @@ fn exec_arm_group7<E: CpuEnv>(
             });
         }
         core.set_reg(15, pc.wrapping_add(4));
+        env.add_ticks(1);
         return Some(HaltReason::Svc {
             imm: trunc_u16(imm24),
         });

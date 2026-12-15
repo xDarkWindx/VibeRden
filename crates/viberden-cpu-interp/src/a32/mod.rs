@@ -149,15 +149,21 @@ impl<E: CpuEnv> InterpA32<E> {
 
     pub(super) fn exec_cp15_mrc(&mut self, op: Cp15WordOp) -> Result<(), HaltReason> {
         if op.opc1 == 0 && op.crn == 13 && op.crm == 0 {
-            if op.opc2 == 2 {
-                if op.rt != 15 {
-                    self.set_reg(op.rt, self.ctx.tpidr_urw);
-                }
-                return Ok(());
-            }
-            if op.opc2 == 3 {
-                if op.rt != 15 {
-                    self.set_reg(op.rt, self.ctx.tpidr_uro);
+            let val = match op.opc2 {
+                2 => Some(self.ctx.tpidr_urw),
+                3 => Some(self.ctx.tpidr_uro),
+                _ => None,
+            };
+            if let Some(word) = val {
+                if op.rt == 15 {
+                    self.ctx.cpsr.set_nzcv(
+                        (word & (1 << 31)) != 0,
+                        (word & (1 << 30)) != 0,
+                        (word & (1 << 29)) != 0,
+                        (word & (1 << 28)) != 0,
+                    );
+                } else {
+                    self.set_reg(op.rt, word);
                 }
                 return Ok(());
             }
@@ -170,6 +176,12 @@ impl<E: CpuEnv> InterpA32<E> {
     }
 
     pub(super) fn exec_cp15_mcr(&mut self, env: &mut E, op: Cp15WordOp) -> Result<(), HaltReason> {
+        if op.rt == 15 {
+            return Err(HaltReason::UnsupportedInstruction {
+                pc: GuestVAddr::new(u64::from(op.pc)),
+                opcode: op.opcode,
+            });
+        }
         if op.opc1 == 0 {
             if op.crn == 7 && op.crm == 5 && op.opc2 == 4 {
                 env.instruction_barrier();

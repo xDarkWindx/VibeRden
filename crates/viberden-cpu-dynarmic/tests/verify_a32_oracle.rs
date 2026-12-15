@@ -10,7 +10,8 @@
 use std::ptr;
 
 use viberden_cpu_dynarmic::abi::{
-    CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS, CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD,
+    CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS, CONFIG_FLAG_ENABLE_PAUTH_RETURNS,
+    CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_HOOK_DATA_CACHE_OPS,
     CONFIG_FLAG_HOOK_ISB, DEFAULT_CODE_CACHE_SIZE,
 };
 use viberden_cpu_dynarmic::{
@@ -21,7 +22,7 @@ use viberden_cpu_interp::InterpA32;
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
     Cpsr, CpuContextA32, CpuCoreA32, CpuEnv, CpuMemoryFault, DataCacheOp, Fpscr, HaltReason,
-    InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
+    InstructionCacheOp, InterruptMask, MemoryAccessKind, MemoryFaultKind,
 };
 
 const CODE_BASE: u32 = 0x0001_0000;
@@ -366,12 +367,24 @@ fn run_lockstep(
         assert_eq!(c_jit.r, c_int.r, "GPR mismatch at step {step_idx}");
         assert_eq!(c_jit.cpsr, c_int.cpsr, "CPSR mismatch at step {step_idx}");
         assert_eq!(
+            c_jit.fpscr, c_int.fpscr,
+            "FPSCR mismatch at step {step_idx}"
+        );
+        assert_eq!(
+            c_jit.ext_regs, c_int.ext_regs,
+            "ExtRegs mismatch at step {step_idx}"
+        );
+        assert_eq!(
             c_jit.tpidr_urw, c_int.tpidr_urw,
             "TPIDRURW mismatch at step {step_idx}"
         );
         assert_eq!(
             c_jit.tpidr_uro, c_int.tpidr_uro,
             "TPIDRURO mismatch at step {step_idx}"
+        );
+        assert_eq!(
+            jit_env.ticks_used, interp_env.ticks_used,
+            "ticks_used mismatch at step {step_idx}"
         );
         assert_eq!(
             jit_env.data, interp_env.data,
@@ -421,7 +434,6 @@ fn a32_oracle_arm_alu_flags_movw_movt_mul_and_cond() {
 fn a32_oracle_arm_thumb_interworking_and_thumb2() {
     let mut env = FlatA32Env::new(100);
     // ARM entry at CODE_BASE + 0x00: load Thumb target (CODE_BASE + 0x21) and BLX r0.
-    let thumb_addr = CODE_BASE + 0x20;
     env.write_arm(
         0x00,
         &[
@@ -435,7 +447,6 @@ fn a32_oracle_arm_thumb_interworking_and_thumb2() {
     // Thumb-16 + Thumb-2 routine at CODE_BASE + 0x20:
     // PUSH {r4, lr}; MOVS r1, #10; ADDS r1, r1, #5; LSLS r1, r1, #1;
     // MOVW.W r4, #0x1234; POP {r4, pc} (interworks back to ARM!).
-    let _ = thumb_addr;
     env.write_thumb(
         0x20,
         &[
@@ -726,4 +737,299 @@ fn a32_vfp_and_neon32_opts_all_vs_cpu_jit_off_and_standard_fpscr() {
         vfp_opt.ext_regs[9], 0x7FC1_2345,
         "VFP DN=0 must preserve custom qNaN payload"
     );
+}
+
+#[test]
+fn a32_b1_multi_inst_run_cp15_trap_preserves_fpscr_and_exact_pc_opcode_ticks() {
+    let mut env = FlatA32Env::new(100);
+    env.write_arm(
+        0,
+        &[
+            0xE280_0001, // ADD r0, r0, #1
+            0xEE0D_0F70, // MCR p15, 0, r0, c13, c0, 3 (read-only TPIDRURO -> trap!)
+            0xE280_0001, // ADD r0, r0, #1 (must NOT execute)
+        ],
+    );
+    let (_mon, mut jit) = make_dynarmic_a32(false);
+    let mut init = CpuContextA32::default();
+    init.set_pc(CODE_BASE);
+    init.fpscr = Fpscr::from_raw(0x0180_0000); // FZ=1, RMode=2 (RM)
+    jit.set_context(&init).expect("set_context");
+
+    let halt = jit.run(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE + 4)),
+            opcode: 0xEE0D_0F70,
+        }
+    );
+    let out = jit.context().expect("context");
+    assert_eq!(
+        out.r[0], 1,
+        "first ADD must execute once, trailing ADD must not"
+    );
+    assert_eq!(out.pc(), CODE_BASE + 4);
+    assert_eq!(
+        out.fpscr.raw(),
+        0x0180_0000,
+        "FPSCR must be preserved across trap"
+    );
+    assert_eq!(
+        env.ticks_used, 1,
+        "exact ticks_used == 1 for [ADD; trapped MCR]"
+    );
+}
+
+#[test]
+fn a32_b2_d5_hot_loop_interrupt_and_fpscr_across_svc_no_cycle_counting() {
+    // (a) Hot `B .` loop with BlockLinking + enable_cycle_counting=1 interrupted promptly.
+    let mut env_loop = FlatA32Env::new(100_000_000);
+    env_loop.write_arm(0, &[0xEAFF_FFFE]); // B .
+    let (_mon1, mut jit_loop) = make_dynarmic_a32(false);
+    let mut init = CpuContextA32::default();
+    init.set_pc(CODE_BASE);
+    jit_loop.set_context(&init).expect("set_context");
+
+    let irq_handle = jit_loop.interrupt_handle();
+    let waker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        irq_handle.request(InterruptMask::IRQ);
+    });
+    let halt = jit_loop.run(&mut env_loop);
+    waker.join().expect("waker join");
+    assert!(
+        matches!(halt, HaltReason::Interrupt(_)),
+        "expected Interrupt on hot B . loop, got {halt:?}"
+    );
+    assert!(
+        env_loop.ticks_used < 100_000_000,
+        "interrupt must preempt hot B . loop before exhausting 100M budget (used={})",
+        env_loop.ticks_used
+    );
+
+    // (b) Non-zero FPSCR preserved across SVC with enable_cycle_counting = 0 (Fast mode).
+    let image = process_image_registry()
+        .load_from_path(DynarmicImageKind::Base, base_library_path())
+        .expect("load base");
+    let mon2 = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+    let cfg = ViberdenCpuConfig {
+        abi_version: 1,
+        struct_size: 80,
+        cntfrq_el0: 19_200_000,
+        address_space_bits: 32,
+        fastmem_address_space_bits: 0,
+        code_cache_size: DEFAULT_CODE_CACHE_SIZE,
+        processor_id: 0,
+        processor_count: 1,
+        exclusive_monitor: mon2.raw_ptr(),
+        fastmem_arena_ptr: ptr::null_mut(),
+        fastmem_arena_size: 0,
+        cpu_jit_off_mask: 0,
+        host_feature_mask: 0,
+        enable_cycle_counting: 0,
+        check_halt_on_memory_access: 1,
+        detect_misaligned_vaddr: 0,
+        fastmem_fault_site_mode: 0,
+        config_flags: CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD | CONFIG_FLAG_HOOK_ISB,
+    };
+    let mut jit_fast =
+        DynarmicA32::new(image, &mon2, &cfg, CoreExecutionMode::Fast).expect("create fast");
+    let mut env_svc = FlatA32Env::new(100);
+    env_svc.write_arm(0, &[0xEF00_0001, 0xEF00_0002]);
+    init.fpscr = Fpscr::from_raw(0x0180_0000);
+    jit_fast.set_context(&init).expect("set fast");
+    assert_eq!(jit_fast.run(&mut env_svc), HaltReason::Svc { imm: 1 });
+    assert_eq!(
+        jit_fast.context().expect("ctx after svc1").fpscr.raw(),
+        0x0180_0000
+    );
+    assert_eq!(jit_fast.run(&mut env_svc), HaltReason::Svc { imm: 2 });
+    assert_eq!(
+        jit_fast.context().expect("ctx after svc2").fpscr.raw(),
+        0x0180_0000
+    );
+}
+
+#[test]
+fn a32_b3_thumb2_page_straddle_no_execute_fault_and_udfw_mcr_opcode() {
+    // (a) Thumb-2 32-bit instruction straddling end of mapped code (2nd halfword unmapped).
+    let mut env_straddle = FlatA32Env::new(100);
+    let straddle_off = u32::try_from(MEM_SIZE - 2).unwrap();
+    env_straddle.write_thumb(straddle_off, &[0xF241]); // 1st halfword of MOVW.W
+    let mut ctx = CpuContextA32::default();
+    ctx.cpsr.set_t(true);
+    ctx.set_pc(CODE_BASE + straddle_off);
+    let (halt, _, _) = run_lockstep(&env_straddle, &ctx, 4);
+    assert!(
+        matches!(halt, HaltReason::MemoryFault { .. }),
+        "expected MemoryFault on Thumb-2 straddle, got {halt:?}"
+    );
+
+    // (b) Thumb-2 UDF.W (0xF7F0_A000) -> full 32-bit opcode UndefinedInstruction.
+    let mut env_udf = FlatA32Env::new(100);
+    env_udf.write_thumb(0, &[0xF7F0, 0xA000]);
+    ctx.set_pc(CODE_BASE);
+    let (halt_udf, _, _) = run_lockstep(&env_udf, &ctx, 4);
+    assert_eq!(
+        halt_udf,
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: 0xF7F0_A000,
+        }
+    );
+
+    // (c) Thumb-2 MCR TPIDRURO (0xEE0D_0F70) -> full 32-bit opcode UndefinedInstruction.
+    let mut env_mcr = FlatA32Env::new(100);
+    env_mcr.write_thumb(0, &[0xEE0D, 0x0F70]);
+    let (halt_mcr, _, _) = run_lockstep(&env_mcr, &ctx, 4);
+    assert_eq!(
+        halt_mcr,
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: 0xEE0D_0F70,
+        }
+    );
+}
+
+#[test]
+fn a32_b4_thumb2_bl_mov_pc_lr_interwork_mrc_r15_and_stl_guard() {
+    // 1. Thumb-2 BL to +8 (callee returns via BX lr) + ARM MOV pc, lr interworking!
+    let mut env = FlatA32Env::new(100);
+    // ARM entry at +0x00: MOV lr, #(CODE_BASE + 0x21); MOV pc, lr (interworks ARM -> Thumb!)
+    env.write_arm(
+        0x00,
+        &[
+            0xE300_E021, // MOVW lr, #0x0021
+            0xE340_E001, // MOVT lr, #0x0001 -> CODE_BASE + 0x21 (Thumb)
+            0xE1A0_F00E, // MOV  pc, lr (ALUWritePC ARM -> Thumb!)
+        ],
+    );
+    // Thumb at +0x20: BL +0x28; SVC #0x33
+    // pc = 0x10020, pc+4 = 0x10024, target = 0x10028 -> offset = +4 (imm11 = 2)
+    env.write_thumb(
+        0x20,
+        &[
+            0xF000, 0xF802, // BL +4 -> CODE_BASE + 0x28
+            0xDF33, // SVC #0x33
+            0xBF00, // padding NOP at +0x26
+            0x202A, // +0x28: MOVS r0, #42
+            0x4770, // +0x2A: BX lr
+        ],
+    );
+    let mut ctx = CpuContextA32::default();
+    ctx.set_pc(CODE_BASE);
+    let (halt, out, _) = run_lockstep(&env, &ctx, 16);
+    assert_eq!(halt, HaltReason::Svc { imm: 0x33 });
+    assert_eq!(out.r[0], 42);
+    assert!(out.cpsr.t());
+
+    // 2. MRC p15, 0, r15, c13, c0, 3 updates CPSR.NZCV from bits [31:28].
+    let mut env_mrc = FlatA32Env::new(100);
+    env_mrc.write_arm(0, &[0xEE1D_FF70, 0xEF00_0034]);
+    let mut ctx_mrc = CpuContextA32::default();
+    ctx_mrc.set_pc(CODE_BASE);
+    ctx_mrc.tpidr_uro = 0xA000_0000; // N=1, Z=0, C=1, V=0
+    let (halt_mrc, out_mrc, _) = run_lockstep(&env_mrc, &ctx_mrc, 8);
+    assert_eq!(halt_mrc, HaltReason::Svc { imm: 0x34 });
+    assert!(out_mrc.cpsr.n());
+    assert!(!out_mrc.cpsr.z());
+    assert!(out_mrc.cpsr.c());
+    assert!(!out_mrc.cpsr.v());
+
+    // 3. ARM STL r1, [r0] (0xE180_FC91) must NOT be misdecoded as STREX in InterpA32.
+    let mut env_stl = FlatA32Env::new(100);
+    env_stl.write_arm(0, &[0xE180_FC91]);
+    let mut interp = InterpA32::<FlatA32Env>::new();
+    let mut ctx_stl = CpuContextA32::default();
+    ctx_stl.set_pc(CODE_BASE);
+    ctx_stl.r[0] = DATA_BASE;
+    interp.set_context(&ctx_stl).expect("set");
+    assert_eq!(
+        interp.step(&mut env_stl),
+        HaltReason::UnsupportedInstruction {
+            pc: GuestVAddr::new(u64::from(CODE_BASE)),
+            opcode: 0xE180_FC91,
+        }
+    );
+}
+
+#[test]
+fn a32_b5_and_d2_config_validation_and_4gib_cache_invalidation() {
+    let image = process_image_registry()
+        .load_from_path(DynarmicImageKind::Base, base_library_path())
+        .expect("load base");
+    let monitor = ExclusiveMonitor::new(image.clone(), 1).expect("monitor");
+    let base_cfg = ViberdenCpuConfig {
+        abi_version: 1,
+        struct_size: 80,
+        cntfrq_el0: 19_200_000,
+        address_space_bits: 32,
+        fastmem_address_space_bits: 0,
+        code_cache_size: DEFAULT_CODE_CACHE_SIZE,
+        processor_id: 0,
+        processor_count: 1,
+        exclusive_monitor: monitor.raw_ptr(),
+        fastmem_arena_ptr: ptr::null_mut(),
+        fastmem_arena_size: 0,
+        cpu_jit_off_mask: 0,
+        host_feature_mask: 0,
+        enable_cycle_counting: 1,
+        check_halt_on_memory_access: 1,
+        detect_misaligned_vaddr: 0,
+        fastmem_fault_site_mode: 0,
+        config_flags: CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD | CONFIG_FLAG_HOOK_ISB,
+    };
+
+    let mut bad_bits = base_cfg;
+    bad_bits.address_space_bits = 36;
+    assert!(
+        DynarmicA32::<FlatA32Env>::new(
+            image.clone(),
+            &monitor,
+            &bad_bits,
+            CoreExecutionMode::Exact
+        )
+        .is_err()
+    );
+
+    let mut bad_misalign = base_cfg;
+    bad_misalign.detect_misaligned_vaddr = 1;
+    assert!(
+        DynarmicA32::<FlatA32Env>::new(
+            image.clone(),
+            &monitor,
+            &bad_misalign,
+            CoreExecutionMode::Exact
+        )
+        .is_err()
+    );
+
+    let mut bad_dc = base_cfg;
+    bad_dc.config_flags |= CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+    assert!(
+        DynarmicA32::<FlatA32Env>::new(image.clone(), &monitor, &bad_dc, CoreExecutionMode::Exact)
+            .is_err()
+    );
+
+    let mut bad_pauth = base_cfg;
+    bad_pauth.config_flags |= CONFIG_FLAG_ENABLE_PAUTH_RETURNS;
+    assert!(
+        DynarmicA32::<FlatA32Env>::new(
+            image.clone(),
+            &monitor,
+            &bad_pauth,
+            CoreExecutionMode::Exact
+        )
+        .is_err()
+    );
+
+    let mut core =
+        DynarmicA32::<FlatA32Env>::new(image, &monitor, &base_cfg, CoreExecutionMode::Exact)
+            .expect("valid A32 core");
+    // [D2]: full 4 GiB range and high wrap-around range must not wrap or fail.
+    core.invalidate_cache_range(GuestVAddr::new(0), ByteLen::new(1_u64 << 32))
+        .expect("4 GiB range");
+    core.invalidate_cache_range(GuestVAddr::new(0xFFFF_FFF0), ByteLen::new(0x100))
+        .expect("wrap-around clamp");
 }

@@ -198,7 +198,7 @@ fn exec_t16_dp_or_special<E: CpuEnv>(
 
     let sub = (op >> 8) & 0x3;
     let rm = ((op >> 3) & 0xF) as usize;
-    let rdn = (((op >> 4) & 0x8) | (op & 0x7)) as usize;
+    let rdn = (((op >> 4) & 0x8).wrapping_add(op & 0x7)) as usize;
     let rm_val = if rm == 15 {
         pc.wrapping_add(4)
     } else {
@@ -235,7 +235,7 @@ fn exec_t16_dp_or_special<E: CpuEnv>(
         _ => {
             let link = (op & (1 << 7)) != 0;
             if link {
-                core.set_reg(14, pc.wrapping_add(2) | 1);
+                core.set_reg(14, pc.wrapping_add(3));
             }
             core.write_pc_interwork(rm_val);
             return None;
@@ -422,6 +422,7 @@ fn exec_t16_cond_branch_or_svc<E: CpuEnv>(
         core.exclusive = None;
         env.clear_exclusive();
         core.set_reg(15, pc.wrapping_add(2));
+        env.add_ticks(1);
         return Some(HaltReason::Svc {
             imm: trunc_u16(op & 0xFF),
         });
@@ -448,7 +449,7 @@ fn exec_thumb32<E: CpuEnv>(
     hw1: u16,
     hw2: u16,
 ) -> Option<HaltReason> {
-    let full = (u32::from(hw1) << 16) | u32::from(hw2);
+    let full = (u32::from(hw1) << 16).wrapping_add(u32::from(hw2));
 
     if full == 0xF3BF_8F2F {
         core.exclusive = None;
@@ -468,8 +469,19 @@ fn exec_thumb32<E: CpuEnv>(
             return None;
         }
     }
-    if (hw1 & 0xF800) == 0xF000 && (hw2 & 0xD000) == 0xC000 {
+    // Thumb-2 UDF.W: 1111 0111 1111 imm4 | 1010 imm12
+    if (hw1 & 0xFFF0) == 0xF7F0 && (hw2 & 0xF000) == 0xA000 {
+        return Some(HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(u64::from(pc)),
+            opcode: full,
+        });
+    }
+    // Thumb-2 BL (hw2 & 0xD000 == 0xD000) / BLX imm (hw2 & 0xD000 == 0xC000)
+    if (hw1 & 0xF800) == 0xF000 && (hw2 & 0xC000) == 0xC000 {
         let is_bl = (hw2 & 0x1000) != 0;
+        if !is_bl && (hw2 & 1) != 0 {
+            return Some(thumb_unsupported(pc, full));
+        }
         let sign_bit = u32::from((hw1 >> 10) & 1);
         let j1 = u32::from((hw2 >> 13) & 1);
         let j2 = u32::from((hw2 >> 11) & 1);
@@ -477,9 +489,13 @@ fn exec_thumb32<E: CpuEnv>(
         let i2 = (!(j2 ^ sign_bit)) & 1;
         let imm10 = u32::from(hw1 & 0x3FF);
         let imm11 = u32::from(hw2 & 0x7FF);
-        let raw = (sign_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+        let raw = (sign_bit << 24)
+            .wrapping_add(i1 << 23)
+            .wrapping_add(i2 << 22)
+            .wrapping_add(imm10 << 12)
+            .wrapping_add(imm11 << 1);
         let offset = sign_extend_32(raw, 25).cast_unsigned();
-        core.set_reg(14, pc.wrapping_add(4) | 1);
+        core.set_reg(14, pc.wrapping_add(5));
         if is_bl {
             core.set_reg(15, pc.wrapping_add(4).wrapping_add(offset));
         } else {
@@ -495,9 +511,12 @@ fn exec_thumb32<E: CpuEnv>(
         let imm3 = u32::from((hw2 >> 12) & 0x7);
         let rd = ((hw2 >> 8) & 0xF) as usize;
         let imm8 = u32::from(hw2 & 0xFF);
-        let imm16 = (imm4 << 12) | (i_bit << 11) | (imm3 << 8) | imm8;
+        let imm16 = (imm4 << 12)
+            .wrapping_add(i_bit << 11)
+            .wrapping_add(imm3 << 8)
+            .wrapping_add(imm8);
         if is_top {
-            let merged = (core.reg(rd) & 0x0000_FFFF) | (imm16 << 16);
+            let merged = (core.reg(rd) & 0x0000_FFFF).wrapping_add(imm16 << 16);
             core.set_reg(rd, merged);
         } else {
             core.set_reg(rd, imm16);
@@ -578,5 +597,5 @@ fn exec_thumb32<E: CpuEnv>(
         return None;
     }
 
-    Some(thumb_unsupported(pc, u32::from(hw1)))
+    Some(thumb_unsupported(pc, full))
 }

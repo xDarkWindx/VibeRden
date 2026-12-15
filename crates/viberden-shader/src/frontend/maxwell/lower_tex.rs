@@ -1038,8 +1038,23 @@ impl LowerCtx<'_> {
                     detail: "TLD.MS only supports 2D multisample target",
                 });
             }
+            if has_lod {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TLD.MS does not support explicit LOD",
+                });
+            }
             TexTarget::Color2DMs
         } else {
+            if matches!(
+                base_target,
+                TexTarget::ColorCube | TexTarget::ColorArrayCube
+            ) {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TLD does not support cube texture targets",
+                });
+            }
             base_target
         };
         let mut meta_reg = reg_field(raw, 20);
@@ -2476,6 +2491,43 @@ mod tests {
                     .any(|n| matches!(n.inst, Inst::PackHalf2x16 { .. })),
                 is_f16
             );
+        }
+
+        // [B1] TLD rejects Cube/ArrayCube targets and TLD.MS with explicit LOD.
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x000F, false)).unwrap();
+        let tld_cube = (0xDC00u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (6u64 << 28) // Cube
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let tld_cube_arr = (0xDC00u64 << 48)
+            | (7u64 << 51)
+            | (0xFu64 << 31)
+            | (7u64 << 28) // ArrayCube
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        let tld_ms_lod = (0xDC00u64 << 48)
+            | (1u64 << 55) // has_lod
+            | (7u64 << 51)
+            | (1u64 << 50) // multisample
+            | (0xFu64 << 31)
+            | (2u64 << 28) // 2D
+            | (6u64 << 20)
+            | PT
+            | (4u64 << 8);
+        for bad in [tld_cube, tld_cube_arr, tld_ms_lod] {
+            assert!(matches!(
+                lower_maxwell(
+                    &hdr,
+                    &pack_bundles(&[bad, EXIT]),
+                    &TranslateConfig::default()
+                ),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
         }
     }
 }

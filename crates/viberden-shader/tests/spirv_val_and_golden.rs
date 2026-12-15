@@ -4254,4 +4254,23 @@ fn spirv_val_validates_w22c_tld4_txd_and_txq_3d() {
     let stream_txq3d = build_stream(fs_hdr, &[texs_3d, txq_dim, enc_exit()]);
     let res_txq3d = translate_maxwell_to_spirv(&stream_txq3d, &cfg).unwrap();
     assert_spirv_val_ok("w22c_txq_3d_inherits_target", &res_txq3d.spirv);
+
+    // [B1] TLDS enc 6 (2DMS) + TXQ 0xF (levels) validates with spirv-val (emits ConstU32(1), not OpImageQueryLevels).
+    let tlds_2dms = (0xD200u64 << 48)
+        | (1u64 << 59)
+        | (6u64 << 53)
+        | (4u64 << 50)
+        | (2u64 << 28)
+        | (6u64 << 20)
+        | PRED_PT
+        | (4u64 << 8);
+    let stream_ms_txq = build_stream(fs_hdr, &[tlds_2dms, txq_dim, enc_exit()]);
+    let res_ms_txq = translate_maxwell_to_spirv(&stream_ms_txq, &cfg).unwrap();
+    assert_spirv_val_ok("w22c_b1_tlds_2dms_txq_levels", &res_ms_txq.spirv);
+
+    // [D3] TXD with unnormalized_tex_mask = 1 validates with spirv-val.
+    let mut cfg_un = cfg;
+    cfg_un.unnormalized_tex_mask = 1;
+    let res_txd_un = translate_maxwell_to_spirv(&stream_txd, &cfg_un).unwrap();
+    assert_spirv_val_ok("w22c_d3_txd_unnormalized", &res_txd_un.spirv);
 }

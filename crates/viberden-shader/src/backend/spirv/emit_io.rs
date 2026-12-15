@@ -690,6 +690,21 @@ fn emit_aoffi_operand(
         }
     }
     if all_const {
+        if allow_runtime_offset
+            && const_vals
+                .iter()
+                .take(dims)
+                .any(|&v| !(-8..=7).contains(&v))
+        {
+            if !b.device_caps.supports_image_gather_extended {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "TLD4 AOFFI outside [-8, 7] requires VkPhysicalDeviceFeatures::shaderImageGatherExtended",
+                });
+            }
+            b.capabilities
+                .enable(SpvCapabilities::IMAGE_GATHER_EXTENDED);
+        }
         if dims == 1 {
             let cid = b.const_i32(const_vals[0]);
             return Ok(Some((IMAGE_OPERAND_CONST_OFFSET, cid)));
@@ -959,15 +974,48 @@ fn emit_sample_tex_grad_general(
     let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
 
     let dims = usize::from(target.spatial_dims());
+    let unnorm_size_f: Option<[u32; 3]> = if b.is_tex_unnormalized(rank)
+        && !matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube)
+    {
+        let lod0 = b.const_u32(0);
+        let size_vec = emit_query_size_vec(b, target, si_id, lod0);
+        let size_comps = query_size_components(target);
+        let mut f_dims = [0u32; 3];
+        for (i, slot) in f_dims.iter_mut().enumerate().take(dims) {
+            let dim_u = if size_comps == 1 {
+                size_vec
+            } else {
+                let d = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[b.ty_u32, d, size_vec, u32::try_from(i).unwrap_or(0)],
+                );
+                d
+            };
+            let dim_f = b.alloc_id();
+            push_op(&mut b.body, OP_CONVERT_U_TO_F, &[b.ty_f32, dim_f, dim_u]);
+            *slot = dim_f;
+        }
+        Some(f_dims)
+    } else {
+        None
+    };
     let build_grad =
         |b: &mut SpirvBuilder, arr: [Option<ValueId>; 3]| -> Result<u32, ShaderError> {
             let mut gids = [0u32; 3];
-            for (slot, opt_v) in gids.iter_mut().zip(arr.iter()).take(dims) {
+            for (i, (slot, opt_v)) in gids.iter_mut().zip(arr.iter()).take(dims).enumerate() {
                 let vid = opt_v.ok_or(ShaderError::InvalidSpirv {
                     word_offset: 0,
                     reason: "missing gradient component",
                 })?;
-                *slot = lookup_val(vid, val_map)?;
+                let mut g = lookup_val(vid, val_map)?;
+                if let Some(dim_f) = unnorm_size_f.and_then(|d| d.get(i).copied()) {
+                    let norm = b.alloc_id();
+                    push_op(&mut b.body, OP_FDIV, &[b.ty_f32, norm, g, dim_f]);
+                    g = norm;
+                }
+                *slot = g;
             }
             if dims == 1 {
                 return Ok(gids[0]);
@@ -1187,20 +1235,25 @@ pub(super) fn emit_tex_query_or_grad(
             cbuf_byte_offset,
         } => {
             let (var_id, decl_target, _) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
-            b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
-            let ty_si = b.ty_sampled_image(decl_target);
-            let ty_img = b.ty_image(decl_target);
-            let si_id = b.alloc_id();
-            let img_id = b.alloc_id();
-            let res_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
-            push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
-            push_op(
-                &mut b.body,
-                OP_IMAGE_QUERY_LEVELS,
-                &[b.ty_u32, res_id, img_id],
-            );
-            res_id
+            if decl_target.is_ms() {
+                // SPIR-V forbids OpImageQueryLevels on MS=1 images; multisampled textures have 1 level.
+                b.const_u32(1)
+            } else {
+                b.capabilities.enable(SpvCapabilities::IMAGE_QUERY);
+                let ty_si = b.ty_sampled_image(decl_target);
+                let ty_img = b.ty_image(decl_target);
+                let si_id = b.alloc_id();
+                let img_id = b.alloc_id();
+                let res_id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
+                push_op(
+                    &mut b.body,
+                    OP_IMAGE_QUERY_LEVELS,
+                    &[b.ty_u32, res_id, img_id],
+                );
+                res_id
+            }
         }
         Inst::Vec4ExtractF32 { vec, component } => {
             if component >= 4 {
@@ -1835,5 +1888,123 @@ mod tests {
             pos_fa += wc.max(1);
         }
         assert_eq!(iadd_cnt, 2);
+    }
+
+    #[test]
+    fn w22c_b1_d3_ms_query_levels_gather_const_aoffi_range_and_txd_unnorm() {
+        use crate::backend::spirv::ops::{OP_FDIV, OP_IMAGE_QUERY_LEVELS};
+
+        let mut budget = IrPassBudget::new(256);
+        let cfg_norm = TranslateConfig::default();
+
+        // 1. [B1] QueryTex2dLevels on Color2DMs returns ConstU32(1) without OpImageQueryLevels.
+        let mut p_ms = IrProgram::new(ShaderStage::Fragment);
+        let blk = p_ms.new_block();
+        let z = p_ms.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        p_ms.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2DMs,
+                coords: [Some(z), Some(z), None, None],
+                lod: z,
+                sample_index: Some(z),
+                offset: [None; 3],
+            },
+        );
+        p_ms.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dLevels {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+        );
+        p_ms.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_ms, &mut budget).unwrap();
+        let spv_ms = emit_spirv_with_config(&p_ms, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        assert!(!has_opcode(&spv_ms, OP_IMAGE_QUERY_LEVELS));
+
+        // 2. [B1] GatherTex const AOFFI in [-8, 7] succeeds without shaderImageGatherExtended;
+        //    outside [-8, 7] (-9 or +8) fails closed without cap and enables CAP_IMAGE_GATHER_EXTENDED (25) with cap.
+        let mut run_gather_const = |ox_val: i32, oy_val: i32, ext: bool| {
+            let mut p = IrProgram::new(ShaderStage::Fragment);
+            let b = p.new_block();
+            let f05 = p.emit(b, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+            let ox = p.emit(b, Some(IrType::U32), Inst::ConstU32(ox_val.cast_unsigned()));
+            let oy = p.emit(b, Some(IrType::U32), Inst::ConstU32(oy_val.cast_unsigned()));
+            p.emit(
+                b,
+                Some(IrType::Vec4F32),
+                Inst::GatherTex {
+                    cbuf_binding: None,
+                    cbuf_byte_offset: 0,
+                    target: TexTarget::Color2D,
+                    coords: [Some(f05), Some(f05), None, None],
+                    component: 0,
+                    dref: None,
+                    offset: [Some(ox), Some(oy), None],
+                },
+            );
+            p.emit(b, None, Inst::Return);
+            collect_resources(&mut p, &mut budget).unwrap();
+            let mut cfg = cfg_norm;
+            cfg.device_caps.supports_image_gather_extended = ext;
+            emit_spirv_with_config(&p, &cfg.device_caps, &cfg)
+        };
+        assert!(run_gather_const(-8, 7, false).is_ok());
+        assert!(matches!(
+            run_gather_const(-9, 0, false),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            run_gather_const(0, 8, false),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        let spv_ext = run_gather_const(-9, 8, true).unwrap();
+        assert!(
+            spv_ext
+                .windows(2)
+                .any(|w| w[0] == ((2 << 16) | 0x0011) && w[1] == 25)
+        );
+
+        // 3. [D3] SampleTexGrad (TXD) with unnormalized_tex_mask=1 divides coords + ddx + ddy by textureSize (6 OP_FDIV for 2D).
+        let mut p_txd = IrProgram::new(ShaderStage::Fragment);
+        let b = p_txd.new_block();
+        let f05 = p_txd.emit(b, Some(IrType::F32), Inst::ConstF32(0.5_f32.to_bits()));
+        let f01 = p_txd.emit(b, Some(IrType::F32), Inst::ConstF32(0.1_f32.to_bits()));
+        p_txd.emit(
+            b,
+            Some(IrType::Vec4F32),
+            Inst::SampleTexGrad {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+                coords: [Some(f05), Some(f05), None, None],
+                ddx: [Some(f01), Some(f01), None],
+                ddy: [Some(f01), Some(f01), None],
+                offset: [None; 3],
+            },
+        );
+        p_txd.emit(b, None, Inst::Return);
+        collect_resources(&mut p_txd, &mut budget).unwrap();
+        let spv_txd_norm =
+            emit_spirv_with_config(&p_txd, &cfg_norm.device_caps, &cfg_norm).unwrap();
+        assert!(!has_opcode(&spv_txd_norm, OP_FDIV));
+        let mut cfg_un = cfg_norm;
+        cfg_un.unnormalized_tex_mask = 1;
+        let spv_txd = emit_spirv_with_config(&p_txd, &cfg_un.device_caps, &cfg_un).unwrap();
+        let mut fdiv_cnt = 0usize;
+        let mut pos = 5usize;
+        while pos < spv_txd.len() {
+            let wc = (spv_txd[pos] >> 16) as usize;
+            if (spv_txd[pos] & 0xFFFF) == u32::from(OP_FDIV) {
+                fdiv_cnt = fdiv_cnt.saturating_add(1);
+            }
+            pos += wc.max(1);
+        }
+        assert_eq!(fdiv_cnt, 6);
     }
 }

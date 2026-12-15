@@ -14,6 +14,7 @@
 pub mod display;
 pub mod health;
 pub mod lifecycle;
+pub mod paths;
 pub mod runtime;
 pub mod source;
 pub mod surface;
@@ -32,6 +33,10 @@ pub use health::{
 pub use lifecycle::{
     PhaseReport, SessionDiscard, SessionExitMarker, SessionId, SessionLifecycle, SessionState,
     SessionViolation, ShutdownPhaseTimings,
+};
+pub use paths::{
+    UserDataDirs, UserDataEnv, UserDataRootMode, resolve_effective_save_dir,
+    resolve_host_private_pipeline_cache_root,
 };
 pub use runtime::{
     OpenSessionError, PauseState, PresentDisposition, QuiescentBoundaryKind, QuiescentScope,

@@ -47,27 +47,23 @@ const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
 const SPIRV_OP_EXECUTION_MODE: u32 = 16;
 const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
-const HOST_VISIBLE_COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
-    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
-        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
-);
-const STAGING_BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
-    vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
-);
-const STORAGE_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::STORAGE.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
-);
-const SAMPLED_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
-);
-const POST_COMPUTE_DST_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
-    vk::AccessFlags::HOST_READ.as_raw() | vk::AccessFlags::TRANSFER_READ.as_raw(),
-);
-const POST_COMPUTE_DST_STAGE: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
-    vk::PipelineStageFlags::HOST.as_raw() | vk::PipelineStageFlags::TRANSFER.as_raw(),
-);
+// Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
+// HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
+const HOST_VISIBLE_COHERENT: vk::MemoryPropertyFlags =
+    vk::MemoryPropertyFlags::from_raw(0x0000_0006);
+// TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) = 0x3
+const STAGING_BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(0x0000_0003);
+// TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) | STORAGE (0x8) = 0xB
+const STORAGE_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_000B);
+// TRANSFER_DST (0x2) | SAMPLED (0x4) = 0x6
+const SAMPLED_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_0006);
+// TRANSFER_READ (0x800) | HOST_READ (0x2000) = 0x2800
+const POST_COMPUTE_DST_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_2800);
+// TRANSFER (0x1000) | HOST (0x4000) = 0x5000
+const POST_COMPUTE_DST_STAGE: vk::PipelineStageFlags =
+    vk::PipelineStageFlags::from_raw(0x0000_5000);
+// SHADER_READ (0x20) | SHADER_WRITE (0x40) = 0x60
+const SHADER_READ_WRITE_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_0060);
 
 fn vk_err(op: &'static str, code: vk::Result) -> E {
     E::VulkanApi {
@@ -214,9 +210,12 @@ pub(crate) fn patch_spirv_compute_local_size(
     while let Some(&head) = spirv.get(idx) {
         let word_count = usize::try_from(head >> 16).unwrap_or(0);
         let opcode = head & 0xFFFF;
-        if word_count == 0 || idx.checked_add(word_count).is_none_or(|e| e > spirv.len()) {
-            return Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"));
-        }
+        let step = std::num::NonZeroUsize::new(word_count)
+            .ok_or(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))?;
+        let next_idx = idx
+            .checked_add(step.get())
+            .filter(|&e| e <= spirv.len())
+            .ok_or(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))?;
         if opcode == SPIRV_OP_EXECUTION_MODE
             && word_count == 6
             && spirv.get(idx.saturating_add(2)).copied() == Some(SPIRV_EXEC_MODE_LOCAL_SIZE)
@@ -230,7 +229,7 @@ pub(crate) fn patch_spirv_compute_local_size(
             }
             return Ok(());
         }
-        idx = idx.saturating_add(word_count);
+        idx = next_idx;
     }
     Err(GpuExecError::InvalidSurface(
         "kepler_compute_missing_local_size",
@@ -451,7 +450,7 @@ fn fetch_compute_storage_images(
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
         let decoded = read_tic_texture_data(&tic, bus)?;
-        if decoded.is_bc || decoded.target != TexTarget::Color2D {
+        if decoded.target != TexTarget::Color2D {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_storage_image_format",
             });
@@ -1046,13 +1045,7 @@ impl ComputeWorker {
         for (img, final_layout, final_access) in state
             .storage_imgs
             .iter()
-            .map(|i| {
-                (
-                    i,
-                    vk::ImageLayout::GENERAL,
-                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                )
-            })
+            .map(|i| (i, vk::ImageLayout::GENERAL, SHADER_READ_WRITE_ACCESS))
             .chain(state.sampled_imgs.iter().map(|i| {
                 (
                     i,
@@ -1852,11 +1845,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .slices
             .into_iter()
             .map(|(_, binding, bytes)| {
-                let writable = tr
-                    .resources
-                    .ssbos
-                    .iter()
-                    .any(|s| s.binding == binding && s.writable);
+                let writable = ssbo_acc.writebacks.iter().any(|wb| wb.binding == binding);
                 (binding, bytes, writable)
             })
             .collect();
@@ -2168,6 +2157,23 @@ mod tests {
             Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_storage_image_format"
             })
+        );
+
+        // fetch_maxwell_sass_bundles enforces strict `< MAX_SHADER_CODE_BYTES` cap:
+        // an EXIT placed exactly at offset MAX_SHADER_CODE_BYTES must NOT be reached.
+        let mut cap_bus = SparseBus::default();
+        let cap_va = 0x10_0000u64;
+        let cap_len = usize::try_from(crate::MAX_SHADER_CODE_BYTES).unwrap();
+        cap_bus.map_zero(cap_va, cap_len + 32);
+        cap_bus.write_bytes(
+            cap_va + u64::from(crate::MAX_SHADER_CODE_BYTES),
+            &pack_bundles(&[enc_exit()]),
+        );
+        assert_eq!(
+            fetch_maxwell_sass_bundles(GpuVAddr::new(cap_va), &mut cap_bus),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_shader_missing_exit"
+            ))
         );
     }
 
@@ -2629,21 +2635,43 @@ mod tests {
         let slots = collect_required_compute_cbuf_slots(&cbs, &[], &[], &[], 0);
         assert_eq!(slots, vec![(0, 48), (2, 32)]);
 
-        // 5) fetch_compute_cbufs: valid+addr=0, valid+size=0 fail; slot 1 dynamic reads full size.
+        // 5) fetch_compute_cbufs: invalid-with-valid-addr/size, valid+addr=0, valid+size=0 fail;
+        //    slot 1 dynamic reads full size.
         let mut bus = SparseBus::default();
         bus.write_bytes(0x1_0000, &[0xCC; 64]);
         let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        let mut res = viberden_shader::ResourceInfo::default();
+        res.cbufs.push(cbs[0]);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            address: GpuVAddr::new(0x1_0000),
+            size: 64,
+            valid: false,
+        };
+        assert_eq!(
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_unbound_const_buffer"
+            ))
+        );
         qmd.constant_buffers[0] = QmdConstBuffer {
             address: GpuVAddr::new(0),
             size: 64,
             valid: true,
         };
-        let mut res = viberden_shader::ResourceInfo::default();
-        res.cbufs.push(cbs[0]);
-        assert!(fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).is_err());
+        assert_eq!(
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_unbound_const_buffer"
+            ))
+        );
         qmd.constant_buffers[0].address = GpuVAddr::new(0x1_0000);
         qmd.constant_buffers[0].size = 0;
-        assert!(fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).is_err());
+        assert_eq!(
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_unbound_const_buffer"
+            ))
+        );
         qmd.constant_buffers[1] = QmdConstBuffer {
             address: GpuVAddr::new(0x1_0000),
             size: 64,
@@ -2666,10 +2694,20 @@ mod tests {
             0x1234_5678u32.to_le_bytes().to_vec(),
         )];
         assert_eq!(read_u32_from_cbufs(&cb_nz, 0, 0), Ok(0x1234_5678));
-        assert!(read_pool_descriptor_words(GpuVAddr::new(0), 2, 0, &mut bus).is_err());
+        assert_eq!(
+            read_pool_descriptor_words(GpuVAddr::new(0), 2, 0, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_descriptor_pool_oob"
+            ))
+        );
         bus.write_bytes(0x2_0000, &[0u8; 96]);
         assert!(read_pool_descriptor_words(GpuVAddr::new(0x2_0000), 2, 2, &mut bus).is_ok());
-        assert!(read_pool_descriptor_words(GpuVAddr::new(0x2_0000), 2, 4, &mut bus).is_err());
+        assert_eq!(
+            read_pool_descriptor_words(GpuVAddr::new(0x2_0000), 2, 4, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_descriptor_pool_oob"
+            ))
+        );
     }
 
     #[test]
@@ -2751,8 +2789,64 @@ mod tests {
         };
         let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
         assert!(fetch_compute_storage_images(&[ro_img, ro_img2], &cb0, &snap, &mut bus).is_ok());
+        // RW+RO and RO+RW overlapping storage images both fail closed.
+        let writable_img = StorageImageBinding {
+            binding: 226,
+            writable: true,
+            ..ro_img
+        };
+        assert_eq!(
+            fetch_compute_storage_images(&[ro_img, writable_img], &cb0, &snap, &mut bus)
+                .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_overlapping_writable_alias"
+            }
+        );
+        assert_eq!(
+            fetch_compute_storage_images(&[writable_img, ro_img], &cb0, &snap, &mut bus)
+                .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_overlapping_writable_alias"
+            }
+        );
         let cb1 = vec![(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())];
-        assert!(fetch_compute_storage_images(&[ro_img], &cb1, &snap, &mut bus).is_err());
+        assert_eq!(
+            fetch_compute_storage_images(&[ro_img], &cb1, &snap, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format"
+            }
+        );
+        // Combined Vulkan bitmask constants match their named flags.
+        assert_eq!(
+            HOST_VISIBLE_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        );
+        assert_eq!(
+            STAGING_BUF_USAGE,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+        );
+        assert_eq!(
+            STORAGE_IMG_USAGE,
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+        );
+        assert_eq!(
+            SAMPLED_IMG_USAGE,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+        );
+        assert_eq!(
+            POST_COMPUTE_DST_ACCESS,
+            vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_READ
+        );
+        assert_eq!(
+            POST_COMPUTE_DST_STAGE,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER
+        );
+        assert_eq!(
+            SHADER_READ_WRITE_ACCESS,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+        );
 
         // Independently sampler index 1 selects Linear filter (vs Nearest at index 0).
         snap.qmd.sampler_index = QmdSamplerIndex::Independently;

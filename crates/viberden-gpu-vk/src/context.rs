@@ -549,6 +549,20 @@ const fn select_optional_ssbo_atomic_features(
     (en_robust2, f32_add_ok, i64_atom_ok)
 }
 
+const fn select_viewport_index_layer_feature(
+    multi_viewport_10: vk::Bool32,
+    output_viewport_index_12: vk::Bool32,
+    output_layer_12: vk::Bool32,
+    allow_features: LogicalDeviceFeatureFlags,
+) -> bool {
+    // VUID-VkPhysicalDeviceVulkan12Features-shaderOutputViewportIndex-03097 requires multiViewport.
+    multi_viewport_10 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
+        && output_viewport_index_12 == vk::TRUE
+        && output_layer_12 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER)
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "optional Vulkan 1.2/EXT device feature probe result"
@@ -594,12 +608,12 @@ fn probe_optional_ssbo_atomic_features(
 
     let mirror_clamp_ok = vk12.sampler_mirror_clamp_to_edge == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
-    // VUID-VkPhysicalDeviceVulkan12Features-shaderOutputViewportIndex-03097 requires multiViewport.
-    let viewport_index_layer_ok = multi_viewport_10 == vk::TRUE
-        && allow_features.contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
-        && vk12.shader_output_viewport_index == vk::TRUE
-        && vk12.shader_output_layer == vk::TRUE
-        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER);
+    let viewport_index_layer_ok = select_viewport_index_layer_feature(
+        multi_viewport_10,
+        vk12.shader_output_viewport_index,
+        vk12.shader_output_layer,
+        allow_features,
+    );
     let (en_robust2, f32_add_ok, i64_atom_ok) = select_optional_ssbo_atomic_features(
         has_robust2_ext,
         robust2.robust_buffer_access2,
@@ -1960,7 +1974,46 @@ mod tests {
 
     #[test]
     fn w24a_device_feature_flags_storage_image_clip_and_viewport_layer() {
-        use super::{LogicalDeviceFeatureFlags as F, select_enabled_10_features};
+        use super::{
+            LogicalDeviceFeatureFlags as F, select_enabled_10_features,
+            select_viewport_index_layer_feature,
+        };
+        assert!(select_viewport_index_layer_feature(
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            F::ALL
+        ));
+        assert!(!select_viewport_index_layer_feature(
+            vk::FALSE,
+            vk::TRUE,
+            vk::TRUE,
+            F::ALL
+        ));
+        assert!(!select_viewport_index_layer_feature(
+            vk::TRUE,
+            vk::FALSE,
+            vk::TRUE,
+            F::ALL
+        ));
+        assert!(!select_viewport_index_layer_feature(
+            vk::TRUE,
+            vk::TRUE,
+            vk::FALSE,
+            F::ALL
+        ));
+        assert!(!select_viewport_index_layer_feature(
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            F::ALL.with(F::MULTI_VIEWPORT, false)
+        ));
+        assert!(!select_viewport_index_layer_feature(
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            F::ALL.with(F::SHADER_VIEWPORT_INDEX_LAYER, false)
+        ));
         let sup = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)

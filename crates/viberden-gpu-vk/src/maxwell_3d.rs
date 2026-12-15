@@ -1339,6 +1339,21 @@ pub struct PipelineCacheIdentity {
     pub pipeline_cache_uuid: [u8; 16],
 }
 
+impl PipelineCacheIdentity {
+    /// Queries the physical-device identity (`vendor_id`, `device_id`, `pipeline_cache_uuid`)
+    /// from an active [`VkHeadlessContext`] for validating persisted disk `VkPipelineCache` blobs.
+    pub fn from_context(ctx: &VkHeadlessContext) -> Res<Self> {
+        let (h, _) = dev_handles(ctx)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        Ok(Self {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            pipeline_cache_uuid: props.pipeline_cache_uuid,
+        })
+    }
+}
+
 const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
 const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
 
@@ -5134,14 +5149,7 @@ impl Maxwell3dVkSession {
     /// used to validate persisted disk `VkPipelineCache` blobs.
     pub fn pipeline_cache_identity(&self) -> Res<PipelineCacheIdentity> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let (h, _) = dev_handles(ctx)?;
-        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
-        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
-        Ok(PipelineCacheIdentity {
-            vendor_id: props.vendor_id,
-            device_id: props.device_id,
-            pipeline_cache_uuid: props.pipeline_cache_uuid,
-        })
+        PipelineCacheIdentity::from_context(ctx)
     }
 
     /// Exports the driver `VkPipelineCache` binary blob for future disk-cache persistence.

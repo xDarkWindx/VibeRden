@@ -49,8 +49,9 @@ use crate::maxwell_3d::{
     Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
     Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
     Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
-    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, is_astc_2d_tic_format,
-    is_bc_vk_format, map_tic_format_to_vk, map_zeta_format_to_host_depth, tic_format_aspect,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
+    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk, map_tic_format_to_vk,
+    map_zeta_format_to_host_depth, save_pipeline_cache_to_disk, tic_format_aspect,
     translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
@@ -95,6 +96,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub device_name_filter: Option<String>,
     /// Internal rendering resolution scale (`--resolution-scale`, default `1x`).
     pub resolution_scale: ResolutionScale,
+    /// Optional on-disk path for persisting the validated `VkPipelineCache` blob (`#312 [D6]`).
+    pub pipeline_cache_path: Option<std::path::PathBuf>,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -104,6 +107,7 @@ impl Default for VkMaxwell3dSinkConfig {
             validation: false,
             device_name_filter: None,
             resolution_scale: ResolutionScale::Native,
+            pipeline_cache_path: None,
         }
     }
 }
@@ -2726,6 +2730,9 @@ struct WorkerState {
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
+    pipeline_cache_loaded: Arc<AtomicU64>,
+    pipeline_cache_rebuilt: Arc<AtomicU64>,
+    pipeline_cache_saved: Arc<AtomicU64>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
 }
@@ -2738,6 +2745,23 @@ fn session_needs_recreate_for_samples(
 }
 
 impl WorkerState {
+    fn save_pipeline_cache_if_configured(&self) {
+        let (Some(path), Some(session)) = (
+            self.config.pipeline_cache_path.as_deref(),
+            self.session.as_ref(),
+        ) else {
+            return;
+        };
+        if let (Ok(identity), Ok(bytes)) = (
+            session.pipeline_cache_identity(),
+            session.export_pipeline_cache_bytes(),
+        ) && !bytes.is_empty()
+            && save_pipeline_cache_to_disk(path, &identity, &bytes).is_ok()
+        {
+            self.pipeline_cache_saved.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn ensure_session(
         &mut self,
         target: &ActiveSessionKey,
@@ -2748,9 +2772,11 @@ impl WorkerState {
             .ok_or(VkBackendError::RecorderStateViolation("invalid_mrt_count"))?;
         if self.session.as_ref().is_some_and(|s| {
             session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
-        }) && let Some(old) = self.session.take()
-        {
-            let _ = old.finish()?;
+        }) {
+            self.save_pipeline_cache_if_configured();
+            if let Some(old) = self.session.take() {
+                let _ = old.finish()?;
+            }
         }
         if self.config.resolution_scale != ResolutionScale::Native {
             return Err(VkBackendError::UnsupportedPacket(
@@ -2775,6 +2801,16 @@ impl WorkerState {
                 &self.config.policies,
             )
             .with_resolution_scale(self.config.resolution_scale);
+            if let Some(path) = self.config.pipeline_cache_path.as_deref() {
+                let identity = PipelineCacheIdentity::from_context(&ctx)?;
+                let (blob, diag) = load_pipeline_cache_from_disk(path, &identity);
+                if blob.is_some() {
+                    self.pipeline_cache_loaded.fetch_add(1, Ordering::Relaxed);
+                } else if diag.is_some() {
+                    self.pipeline_cache_rebuilt.fetch_add(1, Ordering::Relaxed);
+                }
+                session_cfg.initial_pipeline_cache = blob;
+            }
             session_cfg.depth_format = target
                 .depth_format
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
@@ -2988,6 +3024,7 @@ impl WorkerState {
                     let _ = reply.send(res);
                 }
                 WorkerMsg::Shutdown { reply } => {
+                    self.save_pipeline_cache_if_configured();
                     let res = match self.session.take() {
                         Some(session) => session.finish(),
                         None => Ok(ValidationReport::default()),
@@ -2997,6 +3034,7 @@ impl WorkerState {
                 }
             }
         }
+        self.save_pipeline_cache_if_configured();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
         }
@@ -3021,6 +3059,9 @@ pub struct VkMaxwell3dSink {
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
+    pipeline_cache_loaded: Arc<AtomicU64>,
+    pipeline_cache_rebuilt: Arc<AtomicU64>,
+    pipeline_cache_saved: Arc<AtomicU64>,
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     ssbo_probed_bytes: u64,
     ssbo_alias_rejects: u64,
@@ -3079,6 +3120,9 @@ impl VkMaxwell3dSink {
             synced_device_caps: Arc::new(Mutex::new(None)),
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
+            pipeline_cache_loaded: Arc::new(AtomicU64::new(0)),
+            pipeline_cache_rebuilt: Arc::new(AtomicU64::new(0)),
+            pipeline_cache_saved: Arc::new(AtomicU64::new(0)),
             ssbo_conservative_dirty_bytes: Arc::new(AtomicU64::new(0)),
             ssbo_probed_bytes: 0,
             ssbo_alias_rejects: 0,
@@ -3132,6 +3176,24 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn pipelines_evicted(&self) -> u64 {
         self.pipelines_evicted.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of validated disk `VkPipelineCache` blobs loaded when opening sessions.
+    #[must_use]
+    pub fn pipeline_cache_loaded(&self) -> u64 {
+        self.pipeline_cache_loaded.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of corrupted/mismatched disk `VkPipelineCache` files rejected and rebuilt clean.
+    #[must_use]
+    pub fn pipeline_cache_rebuilt(&self) -> u64 {
+        self.pipeline_cache_rebuilt.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of `VkPipelineCache` blobs atomically saved to disk on teardown.
+    #[must_use]
+    pub fn pipeline_cache_saved(&self) -> u64 {
+        self.pipeline_cache_saved.load(Ordering::Relaxed)
     }
 
     /// Returns cumulative bytes conservatively marked dirty by `ReadWrite` SSBO readbacks (`#241`).
@@ -3378,6 +3440,9 @@ impl VkMaxwell3dSink {
             let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
+            let worker_pcache_loaded = Arc::clone(&self.pipeline_cache_loaded);
+            let worker_pcache_rebuilt = Arc::clone(&self.pipeline_cache_rebuilt);
+            let worker_pcache_saved = Arc::clone(&self.pipeline_cache_saved);
             let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
             let join = thread::Builder::new()
@@ -3393,6 +3458,9 @@ impl VkMaxwell3dSink {
                         d24_emulated_via_d32: worker_d24_emulated,
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
+                        pipeline_cache_loaded: worker_pcache_loaded,
+                        pipeline_cache_rebuilt: worker_pcache_rebuilt,
+                        pipeline_cache_saved: worker_pcache_saved,
                         ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
                         synced_device_caps: worker_synced_caps,
                     };
@@ -19471,5 +19539,127 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rtx_w27f_sink_disk_pipeline_cache_cold_save_warm_reload_and_corrupt_rebuild() {
+        let (w, h) = (4u32, 4u32);
+        let (rt_va, vb_va, prog_va, cmd_va) = (
+            0x0010_0000u32,
+            0x0014_0000u32,
+            0x0018_0000u32,
+            0x0020_0000u64,
+        );
+        let mut bus = SparseBus::default();
+        bus.map_zero(u64::from(rt_va), (w * h * 4) as usize);
+        let verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0,
+        ]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+        bus.write_bytes(u64::from(vb_va), &verts);
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0_f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(u64::from(prog_va), &vs);
+        bus.write_bytes(u64::from(prog_va + 0x1000), &fs);
+        let pb = build_user_clip_test_pb([rt_va, vb_va, prog_va], (w, h), 0, 0, true);
+        bus.write_words(cmd_va, &pb);
+
+        let dir =
+            std::env::temp_dir().join(format!("viberden_w27f_sink_pcache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_path = dir.join("maxwell3d.vkcache");
+
+        // 1. Cold run: cache absent -> compiles pipeline, draws green, saves on finish (0 VL).
+        let mut exec1 = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink1 = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            pipeline_cache_path: Some(cache_path.clone()),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exec1
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                &mut bus,
+                &mut sink1,
+            )
+            .unwrap();
+        assert_eq!(sink1.pipeline_cache_loaded(), 0);
+        assert_eq!(sink1.pipeline_cache_rebuilt(), 0);
+        assert_eq!(sink1.pipeline_cache_saved(), 0);
+        let saved1 = std::sync::Arc::clone(&sink1.pipeline_cache_saved);
+        assert_eq!(sink1.finish().unwrap().error_count, 0);
+        assert_eq!(saved1.load(Ordering::Relaxed), 1);
+        assert!(cache_path.is_file());
+
+        // 2. Warm run: valid disk cache loaded -> draws green (0 VL) and re-saves on drop.
+        let mut exec2 = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(2, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink2 = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            pipeline_cache_path: Some(cache_path.clone()),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exec2
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                &mut bus,
+                &mut sink2,
+            )
+            .unwrap();
+        assert_eq!(sink2.pipeline_cache_loaded(), 1);
+        assert_eq!(sink2.pipeline_cache_rebuilt(), 0);
+        assert_eq!(bus.read_bytes(u64::from(rt_va), 4), [0, 255, 0, 255]);
+        assert_eq!(sink2.finish().unwrap().error_count, 0);
+
+        // 3. Corrupt / UUID-mismatched cache file -> rejected & rebuilt clean (0 VL) + overwritten.
+        std::fs::write(&cache_path, b"CORRUPT_NOT_VBPCA").unwrap();
+        let mut exec3 = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(3, 32).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink3 = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            pipeline_cache_path: Some(cache_path.clone()),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exec3
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                &mut bus,
+                &mut sink3,
+            )
+            .unwrap();
+        assert_eq!(sink3.pipeline_cache_loaded(), 0);
+        assert_eq!(sink3.pipeline_cache_rebuilt(), 1);
+        let saved3 = std::sync::Arc::clone(&sink3.pipeline_cache_saved);
+        assert_eq!(sink3.finish().unwrap().error_count, 0);
+        assert_eq!(saved3.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

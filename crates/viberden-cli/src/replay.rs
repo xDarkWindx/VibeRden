@@ -664,6 +664,7 @@ fn replay_maxwell_doc(
         validation: require_validation,
         device_name_filter: gpu.map(str::to_owned),
         resolution_scale,
+        pipeline_cache_path: None,
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;

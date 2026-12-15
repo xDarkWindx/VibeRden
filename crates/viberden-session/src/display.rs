@@ -178,6 +178,182 @@ impl FromStr for PresentAaMode {
     }
 }
 
+/// Internal 3D rendering resolution scale factor (`0.5x`..`4x`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolutionScale {
+    /// Half internal resolution (`0.5x`, 1/2).
+    Half,
+    /// Three-quarter internal resolution (`0.75x`, 3/4).
+    ThreeQuarter,
+    /// Native guest resolution (`1x`, 1/1).
+    #[default]
+    Native,
+    /// One-and-a-half internal resolution (`1.5x`, 3/2).
+    OneAndHalf,
+    /// Double internal resolution (`2x`, 2/1).
+    Double,
+    /// Triple internal resolution (`3x`, 3/1).
+    Triple,
+    /// Quadruple internal resolution (`4x`, 4/1).
+    Quadruple,
+}
+
+/// Static declarative metadata describing a [`ResolutionScale`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResolutionScaleSpec {
+    /// Scale described by this table entry.
+    pub scale: ResolutionScale,
+    /// Human-readable label for frontends and diagnostics.
+    pub display_name: &'static str,
+    /// Rational scale numerator (`>= 1`).
+    pub numerator: u32,
+    /// Rational scale denominator (`>= 1`).
+    pub denominator: u32,
+}
+
+const RES_SCALE_SPEC_HALF: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::Half,
+    display_name: "0.5x",
+    numerator: 1,
+    denominator: 2,
+};
+const RES_SCALE_SPEC_THREE_QUARTER: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::ThreeQuarter,
+    display_name: "0.75x",
+    numerator: 3,
+    denominator: 4,
+};
+const RES_SCALE_SPEC_NATIVE: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::Native,
+    display_name: "1x",
+    numerator: 1,
+    denominator: 1,
+};
+const RES_SCALE_SPEC_ONE_AND_HALF: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::OneAndHalf,
+    display_name: "1.5x",
+    numerator: 3,
+    denominator: 2,
+};
+const RES_SCALE_SPEC_DOUBLE: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::Double,
+    display_name: "2x",
+    numerator: 2,
+    denominator: 1,
+};
+const RES_SCALE_SPEC_TRIPLE: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::Triple,
+    display_name: "3x",
+    numerator: 3,
+    denominator: 1,
+};
+const RES_SCALE_SPEC_QUADRUPLE: ResolutionScaleSpec = ResolutionScaleSpec {
+    scale: ResolutionScale::Quadruple,
+    display_name: "4x",
+    numerator: 4,
+    denominator: 1,
+};
+
+impl ResolutionScale {
+    /// Every declared [`ResolutionScale`] in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Half,
+        Self::ThreeQuarter,
+        Self::Native,
+        Self::OneAndHalf,
+        Self::Double,
+        Self::Triple,
+        Self::Quadruple,
+    ];
+
+    /// Static declarative specification table aligned 1:1 with [`Self::ALL`].
+    pub const SPECS: &'static [ResolutionScaleSpec] = &[
+        RES_SCALE_SPEC_HALF,
+        RES_SCALE_SPEC_THREE_QUARTER,
+        RES_SCALE_SPEC_NATIVE,
+        RES_SCALE_SPEC_ONE_AND_HALF,
+        RES_SCALE_SPEC_DOUBLE,
+        RES_SCALE_SPEC_TRIPLE,
+        RES_SCALE_SPEC_QUADRUPLE,
+    ];
+
+    /// Returns the static declarative [`ResolutionScaleSpec`] for this scale.
+    #[must_use]
+    pub const fn spec(self) -> &'static ResolutionScaleSpec {
+        match self {
+            Self::Half => &RES_SCALE_SPEC_HALF,
+            Self::ThreeQuarter => &RES_SCALE_SPEC_THREE_QUARTER,
+            Self::Native => &RES_SCALE_SPEC_NATIVE,
+            Self::OneAndHalf => &RES_SCALE_SPEC_ONE_AND_HALF,
+            Self::Double => &RES_SCALE_SPEC_DOUBLE,
+            Self::Triple => &RES_SCALE_SPEC_TRIPLE,
+            Self::Quadruple => &RES_SCALE_SPEC_QUADRUPLE,
+        }
+    }
+
+    /// Canonical lowercase token for this resolution scale.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.spec().display_name
+    }
+
+    /// Scales `native` using exact checked `u64` ceiling arithmetic (`>= 1`), failing closed on
+    /// invalid zero dimensions, overflow, or any axis exceeding `max_dim`.
+    pub fn scale_extent(
+        self,
+        native: Extent2D,
+        max_dim: u32,
+    ) -> Result<Extent2D, DisplayConfigError> {
+        if !native.is_valid() {
+            return Err(DisplayConfigError::InvalidSourceExtent(native));
+        }
+        if max_dim == 0 {
+            return Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                0, 0,
+            )));
+        }
+        let spec = self.spec();
+        let scale_axis = |dim: u32| -> Option<u32> {
+            let scaled = u64::from(dim)
+                .checked_mul(u64::from(spec.numerator))?
+                .div_ceil(u64::from(spec.denominator));
+            u32::try_from(scaled).ok()
+        };
+        let (Some(w), Some(h)) = (scale_axis(native.width), scale_axis(native.height)) else {
+            return Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                u32::MAX,
+                u32::MAX,
+            )));
+        };
+        let scaled = Extent2D::new(w, h);
+        if w > max_dim || h > max_dim {
+            return Err(DisplayConfigError::InvalidDestinationExtent(scaled));
+        }
+        Ok(scaled)
+    }
+}
+
+impl fmt::Display for ResolutionScale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResolutionScale {
+    type Err = DisplayConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|m| m.as_str() == s)
+            .ok_or_else(|| DisplayConfigError::InvalidToken {
+                kind: "resolution_scale",
+                token: String::from(s),
+            })
+    }
+}
+
 /// Presentation vertical-sync mode mapped to Vulkan `VkPresentModeKHR`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VSyncMode {
@@ -485,6 +661,8 @@ impl SpeedLimiterConfig {
 /// Unified declarative display and presentation configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DisplayConfig {
+    /// Internal 3D rendering resolution scale (`0.5x`..`4x`).
+    pub resolution_scale: ResolutionScale,
     /// Spatial presentation scaling filter.
     pub present_filter: PresentFilterMode,
     /// Sharpness percentage (`0..=100`) used when `present_filter.spec().supports_sharpness`.
@@ -506,6 +684,7 @@ pub struct DisplayConfig {
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
+            resolution_scale: ResolutionScale::default(),
             present_filter: PresentFilterMode::default(),
             fsr_sharpness_percent: DEFAULT_FSR_SHARPNESS_PERCENT,
             present_aa: PresentAaMode::default(),
@@ -923,8 +1102,8 @@ mod tests {
         AspectRatioMode, DEFAULT_FSR_SHARPNESS_PERCENT, DisplayConfig, DisplayConfigError,
         DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_LOCALE_TEXT_BYTES,
         MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, PresentPassStep, PresentRect,
-        SpeedLimiterConfig, SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
-        plan_present_chain,
+        ResolutionScale, SpeedLimiterConfig, SystemLanguage, SystemLocaleConfig, SystemRegion,
+        VSyncMode, plan_present_chain,
     };
     use crate::surface::Extent2D;
 
@@ -1094,6 +1273,7 @@ mod tests {
         let dst = Extent2D::new(1920, 1080);
 
         let default_cfg = DisplayConfig::default();
+        assert_eq!(default_cfg.resolution_scale, ResolutionScale::Native);
         assert_eq!(
             default_cfg.fsr_sharpness_percent,
             DEFAULT_FSR_SHARPNESS_PERCENT
@@ -1399,5 +1579,113 @@ mod tests {
         ] {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn w27a_resolution_scale_specs_parsing_and_extent_bounds() {
+        assert_eq!(ResolutionScale::ALL.len(), 7);
+        assert_eq!(ResolutionScale::SPECS.len(), ResolutionScale::ALL.len());
+        assert_eq!(ResolutionScale::default(), ResolutionScale::Native);
+
+        for (scale, spec) in ResolutionScale::ALL
+            .iter()
+            .copied()
+            .zip(ResolutionScale::SPECS.iter())
+        {
+            assert_eq!(scale.spec(), spec);
+            assert_eq!(spec.scale, scale);
+            assert_eq!(scale.as_str(), spec.display_name);
+            assert_eq!(scale.to_string(), scale.as_str());
+            assert_eq!(scale.as_str().parse::<ResolutionScale>(), Ok(scale));
+        }
+
+        assert_eq!(
+            "5x".parse::<ResolutionScale>(),
+            Err(DisplayConfigError::InvalidToken {
+                kind: "resolution_scale",
+                token: String::from("5x")
+            })
+        );
+
+        let hd = Extent2D::new(1280, 720);
+        assert_eq!(
+            ResolutionScale::Half.scale_extent(hd, 8192),
+            Ok(Extent2D::new(640, 360))
+        );
+        assert_eq!(
+            ResolutionScale::ThreeQuarter.scale_extent(hd, 8192),
+            Ok(Extent2D::new(960, 540))
+        );
+        assert_eq!(
+            ResolutionScale::Native.scale_extent(hd, 8192),
+            Ok(Extent2D::new(1280, 720))
+        );
+        assert_eq!(
+            ResolutionScale::OneAndHalf.scale_extent(hd, 8192),
+            Ok(Extent2D::new(1920, 1080))
+        );
+        assert_eq!(
+            ResolutionScale::Double.scale_extent(hd, 8192),
+            Ok(Extent2D::new(2560, 1440))
+        );
+        assert_eq!(
+            ResolutionScale::Triple.scale_extent(hd, 8192),
+            Ok(Extent2D::new(3840, 2160))
+        );
+        assert_eq!(
+            ResolutionScale::Quadruple.scale_extent(hd, 8192),
+            Ok(Extent2D::new(5120, 2880))
+        );
+
+        // Odd/tiny dimensions round up cleanly (never 0).
+        assert_eq!(
+            ResolutionScale::Half.scale_extent(Extent2D::new(1, 3), 16),
+            Ok(Extent2D::new(1, 2))
+        );
+
+        // Exact max_dim boundary passes; max_dim - 1 fails closed on either axis.
+        assert_eq!(
+            ResolutionScale::Double.scale_extent(Extent2D::new(100, 50), 200),
+            Ok(Extent2D::new(200, 100))
+        );
+        assert_eq!(
+            ResolutionScale::Double.scale_extent(Extent2D::new(100, 50), 199),
+            Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                200, 100
+            )))
+        );
+        assert_eq!(
+            ResolutionScale::Double.scale_extent(Extent2D::new(50, 100), 199),
+            Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                100, 200
+            )))
+        );
+
+        // Zero source extent, zero max_dim, and u32 overflow fail closed.
+        assert_eq!(
+            ResolutionScale::Native.scale_extent(Extent2D::new(0, 720), 4096),
+            Err(DisplayConfigError::InvalidSourceExtent(Extent2D::new(
+                0, 720
+            )))
+        );
+        assert_eq!(
+            ResolutionScale::Native.scale_extent(Extent2D::new(1280, 0), 4096),
+            Err(DisplayConfigError::InvalidSourceExtent(Extent2D::new(
+                1280, 0
+            )))
+        );
+        assert_eq!(
+            ResolutionScale::Native.scale_extent(hd, 0),
+            Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                0, 0
+            )))
+        );
+        assert_eq!(
+            ResolutionScale::Quadruple.scale_extent(Extent2D::new(u32::MAX, 1), u32::MAX),
+            Err(DisplayConfigError::InvalidDestinationExtent(Extent2D::new(
+                u32::MAX,
+                u32::MAX
+            )))
+        );
     }
 }

@@ -423,6 +423,14 @@ fn build_draw_snapshot_common(
     vertex_first: u32,
     vertex_count: u32,
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
+    if state.shader_offsets[2].is_some()
+        || state.shader_offsets[3].is_some()
+        || state.shader_offsets[4].is_some()
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_optional_shader_stages",
+        });
+    }
     let vertex_program = resolve_shader_program(state.program_region, state.shader_offsets[1])?;
     let fragment_program = resolve_shader_program(state.program_region, state.shader_offsets[5])?;
     let rt0 = state.render_target_slots.first().copied().flatten();
@@ -1984,5 +1992,91 @@ mod tests {
         assert!(!stages[1].enabled);
         assert!(stages[2].enabled);
         assert_eq!(stages[2].gpu_va, GpuVAddr::new(0x0050_0400));
+    }
+
+    #[test]
+    fn w24_delta1_b3_rejects_active_optional_tcs_tes_gs_stages_in_draw_arrays_and_indexed() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let ib_va = 0x0020_0000_u64;
+        bus.write_words(ib_va, &[0x0001_0000, 0x0000_0002]);
+
+        let run_draw = |bus: &mut SparseBus,
+                        optional_stage_reg: Option<u16>,
+                        indexed: bool|
+         -> Result<usize, GpuExecError> {
+            let mut words = Vec::new();
+            bind_3d(&mut words);
+            push_one(&mut words, 0, maxwell3d_reg::PROGRAM_REGION_BASE, 0);
+            push_one(
+                &mut words,
+                0,
+                maxwell3d_reg::PROGRAM_REGION_BASE + 1,
+                0x0030_0000,
+            );
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x10, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x11, 0x100);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x50, 1);
+            push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x51, 0x200);
+            if let Some(reg) = optional_stage_reg {
+                push_one(&mut words, 0, reg, 1);
+                push_one(&mut words, 0, reg + 1, 0x300);
+            }
+            if indexed {
+                push_one(&mut words, 0, maxwell3d_reg::INDEX_BUFFER_BASE, 0);
+                push_one(
+                    &mut words,
+                    0,
+                    maxwell3d_reg::INDEX_BUFFER_BASE + 1,
+                    u32::try_from(ib_va).unwrap(),
+                );
+                push_one(&mut words, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 2, 0);
+                push_one(
+                    &mut words,
+                    0,
+                    maxwell3d_reg::INDEX_BUFFER_BASE + 3,
+                    u32::try_from(ib_va + 7).unwrap(),
+                );
+                push_one(&mut words, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 4, 1);
+                push_one(&mut words, 0, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+                push_one(&mut words, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+                push_one(&mut words, 0, maxwell3d_reg::DRAW_END, 0);
+            } else {
+                push_one(&mut words, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+                push_one(&mut words, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+                push_one(&mut words, 0, maxwell3d_reg::DRAW_END, 0);
+            }
+            bus.write_words(pb_va, &words);
+            let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+            let mut sink = Recording3dSink::default();
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                bus,
+                &mut sink,
+            )?;
+            Ok(sink.draws.len())
+        };
+
+        // Control: no optional stage enabled -> both DrawArrays and DrawIndexed succeed.
+        assert_eq!(run_draw(&mut bus, None, false).unwrap(), 1);
+        assert_eq!(run_draw(&mut bus, None, true).unwrap(), 1);
+
+        // Active TCS (slot 2), TES (slot 3), or GS (slot 4) fails closed in BOTH DrawArrays and DrawIndexed.
+        for opt_reg in [
+            maxwell3d_reg::PIPELINE_TCS_BASE,
+            maxwell3d_reg::PIPELINE_TES_BASE,
+            maxwell3d_reg::PIPELINE_GS_BASE,
+        ] {
+            for indexed in [false, true] {
+                assert_eq!(
+                    run_draw(&mut bus, Some(opt_reg), indexed),
+                    Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell3d_optional_shader_stages",
+                    }),
+                    "stage reg 0x{opt_reg:04x} indexed={indexed}"
+                );
+            }
+        }
     }
 }

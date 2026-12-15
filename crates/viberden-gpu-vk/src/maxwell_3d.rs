@@ -19,7 +19,7 @@ use viberden_gpu_core::PixelFormat;
 use viberden_hw_spec::maxwell::{
     ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
 };
-use viberden_policy::{PolicyId, PolicySet};
+use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES, MaxwellHeader,
@@ -1160,6 +1160,7 @@ pub struct Maxwell3dSessionConfig {
     pub format: PixelFormat,
     pub rt_format: Option<MaxwellRtFormat>,
     pub depth_format: MaxwellDepthFormat,
+    pub depth_d24_early_z: DepthD24EarlyZMode,
     pub translate_config: TranslateConfig,
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
@@ -1183,6 +1184,7 @@ impl Maxwell3dSessionConfig {
             format,
             rt_format: None,
             depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+            depth_d24_early_z: policies.depth_d24_early_z_mode(),
             translate_config: TranslateConfig::from_policy_set(
                 policies,
                 ShaderDeviceCaps::default(),
@@ -1666,11 +1668,20 @@ fn validate_depth_bounds(depth_state: DepthState, limits: &Maxwell3dDeviceLimits
 /// Single source of truth resolving the physical depth-stencil `VkFormat`, whether `D24UnormS8Uint`
 /// is emulated via `D32_SFLOAT_S8_UINT`, and whether the Fragment shader must emit UNORM24
 /// `FragDepth` quantization. Shared across key computation, synchronous compile, and async pool.
+///
+/// Honors `PolicyId::DepthD24EarlyZ` (`D-W22P1-3`):
+/// - [`DepthD24EarlyZMode::EarlyZPreserved`]: preserves `EarlyFragmentTests` on emulated D24-via-D32
+///   and omits only the synthetic host UNORM24 `FragDepth` quantization (with `[VkDepthFallback]`
+///   logging).
+/// - [`DepthD24EarlyZMode::FailOnConflict`]: fails closed with
+///   `UnsupportedDeviceFeature("maxwell3d_mandated_early_z_conflict_on_emulated_d24")` whenever
+///   emulated D24-via-D32 collides with `mandated_early_z` on an active depth attachment.
 pub(crate) fn resolve_pipeline_depth_contract(
     depth_format: MaxwellDepthFormat,
     limits: &Maxwell3dDeviceLimits,
     depth_state: DepthState,
     rasterizer_state: RasterizerState,
+    depth_d24_early_z: DepthD24EarlyZMode,
 ) -> Res<(vk::Format, bool, bool)> {
     let (depth_vk_format, depth_emulated_via_d32) = resolve_host_depth_vk_format(
         depth_format,
@@ -1682,10 +1693,18 @@ pub(crate) fn resolve_pipeline_depth_contract(
             "maxwell3d_depth_bias_unsupported_on_emulated_d24",
         ));
     }
-    let quantize_frag_depth_unorm24 = depth_emulated_via_d32
+    let active_emulated_d24 = depth_emulated_via_d32
         && (depth_state.test_enable || depth_state.write_enable)
-        && !rasterizer_state.rasterizer_discard_enable
-        && !rasterizer_state.mandated_early_z;
+        && !rasterizer_state.rasterizer_discard_enable;
+    if active_emulated_d24
+        && rasterizer_state.mandated_early_z
+        && depth_d24_early_z == DepthD24EarlyZMode::FailOnConflict
+    {
+        return Err(E::UnsupportedDeviceFeature(
+            "maxwell3d_mandated_early_z_conflict_on_emulated_d24",
+        ));
+    }
+    let quantize_frag_depth_unorm24 = active_emulated_d24 && !rasterizer_state.mandated_early_z;
     Ok((
         depth_vk_format,
         depth_emulated_via_d32,
@@ -1759,6 +1778,7 @@ fn validate_depth_bias_params(
     Ok((constant, clamp, slope))
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal pipeline key builder groups all content-addressed state fields"
@@ -1777,6 +1797,42 @@ pub(crate) fn compute_pipeline_key(
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
+    compute_pipeline_key_with_depth_policy(
+        vs_bytecode,
+        fs_bytecode,
+        target_formats,
+        depth_format,
+        topology,
+        vertex_layout,
+        depth_state,
+        stencil_state,
+        blend_states,
+        rasterizer_state,
+        device_limits,
+        translate_config,
+        DepthD24EarlyZMode::EarlyZPreserved,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline key builder groups all content-addressed state fields"
+)]
+pub(crate) fn compute_pipeline_key_with_depth_policy(
+    vs_bytecode: &[u8],
+    fs_bytecode: &[u8],
+    target_formats: &[MaxwellRtFormat],
+    depth_format: MaxwellDepthFormat,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: &[BlendState],
+    rasterizer_state: RasterizerState,
+    device_limits: &Maxwell3dDeviceLimits,
+    translate_config: &TranslateConfig,
+    depth_d24_early_z: DepthD24EarlyZMode,
+) -> Res<Maxwell3dPipelineKey> {
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
     validate_depth_bounds(depth_state, device_limits)?;
@@ -1786,6 +1842,7 @@ pub(crate) fn compute_pipeline_key(
             device_limits,
             depth_state,
             rasterizer_state,
+            depth_d24_early_z,
         )?;
     validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
@@ -1847,6 +1904,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) rasterizer_state: RasterizerState,
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
     pub(crate) translate_config: &'a TranslateConfig,
+    pub(crate) depth_d24_early_z: DepthD24EarlyZMode,
 }
 
 fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -1985,6 +2043,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             inputs.device_limits,
             inputs.depth_state,
             inputs.rasterizer_state,
+            inputs.depth_d24_early_z,
         )?;
     validate_rasterizer_extras(
         inputs.topology,
@@ -3093,6 +3152,7 @@ impl Maxwell3dVkSession {
             vk_pipeline_cache,
             device_limits,
             translate_config,
+            config.depth_d24_early_z,
             config.async_compile,
             config.worker_threads,
             config.max_prefetch_queue_depth,
@@ -9603,12 +9663,14 @@ mod tests {
             ..rs_default
         };
 
+        let preserved = viberden_policy::DepthD24EarlyZMode::EarlyZPreserved;
         assert_eq!(
             super::resolve_pipeline_depth_contract(
                 MaxwellDepthFormat::D32SfloatS8Uint,
                 &limits_native,
                 ds_test,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, false, false))
         );
@@ -9617,7 +9679,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_native,
                 ds_test,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Ok((vk::Format::D24_UNORM_S8_UINT, false, false))
         );
@@ -9626,7 +9689,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_off,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
         );
@@ -9635,7 +9699,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
         );
@@ -9644,7 +9709,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_write,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
         );
@@ -9653,7 +9719,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_discard
+                rs_discard,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
         );
@@ -9662,7 +9729,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_early_z
+                rs_early_z,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
         );
@@ -9671,7 +9739,8 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_write,
-                rs_early_z
+                rs_early_z,
+                preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
         );
@@ -9680,11 +9749,127 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_none,
                 ds_test,
-                rs_default
+                rs_default,
+                preserved,
             ),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_depth_d24_format_unsupported"
             ))
+        );
+    }
+
+    #[test]
+    fn resolve_pipeline_depth_contract_honors_depth_d24_early_z_policy() {
+        use viberden_policy::DepthD24EarlyZMode;
+
+        let limits_native = test_device_limits();
+        let limits_emulated = Maxwell3dDeviceLimits {
+            d24_unorm_s8_supported: false,
+            d32_sfloat_s8_supported: true,
+            ..limits_native
+        };
+        let ds_off = DepthState::default();
+        let ds_test = DepthState {
+            test_enable: true,
+            ..ds_off
+        };
+        let ds_write = DepthState {
+            write_enable: true,
+            ..ds_off
+        };
+        let rs_default = RasterizerState::default();
+        let rs_discard = RasterizerState {
+            rasterizer_discard_enable: true,
+            mandated_early_z: true,
+            ..rs_default
+        };
+        let rs_early_z = RasterizerState {
+            mandated_early_z: true,
+            ..rs_default
+        };
+        let fail_conflict = DepthD24EarlyZMode::FailOnConflict;
+
+        // Native D24, depth off, rasterizer discard, or non-early-Z never conflict.
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_native,
+                ds_test,
+                rs_early_z,
+                fail_conflict,
+            ),
+            Ok((vk::Format::D24_UNORM_S8_UINT, false, false))
+        );
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_emulated,
+                ds_off,
+                rs_early_z,
+                fail_conflict,
+            ),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
+        );
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_emulated,
+                ds_test,
+                rs_default,
+                fail_conflict,
+            ),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
+        );
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_emulated,
+                ds_test,
+                rs_discard,
+                fail_conflict,
+            ),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
+        );
+        // Active emulated D24 + mandated_early_z fails closed under FailOnConflict.
+        for ds in [ds_test, ds_write] {
+            assert_eq!(
+                super::resolve_pipeline_depth_contract(
+                    MaxwellDepthFormat::D24UnormS8Uint,
+                    &limits_emulated,
+                    ds,
+                    rs_early_z,
+                    fail_conflict,
+                ),
+                Err(VkBackendError::UnsupportedDeviceFeature(
+                    "maxwell3d_mandated_early_z_conflict_on_emulated_d24"
+                ))
+            );
+        }
+
+        // Policy coherence: PolicySet::format_effective_log() matches Maxwell3dSessionConfig.
+        let p_def = PolicySet::resolve(&[], None).effective;
+        let cfg_def =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &p_def);
+        assert_eq!(
+            cfg_def.depth_d24_early_z,
+            DepthD24EarlyZMode::EarlyZPreserved
+        );
+        assert!(
+            p_def
+                .format_effective_log()
+                .contains("depth_d24_early_z=early_z_preserved")
+        );
+        let p_fail = PolicySet::resolve(&[], Some("depth_d24_early_z=fail_on_conflict")).effective;
+        let cfg_fail =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &p_fail);
+        assert_eq!(
+            cfg_fail.depth_d24_early_z,
+            DepthD24EarlyZMode::FailOnConflict
+        );
+        assert!(
+            p_fail
+                .format_effective_log()
+                .contains("depth_d24_early_z=fail_on_conflict")
         );
     }
 
@@ -10142,35 +10327,24 @@ mod tests {
         };
         let mut emu_limits = test_device_limits();
         emu_limits.d24_unorm_s8_supported = false;
-        assert_eq!(
+        let d24_mode = viberden_policy::DepthD24EarlyZMode::EarlyZPreserved;
+        let chk_bias = |fmt, lim| {
             super::resolve_pipeline_depth_contract(
-                MaxwellDepthFormat::D24UnormS8Uint,
-                &emu_limits,
+                fmt,
+                lim,
                 DepthState::default(),
                 bias_rs,
-            ),
+                d24_mode,
+            )
+        };
+        assert_eq!(
+            chk_bias(MaxwellDepthFormat::D24UnormS8Uint, &emu_limits),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_depth_bias_unsupported_on_emulated_d24"
             ))
         );
-        assert!(
-            super::resolve_pipeline_depth_contract(
-                MaxwellDepthFormat::D32SfloatS8Uint,
-                &emu_limits,
-                DepthState::default(),
-                bias_rs,
-            )
-            .is_ok()
-        );
-        assert!(
-            super::resolve_pipeline_depth_contract(
-                MaxwellDepthFormat::D24UnormS8Uint,
-                &test_device_limits(),
-                DepthState::default(),
-                bias_rs,
-            )
-            .is_ok()
-        );
+        assert!(chk_bias(MaxwellDepthFormat::D32SfloatS8Uint, &emu_limits).is_ok());
+        assert!(chk_bias(MaxwellDepthFormat::D24UnormS8Uint, &test_device_limits()).is_ok());
 
         // Live Maxwell3dDeviceLimits::from_context enables all 3 extra features on RTX.
         let ctx = VkHeadlessContext::new(&VkHeadlessConfig {

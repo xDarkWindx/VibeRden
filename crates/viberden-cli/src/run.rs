@@ -4704,7 +4704,7 @@ pub(crate) fn resolve_run_config(
             PolicyId::CpuBackend => {
                 matches!(selected, "interp" | "dynarmic-base" | "verify-base")
             }
-            PolicyId::MemoryLayout => true,
+            PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
             _ => selected == default,
         };
         if !supported {
@@ -18141,5 +18141,61 @@ mod tests {
         assert!(err.contains("dropped"), "err={err}");
         assert!(!rec_args.out_trace.exists());
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn resolve_run_config_depth_d24_early_z_matches_policy_log_and_vk_session_config() {
+        use viberden_gpu_core::PixelFormat;
+        use viberden_gpu_vk::Maxwell3dSessionConfig;
+        use viberden_policy::DepthD24EarlyZMode;
+
+        let run_args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(16).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: crate::args::RunLogArgs::default(),
+        };
+
+        let def = resolve_run_config(&run_args, Ok(None)).unwrap();
+        assert_eq!(
+            def.policies.depth_d24_early_z_mode(),
+            DepthD24EarlyZMode::EarlyZPreserved
+        );
+        assert!(
+            def.policies
+                .format_effective_log()
+                .contains("depth_d24_early_z=early_z_preserved")
+        );
+        let vk_def =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &def.policies);
+        assert_eq!(
+            vk_def.depth_d24_early_z,
+            DepthD24EarlyZMode::EarlyZPreserved
+        );
+
+        let fail = resolve_run_config(
+            &run_args,
+            Ok(Some(String::from("depth_d24_early_z=fail_on_conflict"))),
+        )
+        .unwrap();
+        assert_eq!(
+            fail.policies.depth_d24_early_z_mode(),
+            DepthD24EarlyZMode::FailOnConflict
+        );
+        assert!(
+            fail.policies
+                .format_effective_log()
+                .contains("depth_d24_early_z=fail_on_conflict")
+        );
+        let vk_fail =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &fail.policies);
+        assert_eq!(
+            vk_fail.depth_d24_early_z,
+            DepthD24EarlyZMode::FailOnConflict
+        );
     }
 }

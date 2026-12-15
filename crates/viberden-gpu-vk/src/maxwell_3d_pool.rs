@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
+use viberden_policy::DepthD24EarlyZMode;
 use viberden_shader::TranslateConfig;
 
 use crate::VkBackendError as E;
@@ -19,7 +20,7 @@ use crate::context_probe::vk_err;
 use crate::maxwell_3d::{
     AsyncPipelineCompileMode, CompilePipelineInputs, Maxwell3dDeviceLimits, Maxwell3dPipelineKey,
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
-    compile_maxwell_pipeline_unlocked, compute_pipeline_key,
+    compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
 };
 use crate::maxwell_3d_state::{
     BlendState, DepthState, MaxwellDepthFormat, RasterizerState, StencilState,
@@ -189,6 +190,7 @@ struct PoolShared {
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     translate_config: TranslateConfig,
+    depth_d24_early_z: DepthD24EarlyZMode,
     max_queue_depth: usize,
     max_compiled_pipelines: usize,
     cache: Mutex<CacheState>,
@@ -282,6 +284,7 @@ impl PoolShared {
                     rasterizer_state: job.req.rasterizer_state,
                     device_limits: &self.device_limits,
                     translate_config: &self.translate_config,
+                    depth_d24_early_z: self.depth_d24_early_z,
                 },
             );
             let _ = self.finish_slot(&job.key, &job.slot, compiled, true);
@@ -305,6 +308,7 @@ impl PipelineCompilePool {
         vk_pipeline_cache: vk::PipelineCache,
         device_limits: Maxwell3dDeviceLimits,
         translate_config: TranslateConfig,
+        depth_d24_early_z: DepthD24EarlyZMode,
         mode: AsyncPipelineCompileMode,
         requested_workers: usize,
         max_queue_depth: usize,
@@ -318,6 +322,7 @@ impl PipelineCompilePool {
             vk_pipeline_cache,
             device_limits,
             translate_config,
+            depth_d24_early_z,
             max_queue_depth,
             max_compiled_pipelines,
             cache: Mutex::new(CacheState::new()),
@@ -434,7 +439,7 @@ impl PipelineCompilePool {
 
     /// Enqueues a non-blocking background compile when `AsyncPipelineCompileMode::Graphics` is active.
     pub(crate) fn prefetch(&self, req: PipelineCompileRequest) -> Res<()> {
-        let key = compute_pipeline_key(
+        let key = compute_pipeline_key_with_depth_policy(
             &req.vs_bytecode,
             &req.fs_bytecode,
             &[req.target_format],
@@ -447,6 +452,7 @@ impl PipelineCompilePool {
             req.rasterizer_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
+            self.shared.depth_d24_early_z,
         )?;
         if self.mode == AsyncPipelineCompileMode::Off {
             return Ok(());
@@ -533,7 +539,7 @@ impl PipelineCompilePool {
             Wait(Arc<InFlightSlot>),
             Compile(Arc<InFlightSlot>),
         }
-        let key = compute_pipeline_key(
+        let key = compute_pipeline_key_with_depth_policy(
             vs_bytecode,
             fs_bytecode,
             target_formats,
@@ -546,6 +552,7 @@ impl PipelineCompilePool {
             rasterizer_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
+            self.shared.depth_d24_early_z,
         )?;
         let (action, retired_to_destroy) = {
             let mut guard = self
@@ -606,6 +613,7 @@ impl PipelineCompilePool {
                         rasterizer_state,
                         device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
+                        depth_d24_early_z: self.shared.depth_d24_early_z,
                     },
                 );
                 self.shared.finish_slot(&key, &slot, compiled, false)

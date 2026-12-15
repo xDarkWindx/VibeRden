@@ -1605,6 +1605,10 @@ struct TextureDecodeCache {
     misses: u64,
 }
 
+const fn is_cacheable_texture_footprint(len: usize) -> bool {
+    len > 0 && len <= MAX_TEXTURE_DECODE_CACHE_BYTES
+}
+
 impl TextureDecodeCache {
     fn hash_guest_bytes(
         address: GpuVAddr,
@@ -1612,7 +1616,7 @@ impl TextureDecodeCache {
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<u64> {
         let len = usize::try_from(footprint).ok()?;
-        if len == 0 || len > MAX_TEXTURE_DECODE_CACHE_BYTES {
+        if !is_cacheable_texture_footprint(len) {
             return None;
         }
         let mut raw = vec![0u8; len];
@@ -2428,8 +2432,11 @@ fn map_worker_shared_ssbos(groups: &[OwnedSharedSsboGroup]) -> Vec<Maxwell3dShar
         .collect()
 }
 
-fn worker_tess_stages(req: &WorkerDrawReq) -> Option<Maxwell3dTessellationStages<'_>> {
-    match (req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref()) {
+fn worker_tess_stages<'a>(
+    ctrl_bytecode: Option<&'a [u8]>,
+    eval_bytecode: Option<&'a [u8]>,
+) -> Option<Maxwell3dTessellationStages<'a>> {
+    match (ctrl_bytecode, eval_bytecode) {
         (Some(ctrl), Some(eval)) => Some(Maxwell3dTessellationStages {
             tcs_bytecode: ctrl,
             tes_bytecode: eval,
@@ -2447,7 +2454,7 @@ fn dispatch_worker_draw_call(
     si_refs: &[Maxwell3dStorageImageInput<'_>],
     req: &WorkerDrawReq,
 ) -> Result<crate::maxwell_3d::Maxwell3dResourceReadbacks, VkBackendError> {
-    let tess = worker_tess_stages(req);
+    let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
     match &req.kind {
         WorkerDrawKind::Arrays {
             vertex_count,
@@ -2584,6 +2591,13 @@ struct WorkerState {
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
 }
 
+fn session_needs_recreate_for_samples(
+    current: Maxwell3dSampleCount,
+    target: Maxwell3dSampleCount,
+) -> bool {
+    current != target
+}
+
 impl WorkerState {
     fn ensure_session(
         &mut self,
@@ -2593,11 +2607,9 @@ impl WorkerState {
             .formats
             .first()
             .ok_or(VkBackendError::RecorderStateViolation("invalid_mrt_count"))?;
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.sample_count() != target.sample_count)
-            && let Some(old) = self.session.take()
+        if self.session.as_ref().is_some_and(|s| {
+            session_needs_recreate_for_samples(s.sample_count(), target.sample_count)
+        }) && let Some(old) = self.session.take()
         {
             let _ = old.finish()?;
         }
@@ -3795,6 +3807,16 @@ struct FetchedDrawSsbos {
     probed_bytes: u64,
 }
 
+fn validate_coalesced_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
+    if span_len > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_ssbo_overlapping_writable_alias",
+        });
+    }
+    usize::try_from(span_len)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
+}
+
 /// Coalesces intra-class VA-overlapping SSBO intervals (where at least one member is writable)
 /// into shared-backing groups backed by a single `vk::Buffer` (`#286(a)`). Distinct GPU VAs that
 /// alias the same physical page are NOT merged here and remain rejected fail-closed by
@@ -3804,17 +3826,6 @@ fn coalesce_overlapping_va_ssbos(
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let n = acc.slices.len();
-    if n < 2 {
-        return Ok(FetchedDrawSsbos {
-            slices: acc.slices,
-            shared_groups: Vec::new(),
-            writebacks: acc.writebacks,
-            ranges: acc.ranges,
-            any_cap_hit: acc.any_cap_hit,
-            #[cfg(test)]
-            probed_bytes: acc.probed_bytes,
-        });
-    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| acc.ranges.get(i).map_or(0, |(r, _)| r.gpu_va().get()));
     let mut clusters: Vec<(u64, u64, bool, Vec<usize>)> = Vec::new();
@@ -3849,13 +3860,7 @@ fn coalesce_overlapping_va_ssbos(
     for (start, end, any_writable, members_idx) in clusters {
         if members_idx.len() >= 2 && any_writable {
             let span_len = end.saturating_sub(start);
-            if span_len > MAX_SSBO_BIND_RANGE {
-                return Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell3d_ssbo_overlapping_writable_alias",
-                });
-            }
-            let span_usize = usize::try_from(span_len)
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let span_usize = validate_coalesced_ssbo_span(span_len)?;
             let mut group_bytes = vec![0u8; span_usize];
             bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
             let mut group_members = Vec::with_capacity(members_idx.len());
@@ -17344,6 +17349,72 @@ mod tests {
         assert_eq!(cache.misses, 2);
         assert_eq!(cache.hits, 1);
         assert_eq!(&third.pixels[0..4], &[200, 150, 100, 255]);
+
+        // Constant + footprint/hash_guest_bytes boundary + entry/byte-budget eviction guards.
+        assert_eq!(super::MAX_TEXTURE_DECODE_CACHE_BYTES, 128 * 1024 * 1024);
+        assert!(!super::is_cacheable_texture_footprint(0));
+        assert!(super::is_cacheable_texture_footprint(
+            super::MAX_TEXTURE_DECODE_CACHE_BYTES
+        ));
+        assert!(!super::is_cacheable_texture_footprint(
+            super::MAX_TEXTURE_DECODE_CACHE_BYTES + 1
+        ));
+        assert!(!super::session_needs_recreate_for_samples(
+            crate::Maxwell3dSampleCount::S1,
+            crate::Maxwell3dSampleCount::S1
+        ));
+        assert!(super::session_needs_recreate_for_samples(
+            crate::Maxwell3dSampleCount::S1,
+            crate::Maxwell3dSampleCount::S4
+        ));
+        assert_eq!(
+            TextureDecodeCache::hash_guest_bytes(GpuVAddr::new(tex_va), 0, &mut bus),
+            None
+        );
+        assert_eq!(
+            TextureDecodeCache::hash_guest_bytes(
+                GpuVAddr::new(tex_va),
+                (super::MAX_TEXTURE_DECODE_CACHE_BYTES as u64) + 1,
+                &mut bus
+            ),
+            None
+        );
+        // Byte-budget eviction: pre-bias total_bytes to exact cap so inserting a 32-byte entry
+        // evicts the existing entry (kills `>` vs `<`/`==`/`>=` and `||` vs `&&` mutants).
+        let tex_va2 = 0x0041_0000u64;
+        bus.write_bytes(tex_va2, &raw_pixels);
+        let header2 = make_tic_a8b8g8r8(tex_va2, 4, 2, false, 32, 1);
+        let tic2 = TicDescriptor::decode(header2).unwrap();
+        cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES;
+        let _ = cache.get_or_decode(&tic2, header2, &mut bus).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        // Exact budget fit (total_bytes + 32 == cap) MUST NOT evict.
+        let tex_va3 = 0x0042_0000u64;
+        bus.write_bytes(tex_va3, &raw_pixels);
+        let header3 = make_tic_a8b8g8r8(tex_va3, 4, 2, false, 32, 1);
+        let tic3 = TicDescriptor::decode(header3).unwrap();
+        cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES - 32;
+        let _ = cache.get_or_decode(&tic3, header3, &mut bus).unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        // Entry-count eviction: fill to MAX_TEXTURE_DECODE_CACHE_ENTRIES + 1 -> stays bounded.
+        cache.total_bytes = 0;
+        for i in 0..=super::MAX_TEXTURE_DECODE_CACHE_ENTRIES {
+            let va_i = 0x0050_0000u64 + (u64::try_from(i).unwrap() * 64);
+            bus.write_bytes(va_i, &raw_pixels);
+            let hdr_i = make_tic_a8b8g8r8(va_i, 4, 2, false, 32, 1);
+            let tic_i = TicDescriptor::decode(hdr_i).unwrap();
+            let _ = cache.get_or_decode(&tic_i, hdr_i, &mut bus).unwrap();
+        }
+        assert_eq!(cache.entries.len(), super::MAX_TEXTURE_DECODE_CACHE_ENTRIES);
+
+        // VkMaxwell3dSink texture cache telemetry getters start at 0 and reflect cache state.
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        assert_eq!(sink.texture_cache_hits(), 0);
+        assert_eq!(sink.texture_cache_misses(), 0);
+        sink.texture_cache.hits = 7;
+        sink.texture_cache.misses = 3;
+        assert_eq!(sink.texture_cache_hits(), 7);
+        assert_eq!(sink.texture_cache_misses(), 3);
     }
 
     #[test]
@@ -17382,6 +17453,125 @@ mod tests {
                 op: "maxwell3d_msaa_integer_rt"
             })
         );
+
+        // Worker shared-SSBO & tessellation-stage mapping helpers + coalesced SSBO edge cases.
+        let owned_groups = [super::OwnedSharedSsboGroup {
+            readback_binding: 42,
+            writable: true,
+            bytes: vec![1, 2, 3, 4],
+            members: vec![(ShaderStage::Fragment, 42, 0, 4)],
+        }];
+        let mapped = super::map_worker_shared_ssbos(&owned_groups);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].readback_binding, 42);
+        assert_eq!(mapped[0].bytes, &[1, 2, 3, 4]);
+
+        let tess = super::worker_tess_stages(Some(&[1u8; 80]), Some(&[2u8; 80]))
+            .expect("TCS+TES pair must map");
+        assert_eq!(tess.tcs_bytecode[0], 1);
+        assert_eq!(tess.tes_bytecode[0], 2);
+        assert!(super::worker_tess_stages(Some(&[1u8; 80]), None).is_none());
+
+        // validate_coalesced_ssbo_span exact MAX_SSBO_BIND_RANGE boundary.
+        assert_eq!(
+            super::validate_coalesced_ssbo_span(super::MAX_SSBO_BIND_RANGE).unwrap(),
+            usize::try_from(super::MAX_SSBO_BIND_RANGE).unwrap()
+        );
+        assert!(super::validate_coalesced_ssbo_span(super::MAX_SSBO_BIND_RANGE + 1).is_err());
+
+        // coalesce_overlapping_va_ssbos: adjacent [0x1000..0x1010] & [0x1010..0x1020] stay disjoint;
+        // overlapping RO (binding 10) + RW (binding 11) picks RW binding 11 as readback_binding!
+        let mut bus = SparseBus::default();
+        bus.map_zero(0x1_0000, 64);
+        let mk_range = |va: u64, len: u64| {
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
+        };
+        let adj_acc = super::StageSsboAcc {
+            slices: vec![
+                (ShaderStage::Fragment, 10, vec![0u8; 16]),
+                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+            ],
+            writebacks: vec![
+                super::SsboWritebackEntry {
+                    binding: 10,
+                    guest_va: GpuVAddr::new(0x1_0000),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16],
+                },
+                super::SsboWritebackEntry {
+                    binding: 11,
+                    guest_va: GpuVAddr::new(0x1_0010),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16],
+                },
+            ],
+            ranges: vec![
+                (mk_range(0x1_0000, 16), true),
+                (mk_range(0x1_0010, 16), true),
+            ],
+            any_cap_hit: false,
+            probed_bytes: 32,
+        };
+        let adj = super::coalesce_overlapping_va_ssbos(adj_acc, &mut bus).unwrap();
+        assert_eq!(adj.shared_groups.len(), 0);
+        assert_eq!(adj.writebacks.len(), 2);
+
+        let ro_rw_acc = super::StageSsboAcc {
+            slices: vec![
+                (ShaderStage::Fragment, 10, vec![0u8; 16]),
+                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+            ],
+            writebacks: vec![super::SsboWritebackEntry {
+                binding: 11,
+                guest_va: GpuVAddr::new(0x1_0004),
+                sub_offset: 0,
+                upload_logical: vec![0u8; 16],
+            }],
+            ranges: vec![
+                (mk_range(0x1_0000, 16), false),
+                (mk_range(0x1_0004, 16), true),
+            ],
+            any_cap_hit: false,
+            probed_bytes: 32,
+        };
+        let merged = super::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus).unwrap();
+        assert_eq!(merged.shared_groups.len(), 1);
+        assert_eq!(merged.shared_groups[0].readback_binding, 11);
+        assert_eq!(merged.writebacks.len(), 1);
+        assert_eq!(merged.writebacks[0].binding, 11);
+
+        // Overlapping RW (binding 10) + RW (binding 11) keeps FIRST writable binding (10) as readback_binding!
+        let dual_writable_acc = super::StageSsboAcc {
+            slices: vec![
+                (ShaderStage::Fragment, 10, vec![0u8; 16]),
+                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+            ],
+            writebacks: vec![
+                super::SsboWritebackEntry {
+                    binding: 10,
+                    guest_va: GpuVAddr::new(0x1_0000),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16],
+                },
+                super::SsboWritebackEntry {
+                    binding: 11,
+                    guest_va: GpuVAddr::new(0x1_0004),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16],
+                },
+            ],
+            ranges: vec![
+                (mk_range(0x1_0000, 16), true),
+                (mk_range(0x1_0004, 16), true),
+            ],
+            any_cap_hit: false,
+            probed_bytes: 32,
+        };
+        let merged_rw = super::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus).unwrap();
+        assert_eq!(merged_rw.shared_groups.len(), 1);
+        assert_eq!(merged_rw.shared_groups[0].readback_binding, 10);
+        assert_eq!(merged_rw.writebacks.len(), 1);
+        assert_eq!(merged_rw.writebacks[0].binding, 10);
     }
 
     #[test]

@@ -3807,6 +3807,27 @@ fn record_storage_images_readback(
     }
 }
 
+fn validate_shared_ssbo_group_bounds(
+    group_len: u64,
+    members: &[(ShaderStage, u32, u64, u64)],
+) -> Res<()> {
+    if group_len == 0 {
+        return Err(E::RecorderStateViolation("shared_ssbo_group_empty"));
+    }
+    if group_len > MAX_SSBO_BIND_RANGE {
+        return Err(E::RecorderStateViolation("ssbo_range_overflow"));
+    }
+    for &(_, _, offset, range) in members {
+        let end = offset
+            .checked_add(range)
+            .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+        if range == 0 || end > group_len {
+            return Err(E::RecorderStateViolation("shared_ssbo_member_oob"));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_ssbo_descriptors(
     ctx: &VkHeadlessContext,
     specs: &[SsboBindingSpec],
@@ -3817,14 +3838,9 @@ fn prepare_ssbo_descriptors(
 ) -> Res<Vec<(u32, vk::DescriptorBufferInfo)>> {
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
     for group in shared_ssbos {
-        if group.bytes.is_empty() {
-            return Err(E::RecorderStateViolation("shared_ssbo_group_empty"));
-        }
         let group_len = u64::try_from(group.bytes.len())
             .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
-        if group_len > MAX_SSBO_BIND_RANGE {
-            return Err(E::RecorderStateViolation("ssbo_range_overflow"));
-        }
+        validate_shared_ssbo_group_bounds(group_len, group.members)?;
         let sb = VkBufferEntry::create(ctx, group_len, BufUse::STORAGE_BUFFER, host_flags, false)?;
         if let Err(e) = sb.write_host(ctx, group.bytes) {
             sb.destroy(ctx);
@@ -3838,12 +3854,6 @@ fn prepare_ssbo_descriptors(
             sb,
         ));
         for &(stage, binding, offset, range) in group.members {
-            let end = offset
-                .checked_add(range)
-                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-            if range == 0 || end > group_len {
-                return Err(E::RecorderStateViolation("shared_ssbo_member_oob"));
-            }
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(vk_buf)
                 .offset(offset)
@@ -16396,18 +16406,46 @@ mod tests {
             Err("pipeline_cache_checksum_mismatch")
         );
 
-        // Disk save/load roundtrip + absent file + corrupted file fail-closed with diagnostic.
-        let path = std::env::temp_dir().join(format!(
-            "viberden-w26a1-pcache-{}.vbpca",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        // Disk save/load roundtrip (including nested dir creation) + absent file + dir read error
+        // + corrupted file + per-field device identity mismatches fail-closed with diagnostic.
+        let mut bad_vendor = id;
+        bad_vendor.vendor_id ^= 1;
+        assert_eq!(
+            decode_pipeline_cache_blob(&bad_vendor, &encoded),
+            Err("pipeline_cache_device_identity_mismatch")
+        );
+        let mut bad_dev = id;
+        bad_dev.device_id ^= 1;
+        assert_eq!(
+            decode_pipeline_cache_blob(&bad_dev, &encoded),
+            Err("pipeline_cache_device_identity_mismatch")
+        );
+        let mut bad_uuid = id;
+        bad_uuid.pipeline_cache_uuid[0] ^= 0xFF;
+        assert_eq!(
+            decode_pipeline_cache_blob(&bad_uuid, &encoded),
+            Err("pipeline_cache_device_identity_mismatch")
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("viberden-w26a1-pcache-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("cache.vbpca");
         assert_eq!(load_pipeline_cache_from_disk(&path, &id), (None, None));
 
         save_pipeline_cache_to_disk(&path, &id, payload).unwrap();
         let (loaded, diag) = load_pipeline_cache_from_disk(&path, &id);
         assert_eq!(loaded.as_deref(), Some(&payload[..]));
         assert!(diag.is_none());
+
+        // Non-NotFound IO error (reading a directory) returns diagnostic, NOT silent (None, None).
+        let (loaded_dir, diag_dir) = load_pipeline_cache_from_disk(&dir, &id);
+        assert!(loaded_dir.is_none());
+        assert!(
+            diag_dir
+                .as_deref()
+                .is_some_and(|s| s.contains("read error"))
+        );
 
         std::fs::write(&path, &bad_crc).unwrap();
         let (loaded_bad, diag_bad) = load_pipeline_cache_from_disk(&path, &id);
@@ -16417,7 +16455,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("pipeline_cache_checksum_mismatch"))
         );
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -16666,6 +16704,10 @@ mod tests {
         use super::validate_tessellation_pair;
 
         // 3) Tessellation pair + topology + control points + device feature fail-closed gates.
+        assert_eq!(
+            Maxwell3dTopology::from_maxwell_raw(0xE),
+            Ok(Maxwell3dTopology::Patches)
+        );
         let mut lim = test_device_limits();
         let dummy = &[0u8; 80];
         assert!(
@@ -16677,6 +16719,14 @@ mod tests {
         );
         assert!(
             validate_tessellation_pair(Some(dummy), None, Maxwell3dTopology::Patches, 3, &lim)
+                .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(Some(dummy), None, Maxwell3dTopology::TriangleList, 3, &lim)
+                .is_err()
+        );
+        assert!(
+            validate_tessellation_pair(None, Some(dummy), Maxwell3dTopology::Patches, 3, &lim)
                 .is_err()
         );
         assert!(
@@ -16704,10 +16754,49 @@ mod tests {
                 Some(dummy),
                 Some(dummy),
                 Maxwell3dTopology::Patches,
+                32,
+                &lim
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tessellation_pair(
+                Some(dummy),
+                Some(dummy),
+                Maxwell3dTopology::Patches,
                 33,
                 &lim
             )
             .is_err()
+        );
+
+        // Shared SSBO group bounds validation (exact MAX_SSBO_BIND_RANGE + OOB + zero range).
+        assert!(super::validate_shared_ssbo_group_bounds(0, &[]).is_err());
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                super::MAX_SSBO_BIND_RANGE,
+                &[(ShaderStage::Fragment, 0, 0, super::MAX_SSBO_BIND_RANGE)]
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(
+                super::MAX_SSBO_BIND_RANGE + 1,
+                &[(ShaderStage::Fragment, 0, 0, 16)]
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 0, 0)])
+                .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 32, 33)])
+                .is_err()
+        );
+        assert!(
+            super::validate_shared_ssbo_group_bounds(64, &[(ShaderStage::Fragment, 0, 32, 32)])
+                .is_ok()
         );
         assert!(
             validate_tessellation_pair(

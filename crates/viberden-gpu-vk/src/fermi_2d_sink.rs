@@ -7,6 +7,8 @@
 
 use std::fmt;
 use std::ops::BitOr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -107,8 +109,6 @@ pub(crate) fn compute_fermi2d_blit_regions(
         || op.src.height == 0
         || op.dst.width == 0
         || op.dst.height == 0
-        || op.src.depth == 0
-        || op.dst.depth == 0
         || op.src.layer >= op.src.depth
         || op.dst.layer >= op.dst.depth
     {
@@ -389,6 +389,8 @@ enum Fermi2dWorkerMsg {
 struct Fermi2dWorkerHandle {
     tx: mpsc::Sender<Fermi2dWorkerMsg>,
     join: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    alive: Arc<AtomicBool>,
 }
 
 struct BlitTransient {
@@ -704,6 +706,7 @@ fn run_fermi2d_worker(
     validation: bool,
     init_tx: &SyncSender<Res<()>>,
     rx: mpsc::Receiver<Fermi2dWorkerMsg>,
+    alive: &AtomicBool,
 ) {
     let cfg = VkHeadlessConfig {
         require_validation: validation,
@@ -758,6 +761,7 @@ fn run_fermi2d_worker(
         unsafe { dev.destroy_command_pool(cmd_pool, None) };
     }
     let report = ctx.finish();
+    alive.store(false, Ordering::Release);
     if let Some(reply) = finish_reply {
         let _ = reply.send(report);
     }
@@ -815,9 +819,11 @@ impl VkFermi2dSink {
             let (tx, rx) = mpsc::channel();
             let (init_tx, init_rx) = mpsc::sync_channel(1);
             let validation = self.config.validation;
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_worker = Arc::clone(&alive);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-fermi2d"))
-                .spawn(move || run_fermi2d_worker(validation, &init_tx, rx))
+                .spawn(move || run_fermi2d_worker(validation, &init_tx, rx, &alive_worker))
                 .map_err(|_| GpuExecError::UnsupportedOp {
                     op: "fermi2d_worker_spawn",
                 })?;
@@ -826,6 +832,8 @@ impl VkFermi2dSink {
                     self.worker = Some(Fermi2dWorkerHandle {
                         tx,
                         join: Some(join),
+                        #[cfg(test)]
+                        alive,
                     });
                 }
                 Ok(Err(e)) => {
@@ -1079,13 +1087,109 @@ mod tests {
         });
         assert_eq!(compute_fermi2d_blit_regions(&op).unwrap(), None);
 
-        // Zero step fails closed.
+        // Zero step fails closed with exact error (both du_dx and dv_dy individually).
         op.clip_rect = None;
         op.du_dx = 0;
-        assert!(compute_fermi2d_blit_regions(&op).is_err());
+        assert_eq!(
+            compute_fermi2d_blit_regions(&op),
+            Err(GpuExecError::InvalidSurface("fermi2d_zero_step"))
+        );
         op.du_dx = 1i64 << 32;
-        op.src.width = 0;
-        assert!(compute_fermi2d_blit_regions(&op).is_err());
+        op.dv_dy = 0;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&op),
+            Err(GpuExecError::InvalidSurface("fermi2d_zero_step"))
+        );
+        op.dv_dy = 1i64 << 32;
+
+        // Every invalid surface dim / layer condition fails closed with exact error.
+        for mutate in [
+            |o: &mut Maxwell2dBlitOp| o.src.width = 0,
+            |o: &mut Maxwell2dBlitOp| o.src.height = 0,
+            |o: &mut Maxwell2dBlitOp| o.dst.width = 0,
+            |o: &mut Maxwell2dBlitOp| o.dst.height = 0,
+            |o: &mut Maxwell2dBlitOp| o.src.depth = 0,
+            |o: &mut Maxwell2dBlitOp| o.dst.depth = 0,
+            |o: &mut Maxwell2dBlitOp| o.src.layer = 1,
+            |o: &mut Maxwell2dBlitOp| o.dst.layer = 1,
+        ] {
+            let mut bad = base_op(surf, surf);
+            mutate(&mut bad);
+            assert_eq!(
+                compute_fermi2d_blit_regions(&bad),
+                Err(GpuExecError::InvalidSurface("fermi2d_invalid_surface_dims"))
+            );
+        }
+        // Every dst_rect OOB/empty condition fails closed with exact error.
+        for mutate in [
+            |o: &mut Maxwell2dBlitOp| o.dst_rect.x0 = o.dst_rect.x1,
+            |o: &mut Maxwell2dBlitOp| o.dst_rect.y0 = o.dst_rect.y1,
+            |o: &mut Maxwell2dBlitOp| o.dst_rect.x1 = o.dst.width + 1,
+            |o: &mut Maxwell2dBlitOp| o.dst_rect.y1 = o.dst.height + 1,
+        ] {
+            let mut bad = base_op(surf, surf);
+            mutate(&mut bad);
+            assert_eq!(
+                compute_fermi2d_blit_regions(&bad),
+                Err(GpuExecError::InvalidSurface("fermi2d_dst_rect_oob"))
+            );
+        }
+
+        // Exact touching clip edges (x0 == x1 or y0 == y1) yield empty intersection None.
+        let r = Fermi2dRect {
+            x0: 0,
+            y0: 0,
+            x1: 4,
+            y1: 4,
+        };
+        assert_eq!(
+            super::intersect_rects(
+                r,
+                Fermi2dRect {
+                    x0: 4,
+                    y0: 0,
+                    x1: 8,
+                    y1: 4
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            super::intersect_rects(
+                r,
+                Fermi2dRect {
+                    x0: 0,
+                    y0: 4,
+                    x1: 4,
+                    y1: 8
+                }
+            ),
+            None
+        );
+
+        // Degenerate src rect (only X degenerate, or only Y degenerate) fails closed.
+        let mut deg_x = base_op(surf, surf);
+        deg_x.src_x0 = 4i64 << 32;
+        assert!(compute_fermi2d_blit_regions(&deg_x).is_err());
+        let mut deg_y = base_op(surf, surf);
+        deg_y.src_y0 = 4i64 << 32;
+        assert!(compute_fermi2d_blit_regions(&deg_y).is_err());
+
+        // Linear pitch too small vs exact pitch.
+        let mut bus = TestGpuBus::default();
+        bus.write_bytes(0x1_0000, &[0u8; 64]);
+        let mut bad_pitch = surf;
+        bad_pitch.layout = Fermi2dSurfaceLayout::Linear { pitch: 12 };
+        assert!(super::read_fermi2d_surface_layer(&bad_pitch, 4, &mut bus).is_err());
+        let mut big_pitch = surf;
+        big_pitch.layout = Fermi2dSurfaceLayout::Linear { pitch: 32 };
+        bus.write_bytes(0x1_0000, &[0u8; 128]);
+        assert!(super::read_fermi2d_surface_layer(&big_pitch, 4, &mut bus).is_ok());
+
+        // Debug & last_vk_error initial state.
+        let sink = VkFermi2dSink::new(VkFermi2dSinkConfig::default());
+        assert!(format!("{sink:?}").contains("VkFermi2dSink"));
+        assert_eq!(sink.last_vk_error(), None);
     }
 
     #[test]
@@ -1200,7 +1304,27 @@ mod tests {
         assert!(out_lin[0] > 60);
         assert!(out_lin[3] > 60);
 
+        // 3) Integer format (R32_UINT) supports Nearest blit_src but rejects Bilinear filter,
+        // recording last_vk_error() cleanly.
+        let mut op_uint = base_op(dst_lin, dst_lin);
+        op_uint.src.format = MaxwellRtFormat::R32Uint.raw();
+        op_uint.dst.format = MaxwellRtFormat::R32Uint.raw();
+        op_uint.filter = Fermi2dFilter::Bilinear;
+        assert!(sink.blit_2d(&op_uint, &mut bus).is_err());
+        assert!(
+            sink.last_vk_error()
+                .is_some_and(|m| m.contains("fermi2d_src_format_blit_unsupported"))
+        );
+
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
+
+        // 4) Dropping a live VkFermi2dSink without finish() cleanly stops & joins its worker.
+        let mut sink_drop = VkFermi2dSink::new(VkFermi2dSinkConfig { validation: true });
+        sink_drop.blit_2d(&op1, &mut bus).unwrap();
+        let alive = std::sync::Arc::clone(&sink_drop.worker.as_ref().unwrap().alive);
+        assert!(alive.load(std::sync::atomic::Ordering::Acquire));
+        drop(sink_drop);
+        assert!(!alive.load(std::sync::atomic::Ordering::Acquire));
     }
 }

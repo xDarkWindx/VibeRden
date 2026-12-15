@@ -1713,7 +1713,7 @@ struct ComputeTranslateCacheKey {
 fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
     let mut bits = 0u64;
     if caps.supports_robust_buffer_access2 {
-        bits |= 1 << 0;
+        bits |= 1;
     }
     if caps.supports_buffer_f32_atomic_add {
         bits |= 1 << 1;
@@ -3914,5 +3914,50 @@ mod tests {
         let _t4 = sink.translate_compute_cached(&qmd_1, &code_b).unwrap();
         assert_eq!(sink.translation_cache_misses(), 3);
         assert_eq!(sink.translation_cache_hits(), 1);
+
+        // pack_compute_caps_bits encodes every capability flag and alignment/subgroup field distinctly.
+        let base_caps = ShaderDeviceCaps {
+            supports_robust_buffer_access2: false,
+            supports_buffer_f32_atomic_add: false,
+            supports_buffer_i64_atomics: false,
+            supports_storage_image_read_without_format: false,
+            supports_storage_image_write_without_format: false,
+            min_storage_buffer_offset_align: 0,
+            subgroup_size: 0,
+            ..ShaderDeviceCaps::default()
+        };
+        assert_eq!(pack_compute_caps_bits(&base_caps), 0);
+        let mut c0 = base_caps;
+        c0.supports_robust_buffer_access2 = true;
+        assert_eq!(pack_compute_caps_bits(&c0), 1 << 0);
+        let mut c1 = base_caps;
+        c1.supports_buffer_f32_atomic_add = true;
+        assert_eq!(pack_compute_caps_bits(&c1), 1 << 1);
+        let mut c2 = base_caps;
+        c2.supports_buffer_i64_atomics = true;
+        assert_eq!(pack_compute_caps_bits(&c2), 1 << 2);
+        let mut c3 = base_caps;
+        c3.supports_storage_image_read_without_format = true;
+        assert_eq!(pack_compute_caps_bits(&c3), 1 << 3);
+        let mut c4 = base_caps;
+        c4.supports_storage_image_write_without_format = true;
+        assert_eq!(pack_compute_caps_bits(&c4), 1 << 4);
+        let mut c5 = base_caps;
+        c5.min_storage_buffer_offset_align = 64;
+        assert_eq!(pack_compute_caps_bits(&c5), 64u64 << 16);
+        let mut c6 = base_caps;
+        c6.subgroup_size = 32;
+        assert_eq!(pack_compute_caps_bits(&c6), 32u64 << 40);
+
+        // Cache bounds: filling past MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES evicts LRU and stays bounded.
+        for i in 0..=MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES {
+            let dim = u16::try_from(i + 1).unwrap();
+            let qmd_i = sample_qmd([1, 1, 1], [dim, 1, 1], 0);
+            let _ = sink.translate_compute_cached(&qmd_i, &code_a).unwrap();
+        }
+        assert_eq!(
+            sink.translation_cache.len(),
+            MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES
+        );
     }
 }

@@ -37,6 +37,7 @@ const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
+const OP_IMAGE_TEXEL_POINTER: u16 = 60;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
@@ -49,6 +50,8 @@ const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_GATHER: u16 = 96;
 const OP_IMAGE_DREF_GATHER: u16 = 97;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
 const OP_IMAGE: u16 = 100;
 const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 const OP_IMAGE_QUERY_SIZE: u16 = 104;
@@ -109,6 +112,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_IMAGE_TEXEL_POINTER
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_IMAGE_SAMPLE_IMPLICIT_LOD
@@ -118,6 +122,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_IMAGE_FETCH
         | OP_IMAGE_GATHER
         | OP_IMAGE_DREF_GATHER
+        | OP_IMAGE_READ
         | OP_IMAGE
         | OP_IMAGE_QUERY_SIZE_LOD
         | OP_IMAGE_QUERY_SIZE
@@ -333,8 +338,11 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                 OP_LOAD
                     | OP_STORE
                     | OP_ACCESS_CHAIN
+                    | OP_IMAGE_TEXEL_POINTER
                     | OP_COMPOSITE_CONSTRUCT
                     | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                    | OP_IMAGE_READ
+                    | OP_IMAGE_WRITE
                     | OP_IMAGE
                     | OP_IMAGE_QUERY_SIZE_LOD
                     | OP_IMAGE_QUERY_LEVELS
@@ -351,7 +359,11 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                         | OP_BIT_COUNT
             )
         {
-            let first_val_operand = if opcode == OP_STORE { 1 } else { 3 };
+            let first_val_operand = if opcode == OP_STORE || opcode == OP_IMAGE_WRITE {
+                1
+            } else {
+                3
+            };
             for op_idx in first_val_operand..word_count {
                 let operand_id = words.get(pos.saturating_add(op_idx)).copied().unwrap_or(0);
                 if !state.defined_ids.contains(&operand_id) {

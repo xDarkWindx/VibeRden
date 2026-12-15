@@ -6,22 +6,114 @@ use std::collections::BTreeMap;
 use crate::backend::spirv::emit::SpirvBuilder;
 use crate::backend::spirv::emit_alu::lookup_val;
 use crate::backend::spirv::ops::{
-    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET,
-    OP_ACCESS_CHAIN, OP_ARRAY_LENGTH, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE,
-    OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD, OP_ATOMIC_OR, OP_ATOMIC_SMAX,
-    OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND,
-    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_ISUB, OP_LABEL,
-    OP_LOAD, OP_LOGICAL_AND, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE,
-    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT,
-    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE,
-    SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE,
-    STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_WORKGROUP, push_op,
+    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
+    DEC_NON_WRITABLE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_ARRAY_LENGTH, OP_ATOMIC_AND,
+    OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD,
+    OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR,
+    OP_BITCAST, OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
+    OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_IMAGE_READ, OP_IMAGE_TEXEL_POINTER,
+    OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_MEMBER_DECORATE,
+    OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
+    OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
+    OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE, SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL,
+    SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE, STORAGE_PRIVATE,
+    STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{ShaderError, ShaderStage};
-use crate::ir::{AtomicOp, BarrierScope, Inst, ValueId};
+use crate::ir::{
+    AtomicOp, BarrierScope, Inst, StorageImageBinding, StorageImageDim, StorageImageFormat, ValueId,
+};
 
 impl SpirvBuilder<'_> {
+    pub(super) fn declare_storage_image(
+        &mut self,
+        img: StorageImageBinding,
+    ) -> Result<(), ShaderError> {
+        if matches!(img.dim, StorageImageDim::Dim1D | StorageImageDim::Array1D) {
+            self.capabilities.enable(SpvCapabilities::IMAGE_1D);
+        }
+        if img.dim == StorageImageDim::Buffer1D {
+            self.capabilities.enable(SpvCapabilities::IMAGE_BUFFER);
+        }
+        if img.format.needs_extended_formats() {
+            self.capabilities
+                .enable(SpvCapabilities::STORAGE_IMAGE_EXTENDED_FORMATS);
+        }
+        if img.format == StorageImageFormat::Unknown {
+            if img.readable {
+                if !self.device_caps.supports_storage_image_read_without_format {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "storage image Unknown read requires DeviceCaps::supports_storage_image_read_without_format",
+                    });
+                }
+                self.capabilities
+                    .enable(SpvCapabilities::STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+            }
+            if img.writable {
+                if !self.device_caps.supports_storage_image_write_without_format {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "storage image Unknown write requires DeviceCaps::supports_storage_image_write_without_format",
+                    });
+                }
+                self.capabilities
+                    .enable(SpvCapabilities::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+            }
+        }
+        let sampled_ty = if img.format.is_float() {
+            self.ty_f32
+        } else if img.format.is_signed_int() {
+            self.ty_i32()
+        } else {
+            self.ty_u32
+        };
+        let img_ty = self.intern_type(SpvTypeKey::StorageImage {
+            sampled_ty,
+            dim: img.dim.spirv_dim(),
+            arrayed: img.dim.is_arrayed(),
+            format: img.format.spirv_format(),
+        });
+        let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: img_ty,
+        });
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, 0],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, img.binding],
+        );
+        if !img.writable {
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[var_id, DEC_NON_WRITABLE],
+            );
+        }
+        if !img.readable {
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[var_id, DEC_NON_READABLE],
+            );
+        }
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_UNIFORM_CONSTANT],
+        );
+        self.storage_image_vars
+            .insert(img.handle, (var_id, img_ty, img.dim, img.format));
+        Ok(())
+    }
+
     fn ensure_ssbo_u32_types(&mut self) -> (u32, u32) {
         if let Some(pair) = self.ssbo_u32_types {
             return pair;
@@ -993,7 +1085,223 @@ fn emit_local_shared_barrier_inst(
     }
 }
 
-/// Emits SPIR-V for global/local/shared memory, atomic, and barrier IR instructions.
+fn emit_storage_image_coords(
+    b: &mut SpirvBuilder<'_>,
+    dim: StorageImageDim,
+    coords: [ValueId; 3],
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let ty_i32 = b.ty_i32();
+    let count = dim.coord_components();
+    let mut comps = [0u32; 3];
+    for (dst, &c) in comps.iter_mut().zip(coords.iter()).take(count as usize) {
+        let raw_u = lookup_val(c, val_map)?;
+        let as_i = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[ty_i32, as_i, raw_u]);
+        *dst = as_i;
+    }
+    if count == 1 {
+        return Ok(comps[0]);
+    }
+    let vec_ty = b.intern_type(SpvTypeKey::Vector {
+        elem: ty_i32,
+        count,
+    });
+    let vec_id = b.alloc_id();
+    if count == 2 {
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[vec_ty, vec_id, comps[0], comps[1]],
+        );
+    } else {
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[vec_ty, vec_id, comps[0], comps[1], comps[2]],
+        );
+    }
+    Ok(vec_id)
+}
+
+fn emit_storage_image_inst(
+    b: &mut SpirvBuilder<'_>,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    match *inst {
+        Inst::ImageRead { handle, coords, .. } => {
+            let &(var_id, img_ty, dim, format) =
+                b.storage_image_vars
+                    .get(&handle)
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared storage image binding (run collect_resources first)",
+                    })?;
+            let img_val = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
+            let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
+            let raw_ty = if format.is_float() {
+                b.ty_vec4_f32
+            } else if format.is_signed_int() {
+                let ty_i32 = b.ty_i32();
+                b.intern_type(SpvTypeKey::Vector {
+                    elem: ty_i32,
+                    count: 4,
+                })
+            } else {
+                b.ty_vec4_u32
+            };
+            let read_id = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_IMAGE_READ,
+                &[raw_ty, read_id, img_val, coord_id],
+            );
+            let out_id = if raw_ty == b.ty_vec4_f32 {
+                read_id
+            } else {
+                let bc = b.alloc_id();
+                push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, bc, read_id]);
+                bc
+            };
+            Ok(MemEmitOutcome::HandledValue(out_id))
+        }
+        Inst::ImageWrite {
+            handle,
+            coords,
+            data,
+            ..
+        } => {
+            let &(var_id, img_ty, dim, format) =
+                b.storage_image_vars
+                    .get(&handle)
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared storage image binding (run collect_resources first)",
+                    })?;
+            let img_val = b.alloc_id();
+            push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
+            let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
+            let (elem_ty, vec_ty) = if format.is_float() {
+                (b.ty_f32, b.ty_vec4_f32)
+            } else if format.is_signed_int() {
+                let ty_i32 = b.ty_i32();
+                let v4i = b.intern_type(SpvTypeKey::Vector {
+                    elem: ty_i32,
+                    count: 4,
+                });
+                (ty_i32, v4i)
+            } else {
+                (b.ty_u32, b.ty_vec4_u32)
+            };
+            let mut lanes = [0u32; 4];
+            for (dst, &d) in lanes.iter_mut().zip(data.iter()) {
+                let raw_u = lookup_val(d, val_map)?;
+                *dst = if elem_ty == b.ty_u32 {
+                    raw_u
+                } else {
+                    let bc = b.alloc_id();
+                    push_op(&mut b.body, OP_BITCAST, &[elem_ty, bc, raw_u]);
+                    bc
+                };
+            }
+            let texel = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_COMPOSITE_CONSTRUCT,
+                &[vec_ty, texel, lanes[0], lanes[1], lanes[2], lanes[3]],
+            );
+            push_op(&mut b.body, OP_IMAGE_WRITE, &[img_val, coord_id, texel]);
+            Ok(MemEmitOutcome::HandledVoid)
+        }
+        Inst::ImageAtomicU32 {
+            handle,
+            coords,
+            op,
+            value,
+            ..
+        } => emit_storage_image_atomic(b, handle, coords, op, value, val_map),
+        _ => Ok(MemEmitOutcome::NotMem),
+    }
+}
+
+fn emit_storage_image_atomic(
+    b: &mut SpirvBuilder<'_>,
+    handle: crate::ir::StorageImageHandle,
+    coords: [ValueId; 3],
+    op: AtomicOp,
+    value: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<MemEmitOutcome, ShaderError> {
+    let &(var_id, _, dim, format) =
+        b.storage_image_vars
+            .get(&handle)
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared storage image binding (run collect_resources first)",
+            })?;
+    let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
+    let elem_ty = if format.is_signed_int() {
+        b.ty_i32()
+    } else {
+        b.ty_u32
+    };
+    let ptr_ty = b.intern_type(SpvTypeKey::Pointer {
+        storage: STORAGE_IMAGE,
+        pointee: elem_ty,
+    });
+    let sample_0 = b.const_u32(0);
+    let texel_ptr = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_IMAGE_TEXEL_POINTER,
+        &[ptr_ty, texel_ptr, var_id, coord_id, sample_0],
+    );
+    let raw_val = lookup_val(value, val_map)?;
+    let op_val = if elem_ty == b.ty_u32 {
+        raw_val
+    } else {
+        let bc = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[elem_ty, bc, raw_val]);
+        bc
+    };
+    let spv_op = match op {
+        AtomicOp::IAdd => OP_ATOMIC_IADD,
+        AtomicOp::SMin => OP_ATOMIC_SMIN,
+        AtomicOp::UMin => OP_ATOMIC_UMIN,
+        AtomicOp::SMax => OP_ATOMIC_SMAX,
+        AtomicOp::UMax => OP_ATOMIC_UMAX,
+        AtomicOp::And => OP_ATOMIC_AND,
+        AtomicOp::Or => OP_ATOMIC_OR,
+        AtomicOp::Xor => OP_ATOMIC_XOR,
+        AtomicOp::Exchange => OP_ATOMIC_EXCHANGE,
+        AtomicOp::F32Add => {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "SUATOM F32Add not supported",
+            });
+        }
+    };
+    let scope_id = b.const_u32(SCOPE_DEVICE);
+    let sem_id = b.const_u32(SEMANTICS_NONE);
+    let res_raw = b.alloc_id();
+    push_op(
+        &mut b.body,
+        spv_op,
+        &[elem_ty, res_raw, texel_ptr, scope_id, sem_id, op_val],
+    );
+    let res_u32 = if elem_ty == b.ty_u32 {
+        res_raw
+    } else {
+        let bc = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc, res_raw]);
+        bc
+    };
+    Ok(MemEmitOutcome::HandledValue(res_u32))
+}
+
+/// Emits SPIR-V for global/local/shared memory, storage image, atomic, and barrier IR instructions.
 pub(super) fn emit_mem_inst(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
@@ -1001,7 +1309,12 @@ pub(super) fn emit_mem_inst(
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
     match emit_global_mem_inst(b, cur_label, inst, val_map)? {
-        MemEmitOutcome::NotMem => emit_local_shared_barrier_inst(b, cur_label, inst, val_map),
+        MemEmitOutcome::NotMem => {
+            match emit_local_shared_barrier_inst(b, cur_label, inst, val_map)? {
+                MemEmitOutcome::NotMem => emit_storage_image_inst(b, inst, val_map),
+                handled => Ok(handled),
+            }
+        }
         handled => Ok(handled),
     }
 }

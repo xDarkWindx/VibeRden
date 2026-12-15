@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 17;
+pub const TRANSLATOR_REVISION: u32 = 18;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -303,6 +303,10 @@ pub struct DeviceCaps {
     pub supports_image_gather_extended: bool,
     /// `VK_EXT_shader_viewport_index_layer` (gates Vertex shader `Layer` / `ViewportIndex` outputs).
     pub supports_shader_viewport_index_layer: bool,
+    /// `VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat` (gates `SULD.P` `Unknown`).
+    pub supports_storage_image_read_without_format: bool,
+    /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat` (gates `SUST.P` `Unknown`).
+    pub supports_storage_image_write_without_format: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -324,6 +328,8 @@ impl Default for DeviceCaps {
             supports_image_cube_array: false,
             supports_image_gather_extended: false,
             supports_shader_viewport_index_layer: false,
+            supports_storage_image_read_without_format: false,
+            supports_storage_image_write_without_format: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -379,6 +385,12 @@ impl DeviceCaps {
         }
         if self.supports_shader_viewport_index_layer {
             bits = bits.wrapping_add(1 << 10);
+        }
+        if self.supports_storage_image_read_without_format {
+            bits = bits.wrapping_add(1 << 11);
+        }
+        if self.supports_storage_image_write_without_format {
+            bits = bits.wrapping_add(1 << 12);
         }
         bits
     }
@@ -1112,12 +1124,14 @@ mod tests {
             supports_image_cube_array: true,
             supports_image_gather_extended: true,
             supports_shader_viewport_index_layer: true,
+            supports_storage_image_read_without_format: true,
+            supports_storage_image_write_without_format: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
         assert_eq!(
             custom_caps.caps_bits(),
-            (64u64 << 32) | (64u64 << 16) | 0x7FF
+            (64u64 << 32) | (64u64 << 16) | 0x1FFF
         );
         assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
         for (raw_align, expected) in [

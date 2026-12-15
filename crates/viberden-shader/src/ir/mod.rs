@@ -114,6 +114,127 @@ pub enum BarrierScope {
     Device,
 }
 
+/// Storage image descriptor handle (`SULD`/`SUST`/`SUATOM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StorageImageHandle {
+    /// `None` for bound surface (`bound_offset * 4`); `Some(bank)` for bindless cbuf bank.
+    pub cbuf_binding: Option<u32>,
+    pub cbuf_byte_offset: u32,
+}
+
+/// Storage image dimensionality (`SULD`/`SUST`/`SUATOM` bits `[35:33]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StorageImageDim {
+    Dim1D,
+    Buffer1D,
+    Array1D,
+    Dim2D,
+    Array2D,
+    Dim3D,
+}
+
+impl StorageImageDim {
+    /// SPIR-V `Dim` operand (`0=1D, 1=2D, 2=3D, 5=Buffer`).
+    #[must_use]
+    pub const fn spirv_dim(self) -> u32 {
+        match self {
+            Self::Dim1D | Self::Array1D => 0,
+            Self::Dim2D | Self::Array2D => 1,
+            Self::Dim3D => 2,
+            Self::Buffer1D => 5,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_arrayed(self) -> bool {
+        matches!(self, Self::Array1D | Self::Array2D)
+    }
+
+    #[must_use]
+    pub const fn coord_components(self) -> u32 {
+        match self {
+            Self::Dim1D | Self::Buffer1D => 1,
+            Self::Array1D | Self::Dim2D => 2,
+            Self::Array2D | Self::Dim3D => 3,
+        }
+    }
+}
+
+/// Storage image SPIR-V `ImageFormat` for `OpTypeImage(..., Sampled=2, ImageFormat)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StorageImageFormat {
+    Unknown,
+    R8ui,
+    R8i,
+    R16ui,
+    R16i,
+    R32ui,
+    R32i,
+    Rg32ui,
+    Rgba32ui,
+    R32f,
+    Rgba16f,
+    Rgba32f,
+    Rgba8,
+}
+
+impl StorageImageFormat {
+    /// SPIR-V 1.3 `ImageFormat` word value.
+    #[must_use]
+    pub const fn spirv_format(self) -> u32 {
+        match self {
+            Self::Unknown => 0,
+            Self::Rgba32f => 1,
+            Self::Rgba16f => 2,
+            Self::R32f => 3,
+            Self::Rgba8 => 4,
+            Self::R32i => 24,
+            Self::R16i => 28,
+            Self::R8i => 29,
+            Self::Rgba32ui => 30,
+            Self::R32ui => 33,
+            Self::Rg32ui => 35,
+            Self::R16ui => 38,
+            Self::R8ui => 39,
+        }
+    }
+
+    /// True if SPIR-V 1.3 requires `Capability StorageImageExtendedFormats` (42).
+    #[must_use]
+    pub const fn needs_extended_formats(self) -> bool {
+        matches!(
+            self,
+            Self::R8ui | Self::R8i | Self::R16ui | Self::R16i | Self::Rg32ui
+        )
+    }
+
+    /// True if `OpTypeImage` sampled type is `f32` (false = integer `u32`/`i32`).
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(
+            self,
+            Self::Unknown | Self::R32f | Self::Rgba16f | Self::Rgba32f | Self::Rgba8
+        )
+    }
+
+    /// True if `OpTypeImage` sampled type is signed `i32`.
+    #[must_use]
+    pub const fn is_signed_int(self) -> bool {
+        matches!(self, Self::R8i | Self::R16i | Self::R32i)
+    }
+}
+
+/// Resolved storage image binding summary (`DescriptorSet 0`, `STORAGE_IMAGE_BINDING_BASE..256`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StorageImageBinding {
+    pub binding: u32,
+    pub handle: StorageImageHandle,
+    pub dim: StorageImageDim,
+    pub format: StorageImageFormat,
+    pub readable: bool,
+    pub writable: bool,
+}
+
 /// Resolved SSBO binding summary (`Model (a)`, `docs/architecture.md` §8.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SsboBinding {
@@ -435,6 +556,30 @@ pub enum Inst {
         byte_offset: ValueId,
         width_bytes: u32,
     },
+    /// Storage image read (`SULD.P` / `SULD.D` -> `OpImageRead`, result bitcast to `Vec4F32`).
+    ImageRead {
+        handle: StorageImageHandle,
+        dim: StorageImageDim,
+        format: StorageImageFormat,
+        coords: [ValueId; 3],
+    },
+    /// Storage image write (`SUST.P` / `SUST.D` -> `OpImageWrite`, 4 raw 32-bit lane values).
+    ImageWrite {
+        handle: StorageImageHandle,
+        dim: StorageImageDim,
+        format: StorageImageFormat,
+        coords: [ValueId; 3],
+        data: [ValueId; 4],
+    },
+    /// Storage image 32-bit atomic RMW (`SUATOM` -> `OpImageTexelPointer` + `OpAtomic*`).
+    ImageAtomicU32 {
+        handle: StorageImageHandle,
+        dim: StorageImageDim,
+        format: StorageImageFormat,
+        coords: [ValueId; 3],
+        op: AtomicOp,
+        value: ValueId,
+    },
 }
 
 impl Inst {
@@ -594,6 +739,9 @@ pub struct ResourceInfo {
     pub ssbos: Vec<SsboBinding>,
     /// True when any instruction writes to an SSBO (`STG`/`ATOM`/`ATOMCAS`/`RED`).
     pub uses_ssbo_writes: bool,
+    pub storage_images: Vec<StorageImageBinding>,
+    /// True when any instruction writes to a storage image (`SUST`/`SUATOM`).
+    pub uses_storage_image_writes: bool,
     /// Per-thread local memory word count (`LDL`/`STL`), `0` when unused.
     pub local_mem_words: u32,
     /// Workgroup shared memory word count (`LDS`/`STS`/`ATOMS`), `0` when unused.

@@ -6,7 +6,8 @@ use crate::contract::{
     BindingClass, ShaderCacheKey, ShaderError, cbuf_descriptor_binding, resolve_descriptor_binding,
 };
 use crate::ir::{
-    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SsboBinding, SysVal,
+    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SsboBinding,
+    StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle, SysVal,
     TexTarget, Texture2dBinding, ValueId,
 };
 
@@ -145,6 +146,10 @@ pub fn collect_resources(
     let mut tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>> = BTreeMap::new();
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
+    let mut storage_image_map: BTreeMap<
+        StorageImageHandle,
+        (StorageImageDim, StorageImageFormat, bool, bool),
+    > = BTreeMap::new();
     let mut uses_local_mem = false;
     let mut max_local_word = 0u32;
     let mut uses_shared_mem = false;
@@ -202,6 +207,40 @@ pub fn collect_resources(
                 | Inst::AtomicGlobalCasU32 { .. } => {
                     record_ssbo_inst(program, &node.inst, &mut cbuf_max, &mut ssbo_map);
                 }
+                Inst::ImageRead {
+                    handle,
+                    dim,
+                    format,
+                    ..
+                }
+                | Inst::ImageWrite {
+                    handle,
+                    dim,
+                    format,
+                    ..
+                }
+                | Inst::ImageAtomicU32 {
+                    handle,
+                    dim,
+                    format,
+                    ..
+                } => {
+                    let is_read = matches!(
+                        node.inst,
+                        Inst::ImageRead { .. } | Inst::ImageAtomicU32 { .. }
+                    );
+                    let is_write = matches!(
+                        node.inst,
+                        Inst::ImageWrite { .. } | Inst::ImageAtomicU32 { .. }
+                    );
+                    record_storage_image_inst(
+                        handle,
+                        dim,
+                        format,
+                        (is_read, is_write),
+                        &mut storage_image_map,
+                    )?;
+                }
                 Inst::LoadLocalMemU32 { word_index }
                 | Inst::StoreLocalMemU32 { word_index, .. } => {
                     uses_local_mem = true;
@@ -229,6 +268,7 @@ pub fn collect_resources(
         dynamic_cbuf_mask,
         tex_keys,
         ssbo_map,
+        storage_image_map,
         (uses_local_mem, max_local_word),
         (uses_shared_mem, max_shared_word),
         inputs,
@@ -236,6 +276,28 @@ pub fn collect_resources(
         sys_vals,
         uses_discard,
     )
+}
+
+fn record_storage_image_inst(
+    handle: StorageImageHandle,
+    dim: StorageImageDim,
+    format: StorageImageFormat,
+    (is_read, is_write): (bool, bool),
+    map: &mut BTreeMap<StorageImageHandle, (StorageImageDim, StorageImageFormat, bool, bool)>,
+) -> Result<(), ShaderError> {
+    if let Some((prev_dim, prev_fmt, r, w)) = map.get_mut(&handle) {
+        if *prev_dim != dim || *prev_fmt != format {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "storage image handle used with conflicting dimensionality or format",
+            });
+        }
+        *r |= is_read;
+        *w |= is_write;
+    } else {
+        map.insert(handle, (dim, format, is_read, is_write));
+    }
+    Ok(())
 }
 
 #[expect(
@@ -248,6 +310,10 @@ fn finalize_collected_resources(
     dynamic_cbuf_mask: u32,
     tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>>,
     ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
+    storage_image_map: BTreeMap<
+        StorageImageHandle,
+        (StorageImageDim, StorageImageFormat, bool, bool),
+    >,
     local_mem: (bool, u32),
     shared_mem: (bool, u32),
     inputs: BTreeSet<AttrId>,
@@ -300,6 +366,27 @@ fn finalize_collected_resources(
     }
     program.resources.ssbos = ssbos;
     program.resources.uses_ssbo_writes = uses_ssbo_writes;
+    let mut storage_images = Vec::with_capacity(storage_image_map.len());
+    let mut uses_storage_image_writes = false;
+    for (idx, (handle, (dim, format, readable, writable))) in
+        storage_image_map.into_iter().enumerate()
+    {
+        let slot = u32::try_from(idx).unwrap_or(u32::MAX);
+        let binding = resolve_descriptor_binding(program.stage, BindingClass::StorageImage, slot)?;
+        if writable {
+            uses_storage_image_writes = true;
+        }
+        storage_images.push(StorageImageBinding {
+            binding,
+            handle,
+            dim,
+            format,
+            readable,
+            writable,
+        });
+    }
+    program.resources.storage_images = storage_images;
+    program.resources.uses_storage_image_writes = uses_storage_image_writes;
     let (uses_local_mem, max_local_word) = local_mem;
     let (uses_shared_mem, max_shared_word) = shared_mem;
     if uses_local_mem {

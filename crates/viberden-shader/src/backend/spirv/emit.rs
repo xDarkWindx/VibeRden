@@ -31,7 +31,10 @@ use crate::contract::{
     TranslateConfig, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
-use crate::ir::{AttrId, BlockId, Inst, IrProgram, IrType, LocalId, TexTarget, ValueId};
+use crate::ir::{
+    AttrId, BlockId, Inst, IrProgram, IrType, LocalId, StorageImageDim, StorageImageFormat,
+    StorageImageHandle, TexTarget, ValueId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum VarKey {
@@ -95,6 +98,8 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) ssbo_f32_types: Option<(u32, u32)>,
     pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
     pub(super) ssbo_f32_vars: BTreeMap<(u32, u32), u32>,
+    pub(super) storage_image_vars:
+        BTreeMap<StorageImageHandle, (u32, u32, StorageImageDim, StorageImageFormat)>,
     pub(super) local_mem_var: Option<(u32, u32)>,
     pub(super) shared_mem_var: Option<(u32, u32)>,
 }
@@ -143,6 +148,7 @@ impl<'a> SpirvBuilder<'a> {
             ssbo_f32_types: None,
             ssbo_vars: BTreeMap::new(),
             ssbo_f32_vars: BTreeMap::new(),
+            storage_image_vars: BTreeMap::new(),
             local_mem_var: None,
             shared_mem_var: None,
         };
@@ -1278,6 +1284,9 @@ fn declare_program_resources(
             ssbo.cbuf_byte_offset,
             ssbo.writable,
         );
+    }
+    for img in &program.resources.storage_images {
+        b.declare_storage_image(*img)?;
     }
     b.declare_local_mem(program.resources.local_mem_words);
     b.declare_shared_mem(program.resources.shared_mem_words);

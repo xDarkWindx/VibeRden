@@ -9,10 +9,12 @@ use std::hash::BuildHasher;
 
 use crate::backend::spirv::ops::{
     CAP_ATOMIC_FLOAT32_ADD_EXT, CAP_CLIP_DISTANCE, CAP_GEOMETRY, CAP_GROUP_NON_UNIFORM,
-    CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY, CAP_MULTI_VIEWPORT, CAP_SAMPLED_1D,
-    CAP_SAMPLED_CUBE_ARRAY, CAP_SHADER, CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT, OP_CAPABILITY,
-    OP_TYPE_ARRAY, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY,
-    OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+    CAP_IMAGE_1D, CAP_IMAGE_BUFFER, CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY, CAP_MULTI_VIEWPORT,
+    CAP_SAMPLED_1D, CAP_SAMPLED_CUBE_ARRAY, CAP_SHADER, CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT,
+    CAP_STORAGE_IMAGE_EXTENDED_FORMATS, CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+    CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT, OP_CAPABILITY, OP_TYPE_ARRAY, OP_TYPE_IMAGE,
+    OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT,
+    OP_TYPE_VECTOR, push_op,
 };
 
 /// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
@@ -31,8 +33,13 @@ impl SpvCapabilities {
     pub(super) const GEOMETRY: u64 = 1 << 8;
     pub(super) const MULTI_VIEWPORT: u64 = 1 << 9;
     pub(super) const SHADER_VIEWPORT_INDEX_LAYER_EXT: u64 = 1 << 10;
+    pub(super) const IMAGE_1D: u64 = 1 << 11;
+    pub(super) const IMAGE_BUFFER: u64 = 1 << 12;
+    pub(super) const STORAGE_IMAGE_EXTENDED_FORMATS: u64 = 1 << 13;
+    pub(super) const STORAGE_IMAGE_READ_WITHOUT_FORMAT: u64 = 1 << 14;
+    pub(super) const STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u64 = 1 << 15;
 
-    const ORDERED_CAPS: [(u64, u32); 11] = [
+    const ORDERED_CAPS: [(u64, u32); 16] = [
         (Self::SHADER, CAP_SHADER),
         (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
         (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
@@ -46,6 +53,20 @@ impl SpvCapabilities {
         (
             Self::SHADER_VIEWPORT_INDEX_LAYER_EXT,
             CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT,
+        ),
+        (Self::IMAGE_1D, CAP_IMAGE_1D),
+        (Self::IMAGE_BUFFER, CAP_IMAGE_BUFFER),
+        (
+            Self::STORAGE_IMAGE_EXTENDED_FORMATS,
+            CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
+        ),
+        (
+            Self::STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+            CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+        ),
+        (
+            Self::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+            CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
         ),
     ];
 
@@ -97,6 +118,12 @@ pub(super) enum SpvTypeKey {
         arrayed: bool,
         ms: bool,
     },
+    StorageImage {
+        sampled_ty: u32,
+        dim: u32,
+        arrayed: bool,
+        format: u32,
+    },
     SampledImage {
         image_ty: u32,
     },
@@ -144,6 +171,18 @@ pub(super) fn emit_type_op(key: SpvTypeKey, id: u32, out: &mut Vec<u32>) {
                     1,
                     0,
                 ],
+            );
+        }
+        SpvTypeKey::StorageImage {
+            sampled_ty,
+            dim,
+            arrayed,
+            format,
+        } => {
+            push_op(
+                out,
+                OP_TYPE_IMAGE,
+                &[id, sampled_ty, dim, 0, u32::from(arrayed), 0, 2, format],
             );
         }
         SpvTypeKey::SampledImage { image_ty } => {

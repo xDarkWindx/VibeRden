@@ -964,6 +964,10 @@ impl LowerCtx<'_> {
             MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
             MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
             MaxwellOpcode::TxqB => self.lower_txq(raw, true, guard, off),
+            MaxwellOpcode::Suld
+            | MaxwellOpcode::Sust
+            | MaxwellOpcode::Suatom
+            | MaxwellOpcode::SuatomCas => self.lower_surface_op(opcode, raw, guard, off),
             MaxwellOpcode::Ldg => self.lower_ldg(raw, guard, off),
             MaxwellOpcode::Stg => self.lower_stg(raw, guard, off),
             MaxwellOpcode::Atom | MaxwellOpcode::AtomCas | MaxwellOpcode::Red => {

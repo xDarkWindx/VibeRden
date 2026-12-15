@@ -405,9 +405,12 @@ fn find_patch_target_module<'a>(
 ) -> Result<&'a mut ExefsModuleInput, String> {
     if let Some(raw_bid) = nso_build_id {
         let target_bid = raw_bid.to_ascii_uppercase();
-        if target_bid.is_empty() {
+        if target_bid.is_empty()
+            || target_bid.len() > 64
+            || !target_bid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(format!(
-                "patch `{}` declared an empty @nsobid build ID",
+                "patch `{}` declared an invalid @nsobid build ID `{target_bid}`",
                 patch_path.display()
             ));
         }
@@ -416,7 +419,7 @@ fn find_patch_target_module<'a>(
             .enumerate()
             .filter_map(|(idx, m)| {
                 let bid = extract_nso_build_id_hex(&m.bytes)?;
-                (bid.starts_with(&target_bid) || target_bid.starts_with(&bid)).then_some(idx)
+                bid.starts_with(&target_bid).then_some(idx)
             })
             .collect();
         return match matches.as_slice() {
@@ -439,14 +442,16 @@ fn find_patch_target_module<'a>(
     }
 
     let target_bid = stem.to_ascii_uppercase();
+    let valid_hex_bid = !target_bid.is_empty()
+        && target_bid.len() <= 64
+        && target_bid.bytes().all(|b| b.is_ascii_hexdigit());
     modules
         .iter_mut()
         .find(|m| {
             m.name.eq_ignore_ascii_case(stem)
-                || (!target_bid.is_empty()
-                    && extract_nso_build_id_hex(&m.bytes).is_some_and(|bid| {
-                        bid.starts_with(&target_bid) || target_bid.starts_with(&bid)
-                    }))
+                || (valid_hex_bid
+                    && extract_nso_build_id_hex(&m.bytes)
+                        .is_some_and(|bid| bid.starts_with(&target_bid)))
         })
         .ok_or_else(|| {
             format!(
@@ -816,14 +821,25 @@ mod tests {
                 std::path::Path::new("main.pchtxt"),
             )
             .unwrap_err()
-            .contains("empty @nsobid")
+            .contains("invalid @nsobid")
+        );
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                "main",
+                Some("DEADBEEF_BAD"),
+                std::path::Path::new("main.pchtxt"),
+            )
+            .unwrap_err()
+            .contains("invalid @nsobid")
         );
 
         // Stem-only fallback (nso_build_id == None):
         // - Empty stem must NOT match an NSO via empty prefix;
         // - Non-matching stem must fail closed;
         // - Short build-ID stem prefix matches `bid.starts_with(&target_bid)`;
-        // - Full 64-hex build-ID stem matches via `target_bid.starts_with(&bid)`.
+        // - Exact 64-hex build-ID stem matches;
+        // - 65-hex build-ID (both @nsobid and stem fallback) MUST fail closed and leave NSO untouched (#315 [B4]).
         assert!(
             super::find_patch_target_module(
                 &mut exefs.modules,
@@ -853,11 +869,12 @@ mod tests {
             .name,
             "main"
         );
-        let full_bid_with_suffix = format!("DEADBEEF{}", "00".repeat(32));
+        let exact_64_bid = format!("DEADBEEF{}", "00".repeat(28));
+        assert_eq!(exact_64_bid.len(), 64);
         assert_eq!(
             super::find_patch_target_module(
                 &mut exefs.modules,
-                &full_bid_with_suffix,
+                &exact_64_bid,
                 None,
                 std::path::Path::new("full.ips"),
             )
@@ -865,6 +882,28 @@ mod tests {
             .name,
             "main"
         );
+        let overlong_65_bid = format!("{exact_64_bid}0");
+        assert_eq!(overlong_65_bid.len(), 65);
+        let bytes_before = exefs.modules[0].bytes.clone();
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                "main",
+                Some(&overlong_65_bid),
+                std::path::Path::new("overlong.pchtxt"),
+            )
+            .is_err()
+        );
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                &overlong_65_bid,
+                None,
+                std::path::Path::new("overlong.ips"),
+            )
+            .is_err()
+        );
+        assert_eq!(exefs.modules[0].bytes, bytes_before);
 
         let _ = fs::remove_dir_all(&root);
     }

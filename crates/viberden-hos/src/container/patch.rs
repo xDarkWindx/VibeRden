@@ -251,7 +251,10 @@ pub fn parse_pchtxt(text: &str) -> Result<ParsedPatch, PatchError> {
             let dir_lower = directive.to_ascii_lowercase();
             if let Some(bid) = dir_lower.strip_prefix("nsobid-") {
                 let trimmed = bid.trim();
-                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if trimmed.is_empty()
+                    || trimmed.len() > 64
+                    || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
                     return Err(PatchError::InvalidSyntax {
                         line: line_no,
                         reason: "invalid @nsobid hex",
@@ -598,5 +601,22 @@ mod tests {
         assert_eq!(with_comments.chunks.len(), 1);
         assert_eq!(with_comments.chunks[0].offset, 4);
         assert_eq!(with_comments.chunks[0].data, vec![0xAA, 0xBB]);
+
+        // #315 [B4]: 64-hex @nsobid succeeds, while 65-hex @nsobid fails closed.
+        let bid_64 = format!("DEADBEEF{}", "00".repeat(28));
+        assert_eq!(bid_64.len(), 64);
+        let ok_64 = parse_pchtxt(&format!("@nsobid-{bid_64}\n@enabled\n00000000 AA\n"))
+            .expect("64-hex @nsobid must succeed");
+        assert_eq!(ok_64.nso_build_id.as_deref(), Some(bid_64.as_str()));
+
+        let bid_65 = format!("{bid_64}0");
+        assert_eq!(bid_65.len(), 65);
+        assert_eq!(
+            parse_pchtxt(&format!("@nsobid-{bid_65}\n@enabled\n00000000 AA\n")),
+            Err(PatchError::InvalidSyntax {
+                line: 1,
+                reason: "invalid @nsobid hex",
+            })
+        );
     }
 }

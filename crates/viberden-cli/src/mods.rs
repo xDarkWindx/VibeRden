@@ -819,6 +819,53 @@ mod tests {
             .contains("empty @nsobid")
         );
 
+        // Stem-only fallback (nso_build_id == None):
+        // - Empty stem must NOT match an NSO via empty prefix;
+        // - Non-matching stem must fail closed;
+        // - Short build-ID stem prefix matches `bid.starts_with(&target_bid)`;
+        // - Full 64-hex build-ID stem matches via `target_bid.starts_with(&bid)`.
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                "",
+                None,
+                std::path::Path::new(".ips"),
+            )
+            .is_err()
+        );
+        assert!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                "CAFEBABE",
+                None,
+                std::path::Path::new("CAFEBABE.ips"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                "DEADBEEF",
+                None,
+                std::path::Path::new("DEADBEEF.ips"),
+            )
+            .unwrap()
+            .name,
+            "main"
+        );
+        let full_bid_with_suffix = format!("DEADBEEF{}", "00".repeat(32));
+        assert_eq!(
+            super::find_patch_target_module(
+                &mut exefs.modules,
+                &full_bid_with_suffix,
+                None,
+                std::path::Path::new("full.ips"),
+            )
+            .unwrap()
+            .name,
+            "main"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -367,9 +367,16 @@ fn scratch_matches(
 /// Stateful gate retaining an in-flight present submission across `VK_TIMEOUT` (`#310 [B2]`)
 /// so descriptor sets, scratch images, and transient handles are never overwritten or destroyed
 /// while still referenced by the GPU.
-#[derive(Debug)]
 struct PendingSubmissionGate<T> {
     pending: Option<T>,
+}
+
+impl<T> std::fmt::Debug for PendingSubmissionGate<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSubmissionGate")
+            .field("has_pending", &self.pending.is_some())
+            .finish()
+    }
 }
 
 impl<T> PendingSubmissionGate<T> {
@@ -428,15 +435,6 @@ struct PendingPresentSubmission {
     readback_buf: VkBufferEntry,
     src_img: ScratchImage,
     dst_img: ScratchImage,
-}
-
-impl std::fmt::Debug for PendingPresentSubmission {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingPresentSubmission")
-            .field("fence", &self.fence)
-            .field("cmd", &self.cmd)
-            .finish_non_exhaustive()
-    }
 }
 
 impl PendingPresentSubmission {
@@ -1968,6 +1966,7 @@ mod tests {
             }
         ));
         assert!(gate.has_pending());
+        assert!(format!("{gate:?}").contains("has_pending: true"));
         assert_eq!(destroyed, Vec::<u32>::new());
 
         // 3. Destroy while still in flight -> blocked (returns false), does NOT destroy or clear pending.
@@ -1979,6 +1978,7 @@ mod tests {
             |id| destroyed.push(id),
         ));
         assert!(gate.has_pending());
+        assert!(format!("{gate:?}").contains("has_pending: true"));
         assert_eq!(destroyed, Vec::<u32>::new());
 
         // 4. Completion -> reaps and destroys pending submission exactly once, unblocking reuse & teardown.

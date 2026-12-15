@@ -15,6 +15,7 @@ pub mod hid;
 pub mod lm;
 pub mod nifm;
 pub mod nsd;
+pub mod nvdec;
 pub mod nvdrv;
 pub mod pctl;
 pub mod pl;
@@ -106,6 +107,11 @@ pub use nifm::{
 pub use nsd::{
     NSD_DEFAULT_ENVIRONMENT_ID, NSD_FQDN_MAX_LEN, NSD_MANAGER_COMMANDS, NSD_RESULT_OFFLINE,
     NSD_RESULT_OVERFLOW, NSD_SERVER_ENV_LP, NsdManager, NsdState,
+};
+pub use nvdec::{
+    FailClosedNvdecSink, MAX_VIC_SURFACE_DIM, NullNvdecMemory, NvdecCodecId, NvdecDecodeRequest,
+    NvdecDecodedFrame, NvdecError, NvdecMemoryAccess, NvdecVideoSink, VicColorSpace, VicComposeOp,
+    VicCropRect, VicSurfaceFormat, execute_vic_compose, nvdec_method, vic_method,
 };
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,

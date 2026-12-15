@@ -5256,9 +5256,6 @@ pub(crate) fn resolve_run_config(
             PolicyId::CpuBackend => {
                 matches!(selected, "interp" | "dynarmic-base" | "verify-base")
             }
-            PolicyId::PresentFilter => {
-                matches!(selected, "bilinear" | "nearest")
-            }
             PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
             _ => selected == default,
         };
@@ -5971,10 +5968,7 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
         ));
     }
     let display = &args.log.display;
-    if !matches!(
-        display.present_filter,
-        viberden_policy::PresentFilterMode::Bilinear | viberden_policy::PresentFilterMode::Nearest
-    ) {
+    if display.present_filter != viberden_policy::PresentFilterMode::Bilinear {
         return Err(format!(
             "`--present-filter {}` is not yet wired to `present_pipeline` in headless CLI execution",
             display.present_filter
@@ -20608,8 +20602,8 @@ mod tests {
         let log_path = tmp_dir.join("w26c.log");
         let mut locale_br_kr_hh = locale_br_kr_hh;
         locale_br_kr_hh.time_zone = String::from("Auto");
-        let disp_nearest = viberden_session::DisplayConfig {
-            present_filter: viberden_policy::PresentFilterMode::Nearest,
+        let disp_bilinear = viberden_session::DisplayConfig {
+            present_filter: viberden_policy::PresentFilterMode::Bilinear,
             ..viberden_session::DisplayConfig::default()
         };
         let out = run_nro(
@@ -20628,7 +20622,7 @@ mod tests {
                     log_file: Some(log_path.clone()),
                     mod_dir: Some(mod_root),
                     present_filter_explicit: true,
-                    display: disp_nearest,
+                    display: disp_bilinear,
                     locale: locale_br_kr_hh,
                     ..RunLogArgs::default()
                 },
@@ -20639,8 +20633,8 @@ mod tests {
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
         assert!(out.text.contains("mods: mods_loaded=1"));
         let log_txt = fs::read_to_string(&log_path).unwrap();
-        assert!(log_txt.contains("present_filter=nearest"));
-        assert!(log_txt.contains("[Log] display: filter=nearest"));
+        assert!(log_txt.contains("present_filter=bilinear"));
+        assert!(log_txt.contains("[Log] display: filter=bilinear"));
         assert!(log_txt.contains("[Log] locale: language=brazilian_portuguese region=korea"));
         assert!(log_txt.contains("[Log] mods: mods_loaded=1"));
 
@@ -20659,13 +20653,27 @@ mod tests {
         };
         assert_unconsumed_headless_flags_fail_closed(&mut base_run, nand_root);
 
+        // `#315 [B3]`: `nearest` is NOT wired in `viberden-cli run` (only in `replay`), so both
+        // `--present-filter nearest` and `VIBERDEN_POLICY="present_filter=nearest"` must fail closed.
         base_run.log.present_filter_explicit = true;
         base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Nearest;
+        assert!(
+            run_nro(&base_run, Ok(None))
+                .unwrap_err()
+                .contains("--present-filter nearest")
+        );
+        assert!(
+            resolve_run_config(&base_run, Ok(None))
+                .unwrap_err()
+                .contains("present_filter=nearest")
+        );
+
+        base_run.log.display.present_filter = viberden_policy::PresentFilterMode::Bilinear;
         let combined_res =
             resolve_run_config(&base_run, Ok(Some(String::from("memory_layout=4gb")))).unwrap();
         assert_eq!(
             combined_res.policies.present_filter_mode(),
-            viberden_policy::PresentFilterMode::Nearest
+            viberden_policy::PresentFilterMode::Bilinear
         );
         assert_eq!(
             combined_res.policies.memory_layout_mode(),
@@ -20676,12 +20684,18 @@ mod tests {
                 .unwrap()
                 .policies
                 .present_filter_mode(),
-            viberden_policy::PresentFilterMode::Nearest
+            viberden_policy::PresentFilterMode::Bilinear
         );
         assert!(
-            resolve_run_config(&base_run, Ok(Some(String::from("present_filter=bilinear"))))
+            resolve_run_config(&base_run, Ok(Some(String::from("present_filter=nearest"))))
                 .unwrap_err()
                 .contains("conflicting present filter")
+        );
+        base_run.log.present_filter_explicit = false;
+        assert!(
+            resolve_run_config(&base_run, Ok(Some(String::from("present_filter=nearest"))))
+                .unwrap_err()
+                .contains("present_filter=nearest")
         );
     }
 

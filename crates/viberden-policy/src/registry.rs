@@ -902,9 +902,17 @@ impl PolicySet {
         reasons
     }
 
-    /// Formats the deterministic `[Policy] effective:` block required at session startup (§10.2).
+    /// Formats the deterministic `[Policy] effective:` block required at session startup (§10.2),
+    /// defaulting to `guest_arch=a64`.
     #[must_use]
     pub fn format_effective_log(&self) -> String {
+        self.format_effective_log_with_guest_arch("a64")
+    }
+
+    /// Formats the deterministic `[Policy] effective:` block required at session startup (§10.2)
+    /// with an explicit `guest_arch` token (`"a64"` or `"a32"`, `docs/architecture.md` §6.4.1).
+    #[must_use]
+    pub fn format_effective_log_with_guest_arch(&self, guest_arch: &str) -> String {
         let mut out = String::from("[Policy] effective:");
         for &id in PolicyId::ALL {
             let sel = self.selection(id);
@@ -918,7 +926,7 @@ impl PolicySet {
         }
         let _ = write!(
             out,
-            " safe_downgrades={} benchmark_compatible={} shader_policy_bits=0x{:016x}",
+            " guest_arch={guest_arch} safe_downgrades={} benchmark_compatible={} shader_policy_bits=0x{:016x}",
             self.safe_downgrades,
             self.is_benchmark_compatible(),
             self.shader_cache_policy_bits()
@@ -1811,6 +1819,9 @@ mod tests {
         assert!(set.is_benchmark_compatible());
         let log = set.format_effective_log();
         assert!(log.starts_with("[Policy] effective:"));
+        assert!(log.contains("guest_arch=a64"));
+        let log_a32 = set.format_effective_log_with_guest_arch("a32");
+        assert!(log_a32.contains("guest_arch=a32"));
         assert!(log.contains("temporal_upscaler=off(safe_downgrade)"));
         assert!(log.contains("present_filter=fsr1(env)"));
         assert!(log.contains("safe_downgrades=2"));

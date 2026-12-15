@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
-use viberden_cpu_interp::InterpA64;
+use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
@@ -41,13 +41,13 @@ use viberden_hos::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::kernel_objects::{KObject, ThreadState};
 use viberden_hos::loader::{
-    EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsModuleInput, LoaderError, NroImage,
+    EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsModuleInput, LoaderError, NpdmMetadata, NroImage,
     load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load, plan_nro_load,
 };
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
 use viberden_hos::page_table::{
-    DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, PageTableConfig,
-    PageTableError, ZeroedPhysicalReceipt,
+    DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
+    HOS_REGION_ALIGNMENT, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
 };
 use viberden_hos::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use viberden_hos::result::ResultCode;
@@ -57,6 +57,7 @@ use viberden_hos::runner::{
     GuestMachine, GuestRunnerEnv, IcacheDrain, MappingPublisher, RunReport, RunnerConfig,
     RunnerError, StopReason,
 };
+use viberden_hos::runner_a32::{GuestMachineA32, build_initial_cpu_context_a32};
 use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
@@ -85,18 +86,18 @@ use viberden_memory_model::{
 };
 use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
 use viberden_types::{
-    ByteLen, ChannelHandle, CpuContext, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp,
-    GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, GuestVAddr, InstructionCacheOp,
-    KernelObjectHandle, MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
+    ByteLen, ChannelHandle, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv, CpuMemoryFault,
+    DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch, GuestPAddr, GuestVAddr,
+    InstructionCacheOp, KernelObjectHandle, MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{HaltReason, InterruptMask};
 
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
-    CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA64, DynarmicImageKind,
-    ExclusiveMonitor, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, base_library_path,
-    fastmem_arena_owner, process_image_registry,
+    CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA32, DynarmicA64,
+    DynarmicImageKind, ExclusiveMonitor, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
+    base_library_path, fastmem_arena_owner, process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
@@ -1457,10 +1458,12 @@ struct BootedGuest {
 
 /// Loader-agnostic bootstrapped guest process (homebrew NRO or multi-NSO `ExeFS`).
 struct BootedProcess {
+    guest_arch: GuestArch,
     kernel: KernelState,
     ipc: IpcRouter,
     main_thread: KernelObjectHandle,
     initial_context: CpuContext,
+    initial_context_a32: Option<CpuContextA32>,
     tls_va: GuestVAddr,
     hid_shmem_paddr: GuestPAddr,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
@@ -1471,15 +1474,39 @@ struct BootedProcess {
 impl BootedGuest {
     fn into_process(self) -> BootedProcess {
         BootedProcess {
+            guest_arch: GuestArch::A64,
             kernel: self.kernel,
             ipc: self.ipc,
             main_thread: self.main_thread,
             initial_context: self.plan.initial_context,
+            initial_context_a32: None,
             tls_va: self.plan.tls_va,
             hid_shmem_paddr: self.hid_shmem_paddr,
             nvdrv_state: self.nvdrv_state,
             vi_state: self.vi_state,
             service_set: self.service_set,
+        }
+    }
+}
+
+const fn guest_arch_str(arch: GuestArch) -> &'static str {
+    match arch {
+        GuestArch::A64 => "a64",
+        GuestArch::A32 => "a32",
+    }
+}
+
+fn detect_guest_arch(image: &GuestImage<'_>) -> Result<GuestArch, String> {
+    match image {
+        GuestImage::Nro(_) => Ok(GuestArch::A64),
+        GuestImage::Exefs { npdm_bytes, .. } => {
+            let npdm = NpdmMetadata::parse(npdm_bytes)
+                .map_err(|err| format!("failed to parse NPDM metadata: {err}"))?;
+            Ok(if npdm.header.is_64_bit {
+                GuestArch::A64
+            } else {
+                GuestArch::A32
+            })
         }
     }
 }
@@ -2035,10 +2062,26 @@ fn boot_exefs_guest<P: MappingPublisher>(
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
     publisher: &mut P,
 ) -> Result<BootedProcess, String> {
-    let code_base_va = GuestVAddr::new(HOS_ASLR_START_39);
+    let npdm_probe = NpdmMetadata::parse(npdm_bytes)
+        .map_err(|err| format!("plan_exefs_load failed: {err}"))?;
+    let guest_arch = if npdm_probe.header.is_64_bit {
+        GuestArch::A64
+    } else {
+        GuestArch::A32
+    };
+    let (code_base_va, max_code_region_bytes) = match guest_arch {
+        GuestArch::A64 => (
+            GuestVAddr::new(HOS_ASLR_START_39),
+            MAX_EXEFS_CODE_REGION_BYTES,
+        ),
+        GuestArch::A32 => (
+            GuestVAddr::new(HOS_ASLR_START_32),
+            HOS_MAP_SMALL_END_32.saturating_sub(HOS_ASLR_START_32),
+        ),
+    };
     let plan = plan_exefs_load(
         code_base_va,
-        ByteLen::new(MAX_EXEFS_CODE_REGION_BYTES),
+        ByteLen::new(max_code_region_bytes),
         npdm_bytes,
         modules,
     )
@@ -2159,12 +2202,16 @@ fn boot_exefs_guest<P: MappingPublisher>(
         ..CpuContext::default()
     };
     initial_context.x[1] = u64::from(main_guest_handle.raw());
+    let initial_context_a32 = (guest_arch == GuestArch::A32)
+        .then(|| build_initial_cpu_context_a32(plan.entry_va, 0, stack_top_va, tls_va));
 
     Ok(BootedProcess {
+        guest_arch,
         kernel,
         ipc,
         main_thread,
         initial_context,
+        initial_context_a32,
         tls_va,
         hid_shmem_paddr: hid_paddr,
         nvdrv_state,
@@ -2341,6 +2388,40 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         DynarmicA64::new(image, &monitor, &config, mode)
             .map_err(|err| format!("failed to create DynarmicA64 core: {err}"))
     }
+}
+
+#[cfg(feature = "dynarmic")]
+fn create_dynarmic_a32_core<E: CpuEnv>(
+    platform_facts: PlatformFacts,
+    mode: CoreExecutionMode,
+) -> Result<DynarmicA32<E>, String> {
+    let image = process_image_registry()
+        .load_from_path(DynarmicImageKind::Base, base_library_path())
+        .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
+    let monitor = ExclusiveMonitor::new(image.clone(), 1)
+        .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
+    let config = ViberdenCpuConfig {
+        abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
+        struct_size: 80,
+        cntfrq_el0: platform_facts.cntfrq_hz,
+        address_space_bits: 32,
+        fastmem_address_space_bits: 0,
+        code_cache_size: DYNARMIC_CODE_CACHE_BYTES,
+        processor_id: 0,
+        processor_count: 1,
+        exclusive_monitor: monitor.raw_ptr(),
+        fastmem_arena_ptr: std::ptr::null_mut(),
+        fastmem_arena_size: 0,
+        cpu_jit_off_mask: 0,
+        host_feature_mask: 0,
+        enable_cycle_counting: 1,
+        check_halt_on_memory_access: 1,
+        detect_misaligned_vaddr: 0,
+        fastmem_fault_site_mode: 0,
+        config_flags: DYNARMIC_FLAG_REGALLOC_GUARD,
+    };
+    DynarmicA32::new(image, &monitor, &config, mode)
+        .map_err(|err| format!("failed to create DynarmicA32 core: {err}"))
 }
 
 /// Observable counters for `--frame-tcp` streaming and live HID SHM updates.
@@ -2915,6 +2996,102 @@ where
     clippy::too_many_arguments,
     reason = "internal single-CPU host runner helper wiring runtime diagnostics and control metrics"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors execute_single_cpu_on_host_with_control for static-dispatch A32 cores"
+)]
+fn execute_single_cpu_a32_on_host<'a, C>(
+    host: &'a Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: u64,
+    max_run_overshoot_guard: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    mut opts: SingleCpuRuntimeOptions<'_>,
+    make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String>
+where
+    C: CpuCoreA32<HostRunnerEnv<'a>>,
+{
+    let mut publisher = HostMappingPublisher::new(host.as_ref());
+    let dram_bytes = host.device_memory().len().get();
+    let booted = boot_guest_image(
+        image,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        &mut publisher,
+    )?;
+    if booted.guest_arch != GuestArch::A32 {
+        return Err(String::from("internal error: A32 runner invoked for non-A32 image"));
+    }
+    let initial_ctx_a32 = booted
+        .initial_context_a32
+        .ok_or_else(|| String::from("internal error: missing A32 initial context"))?;
+    let gpu_diag = attach_maxwell_gpu_backend_with_options(
+        &booted.nvdrv_state,
+        vec![Arc::clone(host)],
+        policies,
+        opts.vk_validation,
+        opts.failed_shader_dump_dir.take(),
+        opts.live_control(),
+        opts.trace_recorder.clone(),
+    )?;
+    install_vi_present_hook(
+        &booted.vi_state,
+        &booted.nvdrv_state,
+        host,
+        &gpu_diag,
+        &opts,
+    );
+    let platform_facts = booted.kernel.platform();
+    let core = make_core(platform_facts)?;
+    let write_log_error = Rc::new(RefCell::new(None));
+    let report = {
+        let env = HostRunnerEnv::new(
+            host.as_ref(),
+            platform_facts.cntfrq_hz,
+            Rc::clone(&write_log_error),
+        )
+        .map_err(|err| format!("failed to open HostRunnerEnv: {err}"))?;
+        let mut machine = GuestMachineA32::new(
+            core,
+            env,
+            booted.kernel,
+            publisher,
+            booted.ipc,
+            booted.main_thread,
+            initial_ctx_a32,
+            booted.tls_va,
+            RunnerConfig {
+                max_run_overshoot_guard,
+                ..RunnerConfig::default()
+            },
+        )
+        .map_err(|err| format!("GuestMachineA32::new failed: {err}"))?;
+        let _ = host
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        machine
+            .run_until_stop(max_steps)
+            .map_err(|err| format!("GuestMachineA32::run_until_stop failed: {err}"))?
+    };
+    if let Some(err) = write_log_error.borrow().as_ref() {
+        return Err(format!("HostMemory write-log error: {err}"));
+    }
+    let gpu_exec_diag = gpu_diag
+        .lock()
+        .map_err(|_| String::from("GPU diagnostics lock poisoned"))?
+        .clone();
+    let service_diag = booted.service_set.diagnostics_snapshot();
+    Ok((report, gpu_exec_diag, service_diag))
+}
+
 fn execute_single_cpu_on_host_with_control<'a, C>(
     host: &'a Arc<CliHostMemory>,
     image: &GuestImage<'_>,
@@ -5740,6 +5917,7 @@ fn open_run_session_log(
     selection: viberden_policy::LogSelection,
     build_info: &viberden_build_info::BuildIdentity,
     vk_validation: bool,
+    guest_arch: GuestArch,
 ) -> Result<Option<Arc<Mutex<SessionLogWriter>>>, String> {
     if args.log.log_file.is_none() && args.log.frametimes_csv.is_none() {
         return Ok(None);
@@ -5751,7 +5929,9 @@ fn open_run_session_log(
     )?;
     writer.write_header(
         &format_build_info_line(),
-        &resolved.policies.format_effective_log(),
+        &resolved
+            .policies
+            .format_effective_log_with_guest_arch(guest_arch_str(guest_arch)),
     )?;
     writer.write_runtime_flags(
         build_info.git_dirty,
@@ -5814,6 +5994,7 @@ struct GuestBackendExecParams<'a> {
     args: &'a RunArgs,
     resolved: &'a ResolvedRunConfig,
     image: &'a GuestImage<'a>,
+    guest_arch: GuestArch,
     sd_display: &'a str,
     dram_bytes: u64,
     runtime: SingleCpuRuntimeOptions<'a>,
@@ -5827,10 +6008,71 @@ fn execute_run_guest_backend(
         args,
         resolved,
         image,
+        guest_arch,
         sd_display,
         dram_bytes,
         runtime,
     } = params;
+    if guest_arch == GuestArch::A32 {
+        return match resolved.cpu {
+            CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
+                execute_single_cpu_a32_on_host(
+                    host,
+                    image,
+                    resolved.platform,
+                    resolved.dram_layout,
+                    &resolved.policies,
+                    args.argv.as_deref(),
+                    args.max_steps.get(),
+                    0,
+                    sd_fs,
+                    runtime,
+                    |_facts| Ok(InterpA32::new()),
+                )
+            })
+            .map(|(r, g, s)| (r, g, s, false))
+            .map_err(|e| (e, 0)),
+            CpuBackend::Dynarmic => {
+                #[cfg(feature = "dynarmic")]
+                {
+                    run_with_single_host(dram_bytes, |host| {
+                        execute_single_cpu_a32_on_host(
+                            host,
+                            image,
+                            resolved.platform,
+                            resolved.dram_layout,
+                            &resolved.policies,
+                            args.argv.as_deref(),
+                            args.max_steps.get(),
+                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                            sd_fs,
+                            runtime,
+                            |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
+                        )
+                    })
+                    .map(|(r, g, s)| (r, g, s, false))
+                    .map_err(|e| (e, 0))
+                }
+                #[cfg(not(feature = "dynarmic"))]
+                {
+                    let _ = (runtime, sd_display);
+                    Err((
+                        String::from(
+                            "`--cpu dynarmic` requires building `viberden-cli` with the `dynarmic` feature enabled",
+                        ),
+                        0,
+                    ))
+                }
+            }
+            CpuBackend::VerifyBase => {
+                let _ = (runtime, sd_display);
+                Err((
+                    String::from("A32 `--cpu verify-base` lockstep CLI mode is scheduled for Wave A32-3"),
+                    0,
+                ))
+            }
+        };
+    }
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
             execute_single_cpu_on_host_with_control(
@@ -6023,8 +6265,10 @@ fn run_guest_image(
     }
     let vk_validation = cfg!(debug_assertions)
         || selection.has_diagnostic(viberden_policy::DiagnosticFlag::VkValidation);
+    let guest_arch = detect_guest_arch(image)?;
     let build_info = crate::replay::build_identity();
-    let session_log = open_run_session_log(args, resolved, selection, build_info, vk_validation)?;
+    let session_log =
+        open_run_session_log(args, resolved, selection, build_info, vk_validation, guest_arch)?;
     let control_ctx = match spawn_run_control_server(
         args,
         resolved,
@@ -6065,6 +6309,7 @@ fn run_guest_image(
             args,
             resolved,
             image,
+            guest_arch,
             sd_display,
             dram_bytes,
             runtime: SingleCpuRuntimeOptions {
@@ -15478,7 +15723,14 @@ mod tests {
 
         // 1. With `--frame-tcp`: session log contains explicit non-benchmark marker and benchmark_valid=false.
         let log_arc =
-            super::open_run_session_log(&args_with_stream, &resolved, sel, &clean_build, false)
+            super::open_run_session_log(
+                &args_with_stream,
+                &resolved,
+                sel,
+                &clean_build,
+                false,
+                viberden_types::GuestArch::A64,
+            )
                 .unwrap();
         super::finish_run_session_artifacts(&args_with_stream, log_arc.as_ref(), &summary).unwrap();
         let on_txt = fs::read_to_string(&log_on).unwrap();
@@ -15498,7 +15750,14 @@ mod tests {
             ..args_with_stream
         };
         let log_arc_off =
-            super::open_run_session_log(&args_no_stream, &resolved, sel, &clean_build, false)
+            super::open_run_session_log(
+                &args_no_stream,
+                &resolved,
+                sel,
+                &clean_build,
+                false,
+                viberden_types::GuestArch::A64,
+            )
                 .unwrap();
         super::finish_run_session_artifacts(&args_no_stream, log_arc_off.as_ref(), &summary)
             .unwrap();

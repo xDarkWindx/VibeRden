@@ -15,6 +15,7 @@ pub mod page_table;
 pub mod published_table;
 pub mod result;
 pub mod runner;
+pub mod runner_a32;
 pub mod scheduler;
 pub mod services;
 pub mod svc;
@@ -92,6 +93,7 @@ pub use runner::{
     HeadlessGpuCounters, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport,
     RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason, ThreadExecState,
 };
+pub use runner_a32::{GuestMachineA32, ThreadExecStateA32, build_initial_cpu_context_a32};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use services::{
     AudioState, BsdState, FSP_STORAGE_COMMANDS, FontRegion, FriendState, HidInputSample,

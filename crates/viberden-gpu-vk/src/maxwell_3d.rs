@@ -1443,7 +1443,8 @@ pub(crate) fn resolve_pipeline_depth_contract(
     }
     let quantize_frag_depth_unorm24 = depth_emulated_via_d32
         && (depth_state.test_enable || depth_state.write_enable)
-        && !rasterizer_state.rasterizer_discard_enable;
+        && !rasterizer_state.rasterizer_discard_enable
+        && !rasterizer_state.mandated_early_z;
     Ok((
         depth_vk_format,
         depth_emulated_via_d32,
@@ -2628,6 +2629,7 @@ enum DrawKind<'a> {
 }
 
 pub(crate) const DEPTH_FALLBACK_D24_VIA_D32_LOG: &str = "[VkDepthFallback] logical=D24UnormS8Uint physical=D32_SFLOAT_S8_UINT reason=d24_unorm_s8_unsupported";
+pub(crate) const DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG: &str = "[VkDepthFallback] logical=D24UnormS8Uint physical=D32_SFLOAT_S8_UINT reason=mandated_early_z_omits_frag_depth_quantization";
 
 fn record_depth_fallback_if_emulated(
     emulated_d24_via_d32: bool,
@@ -2638,6 +2640,28 @@ fn record_depth_fallback_if_emulated(
         *count = count.saturating_add(1);
         if logs.is_empty() {
             logs.push(String::from(DEPTH_FALLBACK_D24_VIA_D32_LOG));
+        }
+    }
+}
+
+fn record_d24_early_z_unquantized_fallback(
+    emulated_d24_via_d32: bool,
+    depth_state: DepthState,
+    rasterizer_state: RasterizerState,
+    count: &mut u64,
+    logs: &mut Vec<String>,
+) {
+    if emulated_d24_via_d32
+        && (depth_state.test_enable || depth_state.write_enable)
+        && !rasterizer_state.rasterizer_discard_enable
+        && rasterizer_state.mandated_early_z
+    {
+        *count = count.saturating_add(1);
+        if !logs
+            .iter()
+            .any(|l| l == DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG)
+        {
+            logs.push(String::from(DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG));
         }
     }
 }
@@ -2694,6 +2718,7 @@ pub struct Maxwell3dVkSession {
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
+    d24_early_z_unquantized_fallback_count: u64,
     ssbo_conservative_dirty_bytes: u64,
     depth_fallback_logs: Vec<String>,
     blend_constants: [f32; 4],
@@ -2775,6 +2800,7 @@ impl Maxwell3dVkSession {
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
+            d24_early_z_unquantized_fallback_count: 0,
             ssbo_conservative_dirty_bytes: 0,
             depth_fallback_logs,
             blend_constants: [0.0; 4],
@@ -2818,6 +2844,13 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub const fn d24_emulated_via_d32_count(&self) -> u64 {
         self.d24_emulated_via_d32_count
+    }
+
+    /// Number of times `mandated_early_z` omitted synthetic UNORM24 `FragDepth` quantization
+    /// on an emulated `D24UnormS8Uint` -> `D32_SFLOAT_S8_UINT` target.
+    #[must_use]
+    pub const fn d24_early_z_unquantized_fallback_count(&self) -> u64 {
+        self.d24_early_z_unquantized_fallback_count
     }
 
     /// Cumulative bytes conservatively marked dirty by `ReadWrite` SSBO draw readbacks (`#241`).
@@ -3021,7 +3054,7 @@ impl Maxwell3dVkSession {
         reason = "internal lookup passes all pipeline key components directly"
     )]
     fn get_or_compile_pipeline(
-        &self,
+        &mut self,
         vs_bytecode: &[u8],
         fs_bytecode: &[u8],
         topology: Maxwell3dTopology,
@@ -3043,8 +3076,10 @@ impl Maxwell3dVkSession {
             validate_rt_blend_support(blend.enable, target.rt_format, target.supports_blend)?;
             target_formats.push(target.rt_format);
         }
-        let depth_format = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
-        self.pool.get_or_compile(
+        let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;
+        let depth_format = depth_ref.format;
+        let emulated_d24 = depth_ref.emulated_d24_via_d32;
+        let pipe = self.pool.get_or_compile(
             vs_bytecode,
             fs_bytecode,
             &target_formats,
@@ -3055,7 +3090,15 @@ impl Maxwell3dVkSession {
             stencil_state,
             blend_states,
             rasterizer_state,
-        )
+        )?;
+        record_d24_early_z_unquantized_fallback(
+            emulated_d24,
+            depth_state,
+            rasterizer_state,
+            &mut self.d24_early_z_unquantized_fallback_count,
+            &mut self.depth_fallback_logs,
+        );
+        Ok(pipe)
     }
 
     /// Uploads a 2D RGBA/BGRA texture via staging buffer into descriptor set 0 `(stage, slot)`
@@ -9033,6 +9076,10 @@ mod tests {
             rasterizer_discard_enable: true,
             ..rs_default
         };
+        let rs_early_z = RasterizerState {
+            mandated_early_z: true,
+            ..rs_default
+        };
 
         assert_eq!(
             super::resolve_pipeline_depth_contract(
@@ -9085,6 +9132,24 @@ mod tests {
                 &limits_emulated,
                 ds_test,
                 rs_discard
+            ),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
+        );
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_emulated,
+                ds_test,
+                rs_early_z
+            ),
+            Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
+        );
+        assert_eq!(
+            super::resolve_pipeline_depth_contract(
+                MaxwellDepthFormat::D24UnormS8Uint,
+                &limits_emulated,
+                ds_write,
+                rs_early_z
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
         );
@@ -10735,5 +10800,222 @@ mod tests {
         assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 0xBE);
         assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0x5A);
         session.finish().unwrap();
+    }
+
+    #[test]
+    fn record_d24_early_z_unquantized_fallback_counts_and_dedups_log() {
+        use super::{
+            DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG,
+            record_d24_early_z_unquantized_fallback,
+        };
+        let ds_off = DepthState::default();
+        let ds_test = DepthState {
+            test_enable: true,
+            ..ds_off
+        };
+        let ds_write = DepthState {
+            write_enable: true,
+            ..ds_off
+        };
+        let rs_default = RasterizerState::default();
+        let rs_early_z = RasterizerState {
+            mandated_early_z: true,
+            ..rs_default
+        };
+        let rs_early_z_discard = RasterizerState {
+            rasterizer_discard_enable: true,
+            mandated_early_z: true,
+            ..rs_default
+        };
+
+        let mut count = 0u64;
+        let mut logs = vec![String::from(DEPTH_FALLBACK_D24_VIA_D32_LOG)];
+
+        // Negative cases must not increment count or append log.
+        record_d24_early_z_unquantized_fallback(false, ds_test, rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(true, ds_off, rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(
+            true,
+            ds_test,
+            rs_early_z_discard,
+            &mut count,
+            &mut logs,
+        );
+        record_d24_early_z_unquantized_fallback(true, ds_test, rs_default, &mut count, &mut logs);
+        assert_eq!(count, 0);
+        assert_eq!(logs.len(), 1);
+
+        // Positive cases increment count and append canonical log exactly once (deduplicated).
+        record_d24_early_z_unquantized_fallback(true, ds_test, rs_early_z, &mut count, &mut logs);
+        assert_eq!(count, 1);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[1], DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG);
+
+        record_d24_early_z_unquantized_fallback(true, ds_write, rs_early_z, &mut count, &mut logs);
+        assert_eq!(count, 2);
+        assert_eq!(logs.len(), 2);
+
+        // Exercise Maxwell3dVkSession::d24_early_z_unquantized_fallback_count getter (0 -> 2).
+        let vk_cfg = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        };
+        let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, false).unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let mut scfg =
+            Maxwell3dSessionConfig::from_policy_set(1, 1, PixelFormat::Rgba8Unorm, &policies);
+        scfg.depth_format = MaxwellDepthFormat::D24UnormS8Uint;
+        let mut session = Maxwell3dVkSession::new(ctx, &scfg).unwrap();
+        assert_eq!(session.d24_early_z_unquantized_fallback_count(), 0);
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let _ = session
+            .get_or_compile_pipeline(
+                &vs,
+                &fs,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                ds_test,
+                StencilState::default(),
+                &[BlendState::default()],
+                rs_early_z,
+            )
+            .unwrap();
+        let _ = session
+            .get_or_compile_pipeline(
+                &vs,
+                &fs,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                ds_write,
+                StencilState::default(),
+                &[BlendState::default()],
+                rs_early_z,
+            )
+            .unwrap();
+        assert_eq!(session.d24_early_z_unquantized_fallback_count(), 2);
+        assert!(
+            session
+                .depth_fallback_logs()
+                .iter()
+                .any(|l| l == DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG)
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w22b_mandated_early_z_red_on_emulated_d24_via_d32() {
+        let vk_cfg = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        };
+        let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, false).unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let mut cfg =
+            Maxwell3dSessionConfig::from_policy_set(1, 1, PixelFormat::Rgba8Unorm, &policies);
+        cfg.depth_format = MaxwellDepthFormat::D24UnormS8Uint;
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        assert!(session.is_d24_emulated_via_d32());
+        assert_eq!(session.d24_early_z_unquantized_fallback_count(), 0);
+        session.clear_target(Some([0.0; 4]), Some(0.5)).unwrap();
+
+        let ldc64_r0 = (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | (0x10u64 << 20) | (255u64 << 8);
+        let fs_red = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                ldc64_r0,
+                enc_mov32i(2, 1),
+                0xEBF9_0000_0007_0002u64, // @PT RED.E.ADD.U32 [R0], R2
+                enc_mov32i(0, 1.0_f32.to_bits()),
+                enc_mov32i(1, 0.0_f32.to_bits()),
+                enc_mov32i(2, 0.0_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let mut cbuf0 = vec![0u8; 32];
+        cbuf0[16..24].copy_from_slice(&0x10000u64.to_le_bytes());
+        let ssbo_binding = viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0);
+        let ssbo_zero = vec![0u8; 64];
+
+        let depth_less = DepthState {
+            test_enable: true,
+            write_enable: false,
+            compare_op: CompareOp::Less,
+            ..DepthState::default()
+        };
+        let early_z_rast = RasterizerState {
+            mandated_early_z: true,
+            ..RasterizerState::default()
+        };
+
+        // Draw 1: z = 0.75 > 0.5 (depth test fails) -> early-Z MUST suppress RED (counter == 0).
+        let verts_fail = w22b_fullscreen_tri_at_z(0.75);
+        let desc_fail = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_red,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts_fail)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cbuf0)],
+            viewport: Maxwell3dViewport::full_target(1, 1).unwrap(),
+            scissor: Maxwell3dScissor::full_target(1, 1),
+            depth_state: depth_less,
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: early_z_rast,
+        };
+        let rb_fail = session
+            .draw_arrays_instanced_mrt_with_ssbos(
+                &desc_fail,
+                &[],
+                &[(ShaderStage::Fragment, ssbo_binding, &ssbo_zero)],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(rb_fail[0].1[0..4].try_into().unwrap()),
+            0,
+            "early-Z depth fail on emulated D24 must suppress RED"
+        );
+
+        // Draw 2: z = 0.25 < 0.5 (depth test passes) -> RED MUST execute once on 1x1 target (counter == 1).
+        let verts_pass = w22b_fullscreen_tri_at_z(0.25);
+        let desc_pass = Maxwell3dDrawDesc {
+            vertex_buffers: &[(0, &verts_pass)],
+            ..desc_fail
+        };
+        let rb_pass = session
+            .draw_arrays_instanced_mrt_with_ssbos(
+                &desc_pass,
+                &[],
+                &[(ShaderStage::Fragment, ssbo_binding, &rb_fail[0].1)],
+                3,
+                1,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(rb_pass[0].1[0..4].try_into().unwrap()),
+            1,
+            "early-Z depth pass on emulated D24 must execute RED"
+        );
+        assert!(session.d24_early_z_unquantized_fallback_count() >= 1);
+        assert!(
+            session
+                .depth_fallback_logs()
+                .iter()
+                .any(|l| l == super::DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG)
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

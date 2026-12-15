@@ -1340,10 +1340,18 @@ impl PresentPassExecutor {
     }
 
     /// Destroys all cached Vulkan handles owned by this executor once no submission is in flight
-    /// and `ctx` matches the owning device (`#310 [B2]`, `#311 [B2]`).
-    pub fn destroy(mut self, ctx: &VkHeadlessContext) {
-        if self.ensure_owner_device(ctx).is_err() {
-            return;
+    /// and `ctx` matches the owning device (`#310 [B2]`, `#311 [B2]`, `#314`).
+    ///
+    /// On refusal (foreign context or an in-flight timed-out submission), returns `Err((self, err))`
+    /// so the caller retains ownership and can retry teardown on the owning context once GPU work
+    /// finishes without leaking Vulkan handles.
+    #[expect(
+        clippy::result_large_err,
+        reason = "returns ownership of Self on teardown refusal so caller can retry destroy without leaking Vulkan handles"
+    )]
+    pub fn destroy(mut self, ctx: &VkHeadlessContext) -> Result<(), (Self, crate::VkBackendError)> {
+        if let Err(err) = self.ensure_owner_device(ctx) {
+            return Err((self, err));
         }
         let safe_to_destroy = self.pending_submission.try_reap_for_destroy(
             |pending| {
@@ -1356,35 +1364,98 @@ impl PresentPassExecutor {
             |pending| pending.destroy(ctx),
         );
         if !safe_to_destroy {
-            return;
+            return Err((
+                self,
+                E::RecorderStateViolation("present_pass_submission_still_in_flight"),
+            ));
         }
-        if let Ok((_, dev)) = dev_handles(ctx) {
-            for slot in &mut self.scratches {
-                if let Some(s) = slot.take() {
-                    s.destroy(dev);
-                }
+        let (_, dev) = match dev_handles(ctx) {
+            Ok(h) => h,
+            Err(err) => return Err((self, err)),
+        };
+        for slot in &mut self.scratches {
+            if let Some(s) = slot.take() {
+                s.destroy(dev);
             }
-            for (_, pipe) in self.pipelines.drain() {
-                // SAFETY: Caller ensures GPU work referencing `pipe` has completed.
-                unsafe { dev.destroy_pipeline(pipe, None) };
-            }
-            // SAFETY: All pipelines are destroyed and no GPU work references `descriptor_pool`.
-            unsafe { dev.destroy_descriptor_pool(self.descriptor_pool, None) };
-            // SAFETY: No descriptor sets reference `linear_sampler`.
-            unsafe { dev.destroy_sampler(self.linear_sampler, None) };
-            // SAFETY: No descriptor sets reference `nearest_sampler`.
-            unsafe { dev.destroy_sampler(self.nearest_sampler, None) };
-            // SAFETY: All pipelines referencing `pipeline_layout` are destroyed.
-            unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
-            // SAFETY: `pipeline_layout` is destroyed.
-            unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
-            for (_, m) in self.frag_modules.drain() {
-                // SAFETY: All pipelines referencing `m` are destroyed.
-                unsafe { dev.destroy_shader_module(m, None) };
-            }
-            // SAFETY: All pipelines referencing `vert_module` are destroyed.
-            unsafe { dev.destroy_shader_module(self.vert_module, None) };
         }
+        for (_, pipe) in self.pipelines.drain() {
+            // SAFETY: Caller ensures GPU work referencing `pipe` has completed.
+            unsafe { dev.destroy_pipeline(pipe, None) };
+        }
+        // SAFETY: All pipelines are destroyed and no GPU work references `descriptor_pool`.
+        unsafe { dev.destroy_descriptor_pool(self.descriptor_pool, None) };
+        // SAFETY: No descriptor sets reference `linear_sampler`.
+        unsafe { dev.destroy_sampler(self.linear_sampler, None) };
+        // SAFETY: No descriptor sets reference `nearest_sampler`.
+        unsafe { dev.destroy_sampler(self.nearest_sampler, None) };
+        // SAFETY: All pipelines referencing `pipeline_layout` are destroyed.
+        unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+        // SAFETY: `pipeline_layout` is destroyed.
+        unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
+        for (_, m) in self.frag_modules.drain() {
+            // SAFETY: All pipelines referencing `m` are destroyed.
+            unsafe { dev.destroy_shader_module(m, None) };
+        }
+        // SAFETY: All pipelines referencing `vert_module` are destroyed.
+        unsafe { dev.destroy_shader_module(self.vert_module, None) };
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn inject_pending_submission_for_test(&mut self, ctx: &VkHeadlessContext) -> Res<vk::Fence> {
+        let (h, dev) = dev_handles(ctx)?;
+        let host_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let upload_buf = VkBufferEntry::create(
+            ctx,
+            4,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            host_flags,
+            false,
+        )?;
+        let readback_buf = VkBufferEntry::create(
+            ctx,
+            4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            host_flags,
+            false,
+        )?;
+        let src_img = ScratchImage::create(
+            ctx,
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let dst_img = ScratchImage::create(
+            ctx,
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        let cmd_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(h.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `dev` and `h.command_pool` are live.
+        let cmds = unsafe { dev.allocate_command_buffers(&cmd_info) }
+            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
+        let cmd = cmds[0];
+        let fence_info = vk::FenceCreateInfo::default();
+        // SAFETY: `dev` is live; creates an unsignaled fence owned by `PendingPresentSubmission`.
+        let fence = unsafe { dev.create_fence(&fence_info, None) }
+            .map_err(|e| vk_err("vkCreateFence", e))?;
+        self.pending_submission
+            .store_in_flight(PendingPresentSubmission {
+                fence,
+                cmd,
+                upload_buf,
+                readback_buf,
+                src_img,
+                dst_img,
+            });
+        Ok(fence)
     }
 }
 
@@ -1900,7 +1971,7 @@ mod tests {
         assert_ne!(pixel_at(&out_4x3, dst_w, 80, 45), bg);
         assert_eq!(exec.cached_pipeline_count(), 8);
 
-        exec.destroy(&ctx);
+        exec.destroy(&ctx).unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 
@@ -2057,8 +2128,89 @@ mod tests {
             err,
             VkBackendError::RecorderStateViolation("present_executor_foreign_context")
         );
-        exec.destroy(&ctx_a);
+        exec.destroy(&ctx_a).unwrap();
         assert_eq!(ctx_a.finish().unwrap().error_count, 0);
         assert_eq!(ctx_b.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w26_delta2_foreign_destroy_preserves_ownership_and_cleans_up() {
+        use super::PresentPassExecutor;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let mk_ctx = || {
+            VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            })
+            .unwrap()
+        };
+        let ctx_a = mk_ctx();
+        let ctx_b = mk_ctx();
+        let exec = PresentPassExecutor::new(&ctx_a).unwrap();
+
+        let (exec, err) = exec.destroy(&ctx_b).unwrap_err();
+        assert_eq!(
+            err,
+            VkBackendError::RecorderStateViolation("present_executor_foreign_context")
+        );
+
+        exec.destroy(&ctx_a).unwrap();
+        assert_eq!(ctx_a.finish().unwrap().error_count, 0);
+        assert_eq!(ctx_b.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w26_delta2_timeout_destroy_refused_then_completion_reaps_once() {
+        use ash::vk;
+
+        use super::PresentPassExecutor;
+        use crate::resources::dev_handles;
+        use crate::{VkHeadlessConfig, VkHeadlessContext};
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let mut exec = PresentPassExecutor::new(&ctx).unwrap();
+        let fence = exec.inject_pending_submission_for_test(&ctx).unwrap();
+
+        let exec_err = exec
+            .execute_rgba8(
+                &ctx,
+                &[255, 0, 0, 255],
+                1,
+                1,
+                1,
+                1,
+                &DisplayConfig::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            exec_err,
+            VkBackendError::VulkanApi {
+                op: "vkWaitForFences",
+                code: vk::Result::TIMEOUT.as_raw(),
+            }
+        );
+
+        let (exec, destroy_err) = exec.destroy(&ctx).unwrap_err();
+        assert_eq!(
+            destroy_err,
+            VkBackendError::RecorderStateViolation("present_pass_submission_still_in_flight")
+        );
+
+        // Signal the real Vulkan fence on the real queue and wait for GPU completion.
+        let (h, dev) = dev_handles(&ctx).unwrap();
+        // SAFETY: `h.queue` and `fence` belong to `dev`; empty submit signals `fence` once queued work completes.
+        unsafe { dev.queue_submit(h.queue, &[], fence) }.unwrap();
+        // SAFETY: `fence` was just submitted on `dev`.
+        unsafe { dev.wait_for_fences(&[fence], true, u64::MAX) }.unwrap();
+
+        exec.destroy(&ctx).unwrap();
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

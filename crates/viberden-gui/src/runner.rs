@@ -793,7 +793,7 @@ impl CliRunner {
     /// Requests a graceful `quit` over the active control pipe (up to 1500 ms), falling back
     /// to hard process termination only if the child remains alive.
     pub(crate) fn stop(&mut self) {
-        const GRACEFUL_QUIT_POLL_ITERS: u32 = 60;
+        const GRACEFUL_QUIT_POLL_ITERS: u32 = 200;
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
 
         let active_pipe = self.active_control_pipe.take();
@@ -863,20 +863,53 @@ impl Drop for CliRunner {
     }
 }
 
+/// Writes a JSON-RPC `quit` request to `stream`, flushes it, and waits for a single response
+/// line (or benign EOF on regular test files) so the server finishes processing `quit` before
+/// the client closes the handle.
+fn send_quit_and_read_ack<S: Read + std::io::Write>(stream: &mut S) -> bool {
+    if stream
+        .write_all(b"{\"id\":1,\"method\":\"quit\"}\n")
+        .is_err()
+    {
+        return false;
+    }
+    if stream.flush().is_err() {
+        return false;
+    }
+    let mut ack_line = String::new();
+    let _ = BufReader::new(stream).read_line(&mut ack_line);
+    true
+}
+
+const fn is_retryable_pipe_open_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::PermissionDenied
+    )
+}
+
 /// Sends a single JSON-RPC `quit` request over the child's control pipe so `viberden-cli` can
 /// flush its session `.log` and save `VkPipelineCache` before exiting.
 fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
-    let Ok(mut pipe) = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_path)
-    else {
-        return false;
-    };
-    if pipe.write_all(b"{\"id\":1,\"method\":\"quit\"}\n").is_err() {
-        return false;
+    const OPEN_RETRIES: u32 = 5;
+    const OPEN_RETRY_DELAY_MS: u64 = 20;
+
+    for _ in 0..OPEN_RETRIES {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path)
+        {
+            Ok(mut pipe) => return send_quit_and_read_ack(&mut pipe),
+            Err(err) if is_retryable_pipe_open_error(err.kind()) => {
+                thread::sleep(Duration::from_millis(OPEN_RETRY_DELAY_MS));
+            }
+            Err(_) => return false,
+        }
     }
-    pipe.flush().is_ok()
+    false
 }
 
 fn spawn_frame_receiver(
@@ -2089,6 +2122,106 @@ mod tests {
                 "{\"id\":1,\"method\":\"quit\"}\n"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_ack_pipe_handles_regular_file_missing_path_and_json_rpc_ack_stream() {
+        struct BrokenPipeStream;
+        impl Read for BrokenPipeStream {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl std::io::Write for BrokenPipeStream {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("viberden-gui-quit-ack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing path returns false after bounded retries.
+        let missing = dir.join("missing.pipe");
+        assert!(!request_graceful_quit_on_pipe(&missing.to_string_lossy()));
+
+        // 2. Regular file succeeds with immediate EOF without blocking.
+        let regular = dir.join("regular.pipe");
+        fs::write(&regular, b"").unwrap();
+        assert!(request_graceful_quit_on_pipe(&regular.to_string_lossy()));
+        assert_eq!(
+            fs::read_to_string(&regular).unwrap(),
+            "{\"id\":1,\"method\":\"quit\"}\n"
+        );
+
+        // 3. Duplex stream reads the JSON-RPC ACK line before returning.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ack_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ack_flag = Arc::clone(&ack_sent);
+        let server = thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(srv.try_clone().unwrap())
+                .read_line(&mut req)
+                .unwrap();
+            assert_eq!(req, "{\"id\":1,\"method\":\"quit\"}\n");
+            thread::sleep(Duration::from_millis(20));
+            ack_flag.store(true, std::sync::atomic::Ordering::Release);
+            srv.write_all(b"{\"id\":1,\"ok\":true}\n").unwrap();
+            srv.flush().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        assert!(send_quit_and_read_ack(&mut client));
+        assert!(
+            ack_sent.load(std::sync::atomic::Ordering::Acquire),
+            "send_quit_and_read_ack must wait for server ACK line before returning"
+        );
+        server.join().unwrap();
+
+        // 4. Delayed creation of pipe path succeeds on retry.
+        let delayed = dir.join("delayed.pipe");
+        let delayed_bg = delayed.clone();
+        let creator = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            fs::write(&delayed_bg, b"").unwrap();
+        });
+        assert!(request_graceful_quit_on_pipe(&delayed.to_string_lossy()));
+        creator.join().unwrap();
+        assert_eq!(
+            fs::read_to_string(&delayed).unwrap(),
+            "{\"id\":1,\"method\":\"quit\"}\n"
+        );
+
+        // 5. Failing writer returns false from send_quit_and_read_ack, and retry predicate is exact.
+        assert!(!send_quit_and_read_ack(&mut BrokenPipeStream));
+        assert!(is_retryable_pipe_open_error(std::io::ErrorKind::NotFound));
+        assert!(is_retryable_pipe_open_error(std::io::ErrorKind::WouldBlock));
+        assert!(is_retryable_pipe_open_error(
+            std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!is_retryable_pipe_open_error(
+            std::io::ErrorKind::InvalidInput
+        ));
+        assert!(!is_retryable_pipe_open_error(
+            std::io::ErrorKind::BrokenPipe
+        ));
+        let non_retry_t0 = Instant::now();
+        assert!(!request_graceful_quit_on_pipe("bad\0pipe"));
+        assert!(
+            non_retry_t0.elapsed() < Duration::from_millis(80),
+            "non-retryable InvalidInput must fail fast without sleeping 5 retries"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

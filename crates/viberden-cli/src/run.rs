@@ -8365,14 +8365,7 @@ fn run_guest_image_with_meta(
         sd_fs,
     );
 
-    if let Some(mut ctrl) = control_ctx {
-        ctrl.server.shutdown();
-        if let Some(err) = ctrl.server.last_error() {
-            let msg = format!("control server error: {err}");
-            finish_session_log_on_error(session_log.as_ref(), "control_server", &msg, 0);
-            return Err(msg);
-        }
-    }
+    let control_err = shutdown_control_and_log_error(control_ctx, session_log.as_ref());
     let (report, gpu_exec_diag, service_diag, verify_ok) = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
@@ -8397,6 +8390,9 @@ fn run_guest_image_with_meta(
             build_benchmark_clean: build_info.is_benchmark_clean(),
         },
     )?;
+    if let Some(ctrl_msg) = control_err {
+        return Err(ctrl_msg);
+    }
     let exit_code = stop_reason_exit_code(report.stop_reason);
     let text = format_final_run_output(
         args,
@@ -8411,6 +8407,25 @@ fn run_guest_image_with_meta(
         meta,
     );
     Ok(RunCommandOutput { text, exit_code })
+}
+
+fn shutdown_control_and_log_error(
+    control_ctx: Option<ActiveControlServer>,
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
+) -> Option<String> {
+    let control_err = control_ctx.and_then(|mut ctrl| {
+        ctrl.server.shutdown();
+        ctrl.server
+            .last_error()
+            .map(|err| format!("control server error: {err}"))
+    });
+    if let Some(ref ctrl_msg) = control_err
+        && let Some(log_arc) = session_log
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.record_critical_error("control_server", ctrl_msg);
+    }
+    control_err
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal run summary formatter")]

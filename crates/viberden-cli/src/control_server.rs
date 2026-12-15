@@ -476,16 +476,23 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
             ),
         };
         let encoded = encode_response_line(&response);
-        writeln!(writer, "{encoded}")
-            .map_err(|err| format!("control stream write error: {err}"))?;
-        writer
-            .flush()
-            .map_err(|err| format!("control stream flush error: {err}"))?;
-        if matches!(response, WireResponse::Ok { .. })
+        let quit_after_response = matches!(response, WireResponse::Ok { .. })
             && state
                 .lock()
-                .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire))
-        {
+                .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire));
+        let write_result = writeln!(writer, "{encoded}").and_then(|()| writer.flush());
+        if let Err(err) = write_result {
+            if quit_after_response
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            {
+                break;
+            }
+            return Err(format!("control stream write/flush error: {err}"));
+        }
+        if quit_after_response {
             break;
         }
     }
@@ -1292,5 +1299,52 @@ mod tests {
         s1.shutdown();
         assert_eq!(std::fs::read(&sock).unwrap(), b"replacement");
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn quit_ack_broken_pipe_after_quit_is_clean_while_non_quit_still_errors() {
+        use std::io;
+
+        struct FailingWriter(io::ErrorKind);
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "peer closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(self.0, "peer closed"))
+            }
+        }
+
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            let quit = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(Mutex::new(ControlSessionState::new(
+                String::from("quit-pipe-test"),
+                false,
+                Arc::clone(&quit),
+                Arc::new(LiveControlMetrics::default()),
+            )));
+            let mut input: &[u8] = b"{\"id\":1,\"method\":\"quit\"}\n";
+            let mut writer = FailingWriter(kind);
+            let res = super::handle_client_stream(&mut input, &mut writer, &state);
+            assert_eq!(res, Ok(()), "kind={kind:?}");
+            assert!(quit.load(Ordering::Acquire));
+        }
+
+        // Non-quit command with BrokenPipe still returns Err (fail-closed).
+        let quit = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(ControlSessionState::new(
+            String::from("status-pipe-test"),
+            false,
+            Arc::clone(&quit),
+            Arc::new(LiveControlMetrics::default()),
+        )));
+        let mut input: &[u8] = b"{\"id\":1,\"method\":\"status\"}\n";
+        let mut writer = FailingWriter(io::ErrorKind::BrokenPipe);
+        let err = super::handle_client_stream(&mut input, &mut writer, &state).unwrap_err();
+        assert!(
+            err.contains("control stream write/flush error"),
+            "err={err}"
+        );
+        assert!(!quit.load(Ordering::Acquire));
     }
 }

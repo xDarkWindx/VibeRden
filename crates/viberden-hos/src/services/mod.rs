@@ -123,9 +123,10 @@ pub use pl::{
     build_synthetic_shared_font_prefix, default_shared_font_regions,
 };
 pub use romfs::{
-    MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
-    RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView, VirtualStorage, build_romfs_image,
-    build_romfs_layout, romfs_hash_name,
+    MemoryStorage, OverlayRomFsStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET,
+    ROMFS_HEADER_SIZE, RomFsEntry, RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView,
+    VirtualStorage, build_romfs_image, build_romfs_layout, read_romfs_entries_from_storage,
+    romfs_hash_name,
 };
 pub use set::{
     AVAILABLE_LANGUAGE_CODES, ColorSetId, DEFAULT_KEYBOARD_LAYOUT, FIRMWARE_VERSION_SIZE,

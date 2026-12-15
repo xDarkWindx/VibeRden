@@ -256,6 +256,29 @@ pub struct ExefsExtracted {
     pub modules: Vec<ExefsModuleInput>,
 }
 
+/// Overlays an update `ExeFS` onto a base `ExeFS`, overriding `main.npdm` (when non-empty) and
+/// any matching NSO modules while preserving untouched base modules in canonical HOS load order.
+#[must_use]
+pub fn overlay_exefs(base: &ExefsExtracted, update: &ExefsExtracted) -> ExefsExtracted {
+    let npdm_bytes = if update.npdm_bytes.is_empty() {
+        base.npdm_bytes.clone()
+    } else {
+        update.npdm_bytes.clone()
+    };
+    let mut modules = Vec::new();
+    for canonical_name in EXEFS_NSO_LOAD_ORDER {
+        if let Some(m) = update.modules.iter().find(|m| m.name == canonical_name) {
+            modules.push(m.clone());
+        } else if let Some(m) = base.modules.iter().find(|m| m.name == canonical_name) {
+            modules.push(m.clone());
+        }
+    }
+    ExefsExtracted {
+        npdm_bytes,
+        modules,
+    }
+}
+
 /// Streaming decrypted `Read + Seek` view over an NCA `NoCrypto` or `AesCtr` byte region.
 pub struct NcaSectionReader<R> {
     reader: R,
@@ -775,4 +798,60 @@ fn parse_fs_header(fs_hdr: &[u8]) -> Result<NcaFsHeaderInfo, ContainerError> {
         data_size,
         ctr_iv_upper8,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExefsExtracted, overlay_exefs};
+    use crate::loader::ExefsModuleInput;
+
+    #[test]
+    fn overlay_exefs_overrides_matching_modules_adds_new_and_preserves_canonical_order() {
+        let base = ExefsExtracted {
+            npdm_bytes: b"BASE_NPDM".to_vec(),
+            modules: vec![
+                ExefsModuleInput {
+                    name: String::from("rtld"),
+                    bytes: b"BASE_RTLD".to_vec(),
+                },
+                ExefsModuleInput {
+                    name: String::from("main"),
+                    bytes: b"BASE_MAIN".to_vec(),
+                },
+                ExefsModuleInput {
+                    name: String::from("sdk"),
+                    bytes: b"BASE_SDK".to_vec(),
+                },
+            ],
+        };
+        let update = ExefsExtracted {
+            npdm_bytes: b"UPD_NPDM".to_vec(),
+            modules: vec![
+                ExefsModuleInput {
+                    name: String::from("subsdk0"),
+                    bytes: b"UPD_SUB0".to_vec(),
+                },
+                ExefsModuleInput {
+                    name: String::from("main"),
+                    bytes: b"UPD_MAIN".to_vec(),
+                },
+            ],
+        };
+        let merged = overlay_exefs(&base, &update);
+        assert_eq!(merged.npdm_bytes, b"UPD_NPDM");
+        let names: Vec<&str> = merged.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["rtld", "main", "subsdk0", "sdk"]);
+        assert_eq!(merged.modules[0].bytes, b"BASE_RTLD");
+        assert_eq!(merged.modules[1].bytes, b"UPD_MAIN");
+        assert_eq!(merged.modules[2].bytes, b"UPD_SUB0");
+        assert_eq!(merged.modules[3].bytes, b"BASE_SDK");
+
+        let empty_npdm_upd = ExefsExtracted {
+            npdm_bytes: Vec::new(),
+            modules: Vec::new(),
+        };
+        let fallback = overlay_exefs(&base, &empty_npdm_upd);
+        assert_eq!(fallback.npdm_bytes, b"BASE_NPDM");
+        assert_eq!(fallback.modules.len(), 3);
+    }
 }

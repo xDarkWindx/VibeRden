@@ -5,6 +5,7 @@
 //! `Vibeden/src/core/file_sys/fsmitm_romfsbuild.cpp`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::loader::{LoaderError, read_u32_le, read_u64_le, slice_at};
 use crate::result::ResultCode;
@@ -759,6 +760,356 @@ fn slice_u64_table(raw: &[u8], offset: u64, size: u64) -> Result<&[u8], LoaderEr
     slice_at(raw, off, len)
 }
 
+const MAX_ROMFS_META_BYTES: u64 = 0x0200_0000;
+
+/// Reads and validates all file entries from a Horizon OS `RomFS` level-3 [`VirtualStorage`]
+/// without loading file payload bytes into RAM.
+pub fn read_romfs_entries_from_storage(
+    storage: &dyn VirtualStorage,
+) -> Result<Vec<RomFsFileSpan>, LoaderError> {
+    let total_size = storage.size();
+    let hdr_len = u64::try_from(ROMFS_HEADER_SIZE).map_err(|_| LoaderError::Overflow)?;
+    if total_size < hdr_len {
+        return Err(LoaderError::Truncated {
+            needed: ROMFS_HEADER_SIZE,
+            actual: usize::try_from(total_size).unwrap_or(usize::MAX),
+        });
+    }
+    let mut header = [0u8; ROMFS_HEADER_SIZE];
+    storage
+        .read_at(0, &mut header)
+        .map_err(|_| LoaderError::InvalidField("failed to read RomFS header"))?;
+    if read_u64_le(&header, 0x00)? != hdr_len {
+        return Err(LoaderError::InvalidField("invalid RomFS header size"));
+    }
+
+    let dir_meta_ofs = read_u64_le(&header, 0x18)?;
+    let dir_meta_size = read_u64_le(&header, 0x20)?;
+    let file_meta_ofs = read_u64_le(&header, 0x38)?;
+    let file_meta_size = read_u64_le(&header, 0x40)?;
+    let data_offset = read_u64_le(&header, 0x48)?;
+    if data_offset > total_size {
+        return Err(LoaderError::OutOfBounds {
+            offset: data_offset,
+            size: 0,
+            limit: total_size,
+        });
+    }
+
+    let dir_meta = read_bounded_meta_table(
+        storage,
+        dir_meta_ofs,
+        dir_meta_size,
+        total_size,
+        MAX_ROMFS_META_BYTES,
+    )?;
+    let file_meta = read_bounded_meta_table(
+        storage,
+        file_meta_ofs,
+        file_meta_size,
+        total_size,
+        MAX_ROMFS_META_BYTES,
+    )?;
+    walk_romfs_metadata(&dir_meta, &file_meta, data_offset, total_size)
+}
+
+fn read_bounded_meta_table(
+    storage: &dyn VirtualStorage,
+    offset: u64,
+    size: u64,
+    limit: u64,
+    max_meta_bytes: u64,
+) -> Result<Vec<u8>, LoaderError> {
+    let end = offset.checked_add(size).ok_or(LoaderError::Overflow)?;
+    if end > limit {
+        return Err(LoaderError::OutOfBounds {
+            offset,
+            size,
+            limit,
+        });
+    }
+    if size > max_meta_bytes {
+        return Err(LoaderError::InvalidField("RomFS metadata table too large"));
+    }
+    let len = usize::try_from(size).map_err(|_| LoaderError::Overflow)?;
+    let mut buf = vec![0u8; len];
+    storage
+        .read_at(offset, &mut buf)
+        .map_err(|_| LoaderError::InvalidField("failed to read RomFS metadata table"))?;
+    Ok(buf)
+}
+
+fn walk_romfs_metadata(
+    dir_meta: &[u8],
+    file_meta: &[u8],
+    data_offset: u64,
+    total_size: u64,
+) -> Result<Vec<RomFsFileSpan>, LoaderError> {
+    if dir_meta.len() < DIR_ENTRY_FIXED_SIZE {
+        return Err(LoaderError::InvalidField("missing RomFS root directory"));
+    }
+    let mut out = Vec::new();
+    let mut visited_dirs = BTreeSet::new();
+    let mut visited_files = BTreeSet::new();
+    let mut stack = vec![(0u32, String::new())];
+    visited_dirs.insert(0u32);
+
+    while let Some((dir_off, prefix)) = stack.pop() {
+        let doff = usize::try_from(dir_off).map_err(|_| LoaderError::Overflow)?;
+        let child_dir = read_u32_le(dir_meta, doff.saturating_add(0x08))?;
+        let child_file = read_u32_le(dir_meta, doff.saturating_add(0x0C))?;
+
+        let mut foff_u32 = child_file;
+        while foff_u32 != ROMFS_ENTRY_EMPTY {
+            if !visited_files.insert(foff_u32) {
+                return Err(LoaderError::InvalidField("RomFS file sibling cycle"));
+            }
+            let foff = usize::try_from(foff_u32).map_err(|_| LoaderError::Overflow)?;
+            let next_sibling = read_u32_le(file_meta, foff.saturating_add(0x04))?;
+            let data_rel = read_u64_le(file_meta, foff.saturating_add(0x08))?;
+            let data_size = read_u64_le(file_meta, foff.saturating_add(0x10))?;
+            let name_len = usize::try_from(read_u32_le(file_meta, foff.saturating_add(0x1C))?)
+                .map_err(|_| LoaderError::Overflow)?;
+            let name_bytes = slice_at(
+                file_meta,
+                foff.saturating_add(FILE_ENTRY_FIXED_SIZE),
+                name_len,
+            )?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| LoaderError::InvalidField("invalid UTF-8 RomFS filename"))?;
+            if name.is_empty() {
+                return Err(LoaderError::InvalidField("empty RomFS filename"));
+            }
+            let abs_off = data_offset
+                .checked_add(data_rel)
+                .ok_or(LoaderError::Overflow)?;
+            let abs_end = abs_off
+                .checked_add(data_size)
+                .ok_or(LoaderError::Overflow)?;
+            if abs_end > total_size {
+                return Err(LoaderError::OutOfBounds {
+                    offset: abs_off,
+                    size: data_size,
+                    limit: total_size,
+                });
+            }
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            out.push(RomFsFileSpan {
+                path,
+                data_offset: abs_off,
+                size: data_size,
+            });
+            foff_u32 = next_sibling;
+        }
+
+        let mut sub_u32 = child_dir;
+        while sub_u32 != ROMFS_ENTRY_EMPTY {
+            if !visited_dirs.insert(sub_u32) {
+                return Err(LoaderError::InvalidField("RomFS directory sibling cycle"));
+            }
+            let soff = usize::try_from(sub_u32).map_err(|_| LoaderError::Overflow)?;
+            let next_sibling = read_u32_le(dir_meta, soff.saturating_add(0x04))?;
+            let name_len = usize::try_from(read_u32_le(dir_meta, soff.saturating_add(0x14))?)
+                .map_err(|_| LoaderError::Overflow)?;
+            let name_bytes = slice_at(
+                dir_meta,
+                soff.saturating_add(DIR_ENTRY_FIXED_SIZE),
+                name_len,
+            )?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| LoaderError::InvalidField("invalid UTF-8 RomFS directory name"))?;
+            if name.is_empty() {
+                return Err(LoaderError::InvalidField("empty RomFS directory name"));
+            }
+            let sub_prefix = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            stack.push((sub_u32, sub_prefix));
+            sub_u32 = next_sibling;
+        }
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayBackingSpan {
+    layout_offset: u64,
+    size: u64,
+    layer_idx: usize,
+    src_offset: u64,
+}
+
+/// Pure Layer 1 lazy `RomFS` level-3 overlay combining a base `RomFS` storage with one or more
+/// update/DLC `RomFS` layers (later layers override earlier layers on matching paths).
+pub struct OverlayRomFsStorage {
+    layers: Vec<Arc<dyn VirtualStorage>>,
+    layout: RomFsLayout,
+    backing: Vec<OverlayBackingSpan>,
+}
+
+impl std::fmt::Debug for OverlayRomFsStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayRomFsStorage")
+            .field("layer_count", &self.layers.len())
+            .field("file_count", &self.backing.len())
+            .field("total_size", &self.layout.total_size)
+            .finish()
+    }
+}
+
+impl OverlayRomFsStorage {
+    /// Builds a lazy overlaid `RomFS` level-3 image from `layers` ordered from lowest priority
+    /// (base) to highest priority (update/DLC).
+    pub fn new(layers: Vec<Arc<dyn VirtualStorage>>) -> Result<Self, LoaderError> {
+        if layers.is_empty() {
+            return Err(LoaderError::InvalidField("empty RomFS overlay"));
+        }
+        let mut merged: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let entries = read_romfs_entries_from_storage(layer.as_ref())?;
+            for span in entries {
+                merged.insert(span.path, (layer_idx, span.data_offset, span.size));
+            }
+        }
+        let metas: Vec<RomFsFileMeta> = merged
+            .iter()
+            .map(|(path, &(_, _, size))| RomFsFileMeta {
+                path: path.clone(),
+                size,
+            })
+            .collect();
+        let layout = build_romfs_layout(&metas)?;
+        let mut backing = Vec::with_capacity(layout.files.len());
+        for span in &layout.files {
+            let Some(&(layer_idx, src_offset, size)) = merged.get(&span.path) else {
+                return Err(LoaderError::InvalidField("missing overlay backing span"));
+            };
+            backing.push(OverlayBackingSpan {
+                layout_offset: span.data_offset,
+                size,
+                layer_idx,
+                src_offset,
+            });
+        }
+        backing.sort_by_key(|s| s.layout_offset);
+        Ok(Self {
+            layers,
+            layout,
+            backing,
+        })
+    }
+
+    /// Returns the number of merged files exposed by this overlaid `RomFS`.
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.backing.len()
+    }
+}
+
+impl VirtualStorage for OverlayRomFsStorage {
+    fn size(&self) -> u64 {
+        self.layout.total_size
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+        let len_u64 = u64::try_from(dst.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+        let req_end = offset
+            .checked_add(len_u64)
+            .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
+        if req_end > self.layout.total_size {
+            return Err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        dst.fill(0);
+        if dst.is_empty() {
+            return Ok(());
+        }
+
+        // 1. Header overlap [0 .. ROMFS_HEADER_SIZE).
+        let hdr_len = u64::try_from(self.layout.header_bytes.len()).unwrap_or(0);
+        copy_slice_overlap(offset, req_end, dst, 0, &self.layout.header_bytes, hdr_len);
+
+        // 2. File payload spans in [ROMFS_FILE_DATA_OFFSET .. metadata_offset).
+        let start_idx = self
+            .backing
+            .partition_point(|s| s.layout_offset.saturating_add(s.size) <= offset);
+        for span in self.backing.get(start_idx..).unwrap_or(&[]) {
+            if span.layout_offset >= req_end {
+                break;
+            }
+            let span_end = span.layout_offset.saturating_add(span.size);
+            let ov_start = offset.max(span.layout_offset);
+            let ov_end = req_end.min(span_end);
+            let dst_start = usize::try_from(ov_start.saturating_sub(offset))
+                .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+            let ov_len = usize::try_from(ov_end.saturating_sub(ov_start))
+                .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+            let src_rel = ov_start.saturating_sub(span.layout_offset);
+            let src_off = span
+                .src_offset
+                .checked_add(src_rel)
+                .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
+            let Some(layer) = self.layers.get(span.layer_idx) else {
+                return Err(ResultCode::FS_OUT_OF_RANGE);
+            };
+            let Some(dst_slice) = dst.get_mut(dst_start..dst_start.saturating_add(ov_len)) else {
+                return Err(ResultCode::FS_OUT_OF_RANGE);
+            };
+            layer.read_at(src_off, dst_slice)?;
+        }
+
+        // 3. Metadata overlap [metadata_offset .. total_size).
+        let meta_len = u64::try_from(self.layout.metadata_bytes.len()).unwrap_or(0);
+        copy_slice_overlap(
+            offset,
+            req_end,
+            dst,
+            self.layout.metadata_offset,
+            &self.layout.metadata_bytes,
+            meta_len,
+        );
+
+        Ok(())
+    }
+}
+
+fn copy_slice_overlap(
+    req_start: u64,
+    req_end: u64,
+    dst: &mut [u8],
+    src_base: u64,
+    src: &[u8],
+    src_len: u64,
+) {
+    let src_end = src_base.saturating_add(src_len);
+    let ov_start = req_start.max(src_base);
+    let ov_end = req_end.min(src_end);
+    if ov_start >= ov_end {
+        return;
+    }
+    let Ok(dst_start) = usize::try_from(ov_start.saturating_sub(req_start)) else {
+        return;
+    };
+    let Ok(src_start) = usize::try_from(ov_start.saturating_sub(src_base)) else {
+        return;
+    };
+    let Ok(ov_len) = usize::try_from(ov_end.saturating_sub(ov_start)) else {
+        return;
+    };
+    if let (Some(dst_slice), Some(src_slice)) = (
+        dst.get_mut(dst_start..dst_start.saturating_add(ov_len)),
+        src.get(src_start..src_start.saturating_add(ov_len)),
+    ) {
+        dst_slice.copy_from_slice(src_slice);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1106,6 +1457,185 @@ mod tests {
                 },
             ]),
             Err(LoaderError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn overlay_romfs_storage_overrides_adds_preserves_and_rejects_malformed() {
+        use std::sync::Arc;
+
+        use super::{OverlayRomFsStorage, read_romfs_entries_from_storage};
+
+        let base_img = build_romfs_image(&[
+            RomFsEntry {
+                path: String::from("keep.txt"),
+                data: b"BASE_KEEP".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("sub/config.bin"),
+                data: b"BASE_CFG_V1".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("sub/nested/deep.dat"),
+                data: b"DEEP_BASE".to_vec(),
+            },
+        ])
+        .unwrap();
+        let upd_img = build_romfs_image(&[
+            RomFsEntry {
+                path: String::from("sub/config.bin"),
+                data: b"UPDATE_CFG_V2_LONGER".to_vec(),
+            },
+            RomFsEntry {
+                path: String::from("added/patch.txt"),
+                data: b"ADDED_IN_UPDATE".to_vec(),
+            },
+        ])
+        .unwrap();
+        let dlc_img = build_romfs_image(&[RomFsEntry {
+            path: String::from("dlc/extra.bin"),
+            data: b"DLC_PACK_1".to_vec(),
+        }])
+        .unwrap();
+
+        let base_store: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(base_img));
+        let upd_store: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(upd_img));
+        let dlc_store: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(dlc_img));
+
+        let overlay = OverlayRomFsStorage::new(vec![base_store, upd_store, dlc_store]).unwrap();
+        assert_eq!(overlay.file_count(), 5);
+        assert!(format!("{overlay:?}").contains("OverlayRomFsStorage"));
+
+        let total = usize::try_from(overlay.size()).unwrap();
+        let mut materialized = vec![0u8; total];
+        overlay.read_at(0, &mut materialized).unwrap();
+        let view = RomFsView::parse(&materialized).unwrap();
+        assert_eq!(view.read_file("keep.txt").unwrap(), Some(&b"BASE_KEEP"[..]));
+        assert_eq!(
+            view.read_file("sub/config.bin").unwrap(),
+            Some(&b"UPDATE_CFG_V2_LONGER"[..])
+        );
+        assert_eq!(
+            view.read_file("sub/nested/deep.dat").unwrap(),
+            Some(&b"DEEP_BASE"[..])
+        );
+        assert_eq!(
+            view.read_file("added/patch.txt").unwrap(),
+            Some(&b"ADDED_IN_UPDATE"[..])
+        );
+        assert_eq!(
+            view.read_file("dlc/extra.bin").unwrap(),
+            Some(&b"DLC_PACK_1"[..])
+        );
+
+        // Partial cross-boundary reads match full materialization byte-for-byte.
+        let mut chunk = [0u8; 37];
+        let mut pos = 0usize;
+        while pos < total {
+            let take = chunk.len().min(total - pos);
+            overlay.read_at(pos as u64, &mut chunk[..take]).unwrap();
+            assert_eq!(&chunk[..take], &materialized[pos..pos + take]);
+            pos += take;
+        }
+        assert_eq!(
+            overlay.read_at(overlay.size(), &mut [0u8; 1]),
+            Err(ResultCode::FS_OUT_OF_RANGE)
+        );
+        assert_eq!(overlay.read_at(0, &mut []), Ok(()));
+
+        // Fail-closed rejections: empty layers, truncated RomFS, bad header size, out-of-bounds
+        // data_offset, and sibling cycle.
+        assert!(matches!(
+            OverlayRomFsStorage::new(Vec::new()),
+            Err(LoaderError::InvalidField(_))
+        ));
+        let trunc = MemoryStorage::new(vec![0u8; ROMFS_HEADER_SIZE - 1]);
+        assert!(matches!(
+            read_romfs_entries_from_storage(&trunc),
+            Err(LoaderError::Truncated { .. })
+        ));
+        let mut bad_hdr = vec![0u8; ROMFS_HEADER_SIZE];
+        bad_hdr[0..8].copy_from_slice(&0x40u64.to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(bad_hdr)),
+            Err(LoaderError::InvalidField(_))
+        ));
+        let mut bad_data_off = materialized.clone();
+        bad_data_off[0x48..0x50].copy_from_slice(&((total as u64) + 1).to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(bad_data_off)),
+            Err(LoaderError::OutOfBounds { .. })
+        ));
+
+        // Sibling cycle in file metadata fails closed.
+        let mut cyc = materialized;
+        let file_meta_ofs =
+            usize::try_from(u64::from_le_bytes(cyc[0x38..0x40].try_into().unwrap())).unwrap();
+        cyc[file_meta_ofs + 4..file_meta_ofs + 8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(cyc)),
+            Err(LoaderError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn romfs_storage_entry_reader_exact_boundaries() {
+        use super::read_romfs_entries_from_storage;
+
+        let small_mem = MemoryStorage::new(vec![0u8; 64]);
+        assert!(super::read_bounded_meta_table(&small_mem, 0, 16, 64, 16).is_ok());
+        assert!(matches!(
+            super::read_bounded_meta_table(&small_mem, 0, 17, 64, 16),
+            Err(LoaderError::InvalidField(_))
+        ));
+        assert!(matches!(
+            super::read_bounded_meta_table(&small_mem, 0, 18, 64, 16),
+            Err(LoaderError::InvalidField(_))
+        ));
+
+        let mut empty_romfs = build_romfs_image(&[]).unwrap();
+        let empty_len = empty_romfs.len() as u64;
+        empty_romfs[0x48..0x50].copy_from_slice(&empty_len.to_le_bytes());
+        assert_eq!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(empty_romfs.clone())).unwrap(),
+            Vec::new()
+        );
+        let mut oob_data_off = empty_romfs.clone();
+        oob_data_off[0x48..0x50].copy_from_slice(&(empty_len + 2).to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(oob_data_off)),
+            Err(LoaderError::OutOfBounds { .. })
+        ));
+        let mut zero_dir_meta = empty_romfs;
+        zero_dir_meta[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(zero_dir_meta)),
+            Err(LoaderError::InvalidField(_))
+        ));
+
+        let mut exact_end = build_romfs_image(&[RomFsEntry {
+            path: String::from("end.bin"),
+            data: b"1234".to_vec(),
+        }])
+        .unwrap();
+        let exact_total = exact_end.len() as u64;
+        let fm_ofs = usize::try_from(u64::from_le_bytes(
+            exact_end[0x38..0x40].try_into().unwrap(),
+        ))
+        .unwrap();
+        let data_ofs = u64::from_le_bytes(exact_end[0x48..0x50].try_into().unwrap());
+        let rel_to_end = exact_total - data_ofs - 4;
+        exact_end[fm_ofs + 0x08..fm_ofs + 0x10].copy_from_slice(&rel_to_end.to_le_bytes());
+        assert_eq!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(exact_end.clone()))
+                .unwrap()
+                .len(),
+            1
+        );
+        exact_end[fm_ofs + 0x08..fm_ofs + 0x10].copy_from_slice(&(rel_to_end + 2).to_le_bytes());
+        assert!(matches!(
+            read_romfs_entries_from_storage(&MemoryStorage::new(exact_end)),
+            Err(LoaderError::OutOfBounds { .. })
         ));
     }
 }

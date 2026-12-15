@@ -75,6 +75,18 @@ pub fn parse_common_ticket(bytes: &[u8]) -> Result<TicketInfo, ContainerError> {
     })
 }
 
+/// Lazy `RomFS` descriptor extracted from a `Data`, `PublicData`, or `Program` NCA inside an
+/// `.nsp` or `.xci` container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractedRomFs {
+    /// 64-bit content / title ID from the NCA header.
+    pub title_id: u64,
+    /// Byte offset of the NCA inside the outer `.nsp` or `.xci` stream.
+    pub nca_offset: u64,
+    /// Lazy IVFC level-6 `RomFS` byte range and CTR state.
+    pub region: NcaRomFsRegion,
+}
+
 /// Extracted `Program` metadata, `ExeFS` modules, and lazy `RomFS` descriptor from an `.nsp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedNspProgram {
@@ -139,15 +151,7 @@ impl NspProgramExtractor {
 
         let (program_nca_offset, program_nca_size, rights_id) =
             found_program.ok_or(ContainerError::MissingProgramNca)?;
-
-        let ticket_titlekey = if rights_id == [0u8; 16] {
-            None
-        } else {
-            tickets
-                .iter()
-                .find(|t| t.rights_id == rights_id)
-                .map(|t| t.encrypted_titlekey)
-        };
+        let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
 
         let inner_reader = pfs0.into_inner();
         let mut nca = NcaArchive::open(
@@ -169,6 +173,76 @@ impl NspProgramExtractor {
             program_nca_size,
         })
     }
+
+    /// Extracts the first `Data`, `PublicData`, or `Program` NCA `RomFS` region from an `.nsp`
+    /// stream (used for DLC / add-on content overlays).
+    pub fn extract_romfs_region<R: Read + Seek>(
+        reader: R,
+        keys: &KeySet,
+    ) -> Result<ExtractedRomFs, ContainerError> {
+        let mut pfs0 = Pfs0Archive::open(reader)?;
+        let entries = pfs0.entries().to_vec();
+
+        let mut tickets = Vec::new();
+        for entry in &entries {
+            if has_ascii_extension(&entry.name, ".tik") {
+                let raw_tik = pfs0.read_entry_bounded(entry, MAX_TICKET_BYTES)?;
+                if let Ok(ticket) = parse_common_ticket(&raw_tik) {
+                    tickets.push(ticket);
+                }
+            }
+        }
+
+        let min_hdr = u64::try_from(NCA_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
+        let mut candidate = None;
+        for entry in &entries {
+            if !has_ascii_extension(&entry.name, ".nca") {
+                continue;
+            }
+            if entry.size < min_hdr {
+                continue;
+            }
+            let mut raw_header = [0u8; NCA_HEADER_SIZE];
+            pfs0.read_entry_range_exact(entry, 0, &mut raw_header)?;
+            let hdr_info = NcaArchive::<R>::parse_header_only(&raw_header, keys)?;
+            if matches!(
+                hdr_info.content_type,
+                NcaContentType::Data | NcaContentType::PublicData | NcaContentType::Program
+            ) {
+                let nca_offset = pfs0.entry_stream_offset(entry)?;
+                candidate = Some((nca_offset, entry.size, hdr_info.rights_id));
+                break;
+            }
+        }
+
+        let (nca_offset, nca_size, rights_id) =
+            candidate.ok_or(ContainerError::InvalidField("nsp missing romfs nca"))?;
+        let ticket_titlekey = find_ticket_titlekey(&tickets, rights_id);
+        let inner_reader = pfs0.into_inner();
+        let nca = NcaArchive::open(inner_reader, nca_offset, nca_size, keys, ticket_titlekey)?;
+        let title_id = nca.header().title_id;
+        let region = nca
+            .romfs_view()?
+            .ok_or(ContainerError::InvalidField("nca missing romfs section"))?;
+        Ok(ExtractedRomFs {
+            title_id,
+            nca_offset,
+            region,
+        })
+    }
+}
+
+pub(crate) fn find_ticket_titlekey(
+    tickets: &[TicketInfo],
+    rights_id: [u8; 16],
+) -> Option<[u8; 16]> {
+    if rights_id == [0u8; 16] {
+        return None;
+    }
+    tickets
+        .iter()
+        .find(|t| t.rights_id == rights_id)
+        .map(|t| t.encrypted_titlekey)
 }
 
 fn has_ascii_extension(name: &str, ext: &str) -> bool {
@@ -890,5 +964,81 @@ mod tests {
                 .map(|e| e.npdm_bytes),
             Ok(b"NPDM_LIMIT".to_vec())
         );
+    }
+
+    #[test]
+    fn nsp_extract_romfs_region_and_ticket_lookup() {
+        let header_key = [0x11u8; 32];
+        let kak_app = [0x22u8; 16];
+        let keys_txt = format!(
+            "header_key = {}\nkey_area_key_application_02 = {}\n",
+            "11".repeat(32),
+            "22".repeat(16)
+        );
+        let keys = KeySet::parse_prod_keys(&keys_txt).unwrap();
+
+        // DLC / PublicData NSP RomFS extraction works without a Program NCA.
+        let dlc_nca = build_synthetic_nca(&SyntheticNcaSpec {
+            content_type: NcaContentType::PublicData,
+            title_id: 0x0100_0000_0000_24C2,
+            key_generation_old: 3,
+            key_generation_new: 0,
+            rights_id: [0u8; 16],
+            encryption_type: NcaEncryptionType::None as u8,
+            exefs_files: None,
+            romfs_payload: Some(b"NSP_DLC_ROMFS"),
+            section_key_plain: [0u8; 16],
+            kak_app,
+            header_key,
+        });
+        let dlc_nsp = build_synthetic_pfs0(&[
+            ("note.txt", &[0u8; NCA_HEADER_SIZE + 16]),
+            ("short.nca", &[0u8; 16]),
+            ("dlc.nca", &dlc_nca),
+        ]);
+        let extracted_dlc =
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&dlc_nsp), &keys).unwrap();
+        assert_eq!(extracted_dlc.title_id, 0x0100_0000_0000_24C2);
+        assert!(extracted_dlc.nca_offset > 0);
+        assert_eq!(extracted_dlc.region.size, 13);
+
+        // Header-only NCA (exact NCA_HEADER_SIZE) is not skipped as too short; it is parsed and
+        // fails closed with missing RomFS section.
+        let hdr_only_nca = build_synthetic_nca(&SyntheticNcaSpec {
+            content_type: NcaContentType::PublicData,
+            title_id: 0x0100_0000_0000_24C3,
+            key_generation_old: 3,
+            key_generation_new: 0,
+            rights_id: [0u8; 16],
+            encryption_type: NcaEncryptionType::None as u8,
+            exefs_files: None,
+            romfs_payload: None,
+            section_key_plain: [0u8; 16],
+            kak_app,
+            header_key,
+        });
+        assert_eq!(hdr_only_nca.len(), NCA_HEADER_SIZE);
+        let hdr_only_nsp = build_synthetic_pfs0(&[("empty_dlc.nca", &hdr_only_nca)]);
+        assert_eq!(
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&hdr_only_nsp), &keys),
+            Err(ContainerError::InvalidField("nca missing romfs section"))
+        );
+
+        // NSP with no RomFS NCA fails closed.
+        let empty_nsp = build_synthetic_pfs0(&[("readme.txt", b"none")]);
+        assert!(matches!(
+            NspProgramExtractor::extract_romfs_region(Cursor::new(&empty_nsp), &keys),
+            Err(ContainerError::InvalidField(_))
+        ));
+        let t = TicketInfo {
+            rights_id: [0x5A; 16],
+            encrypted_titlekey: [0xA5; 16],
+        };
+        assert_eq!(super::find_ticket_titlekey(&[t], [0u8; 16]), None);
+        assert_eq!(
+            super::find_ticket_titlekey(&[t], [0x5A; 16]),
+            Some([0xA5; 16])
+        );
+        assert_eq!(super::find_ticket_titlekey(&[t], [0x99; 16]), None);
     }
 }

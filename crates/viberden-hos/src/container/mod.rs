@@ -8,6 +8,7 @@ pub mod keys;
 pub mod nca;
 pub mod nsp;
 pub mod pfs0;
+pub mod xci;
 
 use std::error::Error;
 use std::fmt;
@@ -22,12 +23,20 @@ pub use nca::{
     ExefsExtracted, IVFC_MAGIC, MAX_EXEFS_SECTION_BYTES, NCA_HEADER_SIZE, NCA_MEDIA_UNIT_SIZE,
     NCA3_MAGIC, NcaArchive, NcaContentType, NcaEncryptionType, NcaFsHeaderInfo, NcaFsType,
     NcaHashType, NcaHeaderInfo, NcaRomFsRegion, NcaSectionCrypto, NcaSectionEntry,
-    NcaSectionReader,
+    NcaSectionReader, overlay_exefs,
 };
-pub use nsp::{ExtractedNspProgram, NspProgramExtractor, TicketInfo, parse_common_ticket};
+pub use nsp::{
+    ExtractedNspProgram, ExtractedRomFs, NspProgramExtractor, TicketInfo, parse_common_ticket,
+};
 pub use pfs0::{
     MAX_PFS0_ENTRIES, MAX_PFS0_STRTAB_BYTES, PFS0_ENTRY_SIZE, PFS0_HEADER_SIZE, PFS0_MAGIC,
     Pfs0Archive, Pfs0Entry, Pfs0View,
+};
+pub use xci::{
+    HFS0_ENTRY_SIZE, HFS0_HEADER_SIZE, HFS0_MAGIC, Hfs0Archive, Hfs0Entry, MAX_HFS0_ENTRIES,
+    MAX_HFS0_STRTAB_BYTES, XCI_HEADER_SIZE, XCI_HFS0_HEADER_SIZE_FIELD, XCI_HFS0_OFFSET_FIELD,
+    XCI_MAGIC, XCI_MAGIC_OFFSET, XCI_SECURE_PARTITION, XciArchive, XciHeaderInfo,
+    XciProgramExtractor, build_synthetic_hfs0, build_synthetic_xci,
 };
 
 /// Fail-closed error returned by PFS0, NCA3, ticket, and NSP container parsers.

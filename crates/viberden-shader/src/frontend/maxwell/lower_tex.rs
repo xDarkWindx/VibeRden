@@ -275,6 +275,10 @@ impl LowerCtx<'_> {
     /// Extracts signed packed AOFFI texel offsets:
     /// - `stride = 4, bits = 4` for `TEX`/`TLD`/`TLDS`/`TXD` (4-bit signed at `[3:0],[7:4],[11:8]`)
     /// - `stride = 8, bits = 6` for `TLD4`/`TLD4S` (6-bit signed at `[5:0],[13:8],[21:16]`)
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unpacks AOFFI texel offsets under active predicate guard across TEX/TLD/TLDS/TXD/TLD4"
+    )]
     fn extract_aoffi(
         &mut self,
         packed_val: ValueId,
@@ -282,6 +286,7 @@ impl LowerCtx<'_> {
         base_bit: u32,
         stride: u32,
         bits: u32,
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<[Option<ValueId>; 3], ShaderError> {
         if matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube) {
@@ -290,6 +295,7 @@ impl LowerCtx<'_> {
                 detail: "AOFFI offset is illegal on Cube/CubeArray texture",
             });
         }
+        let packed_val = self.resolve_u32_under_guard(packed_val, guard);
         let dims = usize::from(target.spatial_dims());
         let mut out = [None; 3];
         let cnt = self.const_u32(bits);
@@ -517,6 +523,7 @@ impl LowerCtx<'_> {
         encoding: u64,
         src_a: u8,
         src_b: u8,
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<
         (
@@ -565,7 +572,7 @@ impl LowerCtx<'_> {
                     4 => {
                         let packed = self.read_u32(src_b);
                         let off =
-                            self.extract_aoffi(packed, TexTarget::Color2D, 0, 4, 4, offset)?;
+                            self.extract_aoffi(packed, TexTarget::Color2D, 0, 4, 4, guard, offset)?;
                         (TexTarget::Color2D, zero_u, None, off)
                     }
                     5 => (TexTarget::Color2D, self.read_u32(src_b), None, [None; 3]),
@@ -579,7 +586,7 @@ impl LowerCtx<'_> {
                         check_align2(src_b, offset, "unaligned TLDS src_reg_b")?;
                         let packed = self.read_u32(src_b.saturating_add(1));
                         let off =
-                            self.extract_aoffi(packed, TexTarget::Color2D, 0, 4, 4, offset)?;
+                            self.extract_aoffi(packed, TexTarget::Color2D, 0, 4, 4, guard, offset)?;
                         (TexTarget::Color2D, self.read_u32(src_b), None, off)
                     }
                 };
@@ -682,7 +689,7 @@ impl LowerCtx<'_> {
         }
 
         let (target, coords, lod, sample_index, tex_offset) =
-            self.lower_tlds_extended_args(encoding, src_a, src_b, offset)?;
+            self.lower_tlds_extended_args(encoding, src_a, src_b, guard, offset)?;
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::FetchTex {
@@ -821,7 +828,7 @@ impl LowerCtx<'_> {
         let tex_offset = if aoffi {
             // Vibeden texture_gradient.cpp:45-51: without lc, 4-bit signed offsets start at bit 16.
             let packed = self.read_u32(last_reg);
-            self.extract_aoffi(packed, target, 16, 4, 4, offset)?
+            self.extract_aoffi(packed, target, 16, 4, 4, guard, offset)?
         } else {
             [None; 3]
         };
@@ -985,7 +992,7 @@ impl LowerCtx<'_> {
         let tex_offset = if aoffi {
             let packed = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            self.extract_aoffi(packed, target, 0, 4, 4, offset)?
+            self.extract_aoffi(packed, target, 0, 4, 4, guard, offset)?
         } else {
             [None; 3]
         };
@@ -1099,7 +1106,7 @@ impl LowerCtx<'_> {
         let tex_offset = if aoffi {
             let packed = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            self.extract_aoffi(packed, target, 0, 4, 4, offset)?
+            self.extract_aoffi(packed, target, 0, 4, 4, guard, offset)?
         } else {
             [None; 3]
         };
@@ -1173,7 +1180,7 @@ impl LowerCtx<'_> {
         let tex_offset = if offset_type == 1 {
             let packed = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            self.extract_aoffi(packed, target, 0, 8, 6, offset)?
+            self.extract_aoffi(packed, target, 0, 8, 6, guard, offset)?
         } else {
             [None; 3]
         };
@@ -1221,7 +1228,7 @@ impl LowerCtx<'_> {
         let (coords, tex_offset, dref) = if aoffi {
             check_align2(src_a, offset, "unaligned TLD4S src_reg_a")?;
             let packed = self.read_u32(src_b);
-            let off = self.extract_aoffi(packed, TexTarget::Color2D, 0, 8, 6, offset)?;
+            let off = self.extract_aoffi(packed, TexTarget::Color2D, 0, 8, 6, guard, offset)?;
             let dref = if dc {
                 check_align2(src_b, offset, "unaligned TLD4S src_reg_b")?;
                 Some(self.read_f32(src_b.saturating_add(1)))

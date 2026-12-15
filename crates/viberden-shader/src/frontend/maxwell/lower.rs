@@ -67,6 +67,44 @@ struct PendingJoin {
     saved_cc_carry: Option<ValueId>,
 }
 
+/// Maximum unwrapping depth when resolving predicate equivalence or guarded constants.
+const GUARD_RESOLVE_MAX_DEPTH: u8 = 16;
+
+/// Returns `true` when two boolean SSA values are provably identical (`a == b`,
+/// matching `LogicalNot` chains, or equal `ConstBool` literals).
+pub(super) fn preds_provably_equal(program: &IrProgram, mut a: ValueId, mut b: ValueId) -> bool {
+    for _ in 0..GUARD_RESOLVE_MAX_DEPTH {
+        if a == b {
+            return true;
+        }
+        match (
+            program.get_inst(a).map(|n| &n.inst),
+            program.get_inst(b).map(|n| &n.inst),
+        ) {
+            (Some(Inst::LogicalNot(x)), Some(Inst::LogicalNot(y))) => {
+                a = *x;
+                b = *y;
+            }
+            (Some(Inst::ConstBool(x)), Some(Inst::ConstBool(y))) => return x == y,
+            _ => return false,
+        }
+    }
+    a == b
+}
+
+/// Returns `true` when two boolean SSA values are provably logical negations of each other.
+pub(super) fn preds_provably_opposite(program: &IrProgram, a: ValueId, b: ValueId) -> bool {
+    match (
+        program.get_inst(a).map(|n| &n.inst),
+        program.get_inst(b).map(|n| &n.inst),
+    ) {
+        (Some(Inst::LogicalNot(x)), _) if preds_provably_equal(program, *x, b) => true,
+        (_, Some(Inst::LogicalNot(y))) if preds_provably_equal(program, a, *y) => true,
+        (Some(Inst::ConstBool(x)), Some(Inst::ConstBool(y))) => x != y,
+        _ => false,
+    }
+}
+
 pub(super) struct LowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
     pub(super) device_caps: DeviceCaps,
@@ -153,6 +191,52 @@ impl<'a> LowerCtx<'a> {
             bindless_budget: IrPassBudget::new(ir_visit_budget),
             bindless_memo: MemoCache::default(),
         }
+    }
+
+    /// Unwraps redundant float/u32 bitcast pairs and predicated `Select` nodes whose condition
+    /// is provably equal or opposite to the active instruction `guard`.
+    pub(super) fn resolve_u32_under_guard(
+        &self,
+        mut val: ValueId,
+        guard: Option<ValueId>,
+    ) -> ValueId {
+        for _ in 0..GUARD_RESOLVE_MAX_DEPTH {
+            let next = match self.program.get_inst(val).map(|n| &n.inst) {
+                Some(Inst::BitcastF32ToU32(inner)) => {
+                    match self.program.get_inst(*inner).map(|n| &n.inst) {
+                        Some(Inst::BitcastU32ToF32(orig)) => Some(*orig),
+                        _ => None,
+                    }
+                }
+                Some(Inst::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                    ..
+                }) => {
+                    if if_true == if_false {
+                        Some(*if_true)
+                    } else if let Some(g) = guard {
+                        if preds_provably_equal(&self.program, *cond, g) {
+                            Some(*if_true)
+                        } else if preds_provably_opposite(&self.program, *cond, g) {
+                            Some(*if_false)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(n) = next {
+                val = n;
+            } else {
+                break;
+            }
+        }
+        val
     }
 
     pub(super) fn resolve_bindless_cbuf(
@@ -2308,5 +2392,248 @@ mod tests {
             ]);
             assert!(has_imm_u(&im) && !has_cbuf(&im), "imm 0x{imm_op:04x}");
         }
+    }
+
+    #[test]
+    fn w22c_aoffi_pred_equivalence_and_resolve_u32_under_guard() {
+        use super::{LowerCtx, preds_provably_equal, preds_provably_opposite};
+        use crate::ir::{CmpOp, IrType};
+
+        let hdr_bytes = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let hdr = MaxwellHeader::parse(&hdr_bytes).unwrap();
+        let mut ctx = LowerCtx::new(&hdr, 4096, DeviceCaps::default());
+        let u0 = ctx.const_u32(0);
+        let u1 = ctx.const_u32(1);
+        let u2 = ctx.const_u32(2);
+        let p_dyn = ctx.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                lhs: u1,
+                rhs: u0,
+                signed: false,
+            },
+        );
+        let p_other = ctx.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                lhs: u1,
+                rhs: u2,
+                signed: false,
+            },
+        );
+        let not_p1 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(p_dyn));
+        let not_p2 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(p_dyn));
+        let not_not_p1 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(not_p1));
+        let not_not_p2 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(not_p2));
+        let ct1 = ctx.emit(Some(IrType::U1), Inst::ConstBool(true));
+        let ct2 = ctx.emit(Some(IrType::U1), Inst::ConstBool(true));
+        let cf1 = ctx.emit(Some(IrType::U1), Inst::ConstBool(false));
+
+        assert!(preds_provably_equal(&ctx.program, p_dyn, p_dyn));
+        assert!(preds_provably_equal(&ctx.program, not_p1, not_p2));
+        assert!(preds_provably_equal(&ctx.program, not_not_p1, not_not_p2));
+        assert!(preds_provably_equal(&ctx.program, ct1, ct2));
+        assert!(!preds_provably_equal(&ctx.program, ct1, cf1));
+        assert!(!preds_provably_equal(&ctx.program, p_dyn, p_other));
+
+        assert!(preds_provably_opposite(&ctx.program, not_p1, p_dyn));
+        assert!(preds_provably_opposite(&ctx.program, p_dyn, not_p2));
+        assert!(preds_provably_opposite(&ctx.program, not_not_p1, not_p2));
+        assert!(preds_provably_opposite(&ctx.program, ct1, cf1));
+        assert!(!preds_provably_opposite(&ctx.program, ct1, ct2));
+        assert!(!preds_provably_opposite(&ctx.program, not_p1, not_p2));
+        assert!(!preds_provably_opposite(&ctx.program, p_dyn, p_other));
+
+        // Depth cap: 16 nested LogicalNot pairs resolve equal; 17 exceed cap -> false.
+        let (mut left_n, mut right_n) = (p_dyn, p_dyn);
+        for _ in 0..16 {
+            left_n = ctx.emit(Some(IrType::U1), Inst::LogicalNot(left_n));
+            right_n = ctx.emit(Some(IrType::U1), Inst::LogicalNot(right_n));
+        }
+        assert!(preds_provably_equal(&ctx.program, left_n, right_n));
+        let left_17 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(left_n));
+        let right_17 = ctx.emit(Some(IrType::U1), Inst::LogicalNot(right_n));
+        assert!(!preds_provably_equal(&ctx.program, left_17, right_17));
+
+        // resolve_u32_under_guard: bitcast round-trip, matching/opposite/identical Select, unrelated.
+        let c1 = ctx.const_u32(0x0FF1);
+        let c2 = ctx.const_u32(0x0012);
+        let f_bc = ctx.emit(Some(IrType::F32), Inst::BitcastU32ToF32(c1));
+        let u_bc = ctx.emit(Some(IrType::U32), Inst::BitcastF32ToU32(f_bc));
+        assert_eq!(ctx.resolve_u32_under_guard(u_bc, None), c1);
+
+        let sel_not = ctx.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: not_p1,
+                if_true: u_bc,
+                if_false: c2,
+            },
+        );
+        assert_eq!(ctx.resolve_u32_under_guard(sel_not, Some(not_p2)), c1);
+        assert_eq!(ctx.resolve_u32_under_guard(sel_not, Some(p_dyn)), c2);
+        assert_eq!(ctx.resolve_u32_under_guard(sel_not, Some(p_other)), sel_not);
+        assert_eq!(ctx.resolve_u32_under_guard(sel_not, None), sel_not);
+
+        let sel_same = ctx.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: p_other,
+                if_true: c1,
+                if_false: c1,
+            },
+        );
+        assert_eq!(ctx.resolve_u32_under_guard(sel_same, None), c1);
+    }
+
+    #[test]
+    fn w22c_predicated_aoffi_all_six_tex_ops_and_dynamic_fail_closed() {
+        use crate::{TranslateConfig, translate_maxwell_to_spirv};
+
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let pack = |insts: &[u64]| -> Vec<u8> {
+            let mut out = hdr.to_vec();
+            for chunk in insts.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for &w in chunk {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+        let cfg = TranslateConfig::default();
+        let pred_p0 = 0u64 << 16; // @P0
+        let pred_not_p0 = 8u64 << 16; // @!P0
+        // Set P0 dynamically via ISETP.NE.AND P0, PT, R10, RZ, PT (R10 loaded from c[0][0]).
+        let ldc_r10 = (0xEF90u64 << 48) | (4u64 << 48) | PT | (255u64 << 8) | 0x0A;
+        let isetp_p0 =
+            (0x5B60u64 << 48) | (5u64 << 49) | (7u64 << 39) | (255u64 << 20) | PT | (10u64 << 8);
+        let mov_r5_not_p0 = (mov32i(5, 0x0000_0FF1) & !(0xFu64 << 16)) | pred_not_p0;
+        let mov_r5_base = mov32i(5, 0x0000_0012);
+
+        // 1. @!P0 MOV32I R5, 0x0FF1 + @!P0 TEX.2D.AOFFI (exact amberlith lod pattern)
+        let tex_not_p0 = (0xC000u64 << 48)
+            | (1u64 << 54) // aoffi
+            | (7u64 << 51) // sparse_pred = PT
+            | (0xFu64 << 31)
+            | (2u64 << 28) // 2D
+            | (5u64 << 20) // meta = R5
+            | pred_not_p0
+            | (4u64 << 8);
+        let s_tex = pack(&[ldc_r10, isetp_p0, mov_r5_not_p0, tex_not_p0, exit_pt()]);
+        translate_maxwell_to_spirv(&s_tex, &cfg).unwrap();
+
+        // 2. Opposite polarity @P0 TEX.2D.AOFFI resolves if_false (0x0012).
+        let tex_p0 = (tex_not_p0 & !(0xFu64 << 16)) | pred_p0;
+        let s_opp = pack(&[
+            ldc_r10,
+            isetp_p0,
+            mov_r5_base,
+            mov_r5_not_p0,
+            tex_p0,
+            exit_pt(),
+        ]);
+        translate_maxwell_to_spirv(&s_opp, &cfg).unwrap();
+
+        // 3. Remaining 5 callers: TLDS enc 4 & 12, TXD (R6 = base_reg R4 + 2), TLD, TLD4, TLD4S under @!P0.
+        // Use offset 0x0000_0201 (within [-8, 7]) under default caps (supports_image_gather_extended = false)
+        // so TLD4/TLD4S prove ConstOffset emission rather than falling back to dynamic Offset.
+        let mov_r5_small_not_p0 = (mov32i(5, 0x0000_0201) & !(0xFu64 << 16)) | pred_not_p0;
+        let mov_r6_not_p0 = (mov32i(6, 0x0012_0000) & !(0xFu64 << 16)) | pred_not_p0;
+        for insn in [
+            (0xD200u64 << 48)
+                | (1u64 << 59)
+                | (4u64 << 53)
+                | (4u64 << 50)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+            (0xD200u64 << 48)
+                | (1u64 << 59)
+                | (12u64 << 53)
+                | (4u64 << 50)
+                | (2u64 << 28)
+                | (4u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+            (0xDE00u64 << 48)
+                | (7u64 << 51)
+                | (1u64 << 35)
+                | (0xFu64 << 31)
+                | (2u64 << 28)
+                | (6u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+            (0xDC00u64 << 48)
+                | (7u64 << 51)
+                | (1u64 << 35)
+                | (0xFu64 << 31)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+            (0xC800u64 << 48)
+                | (1u64 << 54)
+                | (7u64 << 51)
+                | (0xFu64 << 31)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+            (0xDF00u64 << 48)
+                | (1u64 << 51)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | pred_not_p0
+                | (4u64 << 8),
+        ] {
+            let st = pack(&[
+                ldc_r10,
+                isetp_p0,
+                mov_r5_small_not_p0,
+                mov_r6_not_p0,
+                insn,
+                exit_pt(),
+            ]);
+            translate_maxwell_to_spirv(&st, &cfg).unwrap();
+        }
+
+        // 4. Negative: truly dynamic AOFFI (from cbuf) must still fail closed.
+        let ldc_r5 = (0xEF90u64 << 48) | (4u64 << 48) | PT | (255u64 << 8) | 5;
+        let tex_unpred = (tex_not_p0 & !(0xFu64 << 16)) | PT;
+        let s_dyn = pack(&[ldc_r5, tex_unpred, exit_pt()]);
+        let err = translate_maxwell_to_spirv(&s_dyn, &cfg).unwrap_err();
+        assert!(matches!(
+            err,
+            ShaderError::UnsupportedFeature {
+                detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
+                ..
+            }
+        ));
+
+        // 5. Negative [D1]: redefining P0 between @!P0 MOV32I R5 and @!P0 TEX.AOFFI must fail closed.
+        let isetp_p0_redef =
+            (0x5B60u64 << 48) | (2u64 << 49) | (7u64 << 39) | (255u64 << 20) | PT | (10u64 << 8);
+        let s_redef = pack(&[
+            ldc_r10,
+            isetp_p0,
+            mov_r5_not_p0,
+            isetp_p0_redef,
+            tex_not_p0,
+            exit_pt(),
+        ]);
+        let err_redef = translate_maxwell_to_spirv(&s_redef, &cfg).unwrap_err();
+        assert!(matches!(
+            err_redef,
+            ShaderError::UnsupportedFeature {
+                detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
+                ..
+            }
+        ));
     }
 }

@@ -533,19 +533,34 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
     Ok(res_id)
 }
 
+const CONST_I32_MAX_DEPTH: u8 = 16;
+
 fn try_eval_const_i32(program: &IrProgram, id: ValueId) -> Option<i32> {
+    try_eval_const_i32_depth(program, id, CONST_I32_MAX_DEPTH)
+}
+
+fn try_eval_const_i32_depth(program: &IrProgram, id: ValueId, depth: u8) -> Option<i32> {
+    let next_depth = depth.checked_sub(1)?;
     match program.get_inst(id).map(|n| &n.inst)? {
         Inst::ConstU32(v) => Some(v.cast_signed()),
+        Inst::BitcastF32ToU32(v) => match program.get_inst(*v).map(|n| &n.inst)? {
+            Inst::ConstF32(bits) => Some(bits.cast_signed()),
+            _ => None,
+        },
+        Inst::Select {
+            if_true, if_false, ..
+        } => {
+            let t = try_eval_const_i32_depth(program, *if_true, next_depth)?;
+            let f = try_eval_const_i32_depth(program, *if_false, next_depth)?;
+            (t == f).then_some(t)
+        }
         Inst::BitFieldExtract {
             base,
             offset,
             count,
             signed,
         } => {
-            let b = match program.get_inst(*base).map(|n| &n.inst)? {
-                Inst::ConstU32(v) => *v,
-                _ => return None,
-            };
+            let b = try_eval_const_i32_depth(program, *base, next_depth)?.cast_unsigned();
             let off = match program.get_inst(*offset).map(|n| &n.inst)? {
                 Inst::ConstU32(v) => *v,
                 _ => return None,
@@ -1625,6 +1640,68 @@ mod tests {
         assert_eq!(try_eval_const_i32(&prog, bfe_w32), Some(0x3F05));
         assert_eq!(try_eval_const_i32(&prog, bfe_w32_off8), Some(0x3F));
         assert_eq!(try_eval_const_i32(&prog, bfe_w33), None);
+    }
+
+    #[test]
+    fn try_eval_const_i32_bitcast_select_and_depth_cap() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        // BitcastF32ToU32(ConstF32), Select with matching/differing const arms, and depth cap.
+        let cf = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        let bc_f = prog.emit(blk, Some(IrType::U32), Inst::BitcastF32ToU32(cf));
+        assert_eq!(try_eval_const_i32(&prog, bc_f), Some(0x3F80_0000));
+        let dyn_f = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
+        let bc_dyn = prog.emit(blk, Some(IrType::U32), Inst::BitcastF32ToU32(dyn_f));
+        assert_eq!(try_eval_const_i32(&prog, bc_dyn), None);
+
+        let cond = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(true));
+        let c7_a = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(7));
+        let c7_b = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(7));
+        let c8 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(8));
+        let sel_eq = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond,
+                if_true: c7_a,
+                if_false: c7_b,
+            },
+        );
+        let sel_ne = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond,
+                if_true: c7_a,
+                if_false: c8,
+            },
+        );
+        assert_eq!(try_eval_const_i32(&prog, sel_eq), Some(7));
+        assert_eq!(try_eval_const_i32(&prog, sel_ne), None);
+        // 16-deep Select chain exhausts depth cap -> None.
+        let mut chain = c7_a;
+        for _ in 0..16 {
+            chain = prog.emit(
+                blk,
+                Some(IrType::U32),
+                Inst::Select {
+                    ty: IrType::U32,
+                    cond,
+                    if_true: chain,
+                    if_false: chain,
+                },
+            );
+        }
+        assert_eq!(try_eval_const_i32(&prog, chain), None);
     }
 
     #[test]

@@ -20,11 +20,11 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
 use viberden_policy::PolicySet;
-use viberden_shader::ir::{StorageImageBinding, StorageImageDim};
+use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageFormat};
 use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
-    MaxwellSphType, ShaderStage, TRANSLATOR_REVISION, TexTarget, Texture2dBinding, TranslateConfig,
-    cbuf_descriptor_binding, hash_spirv_words, translate_maxwell_parts,
+    MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget, Texture2dBinding,
+    TranslateConfig, cbuf_descriptor_binding, hash_spirv_words, translate_maxwell_parts,
 };
 use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 
@@ -33,12 +33,12 @@ use crate::cmd_ops::wait_timeline_semaphore_raw;
 use crate::context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 use crate::maxwell_3d::Maxwell3dDeviceLimits;
 use crate::maxwell_3d_sink::{
-    SsboWritebackEntry, StageSsboAcc, build_sampler_from_tsc, check_surface_limit,
-    fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span, gpu_ranges_alias,
+    SsboWritebackEntry, StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
+    fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span,
     read_tic_texture_data, record_ssbo_alias_reject, reject_overlapping_writable_ssbos,
     span_to_gpu_range,
 };
-use crate::maxwell_3d_state::Maxwell3dSamplerConfig;
+use crate::maxwell_3d_state::{Maxwell3dAddressMode, Maxwell3dSamplerConfig};
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
 
@@ -97,6 +97,7 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) work_group_size: [u32; 3],
     pub(crate) work_group_invocations: u32,
     pub(crate) shared_memory_size: u32,
+    pub(crate) sampler_mirror_clamp_to_edge: bool,
 }
 
 impl Default for ComputeDeviceLimits {
@@ -107,17 +108,22 @@ impl Default for ComputeDeviceLimits {
             work_group_size: [128, 128, 64],
             work_group_invocations: 128,
             shared_memory_size: 16_384,
+            sampler_mirror_clamp_to_edge: false,
         }
     }
 }
 
 impl ComputeDeviceLimits {
-    fn from_vk_limits(limits: &vk::PhysicalDeviceLimits) -> Self {
+    fn from_vk_limits(
+        limits: &vk::PhysicalDeviceLimits,
+        sampler_mirror_clamp_to_edge: bool,
+    ) -> Self {
         Self {
             work_group_count: limits.max_compute_work_group_count,
             work_group_size: limits.max_compute_work_group_size,
             work_group_invocations: limits.max_compute_work_group_invocations,
             shared_memory_size: limits.max_compute_shared_memory_size,
+            sampler_mirror_clamp_to_edge,
         }
     }
 }
@@ -195,6 +201,9 @@ pub(crate) fn synthesize_compute_header(qmd: &QmdDescriptor) -> MaxwellHeader {
         ps_omap_target: 0,
         ps_omap_sample_mask: false,
         ps_omap_depth: false,
+        gs_output_topology_raw: 0,
+        gs_max_output_vertices: 0,
+        gs_threads_per_input_primitive: 0,
         raw,
     }
 }
@@ -236,20 +245,99 @@ pub(crate) fn patch_spirv_compute_local_size(
     ))
 }
 
-fn check_storage_image_vk_format(vk_format: vk::Format) -> Result<u32, GpuExecError> {
-    match vk_format {
-        vk::Format::R8_UINT | vk::Format::R8_SINT => Ok(1),
-        vk::Format::R16_UINT | vk::Format::R16_SINT => Ok(2),
-        vk::Format::R8G8B8A8_UNORM
-        | vk::Format::R32_UINT
-        | vk::Format::R32_SINT
-        | vk::Format::R32_SFLOAT => Ok(4),
-        vk::Format::R32G32_UINT | vk::Format::R16G16B16A16_SFLOAT => Ok(8),
-        vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SFLOAT => Ok(16),
+pub(crate) fn validate_compute_shader_resources(
+    resources: &ResourceInfo,
+    caps: &ShaderDeviceCaps,
+    limits: &ComputeDeviceLimits,
+) -> Result<(), GpuExecError> {
+    if !resources.ssbos.is_empty() && !caps.supports_robust_buffer_access2 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_ssbo_requires_robust_buffer_access2",
+        });
+    }
+    let shader_shared_bytes = u64::from(resources.shared_mem_words).saturating_mul(4);
+    if shader_shared_bytes > u64::from(limits.shared_memory_size) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_shared_mem_exceeds_device_limit",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_compute_tic_view(
+    tic: &TicDescriptor,
+    decoded: &TicDecodedData,
+) -> Result<(), GpuExecError> {
+    if decoded.target != TexTarget::Color2D
+        || decoded.aspect != vk::ImageAspectFlags::COLOR
+        || decoded.mip_levels != 1
+        || tic.res_min_mip_level != 0
+        || tic.base_layer != 0
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_unsupported_tic_view",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_storage_image_format_compat(
+    shader_fmt: StorageImageFormat,
+    vk_format: vk::Format,
+) -> Result<u32, GpuExecError> {
+    if shader_fmt.needs_extended_formats() {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "kepler_compute_storage_image_extended_format",
+        });
+    }
+    match (shader_fmt, vk_format) {
+        (StorageImageFormat::Unknown, vk::Format::R8G8B8A8_UNORM | vk::Format::R32_SFLOAT)
+        | (StorageImageFormat::Rgba8, vk::Format::R8G8B8A8_UNORM)
+        | (StorageImageFormat::R32f, vk::Format::R32_SFLOAT)
+        | (StorageImageFormat::R32ui, vk::Format::R32_UINT)
+        | (StorageImageFormat::R32i, vk::Format::R32_SINT) => Ok(4),
+        (
+            StorageImageFormat::Unknown | StorageImageFormat::Rgba16f,
+            vk::Format::R16G16B16A16_SFLOAT,
+        ) => Ok(8),
+        (
+            StorageImageFormat::Unknown | StorageImageFormat::Rgba32f,
+            vk::Format::R32G32B32A32_SFLOAT,
+        )
+        | (StorageImageFormat::Rgba32ui, vk::Format::R32G32B32A32_UINT) => Ok(16),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "kepler_compute_storage_image_format",
         }),
     }
+}
+
+pub(crate) fn compute_tic_guest_footprint(
+    tic: &TicDescriptor,
+    row_bytes: u32,
+    height: u32,
+) -> Result<u64, GpuExecError> {
+    if tic.header_version == TicHeaderVersion::Pitch {
+        if tic.pitch_bytes < row_bytes {
+            return Err(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_pitch",
+            ));
+        }
+        u64::from(tic.pitch_bytes)
+            .checked_mul(u64::from(height))
+            .ok_or(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_overflow",
+            ))
+    } else {
+        block_linear_footprint_bytes(row_bytes, height, 1, tic.block_size_log2[1], 0)
+            .map(ByteLen::get)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_swizzle"))
+    }
+}
+
+fn sampler_uses_mirror_clamp(sampler: &Maxwell3dSamplerConfig) -> bool {
+    sampler.address_u == Maxwell3dAddressMode::MirrorClampToEdge
+        || sampler.address_v == Maxwell3dAddressMode::MirrorClampToEdge
+        || sampler.address_w == Maxwell3dAddressMode::MirrorClampToEdge
 }
 
 fn collect_required_compute_cbuf_slots(
@@ -422,12 +510,18 @@ struct ComputeSampledTextureReq {
     sampler: Maxwell3dSamplerConfig,
 }
 
+type ComputeStorageImageFetchResult = (
+    Vec<ComputeStorageImageReq>,
+    Vec<StorageImageWriteback>,
+    Vec<(GpuVAddrRange, bool)>,
+);
+
 fn fetch_compute_storage_images(
     bindings: &[StorageImageBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<(Vec<ComputeStorageImageReq>, Vec<StorageImageWriteback>), GpuExecError> {
+) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
     let mut ranges: Vec<(GpuVAddrRange, bool)> = Vec::with_capacity(bindings.len());
@@ -450,32 +544,20 @@ fn fetch_compute_storage_images(
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
         let decoded = read_tic_texture_data(&tic, bus)?;
-        if decoded.target != TexTarget::Color2D {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_format",
-            });
-        }
-        let bpp = check_storage_image_vk_format(decoded.vk_format)?;
-        let byte_size = usize::try_from(decoded.width)
-            .ok()
-            .and_then(|w| w.checked_mul(usize::try_from(decoded.height).ok()?))
-            .and_then(|px| px.checked_mul(usize::try_from(bpp).ok()?))
+        validate_compute_tic_view(&tic, &decoded)?;
+        let bpp = validate_storage_image_format_compat(img.format, decoded.vk_format)?;
+        let row_bytes = decoded
+            .width
+            .checked_mul(bpp)
             .ok_or(GpuExecError::InvalidSurface(
                 "kepler_compute_storage_image_overflow",
             ))?;
-        check_surface_limit(byte_size)?;
-        let range = GpuVAddrRange::new(
-            tic.address,
-            ByteLen::new(u64::try_from(byte_size).unwrap_or(u64::MAX)),
-        )
-        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
-        for &(prev_range, prev_writable) in &ranges {
-            if (img.writable || prev_writable) && gpu_ranges_alias(range, prev_range, bus)? {
-                return Err(GpuExecError::UnsupportedOp {
-                    op: "kepler_compute_storage_image_overlapping_writable_alias",
-                });
-            }
-        }
+        let footprint = compute_tic_guest_footprint(&tic, row_bytes, decoded.height)?;
+        let footprint_usize = usize::try_from(footprint)
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        check_surface_limit(footprint_usize)?;
+        let range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
         ranges.push((range, img.writable));
         if img.writable {
             writebacks.push(StorageImageWriteback {
@@ -495,16 +577,20 @@ fn fetch_compute_storage_images(
             pixels: decoded.pixels,
         });
     }
-    Ok((reqs, writebacks))
+    Ok((reqs, writebacks, ranges))
 }
+
+type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(GpuVAddrRange, bool)>);
 
 fn fetch_compute_textures_2d(
     bindings: &[Texture2dBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
+    limits: &ComputeDeviceLimits,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<Vec<ComputeSampledTextureReq>, GpuExecError> {
+) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
+    let mut ranges = Vec::with_capacity(bindings.len());
     let via_header = snapshot.qmd.sampler_index == QmdSamplerIndex::ViaHeaderIndex;
     for tex in bindings {
         let cb_slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
@@ -529,15 +615,38 @@ fn fetch_compute_textures_2d(
         )?;
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        if !tic.normalized_coords {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unnormalized_texture_coords",
+            });
+        }
         let tsc = TscDescriptor::decode(sampler_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor"))?;
         let decoded = read_tic_texture_data(&tic, bus)?;
-        if decoded.is_bc || decoded.target != TexTarget::Color2D {
+        if decoded.is_bc {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampled_texture_target",
             });
         }
+        validate_compute_tic_view(&tic, &decoded)?;
         let sampler = build_sampler_from_tsc(&tsc)?;
+        if sampler_uses_mirror_clamp(&sampler) && !limits.sampler_mirror_clamp_to_edge {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_sampler_mirror_clamp_unsupported",
+            });
+        }
+        let row_bytes = u32::try_from(
+            decoded
+                .pixels
+                .len()
+                .checked_div(usize::try_from(decoded.height).unwrap_or(0))
+                .unwrap_or(0),
+        )
+        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        let footprint = compute_tic_guest_footprint(&tic, row_bytes, decoded.height)?;
+        let range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        ranges.push((range, false));
         reqs.push(ComputeSampledTextureReq {
             binding: tex.binding,
             vk_format: decoded.vk_format,
@@ -548,7 +657,7 @@ fn fetch_compute_textures_2d(
             sampler,
         });
     }
-    Ok(reqs)
+    Ok((reqs, ranges))
 }
 
 fn write_storage_image_readback_to_bus(
@@ -604,6 +713,7 @@ fn write_storage_image_readback_to_bus(
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
         check_surface_limit(foot)?;
         let mut swizzled = vec![0u8; foot];
+        bus.read_gpu(wb.tic.address, &mut swizzled)?;
         let rect = BlockLinearSubrect {
             surface,
             origin_x_bytes: 0,
@@ -768,12 +878,16 @@ fn create_compute_pipeline(
     unsafe { dev.destroy_shader_module(module, None) };
     match create_res {
         Ok(list) => {
-            let pipeline = list.into_iter().next().ok_or_else(|| {
-                vk_err(
+            let Some(pipeline) = list.into_iter().next() else {
+                // SAFETY: Roll back `pipeline_layout` and `set_layout` on empty pipeline list.
+                unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
+                // SAFETY: `pipeline_layout` was just destroyed.
+                unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(vk_err(
                     "vkCreateComputePipelines",
                     vk::Result::ERROR_INITIALIZATION_FAILED,
-                )
-            })?;
+                ));
+            };
             Ok(CachedComputePipeline {
                 set_layout,
                 pipeline_layout,
@@ -1326,8 +1440,11 @@ impl ComputeWorker {
                 HOST_VISIBLE_COHERENT,
                 true,
             )?;
-            buf.write_host(&self.ctx, data)?;
+            let idx = state.ubo_bufs.len();
             state.ubo_bufs.push((*binding, buf));
+            if let Some((_, entry)) = state.ubo_bufs.get(idx) {
+                entry.write_host(&self.ctx, data)?;
+            }
         }
         for (binding, data, writable) in &req.ssbos {
             let size = u64::try_from(data.len().max(4)).unwrap_or(4);
@@ -1338,8 +1455,11 @@ impl ComputeWorker {
                 HOST_VISIBLE_COHERENT,
                 true,
             )?;
-            buf.write_host(&self.ctx, data)?;
+            let idx = state.ssbo_bufs.len();
             state.ssbo_bufs.push((*binding, buf, data.len(), *writable));
+            if let Some((_, entry, _, _)) = state.ssbo_bufs.get(idx) {
+                entry.write_host(&self.ctx, data)?;
+            }
         }
         let id_swiz = [
             vk::ComponentSwizzle::IDENTITY,
@@ -1673,7 +1793,10 @@ impl VkKeplerComputeSink {
                             };
                             Ok((
                                 lim.to_shader_device_caps(),
-                                ComputeDeviceLimits::from_vk_limits(&props.limits),
+                                ComputeDeviceLimits::from_vk_limits(
+                                    &props.limits,
+                                    lim.sampler_mirror_clamp_to_edge,
+                                ),
                             ))
                         });
                     match caps_and_limits {
@@ -1792,6 +1915,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             }
         };
         patch_spirv_compute_local_size(&mut tr.spirv, snapshot.qmd.cta_thread_dim)?;
+        validate_compute_shader_resources(
+            &tr.resources,
+            &self.translate_config.device_caps,
+            &self.compute_limits,
+        )?;
 
         let cbufs = fetch_compute_cbufs(
             &tr.resources,
@@ -1815,15 +1943,30 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         );
         self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_acc.probed_bytes);
         ssbo_fetch_res?;
+
+        let (storage_images, image_writebacks, storage_img_ranges) =
+            fetch_compute_storage_images(&tr.resources.storage_images, &cbufs, snapshot, bus)?;
+        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d(
+            &tr.resources.textures_2d,
+            &cbufs,
+            snapshot,
+            &self.compute_limits,
+            bus,
+        )?;
+        let mut all_ranges = Vec::with_capacity(
+            ssbo_acc
+                .ranges
+                .len()
+                .saturating_add(storage_img_ranges.len())
+                .saturating_add(sampled_tex_ranges.len()),
+        );
+        all_ranges.extend_from_slice(&ssbo_acc.ranges);
+        all_ranges.extend_from_slice(&storage_img_ranges);
+        all_ranges.extend_from_slice(&sampled_tex_ranges);
         record_ssbo_alias_reject(
-            reject_overlapping_writable_ssbos(&ssbo_acc.ranges, bus),
+            reject_overlapping_writable_ssbos(&all_ranges, bus),
             &mut self.ssbo_alias_rejects,
         )?;
-
-        let (storage_images, image_writebacks) =
-            fetch_compute_storage_images(&tr.resources.storage_images, &cbufs, snapshot, bus)?;
-        let sampled_textures =
-            fetch_compute_textures_2d(&tr.resources.textures_2d, &cbufs, snapshot, bus)?;
 
         let ubos: Vec<(u32, Vec<u8>)> = tr
             .resources
@@ -2069,7 +2212,7 @@ mod tests {
         let w2 = addr_hi | (2 << 21); // header_version = 2 (Pitch)
         let w3 = (pitch >> 5) & 0xFFFF; // pitch in 32-byte units
         let w4 = (width.saturating_sub(1) & 0xFFFF) | (1 << 23); // texture_type = Texture2D (1)
-        let w5 = height.saturating_sub(1) & 0xFFFF;
+        let w5 = (height.saturating_sub(1) & 0xFFFF) | (1 << 31); // normalized_coords = true
         [fmt_word, addr_lo, w2, w3, w4, w5, 0, 0]
     }
 
@@ -2145,15 +2288,24 @@ mod tests {
 
         // Storage image format checks.
         assert_eq!(
-            check_storage_image_vk_format(vk::Format::R8G8B8A8_UNORM),
+            validate_storage_image_format_compat(
+                StorageImageFormat::Rgba8,
+                vk::Format::R8G8B8A8_UNORM
+            ),
             Ok(4)
         );
         assert_eq!(
-            check_storage_image_vk_format(vk::Format::R32G32B32A32_SFLOAT),
+            validate_storage_image_format_compat(
+                StorageImageFormat::Rgba32f,
+                vk::Format::R32G32B32A32_SFLOAT
+            ),
             Ok(16)
         );
         assert_eq!(
-            check_storage_image_vk_format(vk::Format::BC1_RGBA_UNORM_BLOCK),
+            validate_storage_image_format_compat(
+                StorageImageFormat::Rgba8,
+                vk::Format::BC1_RGBA_UNORM_BLOCK
+            ),
             Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_storage_image_format"
             })
@@ -2361,22 +2513,48 @@ mod tests {
 
     #[test]
     fn w24a_compute_format_header_and_cbuf_helpers() {
-        // 1) All check_storage_image_vk_format arms.
-        for (fmt, expected) in [
-            (vk::Format::R8_UINT, 1u32),
-            (vk::Format::R8_SINT, 1),
-            (vk::Format::R16_UINT, 2),
-            (vk::Format::R16_SINT, 2),
-            (vk::Format::R8G8B8A8_UNORM, 4),
-            (vk::Format::R32_UINT, 4),
-            (vk::Format::R32_SINT, 4),
-            (vk::Format::R32_SFLOAT, 4),
-            (vk::Format::R32G32_UINT, 8),
-            (vk::Format::R16G16B16A16_SFLOAT, 8),
-            (vk::Format::R32G32B32A32_UINT, 16),
-            (vk::Format::R32G32B32A32_SFLOAT, 16),
+        // 1) All valid validate_storage_image_format_compat arms.
+        for (shader_fmt, vk_fmt, expected) in [
+            (
+                StorageImageFormat::Unknown,
+                vk::Format::R8G8B8A8_UNORM,
+                4u32,
+            ),
+            (StorageImageFormat::Unknown, vk::Format::R32_SFLOAT, 4),
+            (
+                StorageImageFormat::Unknown,
+                vk::Format::R16G16B16A16_SFLOAT,
+                8,
+            ),
+            (
+                StorageImageFormat::Unknown,
+                vk::Format::R32G32B32A32_SFLOAT,
+                16,
+            ),
+            (StorageImageFormat::Rgba8, vk::Format::R8G8B8A8_UNORM, 4),
+            (StorageImageFormat::R32f, vk::Format::R32_SFLOAT, 4),
+            (
+                StorageImageFormat::Rgba16f,
+                vk::Format::R16G16B16A16_SFLOAT,
+                8,
+            ),
+            (
+                StorageImageFormat::Rgba32f,
+                vk::Format::R32G32B32A32_SFLOAT,
+                16,
+            ),
+            (StorageImageFormat::R32ui, vk::Format::R32_UINT, 4),
+            (StorageImageFormat::R32i, vk::Format::R32_SINT, 4),
+            (
+                StorageImageFormat::Rgba32ui,
+                vk::Format::R32G32B32A32_UINT,
+                16,
+            ),
         ] {
-            assert_eq!(check_storage_image_vk_format(fmt), Ok(expected));
+            assert_eq!(
+                validate_storage_image_format_compat(shader_fmt, vk_fmt),
+                Ok(expected)
+            );
         }
 
         // 2) synthesize_compute_header encodes workgroup dims, shared mem, local mem.
@@ -2464,7 +2642,7 @@ mod tests {
             }
         );
 
-        // Overlapping writable storage images on same TIC fail closed.
+        // Overlapping writable storage images on same TIC fail closed via unified alias check.
         let img_va = 0x3_0000u64;
         bus.map_zero(img_va, 64);
         let tic_words = make_pitch_rgba8_tic(img_va, 2, 2, 32);
@@ -2482,11 +2660,13 @@ mod tests {
             binding: 225,
             ..img2d_a
         };
-        assert_eq!(
+        let (_, _, img_ranges) =
             fetch_compute_storage_images(&[img2d_a, img2d_b], &cb_handle0, &snap, &mut bus)
-                .unwrap_err(),
+                .unwrap();
+        assert_eq!(
+            reject_overlapping_writable_ssbos(&img_ranges, &bus).unwrap_err(),
             GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_overlapping_writable_alias"
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
             }
         );
 
@@ -2504,13 +2684,16 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
         };
-        let fetched_via =
-            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &mut bus).unwrap();
+        let limits = ComputeDeviceLimits::default();
+        let (fetched_via, tex_ranges) =
+            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &limits, &mut bus).unwrap();
         assert_eq!(fetched_via.len(), 1);
         assert_eq!(fetched_via[0].width, 2);
+        assert_eq!(tex_ranges.len(), 1);
+        assert!(!tex_ranges[0].1);
         snap.qmd.sampler_index = QmdSamplerIndex::Independently;
-        let fetched_ind =
-            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &mut bus).unwrap();
+        let (fetched_ind, _) =
+            fetch_compute_textures_2d(&[tex_b], &cb_handle0, &snap, &limits, &mut bus).unwrap();
         assert_eq!(fetched_ind.len(), 1);
 
         // 7) Block-linear storage image writeback round-trip + pitch < row_bytes fail-closed.
@@ -2557,11 +2740,12 @@ mod tests {
             max_compute_shared_memory_size: 49_152,
             ..vk::PhysicalDeviceLimits::default()
         };
-        let lim = ComputeDeviceLimits::from_vk_limits(&vk_lim);
+        let lim = ComputeDeviceLimits::from_vk_limits(&vk_lim, true);
         assert_eq!(lim.work_group_count, [100, 200, 300]);
         assert_eq!(lim.work_group_size, [64, 32, 16]);
         assert_eq!(lim.work_group_invocations, 512);
         assert_eq!(lim.shared_memory_size, 49_152);
+        assert!(lim.sampler_mirror_clamp_to_edge);
 
         // 2) Exact-boundary equality passes; +2 over max fails (kills >= and == mutants).
         assert!(
@@ -2788,27 +2972,25 @@ mod tests {
             ..ro_img
         };
         let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
-        assert!(fetch_compute_storage_images(&[ro_img, ro_img2], &cb0, &snap, &mut bus).is_ok());
-        // RW+RO and RO+RW overlapping storage images both fail closed.
+        let (_, _, ro_ranges) =
+            fetch_compute_storage_images(&[ro_img, ro_img2], &cb0, &snap, &mut bus).unwrap();
+        assert!(reject_overlapping_writable_ssbos(&ro_ranges, &bus).is_ok());
+        // RW+RO and RO+RW overlapping storage images both fail closed via unified alias check.
         let writable_img = StorageImageBinding {
             binding: 226,
             writable: true,
             ..ro_img
         };
-        assert_eq!(
-            fetch_compute_storage_images(&[ro_img, writable_img], &cb0, &snap, &mut bus)
-                .unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_overlapping_writable_alias"
-            }
-        );
-        assert_eq!(
-            fetch_compute_storage_images(&[writable_img, ro_img], &cb0, &snap, &mut bus)
-                .unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_overlapping_writable_alias"
-            }
-        );
+        for pair in [[ro_img, writable_img], [writable_img, ro_img]] {
+            let (_, _, ranges) =
+                fetch_compute_storage_images(&pair, &cb0, &snap, &mut bus).unwrap();
+            assert_eq!(
+                reject_overlapping_writable_ssbos(&ranges, &bus).unwrap_err(),
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_ssbo_overlapping_writable_alias"
+                }
+            );
+        }
         let cb1 = vec![(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())];
         assert_eq!(
             fetch_compute_storage_images(&[ro_img], &cb1, &snap, &mut bus).unwrap_err(),
@@ -2862,12 +3044,14 @@ mod tests {
             0u32,
             handle_tic0_tsc1.to_le_bytes().to_vec(),
         )];
-        let fetched = fetch_compute_textures_2d(&[tex_b], &cb_ind, &snap, &mut bus).unwrap();
+        let limits = ComputeDeviceLimits::default();
+        let (fetched, _) =
+            fetch_compute_textures_2d(&[tex_b], &cb_ind, &snap, &limits, &mut bus).unwrap();
         assert_eq!(
             fetched[0].sampler.mag_filter,
             crate::maxwell_3d_state::Maxwell3dFilter::Linear
         );
-        assert!(fetch_compute_textures_2d(&[tex_b], &cb1, &snap, &mut bus).is_err());
+        assert!(fetch_compute_textures_2d(&[tex_b], &cb1, &snap, &limits, &mut bus).is_err());
     }
 
     #[test]
@@ -2962,5 +3146,348 @@ mod tests {
             alive: Arc::new(AtomicBool::new(false)),
         });
         assert!(dead_sink.finish().is_err());
+    }
+
+    #[test]
+    fn w24a_compute_b2_tic_view_and_storage_image_format_compat() {
+        let tic_w = make_pitch_rgba8_tic(0x3_0000, 2, 2, 32);
+        let base_tic = TicDescriptor::decode(tic_w).unwrap();
+        let make_decoded = || TicDecodedData {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: TexTarget::Color2D,
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: Vec::new(),
+            pixels: vec![0u8; 16],
+        };
+        let base_decoded = make_decoded();
+        assert!(validate_compute_tic_view(&base_tic, &base_decoded).is_ok());
+
+        // Reject non-Color2D, non-COLOR aspect, mip_levels != 1, res_min_mip_level != 0, base_layer != 0.
+        let mut bad_target = make_decoded();
+        bad_target.target = TexTarget::Color3D;
+        assert_eq!(
+            validate_compute_tic_view(&base_tic, &bad_target).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+        let mut bad_aspect = make_decoded();
+        bad_aspect.aspect = vk::ImageAspectFlags::DEPTH;
+        assert_eq!(
+            validate_compute_tic_view(&base_tic, &bad_aspect).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+        let mut bad_mips = make_decoded();
+        bad_mips.mip_levels = 2;
+        assert_eq!(
+            validate_compute_tic_view(&base_tic, &bad_mips).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+        let mut bad_min_mip = base_tic;
+        bad_min_mip.res_min_mip_level = 1;
+        assert_eq!(
+            validate_compute_tic_view(&bad_min_mip, &base_decoded).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+        let mut bad_layer = base_tic;
+        bad_layer.base_layer = 1;
+        assert_eq!(
+            validate_compute_tic_view(&bad_layer, &base_decoded).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unsupported_tic_view"
+            }
+        );
+
+        // Extended storage image formats fail closed.
+        for ext_fmt in [
+            StorageImageFormat::R8ui,
+            StorageImageFormat::R8i,
+            StorageImageFormat::R16ui,
+            StorageImageFormat::R16i,
+            StorageImageFormat::Rg32ui,
+        ] {
+            assert_eq!(
+                validate_storage_image_format_compat(ext_fmt, vk::Format::R32_UINT),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_storage_image_extended_format"
+                })
+            );
+        }
+
+        // Unknown rejects integer VkFormats; explicit formats reject mismatched VkFormats.
+        for (shader_fmt, vk_fmt) in [
+            (StorageImageFormat::Unknown, vk::Format::R32_UINT),
+            (StorageImageFormat::Unknown, vk::Format::R32_SINT),
+            (StorageImageFormat::Unknown, vk::Format::R32G32B32A32_UINT),
+            (StorageImageFormat::Rgba8, vk::Format::R32_SFLOAT),
+            (StorageImageFormat::R32f, vk::Format::R8G8B8A8_UNORM),
+            (StorageImageFormat::Rgba16f, vk::Format::R32G32B32A32_SFLOAT),
+            (StorageImageFormat::Rgba32f, vk::Format::R16G16B16A16_SFLOAT),
+            (StorageImageFormat::R32ui, vk::Format::R32_SINT),
+            (StorageImageFormat::R32i, vk::Format::R32_UINT),
+            (
+                StorageImageFormat::Rgba32ui,
+                vk::Format::R32G32B32A32_SFLOAT,
+            ),
+        ] {
+            assert_eq!(
+                validate_storage_image_format_compat(shader_fmt, vk_fmt),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_storage_image_format"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn w24a_compute_b3_block_linear_gob_padding_and_alias_footprint() {
+        let mut bus = SparseBus::default();
+        let bl_va = 0x4_0000u64;
+        // Pre-fill full 512 B GOB with sentinel pattern 0xDE / 0xAD.
+        let sentinel: Vec<u8> = (0..512)
+            .map(|i| if i % 2 == 0 { 0xDE } else { 0xAD })
+            .collect();
+        bus.write_bytes(bl_va, &sentinel);
+
+        let tic_w = make_pitch_rgba8_tic(bl_va, 2, 2, 32);
+        let mut bl_tic = TicDescriptor::decode(tic_w).unwrap();
+        bl_tic.header_version = TicHeaderVersion::BlockLinear;
+        bl_tic.block_size_log2 = [0, 0, 0];
+
+        // Footprint for 2x2 RGBA8 BlockLinear is full 512 B GOB (not 16 B).
+        assert_eq!(compute_tic_guest_footprint(&bl_tic, 8, 2), Ok(512));
+
+        // Pitch footprint uses pitch_bytes * height and rejects pitch_bytes < row_bytes.
+        let mut pitch_tic = TicDescriptor::decode(tic_w).unwrap();
+        pitch_tic.pitch_bytes = 64;
+        assert_eq!(compute_tic_guest_footprint(&pitch_tic, 8, 2), Ok(128));
+        pitch_tic.pitch_bytes = 8;
+        assert_eq!(compute_tic_guest_footprint(&pitch_tic, 8, 2), Ok(16));
+        pitch_tic.pitch_bytes = 4;
+        assert_eq!(
+            compute_tic_guest_footprint(&pitch_tic, 8, 2),
+            Err(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_pitch"
+            ))
+        );
+
+        // Block-linear writeback preserves sentinel bytes outside the 2x2 rect.
+        let bl_wb = StorageImageWriteback {
+            binding: 224,
+            tic: bl_tic,
+            width: 2,
+            height: 2,
+            bpp: 4,
+        };
+        let px = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        write_storage_image_readback_to_bus(&bl_wb, &px, &mut bus).unwrap();
+        let after = bus.read_bytes(bl_va, 512);
+        assert_eq!(&after[0..8], &px[0..8]);
+        // GOB padding byte at offset 500 is untouched by the 2x2 rect.
+        assert_eq!(after[500], 0xDE);
+        assert_eq!(after[501], 0xAD);
+
+        // Alias inside the same 512 B GOB (offset +256) is caught because footprint is 512 B.
+        let img_range = GpuVAddrRange::new(
+            GpuVAddr::new(bl_va),
+            ByteLen::new(compute_tic_guest_footprint(&bl_tic, 8, 2).unwrap()),
+        )
+        .unwrap();
+        let ssbo_in_gob = GpuVAddrRange::new(GpuVAddr::new(bl_va + 256), ByteLen::new(16)).unwrap();
+        assert!(
+            reject_overlapping_writable_ssbos(&[(img_range, true), (ssbo_in_gob, false)], &bus)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn w24a_compute_b4_cross_class_aliasing_and_feature_gates() {
+        use viberden_shader::SsboBinding;
+
+        // 1) validate_compute_shader_resources: robustBufferAccess2 & shared_mem_words gates.
+        let mut resources = ResourceInfo::default();
+        let mut caps = ShaderDeviceCaps {
+            supports_robust_buffer_access2: false,
+            ..ShaderDeviceCaps::default()
+        };
+        let limits = ComputeDeviceLimits {
+            shared_memory_size: 1024,
+            ..ComputeDeviceLimits::default()
+        };
+        // No SSBOs -> passes even without robustBufferAccess2.
+        assert!(validate_compute_shader_resources(&resources, &caps, &limits).is_ok());
+
+        resources.ssbos.push(SsboBinding {
+            binding: 64,
+            cbuf_binding: 0,
+            cbuf_byte_offset: 0,
+            writable: true,
+            min_byte_range: 16,
+        });
+        assert_eq!(
+            validate_compute_shader_resources(&resources, &caps, &limits),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_ssbo_requires_robust_buffer_access2"
+            })
+        );
+        caps.supports_robust_buffer_access2 = true;
+        assert!(validate_compute_shader_resources(&resources, &caps, &limits).is_ok());
+
+        // Exact boundary shared_mem_words * 4 == 1024 passes; 257 * 4 == 1028 fails.
+        resources.shared_mem_words = 256;
+        assert!(validate_compute_shader_resources(&resources, &caps, &limits).is_ok());
+        resources.shared_mem_words = 257;
+        assert_eq!(
+            validate_compute_shader_resources(&resources, &caps, &limits),
+            Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_shared_mem_exceeds_device_limit"
+            })
+        );
+    }
+
+    #[test]
+    fn w24a_compute_b4_tex_gates_and_cross_class_aliasing() {
+        let limits = ComputeDeviceLimits {
+            shared_memory_size: 1024,
+            ..ComputeDeviceLimits::default()
+        };
+        // Unnormalized texture coords & MirrorClampToEdge gate in fetch_compute_textures_2d.
+        let mut bus = SparseBus::default();
+        let img_va = 0x5_0000u64;
+        bus.map_zero(img_va, 64);
+        let mut unnorm_tic = make_pitch_rgba8_tic(img_va, 2, 2, 32);
+        unnorm_tic[5] &= !(1 << 31); // normalized_coords = false
+        let norm_tic = make_pitch_rgba8_tic(img_va, 2, 2, 32);
+        for (slot, words) in [unnorm_tic, norm_tic].iter().enumerate() {
+            let mut bytes = [0u8; 32];
+            for (i, w) in words.iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_bytes(0x2_0000 + (slot as u64) * 32, &bytes);
+        }
+        // TSC with WrapMode::MirrorOnceClampToEdge (5) on U, V, and W respectively.
+        for (slot, shift) in [(0u64, 0u32), (1, 3), (2, 6)] {
+            let mut tsc = [0u32; 8];
+            tsc[0] = 5 << shift;
+            tsc[1] = 1 | (1 << 4) | (1 << 6); // Nearest
+            let mut bytes = [0u8; 32];
+            for (i, w) in tsc.iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_bytes(0x2_1000 + slot * 32, &bytes);
+        }
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.sampler_index = QmdSamplerIndex::Independently;
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_0000),
+                limit: 4,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_1000),
+                limit: 4,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+        };
+        let tex_b = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let cb_unnorm = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
+        assert_eq!(
+            fetch_compute_textures_2d(&[tex_b], &cb_unnorm, &snap, &limits, &mut bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_unnormalized_texture_coords"
+            }
+        );
+
+        // MirrorClampToEdge on U, V, W all fail when sampler_mirror_clamp_to_edge == false,
+        // and succeed when sampler_mirror_clamp_to_edge == true.
+        let limits_with_mirror = ComputeDeviceLimits {
+            sampler_mirror_clamp_to_edge: true,
+            ..limits
+        };
+        for tsc_idx in 0u32..3 {
+            let handle = 1u32 | (tsc_idx << 20); // TIC 1 (norm) + TSC tsc_idx (MirrorClampToEdge)
+            let cb = vec![(ShaderStage::Compute, 0u32, handle.to_le_bytes().to_vec())];
+            assert_eq!(
+                fetch_compute_textures_2d(&[tex_b], &cb, &snap, &limits, &mut bus).unwrap_err(),
+                GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_sampler_mirror_clamp_unsupported"
+                }
+            );
+            assert!(
+                fetch_compute_textures_2d(&[tex_b], &cb, &snap, &limits_with_mirror, &mut bus)
+                    .is_ok()
+            );
+        }
+
+        // 3) Cross-class aliasing: SampledTexture (RO) vs StorageImage (RW) and SSBO vs StorageImage.
+        let (_, tex_ranges) = fetch_compute_textures_2d(
+            &[tex_b],
+            &[(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())],
+            &snap,
+            &limits_with_mirror,
+            &mut bus,
+        )
+        .unwrap();
+        let img_rw = StorageImageBinding {
+            binding: 224,
+            handle: viberden_shader::ir::StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::Rgba8,
+            readable: false,
+            writable: true,
+        };
+        let (_, _, img_ranges) = fetch_compute_storage_images(
+            &[img_rw],
+            &[(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())],
+            &snap,
+            &mut bus,
+        )
+        .unwrap();
+        let mut combined = tex_ranges.clone();
+        combined.extend_from_slice(&img_ranges);
+        assert!(reject_overlapping_writable_ssbos(&combined, &bus).is_err());
+
+        // RO StorageImage + RO SampledTexture on the same memory is allowed.
+        let readonly_img = StorageImageBinding {
+            writable: false,
+            readable: true,
+            ..img_rw
+        };
+        let (_, _, img_ro_ranges) = fetch_compute_storage_images(
+            &[readonly_img],
+            &[(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())],
+            &snap,
+            &mut bus,
+        )
+        .unwrap();
+        let mut ro_combined = tex_ranges;
+        ro_combined.extend_from_slice(&img_ro_ranges);
+        assert!(reject_overlapping_writable_ssbos(&ro_combined, &bus).is_ok());
     }
 }

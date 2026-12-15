@@ -471,8 +471,8 @@ impl Maxwell3dDeviceLimits {
             supports_storage_image_write_without_format: self.storage_image_write_without_format,
             // Fail-closed per #292 [B3] until user_clip_enable/user_clip_op is wired.
             supports_shader_clip_distance: false,
-            supports_geometry_shader: false,
-            supports_multi_viewport: false,
+            supports_geometry_shader: self.geometry_shader,
+            supports_multi_viewport: self.multi_viewport,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: 32,
         }
@@ -13400,18 +13400,28 @@ mod tests {
         lim.shader_viewport_index_layer = true;
         lim.storage_image_read_without_format = true;
         lim.storage_image_write_without_format = true;
+        lim.geometry_shader = true;
+        lim.multi_viewport = true;
         let caps = lim.to_shader_device_caps();
         assert!(caps.supports_shader_viewport_index_layer);
         assert!(caps.supports_storage_image_read_without_format);
         assert!(caps.supports_storage_image_write_without_format);
+        assert!(caps.supports_geometry_shader);
+        assert!(caps.supports_multi_viewport);
+        assert!(!caps.supports_shader_clip_distance);
 
         lim.shader_viewport_index_layer = false;
         lim.storage_image_read_without_format = false;
         lim.storage_image_write_without_format = false;
+        lim.geometry_shader = false;
+        lim.multi_viewport = false;
         let caps_off = lim.to_shader_device_caps();
         assert!(!caps_off.supports_shader_viewport_index_layer);
         assert!(!caps_off.supports_storage_image_read_without_format);
         assert!(!caps_off.supports_storage_image_write_without_format);
+        assert!(!caps_off.supports_geometry_shader);
+        assert!(!caps_off.supports_multi_viewport);
+        assert!(!caps_off.supports_shader_clip_distance);
     }
 
     #[test]

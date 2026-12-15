@@ -39,9 +39,10 @@ use crate::maxwell_3d_pool::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthBiasMode, DepthBiasParams, DepthState,
-    Maxwell3dTexture2dUpload, MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d,
-    PolygonMode, PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS, StencilState,
-    Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    MAX_TEXTURE_2D_SLOTS, Maxwell3dMipCopyRegion, Maxwell3dTexture2dUpload, Maxwell3dTextureUpload,
+    MaxwellDepthFormat, MaxwellDepthTarget, MaxwellTexture2d, PolygonMode, PrimitiveRestartMode,
+    RasterizerState, STENCIL_LAYERS, StencilState, Tex2dBindingSpec, cmd_depth_barrier,
+    cmd_depth_barrier_to_attachment, cmd_image_barrier_range, cmd_tex_to_shader_read_range,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
     merge_tex2d_bindings, resolve_host_depth_vk_format, validate_clear_depth,
     validate_texture_2d_upload, z24_to_f32,
@@ -290,7 +291,13 @@ pub struct Maxwell3dDeviceLimits {
     pub fragment_stores_and_atomics: bool,
     /// Vulkan 1.0 `vertexPipelineStoresAndAtomics` (required for writable VS SSBOs, `[B4]`).
     pub vertex_pipeline_stores_and_atomics: bool,
-    /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`).
+    /// Host `VkPhysicalDeviceLimits::maxSamplerAnisotropy`.
+    pub max_sampler_anisotropy: f32,
+    /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
+    pub min_texel_gather_offset: i32,
+    /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
+    pub max_texel_gather_offset: u32,
+    /// Bitmask of additional Vulkan 1.0 device features (`bit 0 = fillModeNonSolid`, `bit 1 = depthBiasClamp`, `bit 2 = logicOp`, `bit 3 = depthClamp`, `bit 4 = textureCompressionBC`, `bit 5 = samplerAnisotropy`, `bit 6 = imageCubeArray`, `bit 7 = shaderImageGatherExtended`).
     pub extra_features: u8,
 }
 
@@ -305,7 +312,11 @@ impl Maxwell3dDeviceLimits {
     pub const FEAT_DEPTH_BIAS_CLAMP: u8 = 0x02;
     pub const FEAT_LOGIC_OP: u8 = 0x04;
     pub const FEAT_DEPTH_CLAMP: u8 = 0x08;
-    pub const FEAT_ALL_EXTRA: u8 = 0x0F;
+    pub const FEAT_TEXTURE_COMPRESSION_BC: u8 = 0x10;
+    pub const FEAT_SAMPLER_ANISOTROPY: u8 = 0x20;
+    pub const FEAT_IMAGE_CUBE_ARRAY: u8 = 0x40;
+    pub const FEAT_SHADER_IMAGE_GATHER_EXTENDED: u8 = 0x80;
+    pub const FEAT_ALL_EXTRA: u8 = 0xFF;
 
     #[must_use]
     pub const fn fill_mode_non_solid(&self) -> bool {
@@ -325,6 +336,26 @@ impl Maxwell3dDeviceLimits {
     #[must_use]
     pub const fn depth_clamp(&self) -> bool {
         (self.extra_features & Self::FEAT_DEPTH_CLAMP) != 0
+    }
+
+    #[must_use]
+    pub const fn texture_compression_bc(&self) -> bool {
+        (self.extra_features & Self::FEAT_TEXTURE_COMPRESSION_BC) != 0
+    }
+
+    #[must_use]
+    pub const fn sampler_anisotropy(&self) -> bool {
+        (self.extra_features & Self::FEAT_SAMPLER_ANISOTROPY) != 0
+    }
+
+    #[must_use]
+    pub const fn image_cube_array(&self) -> bool {
+        (self.extra_features & Self::FEAT_IMAGE_CUBE_ARRAY) != 0
+    }
+
+    #[must_use]
+    pub const fn shader_image_gather_extended(&self) -> bool {
+        (self.extra_features & Self::FEAT_SHADER_IMAGE_GATHER_EXTENDED) != 0
     }
 
     #[expect(
@@ -369,6 +400,9 @@ impl Maxwell3dDeviceLimits {
             shader_buffer_i64_atomics: false,
             fragment_stores_and_atomics: true,
             vertex_pipeline_stores_and_atomics: true,
+            max_sampler_anisotropy: limits.max_sampler_anisotropy,
+            min_texel_gather_offset: limits.min_texel_gather_offset,
+            max_texel_gather_offset: limits.max_texel_gather_offset,
             extra_features,
         }
     }
@@ -398,6 +432,8 @@ impl Maxwell3dDeviceLimits {
             supports_buffer_f32_atomic_add: self.shader_buffer_f32_atomic_add,
             supports_buffer_i64_atomics: self.shader_buffer_i64_atomics,
             supports_robust_buffer_access2: self.robust_buffer_access2,
+            supports_image_cube_array: self.image_cube_array(),
+            supports_image_gather_extended: self.shader_image_gather_extended(),
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: 32,
         }
@@ -419,6 +455,18 @@ impl Maxwell3dDeviceLimits {
         }
         if context.depth_clamp_enabled() {
             extra |= Self::FEAT_DEPTH_CLAMP;
+        }
+        if context.texture_compression_bc_enabled() {
+            extra |= Self::FEAT_TEXTURE_COMPRESSION_BC;
+        }
+        if context.sampler_anisotropy_enabled() {
+            extra |= Self::FEAT_SAMPLER_ANISOTROPY;
+        }
+        if context.image_cube_array_enabled() {
+            extra |= Self::FEAT_IMAGE_CUBE_ARRAY;
+        }
+        if context.shader_image_gather_extended_enabled() {
+            extra |= Self::FEAT_SHADER_IMAGE_GATHER_EXTENDED;
         }
         let mut out = Self::from_vk_limits(
             &props.limits,
@@ -821,21 +869,170 @@ pub const fn map_tic_format_to_vk(
     component_types: [ComponentType; 4],
     srgb: bool,
 ) -> Result<vk::Format, UnsupportedHostFormatReason> {
-    if format.raw() == TextureFormat::A8B8G8R8.raw()
-        && matches!(
-            component_types,
-            [
-                ComponentType::Unorm,
-                ComponentType::Unorm,
-                ComponentType::Unorm,
-                ComponentType::Unorm
-            ]
-        )
-        && !srgb
-    {
-        Ok(vk::Format::R8G8B8A8_UNORM)
-    } else {
-        Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+    let c0 = component_types[0];
+    match format.raw() {
+        0x08 => match (c0, srgb) {
+            // A8B8G8R8
+            (ComponentType::Unorm, true) => Ok(vk::Format::R8G8B8A8_SRGB),
+            (ComponentType::Unorm, false) => Ok(vk::Format::R8G8B8A8_UNORM),
+            (ComponentType::Snorm, false) => Ok(vk::Format::R8G8B8A8_SNORM),
+            (ComponentType::Uint, false) => Ok(vk::Format::R8G8B8A8_UINT),
+            (ComponentType::Sint, false) => Ok(vk::Format::R8G8B8A8_SINT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x1D => match (c0, srgb) {
+            // R8
+            (ComponentType::Unorm, false) => Ok(vk::Format::R8_UNORM),
+            (ComponentType::Snorm, false) => Ok(vk::Format::R8_SNORM),
+            (ComponentType::Uint, false) => Ok(vk::Format::R8_UINT),
+            (ComponentType::Sint, false) => Ok(vk::Format::R8_SINT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x18 => match (c0, srgb) {
+            // G8R8
+            (ComponentType::Unorm, false) => Ok(vk::Format::R8G8_UNORM),
+            (ComponentType::Snorm, false) => Ok(vk::Format::R8G8_SNORM),
+            (ComponentType::Uint, false) => Ok(vk::Format::R8G8_UINT),
+            (ComponentType::Sint, false) => Ok(vk::Format::R8G8_SINT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x15 if matches!(c0, ComponentType::Unorm) && !srgb => Ok(vk::Format::R5G6B5_UNORM_PACK16),
+        0x14 if matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::A1R5G5B5_UNORM_PACK16)
+        }
+        0x12 if matches!(c0, ComponentType::Unorm) && !srgb => {
+            Ok(vk::Format::R4G4B4A4_UNORM_PACK16)
+        }
+        0x1B if !srgb => match c0 {
+            // R16
+            ComponentType::Unorm => Ok(vk::Format::R16_UNORM),
+            ComponentType::Snorm => Ok(vk::Format::R16_SNORM),
+            ComponentType::Uint => Ok(vk::Format::R16_UINT),
+            ComponentType::Sint => Ok(vk::Format::R16_SINT),
+            ComponentType::Float => Ok(vk::Format::R16_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x0C if !srgb => match c0 {
+            // R16G16
+            ComponentType::Unorm => Ok(vk::Format::R16G16_UNORM),
+            ComponentType::Snorm => Ok(vk::Format::R16G16_SNORM),
+            ComponentType::Uint => Ok(vk::Format::R16G16_UINT),
+            ComponentType::Sint => Ok(vk::Format::R16G16_SINT),
+            ComponentType::Float => Ok(vk::Format::R16G16_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x03 if !srgb => match c0 {
+            // R16G16B16A16
+            ComponentType::Unorm => Ok(vk::Format::R16G16B16A16_UNORM),
+            ComponentType::Snorm => Ok(vk::Format::R16G16B16A16_SNORM),
+            ComponentType::Uint => Ok(vk::Format::R16G16B16A16_UINT),
+            ComponentType::Sint => Ok(vk::Format::R16G16B16A16_SINT),
+            ComponentType::Float => Ok(vk::Format::R16G16B16A16_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x0F if !srgb => match c0 {
+            // R32
+            ComponentType::Uint => Ok(vk::Format::R32_UINT),
+            ComponentType::Sint => Ok(vk::Format::R32_SINT),
+            ComponentType::Float => Ok(vk::Format::R32_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x04 if !srgb => match c0 {
+            // R32G32
+            ComponentType::Uint => Ok(vk::Format::R32G32_UINT),
+            ComponentType::Sint => Ok(vk::Format::R32G32_SINT),
+            ComponentType::Float => Ok(vk::Format::R32G32_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x01 if !srgb => match c0 {
+            // R32G32B32A32
+            ComponentType::Uint => Ok(vk::Format::R32G32B32A32_UINT),
+            ComponentType::Sint => Ok(vk::Format::R32G32B32A32_SINT),
+            ComponentType::Float => Ok(vk::Format::R32G32B32A32_SFLOAT),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x09 if !srgb => match c0 {
+            // A2B10G10R10
+            ComponentType::Unorm => Ok(vk::Format::A2B10G10R10_UNORM_PACK32),
+            ComponentType::Uint => Ok(vk::Format::A2B10G10R10_UINT_PACK32),
+            _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+        },
+        0x21 if matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::B10G11R11_UFLOAT_PACK32)
+        }
+        0x20 if matches!(c0, ComponentType::Float) && !srgb => {
+            Ok(vk::Format::E5B9G9R9_UFLOAT_PACK32)
+        }
+        // Depth / Stencil formats
+        0x29 | 0x2B if !srgb => Ok(vk::Format::D24_UNORM_S8_UINT), // Z24S8 / S8Z24
+        0x2F if !srgb => Ok(vk::Format::D32_SFLOAT),               // Z32
+        0x30 if !srgb => Ok(vk::Format::D32_SFLOAT_S8_UINT),       // ZF32_X24S8
+        0x3A if !srgb => Ok(vk::Format::D16_UNORM),                // Z16
+        // BC1–BC7 block-compressed formats
+        0x24 => Ok(if srgb {
+            vk::Format::BC1_RGBA_SRGB_BLOCK
+        } else {
+            vk::Format::BC1_RGBA_UNORM_BLOCK
+        }),
+        0x25 => Ok(if srgb {
+            vk::Format::BC2_SRGB_BLOCK
+        } else {
+            vk::Format::BC2_UNORM_BLOCK
+        }),
+        0x26 => Ok(if srgb {
+            vk::Format::BC3_SRGB_BLOCK
+        } else {
+            vk::Format::BC3_UNORM_BLOCK
+        }),
+        0x27 if !srgb => Ok(if matches!(c0, ComponentType::Snorm) {
+            vk::Format::BC4_SNORM_BLOCK
+        } else {
+            vk::Format::BC4_UNORM_BLOCK
+        }),
+        0x28 if !srgb => Ok(if matches!(c0, ComponentType::Snorm) {
+            vk::Format::BC5_SNORM_BLOCK
+        } else {
+            vk::Format::BC5_UNORM_BLOCK
+        }),
+        0x10 if !srgb => Ok(vk::Format::BC6H_SFLOAT_BLOCK),
+        0x11 if !srgb => Ok(vk::Format::BC6H_UFLOAT_BLOCK),
+        0x17 => Ok(if srgb {
+            vk::Format::BC7_SRGB_BLOCK
+        } else {
+            vk::Format::BC7_UNORM_BLOCK
+        }),
+        _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+    }
+}
+
+/// Returns `true` for BC1–BC7 block-compressed [`vk::Format`]s (gated by `textureCompressionBC`).
+#[must_use]
+pub const fn is_bc_vk_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::BC1_RGBA_UNORM_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC2_UNORM_BLOCK
+            | vk::Format::BC2_SRGB_BLOCK
+            | vk::Format::BC3_UNORM_BLOCK
+            | vk::Format::BC3_SRGB_BLOCK
+            | vk::Format::BC4_UNORM_BLOCK
+            | vk::Format::BC4_SNORM_BLOCK
+            | vk::Format::BC5_UNORM_BLOCK
+            | vk::Format::BC5_SNORM_BLOCK
+            | vk::Format::BC6H_UFLOAT_BLOCK
+            | vk::Format::BC6H_SFLOAT_BLOCK
+            | vk::Format::BC7_UNORM_BLOCK
+            | vk::Format::BC7_SRGB_BLOCK
+    )
+}
+
+/// Returns the Vulkan image aspect mask for sampling a Maxwell TIC [`TextureFormat`].
+#[must_use]
+pub const fn tic_format_aspect(format: TextureFormat) -> vk::ImageAspectFlags {
+    match format.raw() {
+        0x29 | 0x2B | 0x2F | 0x30 | 0x3A => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
     }
 }
 
@@ -1763,6 +1960,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         convert_depth_mode_minus_one_to_one: inputs
             .rasterizer_state
             .convert_depth_mode_minus_one_to_one,
+        unnormalized_tex_mask: inputs.rasterizer_state.vs_unnormalized_tex_mask,
         ..*inputs.translate_config
     };
     let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
@@ -1778,6 +1976,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     )?;
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = inputs.rasterizer_state.alpha_test;
@@ -3099,6 +3298,154 @@ impl Maxwell3dVkSession {
             &mut self.depth_fallback_logs,
         );
         Ok(pipe)
+    }
+
+    /// Uploads a generalized Maxwell texture (1D/2D/3D/Array/Cube, mipmaps, BC1–BC7, swizzle,
+    /// full TSC sampler) via staging buffer into descriptor set 0 `(stage, slot)`.
+    pub fn upload_texture(
+        &mut self,
+        stage: ShaderStage,
+        slot: u32,
+        upload: &Maxwell3dTextureUpload<'_>,
+    ) -> Res<()> {
+        if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment)
+            || slot >= MAX_TEXTURE_2D_SLOTS
+            || upload.width == 0
+            || upload.height == 0
+            || upload.depth == 0
+            || upload.array_layers == 0
+            || upload.mip_levels == 0
+            || upload.data.is_empty()
+            || upload.mip_regions.is_empty()
+        {
+            return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
+        }
+        if upload.is_bc && !self.device_limits.texture_compression_bc() {
+            return Err(E::UnsupportedDeviceFeature("texture_compression_bc"));
+        }
+        if upload.target == viberden_shader::TexTarget::ColorArrayCube
+            && !self.device_limits.image_cube_array()
+        {
+            return Err(E::UnsupportedDeviceFeature("image_cube_array"));
+        }
+        let data_len = u64::try_from(upload.data.len())
+            .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let aniso_ok = self.device_limits.sampler_anisotropy();
+        let max_aniso = self.device_limits.max_sampler_anisotropy;
+        let (tex, staging) = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let tex =
+                MaxwellTexture2d::create_uninitialized_general(ctx, upload, aniso_ok, max_aniso)?;
+            let staging =
+                match VkBufferEntry::create(ctx, data_len, BufUse::TRANSFER_SRC, host_flags, false)
+                {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        if let Ok((_, dev)) = dev_handles(ctx) {
+                            tex.destroy(dev);
+                        }
+                        return Err(e);
+                    }
+                };
+            if let Err(e) = staging.write_host(ctx, upload.data) {
+                staging.destroy(ctx);
+                if let Ok((_, dev)) = dev_handles(ctx) {
+                    tex.destroy(dev);
+                }
+                return Err(e);
+            }
+            (tex, staging)
+        };
+        let copy_res = self.record_and_submit_tex_upload(
+            tex.image,
+            &staging,
+            upload.aspect,
+            upload.mip_levels,
+            upload.array_layers,
+            &upload.mip_regions,
+        );
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        if let Err(e) = copy_res {
+            if let Some(ctx) = self.context.as_ref()
+                && let Ok((_, dev)) = dev_handles(ctx)
+            {
+                tex.destroy(dev);
+            }
+            return Err(e);
+        }
+        if let Some(old) = self.textures_2d.insert((stage.as_u8(), slot), tex)
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            old.destroy(dev);
+        }
+        Ok(())
+    }
+
+    fn record_and_submit_tex_upload(
+        &mut self,
+        image: vk::Image,
+        staging: &VkBufferEntry,
+        aspect: vk::ImageAspectFlags,
+        mip_levels: u32,
+        array_layers: u32,
+        regions: &[Maxwell3dMipCopyRegion],
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let full_range = vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: array_layers,
+            };
+            cmd_image_barrier_range(
+                dev,
+                cb,
+                image,
+                full_range,
+                Lay::UNDEFINED,
+                Lay::TRANSFER_DST_OPTIMAL,
+            );
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .buffer_row_length(r.buffer_row_length)
+                        .buffer_image_height(r.buffer_image_height)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: aspect,
+                            mip_level: r.mip_level,
+                            base_array_layer: 0,
+                            layer_count: array_layers,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: r.width,
+                            height: r.height,
+                            depth: r.depth,
+                        })
+                })
+                .collect();
+            // SAFETY: `staging.buffer` holds all mip regions and `image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+            }
+            cmd_tex_to_shader_read_range(dev, cb, image, full_range);
+        }
+        self.submit_and_wait(cb)
     }
 
     /// Uploads a 2D RGBA/BGRA texture via staging buffer into descriptor set 0 `(stage, slot)`
@@ -4610,12 +4957,13 @@ mod tests {
 
     use super::{
         AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dClearColor,
-        Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
-        Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
-        Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-        MaxwellDepthFormat, PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key,
-        merge_cbuf_bindings, validate_and_index_cbufs, validate_cbuf_upload_range,
-        validate_indexed_vertex_bounds, validate_rt_blend_support,
+        Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dMipCopyRegion,
+        Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTextureUpload, Maxwell3dTopology,
+        Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout,
+        Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, MaxwellDepthFormat,
+        PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key, is_bc_vk_format,
+        merge_cbuf_bindings, tic_format_aspect, validate_and_index_cbufs,
+        validate_cbuf_upload_range, validate_indexed_vertex_bounds, validate_rt_blend_support,
         validate_vs_inputs_against_layout, verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
@@ -5579,6 +5927,9 @@ mod tests {
             shader_buffer_i64_atomics: false,
             fragment_stores_and_atomics: true,
             vertex_pipeline_stores_and_atomics: true,
+            max_sampler_anisotropy: 16.0,
+            min_texel_gather_offset: -32,
+            max_texel_gather_offset: 31,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -6581,6 +6932,7 @@ mod tests {
                         mag_filter: Maxwell3dFilter::Nearest,
                         address_u: Maxwell3dAddressMode::ClampToEdge,
                         address_v: Maxwell3dAddressMode::ClampToEdge,
+                        ..Maxwell3dSamplerConfig::default()
                     },
                 },
             )
@@ -6635,6 +6987,7 @@ mod tests {
                         mag_filter: Maxwell3dFilter::Linear,
                         address_u: Maxwell3dAddressMode::Repeat,
                         address_v: Maxwell3dAddressMode::MirroredRepeat,
+                        ..Maxwell3dSamplerConfig::default()
                     },
                 },
             )
@@ -10071,8 +10424,7 @@ mod tests {
             );
             match map_tic_format_to_vk(fmt, [ComponentType::Unorm; 4], false) {
                 Ok(vk_fmt) => {
-                    assert_eq!(fmt, TextureFormat::A8B8G8R8);
-                    assert_eq!(vk_fmt, vk::Format::R8G8B8A8_UNORM);
+                    assert_ne!(vk_fmt, vk::Format::UNDEFINED);
                     supported_tic += 1;
                 }
                 Err(UnsupportedHostFormatReason::TicFormatNotImplemented) => {
@@ -10081,18 +10433,136 @@ mod tests {
                 }
                 Err(other) => panic!("unexpected reason for TIC {fmt:?}: {other:?}"),
             }
-            // sRGB and non-Unorm component types fail closed deterministically.
+            // Invalid format/component combos fail closed deterministically.
             assert_eq!(
                 map_tic_format_to_vk(fmt, [ComponentType::Unorm; 4], true),
-                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
-            );
-            assert_eq!(
-                map_tic_format_to_vk(fmt, [ComponentType::Float; 4], false),
-                Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+                match fmt {
+                    TextureFormat::A8B8G8R8 => Ok(vk::Format::R8G8B8A8_SRGB),
+                    TextureFormat::DXT1 => Ok(vk::Format::BC1_RGBA_SRGB_BLOCK),
+                    TextureFormat::DXT23 => Ok(vk::Format::BC2_SRGB_BLOCK),
+                    TextureFormat::DXT45 => Ok(vk::Format::BC3_SRGB_BLOCK),
+                    TextureFormat::BC7U => Ok(vk::Format::BC7_SRGB_BLOCK),
+                    _ => Err(UnsupportedHostFormatReason::TicFormatNotImplemented),
+                }
             );
         }
-        assert_eq!(supported_tic, 1);
-        assert_eq!(unsupported_tic, ALL_KNOWN_TEXTURE_FORMATS.len() - 1);
+        assert!(
+            supported_tic >= 20,
+            "expected >=20 UNORM/BC/depth TIC formats"
+        );
+        assert!(unsupported_tic > 0);
+        // Spot-check BC1-BC7, SNORM/UINT/SINT/FLOAT, depth/stencil, and helpers.
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXT1, [ComponentType::Unorm; 4], false),
+            Ok(vk::Format::BC1_RGBA_UNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXT23, [ComponentType::Unorm; 4], false),
+            Ok(vk::Format::BC2_UNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXT45, [ComponentType::Unorm; 4], false),
+            Ok(vk::Format::BC3_UNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXN1, [ComponentType::Snorm; 4], false),
+            Ok(vk::Format::BC4_SNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::DXN2, [ComponentType::Snorm; 4], false),
+            Ok(vk::Format::BC5_SNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::BC6H_SF16, [ComponentType::Float; 4], false),
+            Ok(vk::Format::BC6H_SFLOAT_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::BC6H_UF16, [ComponentType::Float; 4], false),
+            Ok(vk::Format::BC6H_UFLOAT_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::BC7U, [ComponentType::Unorm; 4], false),
+            Ok(vk::Format::BC7_UNORM_BLOCK)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(
+                TextureFormat::R32G32B32A32,
+                [ComponentType::Float; 4],
+                false
+            ),
+            Ok(vk::Format::R32G32B32A32_SFLOAT)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::B10G11R11, [ComponentType::Float; 4], false),
+            Ok(vk::Format::B10G11R11_UFLOAT_PACK32)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::E5B9G9R9, [ComponentType::Float; 4], false),
+            Ok(vk::Format::E5B9G9R9_UFLOAT_PACK32)
+        );
+        assert_eq!(
+            map_tic_format_to_vk(TextureFormat::A8B8G8R8, [ComponentType::Float; 4], false),
+            Err(UnsupportedHostFormatReason::TicFormatNotImplemented)
+        );
+        assert!(is_bc_vk_format(vk::Format::BC1_RGBA_UNORM_BLOCK));
+        assert!(is_bc_vk_format(vk::Format::BC7_SRGB_BLOCK));
+        assert!(!is_bc_vk_format(vk::Format::R8G8B8A8_UNORM));
+        assert_eq!(
+            tic_format_aspect(TextureFormat::R32),
+            vk::ImageAspectFlags::COLOR
+        );
+        assert_eq!(
+            tic_format_aspect(TextureFormat::S8Z24),
+            vk::ImageAspectFlags::DEPTH
+        );
+        assert_eq!(
+            tic_format_aspect(TextureFormat::Z24S8),
+            vk::ImageAspectFlags::DEPTH
+        );
+        assert_eq!(
+            tic_format_aspect(TextureFormat::ZF32_X24S8),
+            vk::ImageAspectFlags::DEPTH
+        );
+    }
+
+    #[test]
+    fn w22c_device_limits_texture_caps() {
+        let vk_lim = vk::PhysicalDeviceLimits {
+            max_sampler_anisotropy: 16.0,
+            min_texel_gather_offset: -32,
+            max_texel_gather_offset: 31,
+            ..vk::PhysicalDeviceLimits::default()
+        };
+        let mut lim = Maxwell3dDeviceLimits::from_vk_limits(
+            &vk_lim,
+            true,
+            true,
+            true,
+            super::DepthFormatSupport {
+                d24_unorm_s8: true,
+                d32_sfloat_s8: true,
+            },
+            0,
+        );
+        assert!(!lim.texture_compression_bc());
+        assert!(!lim.sampler_anisotropy());
+        assert!(!lim.image_cube_array());
+        assert!(!lim.shader_image_gather_extended());
+        assert_eq!(lim.max_sampler_anisotropy.to_bits(), 16.0_f32.to_bits());
+        assert_eq!(lim.min_texel_gather_offset, -32);
+        assert_eq!(lim.max_texel_gather_offset, 31);
+
+        lim.extra_features |= Maxwell3dDeviceLimits::FEAT_TEXTURE_COMPRESSION_BC
+            | Maxwell3dDeviceLimits::FEAT_SAMPLER_ANISOTROPY
+            | Maxwell3dDeviceLimits::FEAT_IMAGE_CUBE_ARRAY
+            | Maxwell3dDeviceLimits::FEAT_SHADER_IMAGE_GATHER_EXTENDED;
+        assert!(lim.texture_compression_bc());
+        assert!(lim.sampler_anisotropy());
+        assert!(lim.image_cube_array());
+        assert!(lim.shader_image_gather_extended());
+        let caps = lim.to_shader_device_caps();
+        assert!(caps.supports_image_cube_array);
+        assert!(caps.supports_image_gather_extended);
     }
 
     #[test]
@@ -11282,6 +11752,366 @@ mod tests {
             .map(|c| u32::from_le_bytes(*c))
             .collect();
         assert_eq!(rt_words, vec![0x88, 0x8877, 0, 0]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper for 2D texture uploads"
+    )]
+    fn w22c_make_2d_upload(
+        vk_format: vk::Format,
+        is_bc: bool,
+        aspect: vk::ImageAspectFlags,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        swizzle: [vk::ComponentSwizzle; 4],
+        sampler: Maxwell3dSamplerConfig,
+        mip_regions: Vec<Maxwell3dMipCopyRegion>,
+        data: &[u8],
+    ) -> Maxwell3dTextureUpload<'_> {
+        Maxwell3dTextureUpload {
+            vk_format,
+            is_bc,
+            aspect,
+            target: viberden_shader::TexTarget::Color2D,
+            width,
+            height,
+            depth: 1,
+            array_layers: 1,
+            mip_levels,
+            swizzle,
+            mip_regions,
+            sampler,
+            data,
+        }
+    }
+
+    fn w22c_open_2x2_rgba_session() -> Maxwell3dVkSession {
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            2,
+            2,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            &policies,
+        );
+        Maxwell3dVkSession::new(ctx, &cfg).unwrap()
+    }
+
+    fn w22c_draw_fs_2x2(
+        sess: &mut Maxwell3dVkSession,
+        fs_bc: &[u8],
+        cb_val: f32,
+        unnorm_mask: u128,
+    ) -> [u8; 4] {
+        sess.clear_target(Some([0.0; 4]), None).unwrap();
+        let mut cb = [0u8; 16];
+        cb[4..8].copy_from_slice(&cb_val.to_bits().to_le_bytes());
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: fs_bc,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[(ShaderStage::Fragment, 0, &cb)],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState {
+                fs_unnormalized_tex_mask: unnorm_mask,
+                ..RasterizerState::default()
+            },
+        };
+        sess.draw_arrays(&desc, 3, 0).unwrap();
+        let px = sess.readback_rgba().unwrap();
+        [px[0], px[1], px[2], px[3]]
+    }
+
+    #[test]
+    fn rtx_w22c_mipmap_lod_bias_clamp_and_bc1_swizzle() {
+        let mut session = w22c_open_2x2_rgba_session();
+        let id_swiz = [
+            vk::ComponentSwizzle::R,
+            vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::A,
+        ];
+
+        // 1. Mipmapped 2D texture (4x4 mip0 = red, 2x2 mip1 = green):
+        let mut mip_bytes = Vec::new();
+        for _ in 0..16 {
+            mip_bytes.extend_from_slice(&[255u8, 0, 0, 255]);
+        }
+        let mip1_off = u64::try_from(mip_bytes.len()).unwrap();
+        for _ in 0..4 {
+            mip_bytes.extend_from_slice(&[0u8, 255, 0, 255]);
+        }
+        let mip_regions = vec![
+            Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 4,
+                height: 4,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            },
+            Maxwell3dMipCopyRegion {
+                mip_level: 1,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: mip1_off,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            },
+        ];
+        let mut sampler = Maxwell3dSamplerConfig {
+            mipmap_mode: crate::maxwell_3d_state::Maxwell3dMipmapMode::Nearest,
+            min_lod_bits: 0.0_f32.to_bits(),
+            max_lod_bits: 10.0_f32.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        let upload_mip = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            4,
+            4,
+            2,
+            id_swiz,
+            sampler,
+            mip_regions.clone(),
+            &mip_bytes,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload_mip)
+            .unwrap();
+
+        let ldc_r6_off4 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (4u64 << 20) | PRED_PT | (255u64 << 8) | 6;
+        let texs_2d_ll = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (3u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_ll = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, 0.5_f32.to_bits()),
+                enc_mov32i(5, 0.5_f32.to_bits()),
+                ldc_r6_off4,
+                texs_2d_ll,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_ll, 0.0, 0),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_ll, 1.0, 0),
+            [0, 255, 0, 255]
+        );
+
+        // Clamp min_lod = 1.0, max_lod = 1.0 -> lod = 0.0 must clamp to mip1 (green)!
+        sampler.min_lod_bits = 1.0_f32.to_bits();
+        sampler.max_lod_bits = 1.0_f32.to_bits();
+        let upload_clamped = Maxwell3dTextureUpload {
+            mip_regions,
+            sampler,
+            ..upload_mip
+        };
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload_clamped)
+            .unwrap();
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_ll, 0.0, 0),
+            [0, 255, 0, 255]
+        );
+
+        // 2. BC1 (DXT1) 4x4 pure-blue block + swizzle [B, G, R, A] -> pure red (255, 0, 0, 255)!
+        let bc1_blue_block: [u8; 8] = [0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let bc1_regions = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 4,
+            height: 4,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+        let upload_bc1 = w22c_make_2d_upload(
+            vk::Format::BC1_RGBA_UNORM_BLOCK,
+            true,
+            vk::ImageAspectFlags::COLOR,
+            4,
+            4,
+            1,
+            [
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::A,
+            ],
+            Maxwell3dSamplerConfig::default(),
+            bc1_regions,
+            &bc1_blue_block,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload_bc1)
+            .unwrap();
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_ll, 0.0, 0),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w22c_shadow_dref_gather_and_unnormalized_coords() {
+        let mut session = w22c_open_2x2_rgba_session();
+        let id_swiz = [
+            vk::ComponentSwizzle::R,
+            vk::ComponentSwizzle::G,
+            vk::ComponentSwizzle::B,
+            vk::ComponentSwizzle::A,
+        ];
+        let reg_2x2 = vec![Maxwell3dMipCopyRegion {
+            mip_level: 0,
+            width: 2,
+            height: 2,
+            depth: 1,
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+        }];
+
+        // 1. Shadow TEXS.2D.LZ.DC on 2x2 D32_SFLOAT depth texture (all 0.5) with compare_op = Less:
+        let mut depth_px = Vec::new();
+        for _ in 0..4 {
+            depth_px.extend_from_slice(&0.5_f32.to_le_bytes());
+        }
+        let upload_shadow = w22c_make_2d_upload(
+            vk::Format::D32_SFLOAT,
+            false,
+            vk::ImageAspectFlags::DEPTH,
+            2,
+            2,
+            1,
+            id_swiz,
+            Maxwell3dSamplerConfig {
+                compare_op: Some(CompareOp::Less),
+                ..Maxwell3dSamplerConfig::default()
+            },
+            reg_2x2.clone(),
+            &depth_px,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload_shadow)
+            .unwrap();
+        let ldc_r6_off4 =
+            (0xEF90u64 << 48) | (4u64 << 48) | (4u64 << 20) | PRED_PT | (255u64 << 8) | 6;
+        let texs_dc = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (6u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_dc = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, 0.5_f32.to_bits()),
+                enc_mov32i(5, 0.5_f32.to_bits()),
+                ldc_r6_off4,
+                texs_dc,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_dc, 0.25, 0),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_dc, 0.75, 0),
+            [0, 0, 0, 255]
+        );
+
+        // 2. TLD4S gather + unnormalized TEXS.2D.LZ on 2x2 RGBA8 texture:
+        let tex_2x2: [u8; 16] = [
+            64, 0, 0, 255, // (0,0)
+            128, 10, 20, 255, // (1,0)
+            192, 0, 0, 255, // (0,1)
+            255, 0, 0, 255, // (1,1)
+        ];
+        let upload_rgba = w22c_make_2d_upload(
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageAspectFlags::COLOR,
+            2,
+            2,
+            1,
+            id_swiz,
+            Maxwell3dSamplerConfig::default(),
+            reg_2x2,
+            &tex_2x2,
+        );
+        session
+            .upload_texture(ShaderStage::Fragment, 0, &upload_rgba)
+            .unwrap();
+        let tld4s_r = (0xDF00u64 << 48) | (2u64 << 28) | (5u64 << 20) | PRED_PT | (4u64 << 8);
+        let fs_gather = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, 0.5_f32.to_bits()),
+                enc_mov32i(5, 0.5_f32.to_bits()),
+                tld4s_r,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_gather, 0.0, 0),
+            [192, 255, 128, 64]
+        );
+
+        let texs_2d_lz = (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (2u64 << 53)
+            | (4u64 << 50)
+            | (2u64 << 28)
+            | (5u64 << 20)
+            | PRED_PT
+            | (4u64 << 8);
+        let fs_unnorm = build_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(4, 1.5_f32.to_bits()),
+                enc_mov32i(5, 0.5_f32.to_bits()),
+                texs_2d_lz,
+                enc_exit(),
+            ],
+        );
+        assert_eq!(
+            w22c_draw_fs_2x2(&mut session, &fs_unnorm, 0.0, 1),
+            [128, 10, 20, 255]
+        );
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

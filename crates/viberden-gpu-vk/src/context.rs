@@ -381,7 +381,11 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_BUFFER_I64_ATOMICS: u32 = 0x200;
     const FRAGMENT_STORES_AND_ATOMICS: u32 = 0x400;
     const VERTEX_PIPELINE_STORES_AND_ATOMICS: u32 = 0x800;
-    const ALL: Self = Self(0xFFF);
+    const TEXTURE_COMPRESSION_BC: u32 = 0x1000;
+    const SAMPLER_ANISOTROPY: u32 = 0x2000;
+    const IMAGE_CUBE_ARRAY: u32 = 0x4000;
+    const SHADER_IMAGE_GATHER_EXTENDED: u32 = 0x8000;
+    const ALL: Self = Self(0xFFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -456,6 +460,30 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS;
         en10 = en10.vertex_pipeline_stores_and_atomics(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::TEXTURE_COMPRESSION_BC)
+        && supported_10.texture_compression_bc == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::TEXTURE_COMPRESSION_BC;
+        en10 = en10.texture_compression_bc(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_ANISOTROPY)
+        && supported_10.sampler_anisotropy == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SAMPLER_ANISOTROPY;
+        en10 = en10.sampler_anisotropy(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::IMAGE_CUBE_ARRAY)
+        && supported_10.image_cube_array == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::IMAGE_CUBE_ARRAY;
+        en10 = en10.image_cube_array(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_IMAGE_GATHER_EXTENDED)
+        && supported_10.shader_image_gather_extended == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SHADER_IMAGE_GATHER_EXTENDED;
+        en10 = en10.shader_image_gather_extended(true);
     }
     (LogicalDeviceFeatureFlags(enabled_bits), en10)
 }
@@ -968,6 +996,34 @@ impl VkHeadlessContext {
     pub const fn vertex_pipeline_stores_and_atomics_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::VERTEX_PIPELINE_STORES_AND_ATOMICS)
+    }
+
+    /// Returns whether Vulkan 1.0 `textureCompressionBC` was enabled on the logical device.
+    #[must_use]
+    pub const fn texture_compression_bc_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::TEXTURE_COMPRESSION_BC)
+    }
+
+    /// Returns whether Vulkan 1.0 `samplerAnisotropy` was enabled on the logical device.
+    #[must_use]
+    pub const fn sampler_anisotropy_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SAMPLER_ANISOTROPY)
+    }
+
+    /// Returns whether Vulkan 1.0 `imageCubeArray` was enabled on the logical device.
+    #[must_use]
+    pub const fn image_cube_array_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::IMAGE_CUBE_ARRAY)
+    }
+
+    /// Returns whether Vulkan 1.0 `shaderImageGatherExtended` was enabled on the logical device.
+    #[must_use]
+    pub const fn shader_image_gather_extended_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_IMAGE_GATHER_EXTENDED)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.

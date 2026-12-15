@@ -221,6 +221,10 @@ pub struct RasterizerState {
     pub lower_left_frag_coord_height_bits: Option<u32>,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210`).
     pub mandated_early_z: bool,
+    /// Bitmask of Vertex texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
+    pub vs_unnormalized_tex_mask: u128,
+    /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
+    pub fs_unnormalized_tex_mask: u128,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -580,6 +584,23 @@ impl Maxwell3dFilter {
     }
 }
 
+/// Mipmap filtering mode for [`Maxwell3dSamplerConfig`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dMipmapMode {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+impl Maxwell3dMipmapMode {
+    pub(crate) const fn to_vk(self) -> vk::SamplerMipmapMode {
+        match self {
+            Self::Nearest => vk::SamplerMipmapMode::NEAREST,
+            Self::Linear => vk::SamplerMipmapMode::LINEAR,
+        }
+    }
+}
+
 /// Texture coordinate wrap/address mode for [`Maxwell3dSamplerConfig`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Maxwell3dAddressMode {
@@ -587,6 +608,8 @@ pub enum Maxwell3dAddressMode {
     #[default]
     ClampToEdge,
     MirroredRepeat,
+    ClampToBorder,
+    MirrorClampToEdge,
 }
 
 impl Maxwell3dAddressMode {
@@ -595,17 +618,134 @@ impl Maxwell3dAddressMode {
             Self::Repeat => vk::SamplerAddressMode::REPEAT,
             Self::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             Self::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            Self::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            Self::MirrorClampToEdge => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         }
     }
 }
 
-/// Sampler parameters for a 2D combined image sampler bound to descriptor set 0.
+/// Standard Vulkan border color for [`Maxwell3dAddressMode::ClampToBorder`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dBorderColor {
+    #[default]
+    FloatTransparentBlack,
+    IntTransparentBlack,
+    FloatOpaqueBlack,
+    IntOpaqueBlack,
+    FloatOpaqueWhite,
+    IntOpaqueWhite,
+}
+
+impl Maxwell3dBorderColor {
+    pub(crate) const fn to_vk(self) -> vk::BorderColor {
+        match self {
+            Self::FloatTransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+            Self::IntTransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
+            Self::FloatOpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            Self::IntOpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
+            Self::FloatOpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            Self::IntOpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+        }
+    }
+}
+
+/// Full sampler parameters for a combined image sampler bound to descriptor set 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dSamplerConfig {
     pub min_filter: Maxwell3dFilter,
     pub mag_filter: Maxwell3dFilter,
+    pub mipmap_mode: Maxwell3dMipmapMode,
     pub address_u: Maxwell3dAddressMode,
     pub address_v: Maxwell3dAddressMode,
+    pub address_w: Maxwell3dAddressMode,
+    pub mip_lod_bias_bits: u32,
+    pub min_lod_bits: u32,
+    pub max_lod_bits: u32,
+    pub compare_op: Option<CompareOp>,
+    pub max_anisotropy_bits: u32,
+    pub border_color: Maxwell3dBorderColor,
+}
+
+impl Default for Maxwell3dSamplerConfig {
+    fn default() -> Self {
+        Self {
+            min_filter: Maxwell3dFilter::Nearest,
+            mag_filter: Maxwell3dFilter::Nearest,
+            mipmap_mode: Maxwell3dMipmapMode::Nearest,
+            address_u: Maxwell3dAddressMode::ClampToEdge,
+            address_v: Maxwell3dAddressMode::ClampToEdge,
+            address_w: Maxwell3dAddressMode::ClampToEdge,
+            mip_lod_bias_bits: 0.0_f32.to_bits(),
+            min_lod_bits: 0.0_f32.to_bits(),
+            max_lod_bits: 1000.0_f32.to_bits(),
+            compare_op: None,
+            max_anisotropy_bits: 1.0_f32.to_bits(),
+            border_color: Maxwell3dBorderColor::FloatTransparentBlack,
+        }
+    }
+}
+
+impl Maxwell3dSamplerConfig {
+    pub(crate) fn to_vk_create_info(
+        self,
+        anisotropy_supported: bool,
+        max_device_anisotropy: f32,
+    ) -> vk::SamplerCreateInfo<'static> {
+        let req_aniso = f32::from_bits(self.max_anisotropy_bits);
+        let enable_aniso = anisotropy_supported && req_aniso > 1.0 && max_device_anisotropy > 1.0;
+        let clamped_aniso = if enable_aniso {
+            req_aniso.clamp(1.0, max_device_anisotropy)
+        } else {
+            1.0
+        };
+        let mut info = vk::SamplerCreateInfo::default()
+            .mag_filter(self.mag_filter.to_vk())
+            .min_filter(self.min_filter.to_vk())
+            .mipmap_mode(self.mipmap_mode.to_vk())
+            .address_mode_u(self.address_u.to_vk())
+            .address_mode_v(self.address_v.to_vk())
+            .address_mode_w(self.address_w.to_vk())
+            .mip_lod_bias(f32::from_bits(self.mip_lod_bias_bits))
+            .anisotropy_enable(enable_aniso)
+            .max_anisotropy(clamped_aniso)
+            .min_lod(f32::from_bits(self.min_lod_bits))
+            .max_lod(f32::from_bits(self.max_lod_bits))
+            .border_color(self.border_color.to_vk());
+        if let Some(op) = self.compare_op {
+            info = info.compare_enable(true).compare_op(op.to_vk());
+        }
+        info
+    }
+}
+
+/// One mip-level staging copy region for [`Maxwell3dTextureUpload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Maxwell3dMipCopyRegion {
+    pub mip_level: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub buffer_offset: u64,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+}
+
+/// Generalized Maxwell texture upload descriptor (1D/2D/3D/Array/Cube, mipmaps, BC1–BC7, swizzle).
+#[derive(Debug, Clone)]
+pub struct Maxwell3dTextureUpload<'a> {
+    pub vk_format: vk::Format,
+    pub is_bc: bool,
+    pub aspect: vk::ImageAspectFlags,
+    pub target: viberden_shader::TexTarget,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_layers: u32,
+    pub mip_levels: u32,
+    pub swizzle: [vk::ComponentSwizzle; 4],
+    pub mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub data: &'a [u8],
+    pub sampler: Maxwell3dSamplerConfig,
 }
 
 /// Borrowed 2D RGBA/BGRA texture upload descriptor for [`crate::Maxwell3dVkSession::upload_texture_2d`].
@@ -974,11 +1114,11 @@ pub(crate) fn cmd_depth_barrier_to_attachment(
     );
 }
 
-/// Transitions a sampled 2D color texture from `TRANSFER_DST_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`.
-pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
+pub(crate) fn cmd_tex_to_shader_read_range(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
     image: vk::Image,
+    range: vk::ImageSubresourceRange,
 ) {
     let bar = [vk::ImageMemoryBarrier::default()
         .src_access_mask(Acc::TRANSFER_WRITE)
@@ -988,7 +1128,7 @@ pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
-        .subresource_range(COLOR_RANGE)];
+        .subresource_range(range)];
     let dst_stages = Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER);
     // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
     unsafe {
@@ -996,6 +1136,59 @@ pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
             cb,
             Stg::TRANSFER,
             dst_stages,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &bar,
+        );
+    }
+}
+
+/// Transitions a sampled 2D color texture from `TRANSFER_DST_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`.
+pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+) {
+    cmd_tex_to_shader_read_range(dev, cb, image, COLOR_RANGE);
+}
+
+pub(crate) fn cmd_image_barrier_range(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    old_layout: Lay,
+    new_layout: Lay,
+) {
+    let (src_stage, src_access) = match old_layout {
+        Lay::UNDEFINED => (Stg::TOP_OF_PIPE, Acc::empty()),
+        Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
+        _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
+    };
+    let (dst_stage, dst_access) = match new_layout {
+        Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
+        Lay::SHADER_READ_ONLY_OPTIMAL => (
+            Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER),
+            Acc::SHADER_READ,
+        ),
+        _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
+    };
+    let bar = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)];
+    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            src_stage,
+            dst_stage,
             vk::DependencyFlags::empty(),
             &[],
             &[],
@@ -1013,6 +1206,161 @@ pub(crate) struct MaxwellTexture2d {
 }
 
 impl MaxwellTexture2d {
+    pub(crate) fn create_uninitialized_general(
+        ctx: &VkHeadlessContext,
+        upload: &Maxwell3dTextureUpload<'_>,
+        anisotropy_supported: bool,
+        max_device_anisotropy: f32,
+    ) -> Res<Self> {
+        use viberden_shader::TexTarget;
+
+        let (image_type, view_type, flags) = match upload.target {
+            TexTarget::Color1D => (
+                vk::ImageType::TYPE_1D,
+                vk::ImageViewType::TYPE_1D,
+                vk::ImageCreateFlags::empty(),
+            ),
+            TexTarget::ColorArray1D => (
+                vk::ImageType::TYPE_1D,
+                vk::ImageViewType::TYPE_1D_ARRAY,
+                vk::ImageCreateFlags::empty(),
+            ),
+            TexTarget::Color2D | TexTarget::Color2DMs => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageViewType::TYPE_2D,
+                vk::ImageCreateFlags::empty(),
+            ),
+            TexTarget::ColorArray2D => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageViewType::TYPE_2D_ARRAY,
+                vk::ImageCreateFlags::empty(),
+            ),
+            TexTarget::Color3D => (
+                vk::ImageType::TYPE_3D,
+                vk::ImageViewType::TYPE_3D,
+                vk::ImageCreateFlags::empty(),
+            ),
+            TexTarget::ColorCube => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageViewType::CUBE,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
+            TexTarget::ColorArrayCube => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageViewType::CUBE_ARRAY,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
+        };
+        let (h, dev) = dev_handles(ctx)?;
+        let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED);
+        let img_info = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(image_type)
+            .format(upload.vk_format)
+            .extent(vk::Extent3D {
+                width: upload.width,
+                height: upload.height,
+                depth: upload.depth,
+            })
+            .mip_levels(upload.mip_levels)
+            .array_layers(upload.array_layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(Lay::UNDEFINED);
+        // SAFETY: `dev` is live and `img_info` uses validated dimensions/format.
+        let image =
+            unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+        // SAFETY: `image` belongs to `dev`.
+        let reqs = unsafe { dev.get_image_memory_requirements(image) };
+        let mem_idx = match crate::resources::find_memory_type(
+            &h.memory_properties,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        ) {
+            Ok(i) => i,
+            Err(e) => {
+                // SAFETY: Memory selection failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: `mem_idx` is valid for `reqs` on `dev`.
+        let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: Allocation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                return Err(vk_err("vkAllocateMemory", e));
+            }
+        };
+        // SAFETY: `image` and `memory` belong to `dev` with matching requirements.
+        if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
+            // SAFETY: Bind failed; destroy `image` then free `memory`.
+            unsafe { dev.destroy_image(image, None) };
+            // SAFETY: `image` is destroyed.
+            unsafe { dev.free_memory(memory, None) };
+            return Err(vk_err("vkBindImageMemory", e));
+        }
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: upload.aspect,
+            base_mip_level: 0,
+            level_count: upload.mip_levels,
+            base_array_layer: 0,
+            layer_count: upload.array_layers,
+        };
+        let components = vk::ComponentMapping {
+            r: upload.swizzle[0],
+            g: upload.swizzle[1],
+            b: upload.swizzle[2],
+            a: upload.swizzle[3],
+        };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(view_type)
+            .format(upload.vk_format)
+            .components(components)
+            .subresource_range(range);
+        // SAFETY: `image` is bound to valid device memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: View creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        let sampler_info = upload
+            .sampler
+            .to_vk_create_info(anisotropy_supported, max_device_anisotropy);
+        // SAFETY: `dev` is live and `sampler_info` is valid.
+        let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Sampler creation failed; `view`, `image`, and `memory` are unreferenced.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: `view` is destroyed.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateSampler", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            sampler,
+        })
+    }
+
     pub(crate) fn create_uninitialized(
         ctx: &VkHeadlessContext,
         width: u32,
@@ -1039,13 +1387,7 @@ impl MaxwellTexture2d {
                 return Err(vk_err("vkCreateImageView", e));
             }
         };
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(sampler_cfg.mag_filter.to_vk())
-            .min_filter(sampler_cfg.min_filter.to_vk())
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(sampler_cfg.address_u.to_vk())
-            .address_mode_v(sampler_cfg.address_v.to_vk())
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let sampler_info = sampler_cfg.to_vk_create_info(false, 1.0);
         // SAFETY: `dev` is live and `sampler_info` is valid.
         let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
             Ok(s) => s,
@@ -1371,17 +1713,20 @@ mod tests {
             binding: vs_base,
             cbuf_binding: None,
             cbuf_byte_offset: 0,
+            target: viberden_shader::TexTarget::Color2D,
         }];
         let fs = [
             Texture2dBinding {
                 binding: fs_base,
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                target: viberden_shader::TexTarget::Color2D,
             },
             Texture2dBinding {
                 binding: fs_base + 1,
                 cbuf_binding: None,
                 cbuf_byte_offset: 4,
+                target: viberden_shader::TexTarget::Color2D,
             },
         ];
         let merged = merge_tex2d_bindings(&vs, &fs, 2).unwrap();
@@ -1420,6 +1765,7 @@ mod tests {
                     binding: vs_base - 1,
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
+                    target: viberden_shader::TexTarget::Color2D,
                 }],
                 &[],
                 MAX_TEXTURE_2D_SLOTS
@@ -1435,6 +1781,7 @@ mod tests {
                     binding: fs_base + MAX_TEXTURE_2D_SLOTS,
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
+                    target: viberden_shader::TexTarget::Color2D,
                 }],
                 MAX_TEXTURE_2D_SLOTS
             ),
@@ -1449,11 +1796,13 @@ mod tests {
                         binding: vs_base,
                         cbuf_binding: None,
                         cbuf_byte_offset: 0,
+                        target: viberden_shader::TexTarget::Color2D,
                     },
                     Texture2dBinding {
                         binding: vs_base,
                         cbuf_binding: None,
                         cbuf_byte_offset: 4,
+                        target: viberden_shader::TexTarget::Color2D,
                     },
                 ],
                 &[],
@@ -1599,6 +1948,8 @@ mod tests {
                 depth_clamp_enable: false,
                 lower_left_frag_coord_height_bits: None,
                 mandated_early_z: false,
+                vs_unnormalized_tex_mask: 0,
+                fs_unnormalized_tex_mask: 0,
             }
         );
         let d_off_a = super::DepthState {
@@ -1769,5 +2120,84 @@ mod tests {
             prev = f;
         }
         assert_eq!(prev.to_bits(), 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn w22c_sampler_config_to_vk_create_info() {
+        use super::{Maxwell3dBorderColor, Maxwell3dMipmapMode};
+
+        let def = Maxwell3dSamplerConfig::default();
+        let def_ci = def.to_vk_create_info(true, 16.0);
+        assert_eq!(def_ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
+        assert_eq!(def_ci.address_mode_w, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert_eq!(def_ci.anisotropy_enable, vk::FALSE);
+        assert_eq!(def_ci.compare_enable, vk::FALSE);
+        assert_eq!(
+            def_ci.border_color,
+            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        );
+
+        let full = Maxwell3dSamplerConfig {
+            min_filter: Maxwell3dFilter::Linear,
+            mag_filter: Maxwell3dFilter::Linear,
+            mipmap_mode: Maxwell3dMipmapMode::Linear,
+            address_u: Maxwell3dAddressMode::ClampToBorder,
+            address_v: Maxwell3dAddressMode::MirrorClampToEdge,
+            address_w: Maxwell3dAddressMode::Repeat,
+            mip_lod_bias_bits: 1.5_f32.to_bits(),
+            min_lod_bits: 0.5_f32.to_bits(),
+            max_lod_bits: 4.0_f32.to_bits(),
+            compare_op: Some(CompareOp::LessOrEqual),
+            max_anisotropy_bits: 8.0_f32.to_bits(),
+            border_color: Maxwell3dBorderColor::IntOpaqueWhite,
+        };
+        let full_ci = full.to_vk_create_info(true, 16.0);
+        assert_eq!(full_ci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(
+            full_ci.address_mode_u,
+            vk::SamplerAddressMode::CLAMP_TO_BORDER
+        );
+        assert_eq!(
+            full_ci.address_mode_v,
+            vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
+        );
+        assert_eq!(full_ci.address_mode_w, vk::SamplerAddressMode::REPEAT);
+        assert_eq!(full_ci.mip_lod_bias.to_bits(), 1.5_f32.to_bits());
+        assert_eq!(full_ci.min_lod.to_bits(), 0.5_f32.to_bits());
+        assert_eq!(full_ci.max_lod.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(full_ci.compare_enable, vk::TRUE);
+        assert_eq!(full_ci.compare_op, vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(full_ci.anisotropy_enable, vk::TRUE);
+        assert_eq!(full_ci.max_anisotropy.to_bits(), 8.0_f32.to_bits());
+        assert_eq!(full_ci.border_color, vk::BorderColor::INT_OPAQUE_WHITE);
+
+        for (bc, exp) in [
+            (
+                Maxwell3dBorderColor::FloatTransparentBlack,
+                vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+            ),
+            (
+                Maxwell3dBorderColor::IntTransparentBlack,
+                vk::BorderColor::INT_TRANSPARENT_BLACK,
+            ),
+            (
+                Maxwell3dBorderColor::FloatOpaqueBlack,
+                vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            ),
+            (
+                Maxwell3dBorderColor::IntOpaqueBlack,
+                vk::BorderColor::INT_OPAQUE_BLACK,
+            ),
+            (
+                Maxwell3dBorderColor::FloatOpaqueWhite,
+                vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            ),
+            (
+                Maxwell3dBorderColor::IntOpaqueWhite,
+                vk::BorderColor::INT_OPAQUE_WHITE,
+            ),
+        ] {
+            assert_eq!(bc.to_vk(), exp);
+        }
     }
 }

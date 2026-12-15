@@ -527,7 +527,7 @@ impl<R: Read + Seek + Send> BktrPatchedRomFsStorage<R> {
             patch_reader: Mutex::new(patch_reader),
             patch_stream_section_base,
             patch_nca_section_offset: patch_region.section_nca_offset,
-            patch_data_size: bktr.aes_ctr_ex_offset,
+            patch_data_size: bktr.indirect_offset,
             patch_crypto: patch_region.crypto,
             indirect,
             aes_ctr_ex,
@@ -1380,11 +1380,12 @@ mod tests {
             ),
             Err(ContainerError::OutOfBounds { .. })
         ));
-        // Relocation starts at (aes_off - 16): 16 bytes reaches exact patch_data_size (ok), 17 fails closed.
+        // Relocation starts at (ind_off - 16) == 0: 16 bytes reaches exact patch_data_size (ok),
+        // 17 bytes crosses into IndirectStorage metadata and fails closed with FS_OUT_OF_RANGE.
         let (tail_hdr, tail_tbl) = build_synthetic_bktr_indirect(
             &[BktrRelocationEntry {
                 virt_offset: 0,
-                phys_offset: aes_off.saturating_sub(16),
+                phys_offset: ind_off.saturating_sub(16),
                 is_patch: true,
             }],
             32,

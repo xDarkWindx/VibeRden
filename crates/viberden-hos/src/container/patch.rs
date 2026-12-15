@@ -248,7 +248,8 @@ pub fn parse_pchtxt(text: &str) -> Result<ParsedPatch, PatchError> {
             continue;
         }
         if let Some(directive) = line.strip_prefix('@') {
-            if let Some(bid) = directive.strip_prefix("nsobid-") {
+            let dir_lower = directive.to_ascii_lowercase();
+            if let Some(bid) = dir_lower.strip_prefix("nsobid-") {
                 let trimmed = bid.trim();
                 if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(PatchError::InvalidSyntax {
@@ -257,15 +258,15 @@ pub fn parse_pchtxt(text: &str) -> Result<ParsedPatch, PatchError> {
                     });
                 }
                 nso_build_id = Some(trimmed.to_ascii_uppercase());
-            } else if directive == "enabled" {
+            } else if dir_lower == "enabled" {
                 enabled = true;
-            } else if directive == "disabled" {
+            } else if dir_lower == "disabled" {
                 enabled = false;
-            } else if directive == "stop" {
+            } else if dir_lower == "stop" {
                 break;
-            } else if let Some(flag_rest) = directive.strip_prefix("flag ") {
+            } else if let Some(flag_rest) = dir_lower.strip_prefix("flag ") {
                 offset_shift = parse_pchtxt_flag(flag_rest.trim(), offset_shift, line_no)?;
-            } else if directive == "little-endian" || directive == "big-endian" {
+            } else if dir_lower == "little-endian" || dir_lower == "big-endian" {
                 // Recognized Atmosphère endianness markers (byte sequences are already raw hex).
             } else {
                 return Err(PatchError::InvalidSyntax {
@@ -465,20 +466,20 @@ mod tests {
     #[test]
     fn pchtxt_parses_nsobid_enabled_disabled_offset_shift_and_stop() {
         let text = "\u{feff}\
-            @nsobid-deadbeef01234567\n\
+            @NSOBID-deadbeef01234567\n\
             // disabled before @enabled\n\
             00000000 FFFFFFFF\n\
-            @little-endian\n\
+            @LITTLE-ENDIAN\n\
             @big-endian\n\
-            @enabled\n\
-            @flag offset_shift 0x04\n\
+            @ENABLED\n\
+            @FLAG OFFSET_SHIFT 0x04\n\
             00000004 1f2003d5 // inline comment\n\
-            @disabled\n\
+            @DISABLED\n\
             00000008 DEADBEEF\n\
             @enabled\n\
             @flag offset_shift -0x02\n\
             00000004 AA BB\n\
-            @stop\n\
+            @STOP\n\
             00000000 00000000\n";
 
         let parsed = parse_pchtxt(text).expect("parse pchtxt");

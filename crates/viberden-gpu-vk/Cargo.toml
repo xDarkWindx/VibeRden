@@ -11,6 +11,7 @@ ash = { version = "0.38.0", default-features = false, features = ["loaded", "deb
 viberden-gpu-core = { path = "../viberden-gpu-core" }
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-policy = { path = "../viberden-policy" }
+viberden-session = { path = "../viberden-session" }
 viberden-shader = { path = "../viberden-shader" }
 viberden-types = { path = "../viberden-types" }
 

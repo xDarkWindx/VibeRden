@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
+use viberden_session::VSyncMode;
 use viberden_types::GpuFenceSeq;
 
 use crate::context::VkHeadlessContext;
@@ -40,6 +41,59 @@ pub(crate) struct RetiredSwapchain {
     pub(crate) proof: RetirementProof,
 }
 
+/// Outcome of negotiating a Vulkan present mode from a requested [`VSyncMode`].
+///
+/// Returned explicitly so callers always log fallback from the requested mode to `FIFO`
+/// (nothing fails or degrades silently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentModeSelection {
+    /// Requested vertical-sync mode.
+    pub requested: VSyncMode,
+    /// Negotiated vertical-sync mode actually selected for the swapchain.
+    pub actual: VSyncMode,
+    /// Corresponding Vulkan `VkPresentModeKHR` (`pub(crate)` to keep `ash::vk` internal).
+    pub(crate) vk_mode: vk::PresentModeKHR,
+    /// `true` when `requested` was not supported by the surface and fell back to `FIFO`.
+    pub fell_back: bool,
+}
+
+/// Maps a declarative [`VSyncMode`] to its canonical Vulkan [`vk::PresentModeKHR`].
+#[must_use]
+pub(crate) const fn vsync_mode_to_vk(mode: VSyncMode) -> vk::PresentModeKHR {
+    match mode {
+        VSyncMode::Fifo => vk::PresentModeKHR::FIFO,
+        VSyncMode::FifoRelaxed => vk::PresentModeKHR::FIFO_RELAXED,
+        VSyncMode::Mailbox => vk::PresentModeKHR::MAILBOX,
+        VSyncMode::Immediate => vk::PresentModeKHR::IMMEDIATE,
+    }
+}
+
+/// Negotiates a Vulkan present mode from `requested` against the surface's `supported` list,
+/// falling back deterministically to `FIFO` when `requested` is unavailable.
+pub(crate) fn negotiate_present_mode(
+    requested: VSyncMode,
+    supported: &[vk::PresentModeKHR],
+) -> Res<PresentModeSelection> {
+    let target = vsync_mode_to_vk(requested);
+    if supported.contains(&target) {
+        return Ok(PresentModeSelection {
+            requested,
+            actual: requested,
+            vk_mode: target,
+            fell_back: false,
+        });
+    }
+    if supported.contains(&vk::PresentModeKHR::FIFO) {
+        return Ok(PresentModeSelection {
+            requested,
+            actual: VSyncMode::Fifo,
+            vk_mode: vk::PresentModeKHR::FIFO,
+            fell_back: true,
+        });
+    }
+    Err(E::MissingBaselineFeature("swapchain_fifo_present_mode"))
+}
+
 /// Purely negotiated `VkSwapchainCreateInfoKHR` parameters derived from surface queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SwapchainSurfaceParams {
@@ -50,6 +104,7 @@ pub(crate) struct SwapchainSurfaceParams {
     pub(crate) pre_transform: vk::SurfaceTransformFlagsKHR,
     pub(crate) composite_alpha: vk::CompositeAlphaFlagsKHR,
     pub(crate) present_mode: vk::PresentModeKHR,
+    pub(crate) present_mode_selection: PresentModeSelection,
 }
 
 /// Validates requested swapchain parameters against queried Vulkan surface capabilities/modes (`I6`).
@@ -65,6 +120,33 @@ pub(crate) fn select_swapchain_surface_params(
     height: u32,
     format: PixelFormat,
     max_image_dimension_2d: u32,
+) -> Res<SwapchainSurfaceParams> {
+    select_swapchain_surface_params_with_vsync(
+        caps,
+        formats,
+        present_modes,
+        width,
+        height,
+        format,
+        max_image_dimension_2d,
+        VSyncMode::Fifo,
+    )
+}
+
+/// Validates requested swapchain parameters with explicit [`VSyncMode`] present-mode negotiation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure surface-query negotiation helper taking queried Vulkan surface properties directly"
+)]
+pub(crate) fn select_swapchain_surface_params_with_vsync(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    formats: &[vk::SurfaceFormatKHR],
+    present_modes: &[vk::PresentModeKHR],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    max_image_dimension_2d: u32,
+    vsync: VSyncMode,
 ) -> Res<SwapchainSurfaceParams> {
     if width == 0 || height == 0 {
         return Err(E::InvalidSwapchainExtent { width, height });
@@ -120,9 +202,7 @@ pub(crate) fn select_swapchain_surface_params(
     .into_iter()
     .find(|&flag| caps.supported_composite_alpha.contains(flag))
     .ok_or(E::MissingBaselineFeature("swapchain_composite_alpha"))?;
-    if !present_modes.contains(&vk::PresentModeKHR::FIFO) {
-        return Err(E::MissingBaselineFeature("swapchain_fifo_present_mode"));
-    }
+    let present_mode_selection = negotiate_present_mode(vsync, present_modes)?;
     Ok(SwapchainSurfaceParams {
         format: surf_fmt.format,
         color_space: surf_fmt.color_space,
@@ -130,7 +210,8 @@ pub(crate) fn select_swapchain_surface_params(
         extent: vk::Extent2D { width, height },
         pre_transform,
         composite_alpha,
-        present_mode: vk::PresentModeKHR::FIFO,
+        present_mode: present_mode_selection.vk_mode,
+        present_mode_selection,
     })
 }
 
@@ -832,6 +913,12 @@ mod tests {
                 pre_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
                 composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
                 present_mode: vk::PresentModeKHR::FIFO,
+                present_mode_selection: super::PresentModeSelection {
+                    requested: viberden_session::VSyncMode::Fifo,
+                    actual: viberden_session::VSyncMode::Fifo,
+                    vk_mode: vk::PresentModeKHR::FIFO,
+                    fell_back: false,
+                },
             }
         );
 
@@ -1585,5 +1672,92 @@ mod tests {
         hook.suspend();
         hook.detach().unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn negotiate_present_mode_maps_all_vsync_modes_and_falls_back_to_fifo() {
+        use super::{negotiate_present_mode, select_swapchain_surface_params_with_vsync};
+        use viberden_session::VSyncMode;
+
+        let all_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::FIFO_RELAXED,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+        ];
+        for (mode, expected_vk) in [
+            (VSyncMode::Fifo, vk::PresentModeKHR::FIFO),
+            (VSyncMode::FifoRelaxed, vk::PresentModeKHR::FIFO_RELAXED),
+            (VSyncMode::Mailbox, vk::PresentModeKHR::MAILBOX),
+            (VSyncMode::Immediate, vk::PresentModeKHR::IMMEDIATE),
+        ] {
+            let sel = negotiate_present_mode(mode, &all_modes).unwrap();
+            assert_eq!(sel.requested, mode);
+            assert_eq!(sel.actual, mode);
+            assert_eq!(sel.vk_mode, expected_vk);
+            assert!(!sel.fell_back);
+        }
+
+        let fifo_only = [vk::PresentModeKHR::FIFO];
+        for mode in [
+            VSyncMode::FifoRelaxed,
+            VSyncMode::Mailbox,
+            VSyncMode::Immediate,
+        ] {
+            let sel = negotiate_present_mode(mode, &fifo_only).unwrap();
+            assert_eq!(sel.requested, mode);
+            assert_eq!(sel.actual, VSyncMode::Fifo);
+            assert_eq!(sel.vk_mode, vk::PresentModeKHR::FIFO);
+            assert!(sel.fell_back);
+        }
+
+        // Missing FIFO fails closed.
+        assert_eq!(
+            negotiate_present_mode(VSyncMode::Mailbox, &[vk::PresentModeKHR::IMMEDIATE]),
+            Err(VkBackendError::MissingBaselineFeature(
+                "swapchain_fifo_present_mode"
+            ))
+        );
+
+        // select_swapchain_surface_params_with_vsync propagates negotiated mode + selection.
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 4,
+            current_extent: vk::Extent2D {
+                width: 1280,
+                height: 720,
+            },
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 4096,
+                height: 4096,
+            },
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            supported_usage_flags: vk::ImageUsageFlags::TRANSFER_DST,
+            ..Default::default()
+        };
+        let fmts = [vk::SurfaceFormatKHR {
+            format: vk::Format::R8G8B8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let params = select_swapchain_surface_params_with_vsync(
+            &caps,
+            &fmts,
+            &all_modes,
+            1280,
+            720,
+            PixelFormat::Rgba8Unorm,
+            4096,
+            VSyncMode::Mailbox,
+        )
+        .unwrap();
+        assert_eq!(params.present_mode, vk::PresentModeKHR::MAILBOX);
+        assert_eq!(params.present_mode_selection.actual, VSyncMode::Mailbox);
+        assert!(!params.present_mode_selection.fell_back);
     }
 }

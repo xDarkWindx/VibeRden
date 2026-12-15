@@ -68,6 +68,7 @@ pub use seams::{
     validate_swapchain_format,
 };
 pub use shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words};
+pub use swapchain::PresentModeSelection;
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).
 #[derive(Debug, Clone, PartialEq, Eq)]

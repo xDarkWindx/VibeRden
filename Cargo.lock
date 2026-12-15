@@ -338,6 +338,7 @@ dependencies = [
  "viberden-gpu-core",
  "viberden-hw-spec",
  "viberden-policy",
+ "viberden-session",
  "viberden-shader",
  "viberden-types",
 ]

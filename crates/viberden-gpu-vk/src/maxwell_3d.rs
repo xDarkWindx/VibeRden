@@ -485,7 +485,8 @@ impl Maxwell3dDeviceLimits {
             supports_robust_buffer_access2: self.robust_buffer_access2,
             supports_image_cube_array: self.image_cube_array(),
             supports_image_gather_extended: self.shader_image_gather_extended(),
-            supports_shader_viewport_index_layer: self.shader_viewport_index_layer,
+            // Fail-closed per #298 [B1] until multi-viewport / layered rendering is wired in 3D pipelines.
+            supports_shader_viewport_index_layer: false,
             supports_storage_image_read_without_format: self.storage_image_read_without_format,
             supports_storage_image_write_without_format: self.storage_image_write_without_format,
             // Fail-closed per #292 [B3] until user_clip_enable/user_clip_op is wired.
@@ -497,12 +498,29 @@ impl Maxwell3dDeviceLimits {
         }
     }
 
+    /// Computes the effective worst-case subgroup size from Vulkan 1.1 `subgroup_size` and
+    /// Vulkan 1.3 `max_subgroup_size` so Wave64-capable GPUs always use 32-lane warp partitioning.
+    #[must_use]
+    pub(crate) const fn effective_device_subgroup_size(
+        subgroup_size: u32,
+        max_subgroup_size: u32,
+    ) -> u32 {
+        if max_subgroup_size > subgroup_size {
+            max_subgroup_size
+        } else {
+            subgroup_size
+        }
+    }
+
     pub(crate) fn from_context(context: &VkHeadlessContext) -> Res<Self> {
         let (h, _) = dev_handles(context)?;
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
-        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.1+ handles and `props2`
-        // points to valid stack-allocated `subgroup_props` for the duration of the call.
+        let mut subgroup_size_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut subgroup_props)
+            .push_next(&mut subgroup_size_ctrl);
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.3 handles and `props2`
+        // points to valid stack-allocated subgroup property structs for the duration of the call.
         unsafe {
             h.instance
                 .get_physical_device_properties2(h.physical_device, &mut props2);
@@ -559,7 +577,10 @@ impl Maxwell3dDeviceLimits {
         out.shader_clip_distance = context.shader_clip_distance_enabled();
         out.geometry_shader = context.geometry_shader_enabled();
         out.multi_viewport = context.multi_viewport_enabled();
-        out.subgroup_size = subgroup_props.subgroup_size;
+        out.subgroup_size = Self::effective_device_subgroup_size(
+            subgroup_props.subgroup_size,
+            subgroup_size_ctrl.max_subgroup_size,
+        );
         out.subgroup_supported_operations = subgroup_props.supported_operations;
         out.subgroup_supported_stages = subgroup_props.supported_stages;
         Ok(out)
@@ -13541,7 +13562,8 @@ mod tests {
         lim.geometry_shader = true;
         lim.multi_viewport = true;
         let caps = lim.to_shader_device_caps();
-        assert!(caps.supports_shader_viewport_index_layer);
+        // Fail-closed per #298 [B1] and #292 [B3] even when device features are queried true.
+        assert!(!caps.supports_shader_viewport_index_layer);
         assert!(caps.supports_storage_image_read_without_format);
         assert!(caps.supports_storage_image_write_without_format);
         assert!(caps.supports_geometry_shader);
@@ -13564,14 +13586,19 @@ mod tests {
 
     #[test]
     fn rtx_w24a_vs_layer_viewport_index_and_clip_distance() {
-        // Live RX 9070 XT draw verifying real DeviceCaps feature propagation and VS outputs for
-        // Layer (0x064), ViewportIndex (0x068), and ClipDistance0 (0x2C0) with 0 VL errors.
+        // Live RX 9070 XT draw verifying real device feature queries while VS Layer (0x064),
+        // ViewportIndex (0x068), and ClipDistance0 (0x2C0) all fail closed (#298 [B1], #292 [B3])
+        // with 0 VL errors.
         let mut session = w22c_open_2x2_rgba_session();
         let limits = session.device_limits();
         let caps = limits.to_shader_device_caps();
         assert!(
-            caps.supports_shader_viewport_index_layer,
+            limits.shader_viewport_index_layer,
             "RX 9070 XT supports Vulkan 1.2 shaderOutputViewportIndex + shaderOutputLayer"
+        );
+        assert!(
+            !caps.supports_shader_viewport_index_layer,
+            "supports_shader_viewport_index_layer stays fail-closed until multi-viewport/layered 3D is wired"
         );
         assert!(
             caps.supports_storage_image_read_without_format
@@ -13581,36 +13608,43 @@ mod tests {
         assert!(limits.shader_clip_distance);
         assert!(limits.geometry_shader);
         assert!(limits.multi_viewport);
+        assert!(!caps.supports_shader_clip_distance);
 
-        // VS writes Position (0x70..0x7C), Layer = 0 (0x64), and ViewportIndex = 0 (0x68).
-        let vs_pass = build_stream(
+        let vs_layer = build_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
             &[
                 enc_ald(0, 0x80, 3),
                 enc_ast(0, 0x70, 3),
-                enc_mov32i(4, 0),
-                enc_ast(4, 0x64, 0), // Layer = 0
-                enc_ast(4, 0x68, 0), // ViewportIndex = 0
+                enc_mov32i(4, 1),
+                enc_ast(4, 0x64, 0), // Layer = 1 -> rejected fail-closed (#298 [B1])
                 enc_exit(),
             ],
         );
-        // ClipDistance0 (0x2C0) must fail closed under supports_shader_clip_distance == false (#292 [B3]).
-        assert!(!caps.supports_shader_clip_distance);
+        let vs_viewport = build_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_mov32i(4, 1),
+                enc_ast(4, 0x68, 0), // ViewportIndex = 1 -> rejected fail-closed (#298 [B1])
+                enc_exit(),
+            ],
+        );
         let vs_clip = build_stream(
             MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
             &[
                 enc_ald(0, 0x80, 3),
                 enc_ast(0, 0x70, 3),
                 enc_mov32i(5, (-1.0_f32).to_bits()),
-                enc_ast(5, 0x2C0, 0), // ClipDistance[0] -> rejected fail-closed
+                enc_ast(5, 0x2C0, 0), // ClipDistance[0] -> rejected fail-closed (#292 [B3])
                 enc_exit(),
             ],
         );
         let fs_green = fs_solid_color(0.0, 1.0, 0.0, 1.0);
         let layout = pos_only_layout();
         let verts = fullscreen_triangle_verts();
-        let desc_pass = Maxwell3dDrawDesc {
-            vs_bytecode: &vs_pass,
+        let base_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_layer,
             fs_bytecode: &fs_green,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
@@ -13624,22 +13658,24 @@ mod tests {
             rasterizer_state: RasterizerState::default(),
         };
         session.clear_target(Some([0.0; 4]), None).unwrap();
-        session.draw_arrays(&desc_pass, 3, 0).unwrap();
-        let px = session.readback_rgba().unwrap();
-        assert_eq!([px[0], px[1], px[2], px[3]], [0, 255, 0, 255]);
-
-        let desc_clip = Maxwell3dDrawDesc {
-            vs_bytecode: &vs_clip,
-            ..desc_pass
-        };
-        let clip_err = session.draw_arrays(&desc_clip, 3, 0).unwrap_err();
-        assert!(
-            matches!(
-                clip_err,
-                VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
-            ),
-            "expected UnsupportedFeature fail-closed for ClipDistance, got {clip_err:?}"
-        );
+        for (label, vs) in [
+            ("Layer", &vs_layer),
+            ("ViewportIndex", &vs_viewport),
+            ("ClipDistance", &vs_clip),
+        ] {
+            let desc = Maxwell3dDrawDesc {
+                vs_bytecode: vs,
+                ..base_desc
+            };
+            let err = session.draw_arrays(&desc, 3, 0).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    VkBackendError::Shader(viberden_shader::ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected UnsupportedFeature fail-closed for VS {label}, got {err:?}"
+            );
+        }
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 
@@ -13647,7 +13683,24 @@ mod tests {
     fn w24_delta1_b1_subgroup_caps_propagation_and_validation() {
         use super::validate_spirv_subgroup_caps;
 
-        // 1. Real subgroup_size propagates into ShaderDeviceCaps (Wave64 vs Wave32).
+        // 1. Real subgroup_size propagates into ShaderDeviceCaps (Wave64 vs Wave32), and
+        //    effective_device_subgroup_size takes max(subgroup_size, max_subgroup_size) (#298 [B2]).
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_device_subgroup_size(32, 64),
+            64
+        );
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_device_subgroup_size(64, 32),
+            64
+        );
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_device_subgroup_size(32, 0),
+            32
+        );
+        assert_eq!(
+            Maxwell3dDeviceLimits::effective_device_subgroup_size(32, 32),
+            32
+        );
         let mut lim = test_device_limits();
         assert_eq!(lim.to_shader_device_caps().subgroup_size, 32);
         lim.subgroup_size = 64;

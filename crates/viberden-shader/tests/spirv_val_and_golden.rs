@@ -3394,3 +3394,53 @@ fn spirv_val_validates_w22b_mandated_early_z_and_fails_closed_with_frag_depth() 
         Err(ShaderError::UnsupportedFeature { .. })
     ));
 }
+
+#[test]
+fn spirv_val_validates_w22b_ssbo_ldg64_stg64_subword_and_predicated_atom() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    // LDG.E.sz dest, [addr + imm24] (0xEED0 | bit 45 = .E; sz: 0=U8, 2=U16, 4=B32, 5=B64)
+    let enc_ldg = |dest: u64, addr: u64, sz: u64, imm24: i32| -> u64 {
+        (0xEED0u64 << 48)
+            | (sz << 48)
+            | (1u64 << 45)
+            | ((u64::from(imm24.cast_unsigned()) & 0xFF_FFFF) << 20)
+            | PRED_PT
+            | (addr << 8)
+            | dest
+    };
+    let enc_stg64 = |src: u64, addr: u64, imm24: i32| -> u64 {
+        (0xEED8u64 << 48)
+            | (5u64 << 48)
+            | (1u64 << 45)
+            | ((u64::from(imm24.cast_unsigned()) & 0xFF_FFFF) << 20)
+            | PRED_PT
+            | (addr << 8)
+            | src
+    };
+    // @P0 ATOM.E.ADD.U32 R10, [R6], R12 (bit 48 = .E)
+    let atom_pred_p0: u64 = (0xED00u64 << 48) | (1u64 << 48) | (12u64 << 20) | (6u64 << 8) | 0xAu64;
+    // ISETP.NE.AND P0, PT, R12, RZ, PT
+    let isetp_ne: u64 =
+        (0x5B60u64 << 48) | (5u64 << 49) | PRED_PT | (255u64 << 20) | (12u64 << 8) | (7u64 << 3);
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(6, 0, 0),
+            enc_ldc_b32(7, 0, 4),
+            enc_mov32i(12, 1),
+            enc_ldg(0, 6, 0, 3),  // LDG.E.U8 R0, [R6 + 3]
+            enc_ldg(1, 6, 2, 2),  // LDG.E.U16 R1, [R6 + 2]
+            enc_ldg(2, 6, 4, -4), // LDG.E.32 R2, [R6 - 4]
+            enc_ldg(8, 6, 5, 0),  // LDG.E.64 R8, [R6 + 0]
+            enc_stg64(8, 6, 0),   // STG.E.64 [R6 + 0], R8
+            isetp_ne,
+            atom_pred_p0,
+            enc_mov32i(3, 1.0_f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+    assert_eq!(res.resources.ssbos.len(), 1);
+    assert_eq!(res.resources.ssbos[0].min_byte_range, 8);
+    assert_spirv_val_ok("w22b_ssbo_ldg64_stg64_subword_pred_atom", &res.spirv);
+}

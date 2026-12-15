@@ -210,45 +210,12 @@ pub fn collect_resources(
                 Inst::Discard => {
                     uses_discard = true;
                 }
-                Inst::LoadGlobalU32 {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    byte_offset,
-                } => {
-                    let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
-                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset.saturating_add(4));
-                    let min_range = static_ssbo_min_range(program, byte_offset);
-                    let entry = ssbo_map
-                        .entry((cbuf_binding, cbuf_byte_offset))
-                        .or_insert((false, 4));
-                    entry.1 = entry.1.max(min_range);
-                }
-                Inst::StoreGlobalU32 {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    byte_offset,
-                    ..
-                }
-                | Inst::AtomicGlobalU32 {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    byte_offset,
-                    ..
-                }
-                | Inst::AtomicGlobalCasU32 {
-                    cbuf_binding,
-                    cbuf_byte_offset,
-                    byte_offset,
-                    ..
-                } => {
-                    let cbuf_entry = cbuf_max.entry(cbuf_binding).or_insert(0);
-                    *cbuf_entry = (*cbuf_entry).max(cbuf_byte_offset.saturating_add(4));
-                    let min_range = static_ssbo_min_range(program, byte_offset);
-                    let entry = ssbo_map
-                        .entry((cbuf_binding, cbuf_byte_offset))
-                        .or_insert((true, 4));
-                    entry.0 = true;
-                    entry.1 = entry.1.max(min_range);
+                Inst::LoadGlobalU32 { .. }
+                | Inst::SsboInBounds { .. }
+                | Inst::StoreGlobalU32 { .. }
+                | Inst::AtomicGlobalU32 { .. }
+                | Inst::AtomicGlobalCasU32 { .. } => {
+                    record_ssbo_inst(program, &node.inst, &mut cbuf_max, &mut ssbo_map);
                 }
                 Inst::LoadLocalMemU32 { word_index }
                 | Inst::StoreLocalMemU32 { word_index, .. } => {
@@ -398,9 +365,69 @@ fn finalize_collected_resources(
     Ok(())
 }
 
-fn static_ssbo_min_range(program: &IrProgram, byte_offset: ValueId) -> u32 {
+fn record_ssbo_inst(
+    program: &IrProgram,
+    inst: &Inst,
+    cbuf_max: &mut BTreeMap<u32, u32>,
+    ssbo_map: &mut BTreeMap<(u32, u32), (bool, u32)>,
+) {
+    let (key, byte_offset, width_bytes, writable) = match *inst {
+        Inst::LoadGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            access_bytes,
+        } => (
+            (cbuf_binding, cbuf_byte_offset),
+            byte_offset,
+            u32::from(access_bytes),
+            false,
+        ),
+        Inst::SsboInBounds {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            width_bytes,
+        } => (
+            (cbuf_binding, cbuf_byte_offset),
+            byte_offset,
+            width_bytes,
+            false,
+        ),
+        Inst::StoreGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            ..
+        }
+        | Inst::AtomicGlobalU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            ..
+        }
+        | Inst::AtomicGlobalCasU32 {
+            cbuf_binding,
+            cbuf_byte_offset,
+            byte_offset,
+            ..
+        } => ((cbuf_binding, cbuf_byte_offset), byte_offset, 4, true),
+        _ => return,
+    };
+    let cbuf_entry = cbuf_max.entry(key.0).or_insert(0);
+    *cbuf_entry = (*cbuf_entry).max(key.1.saturating_add(4));
+    let min_range = static_ssbo_min_range(program, byte_offset, width_bytes);
+    let entry = ssbo_map.entry(key).or_insert((writable, 4));
+    entry.0 |= writable;
+    entry.1 = entry.1.max(min_range);
+}
+
+fn static_ssbo_min_range(program: &IrProgram, byte_offset: ValueId, width_bytes: u32) -> u32 {
     match program.get_inst(byte_offset).map(|n| &n.inst) {
-        Some(Inst::ConstU32(off)) => off.saturating_add(4),
+        Some(Inst::ConstU32(off)) if off.cast_signed() >= 0 => {
+            let end = off.saturating_add(width_bytes);
+            end.saturating_add(3) & !3
+        }
         _ => 4,
     }
 }
@@ -1254,5 +1281,83 @@ mod tests {
             collect_resources(&mut p_sh_max, &mut budget),
             Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("MAX_SHARED_MEM_WORDS")
         ));
+    }
+
+    #[test]
+    fn w22b_b2_ssbo_min_range_negative_subword_and_standalone_in_bounds() {
+        let mut budget = IrPassBudget::new(1024);
+
+        // 1. Negative static offset (-4 = 0xFFFF_FFFC) must yield min_byte_range == 4, not u32::MAX.
+        let mut p_neg = IrProgram::new(ShaderStage::Fragment);
+        let b0 = p_neg.new_block();
+        let neg4 = p_neg.emit(
+            b0,
+            Some(IrType::U32),
+            Inst::ConstU32((-4i32).cast_unsigned()),
+        );
+        p_neg.emit(
+            b0,
+            Some(IrType::U32),
+            Inst::LoadGlobalU32 {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                byte_offset: neg4,
+                access_bytes: 4,
+            },
+        );
+        p_neg.emit(b0, None, Inst::Return);
+        collect_resources(&mut p_neg, &mut budget).unwrap();
+        assert_eq!(p_neg.resources.ssbos.len(), 1);
+        assert_eq!(p_neg.resources.ssbos[0].min_byte_range, 4);
+
+        // 2. Sub-word LDG.U8 [R6+3] and LDG.U16 [R6+2] fit in 4 B; [R6+4]/[R6+3] need 8 B.
+        for (off, access_bytes, expected_min) in [
+            (0u32, 1u8, 4u32),
+            (3, 1, 4),
+            (4, 1, 8),
+            (2, 2, 4),
+            (3, 2, 8),
+        ] {
+            let mut p = IrProgram::new(ShaderStage::Fragment);
+            let blk = p.new_block();
+            let off_id = p.emit(blk, Some(IrType::U32), Inst::ConstU32(off));
+            p.emit(
+                blk,
+                Some(IrType::U32),
+                Inst::LoadGlobalU32 {
+                    cbuf_binding: 0,
+                    cbuf_byte_offset: 0,
+                    byte_offset: off_id,
+                    access_bytes,
+                },
+            );
+            p.emit(blk, None, Inst::Return);
+            collect_resources(&mut p, &mut budget).unwrap();
+            assert_eq!(
+                p.resources.ssbos[0].min_byte_range, expected_min,
+                "off={off} access_bytes={access_bytes}"
+            );
+        }
+
+        // 3. Standalone Inst::SsboInBounds registers SSBO (read-only) and reserves cbuf_byte_offset + 4.
+        let mut p_ib = IrProgram::new(ShaderStage::Fragment);
+        let blk = p_ib.new_block();
+        let off4 = p_ib.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        p_ib.emit(
+            blk,
+            Some(IrType::U1),
+            Inst::SsboInBounds {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0x0C,
+                byte_offset: off4,
+                width_bytes: 8,
+            },
+        );
+        p_ib.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_ib, &mut budget).unwrap();
+        assert_eq!(p_ib.resources.ssbos.len(), 1);
+        assert!(!p_ib.resources.ssbos[0].writable);
+        assert_eq!(p_ib.resources.ssbos[0].min_byte_range, 12);
+        assert!(p_ib.resources.cbufs[0].max_byte_offset >= 16);
     }
 }

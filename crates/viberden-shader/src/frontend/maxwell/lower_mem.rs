@@ -186,25 +186,27 @@ impl LowerCtx<'_> {
                         cbuf_binding,
                         cbuf_byte_offset,
                         byte_offset,
+                        access_bytes: 4,
                     },
                 );
                 self.write_u32(desc.dest_reg, val, guard);
             }
             GlobalMemSize::U8 | GlobalMemSize::S8 | GlobalMemSize::U16 | GlobalMemSize::S16 => {
+                let (access_bytes, width, signed, mask) = match desc.size {
+                    GlobalMemSize::U8 => (1u8, 8u32, false, 24u32),
+                    GlobalMemSize::S8 => (1u8, 8u32, true, 24u32),
+                    GlobalMemSize::U16 => (2u8, 16u32, false, 16u32),
+                    _ => (2u8, 16u32, true, 16u32),
+                };
                 let word = self.emit(
                     Some(IrType::U32),
                     Inst::LoadGlobalU32 {
                         cbuf_binding,
                         cbuf_byte_offset,
                         byte_offset,
+                        access_bytes,
                     },
                 );
-                let (width, signed, mask) = match desc.size {
-                    GlobalMemSize::U8 => (8u32, false, 24u32),
-                    GlobalMemSize::S8 => (8u32, true, 24u32),
-                    GlobalMemSize::U16 => (16u32, false, 16u32),
-                    _ => (16u32, true, 16u32),
-                };
                 let addr_lo = self.emit(
                     Some(IrType::U32),
                     Inst::LoadCbuf {
@@ -263,6 +265,7 @@ impl LowerCtx<'_> {
                             cbuf_binding,
                             cbuf_byte_offset,
                             byte_offset: lane_off,
+                            access_bytes: 4,
                         },
                     );
                     let val = self.emit(

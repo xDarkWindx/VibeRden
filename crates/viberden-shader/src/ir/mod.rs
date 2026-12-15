@@ -315,11 +315,13 @@ pub enum Inst {
     },
     /// Function return (block terminator).
     Return,
-    /// Global SSBO 32-bit load (`LDG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
+    /// Global SSBO load (`LDG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
+    /// `access_bytes` is the real guest width (`1` for U8/S8, `2` for U16/S16, `4` for B32/lane).
     LoadGlobalU32 {
         cbuf_binding: u32,
         cbuf_byte_offset: u32,
         byte_offset: ValueId,
+        access_bytes: u8,
     },
     /// Global SSBO 32-bit store (`STG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
     StoreGlobalU32 {

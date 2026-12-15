@@ -634,6 +634,7 @@ fn emit_global_mem_inst(
             cbuf_binding,
             cbuf_byte_offset,
             byte_offset,
+            access_bytes,
         } => {
             let &(ssbo_var, _) = b.ssbo_vars.get(&(cbuf_binding, cbuf_byte_offset)).ok_or(
                 ShaderError::InvalidSpirv {
@@ -648,7 +649,7 @@ fn emit_global_mem_inst(
                 cbuf_binding,
                 cbuf_byte_offset,
                 off_id,
-                4,
+                u32::from(access_bytes),
             )?;
             let (_, ptr_elem) = b.ensure_ssbo_u32_types();
             let zero_id = b.const_u32(0);
@@ -1290,5 +1291,59 @@ mod tests {
             found_cas,
             "expected OpAtomicCompareExchange for AtomicSharedCasU32"
         );
+    }
+
+    #[test]
+    fn emit_mem_subword_ldg_width_and_standalone_ssbo_in_bounds() {
+        let cfg = TranslateConfig::default();
+        let mut budget = IrPassBudget::new(1024);
+
+        // Standalone Inst::SsboInBounds passes collect_resources + emit_spirv + validate_spirv_structure.
+        let mut p_ib = IrProgram::new(ShaderStage::Fragment);
+        let blk = p_ib.new_block();
+        let off = p_ib.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        p_ib.emit(
+            blk,
+            Some(IrType::U1),
+            Inst::SsboInBounds {
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0x0C,
+                byte_offset: off,
+                width_bytes: 8,
+            },
+        );
+        p_ib.emit(blk, None, Inst::Return);
+        collect_resources(&mut p_ib, &mut budget).unwrap();
+        let spv_ib = emit_spirv_with_config(&p_ib, &DeviceCaps::default(), &cfg).unwrap();
+        assert!(validate_spirv_structure(&spv_ib).is_ok());
+
+        // Sub-word LoadGlobalU32 (access_bytes = 1 and 2) produces distinct SPIR-V from access_bytes = 4.
+        let emit_width = |access_bytes: u8| -> Vec<u32> {
+            let mut p = IrProgram::new(ShaderStage::Fragment);
+            let b = p.new_block();
+            let o = p.emit(b, Some(IrType::U32), Inst::ConstU32(0));
+            p.emit(
+                b,
+                Some(IrType::U32),
+                Inst::LoadGlobalU32 {
+                    cbuf_binding: 0,
+                    cbuf_byte_offset: 0,
+                    byte_offset: o,
+                    access_bytes,
+                },
+            );
+            p.emit(b, None, Inst::Return);
+            let mut bgt = IrPassBudget::new(1024);
+            collect_resources(&mut p, &mut bgt).unwrap();
+            let words = emit_spirv_with_config(&p, &DeviceCaps::default(), &cfg).unwrap();
+            assert!(validate_spirv_structure(&words).is_ok());
+            words
+        };
+        let spv_1 = emit_width(1);
+        let spv_2 = emit_width(2);
+        let spv_4 = emit_width(4);
+        assert_ne!(spv_1, spv_4);
+        assert_ne!(spv_2, spv_4);
+        assert_ne!(spv_1, spv_2);
     }
 }

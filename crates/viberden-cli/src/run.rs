@@ -179,6 +179,10 @@ const DYNARMIC_FLAG_FASTMEM_EXCLUSIVES: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
 /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` bit (`1 << 7`).
 #[cfg(feature = "dynarmic")]
+/// `CONFIG_FLAG_ENABLE_PAUTH_RETURNS`: decode the ARMv8.3 pointer-authentication instructions
+/// with the HOS key state (keys disabled, so authentication preserves pointers). Switch 2
+/// (Cortex-A78C) programs are built with PAC; the Switch 1 Cortex-A57 has none.
+const DYNARMIC_FLAG_PAUTH: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_PAUTH_RETURNS;
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
 
@@ -3915,6 +3919,11 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         },
         config_flags: DYNARMIC_FLAG_HOOK_DC_OPS
             | DYNARMIC_FLAG_REGALLOC_GUARD
+            | if platform_facts.platform == Platform::Switch2 {
+                DYNARMIC_FLAG_PAUTH
+            } else {
+                0
+            }
             | if inline_exclusives {
                 DYNARMIC_FLAG_FASTMEM_EXCLUSIVES
             } else {

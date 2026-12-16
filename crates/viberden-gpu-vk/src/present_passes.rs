@@ -1055,12 +1055,10 @@ impl PresentPassExecutor {
             upload_buf.destroy(ctx);
             return Err(e);
         }
-        let readback_buf = match VkBufferEntry::create(
+        let readback_buf = match VkBufferEntry::create_readback(
             ctx,
             dst_bytes_u64,
             vk::BufferUsageFlags::TRANSFER_DST,
-            host_flags,
-            false,
         ) {
             Ok(b) => b,
             Err(e) => {

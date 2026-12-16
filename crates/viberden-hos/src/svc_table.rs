@@ -516,10 +516,20 @@ pub const SVC_ABI_TABLE: &[SvcAbiSpec] = &[
     },
 ];
 
-/// Looks up the declarative [`SvcAbiSpec`] for `id` in [`SVC_ABI_TABLE`].
+const SVC_ABI_LUT: [Option<usize>; 256] = {
+    let mut lut = [None; 256];
+    let mut i = 0;
+    while i < SVC_ABI_TABLE.len() {
+        lut[SVC_ABI_TABLE[i].id.as_u8() as usize] = Some(i);
+        i += 1;
+    }
+    lut
+};
+
+/// Looks up the declarative [`SvcAbiSpec`] for `id` in [`SVC_ABI_TABLE`] in O(1) time.
 #[must_use]
 pub fn svc_abi_spec(id: SvcId) -> Option<&'static SvcAbiSpec> {
-    SVC_ABI_TABLE.iter().find(|spec| spec.id == id)
+    SVC_ABI_LUT[usize::from(id.as_u8())].map(|idx| &SVC_ABI_TABLE[idx])
 }
 
 /// Zero-cost register-file abstraction shared by [`CpuContext`] (A64) and [`CpuContextA32`] (A32).

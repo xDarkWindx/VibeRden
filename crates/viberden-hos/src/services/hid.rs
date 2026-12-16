@@ -1724,8 +1724,23 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 522,
+        name: "SetIsPalmaAllConnectable",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 523,
+        name: "SetIsPalmaPairedConnectable",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 525,
         name: "SetPalmaBoostMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 527,
+        name: "EnablePalmaBoostMode",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -2522,9 +2537,11 @@ impl HidServer {
             }
             125..=127 | 130..=136 => self.handle_npad_extended_cmd(req),
             1000..=1004 => self.handle_npad_comm_and_touch_cmd(req),
-            // SetPalmaBoostMode (Poké Ball Plus): succeeds with no Palma paired; the mode only
-            // matters to a connected Palma, which this session never has.
-            525 => IpcResponse::ok(),
+            // Palma (Poké Ball Plus) policy setters: SetIsPalmaAllConnectable (522),
+            // SetIsPalmaPairedConnectable (523), SetPalmaBoostMode (525) and
+            // EnablePalmaBoostMode (527) succeed with no Palma paired; they only matter to a
+            // connected Palma, which this session never has.
+            522 | 523 | 525 | 527 => IpcResponse::ok(),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -3232,9 +3249,17 @@ impl ServiceHandler for HidServer {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
-            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=136 | 525 | 1000..=1004 => {
-                self.handle_npad_config(ctx, req)
-            }
+            1
+            | 21
+            | 31
+            | 100..=104
+            | 106..=109
+            | 120..=136
+            | 522
+            | 523
+            | 525
+            | 527
+            | 1000..=1004 => self.handle_npad_config(ctx, req),
             62 | 65 => self.handle_get_sixaxis_lifo_handle(ctx, req),
             60 | 61 | 63 | 64 | 66..=72 | 79..=85 | 87..=89 | 300..=307 | 310 => {
                 self.handle_sixaxis_cmd(req)
@@ -7054,7 +7079,16 @@ mod tests {
         assert_eq!(env.cmd(1002, &[]).result, ResultCode::SUCCESS);
         assert_eq!(env.cmd(1003, &[]).raw_out.first().copied(), Some(0));
         assert_eq!(env.cmd(1004, &[0u8; 16]).result, ResultCode::SUCCESS);
-        assert_eq!(env.cmd(525, &[1]).result, ResultCode::SUCCESS);
+        for palma_setter in [522, 523, 525, 527] {
+            assert_eq!(
+                env.cmd(
+                    palma_setter,
+                    &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
     }
 
     #[test]

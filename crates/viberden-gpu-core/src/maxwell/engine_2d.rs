@@ -4,7 +4,7 @@
 //! `fermi_2d.cpp` (`PIXELS_FROM_MEMORY` trigger at `src_y0 + 1` = `0x8DC / 4 = 0x0237`).
 
 use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
-use viberden_memory_model::WritePos;
+use viberden_memory_model::{VirtualAddress, WritePos};
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
 use crate::pipeline::GpuVAddrRange;
@@ -263,8 +263,9 @@ impl Fermi2dEngine {
         pos: WritePos,
         channel: ChannelHandle,
     ) -> Result<Maxwell2dBlitOp, MaxwellFrontError> {
-        let (dst, dst_range) = self.decode_surface(fermi2d_reg::DST_BASE, "fermi2d_dst")?;
-        let (src, src_range) = self.decode_surface(fermi2d_reg::SRC_BASE, "fermi2d_src")?;
+        let (dst, dst_range) = self.decode_surface(fermi2d_reg::DST_BASE, "fermi2d_dst", false)?;
+        let (mut src, mut src_range) =
+            self.decode_surface(fermi2d_reg::SRC_BASE, "fermi2d_src", true)?;
         let operation = self.decode_operation()?;
         let clip_rect = self.decode_clip_rect()?;
 
@@ -281,8 +282,13 @@ impl Fermi2dEngine {
         };
 
         let (dst_rect, dst_width, dst_height) = self.decode_dst_rect(dst)?;
-        let (src_rect, horiz_start, vert_start, du_dx, dv_dy) =
-            self.decode_src_params(src, origin, dst_width, dst_height)?;
+        let (src_rect, horiz_start, vert_start, du_dx, dv_dy) = self.decode_src_params(
+            &mut src,
+            &mut src_range,
+            origin,
+            dst_width,
+            dst_height,
+        )?;
 
         Ok(Maxwell2dBlitOp {
             pos,
@@ -422,7 +428,8 @@ impl Fermi2dEngine {
 
     fn decode_src_params(
         &self,
-        src: Fermi2dSurface,
+        src: &mut Fermi2dSurface,
+        src_range: &mut GpuVAddrRange,
         origin: Fermi2dOrigin,
         dst_width: u32,
         dst_height: u32,
@@ -435,7 +442,7 @@ impl Fermi2dEngine {
             fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC,
             fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT,
         );
-        let horiz_start = self.read_fixed_32_32(
+        let mut horiz_start = self.read_fixed_32_32(
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT,
         );
@@ -443,6 +450,56 @@ impl Fermi2dEngine {
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC,
             fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT,
         );
+
+        // Align linear source surfaces whose sub-rect starts at src_x0 > 0 and reaches
+        // src.width > pitch / bpp by advancing the base address before the pitch check
+        // (Vibeden `fermi_2d.cpp:101-112`).
+        if let Fermi2dSurfaceLayout::Linear { pitch } = src.layout {
+            let bpp = render_target_format_bpp(src.format).ok_or(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "render_target_format",
+                    raw: src.format,
+                },
+            ))?;
+            let raw_src_x0 = horiz_start >> 32;
+            let end_x_fixed = i128::from(horiz_start)
+                .wrapping_add(i128::from(du_dx).wrapping_mul(i128::from(dst_width)));
+            let raw_src_x1 = end_x_fixed >> 32;
+            let need_align_to_pitch = i128::from(src.width) == raw_src_x1
+                && raw_src_x1 > i128::from(pitch / bpp)
+                && raw_src_x0 > 0;
+            if need_align_to_pitch {
+                let shift_px = u32::try_from(raw_src_x0).map_err(|_| {
+                    MaxwellFrontError::InvalidEngineConfig("2D blit source X0 shift overflow")
+                })?;
+                let new_width = src.width.checked_sub(shift_px).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D blit source width underflow"),
+                )?;
+                let addr_offset = u64::from(shift_px).checked_mul(u64::from(bpp)).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D blit source address offset overflow"),
+                )?;
+                let new_addr_raw = src.address.raw().checked_add(addr_offset).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D blit source address overflow"),
+                )?;
+                let new_addr = GpuVAddr::new(new_addr_raw);
+                let total = u64::from(pitch).checked_mul(u64::from(src.height)).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D linear surface footprint overflow"),
+                )?;
+                *src_range = make_gpu_range("fermi2d_src", new_addr, ByteLen::new(total))?;
+                src.address = new_addr;
+                src.width = new_width;
+                horiz_start = horiz_start.wrapping_sub(i64::from(shift_px) << 32);
+            }
+            let row_bytes = src.width.checked_mul(bpp).ok_or(
+                MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
+            )?;
+            if pitch < row_bytes {
+                return Err(MaxwellFrontError::InvalidEngineConfig(
+                    "2D linear surface pitch smaller than row bytes",
+                ));
+            }
+        }
+
         let (x0, x1) = decode_src_axis(horiz_start, du_dx, dst_width, src.width, origin)?;
         let (y0, y1) = decode_src_axis(vert_start, dv_dy, dst_height, src.height, origin)?;
         Ok((
@@ -458,6 +515,7 @@ impl Fermi2dEngine {
         &self,
         base: u16,
         context: &'static str,
+        allow_pitch_align: bool,
     ) -> Result<(Fermi2dSurface, GpuVAddrRange), MaxwellFrontError> {
         let format = self.regs.read(base);
         let linear_raw = self.regs.read(base.wrapping_add(1));
@@ -519,7 +577,7 @@ impl Fermi2dEngine {
                 )
             }
             1 => {
-                if pitch < row_bytes {
+                if !allow_pitch_align && pitch < row_bytes {
                     return Err(MaxwellFrontError::InvalidEngineConfig(
                         "2D linear surface pitch smaller than row bytes",
                     ));
@@ -589,7 +647,7 @@ fn decode_src_axis(
 #[cfg(test)]
 mod tests {
     use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
-    use viberden_memory_model::WritePos;
+    use viberden_memory_model::{VirtualAddress, WritePos};
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
     use super::{
@@ -1373,6 +1431,84 @@ mod tests {
                 linear: 0,
                 block_size: 0x0001,
                 ..surf
+            },
+        )?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn linear_src_need_align_to_pitch_shifts_address_and_width() -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        // pitch = 256 bytes = 64 px at 4 bpp, but src.width = 128 and src_x0 = 64, dst_width = 64
+        // so raw src_x1 = 128 == src.width > pitch / bpp (64).
+        write_surface(
+            &mut eng,
+            fermi2d_reg::SRC_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 256,
+                width: 128,
+                height: 32,
+                va: 0x0010_0000,
+            },
+        )?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 256,
+                width: 64,
+                height: 32,
+                va: 0x0020_0000,
+            },
+        )?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 64)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 32)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 64)?;
+        let op = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+        assert_eq!(op.src.address.raw(), 0x0010_0000 + 64 * 4);
+        assert_eq!(op.src.width, 64);
+        assert_eq!(op.src_x0, 0);
+        assert_eq!(
+            op.src_rect,
+            Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: 64,
+                y1: 32,
+            }
+        );
+        assert_eq!(op.reads[0].gpu_va().raw(), 0x0010_0000 + 64 * 4);
+
+        // When src.width != src_x1 (e.g. src.width = 129), alignment does not apply and pitch < row_bytes still fails.
+        write_surface(
+            &mut eng,
+            fermi2d_reg::SRC_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 256,
+                width: 129,
+                height: 32,
+                va: 0x0010_0000,
             },
         )?;
         assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());

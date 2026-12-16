@@ -3434,6 +3434,53 @@ fn select_last_geo_output_attrs<'a, T>(
     }
 }
 
+std::thread_local! {
+    static PRETRANSLATED_DRAW_STAGES: std::cell::RefCell<
+        Option<(
+            Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+            Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+        )>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_pretranslated_draw_stages<R>(
+    vs: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    fs: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            PRETRANSLATED_DRAW_STAGES.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    PRETRANSLATED_DRAW_STAGES.with(|cell| {
+        *cell.borrow_mut() = Some((vs, fs));
+    });
+    let _guard = ResetGuard;
+    f()
+}
+
+fn lookup_pretranslated_stage(
+    bytecode: &[u8],
+    stage: ShaderStage,
+    config: &TranslateConfig,
+) -> Option<TranslateResult> {
+    let key = compute_shader_cache_key(bytecode, stage, config).ok()?;
+    PRETRANSLATED_DRAW_STAGES.with(|cell| {
+        let borrow = cell.borrow();
+        let (vs_opt, fs_opt) = borrow.as_ref()?;
+        let hit = match stage {
+            ShaderStage::Vertex => vs_opt.as_ref().filter(|(k, _)| *k == key),
+            ShaderStage::Fragment => fs_opt.as_ref().filter(|(k, _)| *k == key),
+            _ => None,
+        };
+        hit.map(|(_, tr)| (**tr).clone())
+    })
+}
+
 fn translate_pre_frag_stages(
     inputs: &CompilePipelineInputs<'_>,
     last_geo: ShaderStage,
@@ -3446,7 +3493,10 @@ fn translate_pre_frag_stages(
         inputs.topology,
     );
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
-    let vs = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
+    let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, ShaderStage::Vertex, &vs_cfg) {
+        Some(tr) => tr,
+        None => translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
+    };
     if vs.stage != ShaderStage::Vertex {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
@@ -3579,7 +3629,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             .first()
             .is_some_and(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
-    let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
+    let fs_res =
+        match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
+            Some(tr) => tr,
+            None => translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?,
+        };
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }

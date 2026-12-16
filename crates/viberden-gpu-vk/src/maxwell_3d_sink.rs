@@ -35,8 +35,8 @@ use viberden_session::ResolutionScale;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
-    MaxwellHeader, ShaderStage, SsboBinding, TexTarget, Texture2dBinding, TranslateConfig,
-    texture_2d_descriptor_binding, translate_maxwell_to_spirv,
+    MaxwellHeader, ShaderCacheKey, ShaderStage, SsboBinding, TexTarget, Texture2dBinding,
+    TranslateConfig, TranslateResult, texture_2d_descriptor_binding, translate_maxwell_to_spirv,
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
@@ -2799,6 +2799,8 @@ struct WorkerDrawReq {
     tes_bytecode: Option<Vec<u8>>,
     gs_bytecode: Option<Vec<u8>>,
     fs_bytecode: Vec<u8>,
+    vs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    fs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     topology: Maxwell3dTopology,
     vertex_layout: Maxwell3dVertexLayout,
     vertex_buffers: Vec<(u32, Vec<u8>)>,
@@ -3119,15 +3121,22 @@ impl WorkerState {
         let si_refs = map_worker_storage_images(&req.storage_images);
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
-        let (ssbo_readbacks, storage_image_readbacks) = dispatch_worker_draw_call(
-            session,
-            &desc,
-            extra_blends,
-            &ssbo_refs,
-            &shared_ssbo_refs,
-            &si_refs,
-            req,
-        )?;
+        let (ssbo_readbacks, storage_image_readbacks) =
+            crate::maxwell_3d::with_pretranslated_draw_stages(
+                req.vs_pretranslated.clone(),
+                req.fs_pretranslated.clone(),
+                || {
+                    dispatch_worker_draw_call(
+                        session,
+                        &desc,
+                        extra_blends,
+                        &ssbo_refs,
+                        &shared_ssbo_refs,
+                        &si_refs,
+                        req,
+                    )
+                },
+            )?;
         let mut color_raw = Vec::with_capacity(req.target.formats.len());
         for idx in 0..req.target.formats.len() {
             color_raw.push(session.readback_color_raw_at(idx)?);
@@ -3243,6 +3252,7 @@ pub struct VkMaxwell3dSink {
     ssbo_bind_range_cap_hits: u64,
     ssbo_cap_logs: Vec<String>,
     texture_cache: TextureDecodeCache,
+    shader_translation_cache: HashMap<ShaderCacheKey, Arc<TranslateResult>>,
     null_texture_bindings: Arc<AtomicU64>,
     zero_cbuf_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
@@ -3310,6 +3320,7 @@ impl VkMaxwell3dSink {
             ssbo_bind_range_cap_hits: 0,
             ssbo_cap_logs: Vec::new(),
             texture_cache: TextureDecodeCache::default(),
+            shader_translation_cache: HashMap::new(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
             zero_cbuf_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
@@ -3549,7 +3560,17 @@ impl VkMaxwell3dSink {
         bytecode: &[u8],
         config: &TranslateConfig,
         err_tag: &'static str,
-    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+    ) -> Result<(Option<ShaderCacheKey>, Arc<TranslateResult>), GpuExecError> {
+        let cache_key = MaxwellHeader::parse(bytecode).ok().and_then(|header| {
+            bytecode.get(MAXWELL_HEADER_BYTES..).map(|code| {
+                ShaderCacheKey::compute_for_config(code, header.stage, &header.raw, config)
+            })
+        });
+        if let Some(key) = cache_key
+            && let Some(cached) = self.shader_translation_cache.get(&key)
+        {
+            return Ok((Some(key), Arc::clone(cached)));
+        }
         let res = translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
             match self.dump_failed_shader(bytecode, err_tag, &err_msg) {
@@ -3585,7 +3606,15 @@ impl VkMaxwell3dSink {
                 h[7],
             ));
         }
-        Ok(res)
+        let arc_res = Arc::new(res);
+        if let Some(key) = cache_key {
+            if self.shader_translation_cache.len() >= 4096 {
+                self.shader_translation_cache.clear();
+            }
+            self.shader_translation_cache
+                .insert(key, Arc::clone(&arc_res));
+        }
+        Ok((cache_key, arc_res))
     }
 
     fn finish_worker_reply<T>(
@@ -3750,7 +3779,7 @@ impl VkMaxwell3dSink {
         target_key: &ActiveSessionKey,
         err_tag: &'static str,
         build_cfg: F,
-    ) -> Result<viberden_shader::TranslateResult, GpuExecError>
+    ) -> Result<(Option<ShaderCacheKey>, Arc<TranslateResult>), GpuExecError>
     where
         F: Fn(&TranslateConfig) -> TranslateConfig,
     {
@@ -3770,6 +3799,10 @@ impl VkMaxwell3dSink {
         }
     }
 
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns cached (ShaderCacheKey, Arc<TranslateResult>) pairs for VS and FS"
+    )]
     fn translate_draw_shaders(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -3780,8 +3813,8 @@ impl VkMaxwell3dSink {
         dual_source_blend: bool,
     ) -> Result<
         (
-            viberden_shader::TranslateResult,
-            viberden_shader::TranslateResult,
+            (Option<ShaderCacheKey>, Arc<TranslateResult>),
+            (Option<ShaderCacheKey>, Arc<TranslateResult>),
         ),
         GpuExecError,
     > {
@@ -5865,7 +5898,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let wants_dual_src = blend_states
             .first()
             .is_some_and(crate::maxwell_3d::blend_state_uses_dual_source);
-        let (vs_tr, fs_tr) = self.translate_draw_shaders(
+        let ((vs_key, vs_tr), (fs_key, fs_tr)) = self.translate_draw_shaders(
             cmd,
             &ctx,
             &vs_bytecode,
@@ -5974,10 +6007,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             readback_depth: depth_state.write_enable,
             readback_stencil: ctx.stencil_state.enable,
             vs_bytecode,
+            vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
             tcs_bytecode: None,
             tes_bytecode: None,
             gs_bytecode: None,
             fs_bytecode,
+            fs_pretranslated: fs_key.map(|k| (k, fs_tr)),
             topology,
             vertex_layout,
             vertex_buffers,

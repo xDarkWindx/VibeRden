@@ -30,7 +30,7 @@ use viberden_hw_spec::maxwell::{
     SamplerReduction, SwizzleSource, TextureFilter, TextureHandle, TextureMipmapFilter,
     TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor, WrapMode,
 };
-use viberden_policy::PolicySet;
+use viberden_policy::{GpuResidencyMode, PolicySet};
 use viberden_session::ResolutionScale;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
@@ -98,6 +98,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub resolution_scale: ResolutionScale,
     /// Optional on-disk path for persisting the validated `VkPipelineCache` blob (`#312 [D6]`).
     pub pipeline_cache_path: Option<std::path::PathBuf>,
+    /// GPU residency validation mode for texture decode caching (`#375 [D5]`).
+    pub residency_mode: GpuResidencyMode,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -108,6 +110,7 @@ impl Default for VkMaxwell3dSinkConfig {
             device_name_filter: None,
             resolution_scale: ResolutionScale::Native,
             pipeline_cache_path: None,
+            residency_mode: GpuResidencyMode::Exact,
         }
     }
 }
@@ -1786,15 +1789,18 @@ struct TextureDecodeCacheKey {
 }
 
 const TEXTURE_VOLATILE_PROMOTION_THRESHOLD: u32 = 4;
+const TEXTURE_VOLATILE_COOLDOWN_HITS: u32 = 64;
 
 struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
     content_hash: (u64, u64),
     decoded: TicDecodedData,
-    global_write_epoch: Option<u64>,
+    write_epoch: Option<u64>,
+    gmmu_mapping_gen: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
     cpu_invalidation_count: u32,
+    unchanged_hits: u32,
     volatile: bool,
 }
 
@@ -1915,8 +1921,8 @@ impl DrawScratchBuffers {
     }
 }
 
-#[derive(Default)]
 struct TextureDecodeCache {
+    residency_mode: GpuResidencyMode,
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     total_bytes: usize,
     seq: u64,
@@ -1926,6 +1932,13 @@ struct TextureDecodeCache {
     epoch_fast_hits: u64,
     epoch_fallback_hits: u64,
     volatile_promotions: u64,
+    verify_mismatches: u64,
+}
+
+impl Default for TextureDecodeCache {
+    fn default() -> Self {
+        Self::with_residency_mode(GpuResidencyMode::Exact)
+    }
 }
 
 const fn is_cacheable_texture_footprint(len: usize) -> bool {
@@ -1933,6 +1946,22 @@ const fn is_cacheable_texture_footprint(len: usize) -> bool {
 }
 
 impl TextureDecodeCache {
+    fn with_residency_mode(residency_mode: GpuResidencyMode) -> Self {
+        Self {
+            residency_mode,
+            entries: HashMap::new(),
+            total_bytes: 0,
+            seq: 0,
+            next_content_id: 0,
+            hits: 0,
+            misses: 0,
+            epoch_fast_hits: 0,
+            epoch_fallback_hits: 0,
+            volatile_promotions: 0,
+            verify_mismatches: 0,
+        }
+    }
+
     fn read_and_hash_guest_bytes(
         address: GpuVAddr,
         footprint: u64,
@@ -1959,7 +1988,8 @@ impl TextureDecodeCache {
         footprint: u64,
         content_hash: (u64, u64),
         decoded: &mut TicDecodedData,
-        global_write_epoch: Option<u64>,
+        write_epoch: Option<u64>,
+        gmmu_mapping_gen: Option<u64>,
         page_stamps: Vec<(PageIndex, ContentEpoch)>,
         cpu_invalidation_count: u32,
         volatile: bool,
@@ -1998,20 +2028,23 @@ impl TextureDecodeCache {
                 footprint,
                 content_hash,
                 decoded: decoded.clone(),
-                global_write_epoch,
+                write_epoch,
+                gmmu_mapping_gen,
                 page_stamps,
                 cpu_invalidation_count,
+                unchanged_hits: 0,
                 volatile,
             },
         );
     }
 
-    fn get_or_decode(
+    fn get_or_decode_inner(
         &mut self,
         tic: &TicDescriptor,
         raw_header: [u32; 8],
         bus: &mut dyn GpuMemoryBus,
         scratch: &mut DrawScratchBuffers,
+        allow_resident_fast_path: bool,
     ) -> Result<TicDecodedData, GpuExecError> {
         let key = TextureDecodeCacheKey {
             guest_va: tic.address.get(),
@@ -2019,39 +2052,60 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        // 1) Fast-path & page-epoch fallback for resident RO textures (`Lote 3B`):
-        //    when `global_write_epoch` matches (O(1)) or `validate_gpu_page_epochs` confirms no
-        //    write touched this surface's physical pages, return cached `TicDecodedData` with
-        //    zero guest RAM reads and zero hashing.
+        // 1) Fast-path & page-epoch fallback for resident RO textures (`Lote 3B` / `#375`):
+        //    when `region_write_epoch_for_gpu_range` (or `global_write_epoch`) and
+        //    `gmmu_mapping_generation` match (O(1)), or `validate_gpu_page_epochs` +
+        //    `gmmu_mapping_generation` confirm no write or remap touched this surface, return
+        //    cached `TicDecodedData` with zero guest RAM reads and zero hashing.
         if let Some(footprint) = compute_tic_cache_footprint(tic)
             && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
         {
-            if let Some(entry) = self.entries.get_mut(&key)
-                && entry.footprint == footprint
-                && !entry.volatile
-                && let Some(cur_epoch) = bus.global_write_epoch()
-                && let Some(cached_epoch) = entry.global_write_epoch
-            {
-                if cur_epoch == cached_epoch {
-                    entry.last_used = seq;
-                    self.hits = self.hits.saturating_add(1);
-                    self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                    return Ok(entry.decoded.clone());
-                }
-                if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps)
+            if allow_resident_fast_path {
+                // Read epoch and GMMU generation BEFORE any page-epoch check (`[D3]`).
+                let cur_epoch = bus
+                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
+                    .or_else(|| bus.global_write_epoch());
+                let cur_gmmu_gen = bus.gmmu_mapping_generation();
+                if let Some(entry) = self.entries.get_mut(&key)
+                    && entry.footprint == footprint
+                    && !entry.volatile
+                    && let Some(cur_epoch) = cur_epoch
+                    && let Some(cached_epoch) = entry.write_epoch
+                    && let Some(cur_gen) = cur_gmmu_gen
+                    && entry.gmmu_mapping_gen == Some(cur_gen)
                 {
-                    entry.global_write_epoch = Some(cur_epoch);
-                    entry.last_used = seq;
-                    self.hits = self.hits.saturating_add(1);
-                    self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
-                    return Ok(entry.decoded.clone());
-                }
-                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
-                entry.global_write_epoch = None;
-                entry.page_stamps.clear();
-                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
-                    entry.volatile = true;
-                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                    if cur_epoch == cached_epoch {
+                        entry.last_used = seq;
+                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.cpu_invalidation_count = 0;
+                        }
+                        self.hits = self.hits.saturating_add(1);
+                        self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                        return Ok(entry.decoded.clone());
+                    }
+                    if !entry.page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs(&entry.page_stamps)
+                    {
+                        entry.write_epoch = Some(cur_epoch);
+                        entry.last_used = seq;
+                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.cpu_invalidation_count = 0;
+                        }
+                        self.hits = self.hits.saturating_add(1);
+                        self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
+                        return Ok(entry.decoded.clone());
+                    }
+                    entry.unchanged_hits = 0;
+                    entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
+                    entry.write_epoch = None;
+                    entry.gmmu_mapping_gen = None;
+                    entry.page_stamps.clear();
+                    if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+                        entry.volatile = true;
+                        self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                    }
                 }
             }
 
@@ -2059,17 +2113,26 @@ impl TextureDecodeCache {
                 .entries
                 .get(&key)
                 .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
-            let (armed_stamps, armed_epoch) = if is_volatile {
-                (None, None)
-            } else {
-                let stamps = bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint))?;
-                let epoch = if stamps.is_some() {
-                    bus.global_write_epoch()
+            let (armed_stamps, armed_epoch, armed_gmmu_gen) =
+                if !allow_resident_fast_path || is_volatile {
+                    (None, None, None)
                 } else {
-                    None
+                    // Read epoch and GMMU generation BEFORE `arm_ro_gpu_range` (`[D3]`).
+                    let pre_epoch = bus
+                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
+                        .or_else(|| bus.global_write_epoch());
+                    let pre_gmmu_gen = bus.gmmu_mapping_generation();
+                    let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
+                        Ok(stamps) => stamps,
+                        Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+                        Err(err) => return Err(err),
+                    };
+                    if stamps.is_some() {
+                        (stamps, pre_epoch, pre_gmmu_gen)
+                    } else {
+                        (None, None, None)
+                    }
                 };
-                (stamps, epoch)
-            };
 
             if let Some(content_hash) =
                 Self::read_and_hash_guest_bytes(tic.address, footprint, bus, scratch)
@@ -2079,11 +2142,24 @@ impl TextureDecodeCache {
                     && entry.content_hash == content_hash
                 {
                     entry.last_used = seq;
-                    if !entry.volatile
-                        && let (Some(stamps), Some(epoch)) = (armed_stamps, armed_epoch)
-                    {
-                        entry.page_stamps = stamps;
-                        entry.global_write_epoch = Some(epoch);
+                    entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                    if entry.volatile {
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.volatile = false;
+                            entry.cpu_invalidation_count = 0;
+                            entry.unchanged_hits = 0;
+                        }
+                    } else {
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.cpu_invalidation_count = 0;
+                        }
+                        if let (Some(stamps), Some(epoch), Some(gmmu_gen)) =
+                            (armed_stamps, armed_epoch, armed_gmmu_gen)
+                        {
+                            entry.page_stamps = stamps;
+                            entry.write_epoch = Some(epoch);
+                            entry.gmmu_mapping_gen = Some(gmmu_gen);
+                        }
                     }
                     self.hits = self.hits.saturating_add(1);
                     return Ok(entry.decoded.clone());
@@ -2101,6 +2177,7 @@ impl TextureDecodeCache {
                     content_hash,
                     &mut decoded,
                     armed_epoch,
+                    armed_gmmu_gen,
                     armed_stamps.unwrap_or_default(),
                     prev_invalidation_count,
                     is_volatile,
@@ -2111,6 +2188,46 @@ impl TextureDecodeCache {
         let decoded = read_tic_texture_data(tic, bus)?;
         self.misses = self.misses.saturating_add(1);
         Ok(decoded)
+    }
+
+    fn get_or_decode(
+        &mut self,
+        tic: &TicDescriptor,
+        raw_header: [u32; 8],
+        bus: &mut dyn GpuMemoryBus,
+        scratch: &mut DrawScratchBuffers,
+    ) -> Result<TicDecodedData, GpuExecError> {
+        match self.residency_mode {
+            GpuResidencyMode::Exact => {
+                self.get_or_decode_inner(tic, raw_header, bus, scratch, false)
+            }
+            GpuResidencyMode::Resident => {
+                self.get_or_decode_inner(tic, raw_header, bus, scratch, true)
+            }
+            GpuResidencyMode::Verify => {
+                let cached = self.get_or_decode_inner(tic, raw_header, bus, scratch, true)?;
+                let exact = read_tic_texture_data(tic, bus)?;
+                if cached.pixels != exact.pixels
+                    || cached.width != exact.width
+                    || cached.height != exact.height
+                    || cached.depth != exact.depth
+                    || cached.vk_format != exact.vk_format
+                {
+                    self.verify_mismatches = self.verify_mismatches.saturating_add(1);
+                    let key = TextureDecodeCacheKey {
+                        guest_va: tic.address.get(),
+                        raw_header,
+                    };
+                    if let Some(removed) = self.entries.remove(&key) {
+                        self.total_bytes = self
+                            .total_bytes
+                            .saturating_sub(removed.decoded.pixels.len());
+                    }
+                    return Ok(exact);
+                }
+                Ok(cached)
+            }
+        }
     }
 }
 
@@ -3449,6 +3566,7 @@ impl WorkerState {
                 .depth_format
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
             session_cfg.sample_count = target.sample_count;
+            session_cfg.residency_mode = self.config.residency_mode;
             let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             *self
                 .synced_device_caps
@@ -3768,6 +3886,7 @@ impl VkMaxwell3dSink {
     pub fn new(config: VkMaxwell3dSinkConfig) -> Self {
         let translate_config =
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
+        let residency_mode = config.residency_mode;
         Self {
             config,
             #[cfg(test)]
@@ -3788,7 +3907,7 @@ impl VkMaxwell3dSink {
             ssbo_alias_rejects: 0,
             ssbo_bind_range_cap_hits: 0,
             ssbo_cap_logs: Vec::new(),
-            texture_cache: TextureDecodeCache::default(),
+            texture_cache: TextureDecodeCache::with_residency_mode(residency_mode),
             scratch_buffers: DrawScratchBuffers::default(),
             shader_translation_cache: HashMap::new(),
             shader_translation_fifo: VecDeque::new(),
@@ -3942,6 +4061,24 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub const fn volatile_promotions(&self) -> u64 {
         self.texture_cache.volatile_promotions
+    }
+
+    /// Cumulative O(1) epoch fast-path hits in the texture decode cache (`#375`).
+    #[must_use]
+    pub const fn epoch_fast_hits(&self) -> u64 {
+        self.texture_cache.epoch_fast_hits
+    }
+
+    /// Cumulative page-epoch fallback hits in the texture decode cache (`#375`).
+    #[must_use]
+    pub const fn epoch_fallback_hits(&self) -> u64 {
+        self.texture_cache.epoch_fallback_hits
+    }
+
+    /// Cumulative texture decode cache mismatches caught in `GpuResidencyMode::Verify` (`#375`).
+    #[must_use]
+    pub const fn texture_verify_mismatches(&self) -> u64 {
+        self.texture_cache.verify_mismatches
     }
 
     /// Cumulative count of draw calls rejected due to overlapping writable SSBO aliases (`D-W22P1-6`).
@@ -6223,11 +6360,7 @@ fn map_draw_blend_states(
     Ok(blend_states)
 }
 
-type RtPixelReadback = (
-    Vec<Option<Vec<u8>>>,
-    Vec<Vec<u8>>,
-    Vec<Option<Vec<u8>>>,
-);
+type RtPixelReadback = (Vec<Option<Vec<u8>>>, Vec<Vec<u8>>, Vec<Option<Vec<u8>>>);
 
 fn read_all_rt_pixels(
     rts: &[Maxwell3dRenderTarget],
@@ -6635,10 +6768,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
             overlap
         };
-        if !ssbo_writebacks.is_empty()
-            || !storage_img_writebacks.is_empty()
-            || has_target_overlap
-        {
+        if !ssbo_writebacks.is_empty() || !storage_img_writebacks.is_empty() || has_target_overlap {
             for slot in &mut swizzled_rt_pixels {
                 if let Some(swiz) = slot.take() {
                     self.scratch_buffers.return_rt_swizzled(swiz);
@@ -20430,16 +20560,9 @@ mod tests {
             if stencil {
                 cmd.zeta.as_mut().unwrap().format = MaxwellZetaFormat::S8Z24Unorm as u32;
             }
-            let (some_z, _, _, _) = super::fetch_initial_zeta_for_draw(
-                &cmd,
-                ds,
-                stencil,
-                2,
-                2,
-                &mut bus,
-                &mut scratch,
-            )
-            .unwrap();
+            let (some_z, _, _, _) =
+                super::fetch_initial_zeta_for_draw(&cmd, ds, stencil, 2, 2, &mut bus, &mut scratch)
+                    .unwrap();
             assert!(some_z.is_some());
         }
 
@@ -21326,6 +21449,7 @@ mod tests {
             inner: SparseBus,
             write_epoch: u64,
             page_epoch: u64,
+            gmmu_gen: u64,
             read_calls: u64,
             arm_calls: u64,
             validate_calls: u64,
@@ -21357,12 +21481,17 @@ mod tests {
             fn global_write_epoch(&self) -> Option<u64> {
                 Some(self.write_epoch)
             }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
             fn arm_ro_gpu_range(
                 &mut self,
                 gpu_va: GpuVAddr,
                 _len: ByteLen,
-            ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
-            {
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
                 self.arm_calls = self.arm_calls.saturating_add(1);
                 Ok(Some(vec![(
                     viberden_types::PageIndex::new(gpu_va.get() / 4096),
@@ -21387,6 +21516,7 @@ mod tests {
             inner: SparseBus::default(),
             write_epoch: 1,
             page_epoch: 1,
+            gmmu_gen: 1,
             read_calls: 0,
             arm_calls: 0,
             validate_calls: 0,
@@ -21394,7 +21524,9 @@ mod tests {
         bus.inner.write_bytes(tex_va, &raw_pixels);
         let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
         let tic = super::TicDescriptor::decode(header_words).unwrap();
-        let mut cache = super::TextureDecodeCache::default();
+        let mut cache = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
         let mut scratch = super::DrawScratchBuffers::default();
 
         // 1) Miss: arm_ro_gpu_range -> read_gpu -> decode -> store epoch & stamps.
@@ -21459,5 +21591,497 @@ mod tests {
         let exact_vol = super::read_tic_texture_data(&tic, &mut bus.inner).unwrap();
         assert_eq!(bus.arm_calls, arm_calls_at_promotion);
         assert_eq!(d_vol.pixels, exact_vol.pixels);
+    }
+
+    #[test]
+    fn b2_gmmu_remap_invalidates_resident_ro_cache_without_physical_writes() {
+        struct GmmuRemapMockBus {
+            inner: SparseBus,
+            write_epoch: u64,
+            page_epoch: u64,
+            gmmu_gen: u64,
+            read_calls: u64,
+        }
+        impl GpuMemoryBus for GmmuRemapMockBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls = self.read_calls.saturating_add(1);
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.write_epoch)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
+                Ok(Some(vec![(
+                    viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                    viberden_types::ContentEpoch::new(self.page_epoch),
+                )]))
+            }
+            fn validate_gpu_page_epochs(
+                &self,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                stamps
+                    .iter()
+                    .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
+            }
+        }
+
+        let tex_va = 0x0040_0000u64;
+        let mut bus = GmmuRemapMockBus {
+            inner: SparseBus::default(),
+            write_epoch: 1,
+            page_epoch: 1,
+            gmmu_gen: 1,
+            read_calls: 0,
+        };
+        let mut raw_old = vec![0u8; 64];
+        raw_old[0..4].copy_from_slice(&[10, 10, 10, 255]);
+        bus.inner.write_bytes(tex_va, &raw_old);
+
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut cache = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        let d0 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(d0.pixels[0], 10);
+
+        // Fast-hit while GMMU gen matches.
+        let d1 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(d1.pixels[0], 10);
+        assert_eq!(cache.epoch_fast_hits, 1);
+
+        // Remap same GPU VA to new physical backing with `200`, WITHOUT touching old physical pages
+        // (`write_epoch` and `page_epoch` unchanged, only `gmmu_gen` increments).
+        let mut raw_new = vec![0u8; 64];
+        raw_new[0..4].copy_from_slice(&[200, 200, 200, 255]);
+        bus.inner.write_bytes(tex_va, &raw_new);
+        bus.gmmu_gen = 2;
+
+        let d2 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            d2.pixels[0], 200,
+            "GMMU remap must miss cache and return new data"
+        );
+        assert_eq!(cache.epoch_fast_hits, 1);
+        assert_eq!(cache.epoch_fallback_hits, 0);
+    }
+
+    #[test]
+    fn d1_pitch_texture_unmapped_tail_falls_through_to_read_tic_texture_data() {
+        struct UnmappedTailArmBus {
+            inner: SparseBus,
+            tail_va: u64,
+        }
+        impl GpuMemoryBus for UnmappedTailArmBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(1)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
+                Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(self.tail_va),
+                    len: ByteLen::new(48),
+                })
+            }
+        }
+
+        // 4x2 RGBA8 pitch=64: row 0 at +0..16, row 1 at +64..80; tail +80..128 is unmapped.
+        let tex_va = 0x0050_0000u64;
+        let mut bus = UnmappedTailArmBus {
+            inner: SparseBus::default(),
+            tail_va: tex_va + 80,
+        };
+        let row0 = [1u8, 2, 3, 255].repeat(4);
+        let row1 = [4u8, 5, 6, 255].repeat(4);
+        bus.inner.write_bytes(tex_va, &row0);
+        bus.inner.write_bytes(tex_va + 64, &row1);
+
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 64, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut cache = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        let decoded = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(&decoded.pixels[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&decoded.pixels[16..20], &[4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn d3_epoch_and_gmmu_gen_read_before_arm_ro_gpu_range() {
+        struct ConcurrentArmBus {
+            inner: SparseBus,
+            write_epoch: std::cell::Cell<u64>,
+            gmmu_gen: u64,
+        }
+        impl GpuMemoryBus for ConcurrentArmBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.write_epoch.get())
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
+                // Simulate a concurrent write happening during arm_ro_gpu_range.
+                self.write_epoch.set(self.write_epoch.get() + 1);
+                Ok(Some(vec![(
+                    viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                    viberden_types::ContentEpoch::new(1),
+                )]))
+            }
+            fn validate_gpu_page_epochs(
+                &self,
+                _stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                false
+            }
+        }
+
+        let tex_va = 0x0060_0000u64;
+        let mut bus = ConcurrentArmBus {
+            inner: SparseBus::default(),
+            write_epoch: std::cell::Cell::new(1),
+            gmmu_gen: 1,
+        };
+        bus.inner.write_bytes(tex_va, &[7u8; 64]);
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut cache = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        let _ = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        // `pre_epoch` (1) was captured BEFORE `arm_ro_gpu_range` bumped `write_epoch` to 2.
+        // Therefore the next draw MUST NOT take `epoch_fast_hits`!
+        let _ = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(cache.epoch_fast_hits, 0);
+    }
+
+    #[test]
+    fn d5_d6_residency_modes_exact_and_verify() {
+        struct ModeMockBus {
+            inner: SparseBus,
+            write_epoch: u64,
+            gmmu_gen: u64,
+            arm_calls: u64,
+            read_calls: u64,
+        }
+        impl GpuMemoryBus for ModeMockBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls = self.read_calls.saturating_add(1);
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.write_epoch)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
+                self.arm_calls = self.arm_calls.saturating_add(1);
+                Ok(Some(vec![(
+                    viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                    viberden_types::ContentEpoch::new(1),
+                )]))
+            }
+        }
+
+        let tex_va = 0x0070_0000u64;
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        // 1) Exact mode: never arms RO pages, always reads RAM.
+        let mut bus_exact = ModeMockBus {
+            inner: SparseBus::default(),
+            write_epoch: 1,
+            gmmu_gen: 1,
+            arm_calls: 0,
+            read_calls: 0,
+        };
+        bus_exact.inner.write_bytes(tex_va, &[5u8; 64]);
+        let mut cache_exact = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Exact,
+        );
+        let _ = cache_exact
+            .get_or_decode(&tic, header_words, &mut bus_exact, &mut scratch)
+            .unwrap();
+        let _ = cache_exact
+            .get_or_decode(&tic, header_words, &mut bus_exact, &mut scratch)
+            .unwrap();
+        assert_eq!(bus_exact.arm_calls, 0);
+        assert_eq!(bus_exact.read_calls, 2);
+        assert_eq!(cache_exact.epoch_fast_hits, 0);
+
+        // 2) Verify mode: catches silent RAM mutation when epoch didn't bump, increments `verify_mismatches`,
+        //    and returns exact data.
+        let mut bus_verify = ModeMockBus {
+            inner: SparseBus::default(),
+            write_epoch: 1,
+            gmmu_gen: 1,
+            arm_calls: 0,
+            read_calls: 0,
+        };
+        bus_verify.inner.write_bytes(tex_va, &[5u8; 64]);
+        let mut cache_verify = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Verify,
+        );
+        let d0 = cache_verify
+            .get_or_decode(&tic, header_words, &mut bus_verify, &mut scratch)
+            .unwrap();
+        assert_eq!(d0.pixels[0], 5);
+        assert_eq!(cache_verify.verify_mismatches, 0);
+
+        // Mutate RAM silently without bumping `write_epoch`.
+        bus_verify.inner.write_bytes(tex_va, &[99u8; 64]);
+        let d1 = cache_verify
+            .get_or_decode(&tic, header_words, &mut bus_verify, &mut scratch)
+            .unwrap();
+        assert_eq!(d1.pixels[0], 99);
+        assert_eq!(cache_verify.verify_mismatches, 1);
+    }
+
+    #[test]
+    fn o3_volatile_cooldown_resets_invalidation_count_and_exits_volatile() {
+        struct CooldownMockBus {
+            inner: SparseBus,
+            write_epoch: u64,
+            page_epoch: u64,
+            gmmu_gen: u64,
+            arm_calls: u64,
+        }
+        impl CooldownMockBus {
+            fn write_texture_bytes(&mut self, va: u64, data: &[u8]) {
+                self.inner.write_bytes(va, data);
+                self.write_epoch = self.write_epoch.saturating_add(1);
+                self.page_epoch = self.page_epoch.saturating_add(1);
+            }
+        }
+        impl GpuMemoryBus for CooldownMockBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn region_write_epoch_for_gpu_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Option<u64> {
+                Some(self.write_epoch)
+            }
+            fn gmmu_mapping_generation(&self) -> Option<u64> {
+                Some(self.gmmu_gen)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<
+                Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+                GpuExecError,
+            > {
+                self.arm_calls = self.arm_calls.saturating_add(1);
+                Ok(Some(vec![(
+                    viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                    viberden_types::ContentEpoch::new(self.page_epoch),
+                )]))
+            }
+            fn validate_gpu_page_epochs(
+                &self,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                stamps
+                    .iter()
+                    .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
+            }
+        }
+
+        let tex_va = 0x0080_0000u64;
+        let mut bus = CooldownMockBus {
+            inner: SparseBus::default(),
+            write_epoch: 1,
+            page_epoch: 1,
+            gmmu_gen: 1,
+            arm_calls: 0,
+        };
+        let mut raw = vec![1u8; 64];
+        bus.inner.write_bytes(tex_va, &raw);
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut cache = super::TextureDecodeCache::with_residency_mode(
+            viberden_policy::GpuResidencyMode::Resident,
+        );
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        // Initial miss.
+        let _ = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+
+        // 3 invalidations (1 below threshold of 4).
+        for i in 1..=3u8 {
+            raw[0] = i + 10;
+            bus.write_texture_bytes(tex_va, &raw);
+            let _ = cache
+                .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(cache.volatile_promotions, 0);
+
+        // 64 consecutive unchanged hits -> resets `cpu_invalidation_count` to 0!
+        for _ in 0..super::TEXTURE_VOLATILE_COOLDOWN_HITS {
+            let _ = cache
+                .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+                .unwrap();
+        }
+        // Now 3 more invalidations should NOT promote to Volatile (since count was reset to 0).
+        for i in 1..=3u8 {
+            raw[0] = i + 20;
+            bus.write_texture_bytes(tex_va, &raw);
+            let _ = cache
+                .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(cache.volatile_promotions, 0);
+
+        // 1 more invalidation (4th) promotes to Volatile.
+        raw[0] = 99;
+        bus.write_texture_bytes(tex_va, &raw);
+        let _ = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(cache.volatile_promotions, 1);
+
+        // 64 consecutive identical content hashes -> exits Volatile!
+        for _ in 0..super::TEXTURE_VOLATILE_COOLDOWN_HITS {
+            let _ = cache
+                .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+                .unwrap();
+        }
+        let arms_before_rearm = bus.arm_calls;
+        let _ = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            bus.arm_calls,
+            arms_before_rearm + 1,
+            "exiting Volatile must re-arm RO pages on next draw"
+        );
     }
 }

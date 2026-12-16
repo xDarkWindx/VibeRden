@@ -34,6 +34,8 @@ use crate::os_vm::VmProtect;
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
+const REGION_WRITE_EPOCH_SHIFT: u32 = 21; // 2 MiB = 1 << 21
+const REGION_WRITE_EPOCH_BYTES: u64 = 1_u64 << REGION_WRITE_EPOCH_SHIFT;
 
 #[derive(Clone, Copy)]
 enum WritePayload<'a> {
@@ -663,6 +665,8 @@ fn sync_shared_fastmem_for_physical_pages(
     }
     updated_vas.sort_unstable();
     updated_vas.dedup();
+    let mut protect_ops: Vec<(u64, VmProtect)> = Vec::new();
+    let mut dirty_pas: Vec<GuestPAddr> = Vec::new();
     for vpage in updated_vas {
         let Some(&(mapped_pa, perms)) = mirror.va_mappings.get(&vpage) else {
             continue;
@@ -673,26 +677,49 @@ fn sync_shared_fastmem_for_physical_pages(
         {
             let gran_va = off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
             if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
-                if binding
-                    .arena
-                    .protect_range(off, hp_bytes, tr.new_protect)
-                    .is_ok()
-                {
-                    protection_updates.fetch_add(1, Ordering::Relaxed);
-                    if tr.new_protect == VmProtect::ReadWrite {
-                        let pa_aligned = GuestPAddr::new(
-                            mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
-                        );
-                        device_memory
-                            .mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
-                    }
-                } else {
-                    binding.faulted.store(true, Ordering::Release);
-                    vm_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+                protect_ops.push((off, tr.new_protect));
+                if tr.new_protect == VmProtect::ReadWrite {
+                    dirty_pas.push(GuestPAddr::new(
+                        mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
+                    ));
                 }
             }
         }
+    }
+
+    if protect_ops.is_empty() {
+        return Ok(());
+    }
+
+    protect_ops.sort_by_key(|&(off, _)| off);
+    let mut runs: Vec<(u64, u64, VmProtect)> = Vec::new();
+    for (off, prot) in protect_ops {
+        if let Some(last) = runs.last_mut()
+            && last.0.saturating_add(last.1) == off
+            && last.2 == prot
+        {
+            last.1 = last.1.saturating_add(hp_bytes);
+        } else {
+            runs.push((off, hp_bytes, prot));
+        }
+    }
+
+    for (run_start, run_len, prot) in runs {
+        if binding
+            .arena
+            .protect_range(run_start, run_len, prot)
+            .is_ok()
+        {
+            protection_updates.fetch_add(1, Ordering::Relaxed);
+        } else {
+            binding.faulted.store(true, Ordering::Release);
+            vm_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+        }
+    }
+
+    for pa_aligned in dirty_pas {
+        device_memory.mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
     }
     Ok(())
 }
@@ -920,6 +947,8 @@ pub struct HostMemory<T, L> {
     /// Global monotonic write-epoch bumped whenever CPU/HLE/fastmem-disarm writes to guest
     /// physical memory or disarms an `Armed` page (`Lote 3B`).
     pub write_epoch: AtomicU64,
+    /// Per-2 MiB physical DRAM region write-epoch table (`[O1]`).
+    region_write_epochs: Box<[AtomicU64]>,
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -1006,6 +1035,14 @@ impl<T, L> HostMemory<T, L> {
         lander: L,
         fastmem: Option<FastmemBinding>,
     ) -> Result<Self, HostMemoryError> {
+        let region_count =
+            usize::try_from(device_memory.len().get().div_ceil(REGION_WRITE_EPOCH_BYTES))
+                .unwrap_or(1)
+                .max(1);
+        let region_write_epochs = (0..region_count)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let ledger = PageLedger::new(
             device_memory.total_guest_pages(),
             config.host_page_size,
@@ -1048,6 +1085,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
+            region_write_epochs,
         })
     }
 
@@ -1225,6 +1263,78 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn global_write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns a deterministic digest mixing the `Acquire`-loaded write epoch of each distinct
+    /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`).
+    ///
+    /// Empty, zero-length, or out-of-bounds ranges are ignored without panicking; returns `0` when
+    /// no in-bounds region is touched.
+    #[must_use]
+    pub fn region_write_epoch_for_ranges(&self, ranges: &[(GuestPAddr, ByteLen)]) -> u64 {
+        if ranges.is_empty() || self.region_write_epochs.is_empty() {
+            return 0;
+        }
+        let max_idx = self.region_write_epochs.len().saturating_sub(1);
+        let mut regions: Vec<usize> = Vec::new();
+        for &(paddr, len) in ranges {
+            if len.get() == 0 {
+                continue;
+            }
+            let start = paddr.get();
+            let end = start.saturating_add(len.get()).saturating_sub(1);
+            let start_region =
+                usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+            if start_region > max_idx {
+                continue;
+            }
+            let end_region = usize::try_from(end >> REGION_WRITE_EPOCH_SHIFT)
+                .unwrap_or(max_idx)
+                .min(max_idx);
+            for idx in start_region..=end_region {
+                regions.push(idx);
+            }
+        }
+        if regions.is_empty() {
+            return 0;
+        }
+        regions.sort_unstable();
+        regions.dedup();
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for region_idx in regions {
+            let Some(slot) = self.region_write_epochs.get(region_idx) else {
+                continue;
+            };
+            let epoch = slot.load(Ordering::Acquire);
+            hash ^= (region_idx as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash ^= epoch;
+            hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+            hash ^= hash >> 31;
+        }
+        hash
+    }
+
+    fn bump_region_write_epochs(&self, paddr: GuestPAddr, len: ByteLen) {
+        if len.get() == 0 || self.region_write_epochs.is_empty() {
+            return;
+        }
+        let start = paddr.get();
+        let end = start.saturating_add(len.get()).saturating_sub(1);
+        let max_idx = self.region_write_epochs.len().saturating_sub(1);
+        let start_region = usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+        if start_region > max_idx {
+            return;
+        }
+        let end_region = usize::try_from(end >> REGION_WRITE_EPOCH_SHIFT)
+            .unwrap_or(max_idx)
+            .min(max_idx);
+        for idx in start_region..=end_region {
+            if let Some(slot) = self.region_write_epochs.get(idx) {
+                slot.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     /// Validates under `SessionCoherenceGate` that every `(PageIndex, ContentEpoch)` in `stamps`
@@ -1630,6 +1740,7 @@ impl<T, L> HostMemory<T, L> {
                                 guest_ram_len: dram_len,
                             }
                         })?;
+                        self.bump_region_write_epochs(paddr, copy_len);
                         let invalidated = self
                             .exclusive_monitor
                             .invalidate_physical_range_returning_cleared(paddr, copy_len);
@@ -1772,11 +1883,13 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                                 len: page_len,
                             }
                         })?;
-                        let handle = ImageHandle::from_raw_parts(raw_idx, u32::MAX)
-                            .ok_or(HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))?;
-                        let _ = state
-                            .ledger
-                            .watch_write_ranges(ResourceOwner::Image(handle), &[(page_paddr, page_len)])?;
+                        let handle = ImageHandle::from_raw_parts(raw_idx, u32::MAX).ok_or(
+                            HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError),
+                        )?;
+                        let _ = state.ledger.watch_write_ranges(
+                            ResourceOwner::Image(handle),
+                            &[(page_paddr, page_len)],
+                        )?;
                     }
                     PageProtectionState::Volatile
                     | PageProtectionState::Producer
@@ -1786,7 +1899,8 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                         ));
                     }
                 }
-                if state.ledger.page_snapshot(page)?.protection_state != PageProtectionState::Armed {
+                if state.ledger.page_snapshot(page)?.protection_state != PageProtectionState::Armed
+                {
                     return Err(HostMemoryError::CoherenceFault(
                         CoherenceFaultKind::LedgerError,
                     ));
@@ -1891,6 +2005,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.bump_region_write_epochs(paddr, len);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -1984,6 +2099,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.bump_region_write_epochs(paddr, len);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -2391,6 +2507,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 );
             }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.bump_region_write_epochs(seg.paddr, seg.len);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -2492,6 +2609,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     &self.fastmem_protection_updates,
                 );
             }
+            self.bump_region_write_epochs(seg.paddr, seg.len);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -2922,15 +3040,21 @@ mod tests {
         );
         assert_eq!(mirror.prot_table.subpage_protection(p2), None);
         assert_eq!(
-            mirror.prot_table.effective_protection(HostPageIndex::new(0)),
+            mirror
+                .prot_table
+                .effective_protection(HostPageIndex::new(0)),
             VmProtect::ReadWrite
         );
         assert_eq!(
-            mirror.prot_table.effective_protection(HostPageIndex::new(1)),
+            mirror
+                .prot_table
+                .effective_protection(HostPageIndex::new(1)),
             VmProtect::ReadOnly
         );
         assert_eq!(
-            mirror.prot_table.effective_protection(HostPageIndex::new(2)),
+            mirror
+                .prot_table
+                .effective_protection(HostPageIndex::new(2)),
             VmProtect::NoAccess
         );
     }

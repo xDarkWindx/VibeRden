@@ -1715,7 +1715,11 @@ impl ComputeWorker {
         for (binding, data, writable) in &req.ssbos {
             let size = u64::try_from(data.len().max(4)).unwrap_or(4);
             let buf = if *writable {
-                VkBufferEntry::create_readback(&self.ctx, size, vk::BufferUsageFlags::STORAGE_BUFFER)?
+                VkBufferEntry::create_readback(
+                    &self.ctx,
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?
             } else {
                 VkBufferEntry::create(
                     &self.ctx,

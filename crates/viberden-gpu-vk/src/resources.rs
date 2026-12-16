@@ -198,18 +198,18 @@ impl VkBufferEntry {
         let mapped_ptr = if host_coherent {
             // SAFETY: `dev` is live, `memory` is bound to `buffer` with `size_bytes > 0` and
             // `HOST_VISIBLE | HOST_COHERENT`, and `memory` is not currently mapped.
-            let raw = match unsafe {
-                dev.map_memory(memory, 0, size_bytes, vk::MemoryMapFlags::empty())
-            } {
-                Ok(p) => p,
-                Err(e) => {
-                    // SAFETY: Mapping failed; `memory` is unreferenced.
-                    unsafe { dev.free_memory(memory, None) };
-                    // SAFETY: Mapping failed; `buffer` is unreferenced.
-                    unsafe { dev.destroy_buffer(buffer, None) };
-                    return Err(vk_err("vkMapMemory", e));
-                }
-            };
+            let raw =
+                match unsafe { dev.map_memory(memory, 0, size_bytes, vk::MemoryMapFlags::empty()) }
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // SAFETY: Mapping failed; `memory` is unreferenced.
+                        unsafe { dev.free_memory(memory, None) };
+                        // SAFETY: Mapping failed; `buffer` is unreferenced.
+                        unsafe { dev.destroy_buffer(buffer, None) };
+                        return Err(vk_err("vkMapMemory", e));
+                    }
+                };
             ptr::NonNull::new(raw.cast::<u8>())
         } else {
             None
@@ -1031,7 +1031,10 @@ mod tests {
         // Non-wrapping advance into a region still held by an older in-flight fence must block.
         ring.reset_idle();
         assert_eq!(ring.try_alloc(&[5u8; 256], 16, 1, 0).map(|x| x.1), Some(0));
-        assert_eq!(ring.try_alloc(&[6u8; 256], 16, 2, 0).map(|x| x.1), Some(256));
+        assert_eq!(
+            ring.try_alloc(&[6u8; 256], 16, 2, 0).map(|x| x.1),
+            Some(256)
+        );
         // fence 1 completed, fence 2 still active; fence 3 wraps onto [0..64).
         assert_eq!(ring.try_alloc(&[7u8; 64], 16, 3, 1).map(|x| x.1), Some(0));
         // Non-wrapping alloc [64..320) overlaps [256..512) still owned by fence 2 > completed 1.
@@ -1047,8 +1050,8 @@ mod tests {
     fn find_memory_type_preferred_selects_cached_or_falls_back() {
         use super::{find_memory_type_preferred, is_host_coherent_mapping, vk_err};
 
-        let hv_hc = vk::MemoryPropertyFlags::HOST_VISIBLE
-            .bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let hv_hc =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
         let cached = hv_hc.bitor(vk::MemoryPropertyFlags::HOST_CACHED);
 
         // Both uncached coherent (index 0) and cached coherent (index 1) present -> prefers index 1.

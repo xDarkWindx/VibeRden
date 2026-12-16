@@ -19,7 +19,7 @@ use viberden_gpu_core::PixelFormat;
 use viberden_hw_spec::maxwell::{
     ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
 };
-use viberden_policy::{DepthD24EarlyZMode, PolicyId, PolicySet};
+use viberden_policy::{DepthD24EarlyZMode, GpuResidencyMode, PolicyId, PolicySet};
 use viberden_session::{Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
@@ -42,9 +42,9 @@ use crate::maxwell_3d_pool::{
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, BoundTextureSlot, DEPTH_LAYERS, DepthBiasMode,
     DepthBiasParams, DepthState, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
-    Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig,
-    Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget,
-    PolygonMode, PrimitiveRestartMode, RasterizerState, ResidentImageViewKey, ResidentTextureImage,
+    Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+    Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget, PolygonMode,
+    PrimitiveRestartMode, RasterizerState, ResidentImageViewKey, ResidentTextureImage,
     ResidentTextureKey, STENCIL_LAYERS, StencilState, Tex2dBindingSpec, cmd_depth_barrier,
     cmd_depth_barrier_to_attachment, cmd_image_barrier_range, cmd_tex_to_shader_read_range,
     cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, f32_to_z24,
@@ -1778,6 +1778,7 @@ pub struct Maxwell3dSessionConfig {
     pub max_prefetch_queue_depth: usize,
     pub max_compiled_pipelines: usize,
     pub initial_pipeline_cache: Option<Vec<u8>>,
+    pub residency_mode: GpuResidencyMode,
 }
 
 impl Maxwell3dSessionConfig {
@@ -1807,6 +1808,7 @@ impl Maxwell3dSessionConfig {
             max_prefetch_queue_depth: MAX_PREFETCH_QUEUE_DEPTH,
             max_compiled_pipelines: DEFAULT_MAX_COMPILED_PIPELINES,
             initial_pipeline_cache: None,
+            residency_mode: GpuResidencyMode::Exact,
         }
     }
 
@@ -2347,7 +2349,7 @@ impl TransientGraphicsStorageImage {
 }
 
 struct DrawTransient {
-    vbs: Vec<(u32, vk::Buffer, u64)>,
+    vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     ib: Option<(vk::Buffer, u64)>,
     owned_buffers: Vec<VkBufferEntry>,
     ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
@@ -2355,6 +2357,7 @@ struct DrawTransient {
     tex_stagings: Vec<VkBufferEntry>,
     retired_textures: Vec<ResidentTextureImage>,
     pending_textures: Vec<(ResidentTextureKey, ResidentTextureImage)>,
+    transient_textures: Vec<ResidentTextureImage>,
     desc_pool: vk::DescriptorPool,
 }
 
@@ -2369,6 +2372,7 @@ impl DrawTransient {
             tex_stagings: Vec::new(),
             retired_textures: Vec::new(),
             pending_textures: Vec::new(),
+            transient_textures: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
         }
     }
@@ -2383,6 +2387,9 @@ impl DrawTransient {
                 tex.destroy(dev);
             }
             for (_, tex) in self.pending_textures {
+                tex.destroy(dev);
+            }
+            for tex in self.transient_textures {
                 tex.destroy(dev);
             }
         }
@@ -4080,8 +4087,12 @@ fn slice_indexed_draw_buffer(
     }
     let oob = || E::RecorderStateViolation("draw_index_buffer_oob");
     let elem_size = index_type.byte_size();
-    let start_byte = u64::from(first_index).checked_mul(elem_size).ok_or_else(oob)?;
-    let draw_bytes = u64::from(index_count).checked_mul(elem_size).ok_or_else(oob)?;
+    let start_byte = u64::from(first_index)
+        .checked_mul(elem_size)
+        .ok_or_else(oob)?;
+    let draw_bytes = u64::from(index_count)
+        .checked_mul(elem_size)
+        .ok_or_else(oob)?;
     let end_byte = start_byte.checked_add(draw_bytes).ok_or_else(oob)?;
     let actual = u64::try_from(indices.len()).map_err(|_| oob())?;
     if end_byte <= actual {
@@ -4993,7 +5004,11 @@ fn upload_transient_vertex_buffers(
             host_flags,
             transient,
         )?;
-        transient.vbs.push((stream.binding, buf, offset));
+        let size_bytes = u64::try_from(bytes.len())
+            .map_err(|_| E::RecorderStateViolation("invalid_maxwell_vertex_buffer_size"))?;
+        transient
+            .vbs
+            .push((stream.binding, buf, offset, size_bytes));
     }
     Ok(())
 }
@@ -5447,6 +5462,13 @@ const fn finished_err() -> E {
     vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
 }
 
+const MAX_RESIDENT_SAMPLERS: usize = 512;
+
+struct SamplerCacheEntry {
+    sampler: vk::Sampler,
+    last_used: u64,
+}
+
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
@@ -5456,6 +5478,8 @@ pub struct Maxwell3dVkSession {
     native_height: u32,
     resolution_scale: ResolutionScale,
     sample_count: Maxwell3dSampleCount,
+    #[expect(dead_code, reason = "retained for sink session inspection parity")]
+    residency_mode: GpuResidencyMode,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     bound_textures: BTreeMap<(u8, u32), BoundTextureSlot>,
@@ -5463,7 +5487,8 @@ pub struct Maxwell3dVkSession {
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     unkeyed_texture_seq: u64,
-    sampler_cache: HashMap<Maxwell3dSamplerConfig, vk::Sampler>,
+    sampler_cache: HashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
+    sampler_seq: u64,
     rt_upload_staging: Vec<Option<VkBufferEntry>>,
     rt_readback_staging: Vec<Option<VkBufferEntry>>,
     depth_upload_staging: Option<VkBufferEntry>,
@@ -5685,6 +5710,7 @@ impl Maxwell3dVkSession {
             native_height: config.height,
             resolution_scale: config.resolution_scale,
             sample_count: config.sample_count,
+            residency_mode: config.residency_mode,
             vk_pipeline_cache,
             device_limits,
             bound_textures: BTreeMap::new(),
@@ -5693,6 +5719,7 @@ impl Maxwell3dVkSession {
             resident_texture_seq: 0,
             unkeyed_texture_seq: 0,
             sampler_cache: HashMap::new(),
+            sampler_seq: 0,
             rt_upload_staging: Vec::new(),
             rt_readback_staging: Vec::new(),
             depth_upload_staging: None,
@@ -6143,11 +6170,28 @@ impl Maxwell3dVkSession {
     }
 
     fn get_or_create_sampler(&mut self, cfg: Maxwell3dSamplerConfig) -> Res<vk::Sampler> {
-        if let Some(&sampler) = self.sampler_cache.get(&cfg) {
-            return Ok(sampler);
+        self.sampler_seq = self.sampler_seq.saturating_add(1);
+        let seq = self.sampler_seq;
+        if let Some(entry) = self.sampler_cache.get_mut(&cfg) {
+            entry.last_used = seq;
+            return Ok(entry.sampler);
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
+        while self.sampler_cache.len() >= MAX_RESIDENT_SAMPLERS
+            && let Some(evict_key) = self
+                .sampler_cache
+                .iter()
+                .filter(|(_, e)| self.bound_textures.values().all(|b| b.sampler != e.sampler))
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+        {
+            if let Some(removed) = self.sampler_cache.remove(&evict_key) {
+                // SAFETY: `removed.sampler` is not referenced by `bound_textures` and all prior draws
+                // have completed via `submit_and_wait`.
+                unsafe { dev.destroy_sampler(removed.sampler, None) };
+            }
+        }
         let sampler_info = cfg.to_vk_create_info(
             self.device_limits.sampler_anisotropy(),
             self.device_limits.max_sampler_anisotropy,
@@ -6156,7 +6200,13 @@ impl Maxwell3dVkSession {
         // SAFETY: `dev` is live and `sampler_info` is valid.
         let sampler = unsafe { dev.create_sampler(&sampler_info, None) }
             .map_err(|e| vk_err("vkCreateSampler", e))?;
-        self.sampler_cache.insert(cfg, sampler);
+        self.sampler_cache.insert(
+            cfg,
+            SamplerCacheEntry {
+                sampler,
+                last_used: seq,
+            },
+        );
         Ok(sampler)
     }
 
@@ -6204,8 +6254,13 @@ impl Maxwell3dVkSession {
         self.resident_texture_seq = self.resident_texture_seq.saturating_add(1);
         let seq = self.resident_texture_seq;
         self.resident_texture_bytes = self.resident_texture_bytes.saturating_add(image.byte_size);
-        self.resident_textures
-            .insert(key, ResidentTextureEntry { image, last_used: seq });
+        self.resident_textures.insert(
+            key,
+            ResidentTextureEntry {
+                image,
+                last_used: seq,
+            },
+        );
     }
 
     pub(crate) fn upload_texture_with_content_id(
@@ -6244,7 +6299,7 @@ impl Maxwell3dVkSession {
                 let image = entry.image.image;
                 self.bound_textures.insert(
                     map_key,
-                    BoundTextureSlot {
+                    crate::maxwell_3d_state::BoundTextureSlot {
                         image,
                         view,
                         sampler,
@@ -6308,7 +6363,7 @@ impl Maxwell3dVkSession {
         self.insert_resident_texture(res_key, tex, &mut retired);
         self.bound_textures.insert(
             map_key,
-            BoundTextureSlot {
+            crate::maxwell_3d_state::BoundTextureSlot {
                 image,
                 view,
                 sampler,
@@ -6484,7 +6539,7 @@ impl Maxwell3dVkSession {
         self.insert_resident_texture(res_key, tex, &mut retired);
         self.bound_textures.insert(
             (stage.as_u8(), slot),
-            BoundTextureSlot {
+            crate::maxwell_3d_state::BoundTextureSlot {
                 image,
                 view,
                 sampler,
@@ -7901,9 +7956,18 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for &(binding, buf, offset) in &transient.vbs {
-                // SAFETY: `buf` belongs to `dev` and covers the validated vertex range at `offset` for `binding`.
-                unsafe { dev.cmd_bind_vertex_buffers(cb, binding, &[buf], &[offset]) };
+            for &(binding, buf, offset, size_bytes) in &transient.vbs {
+                // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
+                unsafe {
+                    dev.cmd_bind_vertex_buffers2(
+                        cb,
+                        binding,
+                        &[buf],
+                        &[offset],
+                        Some(&[size_bytes]),
+                        None,
+                    );
+                }
             }
             record_draw_invocation(dev, cb, kind, transient)?;
             // SAFETY: Dynamic rendering pass was opened in this function.
@@ -7983,7 +8047,10 @@ impl Maxwell3dVkSession {
         )
     }
 
-    pub(crate) fn execute_draw_fused(&mut self, mut req: FusedDrawRequest<'_>) -> Res<FusedDrawOutput> {
+    pub(crate) fn execute_draw_fused(
+        &mut self,
+        mut req: FusedDrawRequest<'_>,
+    ) -> Res<FusedDrawOutput> {
         self.invalidate_depth_target();
         let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
             req.desc.viewport,
@@ -7996,7 +8063,9 @@ impl Maxwell3dVkSession {
             self.depth_bias,
             &self.device_limits,
         )?;
-        req.desc.vertex_layout.validate_against(&self.device_limits)?;
+        req.desc
+            .vertex_layout
+            .validate_against(&self.device_limits)?;
         let (prepared_ib, zero_draw) = self.validate_fused_draw_kind(req.desc, req.kind)?;
 
         let rt_uploads = self.prepare_fused_rt_uploads(req.initial_rt_pixels)?;
@@ -8018,10 +8087,11 @@ impl Maxwell3dVkSession {
             depth_bias,
             &mut transient,
         );
+        let had_transient_textures = !transient.transient_textures.is_empty();
         if let Some(ctx) = self.context.as_ref() {
             transient.destroy(ctx);
         }
-        if res.is_err() {
+        if res.is_err() || had_transient_textures {
             self.bound_textures.retain(|_, b| {
                 self.resident_textures
                     .values()
@@ -8162,12 +8232,8 @@ impl Maxwell3dVkSession {
             emulated_d24,
             req.desc.rasterizer_state.depth_clamp_enable,
         );
-        let desc_set = self.prepare_fused_descriptors(
-            req,
-            pipe.as_deref(),
-            prepared_ib,
-            transient,
-        )?;
+        let desc_set =
+            self.prepare_fused_descriptors(req, pipe.as_deref(), prepared_ib, transient)?;
 
         let cb = self.begin_command_buffer()?;
         let final_depth_layout = {
@@ -8244,7 +8310,10 @@ impl Maxwell3dVkSession {
         }
     }
 
-    fn prepare_fused_rt_uploads(&mut self, initial_rt_pixels: &[Vec<u8>]) -> Res<Vec<FusedRtUpload>> {
+    fn prepare_fused_rt_uploads(
+        &mut self,
+        initial_rt_pixels: &[Vec<u8>],
+    ) -> Res<Vec<FusedRtUpload>> {
         if !initial_rt_pixels.is_empty() && self.sample_count.is_multisampled() {
             return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
         }
@@ -8265,7 +8334,10 @@ impl Maxwell3dVkSession {
             if actual_u64 != expected_u64 {
                 return Err(E::RecorderStateViolation("color_upload_size_mismatch"));
             }
-            let slot = self.rt_upload_staging.get_mut(idx).ok_or_else(finished_err)?;
+            let slot = self
+                .rt_upload_staging
+                .get_mut(idx)
+                .ok_or_else(finished_err)?;
             let buf = ensure_staging_buffer(slot, ctx, expected_u64, BufUse::TRANSFER_SRC, false)?;
             buf.write_host(ctx, pixels)?;
             uploads.push(FusedRtUpload {
@@ -8367,12 +8439,7 @@ impl Maxwell3dVkSession {
         for &(stage, slot, ref upload, content_id) in textures {
             Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
             let map_key = (stage.as_u8(), slot);
-            let effective_content_id = if content_id != 0 {
-                content_id
-            } else {
-                self.next_unkeyed_content_id()
-            };
-            let res_key = ResidentTextureKey::from_upload(0, 1, effective_content_id, upload);
+            let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
             let (_, view_type, _) = tex_target_to_vk_types(upload.target);
             let view_key = ResidentImageViewKey {
                 view_type,
@@ -8394,7 +8461,7 @@ impl Maxwell3dVkSession {
                     let image = entry.image.image;
                     self.bound_textures.insert(
                         map_key,
-                        BoundTextureSlot {
+                        crate::maxwell_3d_state::BoundTextureSlot {
                             image,
                             view,
                             sampler,
@@ -8402,6 +8469,26 @@ impl Maxwell3dVkSession {
                     );
                     continue;
                 }
+            }
+            if content_id != 0
+                && let Some((_, pending_tex)) = transient
+                    .pending_textures
+                    .iter_mut()
+                    .find(|(k, _)| *k == res_key)
+            {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let view = pending_tex.get_or_create_view(dev, view_key)?;
+                let image = pending_tex.image;
+                self.bound_textures.insert(
+                    map_key,
+                    crate::maxwell_3d_state::BoundTextureSlot {
+                        image,
+                        view,
+                        sampler,
+                    },
+                );
+                continue;
             }
             let data_len = u64::try_from(upload.data.len())
                 .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
@@ -8416,15 +8503,19 @@ impl Maxwell3dVkSession {
                         return Err(e);
                     }
                 };
-                let staging =
-                    match VkBufferEntry::create(ctx, data_len, BufUse::TRANSFER_SRC, host_flags, false)
-                    {
-                        Ok(buf) => buf,
-                        Err(e) => {
-                            tex.destroy(dev);
-                            return Err(e);
-                        }
-                    };
+                let staging = match VkBufferEntry::create(
+                    ctx,
+                    data_len,
+                    BufUse::TRANSFER_SRC,
+                    host_flags,
+                    false,
+                ) {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        tex.destroy(dev);
+                        return Err(e);
+                    }
+                };
                 if let Err(e) = staging.write_host(ctx, upload.data) {
                     staging.destroy(ctx);
                     tex.destroy(dev);
@@ -8435,10 +8526,14 @@ impl Maxwell3dVkSession {
             let image = tex.image;
             let staging_idx = transient.tex_stagings.len();
             transient.tex_stagings.push(staging);
-            transient.pending_textures.push((res_key, tex));
+            if content_id != 0 {
+                transient.pending_textures.push((res_key, tex));
+            } else {
+                transient.transient_textures.push(tex);
+            }
             self.bound_textures.insert(
                 map_key,
-                BoundTextureSlot {
+                crate::maxwell_3d_state::BoundTextureSlot {
                     image,
                     view,
                     sampler,
@@ -8489,7 +8584,10 @@ impl Maxwell3dVkSession {
                 .and_then(|px| px.checked_mul(u64::from(t.rt_format.bytes_per_pixel())))
                 .ok_or_else(rb_err)?;
             let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
-            let slot = self.rt_readback_staging.get_mut(idx).ok_or_else(finished_err)?;
+            let slot = self
+                .rt_readback_staging
+                .get_mut(idx)
+                .ok_or_else(finished_err)?;
             let _ = ensure_staging_buffer(slot, ctx, rb_u64, BufUse::TRANSFER_DST, true)?;
             color_targets.push((idx, rb_u64, rb_usize));
         }
@@ -8641,7 +8739,10 @@ impl Maxwell3dVkSession {
         }
         let mut cur_depth_layout = ds_upload.old_layout;
         if ds_upload.depth_uploaded {
-            let staging = self.depth_upload_staging.as_ref().ok_or_else(finished_err)?;
+            let staging = self
+                .depth_upload_staging
+                .as_ref()
+                .ok_or_else(finished_err)?;
             cmd_depth_barrier(
                 dev,
                 cb,
@@ -8865,9 +8966,18 @@ impl Maxwell3dVkSession {
                 );
             }
         }
-        for &(binding, buf, offset) in &transient.vbs {
-            // SAFETY: `buf` belongs to `dev` and covers the validated vertex range at `offset` for `binding`.
-            unsafe { dev.cmd_bind_vertex_buffers(cb, binding, &[buf], &[offset]) };
+        for &(binding, buf, offset, size_bytes) in &transient.vbs {
+            // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
+            unsafe {
+                dev.cmd_bind_vertex_buffers2(
+                    cb,
+                    binding,
+                    &[buf],
+                    &[offset],
+                    Some(&[size_bytes]),
+                    None,
+                );
+            }
         }
         record_draw_invocation(dev, cb, req.kind, transient)?;
         // SAFETY: Dynamic rendering pass was opened in this function.
@@ -8898,13 +9008,7 @@ impl Maxwell3dVkSession {
             } else {
                 t.layout
             };
-            cmd_image_barrier(
-                dev,
-                cb,
-                t.image,
-                cur_layout,
-                Lay::TRANSFER_SRC_OPTIMAL,
-            )?;
+            cmd_image_barrier(dev, cb, t.image, cur_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
             let copy = [vk::BufferImageCopy::default()
                 .image_subresource(COLOR_LAYERS)
                 .image_extent(vk::Extent3D {
@@ -9613,9 +9717,9 @@ impl Maxwell3dVkSession {
             entry.image.destroy(dev);
         }
         self.resident_texture_bytes = 0;
-        for (_, sampler) in std::mem::take(&mut self.sampler_cache) {
+        for (_, entry) in std::mem::take(&mut self.sampler_cache) {
             // SAFETY: Device is idle and all command buffers referencing `sampler` have completed.
-            unsafe { dev.destroy_sampler(sampler, None) };
+            unsafe { dev.destroy_sampler(entry.sampler, None) };
         }
         for slot in self
             .rt_upload_staging
@@ -20660,9 +20764,18 @@ mod tests {
             .bound_textures
             .get(&(ShaderStage::Fragment.as_u8(), 0))
             .unwrap();
-        assert_eq!(bound_hit.image, bound0.image, "content_id cache hit must reuse VkImage");
-        assert_eq!(bound_hit.view, bound0.view, "identical swizzle must reuse VkImageView");
-        assert_eq!(bound_hit.sampler, bound0.sampler, "identical sampler must reuse VkSampler");
+        assert_eq!(
+            bound_hit.image, bound0.image,
+            "content_id cache hit must reuse VkImage"
+        );
+        assert_eq!(
+            bound_hit.view, bound0.view,
+            "identical swizzle must reuse VkImageView"
+        );
+        assert_eq!(
+            bound_hit.sampler, bound0.sampler,
+            "identical sampler must reuse VkSampler"
+        );
 
         // Sampler change with same content_id: must reuse VkImage & VkImageView, only changing VkSampler.
         upload.sampler.min_filter = Maxwell3dFilter::Linear;
@@ -20947,6 +21060,337 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pixel_at(&out.color_raw[0], 2, 0, 0), [64, 192, 128, 255]);
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn vertex_buffer_size_clamp_prevents_stale_upload_ring_reads() {
+        let policies = PolicySet::resolve(&[], None).effective;
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: None,
+        })
+        .unwrap();
+        let robust2 = ctx.robust_buffer_access2_enabled();
+        let cfg = Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies);
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+
+        let vs = vs_cbuf_transform_and_color();
+        let fs = fs_interpolated_color();
+        let layout = Maxwell3dVertexLayout {
+            streams: vec![
+                Maxwell3dVertexStreamLayout::vertex(0, 16),
+                Maxwell3dVertexStreamLayout::vertex(1, 4),
+            ],
+            attributes: vec![
+                Maxwell3dVertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 0,
+                },
+                Maxwell3dVertexAttribute {
+                    location: 1,
+                    binding: 1,
+                    format: Maxwell3dVertexFormat::Unorm8x4,
+                    offset: 0,
+                },
+            ],
+        };
+        let positions = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, // v0: bottom-left
+            3.0, -1.0, 0.0, 1.0, // v1: far right
+            -1.0, 3.0, 0.0, 1.0, // v2: far top
+        ]);
+        let colors_3 = [
+            0u8, 255, 0, 255, //
+            0, 255, 0, 255, //
+            0, 255, 0, 255, //
+        ];
+        let vs_cbuf_bytes = encode_f32s(&[0.0, 1.0, 0.0, 0.0]);
+        let cbufs = [(ShaderStage::Vertex, 0u32, vs_cbuf_bytes.as_slice())];
+        let vbs_draw1 = [(0, positions.as_slice()), (1, colors_3.as_slice())];
+        let desc1 = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &vbs_draw1,
+            cbufs: &cbufs,
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+
+        // Draw 1: populates the upload ring with 3 green vertices on binding 1.
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        session.draw_arrays(&desc1, 3, 0).unwrap();
+        let px1 = session.readback_color_raw().unwrap();
+        assert_eq!(pixel_at(&px1, 4, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&px1, 4, 3, 0), [0, 255, 0, 255]);
+
+        // Draw 2: reuses the reset upload ring with only 1 vertex on binding 1, but draws 3 vertices.
+        // `cmd_bind_vertex_buffers2` size clamping must prevent vertices 1 & 2 from reading draw 1 bytes.
+        let colors_1 = [0u8, 255, 0, 255];
+        let vbs_draw2 = [(0, positions.as_slice()), (1, colors_1.as_slice())];
+        let desc2 = Maxwell3dDrawDesc {
+            vertex_buffers: &vbs_draw2,
+            ..desc1
+        };
+        session
+            .clear_color([10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0])
+            .unwrap();
+        session.draw_arrays(&desc2, 3, 0).unwrap();
+        let px2 = session.readback_color_raw().unwrap();
+        let corner_right = pixel_at(&px2, 4, 3, 0);
+        assert_ne!(
+            corner_right,
+            [0, 255, 0, 255],
+            "OOB vertices must not read stale green bytes from draw 1 in upload ring"
+        );
+        assert!(
+            corner_right[1] < 180,
+            "expected interpolated OOB vertex green < 180, got {corner_right:?}"
+        );
+        let _ = robust2;
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn fused_draw_deduplicates_pending_textures_on_two_slots() {
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 1.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let tex_pixels = [11u8, 22, 33, 255].repeat(4);
+        let tex_upload = Maxwell3dTextureUpload {
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            target: viberden_shader::TexTarget::Color2D,
+            is_bc: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::A,
+            ],
+            mip_regions: vec![Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }],
+            data: &tex_pixels,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        let init_color = vec![0u8; 2 * 2 * 4];
+        session
+            .execute_draw_fused(super::FusedDrawRequest {
+                initial_rt_pixels: &[init_color],
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                initial_depth: None,
+                depth_u24_high_byte_zeroed: false,
+                initial_stencil: None,
+                textures: &[
+                    (ShaderStage::Fragment, 0, tex_upload.clone(), 0xD2D2_0001),
+                    (ShaderStage::Fragment, 1, tex_upload, 0xD2D2_0001),
+                ],
+                desc: &desc,
+                tessellation: None,
+                extra_blend_states: &[],
+                ssbos: &[],
+                shared_ssbos: &[],
+                storage_images: &[],
+                kind: super::DrawKind::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                readback_color_count: 1,
+                readback_depth: false,
+                readback_stencil: false,
+                readback_rt_bufs: Vec::new(),
+                readback_depth_buf: None,
+                readback_stencil_buf: None,
+            })
+            .unwrap();
+
+        assert_eq!(session.resident_textures.len(), 1);
+        let b0 = session
+            .bound_textures
+            .get(&(ShaderStage::Fragment.as_u8(), 0))
+            .unwrap();
+        let b1 = session
+            .bound_textures
+            .get(&(ShaderStage::Fragment.as_u8(), 1))
+            .unwrap();
+        assert_eq!(b0.image, b1.image);
+        assert!(
+            session
+                .resident_textures
+                .values()
+                .any(|r| r.image.image == b0.image)
+        );
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn fused_draw_content_id_zero_uses_transient_without_evicting_lru() {
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 1.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(2, 2).unwrap(),
+            scissor: Maxwell3dScissor::full_target(2, 2),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let tex_pixels = [44u8, 55, 66, 255].repeat(4);
+        let tex_upload = Maxwell3dTextureUpload {
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            target: viberden_shader::TexTarget::Color2D,
+            is_bc: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::A,
+            ],
+            mip_regions: vec![Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }],
+            data: &tex_pixels,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+
+        // Seed resident LRU with one keyed texture.
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &tex_upload, 0xD4D4_0001)
+            .unwrap();
+        assert_eq!(session.resident_textures.len(), 1);
+        let keyed_res_key = super::ResidentTextureKey::from_upload(0, 1, 0xD4D4_0001, &tex_upload);
+
+        // Draw with `content_id == 0`: must go into `transient_textures`, never `resident_textures`.
+        let init_color = vec![0u8; 2 * 2 * 4];
+        session
+            .execute_draw_fused(super::FusedDrawRequest {
+                initial_rt_pixels: &[init_color],
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                initial_depth: None,
+                depth_u24_high_byte_zeroed: false,
+                initial_stencil: None,
+                textures: &[(ShaderStage::Fragment, 0, tex_upload, 0)],
+                desc: &desc,
+                tessellation: None,
+                extra_blend_states: &[],
+                ssbos: &[],
+                shared_ssbos: &[],
+                storage_images: &[],
+                kind: super::DrawKind::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                readback_color_count: 1,
+                readback_depth: false,
+                readback_stencil: false,
+                readback_rt_bufs: Vec::new(),
+                readback_depth_buf: None,
+                readback_stencil_buf: None,
+            })
+            .unwrap();
+
+        assert_eq!(session.resident_textures.len(), 1);
+        assert!(session.resident_textures.contains_key(&keyed_res_key));
+        assert!(session.bound_textures.is_empty());
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn sampler_cache_evicts_lru_beyond_max_resident_samplers() {
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        let bound_cfg = Maxwell3dSamplerConfig {
+            mip_lod_bias_bits: 0.0_f32.to_bits(),
+            ..Default::default()
+        };
+        let bound_sampler = session.get_or_create_sampler(bound_cfg).unwrap();
+        session.bound_textures.insert(
+            (ShaderStage::Fragment.as_u8(), 0),
+            crate::maxwell_3d_state::BoundTextureSlot {
+                image: vk::Image::null(),
+                view: vk::ImageView::null(),
+                sampler: bound_sampler,
+            },
+        );
+
+        for i in 1..=super::MAX_RESIDENT_SAMPLERS {
+            let cfg = Maxwell3dSamplerConfig {
+                mip_lod_bias_bits: (f32::from(u16::try_from(i).unwrap()) * 0.001).to_bits(),
+                ..Default::default()
+            };
+            let _ = session.get_or_create_sampler(cfg).unwrap();
+        }
+
+        assert_eq!(session.sampler_cache.len(), super::MAX_RESIDENT_SAMPLERS);
+        assert!(
+            session.sampler_cache.contains_key(&bound_cfg),
+            "currently bound sampler must not be evicted"
+        );
         session.finish().unwrap();
     }
 }

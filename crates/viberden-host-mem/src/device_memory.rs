@@ -634,10 +634,9 @@ mod tests {
                 .ok_or(HostMemoryError::InvalidDramSize {
                     bytes: ByteLen::new(u64::MAX),
                 })?;
-        let align =
-            HostPageSize::new(GUEST_PAGE_SIZE).ok_or(HostMemoryError::InvalidDramSize {
-                bytes: ByteLen::new(0),
-            })?;
+        let align = HostPageSize::new(GUEST_PAGE_SIZE).ok_or(HostMemoryError::InvalidDramSize {
+            bytes: ByteLen::new(0),
+        })?;
         DeviceMemory::new_aligned(ByteLen::new(dram_bytes_u64), align)
     }
 
@@ -655,13 +654,12 @@ mod tests {
         let offsets: [u64; 3] = [32, 95, 4113];
 
         for &offset in &offsets {
-            let before_addr_u64 =
-                offset
-                    .checked_sub(GUARD_LEN_U64)
-                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
-                        paddr: GuestPAddr::new(offset),
-                        len: ByteLen::new(GUARD_LEN_U64),
-                    })?;
+            let before_addr_u64 = offset.checked_sub(GUARD_LEN_U64).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr: GuestPAddr::new(offset),
+                    len: ByteLen::new(GUARD_LEN_U64),
+                },
+            )?;
             let before_addr = GuestPAddr::new(before_addr_u64);
             let target_addr = GuestPAddr::new(offset);
 

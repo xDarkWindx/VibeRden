@@ -203,7 +203,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
         bytes: [u8; N],
     ) -> Result<(), CpuMemoryFault> {
         let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
-        let cause = self.guard.host().classify_fastmem_callback(addr, size, true);
+        let cause = self
+            .guard
+            .host()
+            .classify_fastmem_callback(addr, size, true);
         let writer = self.guard.writer();
         self.guard
             .write_bytes(addr, writer, &bytes)

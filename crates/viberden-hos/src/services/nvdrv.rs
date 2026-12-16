@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use viberden_types::{GuestVAddr, KernelObjectHandle};
@@ -613,7 +614,7 @@ struct AsMapping {
     source: MappingSource,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct NvHostAsGpuState {
     initialised: bool,
     big_page_size: u32,
@@ -625,9 +626,36 @@ struct NvHostAsGpuState {
     big_page_allocator: Option<GpuVaAllocator>,
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
+    mapping_generation: AtomicU64,
+}
+
+impl Clone for NvHostAsGpuState {
+    fn clone(&self) -> Self {
+        Self {
+            initialised: self.initialised,
+            big_page_size: self.big_page_size,
+            big_page_size_bits: self.big_page_size_bits,
+            va_range_start: self.va_range_start,
+            va_range_split: self.va_range_split,
+            va_range_end: self.va_range_end,
+            small_page_allocator: self.small_page_allocator.clone(),
+            big_page_allocator: self.big_page_allocator.clone(),
+            allocation_map: self.allocation_map.clone(),
+            mapping_map: self.mapping_map.clone(),
+            mapping_generation: AtomicU64::new(self.mapping_generation.load(Ordering::Acquire)),
+        }
+    }
 }
 
 impl NvHostAsGpuState {
+    fn mapping_generation(&self) -> u64 {
+        self.mapping_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_mapping_generation(&self) {
+        self.mapping_generation.fetch_add(1, Ordering::Release);
+    }
+
     fn has_overlap(&self, va: u64, end: u64) -> bool {
         if let Some((_, prev)) = self.mapping_map.range(..va).next_back()
             && prev.gpu_va.saturating_add(prev.size) > va
@@ -656,6 +684,7 @@ impl Default for NvHostAsGpuState {
             big_page_allocator: None,
             allocation_map: BTreeMap::new(),
             mapping_map: BTreeMap::new(),
+            mapping_generation: AtomicU64::new(1),
         }
     }
 }
@@ -845,13 +874,23 @@ struct ResolvedGpuMapping {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnedNvGpuAsView {
     mappings: Option<BTreeMap<u64, ResolvedGpuMapping>>,
+    mapping_generation: u64,
 }
 
 impl OwnedNvGpuAsView {
     /// Creates an unbound [`OwnedNvGpuAsView`] where every translation returns `None`.
     #[must_use]
     pub const fn unbound() -> Self {
-        Self { mappings: None }
+        Self {
+            mappings: None,
+            mapping_generation: 0,
+        }
+    }
+
+    /// Returns the monotonic GMMU mapping generation captured for the bound address space (`0` if unbound).
+    #[must_use]
+    pub const fn mapping_generation(&self) -> u64 {
+        self.mapping_generation
     }
 
     /// Resolves a contiguous guest virtual address chunk starting at `gpu_va` (up to `len` bytes).
@@ -1078,6 +1117,7 @@ pub struct NvDrvState {
     vic_submits: u64,
     nvdec_errors: u64,
     vic_errors: u64,
+    mapping_generation: AtomicU64,
 }
 
 impl fmt::Debug for NvDrvState {
@@ -1126,7 +1166,14 @@ impl NvDrvState {
             vic_submits: 0,
             nvdec_errors: 0,
             vic_errors: 0,
+            mapping_generation: AtomicU64::new(1),
         }
+    }
+
+    /// Returns the monotonic GMMU mapping generation across `/dev/nvhost-as-gpu` address spaces.
+    #[must_use]
+    pub fn mapping_generation(&self) -> u64 {
+        self.mapping_generation.load(Ordering::Acquire)
     }
 
     /// Replaces the [`NvdecVideoSink`] invoked on `/dev/nvhost-nvdec` and `/dev/nvhost-nvdec1`
@@ -2029,6 +2076,10 @@ impl NvDrvState {
             return NvResult::InvalidState;
         }
         gpu.bound_as_fd = Some(fd);
+        if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) {
+            as_gpu.bump_mapping_generation();
+        }
+        self.mapping_generation.fetch_add(1, Ordering::Release);
         NvResult::Success
     }
 
@@ -2214,6 +2265,9 @@ impl NvDrvState {
                     handles_to_unpin.push(m.handle);
                 }
             }
+            if !handles_to_unpin.is_empty() {
+                as_gpu.bump_mapping_generation();
+            }
             let bits = if alloc.big_pages {
                 as_gpu.big_page_size_bits
             } else {
@@ -2232,8 +2286,12 @@ impl NvDrvState {
             NvResult::Success
         };
 
+        let bumped = !handles_to_unpin.is_empty();
         for handle in handles_to_unpin {
             self.nvmap.unpin(handle);
+        }
+        if bumped {
+            self.mapping_generation.fetch_add(1, Ordering::Release);
         }
         res
     }
@@ -2379,6 +2437,8 @@ impl NvDrvState {
                     source: MappingSource::MapBufferEx,
                 },
             );
+            as_gpu.bump_mapping_generation();
+            self.mapping_generation.fetch_add(1, Ordering::Release);
             Ok(va)
         } else {
             if !can_pin {
@@ -2429,6 +2489,8 @@ impl NvDrvState {
                     source: MappingSource::MapBufferEx,
                 },
             );
+            as_gpu.bump_mapping_generation();
+            self.mapping_generation.fetch_add(1, Ordering::Release);
             Ok(va)
         }
     }
@@ -2472,6 +2534,7 @@ impl NvDrvState {
                         }
                     }
                 }
+                as_gpu.bump_mapping_generation();
                 Some(mapping.handle)
             } else {
                 None
@@ -2480,6 +2543,7 @@ impl NvDrvState {
 
         if let Some(handle) = unpinned_handle {
             self.nvmap.unpin(handle);
+            self.mapping_generation.fetch_add(1, Ordering::Release);
         }
         NvResult::Success
     }
@@ -2627,7 +2691,9 @@ impl NvDrvState {
         // Pass 2 (infallible commit): replace `mapping_map` and apply exact pin deltas.
         if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
             as_gpu.mapping_map = staged;
+            as_gpu.bump_mapping_generation();
         }
+        self.mapping_generation.fetch_add(1, Ordering::Release);
         for (handle, delta) in pin_deltas {
             match delta.cmp(&0) {
                 std::cmp::Ordering::Greater => {
@@ -3055,6 +3121,7 @@ impl NvDrvState {
         }
         OwnedNvGpuAsView {
             mappings: Some(mappings),
+            mapping_generation: as_gpu.mapping_generation(),
         }
     }
 
@@ -10115,5 +10182,135 @@ mod tests {
         assert_eq!(svc.command_table(), NVMEMP_COMMANDS);
         router.reclaim_session(&mut env.kernel, sess);
         let _ = env.kernel.handle_table_mut().remove(gh.raw());
+    }
+
+    #[test]
+    fn as_gpu_mapping_generation_increments_on_bind_map_unmap_and_remap() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+
+        assert_eq!(env.state.lock().unwrap().mapping_generation(), 1);
+
+        // AllocAsEx (does not bump mapping_generation).
+        let mut alloc_as = [0u8; 40];
+        put_u32_le(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, true), &alloc_as, 40)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let gen_after_init = env.state.lock().unwrap().mapping_generation();
+        assert_eq!(gen_after_init, 1);
+
+        // BindChannel increments mapping_generation.
+        let mut bind = [0u8; 4];
+        put_i32_le(&mut bind, 0, gpu_fd);
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x01, 4, true, true), &bind, 4)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let gen_after_bind = env.state.lock().unwrap().mapping_generation();
+        assert!(gen_after_bind > gen_after_init);
+        let snap_after_bind = env
+            .state
+            .lock()
+            .unwrap()
+            .snapshot_as_view(Some(as_fd))
+            .mapping_generation();
+        assert!(snap_after_bind > 1);
+
+        // Create and alloc nvmap handle.
+        let mut create = [0u8; 8];
+        put_u32_le(&mut create, 0, DEFAULT_BIG_PAGE_SIZE * 2);
+        let (rc, out) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create, 8);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        let handle = get_u32_le(&out, 4);
+        let mut alloc = [0u8; 32];
+        put_u32_le(&mut alloc, 0, handle);
+        put_u32_le(&mut alloc, 12, DEFAULT_BIG_PAGE_SIZE);
+        put_u64_le(&mut alloc, 24, 0x2000_0000);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x04, 32, true, true), &alloc, 32)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // MapBufferEx increments mapping_generation.
+        let mut map_req = [0u8; 40];
+        put_u32_le(&mut map_req, 8, handle);
+        let (rc, map_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x06, 40, true, true), &map_req, 40);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        let mapped_va = get_i64_le(&map_out, 32);
+        let gen_after_map = env.state.lock().unwrap().mapping_generation();
+        assert!(gen_after_map > gen_after_bind);
+        let snap_after_map = env
+            .state
+            .lock()
+            .unwrap()
+            .snapshot_as_view(Some(as_fd))
+            .mapping_generation();
+        assert!(snap_after_map > snap_after_bind);
+
+        // UnmapBuffer increments mapping_generation.
+        let mut unmap_req = [0u8; 8];
+        put_i64_le(&mut unmap_req, 0, mapped_va);
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x05, 8, true, true), &unmap_req, 8)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let gen_after_unmap = env.state.lock().unwrap().mapping_generation();
+        assert!(gen_after_unmap > gen_after_map);
+        let snap_after_unmap = env
+            .state
+            .lock()
+            .unwrap()
+            .snapshot_as_view(Some(as_fd))
+            .mapping_generation();
+        assert!(snap_after_unmap > snap_after_map);
+
+        // Allocate sparse big-page space and Remap increments mapping_generation.
+        let mut sp = [0u8; 24];
+        put_u32_le(&mut sp, 0, 2);
+        put_u32_le(&mut sp, 4, DEFAULT_BIG_PAGE_SIZE);
+        put_u32_le(&mut sp, 8, 2); // ALLOC_SPACE_FLAG_SPARSE
+        let (rc, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        let space_va = get_u64_le(&sp_out, 16);
+        let as_off_pages = u32::try_from(space_va / u64::from(DEFAULT_BIG_PAGE_SIZE)).unwrap();
+
+        let mut remap_req = [0u8; REMAP_ENTRY_SIZE];
+        put_u32_le(&mut remap_req, 4, handle);
+        put_u32_le(&mut remap_req, 12, as_off_pages);
+        put_u32_le(&mut remap_req, 16, 2);
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(
+                    b'A',
+                    0x14,
+                    u16::try_from(REMAP_ENTRY_SIZE).unwrap(),
+                    true,
+                    true
+                ),
+                &remap_req,
+                REMAP_ENTRY_SIZE
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        let gen_after_remap = env.state.lock().unwrap().mapping_generation();
+        assert!(gen_after_remap > gen_after_unmap);
+        let snap_after_remap = env
+            .state
+            .lock()
+            .unwrap()
+            .snapshot_as_view(Some(as_fd))
+            .mapping_generation();
+        assert!(snap_after_remap > snap_after_unmap);
     }
 }

@@ -217,6 +217,21 @@ fn commit_image_landing_to_host(
     .map_err(|_| GpuExecError::InvalidSurface("commit_image_producer_landing_bytes_failed"))
 }
 
+fn rearm_landed_phys_ranges(
+    host: &CliHostMemory,
+    ranges: &[(u64, u64)],
+) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) {
+    let phys_ranges: Vec<(GuestPAddr, ByteLen)> = ranges
+        .iter()
+        .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l)))
+        .collect();
+    let stamps = host
+        .arm_ro_and_snapshot_physical_pages(&phys_ranges)
+        .unwrap_or_default();
+    let epoch = (!stamps.is_empty()).then(|| host.region_write_epoch_for_ranges(&phys_ranges));
+    (stamps, epoch)
+}
+
 impl DynamicGpuProducerLander {
     fn attach_land_handle(
         &self,
@@ -232,11 +247,12 @@ impl DynamicGpuProducerLander {
                 let Some(paddr) = req.page.base_paddr() else {
                     return Err(CoherenceFaultKind::ReadbackFailed);
                 };
-                match cb_handle.land_overlapping_phys_ranges_with(
+                match cb_handle.land_overlapping_phys_ranges_with_rearm(
                     &[(paddr.get(), GUEST_PAGE_SIZE)],
                     &mut |image_id, writes, still_current| {
                         commit_image_landing_to_host(&host, image_id, writes, still_current)
                     },
+                    &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
                 ) {
                     Ok(_) => Ok(LandOutcome::Landed),
                     Err(_) => Err(CoherenceFaultKind::ReadbackFailed),
@@ -262,10 +278,12 @@ impl DynamicGpuProducerLander {
         if let Some(handle) = handle
             && handle.dirty_surface_count() > 0
         {
-            let _ =
-                handle.land_all_dirty_surfaces_with(&mut |image_id, writes, still_current| {
+            let _ = handle.land_all_dirty_surfaces_with_rearm(
+                &mut |image_id, writes, still_current| {
                     commit_image_landing_to_host(host, image_id, writes, still_current)
-                })?;
+                },
+                &mut |ranges| rearm_landed_phys_ranges(host, ranges),
+            )?;
         }
         Ok(())
     }
@@ -302,11 +320,12 @@ impl DynamicGpuProducerLander {
             .map(|seg| (seg.paddr.get(), seg.len.get()))
             .collect();
         if !phys_ranges.is_empty() {
-            let _ = handle.land_overlapping_phys_ranges_with(
+            let _ = handle.land_overlapping_phys_ranges_with_rearm(
                 &phys_ranges,
                 &mut |image_id, writes, still_current| {
                     commit_image_landing_to_host(host, image_id, writes, still_current)
                 },
+                &mut |ranges| rearm_landed_phys_ranges(host, ranges),
             )?;
         }
         Ok(())

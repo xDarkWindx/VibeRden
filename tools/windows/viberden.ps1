@@ -18,6 +18,8 @@
       check   run `cargo xtask check` (optional -Gpu, -WindowsOnly, -Mutants)
       build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
       gui     build `viberden-cli` + `viberden-gui` (--release by default, or -DebugBuild; optional -Update) and launch GUI
+      play    launch GUI immediately if binaries match HEAD (skipping rebuild), else build & launch
+      checkout fetch origin, choose branch/tag/hash (-Ref or interactive), build & launch GUI
       replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
       run     run `viberden-cli` with composable profiles (`viberden.profiles.psd1`) and external log capture
       perf    record a Windows CPU profile of a game and report hot functions and thread waits; keeps the
@@ -43,11 +45,13 @@
     .\tools\windows\viberden.ps1 build -DebugBuild
     .\tools\windows\viberden.ps1 gui
     .\tools\windows\viberden.ps1 gui -Update
+    .\tools\windows\viberden.ps1 play
+    .\tools\windows\viberden.ps1 checkout -Ref work/w30-perf-lote3b
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'replay', 'run', 'perf', 'gate', 'runs')]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'play', 'checkout', 'replay', 'run', 'perf', 'gate', 'runs')]
     [string]$Action = 'menu',
 
     [string]$Gpu = 'default',
@@ -69,6 +73,7 @@ param(
     [string]$DebugServer = '',
     [string]$CliExe = '',
     [string]$Branch = 'dev',
+    [string]$Ref = '',
     [string]$OutDir = '',
 
     [ValidateRange(1, 600)]
@@ -80,6 +85,7 @@ param(
 
     [switch]$DebugBuild,
     [switch]$Update,
+    [switch]$NoLaunch,
     [switch]$NoValidation,
     [switch]$WindowsOnly,
     [switch]$Mutants,
@@ -611,11 +617,126 @@ function Invoke-BuildCli {
     }
 }
 
+function Get-CurrentBuildStamp {
+    param([string]$RepoRoot)
+    $shaRes = Invoke-Captured -Exe 'git' -CmdArgs @('rev-parse', '--short=12', 'HEAD') -WorkingDir $RepoRoot -Quiet
+    $sha12 = if ($shaRes.ExitCode -eq 0 -and $shaRes.Lines.Count -gt 0) { $shaRes.Lines[0].Trim() } else { '' }
+    $dirtyRes = Invoke-Captured -Exe 'git' -CmdArgs @('status', '--porcelain', '--untracked-files=no') -WorkingDir $RepoRoot -Quiet
+    $dirty = ($dirtyRes.ExitCode -eq 0 -and @($dirtyRes.Lines | Where-Object { $_.Trim() }).Count -gt 0)
+    $stamp = if ($dirty) { "{0}-dirty" -f $sha12 } else { $sha12 }
+    return [PSCustomObject]@{
+        Sha12 = $sha12
+        Dirty = $dirty
+        Stamp = $stamp
+    }
+}
+
+function Get-GuiRevStampPath {
+    param([string]$TargetDir)
+    return (Join-Path $TargetDir '.viberden-gui-rev')
+}
+
+function Write-GuiRevStamp {
+    param(
+        [string]$RepoRoot,
+        [string]$TargetDir
+    )
+    $cur = Get-CurrentBuildStamp -RepoRoot $RepoRoot
+    if ($cur.Stamp) {
+        Write-Utf8NoBom -Path (Get-GuiRevStampPath -TargetDir $TargetDir) -Lines @($cur.Stamp)
+    }
+}
+
+function Test-GuiBinaryUpToDate {
+    param(
+        [string]$RepoRoot,
+        [switch]$UseDebug
+    )
+    $profileLabel = if ($UseDebug) { 'debug' } else { 'release' }
+    $targetDir = Join-Path (Join-Path $RepoRoot 'target') $profileLabel
+    $cliExe = Join-Path $targetDir 'viberden-cli.exe'
+    $guiExe = Join-Path $targetDir 'viberden-gui.exe'
+    $cur = Get-CurrentBuildStamp -RepoRoot $RepoRoot
+
+    if (-not (Test-Path -LiteralPath $cliExe -PathType Leaf) -or -not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
+        return [PSCustomObject]@{
+            UpToDate   = $false
+            Reason     = ("missing {0} binaries" -f $profileLabel)
+            BuiltStamp = ''
+            HeadStamp  = $cur.Stamp
+            GuiExe     = $guiExe
+            CliExe     = $cliExe
+        }
+    }
+    if ($cur.Dirty) {
+        return [PSCustomObject]@{
+            UpToDate   = $false
+            Reason     = 'working tree has local changes'
+            BuiltStamp = ''
+            HeadStamp  = $cur.Stamp
+            GuiExe     = $guiExe
+            CliExe     = $cliExe
+        }
+    }
+    $bi = Invoke-Captured -Exe $cliExe -CmdArgs @('build-info') -WorkingDir $RepoRoot -Quiet
+    $builtStamp = ''
+    if ($bi.ExitCode -eq 0 -and $bi.Lines.Count -gt 0 -and $bi.Lines[0] -match 'build=([0-9a-f]+(?:-dirty)?)') {
+        $builtStamp = $Matches[1]
+    }
+    if ($builtStamp -ne $cur.Stamp) {
+        $shown = if ($builtStamp) { $builtStamp } else { 'unknown' }
+        return [PSCustomObject]@{
+            UpToDate   = $false
+            Reason     = ("cli build={0} != HEAD {1}" -f $shown, $cur.Stamp)
+            BuiltStamp = $builtStamp
+            HeadStamp  = $cur.Stamp
+            GuiExe     = $guiExe
+            CliExe     = $cliExe
+        }
+    }
+    $stampFile = Get-GuiRevStampPath -TargetDir $targetDir
+    if (Test-Path -LiteralPath $stampFile -PathType Leaf) {
+        $guiStamp = ((Get-Content -LiteralPath $stampFile -ErrorAction SilentlyContinue | Select-Object -First 1) + '').Trim()
+        if ($guiStamp -ne $cur.Stamp) {
+            return [PSCustomObject]@{
+                UpToDate   = $false
+                Reason     = ("gui stamp={0} != HEAD {1}" -f $guiStamp, $cur.Stamp)
+                BuiltStamp = $builtStamp
+                HeadStamp  = $cur.Stamp
+                GuiExe     = $guiExe
+                CliExe     = $cliExe
+            }
+        }
+    } else {
+        $cliTime = (Get-Item -LiteralPath $cliExe).LastWriteTimeUtc
+        $guiTime = (Get-Item -LiteralPath $guiExe).LastWriteTimeUtc
+        if ($guiTime -lt $cliTime.AddMinutes(-5)) {
+            return [PSCustomObject]@{
+                UpToDate   = $false
+                Reason     = 'viberden-gui.exe is older than viberden-cli.exe'
+                BuiltStamp = $builtStamp
+                HeadStamp  = $cur.Stamp
+                GuiExe     = $guiExe
+                CliExe     = $cliExe
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        UpToDate   = $true
+        Reason     = 'up to date'
+        BuiltStamp = $builtStamp
+        HeadStamp  = $cur.Stamp
+        GuiExe     = $guiExe
+        CliExe     = $cliExe
+    }
+}
+
 function Invoke-Gui {
     param(
         [string]$RepoRoot,
         [switch]$UseDebug,
-        [switch]$PullFirst
+        [switch]$PullFirst,
+        [switch]$SkipLaunch
     )
     if ($PullFirst) {
         Invoke-Update -RepoRoot $RepoRoot
@@ -644,10 +765,108 @@ function Invoke-Gui {
     if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
         throw ("Expected GUI binary not found at: {0}" -f $guiExe)
     }
+    Write-GuiRevStamp -RepoRoot $RepoRoot -TargetDir $targetDir
     Write-Ok ("Built CLI: {0}" -f $cliExe)
-    if ($PSCmdlet.ShouldProcess($guiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
-        Write-Ok ("Launching GUI: {0} (WorkingDirectory={1})" -f $guiExe, $RepoRoot)
-        Start-Process -FilePath $guiExe -WorkingDirectory $RepoRoot
+    if (-not $SkipLaunch) {
+        if ($PSCmdlet.ShouldProcess($guiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
+            Write-Ok ("Launching GUI: {0} (WorkingDirectory={1})" -f $guiExe, $RepoRoot)
+            Start-Process -FilePath $guiExe -WorkingDirectory $RepoRoot
+        }
+    }
+}
+
+function Invoke-Play {
+    param(
+        [string]$RepoRoot,
+        [switch]$UseDebug
+    )
+    $check = Test-GuiBinaryUpToDate -RepoRoot $RepoRoot -UseDebug:$UseDebug
+    if ($check.UpToDate) {
+        Write-Section 'Play (Current Binary)'
+        Write-Ok ("Binaries up to date ({0}); launching GUI without rebuilding." -f $check.HeadStamp)
+        if ($PSCmdlet.ShouldProcess($check.GuiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
+            Start-Process -FilePath $check.GuiExe -WorkingDirectory $RepoRoot
+        }
+    } else {
+        Write-Warn ("Rebuilding GUI ({0})..." -f $check.Reason)
+        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug
+    }
+}
+
+function Invoke-CheckoutBuild {
+    param(
+        [string]$RepoRoot,
+        [string]$RefSpec,
+        [switch]$UseDebug,
+        [switch]$SkipLaunch
+    )
+    Write-Section 'Checkout & Build'
+    $dirtyRes = Invoke-Captured -Exe 'git' -CmdArgs @('status', '--porcelain', '--untracked-files=no') -WorkingDir $RepoRoot -Quiet
+    if ($dirtyRes.ExitCode -eq 0 -and @($dirtyRes.Lines | Where-Object { $_.Trim() }).Count -gt 0) {
+        throw 'Working tree has tracked local changes; commit, stash, or discard them before checkout.'
+    }
+    $fetch = Invoke-Captured -Exe 'git' -CmdArgs @('fetch', 'origin', '--prune') -WorkingDir $RepoRoot
+    if ($fetch.ExitCode -ne 0) {
+        throw ("git fetch origin --prune failed with exit code {0}" -f $fetch.ExitCode)
+    }
+    $chosen = if ($null -ne $RefSpec) { $RefSpec.Trim() } else { '' }
+    if (-not $chosen) {
+        $refsRes = Invoke-Captured -Exe 'git' -CmdArgs @(
+            'for-each-ref', '--sort=-committerdate',
+            '--format=  %(refname:short)  (%(objectname:short) %(subject))',
+            'refs/remotes/origin'
+        ) -WorkingDir $RepoRoot -Quiet
+        if ($refsRes.ExitCode -eq 0 -and $refsRes.Lines.Count -gt 0) {
+            Write-Host 'Recent remote branches:'
+            $refsRes.Lines | Where-Object { $_ -notmatch 'origin/HEAD' } | Select-Object -First 12 | ForEach-Object {
+                Write-Host $_
+            }
+        }
+        $raw = Read-Host ("Branch, tag, or commit hash (Enter = origin/{0})" -f $Branch)
+        $chosen = if ($null -eq $raw) { '' } else { $raw.Trim() }
+    }
+    if (-not $chosen) {
+        $chosen = ("origin/{0}" -f $Branch)
+    }
+
+    if ($chosen -eq $Branch) {
+        $co = Invoke-Captured -Exe 'git' -CmdArgs @('checkout', $Branch) -WorkingDir $RepoRoot
+        if ($co.ExitCode -ne 0) { throw ("git checkout {0} failed." -f $Branch) }
+        $pull = Invoke-Captured -Exe 'git' -CmdArgs @('pull', '--ff-only', 'origin', $Branch) -WorkingDir $RepoRoot
+        if ($pull.ExitCode -ne 0) { throw ("git pull --ff-only origin {0} failed." -f $Branch) }
+    } else {
+        $targetRef = $chosen
+        if ($chosen -notmatch '^origin/') {
+            $remoteCheck = Invoke-Captured -Exe 'git' -CmdArgs @('rev-parse', '--verify', '--quiet', ("refs/remotes/origin/{0}^{{commit}}" -f $chosen)) -WorkingDir $RepoRoot -Quiet
+            if ($remoteCheck.ExitCode -eq 0 -and $remoteCheck.Lines.Count -gt 0 -and $remoteCheck.Lines[0].Trim()) {
+                $targetRef = ("origin/{0}" -f $chosen)
+            }
+        }
+        $revRes = Invoke-Captured -Exe 'git' -CmdArgs @('rev-parse', '--verify', '--quiet', ("{0}^{{commit}}" -f $targetRef)) -WorkingDir $RepoRoot -Quiet
+        if ($revRes.ExitCode -ne 0 -or $revRes.Lines.Count -eq 0 -or -not $revRes.Lines[0].Trim()) {
+            throw ("Ref '{0}' not found after git fetch origin." -f $chosen)
+        }
+        $resolvedSha = $revRes.Lines[0].Trim()
+        $co = Invoke-Captured -Exe 'git' -CmdArgs @('checkout', '--detach', $resolvedSha) -WorkingDir $RepoRoot
+        if ($co.ExitCode -ne 0) {
+            throw ("git checkout --detach {0} failed." -f $resolvedSha)
+        }
+    }
+
+    $headInfo = Invoke-Captured -Exe 'git' -CmdArgs @('log', '-1', '--format=%h %s') -WorkingDir $RepoRoot -Quiet
+    if ($headInfo.ExitCode -eq 0 -and $headInfo.Lines.Count -gt 0) {
+        Write-Ok ("Checked out: {0}" -f $headInfo.Lines[0].Trim())
+    }
+    $check = Test-GuiBinaryUpToDate -RepoRoot $RepoRoot -UseDebug:$UseDebug
+    if ($check.UpToDate) {
+        Write-Ok ("Binaries already match {0}; skipping rebuild." -f $check.HeadStamp)
+        if (-not $SkipLaunch) {
+            if ($PSCmdlet.ShouldProcess($check.GuiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
+                Start-Process -FilePath $check.GuiExe -WorkingDirectory $RepoRoot
+            }
+        }
+    } else {
+        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug -SkipLaunch:$SkipLaunch
     }
 }
 
@@ -1334,7 +1553,9 @@ function Show-Menu {
         Write-Host ' 6) replay (synthetic or .vrtrace with filter & validation)'
         Write-Host ' 7) doctor (toolchain, rustup targets, Vulkan SDK, GPUs)'
         Write-Host ' 8) list / open saved runs folder'
-        Write-Host ' 9) gui (build Release viberden-cli + viberden-gui and launch GUI)  0) exit'
+        Write-Host ' 9) gui (build Release viberden-cli + viberden-gui and launch GUI)'
+        Write-Host ' p) play (launch GUI without rebuilding if binary matches HEAD)'
+        Write-Host '10) checkout (fetch origin, choose branch/hash, build & launch GUI)  0) exit'
         $rawChoice = Read-Host 'Choice'
         if ($null -eq $rawChoice) {
             return
@@ -1390,7 +1611,10 @@ function Show-Menu {
                         }
                     }
                 }
-                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update }
+                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch }
+                'p' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild }
+                'P' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild }
+                '10' { Invoke-CheckoutBuild -RepoRoot $RepoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch }
                 '0' { return }
                 default { Write-Warn 'Unknown choice.' }
             }
@@ -1431,7 +1655,9 @@ try {
             $runDir = New-RunDir -Prefix 'build' -RepoRoot $repoRoot
             [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
         }
-        'gui'    { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update }
+        'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch }
+        'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild }
+        'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch }
         'replay' {
             $runDir = New-RunDir -Prefix 'replay' -RepoRoot $repoRoot
             $exe = Resolve-CliExeForReplay -RepoRoot $repoRoot -RunDir $runDir

@@ -245,8 +245,8 @@ fn apply_gui_settings_to_run(
             GuiCpuBackend::VerifyBase => CpuBackend::VerifyBase,
         });
     }
-    if args.platform.is_none() {
-        args.platform = Some(gui.platform);
+    if args.platform.is_none() && !args.platform_explicit {
+        args.platform = gui.platform;
     }
     if args.sd_dir.is_none() {
         if let Some(ref sd) = gui.sd_dir
@@ -462,7 +462,7 @@ mod tests {
 
         let gui = GuiSettings {
             cpu_backend: GuiCpuBackend::Dynarmic,
-            platform: Platform::Switch2,
+            platform: Some(Platform::Switch2),
             memory_layout: MemoryLayoutMode::Gb12,
             gpu_residency: GpuResidencyMode::Resident,
             prod_keys_path: Some(String::from("cfg_prod.keys")),

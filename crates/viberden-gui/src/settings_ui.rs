@@ -16,7 +16,7 @@ use viberden_theme::{
     DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction,
     LOG_GROUP_CPU, LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS,
     LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT,
-    MIN_LOG_WINDOW_SECS, ThemeCatalog, default_key_bindings, is_memory_layout_compatible,
+    MIN_LOG_WINDOW_SECS, ThemeCatalog, default_key_bindings, is_memory_layout_compatible_choice,
 };
 use viberden_types::Platform;
 
@@ -1269,19 +1269,21 @@ fn render_emulation_section(
             ui.label("Plataforma:");
             egui::ComboBox::from_id_salt("cfg_platform")
                 .selected_text(match settings.platform {
-                    Platform::Switch1 => "Switch 1 (64-bit)",
-                    Platform::Switch2 => "Switch 2 (NX2)",
+                    None => "Automática (pelo jogo)",
+                    Some(Platform::Switch1) => "Switch 1 (64-bit)",
+                    Some(Platform::Switch2) => "Switch 2 (NX2)",
                 })
                 .show_ui(ui, |ui| {
                     for (plat, lbl) in [
-                        (Platform::Switch1, "Switch 1 (64-bit)"),
-                        (Platform::Switch2, "Switch 2 (NX2)"),
+                        (None, "Automática (pelo jogo)"),
+                        (Some(Platform::Switch1), "Switch 1 (64-bit)"),
+                        (Some(Platform::Switch2), "Switch 2 (NX2)"),
                     ] {
                         if ui
                             .selectable_value(&mut settings.platform, plat, lbl)
                             .changed()
                         {
-                            if !is_memory_layout_compatible(
+                            if !is_memory_layout_compatible_choice(
                                 settings.platform,
                                 settings.memory_layout,
                             ) {
@@ -1321,7 +1323,7 @@ fn render_emulation_section(
                 .selected_text(mem_layout_label(settings.memory_layout))
                 .show_ui(ui, |ui| {
                     for &mode in MemoryLayoutMode::ALL {
-                        if !is_memory_layout_compatible(settings.platform, mode) {
+                        if !is_memory_layout_compatible_choice(settings.platform, mode) {
                             continue;
                         }
                         if ui

@@ -1794,6 +1794,85 @@ struct TextureDecodeCacheEntry {
     decoded: TicDecodedData,
 }
 
+const DRAW_SCRATCH_BUFFER_CAP_BYTES: usize = 16_777_216;
+
+#[derive(Default)]
+struct DrawScratchBuffers {
+    rt_linear: Vec<Vec<u8>>,
+    rt_swizzled: Vec<Vec<u8>>,
+    zeta_linear: Vec<u8>,
+    zeta_swizzled: Vec<u8>,
+    tex_raw_scratch: Vec<u8>,
+}
+
+impl DrawScratchBuffers {
+    fn take_rt_linear(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = self.rt_linear.pop().unwrap_or_default();
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_rt_linear(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES
+            && self.rt_linear.len() < MAX_COLOR_ATTACHMENTS
+        {
+            buf.clear();
+            self.rt_linear.push(buf);
+        }
+    }
+
+    fn take_rt_swizzled(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = self.rt_swizzled.pop().unwrap_or_default();
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_rt_swizzled(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES
+            && self.rt_swizzled.len() < MAX_COLOR_ATTACHMENTS
+        {
+            buf.clear();
+            self.rt_swizzled.push(buf);
+        }
+    }
+
+    fn take_zeta_linear(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.zeta_linear);
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_zeta_linear(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
+            buf.clear();
+            self.zeta_linear = buf;
+        }
+    }
+
+    fn take_zeta_swizzled(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.zeta_swizzled);
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_zeta_swizzled(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
+            buf.clear();
+            self.zeta_swizzled = buf;
+        }
+    }
+
+    fn prepare_tex_raw(&mut self, len: usize) -> &mut [u8] {
+        if self.tex_raw_scratch.capacity() > DRAW_SCRATCH_BUFFER_CAP_BYTES
+            && len <= DRAW_SCRATCH_BUFFER_CAP_BYTES
+        {
+            self.tex_raw_scratch = Vec::new();
+        }
+        self.tex_raw_scratch.resize(len, 0);
+        &mut self.tex_raw_scratch
+    }
+}
+
 #[derive(Default)]
 struct TextureDecodeCache {
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
@@ -1827,18 +1906,19 @@ impl TextureDecodeCache {
         address: GpuVAddr,
         footprint: u64,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Option<(Vec<u8>, (u64, u64))> {
+        scratch: &mut DrawScratchBuffers,
+    ) -> Option<(u64, u64)> {
         let len = usize::try_from(footprint).ok()?;
         if !is_cacheable_texture_footprint(len) {
             return None;
         }
-        let mut raw = vec![0u8; len];
-        bus.read_gpu(address, &mut raw).ok()?;
+        let raw = scratch.prepare_tex_raw(len);
+        bus.read_gpu(address, raw).ok()?;
         let hash = (
-            crate::maxwell_3d::fnv1a_64_fast(&raw),
-            fnv1a_64_fast_alt(&raw),
+            crate::maxwell_3d::fnv1a_64_fast(raw),
+            fnv1a_64_fast_alt(raw),
         );
-        Some((raw, hash))
+        Some(hash)
     }
 
     fn insert_entry(
@@ -1892,6 +1972,7 @@ impl TextureDecodeCache {
         tic: &TicDescriptor,
         raw_header: [u32; 8],
         bus: &mut dyn GpuMemoryBus,
+        scratch: &mut DrawScratchBuffers,
     ) -> Result<TicDecodedData, GpuExecError> {
         let key = TextureDecodeCacheKey {
             guest_va: tic.address.get(),
@@ -1904,8 +1985,8 @@ impl TextureDecodeCache {
         // 2) Cache misses decode from the exact same buffer that was hashed, eliminating both
         //    redundant guest RAM reads and stale-pixel TOCTOU races (`#316 [D3]`).
         if let Some(footprint) = compute_tic_cache_footprint(tic)
-            && let Some((raw_guest, content_hash)) =
-                Self::read_and_hash_guest_bytes(tic.address, footprint, bus)
+            && let Some(content_hash) =
+                Self::read_and_hash_guest_bytes(tic.address, footprint, bus, scratch)
         {
             if let Some(entry) = self.entries.get_mut(&key)
                 && entry.footprint == footprint
@@ -1916,8 +1997,9 @@ impl TextureDecodeCache {
                 return Ok(entry.decoded.clone());
             }
             let base = tic.address.get();
+            let raw_guest = scratch.tex_raw_scratch.as_slice();
             let mut decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
-                read_from_snapshot(base, &raw_guest, va, dst)
+                read_from_snapshot(base, raw_guest, va, dst)
             })?;
             self.misses = self.misses.saturating_add(1);
             self.insert_entry(key, seq, footprint, content_hash, &mut decoded);
@@ -1954,6 +2036,7 @@ pub fn fetch_maxwell_textures_2d(
         header_pool,
         sampler_pool,
         bus,
+        None,
         None,
         None,
     )
@@ -2021,6 +2104,7 @@ fn fetch_maxwell_textures_2d_with_cache(
     bus: &mut dyn GpuMemoryBus,
     mut cache: Option<&mut TextureDecodeCache>,
     null_tex_counter: Option<&AtomicU64>,
+    mut scratch: Option<&mut DrawScratchBuffers>,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     if bindings.is_empty() {
         return Ok(Vec::new());
@@ -2126,7 +2210,12 @@ fn fetch_maxwell_textures_2d_with_cache(
         }
 
         let decoded = if let Some(c) = cache.as_deref_mut() {
-            c.get_or_decode(&tic, header_words, bus)?
+            if let Some(sc) = scratch.as_deref_mut() {
+                c.get_or_decode(&tic, header_words, bus, sc)?
+            } else {
+                let mut local_scratch = DrawScratchBuffers::default();
+                c.get_or_decode(&tic, header_words, bus, &mut local_scratch)?
+            }
         } else {
             read_tic_texture_data(&tic, bus)?
         };
@@ -2208,7 +2297,16 @@ pub fn write_rt_readback_to_bus(
 pub fn write_rt_readback_with_swizzled(
     rt: &Maxwell3dRenderTarget,
     native_pixels: &[u8],
-    pre_read_swizzled: Option<Vec<u8>>,
+    mut pre_read_swizzled: Option<Vec<u8>>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    write_rt_readback_with_swizzled_mut(rt, native_pixels, pre_read_swizzled.as_mut(), bus)
+}
+
+fn write_rt_readback_with_swizzled_mut(
+    rt: &Maxwell3dRenderTarget,
+    native_pixels: &[u8],
+    pre_read_swizzled: Option<&mut Vec<u8>>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
@@ -2266,12 +2364,13 @@ pub fn write_rt_readback_with_swizzled(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut swizzled = match pre_read_swizzled {
+            let mut fallback_swizzled = Vec::new();
+            let swizzled: &mut [u8] = match pre_read_swizzled {
                 Some(buf) if buf.len() == foot_usize => buf,
                 _ => {
-                    let mut buf = vec![0u8; foot_usize];
-                    bus.read_gpu(rt.address, &mut buf)?;
-                    buf
+                    fallback_swizzled.resize(foot_usize, 0);
+                    bus.read_gpu(rt.address, &mut fallback_swizzled)?;
+                    &mut fallback_swizzled
                 }
             };
             let rect = BlockLinearSubrect {
@@ -2290,8 +2389,8 @@ pub fn write_rt_readback_with_swizzled(
                 pitch_linear: row_bytes,
                 reverse_linear_rows: false,
             };
-            swizzle_subrect(&mut swizzled, native_pixels, rect)?;
-            bus.write_gpu(rt.address, &swizzled)
+            swizzle_subrect(swizzled, native_pixels, rect)?;
+            bus.write_gpu(rt.address, swizzled)
         }
     }
 }
@@ -2312,6 +2411,14 @@ pub fn read_rt_pixels_with_swizzled(
     rt: &Maxwell3dRenderTarget,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), GpuExecError> {
+    read_rt_pixels_with_swizzled_inner(rt, bus, None)
+}
+
+fn read_rt_pixels_with_swizzled_inner(
+    rt: &Maxwell3dRenderTarget,
+    bus: &mut dyn GpuMemoryBus,
+    mut scratch: Option<&mut DrawScratchBuffers>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), GpuExecError> {
     let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
     let row_bytes = pixel_width
         .checked_mul(format.bytes_per_pixel())
@@ -2327,7 +2434,10 @@ pub fn read_rt_pixels_with_swizzled(
         Maxwell3dSurfaceLayout::Linear => {
             let row_usize = usize::try_from(row_bytes)
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
-            let mut linear = vec![0u8; total_usize];
+            let mut linear = match scratch {
+                Some(sc) => sc.take_rt_linear(total_usize),
+                None => vec![0u8; total_usize],
+            };
             for y in 0..rt.height {
                 let src_va = u64::from(y)
                     .checked_mul(u64::from(rt.width))
@@ -2364,9 +2474,15 @@ pub fn read_rt_pixels_with_swizzled(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut tiled = vec![0u8; foot_usize];
+            let mut tiled = match scratch.as_deref_mut() {
+                Some(sc) => sc.take_rt_swizzled(foot_usize),
+                None => vec![0u8; foot_usize],
+            };
             bus.read_gpu(rt.address, &mut tiled)?;
-            let mut linear = vec![0u8; total_usize];
+            let mut linear = match scratch {
+                Some(sc) => sc.take_rt_linear(total_usize),
+                None => vec![0u8; total_usize],
+            };
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -2427,7 +2543,7 @@ fn read_zeta_raw_from_bus(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(MaxwellZetaFormat, Vec<u8>), GpuExecError> {
-    read_zeta_raw_with_swizzled(zeta, bus).map(|(fmt, raw, _)| (fmt, raw))
+    read_zeta_raw_with_swizzled(zeta, bus, None).map(|(fmt, raw, _)| (fmt, raw))
 }
 
 type ZetaRawWithSwizzled = (MaxwellZetaFormat, Vec<u8>, Option<Vec<u8>>);
@@ -2435,11 +2551,15 @@ type ZetaRawWithSwizzled = (MaxwellZetaFormat, Vec<u8>, Option<Vec<u8>>);
 fn read_zeta_raw_with_swizzled(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     bus: &mut dyn GpuMemoryBus,
+    mut scratch: Option<&mut DrawScratchBuffers>,
 ) -> Result<ZetaRawWithSwizzled, GpuExecError> {
     let (fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
     match zeta.layout {
         Maxwell3dSurfaceLayout::Linear => {
-            let mut buf = vec![0u8; total_usize];
+            let mut buf = match scratch {
+                Some(sc) => sc.take_zeta_linear(total_usize),
+                None => vec![0u8; total_usize],
+            };
             bus.read_gpu(zeta.address, &mut buf)?;
             Ok((fmt, buf, None))
         }
@@ -2457,9 +2577,15 @@ fn read_zeta_raw_with_swizzled(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut tiled = vec![0u8; foot_usize];
+            let mut tiled = match scratch.as_deref_mut() {
+                Some(sc) => sc.take_zeta_swizzled(foot_usize),
+                None => vec![0u8; foot_usize],
+            };
             bus.read_gpu(zeta.address, &mut tiled)?;
-            let mut linear = vec![0u8; total_usize];
+            let mut linear = match scratch {
+                Some(sc) => sc.take_zeta_linear(total_usize),
+                None => vec![0u8; total_usize],
+            };
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -2493,7 +2619,7 @@ fn write_zeta_raw_to_bus(
 fn write_zeta_raw_with_swizzled(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     bytes: &[u8],
-    pre_read_swizzled: Option<Vec<u8>>,
+    pre_read_swizzled: Option<&mut Vec<u8>>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let (_fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
@@ -2516,12 +2642,13 @@ fn write_zeta_raw_with_swizzled(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut swizzled = match pre_read_swizzled {
+            let mut fallback_swizzled = Vec::new();
+            let swizzled: &mut [u8] = match pre_read_swizzled {
                 Some(buf) if buf.len() == foot_usize => buf,
                 _ => {
-                    let mut buf = vec![0u8; foot_usize];
-                    bus.read_gpu(zeta.address, &mut buf)?;
-                    buf
+                    fallback_swizzled.resize(foot_usize, 0);
+                    bus.read_gpu(zeta.address, &mut fallback_swizzled)?;
+                    &mut fallback_swizzled
                 }
             };
             let rect = BlockLinearSubrect {
@@ -2540,8 +2667,8 @@ fn write_zeta_raw_with_swizzled(
                 pitch_linear: row_bytes,
                 reverse_linear_rows: false,
             };
-            swizzle_subrect(&mut swizzled, bytes, rect)?;
-            bus.write_gpu(zeta.address, &swizzled)
+            swizzle_subrect(swizzled, bytes, rect)?;
+            bus.write_gpu(zeta.address, swizzled)
         }
     }
 }
@@ -2578,6 +2705,87 @@ pub fn write_zeta_d32_to_bus(
 
 type UnpackedZetaDs = (Option<Vec<u8>>, Option<Vec<u8>>);
 
+fn unpack_z24_s8(raw: &[u8], depth_out: Option<&mut [u8]>, stencil_out: Option<&mut [u8]>) {
+    let (src_chunks, _) = raw.as_chunks::<4>();
+    match (depth_out, stencil_out) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for ((dst_d, dst_s), &[s0, s1, s2, s3]) in
+                d_chunks.iter_mut().zip(st.iter_mut()).zip(src_chunks)
+            {
+                *dst_d = [s1, s2, s3, 0];
+                *dst_s = s0;
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for (dst_d, &[_, s1, s2, s3]) in d_chunks.iter_mut().zip(src_chunks) {
+                *dst_d = [s1, s2, s3, 0];
+            }
+        }
+        (None, Some(st)) => {
+            for (dst_s, &[s0, _, _, _]) in st.iter_mut().zip(src_chunks) {
+                *dst_s = s0;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn unpack_s8_z24(raw: &[u8], depth_out: Option<&mut [u8]>, stencil_out: Option<&mut [u8]>) {
+    let (src_chunks, _) = raw.as_chunks::<4>();
+    match (depth_out, stencil_out) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for ((dst_d, dst_s), &[s0, s1, s2, s3]) in
+                d_chunks.iter_mut().zip(st.iter_mut()).zip(src_chunks)
+            {
+                *dst_d = [s0, s1, s2, 0];
+                *dst_s = s3;
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for (dst_d, &[s0, s1, s2, _]) in d_chunks.iter_mut().zip(src_chunks) {
+                *dst_d = [s0, s1, s2, 0];
+            }
+        }
+        (None, Some(st)) => {
+            for (dst_s, &[_, _, _, s3]) in st.iter_mut().zip(src_chunks) {
+                *dst_s = s3;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn unpack_z32_x24_s8(raw: &[u8], depth_out: Option<&mut [u8]>, stencil_out: Option<&mut [u8]>) {
+    let (src_chunks, _) = raw.as_chunks::<8>();
+    match (depth_out, stencil_out) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for ((dst_d, dst_s), &[d0, d1, d2, d3, s, _, _, _]) in
+                d_chunks.iter_mut().zip(st.iter_mut()).zip(src_chunks)
+            {
+                *dst_d = [d0, d1, d2, d3];
+                *dst_s = s;
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for (dst_d, &[d0, d1, d2, d3, _, _, _, _]) in d_chunks.iter_mut().zip(src_chunks) {
+                *dst_d = [d0, d1, d2, d3];
+            }
+        }
+        (None, Some(st)) => {
+            for (dst_s, &[_, _, _, _, s, _, _, _]) in st.iter_mut().zip(src_chunks) {
+                *dst_s = s;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 fn unpack_zeta_depth_stencil(
     fmt: MaxwellZetaFormat,
     raw: &[u8],
@@ -2593,66 +2801,37 @@ fn unpack_zeta_depth_stencil(
         .len()
         .checked_div(bpp)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
-    let mut depth_out = if want_depth {
-        let depth_bytes = px_count
-            .checked_mul(4)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
-        Some(Vec::with_capacity(depth_bytes))
-    } else {
-        None
-    };
-    let mut stencil_out = want_stencil.then(|| Vec::with_capacity(px_count));
-    for chunk in raw.chunks_exact(bpp) {
-        match fmt {
-            MaxwellZetaFormat::Z32Float => {
-                if let Some(d) = depth_out.as_mut() {
-                    d.extend_from_slice(chunk);
-                }
+    let depth_bytes = px_count
+        .checked_mul(4)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
+    let mut depth_out = want_depth.then(|| vec![0u8; depth_bytes]);
+    let mut stencil_out = want_stencil.then(|| vec![0u8; px_count]);
+    match fmt {
+        MaxwellZetaFormat::Z32Float => {
+            if let Some(d) = depth_out.as_deref_mut() {
+                d.copy_from_slice(raw);
             }
-            MaxwellZetaFormat::Z24UnormS8Uint => {
-                let bytes: [u8; 4] = chunk
-                    .try_into()
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                if let Some(d) = depth_out.as_mut() {
-                    // Raw 24-bit UNORM word (X8_D24_UNORM_PACK32) with zero float conversion.
-                    d.extend_from_slice(&[bytes[1], bytes[2], bytes[3], 0]);
-                }
-                if let Some(s) = stencil_out.as_mut() {
-                    s.push(bytes[0]);
-                }
+        }
+        MaxwellZetaFormat::Z24UnormS8Uint => {
+            unpack_z24_s8(raw, depth_out.as_deref_mut(), stencil_out.as_deref_mut());
+        }
+        MaxwellZetaFormat::S8Z24Unorm => {
+            unpack_s8_z24(raw, depth_out.as_deref_mut(), stencil_out.as_deref_mut());
+        }
+        MaxwellZetaFormat::S8Uint => {
+            if let Some(s) = stencil_out.as_deref_mut() {
+                s.copy_from_slice(raw);
             }
-            MaxwellZetaFormat::S8Z24Unorm => {
-                let bytes: [u8; 4] = chunk
-                    .try_into()
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                if let Some(d) = depth_out.as_mut() {
-                    // Raw 24-bit UNORM word (X8_D24_UNORM_PACK32) with zero float conversion.
-                    d.extend_from_slice(&[bytes[0], bytes[1], bytes[2], 0]);
-                }
-                if let Some(s) = stencil_out.as_mut() {
-                    s.push(bytes[3]);
-                }
-            }
-            MaxwellZetaFormat::S8Uint => {
-                if let (Some(s), Some(&byte)) = (stencil_out.as_mut(), chunk.first()) {
-                    s.push(byte);
-                }
-            }
-            MaxwellZetaFormat::Z32FloatX24S8Uint => {
-                if let (Some(d), Some(d_src)) = (depth_out.as_mut(), chunk.get(0..4)) {
-                    d.extend_from_slice(d_src);
-                }
-                if let (Some(s), Some(&s_byte)) = (stencil_out.as_mut(), chunk.get(4)) {
-                    s.push(s_byte);
-                }
-            }
-            MaxwellZetaFormat::Z16Unorm
-            | MaxwellZetaFormat::X8Z24Unorm
-            | MaxwellZetaFormat::V8Z24Unorm => {
-                return Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell3d_zeta_format",
-                });
-            }
+        }
+        MaxwellZetaFormat::Z32FloatX24S8Uint => {
+            unpack_z32_x24_s8(raw, depth_out.as_deref_mut(), stencil_out.as_deref_mut());
+        }
+        MaxwellZetaFormat::Z16Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_format",
+            });
         }
     }
     Ok((depth_out, stencil_out))
@@ -2722,6 +2901,93 @@ fn write_zeta_pixel_ds(
     Ok(())
 }
 
+fn pack_z24_s8(existing_raw: &mut [u8], depth_d32: Option<&[u8]>, stencil_u8: Option<&[u8]>) {
+    let (dst_chunks, _) = existing_raw.as_chunks_mut::<4>();
+    match (depth_d32, stencil_u8) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for ((dst, &[z0, z1, z2, _]), &s) in dst_chunks.iter_mut().zip(d_chunks).zip(st) {
+                *dst = [s, z0, z1, z2];
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for ([_, d1, d2, d3], &[z0, z1, z2, _]) in dst_chunks.iter_mut().zip(d_chunks) {
+                *d1 = z0;
+                *d2 = z1;
+                *d3 = z2;
+            }
+        }
+        (None, Some(st)) => {
+            for ([d0, _, _, _], &s) in dst_chunks.iter_mut().zip(st) {
+                *d0 = s;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn pack_s8_z24(existing_raw: &mut [u8], depth_d32: Option<&[u8]>, stencil_u8: Option<&[u8]>) {
+    let (dst_chunks, _) = existing_raw.as_chunks_mut::<4>();
+    match (depth_d32, stencil_u8) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for ((dst, &[z0, z1, z2, _]), &s) in dst_chunks.iter_mut().zip(d_chunks).zip(st) {
+                *dst = [z0, z1, z2, s];
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for ([d0, d1, d2, _], &[z0, z1, z2, _]) in dst_chunks.iter_mut().zip(d_chunks) {
+                *d0 = z0;
+                *d1 = z1;
+                *d2 = z2;
+            }
+        }
+        (None, Some(st)) => {
+            for ([_, _, _, d3], &s) in dst_chunks.iter_mut().zip(st) {
+                *d3 = s;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
+fn pack_z32_x24_s8(existing_raw: &mut [u8], depth_d32: Option<&[u8]>, stencil_u8: Option<&[u8]>) {
+    let (dst_chunks, _) = existing_raw.as_chunks_mut::<8>();
+    match (depth_d32, stencil_u8) {
+        (Some(d), Some(st)) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for (([d0, d1, d2, d3, ds, _, _, _], &[z0, z1, z2, z3]), &s) in
+                dst_chunks.iter_mut().zip(d_chunks).zip(st)
+            {
+                *d0 = z0;
+                *d1 = z1;
+                *d2 = z2;
+                *d3 = z3;
+                *ds = s;
+            }
+        }
+        (Some(d), None) => {
+            let (d_chunks, _) = d.as_chunks::<4>();
+            for ([d0, d1, d2, d3, _, _, _, _], &[z0, z1, z2, z3]) in
+                dst_chunks.iter_mut().zip(d_chunks)
+            {
+                *d0 = z0;
+                *d1 = z1;
+                *d2 = z2;
+                *d3 = z3;
+            }
+        }
+        (None, Some(st)) => {
+            for ([_, _, _, _, ds, _, _, _], &s) in dst_chunks.iter_mut().zip(st) {
+                *ds = s;
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 fn pack_zeta_depth_stencil(
     fmt: MaxwellZetaFormat,
     existing_raw: &mut [u8],
@@ -2737,8 +3003,11 @@ fn pack_zeta_depth_stencil(
         .len()
         .checked_div(bpp)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
+    let expected_depth = px_count
+        .checked_mul(4)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
     if let Some(d) = depth_d32
-        && d.len() != px_count.saturating_mul(4)
+        && d.len() != expected_depth
     {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"));
     }
@@ -2747,28 +3016,33 @@ fn pack_zeta_depth_stencil(
     {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"));
     }
-    for (idx, chunk) in existing_raw.chunks_exact_mut(bpp).enumerate() {
-        let d_word = match depth_d32 {
-            Some(d) => {
-                let off = idx.saturating_mul(4);
-                let sl = d
-                    .get(off..off.saturating_add(4))
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                let arr: [u8; 4] = sl
-                    .try_into()
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                Some(arr)
+    match fmt {
+        MaxwellZetaFormat::Z32Float => {
+            if let Some(d) = depth_d32 {
+                existing_raw.copy_from_slice(d);
             }
-            None => None,
-        };
-        let s_val = match stencil_u8 {
-            Some(s) => Some(
-                *s.get(idx)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?,
-            ),
-            None => None,
-        };
-        write_zeta_pixel_ds(fmt, chunk, d_word, s_val)?;
+        }
+        MaxwellZetaFormat::Z24UnormS8Uint => {
+            pack_z24_s8(existing_raw, depth_d32, stencil_u8);
+        }
+        MaxwellZetaFormat::S8Z24Unorm => {
+            pack_s8_z24(existing_raw, depth_d32, stencil_u8);
+        }
+        MaxwellZetaFormat::S8Uint => {
+            if let Some(s) = stencil_u8 {
+                existing_raw.copy_from_slice(s);
+            }
+        }
+        MaxwellZetaFormat::Z32FloatX24S8Uint => {
+            pack_z32_x24_s8(existing_raw, depth_d32, stencil_u8);
+        }
+        MaxwellZetaFormat::Z16Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_zeta_format",
+            });
+        }
     }
     Ok(())
 }
@@ -3210,6 +3484,7 @@ impl WorkerState {
                     initial_rt_pixels: &req.initial_rt_pixels,
                     depth_format: draw_depth_format,
                     initial_depth: req.initial_depth_d32.as_deref(),
+                    depth_u24_high_byte_zeroed: true,
                     initial_stencil: req.initial_stencil_u8.as_deref(),
                     textures: &textures,
                     desc: &desc,
@@ -3371,6 +3646,7 @@ pub struct VkMaxwell3dSink {
     ssbo_bind_range_cap_hits: u64,
     ssbo_cap_logs: Vec<String>,
     texture_cache: TextureDecodeCache,
+    scratch_buffers: DrawScratchBuffers,
     shader_translation_cache: HashMap<ShaderCacheKey, CachedShaderTranslation>,
     shader_translation_fifo: VecDeque<ShaderCacheKey>,
     null_texture_bindings: Arc<AtomicU64>,
@@ -3442,6 +3718,7 @@ impl VkMaxwell3dSink {
             ssbo_bind_range_cap_hits: 0,
             ssbo_cap_logs: Vec::new(),
             texture_cache: TextureDecodeCache::default(),
+            scratch_buffers: DrawScratchBuffers::default(),
             shader_translation_cache: HashMap::new(),
             shader_translation_fifo: VecDeque::new(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
@@ -5586,6 +5863,7 @@ fn fetch_initial_zeta_for_draw(
     fb_w: u32,
     fb_h: u32,
     bus: &mut dyn GpuMemoryBus,
+    scratch: &mut DrawScratchBuffers,
 ) -> Result<InitialZetaState, GpuExecError> {
     let need_depth =
         depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
@@ -5593,7 +5871,8 @@ fn fetch_initial_zeta_for_draw(
         let zeta = cmd
             .zeta
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-        let (zeta_fmt, raw_zeta, swizzled_zeta) = read_zeta_raw_with_swizzled(&zeta, bus)?;
+        let (zeta_fmt, raw_zeta, swizzled_zeta) =
+            read_zeta_raw_with_swizzled(&zeta, bus, Some(scratch))?;
         let (d32, s8) = unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, need_depth, stencil_enable)?;
         let cropped_d32 = d32.map(|v| {
             if zeta.width == fb_w && zeta.height == fb_h {
@@ -5672,6 +5951,10 @@ fn fetch_all_draw_cbufs(
     Ok(cbufs)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fetches VS and FS 2D textures using shared cache and scratch buffer"
+)]
 fn fetch_all_draw_textures_2d(
     vs_tex: &[viberden_shader::Texture2dBinding],
     fs_tex: &[viberden_shader::Texture2dBinding],
@@ -5680,6 +5963,7 @@ fn fetch_all_draw_textures_2d(
     bus: &mut dyn GpuMemoryBus,
     cache: &mut TextureDecodeCache,
     null_tex_counter: &AtomicU64,
+    scratch: &mut DrawScratchBuffers,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     let mut textures_2d = fetch_maxwell_textures_2d_with_cache(
         ShaderStage::Vertex,
@@ -5692,6 +5976,7 @@ fn fetch_all_draw_textures_2d(
         bus,
         Some(cache),
         Some(null_tex_counter),
+        Some(scratch),
     )?;
     let mut fs_textures = fetch_maxwell_textures_2d_with_cache(
         ShaderStage::Fragment,
@@ -5704,6 +5989,7 @@ fn fetch_all_draw_textures_2d(
         bus,
         Some(cache),
         Some(null_tex_counter),
+        Some(scratch),
     )?;
     textures_2d.append(&mut fs_textures);
     Ok(textures_2d)
@@ -5891,12 +6177,13 @@ fn read_all_rt_pixels(
     fb_w: u32,
     fb_h: u32,
     bus: &mut dyn GpuMemoryBus,
+    scratch: &mut DrawScratchBuffers,
 ) -> Result<RtPixelReadback, GpuExecError> {
     let mut full_rt_pixels = Vec::with_capacity(rts.len());
     let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
     let mut swizzled_rt_pixels = Vec::with_capacity(rts.len());
     for rt in rts {
-        let (full, swizzled) = read_rt_pixels_with_swizzled(rt, bus)?;
+        let (full, swizzled) = read_rt_pixels_with_swizzled_inner(rt, bus, Some(scratch))?;
         swizzled_rt_pixels.push(swizzled);
         let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
         if rt_w == fb_w && rt.height == fb_h {
@@ -6143,6 +6430,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             bus,
             &mut self.texture_cache,
             &self.null_texture_bindings,
+            &mut self.scratch_buffers,
         )?;
         let (mut zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(
@@ -6152,6 +6440,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 ctx.pixel_width,
                 ctx.height,
                 bus,
+                &mut self.scratch_buffers,
             )?;
         check_cross_class_storage_image_aliases(
             &storage_img_ranges,
@@ -6175,8 +6464,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 op: "maxwell3d_sink_msaa_draw",
             });
         }
-        let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) =
-            read_all_rt_pixels(&ctx.rts, ctx.pixel_width, ctx.height, bus)?;
+        let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) = read_all_rt_pixels(
+            &ctx.rts,
+            ctx.pixel_width,
+            ctx.height,
+            bus,
+            &mut self.scratch_buffers,
+        )?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
@@ -6244,9 +6538,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks, storage_img_readbacks) =
             self.finish_worker_reply(reply_rx.recv())?;
         if !ssbo_writebacks.is_empty() || !storage_img_writebacks.is_empty() {
-            swizzled_rt_pixels.fill(None);
-            if let Some((_, _, _, swizzled_zeta)) = zeta_state.as_mut() {
-                *swizzled_zeta = None;
+            for slot in &mut swizzled_rt_pixels {
+                if let Some(swiz) = slot.take() {
+                    self.scratch_buffers.return_rt_swizzled(swiz);
+                }
+            }
+            if let Some((_, _, _, swizzled_zeta)) = zeta_state.as_mut()
+                && let Some(swiz) = swizzled_zeta.take()
+            {
+                self.scratch_buffers.return_zeta_swizzled(swiz);
             }
         }
         write_draw_readbacks_to_bus(
@@ -6259,6 +6559,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &ssbo_writebacks,
             (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks),
             bus,
+            &mut self.scratch_buffers,
         )?;
         write_storage_image_readbacks_to_bus(&storage_img_writebacks, &storage_img_readbacks, bus)
     }
@@ -6308,6 +6609,7 @@ fn write_draw_readbacks_to_bus(
     ssbo_writebacks: &[SsboWritebackEntry],
     (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks): DrawReplyPayload,
     bus: &mut dyn GpuMemoryBus,
+    scratch: &mut DrawScratchBuffers,
 ) -> Result<(), GpuExecError> {
     for (binding, bytes) in ssbo_readbacks {
         if let Some(entry) = ssbo_writebacks.iter().find(|e| e.binding == binding) {
@@ -6329,53 +6631,64 @@ fn write_draw_readbacks_to_bus(
     }
     for (idx, ((rt, raw), full)) in rts
         .iter()
-        .zip(rt_pixels_out.iter())
+        .zip(rt_pixels_out)
         .zip(full_rt_pixels.iter_mut())
         .enumerate()
     {
-        let pre_swizzled = swizzled_rt_pixels.get_mut(idx).and_then(Option::take);
+        let mut pre_swizzled = swizzled_rt_pixels.get_mut(idx).and_then(Option::take);
         let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
         if rt_w == fb_w && rt.height == fb_h {
-            write_rt_readback_with_swizzled(rt, raw, pre_swizzled, bus)?;
-        } else if let Some(full) = full.as_mut() {
+            write_rt_readback_with_swizzled_mut(rt, &raw, pre_swizzled.as_mut(), bus)?;
+        } else if let Some(full_buf) = full.as_mut() {
             let bpp = usize::try_from(fmt.bytes_per_pixel()).unwrap_or(4);
-            merge_linear_rect(full, rt_w, raw, fb_w, fb_h, bpp);
-            write_rt_readback_with_swizzled(rt, full, pre_swizzled, bus)?;
+            merge_linear_rect(full_buf, rt_w, &raw, fb_w, fb_h, bpp);
+            write_rt_readback_with_swizzled_mut(rt, full_buf, pre_swizzled.as_mut(), bus)?;
         } else {
-            write_rt_readback_with_swizzled(rt, raw, pre_swizzled, bus)?;
+            write_rt_readback_with_swizzled_mut(rt, &raw, pre_swizzled.as_mut(), bus)?;
+        }
+        scratch.return_rt_linear(raw);
+        if let Some(full_buf) = full.take() {
+            scratch.return_rt_linear(full_buf);
+        }
+        if let Some(swiz) = pre_swizzled {
+            scratch.return_rt_swizzled(swiz);
         }
     }
-    if let Some((zeta, zeta_fmt, mut raw_zeta, swizzled_zeta)) = zeta_state
-        && (depth_out.is_some() || stencil_out.is_some())
-    {
-        if zeta.width == fb_w && zeta.height == fb_h {
-            pack_zeta_depth_stencil(
-                zeta_fmt,
-                &mut raw_zeta,
-                depth_out.as_deref(),
-                stencil_out.as_deref(),
-            )?;
-        } else {
-            let (mut full_d, mut full_s) = unpack_zeta_depth_stencil(
-                zeta_fmt,
-                &raw_zeta,
-                depth_out.is_some(),
-                stencil_out.is_some(),
-            )?;
-            if let (Some(dst_d), Some(src_d)) = (full_d.as_mut(), depth_out.as_deref()) {
-                merge_linear_rect(dst_d, zeta.width, src_d, fb_w, fb_h, 4);
+    if let Some((zeta, zeta_fmt, mut raw_zeta, mut swizzled_zeta)) = zeta_state {
+        if depth_out.is_some() || stencil_out.is_some() {
+            if zeta.width == fb_w && zeta.height == fb_h {
+                pack_zeta_depth_stencil(
+                    zeta_fmt,
+                    &mut raw_zeta,
+                    depth_out.as_deref(),
+                    stencil_out.as_deref(),
+                )?;
+            } else {
+                let (mut full_d, mut full_s) = unpack_zeta_depth_stencil(
+                    zeta_fmt,
+                    &raw_zeta,
+                    depth_out.is_some(),
+                    stencil_out.is_some(),
+                )?;
+                if let (Some(dst_d), Some(src_d)) = (full_d.as_mut(), depth_out.as_deref()) {
+                    merge_linear_rect(dst_d, zeta.width, src_d, fb_w, fb_h, 4);
+                }
+                if let (Some(dst_s), Some(src_s)) = (full_s.as_mut(), stencil_out.as_deref()) {
+                    merge_linear_rect(dst_s, zeta.width, src_s, fb_w, fb_h, 1);
+                }
+                pack_zeta_depth_stencil(
+                    zeta_fmt,
+                    &mut raw_zeta,
+                    full_d.as_deref(),
+                    full_s.as_deref(),
+                )?;
             }
-            if let (Some(dst_s), Some(src_s)) = (full_s.as_mut(), stencil_out.as_deref()) {
-                merge_linear_rect(dst_s, zeta.width, src_s, fb_w, fb_h, 1);
-            }
-            pack_zeta_depth_stencil(
-                zeta_fmt,
-                &mut raw_zeta,
-                full_d.as_deref(),
-                full_s.as_deref(),
-            )?;
+            write_zeta_raw_with_swizzled(&zeta, &raw_zeta, swizzled_zeta.as_mut(), bus)?;
         }
-        write_zeta_raw_with_swizzled(&zeta, &raw_zeta, swizzled_zeta, bus)?;
+        scratch.return_zeta_linear(raw_zeta);
+        if let Some(swiz) = swizzled_zeta {
+            scratch.return_zeta_swizzled(swiz);
+        }
     }
     Ok(())
 }
@@ -13193,6 +13506,127 @@ mod tests {
     }
 
     #[test]
+    fn unpack_and_pack_zeta_round_trips_all_supported_formats() {
+        // 1) Z32Float: 3 pixels (12 bytes) -> depth only.
+        let z32_orig: Vec<u8> = [0.0f32, 0.375f32, 1.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let (d, s) =
+            unpack_zeta_depth_stencil(MaxwellZetaFormat::Z32Float, &z32_orig, true, false).unwrap();
+        assert_eq!(d.as_deref(), Some(z32_orig.as_slice()));
+        assert!(s.is_none());
+        let mut z32_packed = vec![0u8; z32_orig.len()];
+        pack_zeta_depth_stencil(
+            MaxwellZetaFormat::Z32Float,
+            &mut z32_packed,
+            d.as_deref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(z32_packed, z32_orig);
+
+        // 2) Z24UnormS8Uint: byte 0 = stencil, bytes 1..4 = Z24.
+        let z24s8_orig = vec![
+            0x11, 0x22, 0x33, 0x44, // px0: stencil=0x11, z24=0x443322
+            0xAA, 0xBB, 0xCC, 0xDD, // px1: stencil=0xAA, z24=0xDDCCBB
+            0x00, 0xFF, 0x01, 0x7F, // px2: stencil=0x00, z24=0x7F01FF
+        ];
+        let (d, s) =
+            unpack_zeta_depth_stencil(MaxwellZetaFormat::Z24UnormS8Uint, &z24s8_orig, true, true)
+                .unwrap();
+        assert_eq!(
+            d.as_deref(),
+            Some(
+                &[
+                    0x22, 0x33, 0x44, 0x00, // px0
+                    0xBB, 0xCC, 0xDD, 0x00, // px1
+                    0xFF, 0x01, 0x7F, 0x00, // px2
+                ][..]
+            )
+        );
+        assert_eq!(s.as_deref(), Some(&[0x11, 0xAA, 0x00][..]));
+        let mut z24s8_packed = vec![0xEEu8; z24s8_orig.len()];
+        pack_zeta_depth_stencil(
+            MaxwellZetaFormat::Z24UnormS8Uint,
+            &mut z24s8_packed,
+            d.as_deref(),
+            s.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(z24s8_packed, z24s8_orig);
+
+        // 3) S8Z24Unorm: bytes 0..3 = Z24, byte 3 = stencil.
+        let s8z24_orig = vec![
+            0x12, 0x34, 0x56, 0x78, // px0: z24=0x563412, stencil=0x78
+            0x9A, 0xBC, 0xDE, 0xF0, // px1: z24=0xDEBC9A, stencil=0xF0
+        ];
+        let (d, s) =
+            unpack_zeta_depth_stencil(MaxwellZetaFormat::S8Z24Unorm, &s8z24_orig, true, true)
+                .unwrap();
+        assert_eq!(
+            d.as_deref(),
+            Some(&[0x12, 0x34, 0x56, 0x00, 0x9A, 0xBC, 0xDE, 0x00][..])
+        );
+        assert_eq!(s.as_deref(), Some(&[0x78, 0xF0][..]));
+        let mut s8z24_packed = vec![0x55u8; s8z24_orig.len()];
+        pack_zeta_depth_stencil(
+            MaxwellZetaFormat::S8Z24Unorm,
+            &mut s8z24_packed,
+            d.as_deref(),
+            s.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(s8z24_packed, s8z24_orig);
+
+        // 4) S8Uint: 1 byte per pixel stencil only.
+        let s8_orig = vec![0x01, 0x42, 0xFF, 0x80];
+        let (d, s) =
+            unpack_zeta_depth_stencil(MaxwellZetaFormat::S8Uint, &s8_orig, false, true).unwrap();
+        assert!(d.is_none());
+        assert_eq!(s.as_deref(), Some(s8_orig.as_slice()));
+        let mut s8_packed = vec![0u8; s8_orig.len()];
+        pack_zeta_depth_stencil(
+            MaxwellZetaFormat::S8Uint,
+            &mut s8_packed,
+            None,
+            s.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(s8_packed, s8_orig);
+
+        // 5) Z32FloatX24S8Uint: bytes 0..4 = Z32, byte 4 = stencil, bytes 5..8 preserved.
+        let z32s8_orig = vec![
+            0x00, 0x00, 0x80, 0x3F, 0x5A, 0xAA, 0xBB, 0xCC, // px0
+            0x00, 0x00, 0x00, 0x3F, 0xC3, 0x11, 0x22, 0x33, // px1
+        ];
+        let (d, s) = unpack_zeta_depth_stencil(
+            MaxwellZetaFormat::Z32FloatX24S8Uint,
+            &z32s8_orig,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            d.as_deref(),
+            Some(&[0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x3F][..])
+        );
+        assert_eq!(s.as_deref(), Some(&[0x5A, 0xC3][..]));
+        let mut z32s8_packed = vec![
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xAA, 0xBB, 0xCC, // px0 padding pre-existing
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x11, 0x22, 0x33, // px1 padding pre-existing
+        ];
+        pack_zeta_depth_stencil(
+            MaxwellZetaFormat::Z32FloatX24S8Uint,
+            &mut z32s8_packed,
+            d.as_deref(),
+            s.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(z32s8_packed, z32s8_orig);
+    }
+
+    #[test]
     fn zeta_ds_capability_guards_and_bus_roundtrip() {
         // Capability guards & read/write_zeta_raw_from_bus.
         let mut bus = SparseBus::default();
@@ -17663,6 +18097,7 @@ mod tests {
         let mut updated = vec![0u8; 48];
         updated[0..4].copy_from_slice(&0xBAD0_BAD0u32.to_le_bytes());
         updated[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let mut scratch = super::DrawScratchBuffers::default();
         write_draw_readbacks_to_bus(
             &[],
             &mut [],
@@ -17673,6 +18108,7 @@ mod tests {
             &all_wb,
             (Vec::new(), None, None, vec![(ssbo.binding, updated)]),
             &mut bus,
+            &mut scratch,
         )
         .unwrap();
         assert_eq!(
@@ -18129,6 +18565,7 @@ mod tests {
         let mut gpu_readback = slices[0].2.clone();
         let a_gpu = 0xAAAA_AAAAu32.to_le_bytes();
         gpu_readback[0..4].copy_from_slice(&a_gpu);
+        let mut scratch = super::DrawScratchBuffers::default();
         write_draw_readbacks_to_bus(
             &[],
             &mut [],
@@ -18144,6 +18581,7 @@ mod tests {
                 vec![(ssbo_rw.binding, gpu_readback)],
             ),
             &mut cpu_bus,
+            &mut scratch,
         )
         .unwrap();
 
@@ -18299,6 +18737,7 @@ mod tests {
         let mut rb1 = slices[1].2.clone();
         rb0[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         rb1[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        let mut scratch = super::DrawScratchBuffers::default();
         write_draw_readbacks_to_bus(
             &[],
             &mut [],
@@ -18317,6 +18756,7 @@ mod tests {
                 ],
             ),
             &mut bus,
+            &mut scratch,
         )
         .unwrap();
         assert_eq!(
@@ -18383,19 +18823,24 @@ mod tests {
         let tic = TicDescriptor::decode(header_words).unwrap();
 
         let mut cache = TextureDecodeCache::default();
+        let mut scratch = super::DrawScratchBuffers::default();
         // Wrap SparseBus to count read_gpu calls: miss, hit, and invalidation MUST each issue
         // exactly 1 guest RAM read (zero redundant read, zero TOCTOU stale-pixel race).
         let mut cbus = CountingBus {
             inner: &mut bus,
             reads: 0,
         };
-        let first = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        let first = cache
+            .get_or_decode(&tic, header_words, &mut cbus, &mut scratch)
+            .unwrap();
         assert_eq!(cbus.reads, 1);
         assert_eq!(cache.misses, 1);
         assert_eq!(cache.hits, 0);
         assert_eq!(&first.pixels[0..4], &[10, 20, 30, 255]);
 
-        let second = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        let second = cache
+            .get_or_decode(&tic, header_words, &mut cbus, &mut scratch)
+            .unwrap();
         assert_eq!(cbus.reads, 2);
         assert_eq!(cache.misses, 1);
         assert_eq!(cache.hits, 1);
@@ -18406,7 +18851,9 @@ mod tests {
         // single read and decode fresh pixels (zero stale data, zero second read!).
         raw_pixels[0] = 200;
         cbus.inner.write_bytes(tex_va, &raw_pixels);
-        let third = cache.get_or_decode(&tic, header_words, &mut cbus).unwrap();
+        let third = cache
+            .get_or_decode(&tic, header_words, &mut cbus, &mut scratch)
+            .unwrap();
         assert_eq!(cbus.reads, 3);
         assert_eq!(cache.misses, 2);
         assert_eq!(cache.hits, 1);
@@ -18431,14 +18878,20 @@ mod tests {
             crate::Maxwell3dSampleCount::S4
         ));
         assert_eq!(
-            TextureDecodeCache::read_and_hash_guest_bytes(GpuVAddr::new(tex_va), 0, &mut bus),
+            TextureDecodeCache::read_and_hash_guest_bytes(
+                GpuVAddr::new(tex_va),
+                0,
+                &mut bus,
+                &mut scratch,
+            ),
             None
         );
         assert_eq!(
             TextureDecodeCache::read_and_hash_guest_bytes(
                 GpuVAddr::new(tex_va),
                 (super::MAX_TEXTURE_DECODE_CACHE_BYTES as u64) + 1,
-                &mut bus
+                &mut bus,
+                &mut scratch,
             ),
             None
         );
@@ -18459,7 +18912,9 @@ mod tests {
         let header2 = make_tic_a8b8g8r8(tex_va2, 4, 2, false, 32, 1);
         let tic2 = TicDescriptor::decode(header2).unwrap();
         cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES;
-        let _ = cache.get_or_decode(&tic2, header2, &mut bus).unwrap();
+        let _ = cache
+            .get_or_decode(&tic2, header2, &mut bus, &mut scratch)
+            .unwrap();
         assert_eq!(cache.entries.len(), 1);
         // Exact budget fit (total_bytes + 32 == cap) MUST NOT evict.
         let tex_va3 = 0x0042_0000u64;
@@ -18467,7 +18922,9 @@ mod tests {
         let header3 = make_tic_a8b8g8r8(tex_va3, 4, 2, false, 32, 1);
         let tic3 = TicDescriptor::decode(header3).unwrap();
         cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES - 32;
-        let _ = cache.get_or_decode(&tic3, header3, &mut bus).unwrap();
+        let _ = cache
+            .get_or_decode(&tic3, header3, &mut bus, &mut scratch)
+            .unwrap();
         assert_eq!(cache.entries.len(), 2);
         // Entry-count eviction: fill to MAX_TEXTURE_DECODE_CACHE_ENTRIES + 1 -> stays bounded.
         cache.total_bytes = 0;
@@ -18476,7 +18933,9 @@ mod tests {
             bus.write_bytes(va_i, &raw_pixels);
             let hdr_i = make_tic_a8b8g8r8(va_i, 4, 2, false, 32, 1);
             let tic_i = TicDescriptor::decode(hdr_i).unwrap();
-            let _ = cache.get_or_decode(&tic_i, hdr_i, &mut bus).unwrap();
+            let _ = cache
+                .get_or_decode(&tic_i, hdr_i, &mut bus, &mut scratch)
+                .unwrap();
         }
         assert_eq!(cache.entries.len(), super::MAX_TEXTURE_DECODE_CACHE_ENTRIES);
 
@@ -19825,9 +20284,17 @@ mod tests {
             range: viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(z_va), ByteLen::new(16))
                 .unwrap(),
         });
-        let (none_z, _, _, _) =
-            super::fetch_initial_zeta_for_draw(&cmd, DepthState::default(), false, 2, 2, &mut bus)
-                .unwrap();
+        let mut scratch = super::DrawScratchBuffers::default();
+        let (none_z, _, _, _) = super::fetch_initial_zeta_for_draw(
+            &cmd,
+            DepthState::default(),
+            false,
+            2,
+            2,
+            &mut bus,
+            &mut scratch,
+        )
+        .unwrap();
         assert!(none_z.is_none());
         for (ds, stencil) in [
             (
@@ -19856,8 +20323,16 @@ mod tests {
             if stencil {
                 cmd.zeta.as_mut().unwrap().format = MaxwellZetaFormat::S8Z24Unorm as u32;
             }
-            let (some_z, _, _, _) =
-                super::fetch_initial_zeta_for_draw(&cmd, ds, stencil, 2, 2, &mut bus).unwrap();
+            let (some_z, _, _, _) = super::fetch_initial_zeta_for_draw(
+                &cmd,
+                ds,
+                stencil,
+                2,
+                2,
+                &mut bus,
+                &mut scratch,
+            )
+            .unwrap();
             assert!(some_z.is_some());
         }
 
@@ -20595,6 +21070,7 @@ mod tests {
             &mut bus,
             None,
             Some(&counter),
+            None,
         )
         .unwrap();
         assert_eq!(res.len(), 1);
@@ -20617,6 +21093,7 @@ mod tests {
             &mut bus,
             None,
             Some(&counter),
+            None,
         )
         .unwrap();
         assert_eq!(oob.len(), 1);
@@ -20640,6 +21117,7 @@ mod tests {
             &mut bus,
             None,
             Some(&counter),
+            None,
         )
         .unwrap();
         assert_eq!((null_tic[0].width, null_tic[0].height), (1, 1));
@@ -20662,6 +21140,7 @@ mod tests {
             &mut bus,
             None,
             Some(&counter),
+            None,
         )
         .unwrap();
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), prev + 1);

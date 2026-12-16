@@ -12,12 +12,12 @@ use viberden_memory_model::{
     CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DrainStats, EmulatorWriteKind,
     GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind, PageLedger,
     PageLedgerError, PageProtectionState, ReadTrapMode, ReadbackError, ReadbackLandingResult,
-    ReadbackTicket, WriteLogEntry, WriteLogError, complete_readback_landing_with, decide_cpu_read,
-    decide_cpu_write,
+    ReadbackTicket, ResourceOwner, WriteLogEntry, WriteLogError, complete_readback_landing_with,
+    decide_cpu_read, decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    GuestVAddr, HostPageIndex, MappingEpoch, PageIndex, WriterId,
+    GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, WriterId,
 };
 
 use crate::admission::{AdmissionGate, AdmissionState};
@@ -917,6 +917,9 @@ pub struct HostMemory<T, L> {
     fastmem_cb_unmapped: AtomicU64,
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
+    /// Global monotonic write-epoch bumped whenever CPU/HLE/fastmem-disarm writes to guest
+    /// physical memory or disarms an `Armed` page (`Lote 3B`).
+    pub write_epoch: AtomicU64,
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -1044,6 +1047,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_unmapped: AtomicU64::new(0),
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
         })
     }
 
@@ -1215,6 +1219,27 @@ impl<T, L> HostMemory<T, L> {
         }
         let _ = state.write_log.unregister_writer(writer)?;
         state.scratch_pool.unregister(writer)
+    }
+
+    /// Returns the global monotonic write-epoch counter (`Lote 3B`).
+    #[must_use]
+    pub fn global_write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Validates under `SessionCoherenceGate` that every `(PageIndex, ContentEpoch)` in `stamps`
+    /// still matches the current `PageLedger` epoch (`Lote 3B`).
+    #[must_use]
+    pub fn validate_physical_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        let Ok(state) = self.lock_gate() else {
+            return false;
+        };
+        stamps.iter().all(|&(page, expected_epoch)| {
+            state
+                .ledger
+                .page_snapshot(page)
+                .is_ok_and(|snap| snap.content_epoch == expected_epoch)
+        })
     }
 
     /// Returns a lock-free snapshot of all [`HostMemoryCounters`].
@@ -1619,6 +1644,7 @@ impl<T, L> HostMemory<T, L> {
             },
         )?;
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(result)
     }
 
@@ -1676,6 +1702,122 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 Err(HostMemoryError::SessionClosing)
             }
         }
+    }
+
+    /// Arms all physical pages covered by `ranges` as `Armed` (`ReadOnly` in shared fastmem) and
+    /// snapshots their `(PageIndex, ContentEpoch)` pairs (`Lote 3B`).
+    ///
+    /// Enforces the strict ordering:
+    /// 1. Wait for any active `Producer` / `Landing` pages outside `SessionCoherenceGate`.
+    /// 2. Arm pages in `PageLedger` (`Armed`).
+    /// 3. Sync shared fastmem protections (`ReadOnly`).
+    /// 4. Snapshot `(PageIndex, ContentEpoch)` for every unique page in `ranges`.
+    pub fn arm_ro_and_snapshot_physical_pages(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<Vec<(PageIndex, ContentEpoch)>, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut unique_pages = Vec::new();
+        let mut non_empty_spans = Vec::new();
+        for &(paddr, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let _ = self.device_memory.validate_physical_range(paddr, len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, len)
+                .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+            non_empty_spans.push((start_page, end_page));
+            for page_idx in start_page..end_page {
+                unique_pages.push(PageIndex::new(page_idx));
+            }
+        }
+        if unique_pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        unique_pages.sort_unstable();
+        unique_pages.dedup();
+
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let mut state = self.lock_gate()?;
+            let mut producer_req = None;
+            for &(start_page, end_page) in &non_empty_spans {
+                if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
+                    producer_req = Some(req);
+                    break;
+                }
+            }
+            if let Some(req) = producer_req {
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut retries)?;
+                continue;
+            }
+
+            for &page in &unique_pages {
+                let snap = state.ledger.page_snapshot(page)?;
+                let page_paddr = GuestPAddr::new(page.get().saturating_mul(GUEST_PAGE_SIZE));
+                let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+                match snap.protection_state {
+                    PageProtectionState::Armed => {}
+                    PageProtectionState::Quiet if snap.has_any_watch() => {
+                        let _ = state.ledger.rearm_write_watch(page_paddr, page_len)?;
+                    }
+                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
+                        let raw_idx = u32::try_from(page.get()).map_err(|_| {
+                            HostMemoryError::PhysicalRangeOverflow {
+                                paddr: page_paddr,
+                                len: page_len,
+                            }
+                        })?;
+                        let handle = ImageHandle::from_raw_parts(raw_idx, u32::MAX)
+                            .ok_or(HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))?;
+                        let _ = state
+                            .ledger
+                            .watch_write_ranges(ResourceOwner::Image(handle), &[(page_paddr, page_len)])?;
+                    }
+                    PageProtectionState::Volatile
+                    | PageProtectionState::Producer
+                    | PageProtectionState::Landing(_) => {
+                        return Err(HostMemoryError::CoherenceFault(
+                            CoherenceFaultKind::LedgerError,
+                        ));
+                    }
+                }
+                if state.ledger.page_snapshot(page)?.protection_state != PageProtectionState::Armed {
+                    return Err(HostMemoryError::CoherenceFault(
+                        CoherenceFaultKind::LedgerError,
+                    ));
+                }
+            }
+
+            if let Some(binding) = &self.fastmem {
+                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                sync_shared_fastmem_for_physical_pages(
+                    binding,
+                    &self.device_memory,
+                    &state.ledger,
+                    &reserved_pages,
+                    &unique_pages,
+                    &self.fastmem_vm_failures,
+                    &self.fastmem_protection_updates,
+                )?;
+            }
+
+            let mut stamps = Vec::with_capacity(unique_pages.len());
+            for &page in &unique_pages {
+                let snap = state.ledger.page_snapshot(page)?;
+                stamps.push((page, snap.content_epoch));
+            }
+            return Ok(stamps);
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(HostMemoryError::CoherenceFault(
+            CoherenceFaultKind::ReadbackFailed,
+        ))
     }
 
     /// Zero-initializes a 4 KiB-aligned physical range `[paddr, paddr + len)` before virtual
@@ -1749,6 +1891,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch)?;
@@ -1841,6 +1984,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 ));
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch)?;
@@ -2247,6 +2391,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 );
             }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+            self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
                 .push(writer, seg.paddr, seg.len, latest_content_epoch)
@@ -2347,6 +2492,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     &self.fastmem_protection_updates,
                 );
             }
+            self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
                 .push(writer, seg.paddr, seg.len, latest_content_epoch)
@@ -2383,7 +2529,9 @@ impl<'a, T, L> HostMemoryAccessGuard<'a, T, L> {
         self.writer
     }
 
-    pub(crate) const fn host(&self) -> &'a HostMemory<T, L> {
+    /// Returns a shared reference to the underlying [`HostMemory`].
+    #[must_use]
+    pub const fn host(&self) -> &'a HostMemory<T, L> {
         self.host
     }
 

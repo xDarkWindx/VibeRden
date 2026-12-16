@@ -1342,61 +1342,137 @@ pub(crate) fn cmd_image_barrier_range(
     }
 }
 
-/// Owned 2D sampled texture (`VkImage` + `VkDeviceMemory` + `VkImageView` + `VkSampler`).
-pub(crate) struct MaxwellTexture2d {
+pub(crate) const fn tex_target_to_layout_tag(target: viberden_shader::TexTarget) -> u8 {
+    use viberden_shader::TexTarget;
+    match target {
+        TexTarget::Color1D => 0,
+        TexTarget::ColorArray1D => 1,
+        TexTarget::Color2D => 2,
+        TexTarget::ColorArray2D => 3,
+        TexTarget::Color3D => 4,
+        TexTarget::ColorCube => 5,
+        TexTarget::ColorArrayCube => 6,
+        TexTarget::Color2DMs => 7,
+        TexTarget::ColorArray2DMs => 8,
+    }
+}
+
+pub(crate) const fn tex_target_to_vk_types(
+    target: viberden_shader::TexTarget,
+) -> (vk::ImageType, vk::ImageViewType, vk::ImageCreateFlags) {
+    use viberden_shader::TexTarget;
+    match target {
+        TexTarget::Color1D => (
+            vk::ImageType::TYPE_1D,
+            vk::ImageViewType::TYPE_1D,
+            vk::ImageCreateFlags::empty(),
+        ),
+        TexTarget::ColorArray1D => (
+            vk::ImageType::TYPE_1D,
+            vk::ImageViewType::TYPE_1D_ARRAY,
+            vk::ImageCreateFlags::empty(),
+        ),
+        TexTarget::Color2D | TexTarget::Color2DMs => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D,
+            vk::ImageCreateFlags::empty(),
+        ),
+        TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            vk::ImageCreateFlags::empty(),
+        ),
+        TexTarget::Color3D => (
+            vk::ImageType::TYPE_3D,
+            vk::ImageViewType::TYPE_3D,
+            vk::ImageCreateFlags::empty(),
+        ),
+        TexTarget::ColorCube => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::CUBE,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        ),
+        TexTarget::ColorArrayCube => (
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::CUBE_ARRAY,
+            vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        ),
+    }
+}
+
+/// Surface-identity key for the resident RO texture LRU cache (`Lote 3B`, `#370 O3`).
+///
+/// Swizzle and sampler are intentionally excluded so `VkImageView` and `VkSampler` can be
+/// varied independently while reusing the underlying `VkImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ResidentTextureKey {
+    pub(crate) address: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) sample_count: u32,
+    pub(crate) format: u32,
+    pub(crate) layout: u8,
+    pub(crate) content_id: u64,
+}
+
+impl ResidentTextureKey {
+    pub(crate) fn from_upload(
+        address: u64,
+        sample_count: u32,
+        content_id: u64,
+        upload: &Maxwell3dTextureUpload<'_>,
+    ) -> Self {
+        Self {
+            address,
+            width: upload.width,
+            height: upload.height,
+            depth: upload.depth,
+            mip_levels: upload.mip_levels,
+            array_layers: upload.array_layers,
+            sample_count,
+            format: u32::from_ne_bytes(upload.vk_format.as_raw().to_ne_bytes()),
+            layout: tex_target_to_layout_tag(upload.target),
+            content_id,
+        }
+    }
+}
+
+/// Key for caching `VkImageView`s (including swizzle) per resident `VkImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ResidentImageViewKey {
+    pub(crate) view_type: vk::ImageViewType,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) mip_levels: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) swizzle: [vk::ComponentSwizzle; 4],
+}
+
+/// Non-owning descriptor binding handles for a bound `(stage, slot)` texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundTextureSlot {
     pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
     pub(crate) view: vk::ImageView,
     pub(crate) sampler: vk::Sampler,
 }
 
-impl MaxwellTexture2d {
-    pub(crate) fn create_uninitialized_general(
+/// Resident GPU texture image + device memory + per-swizzle cached `VkImageView`s (`Lote 3B`).
+pub(crate) struct ResidentTextureImage {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) byte_size: usize,
+    pub(crate) views: std::collections::HashMap<ResidentImageViewKey, vk::ImageView>,
+}
+
+impl ResidentTextureImage {
+    pub(crate) fn create_general(
         ctx: &VkHeadlessContext,
         upload: &Maxwell3dTextureUpload<'_>,
-        anisotropy_supported: bool,
-        max_device_anisotropy: f32,
-        max_sampler_lod_bias: f32,
     ) -> Res<Self> {
-        use viberden_shader::TexTarget;
-
-        let (image_type, view_type, flags) = match upload.target {
-            TexTarget::Color1D => (
-                vk::ImageType::TYPE_1D,
-                vk::ImageViewType::TYPE_1D,
-                vk::ImageCreateFlags::empty(),
-            ),
-            TexTarget::ColorArray1D => (
-                vk::ImageType::TYPE_1D,
-                vk::ImageViewType::TYPE_1D_ARRAY,
-                vk::ImageCreateFlags::empty(),
-            ),
-            TexTarget::Color2D | TexTarget::Color2DMs => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::TYPE_2D,
-                vk::ImageCreateFlags::empty(),
-            ),
-            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::TYPE_2D_ARRAY,
-                vk::ImageCreateFlags::empty(),
-            ),
-            TexTarget::Color3D => (
-                vk::ImageType::TYPE_3D,
-                vk::ImageViewType::TYPE_3D,
-                vk::ImageCreateFlags::empty(),
-            ),
-            TexTarget::ColorCube => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::CUBE,
-                vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            ),
-            TexTarget::ColorArrayCube => (
-                vk::ImageType::TYPE_2D,
-                vk::ImageViewType::CUBE_ARRAY,
-                vk::ImageCreateFlags::CUBE_COMPATIBLE,
-            ),
-        };
+        let (image_type, _view_type, flags) = tex_target_to_vk_types(upload.target);
         let (h, dev) = dev_handles(ctx)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED);
         let img_info = vk::ImageCreateInfo::default()
@@ -1453,116 +1529,76 @@ impl MaxwellTexture2d {
             unsafe { dev.free_memory(memory, None) };
             return Err(vk_err("vkBindImageMemory", e));
         }
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: upload.aspect,
-            base_mip_level: 0,
-            level_count: upload.mip_levels,
-            base_array_layer: 0,
-            layer_count: upload.array_layers,
-        };
-        let components = vk::ComponentMapping {
-            r: upload.swizzle[0],
-            g: upload.swizzle[1],
-            b: upload.swizzle[2],
-            a: upload.swizzle[3],
-        };
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(view_type)
-            .format(upload.vk_format)
-            .components(components)
-            .subresource_range(range);
-        // SAFETY: `image` is bound to valid device memory on `dev`.
-        let view = match unsafe { dev.create_image_view(&view_info, None) } {
-            Ok(v) => v,
-            Err(e) => {
-                // SAFETY: View creation failed; `image` is unreferenced.
-                unsafe { dev.destroy_image(image, None) };
-                // SAFETY: `image` is destroyed.
-                unsafe { dev.free_memory(memory, None) };
-                return Err(vk_err("vkCreateImageView", e));
-            }
-        };
-        let sampler_info = upload.sampler.to_vk_create_info(
-            anisotropy_supported,
-            max_device_anisotropy,
-            max_sampler_lod_bias,
-        );
-        // SAFETY: `dev` is live and `sampler_info` is valid.
-        let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
-            Ok(s) => s,
-            Err(e) => {
-                // SAFETY: Sampler creation failed; `view`, `image`, and `memory` are unreferenced.
-                unsafe { dev.destroy_image_view(view, None) };
-                // SAFETY: `view` is destroyed.
-                unsafe { dev.destroy_image(image, None) };
-                // SAFETY: `image` is destroyed.
-                unsafe { dev.free_memory(memory, None) };
-                return Err(vk_err("vkCreateSampler", e));
-            }
-        };
+        let byte_size = usize::try_from(reqs.size).unwrap_or(upload.data.len());
         Ok(Self {
             image,
             memory,
-            view,
-            sampler,
+            byte_size,
+            views: std::collections::HashMap::new(),
         })
     }
 
-    pub(crate) fn create_uninitialized(
+    pub(crate) fn create_2d(
         ctx: &VkHeadlessContext,
         width: u32,
         height: u32,
         vk_format: vk::Format,
-        sampler_cfg: Maxwell3dSamplerConfig,
+        data_len: usize,
     ) -> Res<Self> {
         let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED);
         let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
         let (_, dev) = dev_handles(ctx)?;
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk_format)
-            .subresource_range(COLOR_RANGE);
-        // SAFETY: `image` is bound to valid device memory on `dev`.
-        let view = match unsafe { dev.create_image_view(&view_info, None) } {
-            Ok(v) => v,
-            Err(e) => {
-                // SAFETY: View creation failed; `image` is unreferenced.
-                unsafe { dev.destroy_image(image, None) };
-                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
-                unsafe { dev.free_memory(memory, None) };
-                return Err(vk_err("vkCreateImageView", e));
-            }
-        };
-        let sampler_info = sampler_cfg.to_vk_create_info(false, 1.0, 2.0);
-        // SAFETY: `dev` is live and `sampler_info` is valid.
-        let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
-            Ok(s) => s,
-            Err(e) => {
-                // SAFETY: Sampler creation failed; `view`, `image`, and `memory` are unreferenced.
-                unsafe { dev.destroy_image_view(view, None) };
-                // SAFETY: `view` is destroyed.
-                unsafe { dev.destroy_image(image, None) };
-                // SAFETY: `image` is destroyed.
-                unsafe { dev.free_memory(memory, None) };
-                return Err(vk_err("vkCreateSampler", e));
-            }
-        };
+        // SAFETY: `image` belongs to `dev`.
+        let reqs = unsafe { dev.get_image_memory_requirements(image) };
+        let byte_size = usize::try_from(reqs.size).unwrap_or(data_len);
         Ok(Self {
             image,
             memory,
-            view,
-            sampler,
+            byte_size,
+            views: std::collections::HashMap::new(),
         })
     }
 
+    pub(crate) fn get_or_create_view(
+        &mut self,
+        dev: &ash::Device,
+        key: ResidentImageViewKey,
+    ) -> Res<vk::ImageView> {
+        if let Some(&view) = self.views.get(&key) {
+            return Ok(view);
+        }
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: key.aspect,
+            base_mip_level: 0,
+            level_count: key.mip_levels,
+            base_array_layer: 0,
+            layer_count: key.array_layers,
+        };
+        let components = vk::ComponentMapping {
+            r: key.swizzle[0],
+            g: key.swizzle[1],
+            b: key.swizzle[2],
+            a: key.swizzle[3],
+        };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(key.view_type)
+            .format(key.vk_format)
+            .components(components)
+            .subresource_range(range);
+        // SAFETY: `self.image` is bound to valid device memory on `dev`.
+        let view = unsafe { dev.create_image_view(&view_info, None) }
+            .map_err(|e| vk_err("vkCreateImageView", e))?;
+        self.views.insert(key, view);
+        Ok(view)
+    }
+
     pub(crate) fn destroy(self, dev: &ash::Device) {
-        // SAFETY: Caller ensures GPU work referencing `self.sampler` has completed.
-        unsafe { dev.destroy_sampler(self.sampler, None) };
-        // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
-        unsafe { dev.destroy_image_view(self.view, None) };
-        // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+        for (_, view) in self.views {
+            // SAFETY: Caller ensures GPU work referencing `view` has completed.
+            unsafe { dev.destroy_image_view(view, None) };
+        }
+        // SAFETY: All views are destroyed and no GPU work references `self.image`.
         unsafe { dev.destroy_image(self.image, None) };
         // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
         unsafe { dev.free_memory(self.memory, None) };

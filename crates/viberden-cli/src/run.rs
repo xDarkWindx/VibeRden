@@ -95,9 +95,10 @@ use viberden_memory_model::{
 };
 use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
 use viberden_types::{
-    ByteLen, ChannelHandle, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv, CpuMemoryFault,
-    DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch, GuestPAddr, GuestVAddr,
-    InstructionCacheOp, KernelObjectHandle, MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
+    ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
+    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch,
+    GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, PageIndex,
+    Platform, TitleId, WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{HaltReason, InterruptMask};
@@ -105,8 +106,8 @@ use viberden_types::{HaltReason, InterruptMask};
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
     CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA32, DynarmicA64,
-    DynarmicImageKind, ExclusiveMonitor, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
-    base_library_path, fastmem_arena_owner, process_image_registry,
+    DynarmicImageKind, ExclusiveMonitor, FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION,
+    ViberdenCpuConfig, base_library_path, fastmem_arena_owner, process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
@@ -1052,6 +1053,41 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         }
         Ok(())
     }
+
+    fn global_write_epoch(&self) -> Option<u64> {
+        self.guards
+            .first()
+            .map(|primary| primary.host().global_write_epoch())
+    }
+
+    fn arm_ro_gpu_range(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        let Some(primary) = self.guards.first() else {
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        };
+        if len.is_zero() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut raw_ranges = Vec::new();
+        self.resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)?;
+        let phys_ranges: Vec<(GuestPAddr, ByteLen)> = raw_ranges
+            .into_iter()
+            .map(|(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len)))
+            .collect();
+        match primary.host().arm_ro_and_snapshot_physical_pages(&phys_ranges) {
+            Ok(stamps) => Ok(Some(stamps)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        self.guards
+            .first()
+            .is_some_and(|primary| primary.host().validate_physical_page_epochs(stamps))
+    }
 }
 
 type SharedLiveTraceRecorder = Arc<Mutex<Option<LiveTraceRecorder>>>;
@@ -1170,6 +1206,22 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), GpuExecError> {
         self.inner.resolve_backing_ranges(gpu_va, len, out)
+    }
+
+    fn global_write_epoch(&self) -> Option<u64> {
+        self.inner.global_write_epoch()
+    }
+
+    fn arm_ro_gpu_range(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        self.inner.arm_ro_gpu_range(gpu_va, len)
+    }
+
+    fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        self.inner.validate_gpu_page_epochs(stamps)
     }
 }
 
@@ -3196,7 +3248,11 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         enable_cycle_counting: 1,
         check_halt_on_memory_access: 1,
         detect_misaligned_vaddr: 0,
-        fastmem_fault_site_mode: 0,
+        fastmem_fault_site_mode: if fastmem_arena.is_some() {
+            FastmemFaultSiteMode::ByCause as u8
+        } else {
+            0
+        },
         config_flags: DYNARMIC_FLAG_HOOK_DC_OPS | DYNARMIC_FLAG_REGALLOC_GUARD,
     };
     if let Some(arena) = fastmem_arena {

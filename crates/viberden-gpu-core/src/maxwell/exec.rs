@@ -16,7 +16,7 @@
 use std::fmt;
 
 use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass};
-use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
     DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
@@ -183,6 +183,30 @@ pub trait GpuMemoryBus {
         }
         out.push((gpu_va.get(), len));
         Ok(())
+    }
+
+    /// Returns the host-memory global monotonic write-epoch when backed by a coherent
+    /// [`HostMemory`](viberden_host_mem::HostMemory) session (`Lote 3B`).
+    fn global_write_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// Arms all physical guest pages backing `[gpu_va, gpu_va + len)` as read-only (`Armed`) and
+    /// snapshots their `(PageIndex, ContentEpoch)` pairs (`Lote 3B`).
+    ///
+    /// Returns `Ok(None)` when the bus does not support RO page arming.
+    fn arm_ro_gpu_range(
+        &mut self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
+        Ok(None)
+    }
+
+    /// Validates whether every `(PageIndex, ContentEpoch)` in `stamps` still matches the current
+    /// host-memory ledger epoch (`Lote 3B`).
+    fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+        false
     }
 }
 

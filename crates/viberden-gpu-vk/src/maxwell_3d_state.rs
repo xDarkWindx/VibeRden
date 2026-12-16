@@ -1366,7 +1366,7 @@ impl MaxwellTexture2d {
                 vk::ImageViewType::TYPE_2D,
                 vk::ImageCreateFlags::empty(),
             ),
-            TexTarget::ColorArray2D => (
+            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => (
                 vk::ImageType::TYPE_2D,
                 vk::ImageViewType::TYPE_2D_ARRAY,
                 vk::ImageCreateFlags::empty(),

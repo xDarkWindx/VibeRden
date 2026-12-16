@@ -4951,7 +4951,8 @@ pub(crate) fn validate_texture_view_geometry(
                 return Err("maxwell3d_tex_2d_invalid_depth");
             }
         }
-        viberden_shader::TexTarget::ColorArray2D => {
+        viberden_shader::TexTarget::ColorArray2D
+        | viberden_shader::TexTarget::ColorArray2DMs => {
             if depth != 1 {
                 return Err("maxwell3d_tex_2d_invalid_depth");
             }
@@ -4982,7 +4983,8 @@ pub(crate) fn validate_texture_view_geometry(
             }
             viberden_shader::TexTarget::Color2D
             | viberden_shader::TexTarget::ColorArray2D
-            | viberden_shader::TexTarget::Color2DMs => {
+            | viberden_shader::TexTarget::Color2DMs
+            | viberden_shader::TexTarget::ColorArray2DMs => {
                 width <= lim.max_image_dimension_2d && height <= lim.max_image_dimension_2d
             }
             viberden_shader::TexTarget::ColorCube | viberden_shader::TexTarget::ColorArrayCube => {
@@ -5488,7 +5490,7 @@ impl Maxwell3dVkSession {
             Some(limits),
         )
         .map_err(E::RecorderStateViolation)?;
-        if upload.target == viberden_shader::TexTarget::Color2DMs {
+        if upload.target.is_ms() {
             return Err(E::UnsupportedDeviceFeature("multisample_texture_upload"));
         }
         if upload.is_bc && !limits.texture_compression_bc() {
@@ -13672,13 +13674,18 @@ mod tests {
             mutate(&mut u);
             assert!(val(ShaderStage::Fragment, 0, &u, &lim).is_err());
         }
-        // [B6] Color2DMs must fail closed until MSAA image upload is supported.
-        let ms_up = Maxwell3dTextureUpload {
-            target: viberden_shader::TexTarget::Color2DMs,
-            mip_regions: base_up.mip_regions.clone(),
-            ..base_up
-        };
-        assert!(val(ShaderStage::Fragment, 0, &ms_up, &lim).is_err());
+        // [B6] Color2DMs / ColorArray2DMs must fail closed until MSAA image upload is supported.
+        for ms_target in [
+            viberden_shader::TexTarget::Color2DMs,
+            viberden_shader::TexTarget::ColorArray2DMs,
+        ] {
+            let ms_up = Maxwell3dTextureUpload {
+                target: ms_target,
+                mip_regions: base_up.mip_regions.clone(),
+                ..base_up
+            };
+            assert!(val(ShaderStage::Fragment, 0, &ms_up, &lim).is_err());
+        }
 
         let mut no_caps = lim;
         no_caps.extra_features = 0;
@@ -13853,6 +13860,10 @@ mod tests {
         assert_eq!(ok(T::Color2D, true, [1, 1, 1, 1, 1]), Ok(()));
         assert_eq!(ok(T::Color2D, false, [2, 2, 1, 1, 2]), Ok(()));
         assert_eq!(ok(T::ColorArray2D, false, [4096, 4096, 1, 256, 13]), Ok(()));
+        assert_eq!(
+            ok(T::ColorArray2DMs, false, [4096, 4096, 1, 256, 1]),
+            Ok(())
+        );
         assert_eq!(ok(T::ColorCube, true, [4, 4, 1, 6, 3]), Ok(()));
         assert_eq!(
             ok(T::ColorArrayCube, false, [4096, 4096, 1, 12, 13]),
@@ -13905,6 +13916,7 @@ mod tests {
         assert_eq!(chk(T::Color2D, false, [4, 4, 2, 1, 1]), d2);
         assert_eq!(chk(T::Color2D, false, [4, 4, 1, 2, 1]), d2);
         assert_eq!(chk(T::ColorArray2D, false, [4, 4, 2, 2, 1]), d2);
+        assert_eq!(chk(T::ColorArray2DMs, false, [4, 4, 2, 2, 1]), d2);
         let cube = Err("maxwell3d_tex_cube_invalid_geometry");
         assert_eq!(chk(T::ColorCube, false, [4, 2, 1, 6, 1]), cube);
         assert_eq!(chk(T::ColorCube, false, [4, 4, 2, 6, 1]), cube);

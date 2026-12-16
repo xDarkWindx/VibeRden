@@ -1482,7 +1482,9 @@ fn read_tic_texture_data_with_reader(
     let swizzle = tic.swizzle.map(map_tic_swizzle);
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
-        TexTarget::ColorArray1D | TexTarget::ColorArray2D => (1, tic.depth.max(1)),
+        TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
+            (1, tic.depth.max(1))
+        }
         TexTarget::Color3D => (tic.depth.max(1), 1),
         TexTarget::ColorCube => (1, 6),
         TexTarget::ColorArrayCube => (1, tic.depth.max(1).saturating_mul(6)),
@@ -1635,7 +1637,9 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
     let target = map_tic_texture_type(tic.texture_type).ok()?;
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
-        TexTarget::ColorArray1D | TexTarget::ColorArray2D => (1, tic.depth.max(1)),
+        TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
+            (1, tic.depth.max(1))
+        }
         TexTarget::Color3D => (tic.depth.max(1), 1),
         TexTarget::ColorCube => (1, 6),
         TexTarget::ColorArrayCube => (1, tic.depth.max(1).saturating_mul(6)),

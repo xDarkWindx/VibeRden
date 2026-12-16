@@ -47,7 +47,9 @@ use crate::shaders::validate_spirv_words;
 
 const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
 const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
+#[cfg(test)]
 const SPIRV_OP_EXECUTION_MODE: u32 = 16;
+#[cfg(test)]
 const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 // Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
@@ -234,6 +236,7 @@ pub(crate) fn synthesize_compute_header(qmd: &QmdDescriptor) -> MaxwellHeader {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn patch_spirv_compute_local_size(
     spirv: &mut [u32],
     local_size: [u16; 3],
@@ -1968,6 +1971,20 @@ const _: fn() = || {
     assert_send::<VkKeplerComputeSink>();
 };
 
+fn build_compute_translate_config(
+    base: &TranslateConfig,
+    qmd: &viberden_gpu_core::QmdDescriptor,
+) -> TranslateConfig {
+    let [cta_x, cta_y, cta_z] = qmd.cta_thread_dim;
+    let mut cfg = *base;
+    cfg.compute_local_size = [
+        u32::from(cta_x).max(1),
+        u32::from(cta_y).max(1),
+        u32::from(cta_z).max(1),
+    ];
+    cfg
+}
+
 impl VkKeplerComputeSink {
     /// Constructs a new [`VkKeplerComputeSink`] without opening Vulkan or spawning any OS thread.
     #[must_use]
@@ -2066,7 +2083,8 @@ impl VkKeplerComputeSink {
             return Ok(cached.clone());
         }
         let header = synthesize_compute_header(qmd);
-        let mut tr = match translate_maxwell_parts(&header, code, &self.translate_config) {
+        let translate_config = build_compute_translate_config(&self.translate_config, qmd);
+        let tr = match translate_maxwell_parts(&header, code, &translate_config) {
             Ok(tr) => tr,
             Err(e) => {
                 self.last_vk_error = Some(e.to_string());
@@ -2088,7 +2106,6 @@ impl VkKeplerComputeSink {
                 op: "kepler_compute_subgroup_unsupported",
             });
         }
-        patch_spirv_compute_local_size(&mut tr.spirv, qmd.cta_thread_dim)?;
         validate_compute_shader_resources(
             &tr.resources,
             &self.translate_config.device_caps,
@@ -4379,5 +4396,41 @@ mod tests {
         sink.dispatch(&snap, &mut bus).unwrap();
         assert_eq!(sink.pipelines_cached(), 1);
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn compute_translate_config_sets_local_size_from_qmd() {
+        let base = TranslateConfig::default();
+        let qmd = sample_qmd([1, 1, 1], [8, 4, 2], 0);
+        let cfg = build_compute_translate_config(&base, &qmd);
+        assert_eq!(cfg.compute_local_size, [8, 4, 2]);
+
+        let qmd_zero = sample_qmd([1, 1, 1], [0, 3, 0], 0);
+        let cfg_clamped = build_compute_translate_config(&base, &qmd_zero);
+        assert_eq!(cfg_clamped.compute_local_size, [1, 3, 1]);
+
+        let code = pack_bundles(&[enc_mov32i(0, 1), enc_exit()]);
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        let tr = sink.translate_compute_cached(&qmd, &code).unwrap();
+        let mut found_local_size = None;
+        let mut idx = 5usize;
+        while let Some(&head) = tr.spirv.get(idx) {
+            let wc = usize::try_from(head >> 16).unwrap();
+            let op = head & 0xFFFF;
+            assert!(wc > 0);
+            if op == SPIRV_OP_EXECUTION_MODE
+                && wc == 6
+                && tr.spirv.get(idx.saturating_add(2)).copied() == Some(SPIRV_EXEC_MODE_LOCAL_SIZE)
+            {
+                found_local_size = Some([
+                    tr.spirv[idx.saturating_add(3)],
+                    tr.spirv[idx.saturating_add(4)],
+                    tr.spirv[idx.saturating_add(5)],
+                ]);
+                break;
+            }
+            idx = idx.saturating_add(wc);
+        }
+        assert_eq!(found_local_size, Some([8, 4, 2]));
     }
 }

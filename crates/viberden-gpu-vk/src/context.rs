@@ -412,7 +412,9 @@ impl LogicalDeviceFeatureFlags {
     const GEOMETRY_SHADER: u32 = 0x20_0000;
     const MULTI_VIEWPORT: u32 = 0x40_0000;
     const TESSELLATION_SHADER: u32 = 0x80_0000;
-    const ALL: Self = Self(0xFF_FFFF);
+    const DUAL_SRC_BLEND: u32 = 0x100_0000;
+    const SHADER_DEMOTE_TO_HELPER_INVOCATION: u32 = 0x200_0000;
+    const ALL: Self = Self(0x3FF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -493,6 +495,12 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::TEXTURE_COMPRESSION_BC;
         en10 = en10.texture_compression_bc(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::DUAL_SRC_BLEND)
+        && supported_10.dual_src_blend == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::DUAL_SRC_BLEND;
+        en10 = en10.dual_src_blend(true);
     }
     if allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_ANISOTROPY)
         && supported_10.sampler_anisotropy == vk::TRUE
@@ -600,6 +608,7 @@ struct ProbedOptionalFeatures {
     shader_buffer_i64_atomics: bool,
     sampler_mirror_clamp_to_edge: bool,
     shader_viewport_index_layer: bool,
+    shader_demote_to_helper_invocation: bool,
 }
 
 fn probe_optional_ssbo_atomic_features(
@@ -621,9 +630,12 @@ fn probe_optional_ssbo_atomic_features(
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_SHADER_ATOMIC_FLOAT);
 
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut f32_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
-    let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12);
+    let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut vk12)
+        .push_next(&mut vk13);
     if has_robust2_ext {
         feats2 = feats2.push_next(&mut robust2);
     }
@@ -650,12 +662,15 @@ fn probe_optional_ssbo_atomic_features(
         vk12.shader_buffer_int64_atomics,
         allow_features,
     );
+    let shader_demote_ok = vk13.shader_demote_to_helper_invocation == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
         shader_buffer_i64_atomics: i64_atom_ok,
         sampler_mirror_clamp_to_edge: mirror_clamp_ok,
         shader_viewport_index_layer: viewport_index_layer_ok,
+        shader_demote_to_helper_invocation: shader_demote_ok,
     })
 }
 
@@ -713,6 +728,9 @@ fn init_logical_device(
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER;
         en10 = en10.multi_viewport(true);
     }
+    if opt.shader_demote_to_helper_invocation {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION;
+    }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
@@ -721,7 +739,8 @@ fn init_logical_device(
         .shader_output_layer(opt.shader_viewport_index_layer);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
-        .synchronization2(true);
+        .synchronization2(true)
+        .shader_demote_to_helper_invocation(opt.shader_demote_to_helper_invocation);
     let mut en_maint1 =
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
     let mut en_robust2_feat =
@@ -1355,6 +1374,20 @@ impl VkHeadlessContext {
     pub const fn multi_viewport_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
+    }
+
+    /// Returns whether Vulkan 1.0 `dualSrcBlend` was enabled.
+    #[must_use]
+    pub const fn dual_src_blend_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::DUAL_SRC_BLEND)
+    }
+
+    /// Returns whether Vulkan 1.3 `shaderDemoteToHelperInvocation` was enabled.
+    #[must_use]
+    pub const fn shader_demote_to_helper_invocation_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION)
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.

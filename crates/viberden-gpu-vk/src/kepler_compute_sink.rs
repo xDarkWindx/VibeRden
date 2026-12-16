@@ -614,6 +614,23 @@ fn make_null_compute_texture_2d(
     }
 }
 
+fn compute_sampled_tex_type_masks(textures: &[ComputeSampledTextureReq]) -> (u128, u128) {
+    let base_binding = viberden_shader::texture_2d_descriptor_binding(ShaderStage::Compute, 0);
+    let (mut uint_mask, mut sint_mask) = (0u128, 0u128);
+    for tex in textures {
+        let slot = tex.binding.saturating_sub(base_binding);
+        if slot < 128 {
+            let bit = 1u128 << slot;
+            if crate::maxwell_3d_sink::is_uint_vk_format(tex.vk_format) {
+                uint_mask |= bit;
+            } else if crate::maxwell_3d_sink::is_sint_vk_format(tex.vk_format) {
+                sint_mask |= bit;
+            }
+        }
+    }
+    (uint_mask, sint_mask)
+}
+
 #[cfg(test)]
 fn fetch_compute_textures_2d(
     bindings: &[Texture2dBinding],
@@ -1951,6 +1968,9 @@ struct ComputeTranslateCacheKey {
     local_size: [u16; 3],
     shared_mem_bytes: u32,
     local_memory_size: u64,
+    uint_tex_mask: u128,
+    sint_tex_mask: u128,
+    sampled_buffer_tex_mask: u128,
 }
 
 fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
@@ -2108,6 +2128,17 @@ impl VkKeplerComputeSink {
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+        self.translate_compute_cached_with_tex_masks(qmd, code, 0, 0, 0)
+    }
+
+    fn translate_compute_cached_with_tex_masks(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &[u8],
+        uint_tex_mask: u128,
+        sint_tex_mask: u128,
+        sampled_buffer_tex_mask: u128,
+    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
             .saturating_add(u64::from(qmd.shader_local_memory_high_size));
         let key = ComputeTranslateCacheKey {
@@ -2117,6 +2148,9 @@ impl VkKeplerComputeSink {
             local_size: qmd.cta_thread_dim,
             shared_mem_bytes: qmd.shared_memory_size,
             local_memory_size,
+            uint_tex_mask,
+            sint_tex_mask,
+            sampled_buffer_tex_mask,
         };
         self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
         let seq = self.translation_cache_seq;
@@ -2128,7 +2162,10 @@ impl VkKeplerComputeSink {
             return Ok(cached.clone());
         }
         let header = synthesize_compute_header(qmd);
-        let translate_config = build_compute_translate_config(&self.translate_config, qmd);
+        let mut translate_config = build_compute_translate_config(&self.translate_config, qmd);
+        translate_config.uint_tex_mask = uint_tex_mask;
+        translate_config.sint_tex_mask = sint_tex_mask;
+        translate_config.sampled_buffer_tex_mask = sampled_buffer_tex_mask;
         let tr = match translate_maxwell_parts(&header, code, &translate_config) {
             Ok(tr) => tr,
             Err(e) => {
@@ -2362,6 +2399,18 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             bus,
             Some(&mut self.null_texture_bindings),
         )?;
+        let (uint_tex_mask, sint_tex_mask) = compute_sampled_tex_type_masks(&sampled_textures);
+        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
+            self.translate_compute_cached_with_tex_masks(
+                &snapshot.qmd,
+                &code,
+                uint_tex_mask,
+                sint_tex_mask,
+                0,
+            )?
+        } else {
+            tr
+        };
         let mut all_ranges = Vec::with_capacity(
             fetched_ssbos
                 .ranges

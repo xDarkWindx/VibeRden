@@ -482,9 +482,28 @@ pub const fn map_maxwell_vertex_format(
         (1, 0x0A, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
         (1, 0x0F, false) => Ok(Maxwell3dVertexFormat::Snorm16x2),
         (1, 0x03, false) => Ok(Maxwell3dVertexFormat::Snorm16x4),
-        // Integer attribute types (3 = SInt, 4 = UInt) fail closed until `viberden-shader`
-        // supports typed vertex inputs (`vec4<i32>`/`vec4<u32>`), preventing Vulkan
-        // `VUID-VkGraphicsPipelineCreateInfo-pVertexInputState-08929`/`08930` violations.
+        // UInt (type = 4)
+        (4, 0x1D, false) => Ok(Maxwell3dVertexFormat::Uint8x1),
+        (4, 0x18, false) => Ok(Maxwell3dVertexFormat::Uint8x2),
+        (4, 0x0A, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
+        (4, 0x1B, false) => Ok(Maxwell3dVertexFormat::Uint16x1),
+        (4, 0x0F, false) => Ok(Maxwell3dVertexFormat::Uint16x2),
+        (4, 0x03, false) => Ok(Maxwell3dVertexFormat::Uint16x4),
+        (4, 0x12, false) => Ok(Maxwell3dVertexFormat::Uint32x1),
+        (4, 0x04, false) => Ok(Maxwell3dVertexFormat::Uint32x2),
+        (4, 0x02, false) => Ok(Maxwell3dVertexFormat::Uint32x3),
+        (4, 0x01, false) => Ok(Maxwell3dVertexFormat::Uint32x4),
+        // SInt (type = 3)
+        (3, 0x1D, false) => Ok(Maxwell3dVertexFormat::Sint8x1),
+        (3, 0x18, false) => Ok(Maxwell3dVertexFormat::Sint8x2),
+        (3, 0x0A, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
+        (3, 0x1B, false) => Ok(Maxwell3dVertexFormat::Sint16x1),
+        (3, 0x0F, false) => Ok(Maxwell3dVertexFormat::Sint16x2),
+        (3, 0x03, false) => Ok(Maxwell3dVertexFormat::Sint16x4),
+        (3, 0x12, false) => Ok(Maxwell3dVertexFormat::Sint32x1),
+        (3, 0x04, false) => Ok(Maxwell3dVertexFormat::Sint32x2),
+        (3, 0x02, false) => Ok(Maxwell3dVertexFormat::Sint32x3),
+        (3, 0x01, false) => Ok(Maxwell3dVertexFormat::Sint32x4),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_vertex_format",
         }),
@@ -2858,6 +2877,8 @@ struct WorkerState {
     depth_reconfigures: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
+    dual_src_blend_supported: Arc<AtomicBool>,
+    demote_supported: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
     pipeline_cache_loaded: Arc<AtomicU64>,
@@ -2967,6 +2988,12 @@ impl WorkerState {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) =
                 Some(session.device_limits().to_shader_device_caps());
+            self.dual_src_blend_supported
+                .store(session.device_limits().dual_src_blend, Ordering::Release);
+            self.demote_supported.store(
+                session.device_limits().shader_demote_to_helper_invocation,
+                Ordering::Release,
+            );
             self.session = Some(session);
         }
         let session = self
@@ -3220,6 +3247,8 @@ pub struct VkMaxwell3dSink {
     zero_cbuf_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
+    dual_src_blend_supported: Arc<AtomicBool>,
+    demote_supported: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
@@ -3285,6 +3314,8 @@ impl VkMaxwell3dSink {
             zero_cbuf_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
+            dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
+            demote_supported: Arc::new(AtomicBool::new(false)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
             last_vk_error: None,
             shader_watchdog_reports: 0,
@@ -3625,6 +3656,8 @@ impl VkMaxwell3dSink {
             let worker_depth_reconfigures = Arc::clone(&depth_reconfigures);
             let worker_d24_emulated_count = Arc::clone(&self.d24_emulated_via_d32_count);
             let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
+            let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
+            let worker_demote = Arc::clone(&self.demote_supported);
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let worker_pcache_loaded = Arc::clone(&self.pipeline_cache_loaded);
@@ -3645,6 +3678,8 @@ impl VkMaxwell3dSink {
                         depth_reconfigures: worker_depth_reconfigures,
                         d24_emulated_via_d32_count: worker_d24_emulated_count,
                         d24_emulated_via_d32: worker_d24_emulated,
+                        dual_src_blend_supported: worker_dual_src_blend,
+                        demote_supported: worker_demote,
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
                         pipeline_cache_loaded: worker_pcache_loaded,
@@ -3742,6 +3777,7 @@ impl VkMaxwell3dSink {
         vs_bytecode: &[u8],
         fs_bytecode: &[u8],
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
+        dual_source_blend: bool,
     ) -> Result<
         (
             viberden_shader::TranslateResult,
@@ -3759,6 +3795,9 @@ impl VkMaxwell3dSink {
             depth_format: None,
             sample_count: Maxwell3dSampleCount::S1,
         };
+        let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
+        let demote = self.demote_supported.load(Ordering::Acquire);
+        let dual_src = dual_source_blend && self.dual_src_blend_supported.load(Ordering::Acquire);
         let vs_tr = self.translate_stage_with_device_caps_sync(
             vs_bytecode,
             &target_key,
@@ -3770,6 +3809,7 @@ impl VkMaxwell3dSink {
                 c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
                 c.y_negate = y_negate;
                 c.user_clip_enable = cmd.user_clip_enable;
+                c.vertex_input_types = vertex_input_types;
                 c
             },
         )?;
@@ -3784,6 +3824,8 @@ impl VkMaxwell3dSink {
                 c.alpha_test = alpha_test;
                 c.mandated_early_z = cmd.mandated_early_z;
                 c.user_clip_enable = cmd.user_clip_enable;
+                c.dual_source_blend = dual_src;
+                c.demote_to_helper_invocation = demote;
                 c
             },
         )?;
@@ -5820,8 +5862,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
-        let (vs_tr, fs_tr) =
-            self.translate_draw_shaders(cmd, &ctx, &vs_bytecode, &fs_bytecode, alpha_test)?;
+        let wants_dual_src = blend_states
+            .first()
+            .is_some_and(crate::maxwell_3d::blend_state_uses_dual_source);
+        let (vs_tr, fs_tr) = self.translate_draw_shaders(
+            cmd,
+            &ctx,
+            &vs_bytecode,
+            &fs_bytecode,
+            alpha_test,
+            wants_dual_src,
+        )?;
         let vertex_layout = map_maxwell_vertex_layout_for_inputs(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,
@@ -6079,6 +6130,87 @@ fn write_draw_readbacks_to_bus(
         write_zeta_raw_to_bus(&zeta, &raw_zeta, bus)?;
     }
     Ok(())
+}
+
+fn build_vertex_input_types_from_attribs(
+    vertex_attribs: &[Maxwell3dVertexAttrib],
+) -> [viberden_shader::VertexInputType; 32] {
+    let mut out = [viberden_shader::VertexInputType::Float; 32];
+    for attr in vertex_attribs {
+        if attr.constant {
+            continue;
+        }
+        if let Ok(loc) = usize::try_from(attr.location)
+            && loc < out.len()
+            && let Ok(fmt) = map_maxwell_vertex_format(attr.format, attr.size, attr.bgra)
+        {
+            out[loc] = fmt.to_shader_input_type();
+        }
+    }
+    out
+}
+
+pub(crate) const fn is_uint_vk_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_UINT
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::R16_UINT
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R32_UINT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32B32_UINT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::A2R10G10B10_UINT_PACK32
+    )
+}
+
+pub(crate) const fn is_sint_vk_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_SINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::R16_SINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R32_SINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::A2B10G10R10_SINT_PACK32
+            | vk::Format::A2R10G10B10_SINT_PACK32
+    )
+}
+
+pub(crate) fn compute_tex_type_masks(
+    textures: &[DecodedTexture2d],
+) -> ((u128, u128), (u128, u128), (u128, u128)) {
+    let (mut vs_uint, mut fs_uint) = (0u128, 0u128);
+    let (mut vs_sint, mut fs_sint) = (0u128, 0u128);
+    let (vs_buf, fs_buf) = (0u128, 0u128);
+    for tex in textures {
+        if tex.slot < 128 {
+            let bit = 1u128 << tex.slot;
+            if is_uint_vk_format(tex.vk_format) {
+                if tex.stage == ShaderStage::Vertex {
+                    vs_uint |= bit;
+                } else if tex.stage == ShaderStage::Fragment {
+                    fs_uint |= bit;
+                }
+            } else if is_sint_vk_format(tex.vk_format) {
+                if tex.stage == ShaderStage::Vertex {
+                    vs_sint |= bit;
+                } else if tex.stage == ShaderStage::Fragment {
+                    fs_sint |= bit;
+                }
+            }
+        }
+    }
+    ((vs_uint, fs_uint), (vs_sint, fs_sint), (vs_buf, fs_buf))
 }
 
 fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128) {
@@ -6754,13 +6886,16 @@ mod tests {
                 "({fmt}, 0x{sz:x}, {bgra})"
             );
         }
-        // Integer attribute formats (UInt = 4, SInt = 3) fail closed until VS typed inputs exist.
-        for (fmt, sz) in [(4, 0x12), (4, 0x0A), (3, 0x12), (3, 0x03)] {
+        // Integer attribute formats (UInt = 4, SInt = 3) map to Uint/Sint vertex formats.
+        for (fmt, sz, expected) in [
+            (4, 0x12, V::Uint32x1),
+            (4, 0x0A, V::Uint8x4),
+            (3, 0x12, V::Sint32x1),
+            (3, 0x03, V::Sint16x4),
+        ] {
             assert_eq!(
                 map_maxwell_vertex_format(fmt, sz, false),
-                Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell3d_vertex_format",
-                }),
+                Ok(expected),
                 "({fmt}, 0x{sz:x})"
             );
         }

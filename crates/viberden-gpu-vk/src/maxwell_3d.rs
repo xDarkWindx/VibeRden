@@ -178,6 +178,28 @@ pub enum Maxwell3dVertexFormat {
     Snorm8x4,
     Snorm16x2,
     Snorm16x4,
+    // UInt (type = 4)
+    Uint8x1,
+    Uint8x2,
+    Uint8x4,
+    Uint16x1,
+    Uint16x2,
+    Uint16x4,
+    Uint32x1,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+    // SInt (type = 3)
+    Sint8x1,
+    Sint8x2,
+    Sint8x4,
+    Sint16x1,
+    Sint16x2,
+    Sint16x4,
+    Sint32x1,
+    Sint32x2,
+    Sint32x3,
+    Sint32x4,
 }
 
 impl Maxwell3dVertexFormat {
@@ -185,18 +207,64 @@ impl Maxwell3dVertexFormat {
     #[must_use]
     pub const fn byte_size(self) -> u32 {
         match self {
-            Self::Unorm8x1 => 1,
-            Self::Unorm8x2 | Self::Unorm16x1 => 2,
+            Self::Unorm8x1 | Self::Uint8x1 | Self::Sint8x1 => 1,
+            Self::Unorm8x2
+            | Self::Unorm16x1
+            | Self::Uint8x2
+            | Self::Uint16x1
+            | Self::Sint8x2
+            | Self::Sint16x1 => 2,
             Self::Float1
             | Self::Half2
             | Self::Unorm8x4
             | Self::Bgra8Unorm
             | Self::Unorm16x2
             | Self::Snorm8x4
-            | Self::Snorm16x2 => 4,
-            Self::Float2 | Self::Half4 | Self::Unorm16x4 | Self::Snorm16x4 => 8,
-            Self::Float3 => 12,
-            Self::Float4 => 16,
+            | Self::Snorm16x2
+            | Self::Uint8x4
+            | Self::Uint16x2
+            | Self::Uint32x1
+            | Self::Sint8x4
+            | Self::Sint16x2
+            | Self::Sint32x1 => 4,
+            Self::Float2
+            | Self::Half4
+            | Self::Unorm16x4
+            | Self::Snorm16x4
+            | Self::Uint16x4
+            | Self::Uint32x2
+            | Self::Sint16x4
+            | Self::Sint32x2 => 8,
+            Self::Float3 | Self::Uint32x3 | Self::Sint32x3 => 12,
+            Self::Float4 | Self::Uint32x4 | Self::Sint32x4 => 16,
+        }
+    }
+
+    /// Returns the shader `VertexInputType` matching this vertex attribute format.
+    #[must_use]
+    pub const fn to_shader_input_type(self) -> viberden_shader::VertexInputType {
+        match self {
+            Self::Uint8x1
+            | Self::Uint8x2
+            | Self::Uint8x4
+            | Self::Uint16x1
+            | Self::Uint16x2
+            | Self::Uint16x4
+            | Self::Uint32x1
+            | Self::Uint32x2
+            | Self::Uint32x3
+            | Self::Uint32x4 => viberden_shader::VertexInputType::Uint,
+            Self::Sint8x1
+            | Self::Sint8x2
+            | Self::Sint8x4
+            | Self::Sint16x1
+            | Self::Sint16x2
+            | Self::Sint16x4
+            | Self::Sint32x1
+            | Self::Sint32x2
+            | Self::Sint32x3
+            | Self::Sint32x4 => viberden_shader::VertexInputType::Sint,
+            _ => viberden_shader::VertexInputType::Float,
         }
     }
 
@@ -218,6 +286,26 @@ impl Maxwell3dVertexFormat {
             Self::Snorm8x4 => vk::Format::R8G8B8A8_SNORM,
             Self::Snorm16x2 => vk::Format::R16G16_SNORM,
             Self::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
+            Self::Uint8x1 => vk::Format::R8_UINT,
+            Self::Uint8x2 => vk::Format::R8G8_UINT,
+            Self::Uint8x4 => vk::Format::R8G8B8A8_UINT,
+            Self::Uint16x1 => vk::Format::R16_UINT,
+            Self::Uint16x2 => vk::Format::R16G16_UINT,
+            Self::Uint16x4 => vk::Format::R16G16B16A16_UINT,
+            Self::Uint32x1 => vk::Format::R32_UINT,
+            Self::Uint32x2 => vk::Format::R32G32_UINT,
+            Self::Uint32x3 => vk::Format::R32G32B32_UINT,
+            Self::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+            Self::Sint8x1 => vk::Format::R8_SINT,
+            Self::Sint8x2 => vk::Format::R8G8_SINT,
+            Self::Sint8x4 => vk::Format::R8G8B8A8_SINT,
+            Self::Sint16x1 => vk::Format::R16_SINT,
+            Self::Sint16x2 => vk::Format::R16G16_SINT,
+            Self::Sint16x4 => vk::Format::R16G16B16A16_SINT,
+            Self::Sint32x1 => vk::Format::R32_SINT,
+            Self::Sint32x2 => vk::Format::R32G32_SINT,
+            Self::Sint32x3 => vk::Format::R32G32B32_SINT,
+            Self::Sint32x4 => vk::Format::R32G32B32A32_SINT,
         }
     }
 }
@@ -339,6 +427,10 @@ pub struct Maxwell3dDeviceLimits {
     pub tessellation_shader: bool,
     /// Whether Vulkan 1.0 `multiViewport` is enabled.
     pub multi_viewport: bool,
+    /// Whether Vulkan 1.0 `dualSrcBlend` is enabled.
+    pub dual_src_blend: bool,
+    /// Whether Vulkan 1.3 `shaderDemoteToHelperInvocation` is enabled.
+    pub shader_demote_to_helper_invocation: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -494,6 +586,8 @@ impl Maxwell3dDeviceLimits {
             geometry_shader: false,
             tessellation_shader: false,
             multi_viewport: false,
+            dual_src_blend: false,
+            shader_demote_to_helper_invocation: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -634,6 +728,9 @@ impl Maxwell3dDeviceLimits {
         out.geometry_shader = context.geometry_shader_enabled();
         out.tessellation_shader = context.tessellation_shader_enabled();
         out.multi_viewport = context.multi_viewport_enabled();
+        out.dual_src_blend = context.dual_src_blend_enabled();
+        out.shader_demote_to_helper_invocation =
+            context.shader_demote_to_helper_invocation_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,
@@ -2651,6 +2748,39 @@ pub(crate) const fn resolve_last_geometry_stage(has_tes: bool, has_gs: bool) -> 
     }
 }
 
+pub(crate) fn blend_state_uses_dual_source(b: &BlendState) -> bool {
+    if !b.enable {
+        return false;
+    }
+    let is_src1 = |f: BlendFactor| {
+        matches!(
+            f,
+            BlendFactor::Src1Color
+                | BlendFactor::OneMinusSrc1Color
+                | BlendFactor::Src1Alpha
+                | BlendFactor::OneMinusSrc1Alpha
+        )
+    };
+    is_src1(b.src_color)
+        || is_src1(b.dst_color)
+        || is_src1(b.src_alpha)
+        || is_src1(b.dst_alpha)
+}
+
+pub(crate) fn build_vertex_input_types_from_layout(
+    layout: &Maxwell3dVertexLayout,
+) -> [viberden_shader::VertexInputType; 32] {
+    let mut out = [viberden_shader::VertexInputType::Float; 32];
+    for attr in &layout.attributes {
+        if let Ok(loc) = usize::try_from(attr.location)
+            && loc < out.len()
+        {
+            out[loc] = attr.format.to_shader_input_type();
+        }
+    }
+    out
+}
+
 /// Builds a per-stage [`TranslateConfig`] for Vertex, `TessControl`, `TessEval`, or Geometry stages,
 /// applying last-geometry-stage clip/depth/swizzle/point-size adjustments ONLY when
 /// `stage == last_geo_stage` (`#304 [D2]`).
@@ -2765,13 +2895,14 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
     let last_geo = resolve_last_geometry_stage(eval_bytecode.is_some(), gs_bytecode.is_some());
-    let vs_cfg = stage_translate_config(
+    let mut vs_cfg = stage_translate_config(
         translate_config,
         ShaderStage::Vertex,
         last_geo,
         rasterizer_state,
         topology,
     );
+    vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(vertex_layout);
     let vs_cache_key = compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?;
     let ctrl_cache_key = match ctrl_bytecode {
         Some(ctrl_bytes) => {
@@ -2838,6 +2969,9 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
+    fs_cfg.dual_source_blend =
+        device_limits.dual_src_blend && blend_states.first().is_some_and(blend_state_uses_dual_source);
+    fs_cfg.demote_to_helper_invocation = device_limits.shader_demote_to_helper_invocation;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
@@ -3304,13 +3438,14 @@ fn translate_pre_frag_stages(
     inputs: &CompilePipelineInputs<'_>,
     last_geo: ShaderStage,
 ) -> Res<TranslatedPreFragStages> {
-    let vs_cfg = stage_translate_config(
+    let mut vs_cfg = stage_translate_config(
         inputs.translate_config,
         ShaderStage::Vertex,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
     );
+    vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
     let vs = translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?;
     if vs.stage != ShaderStage::Vertex {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
@@ -3438,6 +3573,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.y_negate = inputs.rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = inputs.rasterizer_state.mandated_early_z;
     fs_cfg.user_clip_enable = inputs.rasterizer_state.user_clip_enable;
+    fs_cfg.dual_source_blend = inputs.device_limits.dual_src_blend
+        && inputs
+            .blend_states
+            .first()
+            .is_some_and(blend_state_uses_dual_source);
+    fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));

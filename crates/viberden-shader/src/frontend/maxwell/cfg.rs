@@ -1369,7 +1369,7 @@ mod tests {
         let code = pack_bundles(&[
             cal_insn,           // 0x08 -> 0x28
             enc_exit(7, false), // 0x10 (return target)
-            enc_nop(),          // 0x18
+            enc_exit(7, false), // 0x18 (guards against abs target 24 = 0x18)
             mov32i_r0,          // 0x28 (subroutine sets R0 = 1.0f)
             ret_insn,           // 0x30 (returns to 0x10)
         ]);
@@ -1384,5 +1384,51 @@ mod tests {
             has_one_f32,
             "CAL with bits[19:16]==0 and bits[4:0]==0 must jump to target and return via RET"
         );
+    }
+
+    #[test]
+    fn needs_general_cfg_respects_demote_and_kil_flow_test() {
+        use super::needs_general_cfg;
+        let kil_t = (0xE330u64 << 48) | PT | 0x0F;
+        let kil_f = (0xE330u64 << 48) | PT;
+        let kil_p0 = (0xE330u64 << 48) | 0x0F;
+        let words_uncond = crate::frontend::maxwell::decode_bundles(&pack_bundles(&[
+            kil_t,
+            enc_pbk(0),
+            enc_exit(7, false),
+        ]))
+        .unwrap();
+        assert!(!needs_general_cfg(&words_uncond, false));
+        assert!(needs_general_cfg(&words_uncond, true));
+
+        let words_cond = crate::frontend::maxwell::decode_bundles(&pack_bundles(&[
+            kil_p0,
+            enc_pbk(0),
+            enc_exit(7, false),
+        ]))
+        .unwrap();
+        assert!(needs_general_cfg(&words_cond, false));
+
+        let words_f = crate::frontend::maxwell::decode_bundles(&pack_bundles(&[
+            kil_f,
+            enc_pbk(0),
+            enc_exit(7, false),
+        ]))
+        .unwrap();
+        assert!(needs_general_cfg(&words_f, false));
+
+        // Straight-line KIL.T followed by BRA with demote=true must keep BRA target reachable.
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let demote_cfg = TranslateConfig {
+            demote_to_helper_invocation: true,
+            device_caps: crate::contract::DeviceCaps {
+                supports_demote_to_helper_invocation: true,
+                ..crate::contract::DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let bra_after_kil = pack_bundles(&[kil_t, enc_bra(0, 7, false), enc_exit(7, false)]);
+        assert!(lower_maxwell(&hdr, &bra_after_kil, &demote_cfg).is_ok());
     }
 }

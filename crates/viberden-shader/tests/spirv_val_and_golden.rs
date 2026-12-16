@@ -5368,4 +5368,16 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
     assert_eq!(count_spirv_op(&res_uncond_demote.spirv, 252), 0);
     assert!(count_spirv_op(&res_uncond_demote.spirv, 5380) >= 1);
     assert!(count_spirv_op(&res_uncond_demote.spirv, 5381) >= 1);
+
+    // 4) FrontFacing with demote=true does NOT emit OpIsHelperInvocationEXT (5381),
+    //    and demote=false distinguishes FrontFacing (BuiltIn 15) from HelperInvocation (BuiltIn 23).
+    let ipa_ff = (0xE000u64 << 48) | (0xFFu64 << 30) | PRED_PT;
+    let ff_stream = build_stream(fs_hdr, &[ipa_ff, enc_exit()]);
+    let res_ff_demote = translate_maxwell_to_spirv(&ff_stream, &cfg_demote).unwrap();
+    assert_spirv_val_ok("fs_front_facing_demote", &res_ff_demote.spirv);
+    assert_eq!(count_spirv_op(&res_ff_demote.spirv, 5381), 0);
+
+    let res_ff_kill = translate_maxwell_to_spirv(&ff_stream, &cfg_kill).unwrap();
+    assert_spirv_val_ok("fs_front_facing_kill", &res_ff_kill.spirv);
+    assert_ne!(res_ff_kill.spirv, res_cond_kill.spirv);
 }

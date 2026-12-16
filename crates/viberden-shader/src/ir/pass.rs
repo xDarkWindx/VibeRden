@@ -1011,6 +1011,26 @@ mod tests {
     }
 
     #[test]
+    fn collect_resources_load_attr_indexed_records_all_32_generic_slots() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let off = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let _ = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttrIndexed {
+                byte_offset: off,
+                vertex: None,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        assert_eq!(prog.resources.input_attrs.len(), 128);
+        assert!(prog.resources.input_attrs.contains(&AttrId::Generic(31, 3)));
+    }
+
+    #[test]
     fn collect_resources_tracks_unbounded_textures_2d_and_sys_vals() {
         let mut prog = IrProgram::new(ShaderStage::Fragment);
         let blk = prog.new_block();

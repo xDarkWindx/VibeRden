@@ -1802,10 +1802,18 @@ struct DrawScratchBuffers {
     rt_swizzled: Vec<Vec<u8>>,
     zeta_linear: Vec<u8>,
     zeta_swizzled: Vec<u8>,
+    depth_readback: Vec<u8>,
+    stencil_readback: Vec<u8>,
     tex_raw_scratch: Vec<u8>,
 }
 
 impl DrawScratchBuffers {
+    fn take_rt_linear_uninit(&mut self) -> Vec<u8> {
+        let mut buf = self.rt_linear.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
     fn take_rt_linear(&mut self, len: usize) -> Vec<u8> {
         let mut buf = self.rt_linear.pop().unwrap_or_default();
         buf.resize(len, 0);
@@ -1859,6 +1867,32 @@ impl DrawScratchBuffers {
         if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
             buf.clear();
             self.zeta_swizzled = buf;
+        }
+    }
+
+    fn take_depth_readback(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.depth_readback);
+        buf.clear();
+        buf
+    }
+
+    fn return_depth_readback(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
+            buf.clear();
+            self.depth_readback = buf;
+        }
+    }
+
+    fn take_stencil_readback(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.stencil_readback);
+        buf.clear();
+        buf
+    }
+
+    fn return_stencil_readback(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
+            buf.clear();
+            self.stencil_readback = buf;
         }
     }
 
@@ -3152,6 +3186,9 @@ struct WorkerDrawReq {
     initial_stencil_u8: Option<Vec<u8>>,
     readback_depth: bool,
     readback_stencil: bool,
+    readback_rt_bufs: Vec<Vec<u8>>,
+    readback_depth_buf: Option<Vec<u8>>,
+    readback_stencil_buf: Option<Vec<u8>>,
     vs_bytecode: Arc<[u8]>,
     tcs_bytecode: Option<Arc<[u8]>>,
     tes_bytecode: Option<Arc<[u8]>>,
@@ -3406,7 +3443,10 @@ impl WorkerState {
         session.readback_color_raw()
     }
 
-    fn handle_draw(&mut self, req: &WorkerDrawReq) -> WorkerDrawReply {
+    fn handle_draw(&mut self, req: &mut WorkerDrawReq) -> WorkerDrawReply {
+        let readback_rt_bufs = std::mem::take(&mut req.readback_rt_bufs);
+        let readback_depth_buf = req.readback_depth_buf.take();
+        let readback_stencil_buf = req.readback_stencil_buf.take();
         let session = self.ensure_session(&req.target)?;
         let draw_depth_format = req
             .target
@@ -3497,6 +3537,9 @@ impl WorkerState {
                     readback_color_count: req.target.formats.len(),
                     readback_depth: req.readback_depth,
                     readback_stencil: req.readback_stencil,
+                    readback_rt_bufs,
+                    readback_depth_buf,
+                    readback_stencil_buf,
                 })
             },
         )?;
@@ -3583,8 +3626,8 @@ impl WorkerState {
                     );
                     let _ = reply.send(res);
                 }
-                WorkerMsg::Draw { req, reply } => {
-                    let res = self.handle_draw(&req);
+                WorkerMsg::Draw { mut req, reply } => {
+                    let res = self.handle_draw(&mut req);
                     let _ = reply.send(res);
                 }
                 WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
@@ -6490,6 +6533,19 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d);
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
+        let readback_rt_bufs = (0..target.formats.len())
+            .map(|_| self.scratch_buffers.take_rt_linear_uninit())
+            .collect();
+        let readback_depth_buf = if depth_state.write_enable {
+            Some(self.scratch_buffers.take_depth_readback())
+        } else {
+            None
+        };
+        let readback_stencil_buf = if ctx.stencil_state.enable {
+            Some(self.scratch_buffers.take_stencil_readback())
+        } else {
+            None
+        };
         let req = Box::new(WorkerDrawReq {
             target,
             initial_rt_pixels,
@@ -6497,6 +6553,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             initial_stencil_u8,
             readback_depth: depth_state.write_enable,
             readback_stencil: ctx.stencil_state.enable,
+            readback_rt_bufs,
+            readback_depth_buf,
+            readback_stencil_buf,
             vs_bytecode,
             vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
             tcs_bytecode: None,
@@ -6537,7 +6596,36 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         }
         let (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks, storage_img_readbacks) =
             self.finish_worker_reply(reply_rx.recv())?;
-        if !ssbo_writebacks.is_empty() || !storage_img_writebacks.is_empty() {
+        let has_target_overlap = {
+            let mut spans: Vec<(u64, u64)> = Vec::with_capacity(ctx.rts.len().saturating_add(1));
+            for (rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {
+                if let Some(swiz) = swiz_opt.as_ref() {
+                    let s = rt.address.get();
+                    spans.push((s, s.saturating_add(u64::try_from(swiz.len()).unwrap_or(0))));
+                }
+            }
+            if let Some((zeta, _, _, Some(swiz))) = zeta_state.as_ref() {
+                let s = zeta.address.get();
+                spans.push((s, s.saturating_add(u64::try_from(swiz.len()).unwrap_or(0))));
+            }
+            let mut overlap = false;
+            for (i, &(a0, a1)) in spans.iter().enumerate() {
+                for &(b0, b1) in spans.get(i.saturating_add(1)..).unwrap_or(&[]) {
+                    if a0 < b1 && b0 < a1 {
+                        overlap = true;
+                        break;
+                    }
+                }
+                if overlap {
+                    break;
+                }
+            }
+            overlap
+        };
+        if !ssbo_writebacks.is_empty()
+            || !storage_img_writebacks.is_empty()
+            || has_target_overlap
+        {
             for slot in &mut swizzled_rt_pixels {
                 if let Some(swiz) = slot.take() {
                     self.scratch_buffers.return_rt_swizzled(swiz);
@@ -6689,6 +6777,12 @@ fn write_draw_readbacks_to_bus(
         if let Some(swiz) = swizzled_zeta {
             scratch.return_zeta_swizzled(swiz);
         }
+    }
+    if let Some(depth_buf) = depth_out {
+        scratch.return_depth_readback(depth_buf);
+    }
+    if let Some(stencil_buf) = stencil_out {
+        scratch.return_stencil_readback(stencil_buf);
     }
     Ok(())
 }

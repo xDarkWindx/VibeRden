@@ -140,12 +140,13 @@ fn checked_host_map(host_coherent: bool, len: usize, cap: u64, reason: &'static 
     Ok(n)
 }
 
-/// Device buffer paired with its dedicated `VkDeviceMemory` allocation.
+/// Device buffer paired with its dedicated `VkDeviceMemory` allocation and optional persistent host mapping.
 pub(crate) struct VkBufferEntry {
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size_bytes: u64,
     host_coherent: bool,
+    mapped_ptr: Option<ptr::NonNull<u8>>,
 }
 
 impl VkBufferEntry {
@@ -193,11 +194,32 @@ impl VkBufferEntry {
             unsafe { dev.destroy_buffer(buffer, None) };
             return Err(vk_err("vkBindBufferMemory", e));
         }
+        let host_coherent = is_host_coherent_mapping(required_flags, allocated_flags);
+        let mapped_ptr = if host_coherent {
+            // SAFETY: `dev` is live, `memory` is bound to `buffer` with `size_bytes > 0` and
+            // `HOST_VISIBLE | HOST_COHERENT`, and `memory` is not currently mapped.
+            let raw = match unsafe {
+                dev.map_memory(memory, 0, size_bytes, vk::MemoryMapFlags::empty())
+            } {
+                Ok(p) => p,
+                Err(e) => {
+                    // SAFETY: Mapping failed; `memory` is unreferenced.
+                    unsafe { dev.free_memory(memory, None) };
+                    // SAFETY: Mapping failed; `buffer` is unreferenced.
+                    unsafe { dev.destroy_buffer(buffer, None) };
+                    return Err(vk_err("vkMapMemory", e));
+                }
+            };
+            ptr::NonNull::new(raw.cast::<u8>())
+        } else {
+            None
+        };
         Ok(Self {
             buffer,
             memory,
             size_bytes,
-            host_coherent: is_host_coherent_mapping(required_flags, allocated_flags),
+            host_coherent,
+            mapped_ptr,
         })
     }
 
@@ -229,66 +251,167 @@ impl VkBufferEntry {
         Self::create_with_preferred(ctx, size_bytes, usage, preferred, required, false)
     }
 
-    pub(crate) fn write_host(&self, ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
+    pub(crate) fn write_host_at(&self, offset: u64, bytes: &[u8]) -> Res<()> {
         let len_u64 = checked_host_map(
             self.host_coherent,
             bytes.len(),
             self.size_bytes,
             "write_exceeds_buffer",
         )?;
+        let end = offset
+            .checked_add(len_u64)
+            .ok_or_else(|| E::ReadbackError(String::from("write_exceeds_buffer")))?;
+        if end > self.size_bytes {
+            return Err(E::ReadbackError(String::from("write_exceeds_buffer")));
+        }
+        let Some(base) = self.mapped_ptr else {
+            return Err(E::ReadbackError(String::from("buffer_not_host_coherent")));
+        };
         if bytes.is_empty() {
             return Ok(());
         }
-        let (_, dev) = dev_handles(ctx)?;
-        // SAFETY: `self.host_coherent` is verified, `self.memory` belongs to `dev` with exclusive
-        // unmapped access (`!Sync`, immediately unmapped below, no concurrent GPU access), and
-        // `0 < len_u64 <= self.size_bytes`.
-        let mapped =
-            unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
-                .map_err(|e| vk_err("vkMapMemory", e))?;
-        // SAFETY: `mapped` covers `bytes.len()` writable host-coherent bytes, does not overlap
-        // `bytes`, and no GPU work accesses `self.memory` concurrently.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
-        // SAFETY: `self.memory` belongs to `dev` and is exclusively mapped by the call above.
-        unsafe { dev.unmap_memory(self.memory) };
+        let off_usize = usize::try_from(offset)
+            .map_err(|_| E::ReadbackError(String::from("write_exceeds_buffer")))?;
+        // SAFETY: `offset + bytes.len() <= self.size_bytes`, so `base.as_ptr().add(off_usize)`
+        // stays within the persistently mapped host-coherent allocation.
+        let dst = unsafe { base.as_ptr().add(off_usize) };
+        // SAFETY: `dst` covers `bytes.len()` writable host-coherent bytes, does not overlap
+        // `bytes`, and no GPU work accesses `[offset..offset + bytes.len())` concurrently.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         Ok(())
     }
 
-    pub(crate) fn read_host(&self, ctx: &VkHeadlessContext, len: usize) -> Res<Vec<u8>> {
-        let len_u64 = checked_host_map(
+    pub(crate) fn write_host(&self, _ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
+        self.write_host_at(0, bytes)
+    }
+
+    pub(crate) fn read_host_into(&self, len: usize, out: &mut Vec<u8>) -> Res<()> {
+        let _len_u64 = checked_host_map(
             self.host_coherent,
             len,
             self.size_bytes,
             "read_exceeds_buffer",
         )?;
+        let Some(base) = self.mapped_ptr else {
+            return Err(E::ReadbackError(String::from("buffer_not_host_coherent")));
+        };
+        out.clear();
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let (_, dev) = dev_handles(ctx)?;
-        let mut out = Vec::with_capacity(len);
-        // SAFETY: `self.host_coherent` is verified, `self.memory` belongs to `dev` with exclusive
-        // unmapped access (`!Sync`, immediately unmapped below, no concurrent GPU access), and
-        // `0 < len_u64 <= self.size_bytes`.
-        let mapped =
-            unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
-                .map_err(|e| vk_err("vkMapMemory", e))?;
-        // SAFETY: `mapped` covers `len` readable host-coherent bytes, does not overlap `out`
-        // (which has capacity >= `len`), and no GPU work writes to `self.memory` concurrently.
-        unsafe { ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len) };
+        out.reserve(len);
+        // SAFETY: `base` covers `len <= self.size_bytes` readable host-coherent bytes, does not
+        // overlap `out` (which has capacity >= `len`), and no GPU work writes concurrently.
+        unsafe { ptr::copy_nonoverlapping(base.as_ptr(), out.as_mut_ptr(), len) };
         // SAFETY: `copy_nonoverlapping` initialized all `len` bytes of `out` within its capacity.
         unsafe { out.set_len(len) };
-        // SAFETY: `self.memory` belongs to `dev` and is exclusively mapped by the call above.
-        unsafe { dev.unmap_memory(self.memory) };
+        Ok(())
+    }
+
+    pub(crate) fn read_host(&self, _ctx: &VkHeadlessContext, len: usize) -> Res<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_host_into(len, &mut out)?;
         Ok(out)
     }
 
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((_, dev)) = dev_handles(ctx) {
+            if self.mapped_ptr.is_some() {
+                // SAFETY: `self.memory` is persistently mapped on `dev` and no GPU/host access remains.
+                unsafe { dev.unmap_memory(self.memory) };
+            }
             // SAFETY: Caller ensures GPU work referencing `self.buffer` has completed.
             unsafe { dev.destroy_buffer(self.buffer, None) };
-            // SAFETY: `self.buffer` is destroyed and `self.memory` belongs to `dev`.
+            // SAFETY: `self.buffer` is destroyed, `self.memory` is unmapped, and belongs to `dev`.
             unsafe { dev.free_memory(self.memory, None) };
         }
+    }
+}
+
+const UPLOAD_RING_REGIONS: usize = 16;
+
+fn ring_region_index(pos: u64, size_bytes: u64) -> usize {
+    let regions_u128 = u128::try_from(UPLOAD_RING_REGIONS).unwrap_or(16);
+    let max_idx = UPLOAD_RING_REGIONS.saturating_sub(1);
+    let num = u128::from(pos).saturating_mul(regions_u128);
+    let den = u128::from(size_bytes.max(1));
+    let idx = num.checked_div(den).unwrap_or(0);
+    usize::try_from(idx).unwrap_or(max_idx).min(max_idx)
+}
+
+/// Persistently mapped host-coherent ring buffer for transient vertex/index/UBO sub-allocations.
+pub(crate) struct VkUploadStreamRing {
+    buffer: VkBufferEntry,
+    cursor: u64,
+    size_bytes: u64,
+    region_fences: [u64; UPLOAD_RING_REGIONS],
+}
+
+impl VkUploadStreamRing {
+    pub(crate) fn new(ctx: &VkHeadlessContext, size_bytes: u64) -> Res<Self> {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC
+            .bitor(vk::BufferUsageFlags::VERTEX_BUFFER)
+            .bitor(vk::BufferUsageFlags::INDEX_BUFFER)
+            .bitor(vk::BufferUsageFlags::UNIFORM_BUFFER);
+        let mem_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let buffer = VkBufferEntry::create(ctx, size_bytes, usage, mem_flags, false)?;
+        Ok(Self {
+            buffer,
+            cursor: 0,
+            size_bytes,
+            region_fences: [0; UPLOAD_RING_REGIONS],
+        })
+    }
+
+    pub(crate) fn reset_idle(&mut self) {
+        self.cursor = 0;
+        self.region_fences.fill(0);
+    }
+
+    pub(crate) fn try_alloc(
+        &mut self,
+        bytes: &[u8],
+        align: u64,
+        current_fence: u64,
+        completed_fence: u64,
+    ) -> Option<(vk::Buffer, u64)> {
+        let len_u64 = u64::try_from(bytes.len()).ok()?;
+        if len_u64 > self.size_bytes {
+            return None;
+        }
+        let align = align.max(1);
+        let rem = self.cursor.checked_rem(align)?;
+        let aligned = if rem == 0 {
+            self.cursor
+        } else {
+            self.cursor.checked_add(align.checked_sub(rem)?)?
+        };
+        let aligned_end = aligned.checked_add(len_u64)?;
+        let wrapped = aligned_end > self.size_bytes;
+        let offset = if wrapped { 0 } else { aligned };
+        let end = offset.checked_add(len_u64)?;
+
+        let first_region = ring_region_index(offset, self.size_bytes);
+        let last_region = match end.checked_sub(1) {
+            Some(last_byte) if len_u64 > 0 => ring_region_index(last_byte, self.size_bytes),
+            _ => first_region,
+        };
+        if wrapped {
+            let target_fences = self.region_fences.get(first_region..=last_region)?;
+            if target_fences.iter().any(|&f| f > completed_fence) {
+                return None;
+            }
+        }
+        self.buffer.write_host_at(offset, bytes).ok()?;
+        if let Some(target_fences) = self.region_fences.get_mut(first_region..=last_region) {
+            target_fences.fill(current_fence);
+        }
+        self.cursor = end;
+        Some((self.buffer.buffer, offset))
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        self.buffer.destroy(ctx);
     }
 }
 
@@ -859,6 +982,48 @@ mod tests {
         assert!(bgra.matches(16, 16, vk::Format::B8G8R8A8_UNORM));
         bgra.destroy(&ctx);
 
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn upload_stream_ring_alignment_wrap_fence_gating_and_oversized() {
+        use super::VkUploadStreamRing;
+
+        let ctx = val_ctx();
+        let mut ring = VkUploadStreamRing::new(&ctx, 512).unwrap();
+
+        // Oversized allocation returns None.
+        let oversized = vec![0xAAu8; 513];
+        assert!(ring.try_alloc(&oversized, 16, 1, 0).is_none());
+
+        // First allocation starts at offset 0.
+        let (buf0, off0) = ring.try_alloc(&[1u8; 13], 16, 1, 0).unwrap();
+        assert_eq!(off0, 0);
+
+        // Next allocation aligns cursor (13 -> 256) when align=256.
+        let (buf1, off1) = ring.try_alloc(&[2u8; 64], 256, 1, 0).unwrap();
+        assert_eq!(buf1, buf0);
+        assert_eq!(off1, 256);
+
+        // Cursor is at 320; 256-byte allocation would exceed 512 -> wants to wrap to 0,
+        // but region 0 has fence=1 > completed_fence=0, so it must fail closed (None).
+        assert!(ring.try_alloc(&[3u8; 256], 16, 2, 0).is_none());
+
+        // Once completed_fence advances to 1, wrap-around to offset 0 succeeds.
+        let (_, off2) = ring.try_alloc(&[3u8; 256], 16, 2, 1).unwrap();
+        assert_eq!(off2, 0);
+
+        // Verify persisted bytes via read_host_into.
+        let mut readback = Vec::new();
+        ring.buffer.read_host_into(256, &mut readback).unwrap();
+        assert_eq!(readback, vec![3u8; 256]);
+
+        // reset_idle clears cursor and fences so fence 1 with completed 0 can allocate at 0 again.
+        ring.reset_idle();
+        let (_, off3) = ring.try_alloc(&[4u8; 32], 16, 1, 0).unwrap();
+        assert_eq!(off3, 0);
+
+        ring.destroy(&ctx);
         assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 

@@ -51,8 +51,8 @@ use crate::maxwell_3d_state::{
     validate_texture_2d_upload, verify_msaa_image_format_sample_count, z24_to_f32,
 };
 use crate::resources::{
-    VkBufferEntry, VkTransferImage, create_2d_image_and_mem, create_2d_image_and_mem_with_samples,
-    dev_handles,
+    VkBufferEntry, VkTransferImage, VkUploadStreamRing, create_2d_image_and_mem,
+    create_2d_image_and_mem_with_samples, dev_handles,
 };
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -2338,9 +2338,9 @@ impl TransientGraphicsStorageImage {
 }
 
 struct DrawTransient {
-    vbs: Vec<(u32, VkBufferEntry)>,
-    ib: Option<VkBufferEntry>,
-    ubos: Vec<VkBufferEntry>,
+    vbs: Vec<(u32, vk::Buffer, u64)>,
+    ib: Option<(vk::Buffer, u64)>,
+    owned_buffers: Vec<VkBufferEntry>,
     ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
     storage_images: Vec<TransientGraphicsStorageImage>,
     tex_stagings: Vec<VkBufferEntry>,
@@ -2353,7 +2353,7 @@ impl DrawTransient {
         Self {
             vbs: Vec::new(),
             ib: None,
-            ubos: Vec::new(),
+            owned_buffers: Vec::new(),
             ssbos: Vec::new(),
             storage_images: Vec::new(),
             tex_stagings: Vec::new(),
@@ -2381,14 +2381,8 @@ impl DrawTransient {
         for (_, _, _, ssbo) in self.ssbos {
             ssbo.destroy(ctx);
         }
-        for ubo in self.ubos {
-            ubo.destroy(ctx);
-        }
-        if let Some(ib) = self.ib {
-            ib.destroy(ctx);
-        }
-        for (_, vb) in self.vbs {
-            vb.destroy(ctx);
+        for buf in self.owned_buffers {
+            buf.destroy(ctx);
         }
     }
 }
@@ -4334,12 +4328,11 @@ fn record_draw_invocation(
             first_instance,
             ..
         } => {
-            let ib = transient
+            let (ib_buf, ib_offset) = transient
                 .ib
-                .as_ref()
                 .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
-            // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range starting at `first_index`.
-            unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
+            // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at `ib_offset`.
+            unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, index_type.to_vk()) };
             // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
             unsafe {
                 dev.cmd_draw_indexed(
@@ -4673,6 +4666,69 @@ fn prepare_ssbo_descriptors(
     Ok(ssbo_infos)
 }
 
+const UPLOAD_RING_BYTES: u64 = 16 * 1024 * 1024;
+const UBO_RING_ALIGN: u64 = 256;
+const VERTEX_INDEX_RING_ALIGN: u64 = 16;
+
+fn ensure_upload_ring<'a>(
+    ring_slot: &'a mut Option<VkUploadStreamRing>,
+    ctx: &VkHeadlessContext,
+) -> Res<&'a mut VkUploadStreamRing> {
+    if ring_slot.is_none() {
+        *ring_slot = Some(VkUploadStreamRing::new(ctx, UPLOAD_RING_BYTES)?);
+    }
+    ring_slot
+        .as_mut()
+        .ok_or(E::RecorderStateViolation("upload_ring_missing"))
+}
+
+fn alloc_transient_buffer(
+    ctx: &VkHeadlessContext,
+    ring: &mut VkUploadStreamRing,
+    bytes: &[u8],
+    align: u64,
+    fallback_usage: BufUse,
+    host_flags: Mpf,
+    transient: &mut DrawTransient,
+) -> Res<(vk::Buffer, u64)> {
+    if let Some((buf, offset)) = ring.try_alloc(bytes, align, 1, 0) {
+        return Ok((buf, offset));
+    }
+    let len_u64 = u64::try_from(bytes.len())
+        .map_err(|_| E::RecorderStateViolation("transient_buffer_size_overflow"))?;
+    let entry = VkBufferEntry::create(ctx, len_u64, fallback_usage, host_flags, false)?;
+    if let Err(e) = entry.write_host(ctx, bytes) {
+        entry.destroy(ctx);
+        return Err(e);
+    }
+    let buf = entry.buffer;
+    transient.owned_buffers.push(entry);
+    Ok((buf, 0))
+}
+
+fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool> {
+    let pool_sizes = [
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(512),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(256),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(512),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(128),
+    ];
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(64)
+        .pool_sizes(&pool_sizes);
+    // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
+    unsafe { dev.create_descriptor_pool(&pool_info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorPool", e))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal descriptor-set preparation helper receives UBO, SSBO, shared-SSBO, texture, and storage image inputs"
@@ -4688,6 +4744,8 @@ fn prepare_descriptors(
     textures_2d: &BTreeMap<(u8, u32), MaxwellTexture2d>,
     max_uniform_buffer_range: u32,
     min_ssbo_offset_align: u64,
+    ring: &mut VkUploadStreamRing,
+    reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
 ) -> Res<Option<vk::DescriptorSet>> {
     let provided = validate_and_index_cbufs(cbufs)?;
@@ -4711,17 +4769,19 @@ fn prepare_descriptors(
         let upload_slice = data
             .get(..upload_usize)
             .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-        let ubo =
-            VkBufferEntry::create(ctx, upload_u64, BufUse::UNIFORM_BUFFER, host_flags, false)?;
-        if let Err(e) = ubo.write_host(ctx, upload_slice) {
-            ubo.destroy(ctx);
-            return Err(e);
-        }
+        let (buf, offset) = alloc_transient_buffer(
+            ctx,
+            ring,
+            upload_slice,
+            UBO_RING_ALIGN,
+            BufUse::UNIFORM_BUFFER,
+            host_flags,
+            transient,
+        )?;
         let info = vk::DescriptorBufferInfo::default()
-            .buffer(ubo.buffer)
-            .offset(0)
+            .buffer(buf)
+            .offset(offset)
             .range(upload_u64);
-        transient.ubos.push(ubo);
         buffer_infos.push((spec.descriptor_binding, info));
     }
 
@@ -4761,11 +4821,16 @@ fn prepare_descriptors(
         &ssbo_infos,
         &image_infos,
         &storage_img_infos,
+        reusable_pool,
         transient,
     )
     .map(Some)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal descriptor-set helper accepts reusable pool alongside per-draw fallback pool"
+)]
 fn allocate_and_write_set0_descriptor_set(
     dev: &ash::Device,
     pipe: &Maxwell3dVkPipeline,
@@ -4773,57 +4838,74 @@ fn allocate_and_write_set0_descriptor_set(
     ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
     image_infos: &[(u32, vk::DescriptorImageInfo)],
     storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
 ) -> Res<vk::DescriptorSet> {
-    let mut pool_sizes = Vec::with_capacity(4);
-    for (count, ty, err_tag) in [
-        (
-            pipe.cbuf_bindings.len(),
-            vk::DescriptorType::UNIFORM_BUFFER,
-            "cbuf_count_overflow",
-        ),
-        (
-            pipe.ssbo_bindings.len(),
-            vk::DescriptorType::STORAGE_BUFFER,
-            "ssbo_count_overflow",
-        ),
-        (
-            pipe.tex2d_bindings.len(),
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            "texture_2d_count_overflow",
-        ),
-        (
-            pipe.storage_image_bindings.len(),
-            vk::DescriptorType::STORAGE_IMAGE,
-            "storage_image_count_overflow",
-        ),
-    ] {
-        if count > 0 {
-            let n = u32::try_from(count).map_err(|_| E::RecorderStateViolation(err_tag))?;
-            pool_sizes.push(vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n));
-        }
-    }
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
-        .pool_sizes(&pool_sizes);
-    // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
-    let pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
-        .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
-    transient.desc_pool = pool;
-
     let set_layouts = [pipe.descriptor_set_layout];
-    let alloc_info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&set_layouts);
-    // SAFETY: `dev`, `pool`, and `pipe.descriptor_set_layout` are valid handles.
-    let sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
-        .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
-    let desc_set = sets.first().copied().ok_or_else(|| {
-        vk_err(
-            "vkAllocateDescriptorSets",
-            vk::Result::ERROR_INITIALIZATION_FAILED,
-        )
-    })?;
+    let reusable_set = if reusable_pool == vk::DescriptorPool::null() {
+        None
+    } else {
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(reusable_pool)
+            .set_layouts(&set_layouts);
+        // SAFETY: `dev`, `reusable_pool`, and `pipe.descriptor_set_layout` are valid handles.
+        unsafe { dev.allocate_descriptor_sets(&alloc_info) }
+            .ok()
+            .and_then(|sets| sets.first().copied())
+    };
+
+    let desc_set = if let Some(set) = reusable_set {
+        set
+    } else {
+        let mut pool_sizes = Vec::with_capacity(4);
+        for (count, ty, err_tag) in [
+            (
+                pipe.cbuf_bindings.len(),
+                vk::DescriptorType::UNIFORM_BUFFER,
+                "cbuf_count_overflow",
+            ),
+            (
+                pipe.ssbo_bindings.len(),
+                vk::DescriptorType::STORAGE_BUFFER,
+                "ssbo_count_overflow",
+            ),
+            (
+                pipe.tex2d_bindings.len(),
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                "texture_2d_count_overflow",
+            ),
+            (
+                pipe.storage_image_bindings.len(),
+                vk::DescriptorType::STORAGE_IMAGE,
+                "storage_image_count_overflow",
+            ),
+        ] {
+            if count > 0 {
+                let n = u32::try_from(count).map_err(|_| E::RecorderStateViolation(err_tag))?;
+                pool_sizes.push(vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n));
+            }
+        }
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
+        let pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
+        transient.desc_pool = pool;
+
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&set_layouts);
+        // SAFETY: `dev`, `pool`, and `pipe.descriptor_set_layout` are valid handles.
+        let sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
+            .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
+        sets.first().copied().ok_or_else(|| {
+            vk_err(
+                "vkAllocateDescriptorSets",
+                vk::Result::ERROR_INITIALIZATION_FAILED,
+            )
+        })?
+    };
 
     let mut writes: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(
         buffer_infos
@@ -4878,6 +4960,7 @@ fn upload_transient_vertex_buffers(
     layout: &Maxwell3dVertexLayout,
     vertex_buffers: &[(u32, &[u8])],
     host_flags: Mpf,
+    ring: &mut VkUploadStreamRing,
     transient: &mut DrawTransient,
 ) -> Res<()> {
     if layout.attributes.is_empty() {
@@ -4887,14 +4970,16 @@ fn upload_transient_vertex_buffers(
         let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding)
             .filter(|b| !b.is_empty())
             .unwrap_or(&DUMMY_ZERO_VERTEX_INDEX_BYTES);
-        let vb_len = u64::try_from(bytes.len())
-            .map_err(|_| E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
-        let vb = VkBufferEntry::create(ctx, vb_len, BufUse::VERTEX_BUFFER, host_flags, false)?;
-        if let Err(e) = vb.write_host(ctx, bytes) {
-            vb.destroy(ctx);
-            return Err(e);
-        }
-        transient.vbs.push((stream.binding, vb));
+        let (buf, offset) = alloc_transient_buffer(
+            ctx,
+            ring,
+            bytes,
+            VERTEX_INDEX_RING_ALIGN,
+            BufUse::VERTEX_BUFFER,
+            host_flags,
+            transient,
+        )?;
+        transient.vbs.push((stream.binding, buf, offset));
     }
     Ok(())
 }
@@ -5190,6 +5275,9 @@ pub(crate) struct FusedDrawRequest<'a> {
     pub readback_color_count: usize,
     pub readback_depth: bool,
     pub readback_stencil: bool,
+    pub readback_rt_bufs: Vec<Vec<u8>>,
+    pub readback_depth_buf: Option<Vec<u8>>,
+    pub readback_stencil_buf: Option<Vec<u8>>,
 }
 
 pub(crate) struct FusedDrawOutput {
@@ -5256,6 +5344,8 @@ struct FusedTexUpload {
     array_layers: u32,
     mip_regions: Vec<Maxwell3dMipCopyRegion>,
 }
+
+type PreparedFusedTexUploads = (Vec<FusedTexUpload>, Vec<((u8, u32), CachedTextureUploadKey)>);
 
 struct FusedReadbackPlan {
     color_targets: Vec<(usize, u64, usize)>,
@@ -5387,6 +5477,8 @@ pub struct Maxwell3dVkSession {
     depth_readback_staging: Option<VkBufferEntry>,
     stencil_upload_staging: Option<VkBufferEntry>,
     stencil_readback_staging: Option<VkBufferEntry>,
+    upload_ring: Option<VkUploadStreamRing>,
+    reusable_desc_pool: vk::DescriptorPool,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
@@ -5572,6 +5664,19 @@ impl Maxwell3dVkSession {
                 return Err(e);
             }
         };
+        let reusable_desc_pool = match create_reusable_descriptor_pool(dev) {
+            Ok(p) => p,
+            Err(e) => {
+                let mut pool = pool;
+                pool.shutdown_workers();
+                pool.destroy_cached_pipelines(dev);
+                // SAFETY: Descriptor pool initialization failed; no pipelines or workers remain.
+                unsafe { dev.destroy_pipeline_cache(vk_pipeline_cache, None) };
+                depth_target.destroy(dev);
+                target.destroy(dev);
+                return Err(e);
+            }
+        };
         let mut d24_emulated_via_d32_count = 0u64;
         let mut depth_fallback_logs = Vec::new();
         record_depth_fallback_if_emulated(
@@ -5597,6 +5702,8 @@ impl Maxwell3dVkSession {
             depth_readback_staging: None,
             stencil_upload_staging: None,
             stencil_readback_staging: None,
+            upload_ring: None,
+            reusable_desc_pool,
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
@@ -7582,42 +7689,15 @@ impl Maxwell3dVkSession {
         if desc.stencil_state.enable && !stencil_initialized {
             return Err(E::RecorderStateViolation("draw_uninitialized_stencil"));
         }
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let desc_set = {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            upload_transient_vertex_buffers(
-                ctx,
-                desc.vertex_layout,
-                desc.vertex_buffers,
-                host_flags,
-                transient,
-            )?;
-            if let Some(ib_bytes) = prepared_ib {
-                let ib_len = u64::try_from(ib_bytes.len())
-                    .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
-                let ib =
-                    VkBufferEntry::create(ctx, ib_len, BufUse::INDEX_BUFFER, host_flags, false)?;
-                if let Err(e) = ib.write_host(ctx, ib_bytes) {
-                    ib.destroy(ctx);
-                    return Err(e);
-                }
-                transient.ib = Some(ib);
-            }
-            prepare_descriptors(
-                ctx,
-                dev,
-                pipe,
-                desc.cbufs,
-                ssbos,
-                shared_ssbos,
-                storage_images,
-                &self.textures_2d,
-                self.device_limits.max_uniform_buffer_range,
-                u64::from(self.device_limits.effective_ssbo_offset_align()),
-                transient,
-            )?
-        };
+        let desc_set = self.prepare_transient_draw_bindings(
+            desc,
+            ssbos,
+            shared_ssbos,
+            storage_images,
+            prepared_ib,
+            pipe,
+            transient,
+        )?;
 
         let cb = self.begin_command_buffer()?;
         {
@@ -7688,9 +7768,9 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            for (binding, vb) in &transient.vbs {
-                // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range for `binding`.
-                unsafe { dev.cmd_bind_vertex_buffers(cb, *binding, &[vb.buffer], &[0]) };
+            for &(binding, buf, offset) in &transient.vbs {
+                // SAFETY: `buf` belongs to `dev` and covers the validated vertex range at `offset` for `binding`.
+                unsafe { dev.cmd_bind_vertex_buffers(cb, binding, &[buf], &[offset]) };
             }
             record_draw_invocation(dev, cb, kind, transient)?;
             // SAFETY: Dynamic rendering pass was opened in this function.
@@ -7699,6 +7779,7 @@ impl Maxwell3dVkSession {
             record_storage_images_readback(dev, cb, &transient.storage_images);
         }
         self.submit_and_wait(cb)?;
+        self.reset_transient_draw_pools();
         let ssbo_readbacks = self.readback_writable_ssbos(&transient.ssbos)?;
         let storage_image_readbacks =
             self.readback_writable_storage_images(&transient.storage_images)?;
@@ -7712,10 +7793,64 @@ impl Maxwell3dVkSession {
     }
 
     #[expect(
-        clippy::needless_pass_by_value,
-        reason = "fused draw descriptor passed directly by value from worker"
+        clippy::too_many_arguments,
+        reason = "internal helper prepares transient VB, IB, and set 0 descriptors"
     )]
-    pub(crate) fn execute_draw_fused(&mut self, req: FusedDrawRequest<'_>) -> Res<FusedDrawOutput> {
+    fn prepare_transient_draw_bindings(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        ssbos: &[(ShaderStage, u32, &[u8])],
+        shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
+        storage_images: &[Maxwell3dStorageImageInput<'_>],
+        prepared_ib: Option<&[u8]>,
+        pipe: &Maxwell3dVkPipeline,
+        transient: &mut DrawTransient,
+    ) -> Res<Option<vk::DescriptorSet>> {
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+        let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
+        let reusable_pool = self.reusable_desc_pool;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+        upload_transient_vertex_buffers(
+            ctx,
+            desc.vertex_layout,
+            desc.vertex_buffers,
+            host_flags,
+            ring,
+            transient,
+        )?;
+        if let Some(ib_bytes) = prepared_ib {
+            let (buf, offset) = alloc_transient_buffer(
+                ctx,
+                ring,
+                ib_bytes,
+                VERTEX_INDEX_RING_ALIGN,
+                BufUse::INDEX_BUFFER,
+                host_flags,
+                transient,
+            )?;
+            transient.ib = Some((buf, offset));
+        }
+        prepare_descriptors(
+            ctx,
+            dev,
+            pipe,
+            desc.cbufs,
+            ssbos,
+            shared_ssbos,
+            storage_images,
+            &self.textures_2d,
+            max_ubo_range,
+            min_ssbo_align,
+            ring,
+            reusable_pool,
+            transient,
+        )
+    }
+
+    pub(crate) fn execute_draw_fused(&mut self, mut req: FusedDrawRequest<'_>) -> Res<FusedDrawOutput> {
         self.invalidate_depth_target();
         let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
             req.desc.viewport,
@@ -7740,7 +7875,7 @@ impl Maxwell3dVkSession {
         )?;
         let mut transient = DrawTransient::empty();
         let res = self.execute_draw_fused_inner(
-            &req,
+            &mut req,
             &rt_uploads,
             &ds_upload,
             prepared_ib.as_deref(),
@@ -7823,7 +7958,7 @@ impl Maxwell3dVkSession {
     )]
     fn execute_draw_fused_inner(
         &mut self,
-        req: &FusedDrawRequest<'_>,
+        req: &mut FusedDrawRequest<'_>,
         rt_uploads: &[FusedRtUpload],
         ds_upload: &FusedDsUpload,
         prepared_ib: Option<&[u8]>,
@@ -7833,7 +7968,8 @@ impl Maxwell3dVkSession {
         depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
     ) -> Res<FusedDrawOutput> {
-        let tex_uploads = self.prepare_fused_texture_uploads(req.textures, transient)?;
+        let (tex_uploads, pending_tex_keys) =
+            self.prepare_fused_texture_uploads(req.textures, transient)?;
         let depth_initialized = ds_upload.depth_uploaded;
         let stencil_initialized = ds_upload.stencil_uploaded;
         if !zero_draw {
@@ -7934,6 +8070,10 @@ impl Maxwell3dVkSession {
             cur_depth_layout
         };
         self.submit_and_wait(cb)?;
+        for (map_key, cache_key) in pending_tex_keys {
+            self.texture_upload_keys.insert(map_key, cache_key);
+        }
+        self.reset_transient_draw_pools();
         self.update_fused_target_layouts(
             req.initial_rt_pixels.len(),
             !zero_draw,
@@ -7944,6 +8084,24 @@ impl Maxwell3dVkSession {
             final_depth_layout,
         );
         self.collect_fused_readbacks(req, transient, &readback_plan, native_1x, zero_draw)
+    }
+
+    fn reset_transient_draw_pools(&mut self) {
+        if let Some(ring) = self.upload_ring.as_mut() {
+            ring.reset_idle();
+        }
+        if self.reusable_desc_pool != vk::DescriptorPool::null()
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            // SAFETY: `submit_and_wait` completed, so no GPU work references sets in `reusable_desc_pool`.
+            let _ = unsafe {
+                dev.reset_descriptor_pool(
+                    self.reusable_desc_pool,
+                    vk::DescriptorPoolResetFlags::empty(),
+                )
+            };
+        }
     }
 
     fn prepare_fused_rt_uploads(&mut self, initial_rt_pixels: &[Vec<u8>]) -> Res<Vec<FusedRtUpload>> {
@@ -8063,12 +8221,13 @@ impl Maxwell3dVkSession {
         &mut self,
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
         transient: &mut DrawTransient,
-    ) -> Res<Vec<FusedTexUpload>> {
+    ) -> Res<PreparedFusedTexUploads> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let aniso_ok = self.device_limits.sampler_anisotropy();
         let max_aniso = self.device_limits.max_sampler_anisotropy;
         let max_lod_bias = self.device_limits.max_sampler_lod_bias;
         let mut uploads = Vec::new();
+        let mut pending_keys = Vec::new();
         for &(stage, slot, ref upload, content_id) in textures {
             Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
             let map_key = (stage.as_u8(), slot);
@@ -8117,10 +8276,9 @@ impl Maxwell3dVkSession {
             if let Some(old) = self.textures_2d.insert(map_key, tex) {
                 transient.replaced_textures.push(old);
             }
+            self.texture_upload_keys.remove(&map_key);
             if let Some(key) = cache_key {
-                self.texture_upload_keys.insert(map_key, key);
-            } else {
-                self.texture_upload_keys.remove(&map_key);
+                pending_keys.push((map_key, key));
             }
             uploads.push(FusedTexUpload {
                 image,
@@ -8131,7 +8289,7 @@ impl Maxwell3dVkSession {
                 mip_regions: upload.mip_regions.clone(),
             });
         }
-        Ok(uploads)
+        Ok((uploads, pending_keys))
     }
 
     fn prepare_fused_readback_plan(
@@ -8225,7 +8383,7 @@ impl Maxwell3dVkSession {
     }
 
     fn prepare_fused_descriptors(
-        &self,
+        &mut self,
         req: &FusedDrawRequest<'_>,
         pipe: Option<&Maxwell3dVkPipeline>,
         prepared_ib: Option<&[u8]>,
@@ -8235,24 +8393,31 @@ impl Maxwell3dVkSession {
             return Ok(None);
         };
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+        let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
+        let reusable_pool = self.reusable_desc_pool;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
+        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
         upload_transient_vertex_buffers(
             ctx,
             req.desc.vertex_layout,
             req.desc.vertex_buffers,
             host_flags,
+            ring,
             transient,
         )?;
         if let Some(ib_bytes) = prepared_ib {
-            let ib_len = u64::try_from(ib_bytes.len())
-                .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
-            let ib = VkBufferEntry::create(ctx, ib_len, BufUse::INDEX_BUFFER, host_flags, false)?;
-            if let Err(e) = ib.write_host(ctx, ib_bytes) {
-                ib.destroy(ctx);
-                return Err(e);
-            }
-            transient.ib = Some(ib);
+            let (buf, offset) = alloc_transient_buffer(
+                ctx,
+                ring,
+                ib_bytes,
+                VERTEX_INDEX_RING_ALIGN,
+                BufUse::INDEX_BUFFER,
+                host_flags,
+                transient,
+            )?;
+            transient.ib = Some((buf, offset));
         }
         prepare_descriptors(
             ctx,
@@ -8263,8 +8428,10 @@ impl Maxwell3dVkSession {
             req.shared_ssbos,
             req.storage_images,
             &self.textures_2d,
-            self.device_limits.max_uniform_buffer_range,
-            u64::from(self.device_limits.effective_ssbo_offset_align()),
+            max_ubo_range,
+            min_ssbo_align,
+            ring,
+            reusable_pool,
             transient,
         )
     }
@@ -8534,9 +8701,9 @@ impl Maxwell3dVkSession {
                 );
             }
         }
-        for (binding, vb) in &transient.vbs {
-            // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range for `binding`.
-            unsafe { dev.cmd_bind_vertex_buffers(cb, *binding, &[vb.buffer], &[0]) };
+        for &(binding, buf, offset) in &transient.vbs {
+            // SAFETY: `buf` belongs to `dev` and covers the validated vertex range at `offset` for `binding`.
+            unsafe { dev.cmd_bind_vertex_buffers(cb, binding, &[buf], &[offset]) };
         }
         record_draw_invocation(dev, cb, req.kind, transient)?;
         // SAFETY: Dynamic rendering pass was opened in this function.
@@ -8721,7 +8888,7 @@ impl Maxwell3dVkSession {
 
     fn collect_fused_readbacks(
         &mut self,
-        req: &FusedDrawRequest<'_>,
+        req: &mut FusedDrawRequest<'_>,
         transient: &DrawTransient,
         plan: &FusedReadbackPlan,
         native_1x: bool,
@@ -8761,7 +8928,8 @@ impl Maxwell3dVkSession {
                 storage_image_readbacks,
             });
         }
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let _ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let mut rt_bufs_iter = std::mem::take(&mut req.readback_rt_bufs).into_iter();
         let mut color_raw = Vec::with_capacity(plan.color_targets.len());
         for &(idx, _, rb_usize) in &plan.color_targets {
             let staging = self
@@ -8769,14 +8937,17 @@ impl Maxwell3dVkSession {
                 .get(idx)
                 .and_then(|s| s.as_ref())
                 .ok_or_else(finished_err)?;
-            color_raw.push(staging.read_host(ctx, rb_usize)?);
+            let mut buf = rt_bufs_iter.next().unwrap_or_default();
+            staging.read_host_into(rb_usize, &mut buf)?;
+            color_raw.push(buf);
         }
         let depth = if let Some((_, rb_usize)) = plan.depth_rb {
             let staging = self
                 .depth_readback_staging
                 .as_ref()
                 .ok_or_else(finished_err)?;
-            let mut bytes = staging.read_host(ctx, rb_usize)?;
+            let mut bytes = req.readback_depth_buf.take().unwrap_or_default();
+            staging.read_host_into(rb_usize, &mut bytes)?;
             if req.depth_format == MaxwellDepthFormat::D24UnormS8Uint {
                 let emulated = self
                     .depth_target
@@ -8800,7 +8971,9 @@ impl Maxwell3dVkSession {
                 .stencil_readback_staging
                 .as_ref()
                 .ok_or_else(finished_err)?;
-            Some(staging.read_host(ctx, rb_usize)?)
+            let mut bytes = req.readback_stencil_buf.take().unwrap_or_default();
+            staging.read_host_into(rb_usize, &mut bytes)?;
+            Some(bytes)
         } else {
             None
         };
@@ -9257,6 +9430,15 @@ impl Maxwell3dVkSession {
             return outcome;
         }
         self.pool.destroy_cached_pipelines(dev);
+        if self.reusable_desc_pool != vk::DescriptorPool::null() {
+            let desc_pool =
+                std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
+            // SAFETY: Device is idle and all command buffers referencing `desc_pool` have completed.
+            unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
+        }
+        if let Some(ring) = self.upload_ring.take() {
+            ring.destroy(ctx);
+        }
         if self.vk_pipeline_cache != vk::PipelineCache::null() {
             let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());
             // SAFETY: Device is idle, all workers are joined, and all pipelines are destroyed.
@@ -20432,6 +20614,9 @@ mod tests {
                 readback_color_count: 1,
                 readback_depth: true,
                 readback_stencil: true,
+                readback_rt_bufs: Vec::new(),
+                readback_depth_buf: None,
+                readback_stencil_buf: None,
             })
             .unwrap();
 
@@ -20442,6 +20627,133 @@ mod tests {
         assert!((d0 - 0.25).abs() < 1e-4, "expected depth 0.25, got {d0}");
         let stencil_bytes = out.stencil.unwrap();
         assert_eq!(stencil_bytes, vec![0x5Au8; 16]);
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn fused_draw_failure_does_not_mark_unsubmitted_texture_as_cached() {
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        let vs = vs_pos_uv();
+        let fs = fs_sample_texs_slot0();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 0.5, 0.5, //
+            3.0, -1.0, 0.0, 1.0, 0.5, 0.5, //
+            -1.0, 3.0, 0.0, 1.0, 0.5, 0.5,
+        ]);
+        let layout = pos_uv_layout();
+        let tex_pixels = [64u8, 192, 128, 255].repeat(4);
+        let tex_upload = Maxwell3dTextureUpload {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: viberden_shader::TexTarget::Color2D,
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: vec![Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }],
+            data: &tex_pixels,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 2.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Maxwell3dScissor {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+
+        // Draw 1: `initial_rt_pixels` empty on uninitialized RT -> fails AFTER `prepare_fused_texture_uploads`
+        // and BEFORE `submit_and_wait`. Texture with `content_id = 42` must NOT be marked cached.
+        let err = session.execute_draw_fused(super::FusedDrawRequest {
+            initial_rt_pixels: &[],
+            depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+            initial_depth: None,
+            depth_u24_high_byte_zeroed: false,
+            initial_stencil: None,
+            textures: &[(ShaderStage::Fragment, 0, tex_upload.clone(), 42)],
+            desc: &desc,
+            tessellation: None,
+            extra_blend_states: &[],
+            ssbos: &[],
+            shared_ssbos: &[],
+            storage_images: &[],
+            kind: super::DrawKind::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            readback_color_count: 0,
+            readback_depth: false,
+            readback_stencil: false,
+            readback_rt_bufs: Vec::new(),
+            readback_depth_buf: None,
+            readback_stencil_buf: None,
+        });
+        assert!(err.is_err());
+
+        // Draw 2: valid draw with same `content_id = 42` must upload and sample `[64, 192, 128, 255]`.
+        let init_color = vec![0u8; 2 * 2 * 4];
+        let out = session
+            .execute_draw_fused(super::FusedDrawRequest {
+                initial_rt_pixels: &[init_color],
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                initial_depth: None,
+                depth_u24_high_byte_zeroed: false,
+                initial_stencil: None,
+                textures: &[(ShaderStage::Fragment, 0, tex_upload, 42)],
+                desc: &desc,
+                tessellation: None,
+                extra_blend_states: &[],
+                ssbos: &[],
+                shared_ssbos: &[],
+                storage_images: &[],
+                kind: super::DrawKind::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                readback_color_count: 1,
+                readback_depth: false,
+                readback_stencil: false,
+                readback_rt_bufs: Vec::new(),
+                readback_depth_buf: None,
+                readback_stencil_buf: None,
+            })
+            .unwrap();
+        assert_eq!(pixel_at(&out.color_raw[0], 2, 0, 0), [64, 192, 128, 255]);
         session.finish().unwrap();
     }
 }

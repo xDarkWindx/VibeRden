@@ -24,7 +24,8 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
     Fermi2dBlitSink, GpuExecError, GpuMemoryBus, KeplerComputeDispatchSnapshot, KeplerComputeSink,
-    Maxwell2dBlitOp, MaxwellChannelExecutor, SubmitStats,
+    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
+    MaxwellChannelExecutor, SubmitStats,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -1849,7 +1850,59 @@ fn snapshot_gpu_exec_diag_with_nvdrv(
 /// [`NvGpuChannelBackend::read_guest_bytes`] or [`NvGpuChannelBackend::submit_gpfifo`] opens a
 /// short-lived `WriterId::HleService(1)` producer view on each [`CliHostMemory`] and drops it
 /// before returning, guaranteeing no concurrent `HleService(1)` producer views exist.
+/// Records operations the GPU backend could not run. Only the failed operation is lost, as in
+/// `Vibeden`: rejecting the whole submission would also drop every later draw of the frame.
+struct SkippedGpuOps<'a> {
+    diag: &'a Mutex<CliGpuExecDiagnostics>,
+    live: Option<&'a LiveControlMetrics>,
+}
+
+impl SkippedGpuOps<'_> {
+    fn record(&self, label: String) -> bool {
+        if let Ok(mut diag) = self.diag.lock() {
+            diag.record_err(label);
+        }
+        if let Some(live) = self.live {
+            live.record_gpu_device_error();
+        }
+        true
+    }
+}
+
+struct Skipping3dSink<'a> {
+    inner: &'a mut VkMaxwell3dSink,
+    skipped: &'a SkippedGpuOps<'a>,
+}
+
+impl Maxwell3dDrawSink for Skipping3dSink<'_> {
+    fn clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.inner.clear(cmd, bus)
+    }
+
+    fn draw(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.inner.draw(cmd, bus)
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        self.skipped.record(format_gpu_exec_error_label(
+            err,
+            self.inner.last_vk_error(),
+            None,
+            None,
+        ))
+    }
+}
+
 struct FlushBefore2dSink<'a> {
+    skipped: &'a SkippedGpuOps<'a>,
     inner: &'a mut VkFermi2dSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
 }
@@ -1871,9 +1924,19 @@ impl Fermi2dBlitSink for FlushBefore2dSink<'_> {
         }
         self.inner.blit_2d(op, bus)
     }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        self.skipped.record(format_gpu_exec_error_label(
+            err,
+            None,
+            None,
+            self.inner.last_vk_error(),
+        ))
+    }
 }
 
 struct FlushBeforeComputeSink<'a> {
+    skipped: &'a SkippedGpuOps<'a>,
     inner: &'a mut VkKeplerComputeSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
 }
@@ -1890,6 +1953,15 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
             let _ = handle.land_all_dirty_surfaces(bus)?;
         }
         self.inner.dispatch(snapshot, bus)
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        self.skipped.record(format_gpu_exec_error_label(
+            err,
+            None,
+            self.inner.last_vk_error(),
+            None,
+        ))
     }
 }
 
@@ -2210,11 +2282,21 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             },
             recorder: self.trace_recorder.as_ref(),
         };
+        let skipped = SkippedGpuOps {
+            diag: &self.diag,
+            live: self.live_control.as_deref(),
+        };
+        let mut sink_3d = Skipping3dSink {
+            inner: &mut self.sink_3d,
+            skipped: &skipped,
+        };
         let mut sink_compute = FlushBeforeComputeSink {
+            skipped: &skipped,
             inner: &mut self.sink_compute,
             land_handle: self.land_handle.as_ref(),
         };
         let mut sink_2d = FlushBefore2dSink {
+            skipped: &skipped,
             inner: &mut self.sink_2d,
             land_handle: self.land_handle.as_ref(),
         };
@@ -2222,7 +2304,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             work_seq,
             entries,
             &mut bus,
-            &mut self.sink_3d,
+            &mut sink_3d,
             &mut sink_compute,
             &mut sink_2d,
         ) {

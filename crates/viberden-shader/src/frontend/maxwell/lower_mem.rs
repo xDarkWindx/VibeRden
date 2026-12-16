@@ -831,7 +831,7 @@ impl LowerCtx<'_> {
                 });
             }
         };
-        if !src.is_multiple_of(words) {
+        if usize::from(src) != REG_RZ && !src.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "unaligned STL/STS source register",

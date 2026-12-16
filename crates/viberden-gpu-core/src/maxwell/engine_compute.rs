@@ -257,6 +257,12 @@ pub trait KeplerComputeSink {
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
+
+    /// Called when this operation failed. Returning `true` means the failure was recorded and only
+    /// this operation is lost; the default `false` rejects the rest of the submission.
+    fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+        false
+    }
 }
 
 /// Default fail-closed compute sink used when no compute backend is attached.
@@ -589,9 +595,13 @@ impl MaxwellComputeEngine {
             let qmd_va = self.launch_desc_address()?;
             let mut qmd_bytes = [0_u8; QMD_BYTE_SIZE];
             bus.read_gpu(qmd_va, &mut qmd_bytes)?;
-            let snapshot = self.build_dispatch_snapshot(&qmd_bytes)?;
-            sink.dispatch(&snapshot, bus)?;
-            return Ok(true);
+            let done = self
+                .build_dispatch_snapshot(&qmd_bytes)
+                .and_then(|snapshot| sink.dispatch(&snapshot, bus));
+            return match done {
+                Err(err) if !sink.skip_failed(&err) => Err(err),
+                done => Ok(done.is_ok()),
+            };
         }
         Ok(false)
     }

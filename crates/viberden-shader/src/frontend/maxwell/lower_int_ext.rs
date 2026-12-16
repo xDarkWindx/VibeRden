@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, check_flow_test, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -117,14 +117,18 @@ impl LowerCtx<'_> {
     }
 
     fn eval_cset_flow_test(&mut self, cc_test: u64, offset: u32) -> Result<ValueId, ShaderError> {
-        match cc_test {
-            0x00 | 0x10 => Ok(self.const_bool(false)),
-            0x0F | 0x1F => Ok(self.const_bool(true)),
-            _ => Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "CSET/CSETP non-T/F condition code test not supported",
-            }),
+        if !check_flow_test(
+            cc_test,
+            offset,
+            "CSET/CSETP condition code test not supported",
+        )? {
+            return Ok(self.const_bool(false));
         }
+        let flow_test = u8::try_from(cc_test).unwrap_or_default();
+        Ok(match self.and_flow_test(flow_test, None) {
+            Some(cond) => cond,
+            None => self.const_bool(true),
+        })
     }
 
     fn lower_cset(

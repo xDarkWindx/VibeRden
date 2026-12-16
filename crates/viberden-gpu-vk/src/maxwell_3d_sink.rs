@@ -1549,6 +1549,7 @@ fn read_tic_texture_data_with_reader(
 ) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
         map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).map_err(|_| {
+            eprintln!("DBGTIC {:?} {:?} {}", tic.format, tic.component_types, tic.srgb);
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_tic_format",
             }
@@ -2591,25 +2592,10 @@ fn fetch_maxwell_textures_2d_inner(
         if slot >= MAX_TEXTURE_2D_SLOTS {
             return Err(GpuExecError::InvalidSurface("maxwell3d_tex_slot_invalid"));
         }
-        let end_off = tex
-            .cbuf_byte_offset
-            .checked_add(4)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))?;
-        if end_off > tex_cb.size {
-            return Err(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"));
-        }
-        let handle_va = tex_cb
-            .address
-            .get()
-            .checked_add(u64::from(tex.cbuf_byte_offset))
-            .ok_or(GpuExecError::UnmappedGpuVa {
-                gpu_va: tex_cb.address,
-                len: ByteLen::new(4),
-            })?;
-        let mut handle_bytes = [0u8; 4];
-        bus.read_gpu(GpuVAddr::new(handle_va), &mut handle_bytes)?;
-        let (header_id, sampler_id) =
-            TextureHandle::decode_pair(u32::from_le_bytes(handle_bytes), via_header_index);
+        let handle = viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
+            read_cbuf_word(&tex_cb, offset, "maxwell3d_tex_handle_oob", bus)
+        })?;
+        let (header_id, sampler_id) = TextureHandle::decode_pair(handle, via_header_index);
 
         let effective_sampler_limit = if via_header_index {
             header_pool.limit
@@ -6813,6 +6799,24 @@ struct StageStorageImageAcc {
     ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
 }
 
+fn read_cbuf_word(
+    cb: &viberden_gpu_core::Maxwell3dConstBufferBinding,
+    byte_offset: u32,
+    oob: &'static str,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<u32, GpuExecError> {
+    if byte_offset.checked_add(4).is_none_or(|end| end > cb.size) {
+        return Err(GpuExecError::InvalidSurface(oob));
+    }
+    let va = cb
+        .address
+        .checked_add(ByteLen::new(u64::from(byte_offset)))
+        .ok_or(GpuExecError::InvalidSurface(oob))?;
+    let mut word = [0u8; 4];
+    bus.read_gpu(va, &mut word)?;
+    Ok(u32::from_le_bytes(word))
+}
+
 fn fetch_stage_graphics_storage_images(
     stage: ShaderStage,
     bindings: &[viberden_shader::ir::StorageImageBinding],
@@ -6834,25 +6838,10 @@ fn fetch_stage_graphics_storage_images(
         let cb = stage_cbufs.get(cb_slot_idx).and_then(|opt| *opt).ok_or(
             GpuExecError::InvalidSurface("maxwell3d_storage_image_unbound_cbuf"),
         )?;
-        let handle_end = u64::from(img.handle.cbuf_byte_offset)
-            .checked_add(4)
-            .ok_or(GpuExecError::InvalidSurface(
-                "maxwell3d_storage_image_cbuf_oob",
-            ))?;
-        if handle_end > u64::from(cb.size) {
-            return Err(GpuExecError::InvalidSurface(
-                "maxwell3d_storage_image_cbuf_oob",
-            ));
-        }
-        let mut word_bytes = [0u8; 4];
-        let handle_va = cb
-            .address
-            .checked_add(ByteLen::new(u64::from(img.handle.cbuf_byte_offset)))
-            .ok_or(GpuExecError::InvalidSurface(
-                "maxwell3d_storage_image_cbuf_oob",
-            ))?;
-        bus.read_gpu(handle_va, &mut word_bytes)?;
-        let tic_index = u32::from_le_bytes(word_bytes) & 0x000F_FFFF;
+        let handle = viberden_shader::ir::read_handle(img.handle.cbuf_byte_offset, |offset| {
+            read_cbuf_word(&cb, offset, "maxwell3d_storage_image_cbuf_oob", bus)
+        })?;
+        let tic_index = handle & 0x000F_FFFF;
         if tic_index > tic_pool.limit {
             return Err(GpuExecError::InvalidSurface("maxwell3d_tic_pool_oob"));
         }

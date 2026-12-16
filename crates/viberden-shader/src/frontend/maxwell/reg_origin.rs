@@ -6,6 +6,7 @@
 //! register, the answers are propagated to a fixed point, and the second lowering starts every block
 //! knowing its origins.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::ir::{Inst, IrProgram, LocalId, ValueId};
@@ -37,12 +38,14 @@ pub(super) enum RegOrigin {
     Exact(CbufWord),
     /// The value is this word plus something computed at run time.
     Based(CbufWord),
+    /// The value is the bitwise OR of two different words of one constant buffer.
+    Pair(CbufWord, CbufWord),
 }
 
 impl RegOrigin {
     pub(super) const fn word(self) -> CbufWord {
         match self {
-            Self::Exact(word) | Self::Based(word) => word,
+            Self::Exact(word) | Self::Based(word) | Self::Pair(word, _) => word,
         }
     }
 }
@@ -57,30 +60,42 @@ pub(super) enum OriginExpr {
     Word(CbufWord),
     Register(u8),
     Sum(Box<OriginExpr>, Box<OriginExpr>),
+    Joined(Box<OriginExpr>, Box<OriginExpr>),
     Either(Box<OriginExpr>, Box<OriginExpr>),
 }
 
 impl OriginExpr {
-    /// Describes `value`, resolving loads of register locals through `reg_of`.
+    /// Describes `value`, resolving loads of register locals through `reg_of`. `simplify` may replace
+    /// a value by an equivalent one before it is looked at.
     pub(super) fn of(
         program: &IrProgram,
         value: ValueId,
         reg_of: &dyn Fn(LocalId) -> Option<u8>,
+        simplify: &dyn Fn(ValueId) -> ValueId,
     ) -> Self {
-        Self::at_depth(program, value, reg_of, 0)
+        Self::at_depth(program, value, reg_of, simplify, 0)
     }
 
     fn at_depth(
         program: &IrProgram,
         value: ValueId,
         reg_of: &dyn Fn(LocalId) -> Option<u8>,
+        simplify: &dyn Fn(ValueId) -> ValueId,
         depth: u32,
     ) -> Self {
         if depth >= MAX_EXPR_DEPTH {
             return Self::Unrelated;
         }
-        let sub = |id| Box::new(Self::at_depth(program, id, reg_of, depth.saturating_add(1)));
-        match program.get_inst(value).map(|n| &n.inst) {
+        let sub = |id| {
+            Box::new(Self::at_depth(
+                program,
+                id,
+                reg_of,
+                simplify,
+                depth.saturating_add(1),
+            ))
+        };
+        match program.get_inst(simplify(value)).map(|n| &n.inst) {
             Some(&Inst::LoadCbuf {
                 binding,
                 byte_offset,
@@ -93,6 +108,10 @@ impl OriginExpr {
             Some(&Inst::IAdd(a, b)) => match (*sub(a), *sub(b)) {
                 (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
                 (a, b) => Self::Sum(Box::new(a), Box::new(b)),
+            },
+            Some(&Inst::BitOr(a, b)) => match (*sub(a), *sub(b)) {
+                (Self::Unrelated, _) | (_, Self::Unrelated) => Self::Unrelated,
+                (a, b) => Self::Joined(Box::new(a), Box::new(b)),
             },
             Some(&Inst::Select {
                 if_true, if_false, ..
@@ -129,6 +148,19 @@ impl OriginExpr {
                         _ => Fact::None,
                     }
                 }
+            },
+            Self::Joined(a, b) => match (a.eval(entry), b.eval(entry)) {
+                (Fact::Unvisited, _) | (_, Fact::Unvisited) => Fact::Unvisited,
+                (Fact::Known(RegOrigin::Exact(a)), Fact::Known(RegOrigin::Exact(b)))
+                    if a.binding == b.binding =>
+                {
+                    Fact::Known(match a.byte_offset.cmp(&b.byte_offset) {
+                        Ordering::Less => RegOrigin::Pair(a, b),
+                        Ordering::Equal => RegOrigin::Exact(a),
+                        Ordering::Greater => RegOrigin::Pair(b, a),
+                    })
+                }
+                _ => Fact::None,
             },
             Self::Either(a, b) => a.eval(entry).meet(b.eval(entry)),
         }

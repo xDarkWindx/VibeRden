@@ -282,6 +282,12 @@ pub trait Fermi2dBlitSink {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
+
+    /// Called when this operation failed. Returning `true` means the failure was recorded and only
+    /// this operation is lost; the default `false` rejects the rest of the submission.
+    fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+        false
+    }
 }
 
 /// Default fail-closed Fermi 2D blit sink rejecting all `0x902D` blits with
@@ -297,6 +303,20 @@ impl Fermi2dBlitSink for FailClosedFermi2dSink {
     ) -> Result<(), GpuExecError> {
         Err(GpuExecError::UnsupportedOp { op: "fermi2d_blit" })
     }
+}
+
+/// Counts a finished 3D operation. A failed one ends the submission unless the sink takes the loss.
+fn count_or_skip(
+    done: Result<(), GpuExecError>,
+    sink: &mut dyn Maxwell3dDrawSink,
+    counter: &mut u64,
+) -> Result<(), GpuExecError> {
+    match done {
+        Ok(()) => *counter = counter.saturating_add(1),
+        Err(err) if !sink.skip_failed(&err) => return Err(err),
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 struct ChannelSinks<'a> {
@@ -1191,7 +1211,13 @@ impl MaxwellChannelExecutor {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
                         if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
                             if sink_2d.can_execute_2d_blit(&blit) {
-                                sink_2d.blit_2d(&blit, bus)?;
+                                if let Err(err) = sink_2d.blit_2d(&blit, bus) {
+                                    return if sink_2d.skip_failed(&err) {
+                                        Ok(())
+                                    } else {
+                                        Err(err)
+                                    };
+                                }
                             } else {
                                 self.execute_blit2d(&blit, bus)?;
                                 stats.blits_2d_cpu_fallback =
@@ -1324,19 +1350,17 @@ impl MaxwellChannelExecutor {
                 if !clears_color && !snap.clear_z && !snap.clear_s {
                     return Ok(());
                 }
-                sink.clear(&snap, bus)?;
-                stats.clears_3d = stats.clears_3d.saturating_add(1);
-                Ok(())
+                let done = sink.clear(&snap, bus);
+                count_or_skip(done, sink, &mut stats.clears_3d)
             }
             Maxwell3dOpKind::DrawArrays {
                 first_vertex,
                 vertex_count,
                 state,
             } => {
-                let snap = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)?;
-                sink.draw(&snap, bus)?;
-                stats.draws_3d = stats.draws_3d.saturating_add(1);
-                Ok(())
+                let done = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)
+                    .and_then(|snap| sink.draw(&snap, bus));
+                count_or_skip(done, sink, &mut stats.draws_3d)
             }
             Maxwell3dOpKind::DrawIndexed {
                 first_index,
@@ -1345,16 +1369,15 @@ impl MaxwellChannelExecutor {
                 index_buffer,
                 state,
             } => {
-                let snap = build_draw_indexed_snapshot(
+                let done = build_draw_indexed_snapshot(
                     first_index,
                     index_count,
                     index_format_bytes,
                     index_buffer,
                     *state,
-                )?;
-                sink.draw(&snap, bus)?;
-                stats.draws_3d = stats.draws_3d.saturating_add(1);
-                Ok(())
+                )
+                .and_then(|snap| sink.draw(&snap, bus));
+                count_or_skip(done, sink, &mut stats.draws_3d)
             }
         }
     }

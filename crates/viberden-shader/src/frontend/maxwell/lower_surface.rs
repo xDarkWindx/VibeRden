@@ -79,6 +79,7 @@ impl LowerCtx<'_> {
         &mut self,
         raw: u64,
         is_bound: bool,
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<StorageImageHandle, ShaderError> {
         if is_bound {
@@ -90,7 +91,7 @@ impl LowerCtx<'_> {
         } else {
             let handle_val = self.read_u32(reg_field(raw, 39));
             let (cbuf_binding, cbuf_byte_offset) =
-                self.resolve_handle_cbuf(handle_val, offset)?;
+                self.resolve_handle_cbuf(handle_val, guard, offset)?;
             Ok(StorageImageHandle {
                 cbuf_binding: Some(cbuf_binding),
                 cbuf_byte_offset,
@@ -200,7 +201,7 @@ impl LowerCtx<'_> {
                 });
             }
         }
-        let handle = self.resolve_surface_handle(raw, is_bound, offset)?;
+        let handle = self.resolve_surface_handle(raw, is_bound, guard, offset)?;
         let coords = self.read_surface_coords(reg_field(raw, 8), dim);
         let vec4 = self.emit(
             Some(IrType::Vec4F32),
@@ -306,7 +307,7 @@ impl LowerCtx<'_> {
             }
             (StorageImageFormat::Unknown, lanes)
         };
-        let handle = self.resolve_surface_handle(raw, is_bound, offset)?;
+        let handle = self.resolve_surface_handle(raw, is_bound, guard, offset)?;
         let coords = self.read_surface_coords(reg_field(raw, 8), dim);
         let write_inst = Inst::ImageWrite {
             handle,
@@ -364,7 +365,7 @@ impl LowerCtx<'_> {
         let op = decode_suatom_op(raw >> 29, is_signed, offset)?;
         let dim = decode_surface_dim(raw >> 33, offset)?;
         let is_bindless = ((raw >> 54) & 1) != 0;
-        let handle = self.resolve_surface_handle(raw, !is_bindless, offset)?;
+        let handle = self.resolve_surface_handle(raw, !is_bindless, guard, offset)?;
         let coords = self.read_surface_coords(reg_field(raw, 8), dim);
         let value = self.read_u32(reg_field(raw, 20));
         let format = if is_signed {
@@ -441,7 +442,7 @@ impl LowerCtx<'_> {
         let op = decode_suatom_op((raw >> 24) & 7, is_signed, offset)?;
         let dim = decode_surface_dim(raw >> 33, offset)?;
         let is_bound = ((raw >> 51) & 1) != 0;
-        let handle = self.resolve_surface_handle(raw, is_bound, offset)?;
+        let handle = self.resolve_surface_handle(raw, is_bound, guard, offset)?;
         let coords = self.read_surface_coords(reg_field(raw, 8), dim);
         let value = self.read_u32(reg_field(raw, 0));
         let format = if is_signed {

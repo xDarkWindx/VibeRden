@@ -72,12 +72,6 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FSET CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let mut op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 54, 43));
@@ -107,6 +101,9 @@ impl LowerCtx<'_> {
             },
         );
         self.write_u32(dest, res, guard);
+        if ((raw >> 47) & 1) != 0 {
+            self.write_logic_flags(res, guard);
+        }
         Ok(())
     }
 

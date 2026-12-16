@@ -42,6 +42,12 @@ pub trait Maxwell3dDrawSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
+
+    /// Called when this operation failed. Returning `true` means the failure was recorded and only
+    /// this operation is lost; the default `false` rejects the rest of the submission.
+    fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+        false
+    }
 }
 
 /// Default fail-closed [`Maxwell3dDrawSink`] rejecting all Maxwell 3D clears and draws with

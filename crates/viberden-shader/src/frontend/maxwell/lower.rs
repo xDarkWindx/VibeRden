@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use crate::contract::{
     DeviceCaps, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
 };
+use crate::ir::pack_handle_pair;
 use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
@@ -294,41 +295,70 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
-    /// Like [`Self::resolve_bindless_cbuf`] for a handle that has no other way to be resolved.
+    /// Constant buffer and handle location of the texture or image handle an instruction running under
+    /// `guard` uses.
+    ///
+    /// The second value is a byte offset or, when the guest keeps texture and sampler in separate
+    /// words and ORs them, a pair packed by [`pack_handle_pair`].
     pub(super) fn resolve_handle_cbuf(
         &mut self,
         handle: ValueId,
+        guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(u32, u32), ShaderError> {
+        let handle = self.resolve_u32_under_guard(handle, guard);
         let res = self.resolve_bindless_cbuf(handle, offset);
-        if matches!(res, Err(ShaderError::UnsupportedFeature { .. })) {
-            self.origin_missing = true;
-            if self.probing_origins {
-                return Ok((0, 0));
+        if !matches!(res, Err(ShaderError::UnsupportedFeature { .. })) {
+            return res;
+        }
+        let located = match self
+            .describe_origin(handle, guard)
+            .resolve(&self.entry_origins)
+        {
+            Some(RegOrigin::Exact(word)) => Some((word.binding, word.byte_offset)),
+            Some(RegOrigin::Pair(a, b)) => {
+                pack_handle_pair(a.byte_offset, b.byte_offset).map(|packed| (a.binding, packed))
             }
+            Some(RegOrigin::Based(_)) | None => None,
+        };
+        if let Some(located) = located {
+            return Ok(located);
+        }
+        self.origin_missing = true;
+        if self.probing_origins {
+            return Ok((0, 0));
         }
         res
     }
 
-    fn describe_origin(&self, value: ValueId) -> OriginExpr {
-        OriginExpr::of(&self.program, value, &|local| {
-            let idx = self.reg_locals.iter().position(|&l| l == Some(local))?;
-            u8::try_from(idx).ok()
-        })
+    fn describe_origin(&self, value: ValueId, guard: Option<ValueId>) -> OriginExpr {
+        OriginExpr::of(
+            &self.program,
+            value,
+            &|local| {
+                let idx = self.reg_locals.iter().position(|&l| l == Some(local))?;
+                u8::try_from(idx).ok()
+            },
+            &|id| self.resolve_u32_under_guard(id, guard),
+        )
     }
 
     /// Constant-buffer word `value` is, or is an offset from.
     pub(super) fn base_word_of(&self, value: ValueId) -> Option<CbufWord> {
-        self.describe_origin(value)
-            .resolve(&self.entry_origins)
-            .map(RegOrigin::word)
+        match self
+            .describe_origin(value, None)
+            .resolve(&self.entry_origins)?
+        {
+            RegOrigin::Pair(..) => None,
+            origin => Some(origin.word()),
+        }
     }
 
     /// What the block just lowered leaves in the registers it touched.
     pub(super) fn exit_origins(&self) -> BTreeMap<u8, OriginExpr> {
         (0..=u8::MAX)
             .zip(&self.regs)
-            .filter_map(|(reg, value)| Some((reg, self.describe_origin((*value)?))))
+            .filter_map(|(reg, value)| Some((reg, self.describe_origin((*value)?, None))))
             .collect()
     }
 

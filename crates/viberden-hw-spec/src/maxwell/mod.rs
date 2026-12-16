@@ -22,7 +22,7 @@ pub use engines::{
 };
 pub use fifo::{
     FenceAction, FenceOp, GpfifoEntry, MethodHeader, SemaphoreReleaseSize, SemaphoreTriggerOp,
-    SubmissionMode, puller_method,
+    SubDeviceMaskOp, SubmissionMode, puller_method,
 };
 pub use formats::{
     ALL_MAXWELL_RT_FORMATS, ALL_MAXWELL_ZETA_FORMATS, MaxwellFormatAspect, MaxwellFormatInfo,

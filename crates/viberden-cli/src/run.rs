@@ -4003,6 +4003,10 @@ impl LiveInputHub {
             self.active_control_hold = None;
             self.control_hold_needs_release = true;
         }
+        if self.control_hold_needs_release {
+            self.control_hold_needs_release = false;
+            return Some(viberden_hos::HidInputSample::default());
+        }
         if let Some(ctrl_arc) = self.control_state.as_ref()
             && let Ok(mut guard) = ctrl_arc.try_lock()
             && let Some(cmd) = guard.pending_inputs.pop_front()
@@ -4017,12 +4021,7 @@ impl LiveInputHub {
                 }
             };
             self.active_control_hold = Some((sample, now.checked_add(dur).unwrap_or(now)));
-            self.control_hold_needs_release = false;
             return Some(sample);
-        }
-        if self.control_hold_needs_release {
-            self.control_hold_needs_release = false;
-            return Some(viberden_hos::HidInputSample::default());
         }
         None
     }

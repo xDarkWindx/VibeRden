@@ -215,6 +215,12 @@ pub trait GpuMemoryBus {
         None
     }
 
+    /// Returns the monotonic host virtual-to-physical mapping epoch for the active session,
+    /// or `None` when not backed by a coherent host-memory translator (`Lote 3C-2`).
+    fn host_mapping_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns a 64-bit digest mixing the touched 2 MiB physical region indices and their
     /// per-region write-epochs for `[gpu_va, gpu_va + len)`, or `None` when not backed by a
     /// coherent host-memory session (`#378 [D3]`).

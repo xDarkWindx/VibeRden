@@ -267,7 +267,7 @@ pub(crate) fn compute_fermi2d_blit_regions(
     )))
 }
 
-fn read_fermi2d_surface_layer(
+pub(crate) fn read_fermi2d_surface_layer(
     surf: &Fermi2dSurface,
     bpp: u32,
     bus: &mut dyn GpuMemoryBus,
@@ -353,7 +353,7 @@ fn read_fermi2d_surface_layer(
     }
 }
 
-fn write_fermi2d_surface_layer(
+pub(crate) fn write_fermi2d_surface_layer(
     surf: &Fermi2dSurface,
     bpp: u32,
     linear_pixels: &[u8],

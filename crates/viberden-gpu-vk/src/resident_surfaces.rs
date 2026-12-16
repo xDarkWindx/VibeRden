@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{
-    Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dZetaTarget,
+    Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
+    Maxwell3dZetaTarget,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::{ContentEpoch, PageIndex};
@@ -42,6 +43,19 @@ impl ResidentSurfaceLayout {
         match layout {
             Maxwell3dSurfaceLayout::Linear => Self::Linear { pitch_bytes },
             Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            } => Self::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            },
+        }
+    }
+
+    pub(crate) const fn from_fermi2d_layout(layout: Fermi2dSurfaceLayout) -> Self {
+        match layout {
+            Fermi2dSurfaceLayout::Linear { pitch } => Self::Linear { pitch_bytes: pitch },
+            Fermi2dSurfaceLayout::BlockLinear {
                 block_height_log2,
                 block_depth_log2,
             } => Self::BlockLinear {
@@ -91,6 +105,10 @@ pub(crate) enum ResidentSurfacePackingMeta {
     },
     DepthStencil {
         zeta: Maxwell3dZetaTarget,
+    },
+    Fermi2d {
+        surface: Fermi2dSurface,
+        bpp_bytes: u32,
     },
 }
 

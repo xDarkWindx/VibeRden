@@ -4954,8 +4954,7 @@ pub(crate) fn validate_texture_view_geometry(
                 return Err("maxwell3d_tex_2d_invalid_depth");
             }
         }
-        viberden_shader::TexTarget::ColorArray2D
-        | viberden_shader::TexTarget::ColorArray2DMs => {
+        viberden_shader::TexTarget::ColorArray2D | viberden_shader::TexTarget::ColorArray2DMs => {
             if depth != 1 {
                 return Err("maxwell3d_tex_2d_invalid_depth");
             }

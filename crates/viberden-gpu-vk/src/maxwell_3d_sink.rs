@@ -1199,6 +1199,35 @@ pub(crate) struct TicDecodedData {
     pub(crate) pixels: Arc<[u8]>,
 }
 
+fn read_tic_pitch_chain(
+    tic: &TicDescriptor,
+    block_w: u32,
+    block_h: u32,
+    bytes_per_block: u32,
+    view_h: u32,
+    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>, u64), GpuExecError> {
+    let bx = ceil_div_u32(tic.width, block_w);
+    let by = ceil_div_u32(view_h, block_h);
+    let row_bytes = bx
+        .checked_mul(bytes_per_block)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    let data = read_tic_pitch_data(tic, row_bytes, by, read_gpu)?;
+    let pitch_foot = u64::from(tic.pitch_bytes)
+        .checked_mul(u64::from(by))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    let regions = vec![Maxwell3dMipCopyRegion {
+        mip_level: 0,
+        width: tic.width,
+        height: view_h,
+        depth: 1,
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+    }];
+    Ok((data, regions, pitch_foot))
+}
+
 fn read_tic_pitch_data(
     tic: &TicDescriptor,
     row_bytes: u32,
@@ -1535,25 +1564,14 @@ fn read_tic_texture_data_with_reader(
                     op: "maxwell3d_tic_layout",
                 });
             }
-            let bx = ceil_div_u32(tic.width, u32::from(fmt_info.block_w));
-            let by = ceil_div_u32(view_h, u32::from(fmt_info.block_h));
-            let row_bytes = bx
-                .checked_mul(fmt_info.bytes_per_block)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-            let data = read_tic_pitch_data(tic, row_bytes, by, read_gpu)?;
-            let pitch_foot = u64::from(tic.pitch_bytes)
-                .checked_mul(u64::from(by))
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-            let regions = vec![Maxwell3dMipCopyRegion {
-                mip_level: 0,
-                width: tic.width,
-                height: view_h,
-                depth: 1,
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-            }];
-            (data, regions, pitch_foot)
+            read_tic_pitch_chain(
+                tic,
+                u32::from(fmt_info.block_w),
+                u32::from(fmt_info.block_h),
+                fmt_info.bytes_per_block,
+                view_h,
+                read_gpu,
+            )?
         }
         TicHeaderVersion::BlockLinear => read_tic_block_linear_chain(
             tic,

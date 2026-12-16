@@ -1971,10 +1971,10 @@ impl ServiceHandler for AudioDevice {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         let _ = self.revision;
         match req.cmd_id {
-            0 => Self::handle_list_devices(req, false),
+            0 | 14 => Self::handle_list_devices(req, false),
             1 => self.handle_set_volume(req, false),
             2 => self.handle_get_volume(req, false),
-            3 => Self::handle_get_active_name(req, false),
+            3 | 13 => Self::handle_get_active_name(req, false),
             4 => Self::ensure_event(&mut self.system_event, ctx, true),
             5 => {
                 let channels = self
@@ -1989,8 +1989,6 @@ impl ServiceHandler for AudioDevice {
             10 => Self::handle_get_active_name(req, true),
             11 => Self::ensure_event(&mut self.input_event, ctx, false),
             12 => Self::ensure_event(&mut self.output_event, ctx, true),
-            13 => Self::handle_get_active_name(req, false),
-            14 => Self::handle_list_devices(req, false),
             17 => {
                 let Ok(notification_id) = read_u64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2139,7 +2137,11 @@ impl AudioControllerService {
                 let mode = if req.cmd_id == 9 {
                     guard.ctl_output_modes.get(idx).copied().unwrap_or(1)
                 } else {
-                    guard.ctl_output_mode_settings.get(idx).copied().unwrap_or(3)
+                    guard
+                        .ctl_output_mode_settings
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(3)
                 };
                 IpcResponse::ok_raw(mode.to_le_bytes().to_vec())
             }
@@ -2331,7 +2333,12 @@ impl AudioInManager {
         resp
     }
 
-    fn handle_open_audio_in(&self, req: &IpcRequest<'_>, auto: bool, protocol_specified: bool) -> IpcResponse {
+    fn handle_open_audio_in(
+        &self,
+        req: &IpcRequest<'_>,
+        auto: bool,
+        protocol_specified: bool,
+    ) -> IpcResponse {
         let param_offset: usize = if protocol_specified { 8 } else { 0 };
         let Ok(raw_rate) = read_u32_le(req.raw_in, param_offset) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -3412,11 +3419,7 @@ mod tests {
                 .iter()
                 .any(|c| c.cmd_id == 32 && c.name == "GetActiveOutputTarget")
         );
-        assert!(
-            AUDCTL_COMMANDS
-                .iter()
-                .all(|c| !matches!(c.cmd_id, 41 | 99))
-        );
+        assert!(AUDCTL_COMMANDS.iter().all(|c| !matches!(c.cmd_id, 41 | 99)));
 
         // Verify exact error module + description packing.
         assert_eq!(AUDIO_RESULT_NOT_FOUND.raw(), 153 + (1 << 9));
@@ -4482,9 +4485,15 @@ mod tests {
             env.call(dev_sess, 18, &0x42_u64.to_le_bytes()).result,
             AUDIO_RESULT_NOT_FOUND
         );
-        assert_eq!(env.call(dev_sess, 20, &[]).raw_out.first().copied(), Some(0));
+        assert_eq!(
+            env.call(dev_sess, 20, &[]).raw_out.first().copied(),
+            Some(0)
+        );
         assert_eq!(env.call(dev_sess, 19, &[1]).result, ResultCode::SUCCESS);
-        assert_eq!(env.call(dev_sess, 20, &[]).raw_out.first().copied(), Some(1));
+        assert_eq!(
+            env.call(dev_sess, 20, &[]).raw_out.first().copied(),
+            Some(1)
+        );
 
         // 2. audctl::{5, 12..14, 17, 18, 22, 30, 31, 34}
         let ctl_sess = env.open("audctl");
@@ -4493,7 +4502,10 @@ mod tests {
         raw_mute.extend_from_slice(&2_u32.to_le_bytes());
         assert_eq!(env.call(ctl_sess, 5, &raw_mute).result, ResultCode::SUCCESS);
         assert_eq!(
-            env.call(ctl_sess, 4, &2_u32.to_le_bytes()).raw_out.first().copied(),
+            env.call(ctl_sess, 4, &2_u32.to_le_bytes())
+                .raw_out
+                .first()
+                .copied(),
             Some(1)
         );
         assert_eq!(
@@ -4503,9 +4515,14 @@ mod tests {
         let mut raw_mode = Vec::new();
         raw_mode.extend_from_slice(&1_u32.to_le_bytes());
         raw_mode.extend_from_slice(&2_u32.to_le_bytes());
-        assert_eq!(env.call(ctl_sess, 14, &raw_mode).result, ResultCode::SUCCESS);
         assert_eq!(
-            env.call(ctl_sess, 13, &1_u32.to_le_bytes()).raw_out.get(0..4),
+            env.call(ctl_sess, 14, &raw_mode).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.call(ctl_sess, 13, &1_u32.to_le_bytes())
+                .raw_out
+                .get(0..4),
             Some(2_u32.to_le_bytes().as_slice())
         );
         assert_eq!(
@@ -4518,7 +4535,10 @@ mod tests {
         );
         assert_eq!(env.call(ctl_sess, 22, &[]).result, ResultCode::SUCCESS);
         assert_eq!(env.call(ctl_sess, 30, &[1]).result, ResultCode::SUCCESS);
-        assert_eq!(env.call(ctl_sess, 31, &[]).raw_out.first().copied(), Some(1));
+        assert_eq!(
+            env.call(ctl_sess, 31, &[]).raw_out.first().copied(),
+            Some(1)
+        );
         let ctl_ev = env.call(ctl_sess, 34, &[]);
         assert_eq!(ctl_ev.result, ResultCode::SUCCESS);
         assert_eq!(ctl_ev.copy_handles.len(), 1);
@@ -4561,7 +4581,8 @@ mod tests {
         open_in_raw.extend_from_slice(&0_u16.to_le_bytes());
         open_in_raw.extend_from_slice(&1_u64.to_le_bytes());
 
-        env.mem.write_raw(BUF_A0_VA, &encode_device_name("DeviceIn"));
+        env.mem
+            .write_raw(BUF_A0_VA, &encode_device_name("DeviceIn"));
         let a_in_name = [BufferDescriptorABW {
             size: 0x100,
             address: BUF_A0_VA,
@@ -4572,7 +4593,8 @@ mod tests {
             size: 0x100,
             address: BUF_X0_VA,
         }];
-        env.mem.write_raw(BUF_X0_VA, &encode_device_name("DeviceIn"));
+        env.mem
+            .write_raw(BUF_X0_VA, &encode_device_name("DeviceIn"));
 
         let open_in_1 = env.call_bufs(audin_mgr, 1, &open_in_raw, &[], &a_in_name, &b_list, &[]);
         assert_eq!(open_in_1.result, ResultCode::SUCCESS);
@@ -4623,7 +4645,10 @@ mod tests {
             Some(2_u32.to_le_bytes().as_slice())
         );
         assert_eq!(
-            env.call(in_sess, 6, &0x9000_u64.to_le_bytes()).raw_out.first().copied(),
+            env.call(in_sess, 6, &0x9000_u64.to_le_bytes())
+                .raw_out
+                .first()
+                .copied(),
             Some(1)
         );
         assert_eq!(env.call(in_sess, 1, &[]).result, ResultCode::SUCCESS);

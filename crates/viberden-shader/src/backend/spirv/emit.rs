@@ -528,12 +528,12 @@ impl<'a> SpirvBuilder<'a> {
 
     pub(super) fn tex_sampled_type_for_rank(&mut self, rank: u32) -> (u32, bool, bool) {
         if rank < 128 {
-            let is_uint = ((self.config.uint_tex_mask >> rank) & 1) != 0;
-            let is_sint = ((self.config.sint_tex_mask >> rank) & 1) != 0;
-            if is_uint {
+            let is_unsigned = ((self.config.uint_tex_mask >> rank) & 1) != 0;
+            let is_signed = ((self.config.sint_tex_mask >> rank) & 1) != 0;
+            if is_unsigned {
                 return (self.ty_u32, true, false);
             }
-            if is_sint {
+            if is_signed {
                 return (self.ty_i32(), false, true);
             }
         }
@@ -541,8 +541,9 @@ impl<'a> SpirvBuilder<'a> {
     }
 
     pub(super) fn ty_image_for_rank(&mut self, target: TexTarget, rank: u32) -> u32 {
-        let is_buf =
-            target == TexTarget::Color1D && rank < 128 && ((self.config.sampled_buffer_tex_mask >> rank) & 1) != 0;
+        let is_buf = target == TexTarget::Color1D
+            && rank < 128
+            && ((self.config.sampled_buffer_tex_mask >> rank) & 1) != 0;
         let dim = if is_buf {
             self.capabilities.enable(SpvCapabilities::SAMPLED_BUFFER);
             5
@@ -1591,7 +1592,14 @@ fn emit_load_attr_indexed_inst(
             push_op(
                 &mut b.body,
                 OP_EXT_INST,
-                &[b.ty_u32, clamped_v, b.glsl_ext_id, GLSL_UMIN, raw_v, max_v_id],
+                &[
+                    b.ty_u32,
+                    clamped_v,
+                    b.glsl_ext_id,
+                    GLSL_UMIN,
+                    raw_v,
+                    max_v_id,
+                ],
             );
             let ptr_id = b.alloc_id();
             push_op(
@@ -1944,10 +1952,10 @@ fn emit_stage_execution_modes(
             }
         }
         ShaderStage::Compute => {
-            let local_size = if b.config.compute_local_size != [1, 1, 1] {
-                b.config.compute_local_size
-            } else {
+            let local_size = if b.config.compute_local_size == [1, 1, 1] {
                 b.ir_program.compute_local_size
+            } else {
+                b.config.compute_local_size
             };
             push_op(
                 words,
@@ -2175,10 +2183,10 @@ fn validate_stage_metadata(
         _ => {}
     }
     if program.stage == ShaderStage::Compute {
-        let local_size = if b.config.compute_local_size != [1, 1, 1] {
-            b.config.compute_local_size
-        } else {
+        let local_size = if b.config.compute_local_size == [1, 1, 1] {
             program.compute_local_size
+        } else {
+            b.config.compute_local_size
         };
         if local_size[0] == 0 || local_size[1] == 0 || local_size[2] == 0 {
             return Err(ShaderError::UnsupportedFeature {
@@ -2344,11 +2352,11 @@ mod tests {
         OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND,
         OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S,
         OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DEMOTE_TO_HELPER_INVOCATION,
-        OP_EXT_INST, OP_FADD, OP_FDIV,
-        OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL, OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL,
-        OP_FUNORD_LESS_THAN, OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE,
-        OP_IMAGE_FETCH, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB,
-        OP_KILL, OP_LOGICAL_NOT_EQUAL, OP_LOOP_MERGE, OP_SELECT, OP_SHIFT_LEFT_LOGICAL,
+        OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL,
+        OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL, OP_FUNORD_LESS_THAN,
+        OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE, OP_IMAGE_FETCH,
+        OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB, OP_KILL,
+        OP_LOGICAL_NOT_EQUAL, OP_LOOP_MERGE, OP_SELECT, OP_SHIFT_LEFT_LOGICAL,
         OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SWITCH, OP_TYPE_IMAGE,
         OP_TYPE_SAMPLED_IMAGE, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_UMUL_EXTENDED,
     };

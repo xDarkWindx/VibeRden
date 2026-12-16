@@ -314,7 +314,9 @@ impl ServiceHandler for PsmServer {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                let pct = f32::from(u16::try_from(guard.battery_charge_percentage.min(100)).unwrap_or(100));
+                let pct = f32::from(
+                    u16::try_from(guard.battery_charge_percentage.min(100)).unwrap_or(100),
+                );
                 let charger = guard.charger_type as u32;
                 let charging = u8::from(guard.charger_type != ChargerType::Unplugged);
                 drop(guard);
@@ -374,20 +376,18 @@ impl ServiceHandler for PsmManuService {
     }
 }
 
+const PSM_SIGNAL_STATE_CHANGE: u8 = 1 << 0;
+const PSM_SIGNAL_CHARGER_TYPE: u8 = 1 << 1;
+const PSM_SIGNAL_POWER_SUPPLY: u8 = 1 << 2;
+const PSM_SIGNAL_BATTERY_VOLTAGE: u8 = 1 << 3;
+
 /// Horizon OS `psm::IPsmSession` sub-interface returned by `IPsmServer::OpenSession`.
 #[derive(Debug)]
 pub struct PsmSession {
     service_name: &'static str,
     _state: Arc<Mutex<PsmState>>,
     state_change_event: Option<KernelObjectHandle>,
-    /// Whether `BindStateChangeEvent` has armed signaling.
-    pub should_signal: bool,
-    /// Whether charger-type change notifications are enabled.
-    pub should_signal_charger_type: bool,
-    /// Whether power-supply change notifications are enabled.
-    pub should_signal_power_supply: bool,
-    /// Whether battery-voltage-state change notifications are enabled.
-    pub should_signal_battery_voltage: bool,
+    signal_mask: u8,
 }
 
 impl PsmSession {
@@ -398,10 +398,15 @@ impl PsmSession {
             service_name,
             _state: state,
             state_change_event: None,
-            should_signal: false,
-            should_signal_charger_type: false,
-            should_signal_power_supply: false,
-            should_signal_battery_voltage: false,
+            signal_mask: 0,
+        }
+    }
+
+    fn set_signal_flag(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.signal_mask |= bit;
+        } else {
+            self.signal_mask &= !bit;
         }
     }
 
@@ -439,7 +444,7 @@ impl ServiceHandler for PsmSession {
                     Ok(h) => h,
                     Err(rc) => return IpcResponse::err(rc),
                 };
-                self.should_signal = true;
+                self.set_signal_flag(PSM_SIGNAL_STATE_CHANGE, true);
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
@@ -451,7 +456,7 @@ impl ServiceHandler for PsmSession {
             }
             // UnbindStateChangeEvent
             1 => {
-                self.should_signal = false;
+                self.set_signal_flag(PSM_SIGNAL_STATE_CHANGE, false);
                 IpcResponse::ok()
             }
             // SetChargerTypeChangeEventEnabled
@@ -459,7 +464,7 @@ impl ServiceHandler for PsmSession {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                self.should_signal_charger_type = flag != 0;
+                self.set_signal_flag(PSM_SIGNAL_CHARGER_TYPE, flag != 0);
                 IpcResponse::ok()
             }
             // SetPowerSupplyChangeEventEnabled
@@ -467,7 +472,7 @@ impl ServiceHandler for PsmSession {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                self.should_signal_power_supply = flag != 0;
+                self.set_signal_flag(PSM_SIGNAL_POWER_SUPPLY, flag != 0);
                 IpcResponse::ok()
             }
             // SetBatteryVoltageStateChangeEventEnabled
@@ -475,7 +480,7 @@ impl ServiceHandler for PsmSession {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                self.should_signal_battery_voltage = flag != 0;
+                self.set_signal_flag(PSM_SIGNAL_BATTERY_VOLTAGE, flag != 0);
                 IpcResponse::ok()
             }
             _ => {
@@ -572,10 +577,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 15, &[]),
         );
         assert_eq!(r15.result, ResultCode::SUCCESS);
-        assert_eq!(
-            r15.raw_out.get(..8),
-            Some(1.0_f64.to_le_bytes().as_slice())
-        );
+        assert_eq!(r15.raw_out.get(..8), Some(1.0_f64.to_le_bytes().as_slice()));
 
         // GetBatteryChargeInfoFields (17) -> >= 0x54 bytes.
         let r17 = send_cmif(
@@ -600,7 +602,7 @@ mod tests {
         );
         assert_eq!(r7.result, ResultCode::SUCCESS);
         assert_eq!(state.lock().expect("lock").sessions_opened, 1);
-        assert!(!r7.move_handles.is_empty());
+        assert_ne!(r7.move_handles.len(), 0);
         let psm_sess = resolve_move_session(&kernel, r7.move_handles[0]);
 
         // BindStateChangeEvent (0) -> 1 copy handle.

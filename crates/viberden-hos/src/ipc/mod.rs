@@ -500,12 +500,7 @@ impl IpcContext<'_> {
     }
 
     /// Defers a guest transfer-memory read to IPC Step 3 (outside `KernelLock`).
-    pub fn defer_tmem_read(
-        &mut self,
-        address: GuestVAddr,
-        dst: Arc<Mutex<Vec<u8>>>,
-        len: usize,
-    ) {
+    pub fn defer_tmem_read(&mut self, address: GuestVAddr, dst: Arc<Mutex<Vec<u8>>>, len: usize) {
         self.pending_tmem_reads
             .push(PendingTmemRead { address, dst, len });
     }

@@ -64,17 +64,17 @@ pub use applet::{
     STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController, StorageAccessor, WindowController,
 };
 pub use audio::{
-    AUDCTL_COMMANDS, AUDIO_CTL_TARGET_COUNT, AUDIO_CTL_VOLUME_MAX, AUDIO_CTL_VOLUME_MIN,
-    AUDIO_DEVICE_COMMANDS, AUDIO_DEVICE_NAME_SIZE, AUDIO_OUT_BUFFER_STRUCT_SIZE,
-    AUDIO_OUT_DEFAULT_CHANNELS, AUDIO_OUT_DEFAULT_SAMPLE_RATE, AUDIO_OUT_MAX_BUFFERS,
-    AUDIO_OUT_MAX_SESSIONS, AUDIO_OUT_STATE_STARTED, AUDIO_OUT_STATE_STOPPED,
-    AUDIO_RENDERER_MAX_SESSIONS, AUDIO_RENDERER_PARAM_SIZE, AUDIO_RESULT_BUFFER_COUNT_REACHED,
-    AUDIO_RESULT_INSUFFICIENT_BUFFER, AUDIO_RESULT_INVALID_ARGUMENT,
-    AUDIO_RESULT_INVALID_CHANNEL_COUNT, AUDIO_RESULT_INVALID_HANDLE, AUDIO_RESULT_INVALID_REVISION,
-    AUDIO_RESULT_INVALID_SAMPLE_RATE, AUDIO_RESULT_INVALID_UPDATE_INFO, AUDIO_RESULT_NOT_FOUND,
-    AUDIO_RESULT_NOT_SUPPORTED, AUDIO_RESULT_OPERATION_FAILED, AUDIO_RESULT_OUT_OF_SESSIONS,
-    AUDIO_SAMPLE_FORMAT_PCM_INT16, AUDIO_UPDATE_DATA_HEADER_SIZE, AUDIN_COMMANDS,
-    AUDIN_MANAGER_COMMANDS, AUDOUT_COMMANDS, AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS,
+    AUDCTL_COMMANDS, AUDIN_COMMANDS, AUDIN_MANAGER_COMMANDS, AUDIO_CTL_TARGET_COUNT,
+    AUDIO_CTL_VOLUME_MAX, AUDIO_CTL_VOLUME_MIN, AUDIO_DEVICE_COMMANDS, AUDIO_DEVICE_NAME_SIZE,
+    AUDIO_OUT_BUFFER_STRUCT_SIZE, AUDIO_OUT_DEFAULT_CHANNELS, AUDIO_OUT_DEFAULT_SAMPLE_RATE,
+    AUDIO_OUT_MAX_BUFFERS, AUDIO_OUT_MAX_SESSIONS, AUDIO_OUT_STATE_STARTED,
+    AUDIO_OUT_STATE_STOPPED, AUDIO_RENDERER_MAX_SESSIONS, AUDIO_RENDERER_PARAM_SIZE,
+    AUDIO_RESULT_BUFFER_COUNT_REACHED, AUDIO_RESULT_INSUFFICIENT_BUFFER,
+    AUDIO_RESULT_INVALID_ARGUMENT, AUDIO_RESULT_INVALID_CHANNEL_COUNT, AUDIO_RESULT_INVALID_HANDLE,
+    AUDIO_RESULT_INVALID_REVISION, AUDIO_RESULT_INVALID_SAMPLE_RATE,
+    AUDIO_RESULT_INVALID_UPDATE_INFO, AUDIO_RESULT_NOT_FOUND, AUDIO_RESULT_NOT_SUPPORTED,
+    AUDIO_RESULT_OPERATION_FAILED, AUDIO_RESULT_OUT_OF_SESSIONS, AUDIO_SAMPLE_FORMAT_PCM_INT16,
+    AUDIO_UPDATE_DATA_HEADER_SIZE, AUDOUT_COMMANDS, AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS,
     AUDREN_MANAGER_COMMANDS, AudioControllerService, AudioDevice, AudioIn, AudioInManager,
     AudioOut, AudioOutManager, AudioPcmSink, AudioRenderer, AudioRendererManager,
     AudioRendererParams, AudioState, calc_work_buffer_size, decode_audio_revision,
@@ -239,11 +239,10 @@ pub use sfdnsres::{
     SfdnsresState, gai_error_message,
 };
 pub use spl::{
-    DEFAULT_DEVICE_ID, DEFAULT_FUSE_VERSION, SPL_CRYPTO_COMMANDS, SPL_ES_COMMANDS,
-    SPL_FS_COMMANDS, SPL_GENERAL_COMMANDS, SPL_RESULT_BOOT_REASON_ALREADY_SET,
-    SPL_RESULT_BOOT_REASON_NOT_SET, SPL_RESULT_SECURE_MONITOR_INVALID_ARGUMENT,
-    SPL_RESULT_SECURE_MONITOR_NOT_IMPLEMENTED, SPL_RESULT_SECURE_MONITOR_NOT_INITIALIZED,
-    SplService, SplState,
+    DEFAULT_DEVICE_ID, DEFAULT_FUSE_VERSION, SPL_CRYPTO_COMMANDS, SPL_ES_COMMANDS, SPL_FS_COMMANDS,
+    SPL_GENERAL_COMMANDS, SPL_RESULT_BOOT_REASON_ALREADY_SET, SPL_RESULT_BOOT_REASON_NOT_SET,
+    SPL_RESULT_SECURE_MONITOR_INVALID_ARGUMENT, SPL_RESULT_SECURE_MONITOR_NOT_IMPLEMENTED,
+    SPL_RESULT_SECURE_MONITOR_NOT_INITIALIZED, SplService, SplState,
 };
 pub use ssl::{
     SSL_CONNECTION_COMMANDS, SSL_CONTEXT_COMMANDS, SSL_RESULT_INVALID_SOCKET, SSL_RESULT_NO_SOCKET,
@@ -849,37 +848,45 @@ impl ServiceSet {
             })?;
         }
 
-        let ngc_state = Arc::clone(&self.ngc_state);
-        registry.register("ngc:u", move || {
-            Box::new(NgcService::with_state(Arc::clone(&ngc_state)))
-        })?;
-        let ngct_state = Arc::clone(&self.ngc_state);
-        registry.register("ngct:u", move || {
-            Box::new(NgctService::with_state(Arc::clone(&ngct_state)))
-        })?;
+        {
+            let state = Arc::clone(&self.ngc_state);
+            registry.register("ngc:u", move || {
+                Box::new(NgcService::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.ngc_state);
+            registry.register("ngct:u", move || {
+                Box::new(NgctService::with_state(Arc::clone(&state)))
+            })?;
+        }
 
-        let mii_u_state = Arc::clone(&self.mii_state);
-        registry.register("mii:u", move || {
-            Box::new(MiiStaticService::with_state(
-                "mii:u",
-                false,
-                Arc::clone(&mii_u_state),
-            ))
-        })?;
-        let mii_e_state = Arc::clone(&self.mii_state);
-        registry.register("mii:e", move || {
-            Box::new(MiiStaticService::with_state(
-                "mii:e",
-                true,
-                Arc::clone(&mii_e_state),
-            ))
-        })?;
-        let miiimg_state = Arc::clone(&self.mii_state);
-        registry.register("miiimg", move || {
-            Box::new(MiiImageDatabaseService::with_state(Arc::clone(
-                &miiimg_state,
-            )))
-        })?;
+        {
+            let state = Arc::clone(&self.mii_state);
+            registry.register("mii:u", move || {
+                Box::new(MiiStaticService::with_state(
+                    "mii:u",
+                    false,
+                    Arc::clone(&state),
+                ))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.mii_state);
+            registry.register("mii:e", move || {
+                Box::new(MiiStaticService::with_state(
+                    "mii:e",
+                    true,
+                    Arc::clone(&state),
+                ))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.mii_state);
+            registry.register("miiimg", move || {
+                Box::new(MiiImageDatabaseService::with_state(Arc::clone(&state)))
+            })?;
+        }
         Ok(())
     }
 
@@ -887,86 +894,107 @@ impl ServiceSet {
         &self,
         registry: &mut ServiceRegistry,
     ) -> Result<(), ResultCode> {
-        let nfp_u_state = Arc::clone(&self.nfp_state);
-        registry.register("nfp:user", move || {
-            Box::new(NfpUserManager::with_state(Arc::clone(&nfp_u_state)))
-        })?;
-        let nfp_s_state = Arc::clone(&self.nfp_state);
-        registry.register("nfp:sys", move || {
-            Box::new(NfpSystemManager::with_state(Arc::clone(&nfp_s_state)))
-        })?;
-        let nfp_d_state = Arc::clone(&self.nfp_state);
-        registry.register("nfp:dbg", move || {
-            Box::new(NfpDebugManager::with_state(Arc::clone(&nfp_d_state)))
-        })?;
-        let nfc_u_state = Arc::clone(&self.nfp_state);
-        registry.register("nfc:user", move || {
-            Box::new(NfcUserManager::with_state(Arc::clone(&nfc_u_state)))
-        })?;
-        let nfc_s_state = Arc::clone(&self.nfp_state);
-        registry.register("nfc:sys", move || {
-            Box::new(NfcSystemManager::with_state(Arc::clone(&nfc_s_state)))
-        })?;
-        let nfc_a_state = Arc::clone(&self.nfp_state);
-        registry.register("nfc:am", move || {
-            Box::new(NfcAmManager::with_state(Arc::clone(&nfc_a_state)))
-        })?;
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfp:user", move || {
+                Box::new(NfpUserManager::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfp:sys", move || {
+                Box::new(NfpSystemManager::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfp:dbg", move || {
+                Box::new(NfpDebugManager::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfc:user", move || {
+                Box::new(NfcUserManager::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfc:sys", move || {
+                Box::new(NfcSystemManager::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.nfp_state);
+            registry.register("nfc:am", move || {
+                Box::new(NfcAmManager::with_state(Arc::clone(&state)))
+            })?;
+        }
 
         for name in ["bcat:u", "bcat:a", "bcat:m", "bcat:s"] {
             let bcat_state = Arc::clone(&self.bcat_state);
             registry.register(name, move || {
-                Box::new(BcatServiceCreator::with_state(name, Arc::clone(&bcat_state)))
+                Box::new(BcatServiceCreator::with_state(
+                    name,
+                    Arc::clone(&bcat_state),
+                ))
             })?;
         }
 
-        let caps_u_state = Arc::clone(&self.caps_state);
-        registry.register("caps:u", move || {
-            Box::new(AlbumApplicationService::with_state(Arc::clone(
-                &caps_u_state,
-            )))
-        })?;
-        let caps_su_state = Arc::clone(&self.caps_state);
-        registry.register("caps:su", move || {
-            Box::new(ScreenShotApplicationService::with_state(Arc::clone(
-                &caps_su_state,
-            )))
-        })?;
+        {
+            let state = Arc::clone(&self.caps_state);
+            registry.register("caps:u", move || {
+                Box::new(AlbumApplicationService::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.caps_state);
+            registry.register("caps:su", move || {
+                Box::new(ScreenShotApplicationService::with_state(Arc::clone(&state)))
+            })?;
+        }
         registry.register("caps:sc", || Box::new(ScreenShotControlService::new()))?;
         registry.register("caps:a", || Box::new(AlbumAccessorService::new()))?;
-        let caps_c_state = Arc::clone(&self.caps_state);
-        registry.register("caps:c", move || {
-            Box::new(AlbumControlService::with_state(Arc::clone(&caps_c_state)))
-        })?;
+        {
+            let state = Arc::clone(&self.caps_state);
+            registry.register("caps:c", move || {
+                Box::new(AlbumControlService::with_state(Arc::clone(&state)))
+            })?;
+        }
         registry.register("caps:dc", || Box::new(DecoderControlService::new()))?;
-        let caps_ss_state = Arc::clone(&self.caps_state);
-        registry.register("caps:ss", move || {
-            Box::new(ScreenShotService::with_state(Arc::clone(&caps_ss_state)))
-        })?;
+        {
+            let state = Arc::clone(&self.caps_state);
+            registry.register("caps:ss", move || {
+                Box::new(ScreenShotService::with_state(Arc::clone(&state)))
+            })?;
+        }
 
-        let ldn_u_state = Arc::clone(&self.ldn_state);
-        registry.register("ldn:u", move || {
-            Box::new(LdnUserServiceCreator::with_state(Arc::clone(&ldn_u_state)))
-        })?;
-        let ldn_s_state = Arc::clone(&self.ldn_state);
-        registry.register("ldn:s", move || {
-            Box::new(LdnSystemServiceCreator::with_state(Arc::clone(
-                &ldn_s_state,
-            )))
-        })?;
+        {
+            let state = Arc::clone(&self.ldn_state);
+            registry.register("ldn:u", move || {
+                Box::new(LdnUserServiceCreator::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.ldn_state);
+            registry.register("ldn:s", move || {
+                Box::new(LdnSystemServiceCreator::with_state(Arc::clone(&state)))
+            })?;
+        }
         registry.register("ldn:m", || Box::new(LdnMonitorServiceCreator::new()))?;
 
-        let olsc_u_state = Arc::clone(&self.olsc_state);
-        registry.register("olsc:u", move || {
-            Box::new(OlscServiceForApplication::with_state(Arc::clone(
-                &olsc_u_state,
-            )))
-        })?;
-        let olsc_s_state = Arc::clone(&self.olsc_state);
-        registry.register("olsc:s", move || {
-            Box::new(OlscServiceForSystemService::with_state(Arc::clone(
-                &olsc_s_state,
-            )))
-        })?;
+        {
+            let state = Arc::clone(&self.olsc_state);
+            registry.register("olsc:u", move || {
+                Box::new(OlscServiceForApplication::with_state(Arc::clone(&state)))
+            })?;
+        }
+        {
+            let state = Arc::clone(&self.olsc_state);
+            registry.register("olsc:s", move || {
+                Box::new(OlscServiceForSystemService::with_state(Arc::clone(&state)))
+            })?;
+        }
 
         let hwopus_state = Arc::clone(&self.hwopus_state);
         registry.register("hwopus", move || {
@@ -1448,278 +1476,284 @@ mod tests {
     }
 
     const CATALOG_COMMAND_TABLES: &[(&str, &[ServiceCmdMeta])] = &[
-            ("sm::IUserInterface", SM_COMMANDS),
-            ("fsp-srv::IFileSystemProxy", fsp_srv::FSP_PROXY_COMMANDS),
-            ("fsp-srv::IFileSystem", fsp_srv::FSP_FILESYSTEM_COMMANDS),
-            (
-                "fsp-srv::ISaveDataInfoReader",
-                fsp_srv::FSP_SAVE_DATA_INFO_READER_COMMANDS,
-            ),
-            (
-                "fsp-srv::IMultiCommitManager",
-                fsp_srv::FSP_MULTI_COMMIT_MANAGER_COMMANDS,
-            ),
-            ("fsp-srv::IFile", fsp_srv::FSP_FILE_COMMANDS),
-            ("fsp-srv::IDirectory", fsp_srv::FSP_DIRECTORY_COMMANDS),
-            ("fsp-srv::IStorage", fsp_srv::FSP_STORAGE_COMMANDS),
-            ("acc::IAccountServiceForApplication", acc::ACC_U0_COMMANDS),
-            ("acc::IAccountServiceForSystemService", acc::ACC_U1_COMMANDS),
-            ("acc::IProfile", acc::PROFILE_COMMANDS),
-            (
-                "acc::IManagerForApplication",
-                acc::MANAGER_FOR_APPLICATION_COMMANDS,
-            ),
-            (
-                "acc::IManagerForSystemService",
-                acc::MANAGER_FOR_SYSTEM_SERVICE_COMMANDS,
-            ),
-            ("set:sys::ISystemSettingsServer", set::SET_SYS_COMMANDS),
-            ("set::ISettingsServer", set::SET_COMMANDS),
-            ("time::IStaticService", time::TIME_STATIC_COMMANDS),
-            ("time::ISystemClock", time::TIME_SYSTEM_CLOCK_COMMANDS),
-            ("time::ISteadyClock", time::TIME_STEADY_CLOCK_COMMANDS),
-            ("time::ITimeZoneService", time::TIME_ZONE_COMMANDS),
-            (
-                "appletOE::IApplicationProxyService",
-                applet::APPLET_OE_COMMANDS,
-            ),
-            (
-                "appletAE::IAllSystemAppletProxiesService",
-                applet::APPLET_AE_COMMANDS,
-            ),
-            ("am::IApplicationProxy", applet::APPLICATION_PROXY_COMMANDS),
-            (
-                "am::ICommonStateGetter",
-                applet::COMMON_STATE_GETTER_COMMANDS,
-            ),
-            ("am::ISelfController", applet::SELF_CONTROLLER_COMMANDS),
-            ("am::IWindowController", applet::WINDOW_CONTROLLER_COMMANDS),
-            ("am::IDisplayController", applet::DISPLAY_CONTROLLER_COMMANDS),
-            (
-                "am::IApplicationFunctions",
-                applet::APPLICATION_FUNCTIONS_COMMANDS,
-            ),
-            ("am::IAudioController", applet::AUDIO_CONTROLLER_COMMANDS),
-            (
-                "am::ILibraryAppletCreator",
-                applet::LIBRARY_APPLET_CREATOR_COMMANDS,
-            ),
-            (
-                "am::ILibraryAppletAccessor",
-                applet::LIBRARY_APPLET_ACCESSOR_COMMANDS,
-            ),
-            ("am::ILockAccessor", applet::LOCK_ACCESSOR_COMMANDS),
-            ("am::IStorage", applet::STORAGE_COMMANDS),
-            (
-                "am::ITransferStorageAccessor",
-                applet::TRANSFER_STORAGE_ACCESSOR_COMMANDS,
-            ),
-            ("am::IStorageAccessor", applet::STORAGE_ACCESSOR_COMMANDS),
-            ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
-            ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
-            (
-                "hid::IActiveVibrationDeviceList",
-                hid::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
-            ),
-            ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
-            ("apm::ISession", stubs::APM_SESSION_COMMANDS),
-            ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
-            ("spl::IRandomInterface", csrng::CSRNG_COMMANDS),
-            (
-                "pl::ISharedFontManager",
-                pl::PL_SHARED_FONT_MANAGER_COMMANDS,
-            ),
-            ("aoc::IAddOnContentManager", aoc::AOC_MANAGER_COMMANDS),
-            (
-                "aoc::IPurchaseEventManager",
-                aoc::AOC_PURCHASE_EVENT_MANAGER_COMMANDS,
-            ),
-            (
-                "vi::IApplicationRootService",
-                vi::VI_APPLICATION_ROOT_COMMANDS,
-            ),
-            ("vi::ISystemRootService", vi::VI_SYSTEM_ROOT_COMMANDS),
-            ("vi::IManagerRootService", vi::VI_MANAGER_ROOT_COMMANDS),
-            (
-                "vi::IApplicationDisplayService",
-                vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
-            ),
-            (
-                "vi::ISystemDisplayService",
-                vi::SYSTEM_DISPLAY_SERVICE_COMMANDS,
-            ),
-            (
-                "vi::IManagerDisplayService",
-                vi::MANAGER_DISPLAY_SERVICE_COMMANDS,
-            ),
-            (
-                "nvnflinger::IHOSBinderDriver",
-                vi::HOS_BINDER_DRIVER_COMMANDS,
-            ),
-            ("nvdrv::INvDrvServices", nvdrv::NVDRV_COMMANDS),
-            ("nvdrv::NVMEMP", nvdrv::NVMEMP_COMMANDS),
-            ("audout:u::IAudioOutManager", audio::AUDOUT_MANAGER_COMMANDS),
-            ("audout:u::IAudioOut", audio::AUDOUT_COMMANDS),
-            ("audren:u::IAudioRendererManager", audio::AUDREN_MANAGER_COMMANDS),
-            ("audren:u::IAudioRenderer", audio::AUDREN_COMMANDS),
-            ("audren:u::IAudioDevice", audio::AUDIO_DEVICE_COMMANDS),
-            ("audctl::IAudioController", audio::AUDCTL_COMMANDS),
-            ("audin:u::IAudioInManager", audio::AUDIN_MANAGER_COMMANDS),
-            ("audin:u::IAudioIn", audio::AUDIN_COMMANDS),
-            ("nifm::IStaticService", nifm::NIFM_STATIC_COMMANDS),
-            ("nifm::IGeneralService", nifm::NIFM_GENERAL_COMMANDS),
-            ("nifm::IRequest", nifm::NIFM_REQUEST_COMMANDS),
-            (
-                "nn::err::context::IContextRegistrar",
-                telemetry::ECTX_CONTEXT_REGISTRAR_COMMANDS,
-            ),
-            ("ectx:aw::IApplicationWriter", telemetry::ECTX_AW_COMMANDS),
-            ("ectx:w::IContextWriter", telemetry::ECTX_W_COMMANDS),
-            ("ectx:r::IContextReader", telemetry::ECTX_R_COMMANDS),
-            ("erpt::IContext", telemetry::ERPT_C_COMMANDS),
-            ("erpt::ISession", telemetry::ERPT_R_COMMANDS),
-            ("prepo::IPlayReportService", telemetry::PREPO_COMMANDS),
-            ("ro::IRoInterface", ro::RO_COMMANDS),
-            ("ro:dmnt::IDebugMonitorInterface", ro::RO_DMNT_COMMANDS),
-            ("psm::IPsmServer", ptm::PSM_SERVER_COMMANDS),
-            ("psm::IPsmSession", ptm::PSM_SESSION_COMMANDS),
-            ("psm:manu::IPsmServer", ptm::PSM_MANU_COMMANDS),
-            ("mm:u", mm::MM_USER_COMMANDS),
-            ("fatal::IService", fatal::FATAL_COMMANDS),
-            ("fatal::IPrivateService", fatal::FATAL_PRIVATE_COMMANDS),
-            ("spl::IGeneralInterface", spl::SPL_GENERAL_COMMANDS),
-            ("spl::ICryptoInterface", spl::SPL_CRYPTO_COMMANDS),
-            ("spl::IFsInterface", spl::SPL_FS_COMMANDS),
-            ("spl::IEsInterface", spl::SPL_ES_COMMANDS),
-            ("ngc::IProfanityFilter", ngc::NGC_COMMANDS),
-            ("ngct::IService", ngc::NGCT_COMMANDS),
-            ("nn::mii::detail::IStaticService", mii::MII_STATIC_COMMANDS),
-            (
-                "nn::mii::detail::IDatabaseService",
-                mii::MII_DATABASE_COMMANDS,
-            ),
-            (
-                "nn::mii::detail::IImageDatabaseService",
-                mii::MII_IMAGE_DATABASE_COMMANDS,
-            ),
-            ("nfp::IUserManager", nfp::NFP_USER_MANAGER_COMMANDS),
-            ("nfp::ISystemManager", nfp::NFP_SYSTEM_MANAGER_COMMANDS),
-            ("nfp::IDebugManager", nfp::NFP_DEBUG_MANAGER_COMMANDS),
-            ("NFP:IUser", nfp::NFP_INTERFACE_COMMANDS),
-            ("NFP:ISystem", nfp::NFP_INTERFACE_COMMANDS),
-            ("NFP:IDebug", nfp::NFP_INTERFACE_COMMANDS),
-            ("nfc:user", nfp::NFC_USER_MANAGER_COMMANDS),
-            ("nfc:sys", nfp::NFC_SYSTEM_MANAGER_COMMANDS),
-            ("nfc:am", nfp::NFC_AM_MANAGER_COMMANDS),
-            ("NFC::IUser", nfp::NFC_USER_INTERFACE_COMMANDS),
-            ("NFC::ISystem", nfp::NFC_SYSTEM_INTERFACE_COMMANDS),
-            ("NFC::IAm", nfp::NFC_AM_COMMANDS),
-            (
-                "nn::bcat::detail::ipc::IServiceCreator",
-                bcat::BCAT_CREATOR_COMMANDS,
-            ),
-            (
-                "nn::bcat::detail::ipc::IBcatService",
-                bcat::BCAT_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::bcat::detail::ipc::IDeliveryCacheStorageService",
-                bcat::BCAT_STORAGE_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::bcat::detail::ipc::IDeliveryCacheDirectoryService",
-                bcat::BCAT_DIRECTORY_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::bcat::detail::ipc::IDeliveryCacheFileService",
-                bcat::BCAT_FILE_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::bcat::detail::ipc::IDeliveryCacheProgressService",
-                bcat::BCAT_PROGRESS_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IAlbumApplicationService",
-                caps::CAPS_U_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IScreenShotApplicationService",
-                caps::CAPS_SU_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IScreenShotControlService",
-                caps::CAPS_SC_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IAlbumAccessorService",
-                caps::CAPS_A_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IAlbumControlService",
-                caps::CAPS_C_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IDecoderControlService",
-                caps::CAPS_DC_COMMANDS,
-            ),
-            (
-                "nn::capsrv::sf::IScreenShotService",
-                caps::CAPS_SS_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::IUserServiceCreator",
-                ldn::LDN_USER_CREATOR_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::ISystemServiceCreator",
-                ldn::LDN_SYSTEM_CREATOR_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::IMonitorServiceCreator",
-                ldn::LDN_MONITOR_CREATOR_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::IUserLocalCommunicationService",
-                ldn::LDN_USER_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::ISystemLocalCommunicationService",
-                ldn::LDN_SYSTEM_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::IMonitorService",
-                ldn::LDN_MONITOR_SERVICE_COMMANDS,
-            ),
-            (
-                "nn::ldn::detail::IClientProcessMonitor",
-                ldn::LDN_CLIENT_PROCESS_MONITOR_COMMANDS,
-            ),
-            (
-                "nn::olsc::srv::IOlscServiceForApplication",
-                olsc::OLSC_U_COMMANDS,
-            ),
-            (
-                "nn::olsc::srv::IOlscServiceForSystemService",
-                olsc::OLSC_S_COMMANDS,
-            ),
-            (
-                "nn::olsc::srv::ITransferTaskListController",
-                olsc::OLSC_TRANSFER_TASK_LIST_COMMANDS,
-            ),
-            (
-                "nn::olsc::srv::IRemoteStorageController",
-                olsc::OLSC_REMOTE_STORAGE_COMMANDS,
-            ),
-            ("nn::olsc::srv::IDaemonController", olsc::OLSC_DAEMON_COMMANDS),
-            (
-                "nn::codec::detail::IHardwareOpusDecoderManager",
-                hwopus::HWOPUS_MANAGER_COMMANDS,
-            ),
-            (
-                "nn::codec::detail::IHardwareOpusDecoder",
-                hwopus::HWOPUS_DECODER_COMMANDS,
-            ),
-        ];
+        ("sm::IUserInterface", SM_COMMANDS),
+        ("fsp-srv::IFileSystemProxy", fsp_srv::FSP_PROXY_COMMANDS),
+        ("fsp-srv::IFileSystem", fsp_srv::FSP_FILESYSTEM_COMMANDS),
+        (
+            "fsp-srv::ISaveDataInfoReader",
+            fsp_srv::FSP_SAVE_DATA_INFO_READER_COMMANDS,
+        ),
+        (
+            "fsp-srv::IMultiCommitManager",
+            fsp_srv::FSP_MULTI_COMMIT_MANAGER_COMMANDS,
+        ),
+        ("fsp-srv::IFile", fsp_srv::FSP_FILE_COMMANDS),
+        ("fsp-srv::IDirectory", fsp_srv::FSP_DIRECTORY_COMMANDS),
+        ("fsp-srv::IStorage", fsp_srv::FSP_STORAGE_COMMANDS),
+        ("acc::IAccountServiceForApplication", acc::ACC_U0_COMMANDS),
+        ("acc::IAccountServiceForSystemService", acc::ACC_U1_COMMANDS),
+        ("acc::IProfile", acc::PROFILE_COMMANDS),
+        (
+            "acc::IManagerForApplication",
+            acc::MANAGER_FOR_APPLICATION_COMMANDS,
+        ),
+        (
+            "acc::IManagerForSystemService",
+            acc::MANAGER_FOR_SYSTEM_SERVICE_COMMANDS,
+        ),
+        ("set:sys::ISystemSettingsServer", set::SET_SYS_COMMANDS),
+        ("set::ISettingsServer", set::SET_COMMANDS),
+        ("time::IStaticService", time::TIME_STATIC_COMMANDS),
+        ("time::ISystemClock", time::TIME_SYSTEM_CLOCK_COMMANDS),
+        ("time::ISteadyClock", time::TIME_STEADY_CLOCK_COMMANDS),
+        ("time::ITimeZoneService", time::TIME_ZONE_COMMANDS),
+        (
+            "appletOE::IApplicationProxyService",
+            applet::APPLET_OE_COMMANDS,
+        ),
+        (
+            "appletAE::IAllSystemAppletProxiesService",
+            applet::APPLET_AE_COMMANDS,
+        ),
+        ("am::IApplicationProxy", applet::APPLICATION_PROXY_COMMANDS),
+        (
+            "am::ICommonStateGetter",
+            applet::COMMON_STATE_GETTER_COMMANDS,
+        ),
+        ("am::ISelfController", applet::SELF_CONTROLLER_COMMANDS),
+        ("am::IWindowController", applet::WINDOW_CONTROLLER_COMMANDS),
+        (
+            "am::IDisplayController",
+            applet::DISPLAY_CONTROLLER_COMMANDS,
+        ),
+        (
+            "am::IApplicationFunctions",
+            applet::APPLICATION_FUNCTIONS_COMMANDS,
+        ),
+        ("am::IAudioController", applet::AUDIO_CONTROLLER_COMMANDS),
+        (
+            "am::ILibraryAppletCreator",
+            applet::LIBRARY_APPLET_CREATOR_COMMANDS,
+        ),
+        (
+            "am::ILibraryAppletAccessor",
+            applet::LIBRARY_APPLET_ACCESSOR_COMMANDS,
+        ),
+        ("am::ILockAccessor", applet::LOCK_ACCESSOR_COMMANDS),
+        ("am::IStorage", applet::STORAGE_COMMANDS),
+        (
+            "am::ITransferStorageAccessor",
+            applet::TRANSFER_STORAGE_ACCESSOR_COMMANDS,
+        ),
+        ("am::IStorageAccessor", applet::STORAGE_ACCESSOR_COMMANDS),
+        ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
+        ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
+        (
+            "hid::IActiveVibrationDeviceList",
+            hid::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
+        ),
+        ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
+        ("apm::ISession", stubs::APM_SESSION_COMMANDS),
+        ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
+        ("spl::IRandomInterface", csrng::CSRNG_COMMANDS),
+        (
+            "pl::ISharedFontManager",
+            pl::PL_SHARED_FONT_MANAGER_COMMANDS,
+        ),
+        ("aoc::IAddOnContentManager", aoc::AOC_MANAGER_COMMANDS),
+        (
+            "aoc::IPurchaseEventManager",
+            aoc::AOC_PURCHASE_EVENT_MANAGER_COMMANDS,
+        ),
+        (
+            "vi::IApplicationRootService",
+            vi::VI_APPLICATION_ROOT_COMMANDS,
+        ),
+        ("vi::ISystemRootService", vi::VI_SYSTEM_ROOT_COMMANDS),
+        ("vi::IManagerRootService", vi::VI_MANAGER_ROOT_COMMANDS),
+        (
+            "vi::IApplicationDisplayService",
+            vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
+        ),
+        (
+            "vi::ISystemDisplayService",
+            vi::SYSTEM_DISPLAY_SERVICE_COMMANDS,
+        ),
+        (
+            "vi::IManagerDisplayService",
+            vi::MANAGER_DISPLAY_SERVICE_COMMANDS,
+        ),
+        (
+            "nvnflinger::IHOSBinderDriver",
+            vi::HOS_BINDER_DRIVER_COMMANDS,
+        ),
+        ("nvdrv::INvDrvServices", nvdrv::NVDRV_COMMANDS),
+        ("nvdrv::NVMEMP", nvdrv::NVMEMP_COMMANDS),
+        ("audout:u::IAudioOutManager", audio::AUDOUT_MANAGER_COMMANDS),
+        ("audout:u::IAudioOut", audio::AUDOUT_COMMANDS),
+        (
+            "audren:u::IAudioRendererManager",
+            audio::AUDREN_MANAGER_COMMANDS,
+        ),
+        ("audren:u::IAudioRenderer", audio::AUDREN_COMMANDS),
+        ("audren:u::IAudioDevice", audio::AUDIO_DEVICE_COMMANDS),
+        ("audctl::IAudioController", audio::AUDCTL_COMMANDS),
+        ("audin:u::IAudioInManager", audio::AUDIN_MANAGER_COMMANDS),
+        ("audin:u::IAudioIn", audio::AUDIN_COMMANDS),
+        ("nifm::IStaticService", nifm::NIFM_STATIC_COMMANDS),
+        ("nifm::IGeneralService", nifm::NIFM_GENERAL_COMMANDS),
+        ("nifm::IRequest", nifm::NIFM_REQUEST_COMMANDS),
+        (
+            "nn::err::context::IContextRegistrar",
+            telemetry::ECTX_CONTEXT_REGISTRAR_COMMANDS,
+        ),
+        ("ectx:aw::IApplicationWriter", telemetry::ECTX_AW_COMMANDS),
+        ("ectx:w::IContextWriter", telemetry::ECTX_W_COMMANDS),
+        ("ectx:r::IContextReader", telemetry::ECTX_R_COMMANDS),
+        ("erpt::IContext", telemetry::ERPT_C_COMMANDS),
+        ("erpt::ISession", telemetry::ERPT_R_COMMANDS),
+        ("prepo::IPlayReportService", telemetry::PREPO_COMMANDS),
+        ("ro::IRoInterface", ro::RO_COMMANDS),
+        ("ro:dmnt::IDebugMonitorInterface", ro::RO_DMNT_COMMANDS),
+        ("psm::IPsmServer", ptm::PSM_SERVER_COMMANDS),
+        ("psm::IPsmSession", ptm::PSM_SESSION_COMMANDS),
+        ("psm:manu::IPsmServer", ptm::PSM_MANU_COMMANDS),
+        ("mm:u", mm::MM_USER_COMMANDS),
+        ("fatal::IService", fatal::FATAL_COMMANDS),
+        ("fatal::IPrivateService", fatal::FATAL_PRIVATE_COMMANDS),
+        ("spl::IGeneralInterface", spl::SPL_GENERAL_COMMANDS),
+        ("spl::ICryptoInterface", spl::SPL_CRYPTO_COMMANDS),
+        ("spl::IFsInterface", spl::SPL_FS_COMMANDS),
+        ("spl::IEsInterface", spl::SPL_ES_COMMANDS),
+        ("ngc::IProfanityFilter", ngc::NGC_COMMANDS),
+        ("ngct::IService", ngc::NGCT_COMMANDS),
+        ("nn::mii::detail::IStaticService", mii::MII_STATIC_COMMANDS),
+        (
+            "nn::mii::detail::IDatabaseService",
+            mii::MII_DATABASE_COMMANDS,
+        ),
+        (
+            "nn::mii::detail::IImageDatabaseService",
+            mii::MII_IMAGE_DATABASE_COMMANDS,
+        ),
+        ("nfp::IUserManager", nfp::NFP_USER_MANAGER_COMMANDS),
+        ("nfp::ISystemManager", nfp::NFP_SYSTEM_MANAGER_COMMANDS),
+        ("nfp::IDebugManager", nfp::NFP_DEBUG_MANAGER_COMMANDS),
+        ("NFP:IUser", nfp::NFP_INTERFACE_COMMANDS),
+        ("NFP:ISystem", nfp::NFP_INTERFACE_COMMANDS),
+        ("NFP:IDebug", nfp::NFP_INTERFACE_COMMANDS),
+        ("nfc:user", nfp::NFC_USER_MANAGER_COMMANDS),
+        ("nfc:sys", nfp::NFC_SYSTEM_MANAGER_COMMANDS),
+        ("nfc:am", nfp::NFC_AM_MANAGER_COMMANDS),
+        ("NFC::IUser", nfp::NFC_USER_INTERFACE_COMMANDS),
+        ("NFC::ISystem", nfp::NFC_SYSTEM_INTERFACE_COMMANDS),
+        ("NFC::IAm", nfp::NFC_AM_COMMANDS),
+        (
+            "nn::bcat::detail::ipc::IServiceCreator",
+            bcat::BCAT_CREATOR_COMMANDS,
+        ),
+        (
+            "nn::bcat::detail::ipc::IBcatService",
+            bcat::BCAT_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::bcat::detail::ipc::IDeliveryCacheStorageService",
+            bcat::BCAT_STORAGE_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::bcat::detail::ipc::IDeliveryCacheDirectoryService",
+            bcat::BCAT_DIRECTORY_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::bcat::detail::ipc::IDeliveryCacheFileService",
+            bcat::BCAT_FILE_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::bcat::detail::ipc::IDeliveryCacheProgressService",
+            bcat::BCAT_PROGRESS_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IAlbumApplicationService",
+            caps::CAPS_U_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IScreenShotApplicationService",
+            caps::CAPS_SU_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IScreenShotControlService",
+            caps::CAPS_SC_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IAlbumAccessorService",
+            caps::CAPS_A_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IAlbumControlService",
+            caps::CAPS_C_COMMANDS,
+        ),
+        (
+            "nn::capsrv::sf::IDecoderControlService",
+            caps::CAPS_DC_COMMANDS,
+        ),
+        ("nn::capsrv::sf::IScreenShotService", caps::CAPS_SS_COMMANDS),
+        (
+            "nn::ldn::detail::IUserServiceCreator",
+            ldn::LDN_USER_CREATOR_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::ISystemServiceCreator",
+            ldn::LDN_SYSTEM_CREATOR_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::IMonitorServiceCreator",
+            ldn::LDN_MONITOR_CREATOR_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::IUserLocalCommunicationService",
+            ldn::LDN_USER_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::ISystemLocalCommunicationService",
+            ldn::LDN_SYSTEM_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::IMonitorService",
+            ldn::LDN_MONITOR_SERVICE_COMMANDS,
+        ),
+        (
+            "nn::ldn::detail::IClientProcessMonitor",
+            ldn::LDN_CLIENT_PROCESS_MONITOR_COMMANDS,
+        ),
+        (
+            "nn::olsc::srv::IOlscServiceForApplication",
+            olsc::OLSC_U_COMMANDS,
+        ),
+        (
+            "nn::olsc::srv::IOlscServiceForSystemService",
+            olsc::OLSC_S_COMMANDS,
+        ),
+        (
+            "nn::olsc::srv::ITransferTaskListController",
+            olsc::OLSC_TRANSFER_TASK_LIST_COMMANDS,
+        ),
+        (
+            "nn::olsc::srv::IRemoteStorageController",
+            olsc::OLSC_REMOTE_STORAGE_COMMANDS,
+        ),
+        (
+            "nn::olsc::srv::IDaemonController",
+            olsc::OLSC_DAEMON_COMMANDS,
+        ),
+        (
+            "nn::codec::detail::IHardwareOpusDecoderManager",
+            hwopus::HWOPUS_MANAGER_COMMANDS,
+        ),
+        (
+            "nn::codec::detail::IHardwareOpusDecoder",
+            hwopus::HWOPUS_DECODER_COMMANDS,
+        ),
+    ];
 
     #[test]
     fn sm_get_service_records_unimplemented_services_in_gap_report() {

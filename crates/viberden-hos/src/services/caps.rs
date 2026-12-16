@@ -554,25 +554,27 @@ mod tests {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().unwrap();
         let state = Arc::new(Mutex::new(CapsState::new()));
-        let s_u = Arc::clone(&state);
-        let s_su = Arc::clone(&state);
-        let s_ss = Arc::clone(&state);
+        let user_state = Arc::clone(&state);
+        let app_screenshot_state = Arc::clone(&state);
+        let screenshot_state = Arc::clone(&state);
         router
             .registry_mut()
             .register("caps:u", move || {
-                Box::new(AlbumApplicationService::with_state(Arc::clone(&s_u)))
+                Box::new(AlbumApplicationService::with_state(Arc::clone(&user_state)))
             })
             .unwrap();
         router
             .registry_mut()
             .register("caps:su", move || {
-                Box::new(ScreenShotApplicationService::with_state(Arc::clone(&s_su)))
+                Box::new(ScreenShotApplicationService::with_state(Arc::clone(
+                    &app_screenshot_state,
+                )))
             })
             .unwrap();
         router
             .registry_mut()
             .register("caps:ss", move || {
-                Box::new(ScreenShotService::with_state(Arc::clone(&s_ss)))
+                Box::new(ScreenShotService::with_state(Arc::clone(&screenshot_state)))
             })
             .unwrap();
         let mut mem = MockGuestMem::new();
@@ -606,12 +608,12 @@ mod tests {
             0
         );
 
-        let (_gh_su, sess_su) = open_direct_session(&mut kernel, &mut router, "caps:su");
+        let (_gh_su, app_ss_sess) = open_direct_session(&mut kernel, &mut router, "caps:su");
         let save = send_cmif(
             &mut router,
             &mut kernel,
             caller,
-            sess_su,
+            app_ss_sess,
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 203, &[]),
         );
@@ -688,26 +690,26 @@ mod tests {
         );
         assert_eq!(mounted.raw_out.first().copied().unwrap(), 1);
 
-        let (_gh_sc, sess_sc) = open_direct_session(&mut kernel, &mut router, "caps:sc");
+        let (_gh_sc, sc_sess) = open_direct_session(&mut kernel, &mut router, "caps:sc");
         assert_eq!(
             send_cmif(
                 &mut router,
                 &mut kernel,
                 caller,
-                sess_sc,
+                sc_sess,
                 &mut mem,
                 &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
             )
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
         );
-        let (_gh_dc, sess_dc) = open_direct_session(&mut kernel, &mut router, "caps:dc");
+        let (_gh_dc, dc_sess) = open_direct_session(&mut kernel, &mut router, "caps:dc");
         assert_eq!(
             send_cmif(
                 &mut router,
                 &mut kernel,
                 caller,
-                sess_dc,
+                dc_sess,
                 &mut mem,
                 &build_cmif_req(false, &[], &[], &[], &[], &[], 3001, &[]),
             )

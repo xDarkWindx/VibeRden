@@ -41,6 +41,7 @@ use viberden_hos::homebrew::{
 use viberden_hos::ipc::{IpcBridge, SessionStopRequest};
 use viberden_hos::ipc::{IpcRouter, ServiceGapKind, ServiceRegistry};
 use viberden_hos::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
+#[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::kernel_objects::{KObject, ThreadState};
 use viberden_hos::loader::{
     EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsModuleInput, LoaderError, NpdmMetadata, NroImage,
@@ -5341,11 +5342,15 @@ where
         let _ = self
             .host_a
             .drain_write_log(|_| ControlFlow::Continue(()))
-            .map_err(|err| format!("failed to drain host_a write log after GetThreadContext3: {err}"))?;
+            .map_err(|err| {
+                format!("failed to drain host_a write log after GetThreadContext3: {err}")
+            })?;
         let _ = self
             .host_b
             .drain_write_log(|_| ControlFlow::Continue(()))
-            .map_err(|err| format!("failed to drain host_b write log after GetThreadContext3: {err}"))?;
+            .map_err(|err| {
+                format!("failed to drain host_b write log after GetThreadContext3: {err}")
+            })?;
         Ok(ResultCode::SUCCESS)
     }
 
@@ -23659,5 +23664,48 @@ mod tests {
         .unwrap();
         let txt = fs::read_to_string(&log_path).unwrap();
         assert!(txt.contains("[Log] controller=dual-joycon"), "log={txt}");
+    }
+
+    #[test]
+    fn verify_write_verified_thread_context_mirrors_0x320_bytes_and_returns_success() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD503_201F, 0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0xA9; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let (mut session, _, _) =
+                build_verify_session_with_dirty_hid(&host_a, &host_b, &nro_bytes);
+            let target = *session.threads.keys().next().unwrap();
+            let tls_va = session.threads.get(&target).unwrap().tls_va;
+            let expected = super::build_live_a64_thread_context(
+                &session.kernel,
+                target,
+                &session.threads.get(&target).unwrap().ctx,
+                super::PendingSvcWriteback::None,
+            );
+
+            let rc = session
+                .write_verified_thread_context(target, tls_va)
+                .unwrap();
+            assert_eq!(rc, super::ResultCode::SUCCESS);
+
+            let mut buf_a = [0_u8; 0x320];
+            let mut buf_b = [0_u8; 0x320];
+            session.hle_a.read_bytes(tls_va, &mut buf_a).unwrap();
+            session.hle_b.read_bytes(tls_va, &mut buf_b).unwrap();
+            assert_eq!(buf_a, expected);
+            assert_eq!(buf_b, expected);
+        }
+        let _ = teardown_host_memory(&host_a);
+        let _ = teardown_host_memory(&host_b);
     }
 }

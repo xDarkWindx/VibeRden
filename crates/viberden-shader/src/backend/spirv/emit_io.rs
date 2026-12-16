@@ -726,10 +726,7 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
             id
         }
         SysVal::PatchVertices => {
-            if !matches!(
-                b.stage,
-                ShaderStage::TessControl | ShaderStage::TessEval
-            ) {
+            if !matches!(b.stage, ShaderStage::TessControl | ShaderStage::TessEval) {
                 return Err(ShaderError::InvalidSpirv {
                     word_offset: 0,
                     reason: "PatchVertices only valid in tessellation stages",
@@ -1051,10 +1048,10 @@ fn emit_sample_tex_general(
         extra.push(off_id);
     }
 
-    let (_, is_uint, is_sint) = b.tex_sampled_type_for_rank(rank);
-    let sample_vec_ty = if is_uint {
+    let (_, is_unsigned, is_signed) = b.tex_sampled_type_for_rank(rank);
+    let sample_vec_ty = if is_unsigned {
         b.ty_vec4_u32
-    } else if is_sint {
+    } else if is_signed {
         b.ty_vec4_i32()
     } else {
         b.ty_vec4_f32
@@ -1079,7 +1076,7 @@ fn emit_sample_tex_general(
         ops.extend_from_slice(&extra);
     }
     push_op(&mut b.body, opcode, &ops);
-    if dref.is_none() && (is_uint || is_sint) {
+    if dref.is_none() && (is_unsigned || is_signed) {
         let cast_id = b.alloc_id();
         push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, cast_id, res_id]);
         Ok(cast_id)
@@ -1106,10 +1103,10 @@ fn emit_fetch_tex_general(
     let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
     let is_buf = b.is_tex_buffer(decl_target, rank);
     let ty_img = b.ty_image_for_rank(decl_target, rank);
-    let (_, is_uint, is_sint) = b.tex_sampled_type_for_rank(rank);
-    let fetch_vec_ty = if is_uint {
+    let (_, is_unsigned, is_signed) = b.tex_sampled_type_for_rank(rank);
+    let fetch_vec_ty = if is_unsigned {
         b.ty_vec4_u32
-    } else if is_sint {
+    } else if is_signed {
         b.ty_vec4_i32()
     } else {
         b.ty_vec4_f32
@@ -1192,9 +1189,13 @@ fn emit_fetch_tex_general(
             ],
         );
     }
-    if is_uint || is_sint {
+    if is_unsigned || is_signed {
         let res_id = b.alloc_id();
-        push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, res_id, raw_res_id]);
+        push_op(
+            &mut b.body,
+            OP_BITCAST,
+            &[b.ty_vec4_f32, res_id, raw_res_id],
+        );
         Ok(res_id)
     } else {
         Ok(raw_res_id)
@@ -1224,10 +1225,10 @@ fn emit_gather_tex_general(
         });
     }
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
-    let (_, is_uint, is_sint) = b.tex_sampled_type_for_rank(rank);
-    let gather_vec_ty = if dref.is_none() && is_uint {
+    let (_, is_unsigned, is_signed) = b.tex_sampled_type_for_rank(rank);
+    let gather_vec_ty = if dref.is_none() && is_unsigned {
         b.ty_vec4_u32
-    } else if dref.is_none() && is_sint {
+    } else if dref.is_none() && is_signed {
         b.ty_vec4_i32()
     } else {
         b.ty_vec4_f32
@@ -1254,9 +1255,13 @@ fn emit_gather_tex_general(
         ops.push(off_id);
     }
     push_op(&mut b.body, opcode, &ops);
-    if dref.is_none() && (is_uint || is_sint) {
+    if dref.is_none() && (is_unsigned || is_signed) {
         let res_id = b.alloc_id();
-        push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, res_id, raw_res_id]);
+        push_op(
+            &mut b.body,
+            OP_BITCAST,
+            &[b.ty_vec4_f32, res_id, raw_res_id],
+        );
         Ok(res_id)
     } else {
         Ok(raw_res_id)
@@ -1354,10 +1359,10 @@ fn emit_sample_tex_grad_general(
         img_mask |= off_bit;
         extra.push(off_id);
     }
-    let (_, is_uint, is_sint) = b.tex_sampled_type_for_rank(rank);
-    let sample_vec_ty = if is_uint {
+    let (_, is_unsigned, is_signed) = b.tex_sampled_type_for_rank(rank);
+    let sample_vec_ty = if is_unsigned {
         b.ty_vec4_u32
-    } else if is_sint {
+    } else if is_signed {
         b.ty_vec4_i32()
     } else {
         b.ty_vec4_f32
@@ -1371,7 +1376,7 @@ fn emit_sample_tex_grad_general(
     ops.push(img_mask);
     ops.extend_from_slice(&extra);
     push_op(&mut b.body, OP_IMAGE_SAMPLE_EXPLICIT_LOD, &ops);
-    if is_uint || is_sint {
+    if is_unsigned || is_signed {
         let cast_id = b.alloc_id();
         push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, cast_id, res_id]);
         Ok(cast_id)
@@ -1660,7 +1665,8 @@ fn emit_gather_tex_ptp_inst(
             detail: "TLD4.PTP ConstOffsets requires shaderImageGatherExtended",
         });
     }
-    b.capabilities.enable(SpvCapabilities::IMAGE_GATHER_EXTENDED);
+    b.capabilities
+        .enable(SpvCapabilities::IMAGE_GATHER_EXTENDED);
     let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
     if b.is_tex_buffer(decl_target, rank) {
         return Err(ShaderError::UnsupportedFeature {
@@ -1669,10 +1675,10 @@ fn emit_gather_tex_ptp_inst(
         });
     }
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
-    let (_, is_uint, is_sint) = b.tex_sampled_type_for_rank(rank);
-    let gather_vec_ty = if dref.is_none() && is_uint {
+    let (_, is_unsigned, is_signed) = b.tex_sampled_type_for_rank(rank);
+    let gather_vec_ty = if dref.is_none() && is_unsigned {
         b.ty_vec4_u32
-    } else if dref.is_none() && is_sint {
+    } else if dref.is_none() && is_signed {
         b.ty_vec4_i32()
     } else {
         b.ty_vec4_f32
@@ -1709,9 +1715,13 @@ fn emit_gather_tex_ptp_inst(
     ops.push(IMAGE_OPERAND_CONST_OFFSETS);
     ops.push(offsets_const);
     push_op(&mut b.body, opcode, &ops);
-    if dref.is_none() && (is_uint || is_sint) {
+    if dref.is_none() && (is_unsigned || is_signed) {
         let res_id = b.alloc_id();
-        push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, res_id, raw_res_id]);
+        push_op(
+            &mut b.body,
+            OP_BITCAST,
+            &[b.ty_vec4_f32, res_id, raw_res_id],
+        );
         Ok(res_id)
     } else {
         Ok(raw_res_id)
@@ -1777,8 +1787,16 @@ fn emit_query_tex_lod_inst(
     );
     let l0 = b.alloc_id();
     let l1 = b.alloc_id();
-    push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.ty_f32, l0, lod_v2, 0]);
-    push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.ty_f32, l1, lod_v2, 1]);
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_f32, l0, lod_v2, 0],
+    );
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_f32, l1, lod_v2, 1],
+    );
     let z = b.const_f32(0);
     let res_id = b.alloc_id();
     push_op(

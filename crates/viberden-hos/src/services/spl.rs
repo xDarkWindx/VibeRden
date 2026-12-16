@@ -397,44 +397,23 @@ impl SplState {
     /// Evaluates `ConfigItem` for retail Switch 1.
     pub fn get_config(&self, config_item: u32) -> Result<u64, ResultCode> {
         match config_item {
-            // DisableProgramVerification
-            1 => Ok(0),
-            // DramId (0 = Erista 4GiB)
-            2 => Ok(0),
-            // SecurityEngineInterruptNumber
-            3 => Ok(0),
             // FuseVersion
             4 => Ok(DEFAULT_FUSE_VERSION),
-            // HardwareType (0 = Icosa)
-            5 => Ok(0),
             // HardwareState (1 = Production)
             6 => Ok(u64::from(!self.is_development)),
-            // IsRecoveryBoot
-            7 => Ok(0),
             // DeviceId
             8 => Ok(DEFAULT_DEVICE_ID),
             // BootReason (1 = AcOk)
             9 => Ok(u64::from(self.boot_reason.unwrap_or(1))),
-            // MemoryMode (0 = Standard)
-            10 => Ok(0),
             // IsDevelopmentFunctionEnabled
             11 => Ok(u64::from(self.is_development)),
-            // KernelConfiguration
-            12 => Ok(0),
-            // IsChargerHiZModeEnabled
-            13 => Ok(0),
-            // QuestState
-            14 => Ok(0),
-            // RegulatorType
-            15 => Ok(0),
-            // DeviceUniqueKeyGeneration
-            16 => Ok(0),
-            // Package2Hash
-            17 => Ok(0),
             // ExosphereApiVersion
             65000 => Ok((1_u64 << 56) | (7_u64 << 48)),
+            // DisableProgramVerification, DramId, SecurityEngineInterruptNumber, HardwareType,
+            // IsRecoveryBoot, MemoryMode, KernelConfiguration, IsChargerHiZModeEnabled, QuestState,
+            // RegulatorType, DeviceUniqueKeyGeneration, Package2Hash,
             // ExosphereNeedsReboot .. ExosphereEmummcType, LogConfiguration, ForceEnableUsb30
-            65001..=65007 | 65009 | 65010 => Ok(0),
+            1..=3 | 5 | 7 | 10 | 12..=17 | 65001..=65007 | 65009 | 65010 => Ok(0),
             // ExospherePayloadAddress
             65008 => Err(SPL_RESULT_SECURE_MONITOR_NOT_INITIALIZED),
             _ => Err(SPL_RESULT_SECURE_MONITOR_INVALID_ARGUMENT),
@@ -794,7 +773,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[0u8; 24]),
         );
         assert_eq!(r_mig_kek.result, ResultCode::SUCCESS);
-        let r_mig_key = send_cmif(
+        let mig_key_reply = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -802,6 +781,6 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[0u8; 32]),
         );
-        assert_eq!(r_mig_key.result, ResultCode::SUCCESS);
+        assert_eq!(mig_key_reply.result, ResultCode::SUCCESS);
     }
 }

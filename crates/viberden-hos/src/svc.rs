@@ -1953,9 +1953,10 @@ impl KernelState {
             SvcRequest::SetThreadActivity { handle, activity } => {
                 self.handle_set_thread_activity(caller, handle, activity)
             }
-            SvcRequest::GetThreadContext3 { out_context, handle } => {
-                self.handle_get_thread_context3(caller, out_context, handle)
-            }
+            SvcRequest::GetThreadContext3 {
+                out_context,
+                handle,
+            } => self.handle_get_thread_context3(caller, out_context, handle),
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
@@ -5813,14 +5814,7 @@ mod tests {
             ResultCode::KERNEL_INVALID_COMBINATION
         );
         assert_eq!(
-            get_info(
-                &mut k,
-                main_t,
-                InfoType::InitialProcessIdRange as u32,
-                0,
-                1
-            )
-            .payload,
+            get_info(&mut k, main_t, InfoType::InitialProcessIdRange as u32, 0, 1).payload,
             SvcPayload::U64(64)
         );
         k.set_system_tick(777);
@@ -5867,9 +5861,8 @@ mod tests {
     }
 
     #[test]
-    fn new_cache_thread_and_transfer_memory_svcs() {
+    fn new_cache_and_thread_activity_svcs() {
         use crate::kernel_objects::ThreadActivity;
-        use viberden_types::GuestPAddr;
 
         let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
 
@@ -5995,9 +5988,17 @@ mod tests {
             None,
         );
         assert_eq!(ctx_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
-        assert!(matches!(ctx_resp.effect, SvcEffect::ReadThreadContext { .. }));
+        assert!(matches!(
+            ctx_resp.effect,
+            SvcEffect::ReadThreadContext { .. }
+        ));
+    }
 
-        // MapTransferMemory & UnmapTransferMemory.
+    #[test]
+    fn new_transfer_memory_map_unmap_svc() {
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
         let src_va = GuestVAddr::new(HOS_ASLR_START_39);
         let res = k
             .page_table_mut()

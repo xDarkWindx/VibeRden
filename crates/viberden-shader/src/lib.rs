@@ -27,10 +27,10 @@ pub use contract::{
     STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE, ShaderCacheKey, ShaderError, ShaderStage,
     ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TessellationConfig, TessellationDomain,
     TessellationSpacing, TessellationWinding, TranslateConfig, TranslateResult, TranslateStats,
-    UBO_BINDING_BASE, VertexInputType, ViewportSwizzle, build_binding_plan, cbuf_descriptor_binding,
-    hash_spirv_words, pack_color_output_types, resolve_descriptor_binding, ssbo_descriptor_binding,
-    stage_binding_base, storage_image_descriptor_binding, texture_2d_descriptor_binding,
-    validate_push_constant_layout,
+    UBO_BINDING_BASE, VertexInputType, ViewportSwizzle, build_binding_plan,
+    cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types, resolve_descriptor_binding,
+    ssbo_descriptor_binding, stage_binding_base, storage_image_descriptor_binding,
+    texture_2d_descriptor_binding, validate_push_constant_layout,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{

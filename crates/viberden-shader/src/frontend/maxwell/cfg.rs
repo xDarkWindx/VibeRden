@@ -446,9 +446,7 @@ impl CfgDiscoverer<'_> {
                 offset: word.offset,
                 detail: "absolute JMP branch not supported without program base",
             }),
-            MaxwellOpcode::Cal => {
-                self.step_cal_insn(idx, word, opcode, pred, stack, control_insns)
-            }
+            MaxwellOpcode::Cal => self.step_cal_insn(idx, word, opcode, pred, stack, control_insns),
             MaxwellOpcode::Jcal => Err(ShaderError::UnsupportedFeature {
                 offset: word.offset,
                 detail: "absolute JCAL call not supported without program base",
@@ -572,8 +570,7 @@ impl CfgDiscoverer<'_> {
         } else if pred.is_always_true() {
             Ok(Some(CfgTerm::Exit))
         } else {
-            let fall_pc =
-                self.intern_fallthrough_or_exit(next_idx, stack.to_vec(), word.offset)?;
+            let fall_pc = self.intern_fallthrough_or_exit(next_idx, stack.to_vec(), word.offset)?;
             Ok(Some(CfgTerm::CondExit { pred, fall_pc }))
         }
     }

@@ -247,7 +247,9 @@ pub fn compute_multi_stream_work_buffer_size(
         .checked_div(div)
         .unwrap_or(0);
     let pcm_bytes = align_up_u32(scaled, 64);
-    Ok(decoder_state.saturating_add(in_buf).saturating_add(pcm_bytes))
+    Ok(decoder_state
+        .saturating_add(in_buf)
+        .saturating_add(pcm_bytes))
 }
 
 fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
@@ -487,11 +489,7 @@ pub struct HardwareOpusDecoder {
 impl HardwareOpusDecoder {
     /// Creates a new `IHardwareOpusDecoder`.
     #[must_use]
-    pub const fn new(
-        sample_rate: u32,
-        channel_count: u32,
-        state: Arc<Mutex<HwOpusState>>,
-    ) -> Self {
+    pub const fn new(sample_rate: u32, channel_count: u32, state: Arc<Mutex<HwOpusState>>) -> Self {
         Self {
             sample_rate,
             channel_count,
@@ -691,7 +689,9 @@ mod tests {
         router
             .registry_mut()
             .register("hwopus", move || {
-                Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(&state_ref)))
+                Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(
+                    &state_ref,
+                )))
             })
             .unwrap();
         let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "hwopus");
@@ -823,7 +823,9 @@ mod tests {
         router
             .registry_mut()
             .register("hwopus", move || {
-                Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(&state_ref)))
+                Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(
+                    &state_ref,
+                )))
             })
             .unwrap();
         let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "hwopus");
@@ -905,11 +907,11 @@ mod tests {
         let dec_sess = resolve_move_session(&kernel, dec_mh);
 
         let cases: &[(&[u8], u32)] = &[
-            (&[0x80], 120),       // config 16 (CELT 2.5ms), code 0
-            (&[0x88], 240),       // config 17 (CELT 5ms), code 0
-            (&[0x00], 480),       // config 0 (SILK 10ms), code 0
-            (&[0x08], 960),       // config 1 (SILK 20ms), code 0
-            (&[0x18], 2880),      // config 3 (SILK 60ms), code 0
+            (&[0x80], 120),        // config 16 (CELT 2.5ms), code 0
+            (&[0x88], 240),        // config 17 (CELT 5ms), code 0
+            (&[0x00], 480),        // config 0 (SILK 10ms), code 0
+            (&[0x08], 960),        // config 1 (SILK 20ms), code 0
+            (&[0x18], 2880),       // config 3 (SILK 60ms), code 0
             (&[0x03, 0x04], 1920), // config 0 (SILK 10ms), code 3, 4 frames
         ];
 

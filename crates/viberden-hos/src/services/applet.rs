@@ -78,9 +78,9 @@ pub enum AppletId {
     None = 0x00,
     /// Application (`0x01`).
     Application = 0x01,
-    /// OverlayDisplay (`0x02`).
+    /// `OverlayDisplay` (`0x02`).
     OverlayDisplay = 0x02,
-    /// QLaunch (`0x03`).
+    /// `QLaunch` (`0x03`).
     QLaunch = 0x03,
     /// Starter (`0x04`).
     Starter = 0x04,
@@ -90,37 +90,37 @@ pub enum AppletId {
     Cabinet = 0x0B,
     /// Controller (`0x0C`).
     Controller = 0x0C,
-    /// DataErase (`0x0D`).
+    /// `DataErase` (`0x0D`).
     DataErase = 0x0D,
     /// Error (`0x0E`).
     Error = 0x0E,
-    /// NetConnect (`0x0F`).
+    /// `NetConnect` (`0x0F`).
     NetConnect = 0x0F,
-    /// ProfileSelect (`0x10`).
+    /// `ProfileSelect` (`0x10`).
     ProfileSelect = 0x10,
-    /// SoftwareKeyboard (`0x11`).
+    /// `SoftwareKeyboard` (`0x11`).
     SoftwareKeyboard = 0x11,
-    /// MiiEdit (`0x12`).
+    /// `MiiEdit` (`0x12`).
     MiiEdit = 0x12,
     /// Web (`0x13`).
     Web = 0x13,
     /// Shop (`0x14`).
     Shop = 0x14,
-    /// PhotoViewer (`0x15`).
+    /// `PhotoViewer` (`0x15`).
     PhotoViewer = 0x15,
     /// Settings (`0x16`).
     Settings = 0x16,
-    /// OfflineWeb (`0x17`).
+    /// `OfflineWeb` (`0x17`).
     OfflineWeb = 0x17,
-    /// LoginShare (`0x18`).
+    /// `LoginShare` (`0x18`).
     LoginShare = 0x18,
-    /// WebAuth (`0x19`).
+    /// `WebAuth` (`0x19`).
     WebAuth = 0x19,
-    /// MyPage (`0x1A`).
+    /// `MyPage` (`0x1A`).
     MyPage = 0x1A,
-    /// ControllerNative (`0x0100_000C`).
+    /// `ControllerNative` (`0x0100_000C`).
     ControllerNative = 0x0100_000C,
-    /// SoftwareKeyboardNative (`0x0102_0011`).
+    /// `SoftwareKeyboardNative` (`0x0102_0011`).
     SoftwareKeyboardNative = 0x0102_0011,
 }
 
@@ -1628,7 +1628,10 @@ impl ServiceHandler for ApplicationProxy {
             1 => Box::new(SelfController::new(self.service, Arc::clone(&self.state))),
             2 => Box::new(WindowController::new(self.service, Arc::clone(&self.state))),
             3 => Box::new(AudioController::new(self.service, Arc::clone(&self.state))),
-            4 => Box::new(DisplayController::new(self.service, Arc::clone(&self.state))),
+            4 => Box::new(DisplayController::new(
+                self.service,
+                Arc::clone(&self.state),
+            )),
             11 => Box::new(LibraryAppletCreator::with_state(
                 self.service,
                 Arc::clone(&self.state),
@@ -1877,7 +1880,11 @@ impl CommonStateGetter {
             always_move_handles: false,
         }
     }
-    fn handle_misc_state_cmd(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_misc_state_cmd(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         match req.cmd_id {
             50 => {
                 let Ok(guard) = self.state.lock() else {
@@ -3316,8 +3323,8 @@ fn decode_swkbd_initial_string(work_buf: &[u8], cfg: SwkbdParsedConfig) -> Optio
     let end = start.checked_add(byte_len)?;
     let slice = work_buf.get(start..end)?;
     let mut units = Vec::with_capacity(unit_count);
-    for chunk in slice.chunks_exact(2) {
-        let unit = u16::from_le_bytes([*chunk.first()?, *chunk.get(1)?]);
+    for &chunk in slice.as_chunks::<2>().0 {
+        let unit = u16::from_le_bytes(chunk);
         if unit == 0 {
             break;
         }
@@ -3547,15 +3554,14 @@ impl LibraryAppletAccessor {
         ctx: &mut IpcContext<'_>,
         signaled: bool,
     ) -> IpcResponse {
-        let obj_h = match *slot {
-            Some(existing) => existing,
-            None => {
-                let Ok(created) = ctx.create_owned_event(signaled) else {
-                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_HANDLES);
-                };
-                *slot = Some(created);
-                created
-            }
+        let obj_h = if let Some(existing) = *slot {
+            existing
+        } else {
+            let Ok(created) = ctx.create_owned_event(signaled) else {
+                return IpcResponse::err(ResultCode::KERNEL_OUT_OF_HANDLES);
+            };
+            *slot = Some(created);
+            created
         };
         if signaled {
             let _ = ctx.signal_event(obj_h);
@@ -3826,11 +3832,7 @@ impl ServiceHandler for AppletStorage {
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
                     out_objects: vec![OutObject::Interface(Box::new(
-                        TransferStorageAccessor::new(
-                            self.service,
-                            Arc::clone(&self.data),
-                            handle,
-                        ),
+                        TransferStorageAccessor::new(self.service, Arc::clone(&self.data), handle),
                     ))],
                     always_move_handles: false,
                 }
@@ -7576,7 +7578,12 @@ mod tests {
             );
             assert_eq!(
                 sz_resp.raw_out.get(0..8),
-                Some(i64::try_from(*expected_out_len).unwrap().to_le_bytes().as_slice())
+                Some(
+                    i64::try_from(*expected_out_len)
+                        .unwrap()
+                        .to_le_bytes()
+                        .as_slice()
+                )
             );
             router.reclaim_session(&mut kernel, acc_sess);
         }
@@ -7693,7 +7700,9 @@ mod tests {
         let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
 
         // Passing a KEvent instead of KTransferMemory must fail for both cmd 11 and cmd 12.
-        let ev_obj = kernel.create_event_object(false).expect("event placeholder");
+        let ev_obj = kernel
+            .create_event_object(false)
+            .expect("event placeholder");
         let ev_gh = kernel.insert_ipc_handle(ev_obj).expect("insert_ipc_handle");
         let mut raw_tmem = Vec::new();
         raw_tmem.extend_from_slice(&1_u64.to_le_bytes());
@@ -7790,16 +7799,7 @@ mod tests {
             caller,
             open_acc_sess,
             &mut mem,
-            &build_cmif_req(
-                false,
-                &[],
-                &[],
-                &[],
-                &desc_b,
-                &[],
-                11,
-                &0_i64.to_le_bytes(),
-            ),
+            &build_cmif_req(false, &[], &[], &[], &desc_b, &[], 11, &0_i64.to_le_bytes()),
         );
         assert_eq!(read_resp.result, ResultCode::SUCCESS);
         assert_eq!(&mem.read_raw(BUF_B0_VA, 9), b"TMEM_INIT");
@@ -7877,21 +7877,19 @@ mod tests {
         use crate::services::test_harness::resolve_move_session;
 
         let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
-        let open_sub = |router: &mut IpcRouter,
-                        kernel: &mut KernelState,
-                        mem: &mut MockGuestMem,
-                        cmd: u32| {
-            let r = send_cmif(
-                router,
-                kernel,
-                caller,
-                proxy,
-                mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
-            );
-            assert_eq!(r.result, ResultCode::SUCCESS);
-            resolve_move_session(kernel, r.move_handles[0])
-        };
+        let open_sub =
+            |router: &mut IpcRouter, kernel: &mut KernelState, mem: &mut MockGuestMem, cmd: u32| {
+                let r = send_cmif(
+                    router,
+                    kernel,
+                    caller,
+                    proxy,
+                    mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+                );
+                assert_eq!(r.result, ResultCode::SUCCESS);
+                resolve_move_session(kernel, r.move_handles[0])
+            };
 
         let csg = open_sub(&mut router, &mut kernel, &mut mem, 0);
         let sc = open_sub(&mut router, &mut kernel, &mut mem, 1);
@@ -8058,7 +8056,7 @@ mod tests {
             (111, &[]),
             (1001, &[]),
         ] {
-                assert_eq!(
+            assert_eq!(
                 send_cmif(
                     &mut router,
                     &mut kernel,
@@ -8167,8 +8165,8 @@ mod tests {
         while payload.len() % 4 != 0 {
             payload.push(0);
         }
-        for chunk in payload.chunks_exact(4) {
-            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(chunk));
         }
         let post_pad = CMIF_ALIGNMENT_WORDS.saturating_sub(pad_words);
         words.extend(std::iter::repeat_n(0, post_pad));
@@ -8211,69 +8209,59 @@ mod tests {
         );
         let lac = resolve_move_session(&kernel, lac_resp.move_handles[0]);
 
-        let create_populated_storage =
-            |router: &mut IpcRouter,
-             kernel: &mut KernelState,
-             mem: &mut MockGuestMem,
-             bytes: &[u8]|
-             -> u32 {
-                let st_resp = send_cmif(
+        let create_populated_storage = |router: &mut IpcRouter,
+                                        kernel: &mut KernelState,
+                                        mem: &mut MockGuestMem,
+                                        bytes: &[u8]|
+         -> u32 {
+            let st_resp = send_cmif(
+                router,
+                kernel,
+                caller,
+                lac,
+                mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    10,
+                    &i64::try_from(bytes.len()).expect("len").to_le_bytes(),
+                ),
+            );
+            let st_gh = st_resp.move_handles[0];
+            let st_sess = resolve_move_session(kernel, st_gh);
+            let acc_resp = send_cmif(
+                router,
+                kernel,
+                caller,
+                st_sess,
+                mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            );
+            let acc_sess = resolve_move_session(kernel, acc_resp.move_handles[0]);
+            mem.write_raw(BUF_A0_VA, bytes);
+            let desc_a = [crate::ipc::wire::BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: bytes.len() as u64,
+                flags: 0,
+            }];
+            assert_eq!(
+                send_cmif(
                     router,
                     kernel,
                     caller,
-                    lac,
+                    acc_sess,
                     mem,
-                    &build_cmif_req(
-                        false,
-                        &[],
-                        &[],
-                        &[],
-                        &[],
-                        &[],
-                        10,
-                        &i64::try_from(bytes.len()).expect("len").to_le_bytes(),
-                    ),
-                );
-                let st_gh = st_resp.move_handles[0];
-                let st_sess = resolve_move_session(kernel, st_gh);
-                let acc_resp = send_cmif(
-                    router,
-                    kernel,
-                    caller,
-                    st_sess,
-                    mem,
-                    &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-                );
-                let acc_sess = resolve_move_session(kernel, acc_resp.move_handles[0]);
-                mem.write_raw(BUF_A0_VA, bytes);
-                let desc_a = [crate::ipc::wire::BufferDescriptorABW {
-                    address: BUF_A0_VA,
-                    size: bytes.len() as u64,
-                    flags: 0,
-                }];
-                assert_eq!(
-                    send_cmif(
-                        router,
-                        kernel,
-                        caller,
-                        acc_sess,
-                        mem,
-                        &build_cmif_req(
-                            false,
-                            &[],
-                            &[],
-                            &desc_a,
-                            &[],
-                            &[],
-                            10,
-                            &0_i64.to_le_bytes()
-                        ),
-                    )
-                    .result,
-                    ResultCode::SUCCESS
-                );
-                st_gh
-            };
+                    &build_cmif_req(false, &[], &[], &desc_a, &[], &[], 10, &0_i64.to_le_bytes()),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+            st_gh
+        };
 
         // Error Applet (0x1000) with ShowError (mode 0, 32-bit error_code = 0x0011_2233).
         let mut err_create = Vec::new();

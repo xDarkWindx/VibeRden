@@ -1079,12 +1079,12 @@ impl ShaderCacheKey {
                 hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
             }
             ShaderStage::Compute => {
-                if config.compute_local_size != [1, 1, 1] {
+                if config.compute_local_size == [1, 1, 1] {
+                    hasher.write_u64(0);
+                } else {
                     hasher.write_u64(u64::from(config.compute_local_size[0]));
                     hasher.write_u64(u64::from(config.compute_local_size[1]));
                     hasher.write_u64(u64::from(config.compute_local_size[2]));
-                } else {
-                    hasher.write_u64(0);
                 }
             }
             ShaderStage::Task | ShaderStage::Mesh => hasher.write_u64(0),

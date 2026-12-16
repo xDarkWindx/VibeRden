@@ -375,9 +375,9 @@ impl ServiceHandler for LdnUserServiceCreator {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(LdnClientProcessMonitor::new(
-                    "ldn:u",
-                )))],
+                out_objects: vec![OutObject::Interface(Box::new(
+                    LdnClientProcessMonitor::new("ldn:u"),
+                ))],
                 always_move_handles: false,
             },
             _ => {
@@ -446,9 +446,9 @@ impl ServiceHandler for LdnSystemServiceCreator {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(LdnClientProcessMonitor::new(
-                    "ldn:s",
-                )))],
+                out_objects: vec![OutObject::Interface(Box::new(
+                    LdnClientProcessMonitor::new("ldn:s"),
+                ))],
                 always_move_handles: false,
             },
             _ => {

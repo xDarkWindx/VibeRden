@@ -482,7 +482,16 @@ mod tests {
             caller,
             sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &pack_u64s(&[0, 0x10000, 0x1000])),
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                2,
+                &pack_u64s(&[0, 0x10000, 0x1000]),
+            ),
         );
         assert_eq!(r_uninit.result, RO_RESULT_INVALID_PROCESS);
 
@@ -533,7 +542,16 @@ mod tests {
             caller,
             sess,
             &mut mem,
-            &build_cmif_req(true, &[], &[], &[], &[], &[], 2, &pack_u64s(&[0, 0x20000, 0x1000])),
+            &build_cmif_req(
+                true,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                2,
+                &pack_u64s(&[0, 0x20000, 0x1000]),
+            ),
         );
         assert_eq!(r_nrr.result, ResultCode::SUCCESS);
 
@@ -543,12 +561,21 @@ mod tests {
             caller,
             sess,
             &mut mem,
-            &build_cmif_req(true, &[], &[], &[], &[], &[], 10, &pack_u64s(&[0, 0x30000, 0x2000])),
+            &build_cmif_req(
+                true,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                10,
+                &pack_u64s(&[0, 0x30000, 0x2000]),
+            ),
         );
         assert_eq!(r_nrr_ex.result, ResultCode::SUCCESS);
         assert_eq!(state.lock().expect("lock").nrr_entries.len(), 2);
 
-        let r_unrr = send_cmif(
+        let unload_nrr_reply = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -556,12 +583,12 @@ mod tests {
             &mut mem,
             &build_cmif_req(true, &[], &[], &[], &[], &[], 3, &pack_u64s(&[0, 0x20000])),
         );
-        assert_eq!(r_unrr.result, ResultCode::SUCCESS);
+        assert_eq!(unload_nrr_reply.result, ResultCode::SUCCESS);
         assert_eq!(state.lock().expect("lock").nrr_entries.len(), 1);
 
         // Closing the session cleans up remaining session NRR registrations.
         router.reclaim_session(&mut kernel, sess);
-        assert!(state.lock().expect("lock").nrr_entries.is_empty());
+        assert_eq!(state.lock().expect("lock").nrr_entries.len(), 0);
     }
 
     #[test]
@@ -623,16 +650,25 @@ mod tests {
         assert_eq!(r_mod.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
 
         // UnloadModule (cmd 1) also fails closed as Unimplemented.
-        let r_umod = send_cmif(
+        let unload_mod_reply = send_cmif(
             &mut router,
             &mut kernel,
             caller,
             sess,
             &mut mem,
-            &build_cmif_req(true, &[], &[], &[], &[], &[], 1, &pack_u64s(&[0, 0x10_0000])),
+            &build_cmif_req(
+                true,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                1,
+                &pack_u64s(&[0, 0x10_0000]),
+            ),
         );
-        assert_eq!(r_umod.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
-        assert!(state.lock().expect("lock").nro_entries.is_empty());
+        assert_eq!(unload_mod_reply.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        assert_eq!(state.lock().expect("lock").nro_entries.len(), 0);
         assert_eq!(router.gaps().len(), 2);
     }
 

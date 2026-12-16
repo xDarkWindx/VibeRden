@@ -448,9 +448,7 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         SvcId::UnmapTransferMemory => {
             handle_unmap_transfer_memory(spec, &ins, caller, ctx, kernel, host)
         }
-        SvcId::FlushEntireDataCache
-        | SvcId::FlushDataCache
-        | SvcId::FlushProcessDataCache => {
+        SvcId::FlushEntireDataCache | SvcId::FlushDataCache | SvcId::FlushProcessDataCache => {
             dispatch_cache_abi(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
@@ -488,9 +486,7 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             dispatch_thread_abi(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::GetThreadContext3 => {
-            Ok(handle_get_thread_context3(spec, &ins, caller, ctx, kernel))
-        }
+        SvcId::GetThreadContext3 => Ok(handle_get_thread_context3(spec, &ins, caller, ctx, kernel)),
         SvcId::SignalEvent
         | SvcId::ClearEvent
         | SvcId::ResetSignal
@@ -1383,16 +1379,17 @@ fn handle_map_physical_memory<R: SvcRegFile, H: SvcHostOps>(
     let size = ByteLen::new(ins[1]);
     let resp = kernel.dispatch_svc(caller, SvcRequest::MapPhysicalMemory { addr, size }, None);
     if let SvcEffect::PhysicalMemoryMapRequired { addr, size } = resp.effect {
-        let reservation = match kernel
-            .page_table_mut()
-            .begin_map_physical_memory(addr, size, |len| host.alloc_physical(len))
-        {
-            Ok(res) => res,
-            Err(err) => {
-                ctx.set_result_code(err.to_result_code());
-                return Ok(SvcOutcome::Continue);
-            }
-        };
+        let reservation =
+            match kernel
+                .page_table_mut()
+                .begin_map_physical_memory(addr, size, |len| host.alloc_physical(len))
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    ctx.set_result_code(err.to_result_code());
+                    return Ok(SvcOutcome::Continue);
+                }
+            };
 
         let receipt = match host.zero_physical(
             reservation.paddr,
@@ -4682,8 +4679,8 @@ mod tests {
 
     #[test]
     fn a64_and_a32_abi_dispatch_new_svcs() {
-        use crate::ipc::IpcRouter;
         use super::handle_svc_a32;
+        use crate::ipc::IpcRouter;
         use viberden_types::CpuContextA32;
 
         let (mut kernel, main_h, tls_va) = make_kernel_and_main();

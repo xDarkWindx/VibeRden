@@ -531,8 +531,7 @@ impl SharedFontManager {
         }
 
         let region = SharedFontType::from_u32(u32::from(font_type_raw))
-            .map(|ft| guard.region(ft))
-            .unwrap_or(FontRegion { offset: 0, size: 0 });
+            .map_or(FontRegion { offset: 0, size: 0 }, |ft| guard.region(ft));
         let available = region.size > 0
             && (region.offset as usize)
                 .checked_add(region.size as usize)

@@ -657,11 +657,7 @@ impl FileSystemProxy {
         }
     }
 
-    fn handle_create_save_data(
-        &self,
-        ctx: &IpcContext<'_>,
-        req: &IpcRequest<'_>,
-    ) -> IpcResponse {
+    fn handle_create_save_data(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             22 => {
                 if req.raw_in.len() < 0x90 {
@@ -809,7 +805,7 @@ impl ServiceHandler for FileSystemProxy {
                     IpcResponse::err(rc)
                 }
             }
-            2 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            2 | 67 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
             7 => {
                 if req.raw_in.len() < 16 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -828,7 +824,7 @@ impl ServiceHandler for FileSystemProxy {
                 always_move_handles: false,
             },
             22 | 23 | 37 => self.handle_create_save_data(ctx, req),
-            27 => IpcResponse::ok_raw(vec![1_u8]),
+            27 | 631 => IpcResponse::ok_raw(vec![1_u8]),
             32 => {
                 if req.raw_in.len() < 0x20 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -853,7 +849,7 @@ impl ServiceHandler for FileSystemProxy {
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
                     out_objects: vec![OutObject::Interface(Box::new(SaveDataInfoReader::new(
-                        Arc::clone(&self.save_data_fs),
+                        &self.save_data_fs,
                         SaveDataReaderFilter::SpaceId(space_id),
                     )))],
                     always_move_handles: false,
@@ -865,12 +861,11 @@ impl ServiceHandler for FileSystemProxy {
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
                 out_objects: vec![OutObject::Interface(Box::new(SaveDataInfoReader::new(
-                    Arc::clone(&self.save_data_fs),
+                    &self.save_data_fs,
                     SaveDataReaderFilter::CacheOnly,
                 )))],
                 always_move_handles: false,
             },
-            67 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
             83 => {
                 if req.raw_in.len() < 8 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -887,7 +882,6 @@ impl ServiceHandler for FileSystemProxy {
                 }
             }
             200 | 202 | 203 | 205 => self.handle_open_data_storage(ctx, req),
-            631 => IpcResponse::ok_raw(vec![1_u8]),
             1003 => {
                 self.auto_save_data_creation_disabled = true;
                 IpcResponse::ok()
@@ -1260,7 +1254,7 @@ impl SaveDataInfoReader {
     /// Creates a `SaveDataInfoReader` snapshotting entries from `save_data_fs` filtered by
     /// `filter`.
     #[must_use]
-    fn new(save_data_fs: SaveDataMap, filter: SaveDataReaderFilter) -> Self {
+    fn new(save_data_fs: &SaveDataMap, filter: SaveDataReaderFilter) -> Self {
         let mut entries = Vec::new();
         if let Ok(map) = save_data_fs.lock() {
             for (idx, &(space_id, attr)) in map.keys().enumerate() {
@@ -1302,38 +1296,35 @@ impl ServiceHandler for SaveDataInfoReader {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            0 => {
-                let Some(&cap) = req.buffer_b_lens.first() else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let max_entries = cap / 0x60;
-                let remaining = self.entries.len().saturating_sub(self.cursor);
-                let count = remaining.min(max_entries);
-                let Some(end) = self.cursor.checked_add(count) else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
-                };
-                let mut out_buf = Vec::with_capacity(count.saturating_mul(0x60));
-                if let Some(slice) = self.entries.get(self.cursor..end) {
-                    for entry in slice {
-                        out_buf.extend_from_slice(entry);
-                    }
-                }
-                self.cursor = end;
-                let count_u64 = u64::try_from(count).unwrap_or(0);
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: count_u64.to_le_bytes().to_vec(),
-                    out_buffers_b: vec![(0, out_buf)],
-                    out_buffers_c: Vec::new(),
-                    out_objects: Vec::new(),
-                    always_move_handles: false,
+        if req.cmd_id == 0 {
+            let Some(&cap) = req.buffer_b_lens.first() else {
+                return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            };
+            let max_entries = cap / 0x60;
+            let remaining = self.entries.len().saturating_sub(self.cursor);
+            let count = remaining.min(max_entries);
+            let Some(end) = self.cursor.checked_add(count) else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+            };
+            let mut out_buf = Vec::with_capacity(count.saturating_mul(0x60));
+            if let Some(slice) = self.entries.get(self.cursor..end) {
+                for entry in slice {
+                    out_buf.extend_from_slice(entry);
                 }
             }
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            self.cursor = end;
+            let count_u64 = u64::try_from(count).unwrap_or(0);
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: count_u64.to_le_bytes().to_vec(),
+                out_buffers_b: vec![(0, out_buf)],
+                out_buffers_c: Vec::new(),
+                out_objects: Vec::new(),
+                always_move_handles: false,
             }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }

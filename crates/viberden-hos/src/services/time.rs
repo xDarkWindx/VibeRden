@@ -694,9 +694,10 @@ impl TimeStaticService {
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let (Ok(user_ctx), Ok(net_ctx)) =
-            (<[u8; 0x20]>::try_from(user_ctx_slice), <[u8; 0x20]>::try_from(net_ctx_slice))
-        else {
+        let (Ok(user_ctx), Ok(net_ctx)) = (
+            <[u8; 0x20]>::try_from(user_ctx_slice),
+            <[u8; 0x20]>::try_from(net_ctx_slice),
+        ) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         self.build_clock_snapshot_response(ctx, req, time_type, &user_ctx, &net_ctx)

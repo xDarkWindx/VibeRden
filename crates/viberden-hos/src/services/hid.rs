@@ -1864,27 +1864,40 @@ pub const HID_SIXAXIS_DEFAULT_FUSION_PARAM2: f32 = 0.4;
 /// Maximum tracked `SixAxis` sensor handles per `IHidServer` session (`64`).
 pub const MAX_SIXAXIS_SENSOR_HANDLES: usize = 64;
 
+const SIXAXIS_FLAG_ACTIVATED: u8 = 1 << 0;
+const SIXAXIS_FLAG_STARTED: u8 = 1 << 1;
+const SIXAXIS_FLAG_FUSION_ENABLED: u8 = 1 << 2;
+const SIXAXIS_FLAG_UNALTERED_PASSTHROUGH: u8 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SixAxisSensorSessionState {
-    activated: bool,
-    started: bool,
-    fusion_enabled: bool,
+    flags: u8,
     fusion_param1: f32,
     fusion_param2: f32,
     zero_drift_mode: u32,
-    unaltered_passthrough: bool,
+}
+
+impl SixAxisSensorSessionState {
+    const fn has_flag(self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    fn set_flag(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
 }
 
 impl Default for SixAxisSensorSessionState {
     fn default() -> Self {
         Self {
-            activated: false,
-            started: false,
-            fusion_enabled: true,
+            flags: SIXAXIS_FLAG_FUSION_ENABLED,
             fusion_param1: HID_SIXAXIS_DEFAULT_FUSION_PARAM1,
             fusion_param2: HID_SIXAXIS_DEFAULT_FUSION_PARAM2,
             zero_drift_mode: 1, // Standard
-            unaltered_passthrough: false,
         }
     }
 }
@@ -2042,20 +2055,22 @@ impl HidSharedState {
     }
 }
 
+const HID_FLAG_VIBRATION_PERMITTED: u8 = 1 << 0;
+const HID_FLAG_PERMIT_VIBRATION_SESSION_ACTIVE: u8 = 1 << 1;
+const HID_FLAG_CONSOLE_SIXAXIS_STARTED: u8 = 1 << 2;
+const HID_FLAG_SEVEN_SIXAXIS_INITIALIZED: u8 = 1 << 3;
+const HID_FLAG_SEVEN_SIXAXIS_STARTED: u8 = 1 << 4;
+const HID_FLAG_GESTURE_ACTIVATED: u8 = 1 << 5;
+
 /// Horizon OS `hid::IHidServer` service handler.
 #[derive(Debug)]
 pub struct HidServer {
     shared: Arc<HidSharedState>,
-    vibration_permitted: bool,
-    permit_vibration_session_active: bool,
+    flags: u8,
     vibration_values: BTreeMap<u32, VibrationValue>,
     gc_erm_commands: BTreeMap<u32, u64>,
     sixaxis_sensors: BTreeMap<u32, SixAxisSensorSessionState>,
     seven_sixaxis_timestamp_resets: u64,
-    console_sixaxis_started: bool,
-    seven_sixaxis_initialized: bool,
-    seven_sixaxis_started: bool,
-    gesture_activated: bool,
     npad_style_update_event: Option<KernelObjectHandle>,
     sixaxis_lifo_shm: Option<KernelObjectHandle>,
 }
@@ -2078,18 +2093,25 @@ impl HidServer {
     pub const fn with_state(shared: Arc<HidSharedState>) -> Self {
         Self {
             shared,
-            vibration_permitted: true,
-            permit_vibration_session_active: false,
+            flags: HID_FLAG_VIBRATION_PERMITTED,
             vibration_values: BTreeMap::new(),
             gc_erm_commands: BTreeMap::new(),
             sixaxis_sensors: BTreeMap::new(),
             seven_sixaxis_timestamp_resets: 0,
-            console_sixaxis_started: false,
-            seven_sixaxis_initialized: false,
-            seven_sixaxis_started: false,
-            gesture_activated: false,
             npad_style_update_event: None,
             sixaxis_lifo_shm: None,
+        }
+    }
+
+    const fn has_flag(&self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    fn set_flag(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
         }
     }
 
@@ -2595,7 +2617,10 @@ impl HidServer {
                     && idx < HID_NPAD_PLAYER_SLOT_COUNT
                 {
                     self.shared.inner.lock().is_ok_and(|g| {
-                        g.unintended_home_protection.get(idx).copied().unwrap_or(false)
+                        g.unintended_home_protection
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(false)
                     })
                 } else {
                     false
@@ -2603,8 +2628,7 @@ impl HidServer {
                 IpcResponse::ok_raw(vec![u8::from(enabled)])
             }
             132 => {
-                let (Some(&flag), Some(npad_id)) =
-                    (req.raw_in.first(), read_u32_le(req.raw_in, 4))
+                let (Some(&flag), Some(npad_id)) = (req.raw_in.first(), read_u32_le(req.raw_in, 4))
                 else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
@@ -2738,7 +2762,7 @@ impl HidServer {
                 };
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
-                        state.activated = matches!(req.cmd_id, 60 | 63);
+                        state.set_flag(SIXAXIS_FLAG_ACTIVATED, matches!(req.cmd_id, 60 | 63));
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
@@ -2753,7 +2777,7 @@ impl HidServer {
                 }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
-                        state.started = req.cmd_id == 66;
+                        state.set_flag(SIXAXIS_FLAG_STARTED, req.cmd_id == 66);
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
@@ -2769,7 +2793,7 @@ impl HidServer {
                 let enabled = self
                     .sixaxis_sensors
                     .get(&handle)
-                    .is_none_or(|s| s.fusion_enabled);
+                    .is_none_or(|s| s.has_flag(SIXAXIS_FLAG_FUSION_ENABLED));
                 IpcResponse::ok_raw(vec![u8::from(enabled)])
             }
             69 => {
@@ -2782,7 +2806,7 @@ impl HidServer {
                 }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
-                        state.fusion_enabled = (flag & 1) != 0;
+                        state.set_flag(SIXAXIS_FLAG_FUSION_ENABLED, (flag & 1) != 0);
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
@@ -2842,7 +2866,7 @@ impl HidServer {
                 }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
-                        state.fusion_enabled = true;
+                        state.set_flag(SIXAXIS_FLAG_FUSION_ENABLED, true);
                         state.fusion_param1 = HID_SIXAXIS_DEFAULT_FUSION_PARAM1;
                         state.fusion_param2 = HID_SIXAXIS_DEFAULT_FUSION_PARAM2;
                         IpcResponse::ok()
@@ -2928,7 +2952,7 @@ impl HidServer {
                 }
                 match self.get_or_insert_sixaxis_mut(handle) {
                     Ok(state) => {
-                        state.unaltered_passthrough = (flag & 1) != 0;
+                        state.set_flag(SIXAXIS_FLAG_UNALTERED_PASSTHROUGH, (flag & 1) != 0);
                         IpcResponse::ok()
                     }
                     Err(rc) => IpcResponse::err(rc),
@@ -2944,7 +2968,7 @@ impl HidServer {
                 let enabled = self
                     .sixaxis_sensors
                     .get(&handle)
-                    .is_some_and(|s| s.unaltered_passthrough);
+                    .is_some_and(|s| s.has_flag(SIXAXIS_FLAG_UNALTERED_PASSTHROUGH));
                 IpcResponse::ok_raw(vec![u8::from(enabled)])
             }
             87 => {
@@ -3016,14 +3040,14 @@ impl HidServer {
                 if req.raw_in.len() < 16 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                self.console_sixaxis_started = req.cmd_id == 301;
+                self.set_flag(HID_FLAG_CONSOLE_SIXAXIS_STARTED, req.cmd_id == 301);
                 IpcResponse::ok()
             }
             304 | 305 => {
                 if read_u64_le(req.raw_in, 0).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                self.seven_sixaxis_started = req.cmd_id == 304;
+                self.set_flag(HID_FLAG_SEVEN_SIXAXIS_STARTED, req.cmd_id == 304);
                 IpcResponse::ok()
             }
             306 => {
@@ -3040,14 +3064,14 @@ impl HidServer {
                 if req.copy_handles.len() < 2 {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
                 }
-                self.seven_sixaxis_initialized = true;
+                self.set_flag(HID_FLAG_SEVEN_SIXAXIS_INITIALIZED, true);
                 IpcResponse::ok()
             }
             307 => {
                 if read_u64_le(req.raw_in, 0).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                self.seven_sixaxis_initialized = false;
+                self.set_flag(HID_FLAG_SEVEN_SIXAXIS_INITIALIZED, false);
                 IpcResponse::ok()
             }
             310 => {
@@ -3075,7 +3099,7 @@ impl HidServer {
         {
             return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         }
-        let effective = if self.vibration_permitted {
+        let effective = if self.has_flag(HID_FLAG_VIBRATION_PERMITTED) {
             val
         } else {
             VibrationValue::DEFAULT
@@ -3101,7 +3125,7 @@ impl HidServer {
         let Some(handle) = read_u32_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let val = if self.vibration_permitted {
+        let val = if self.has_flag(HID_FLAG_VIBRATION_PERMITTED) {
             self.vibration_values
                 .get(&handle)
                 .copied()
@@ -3154,7 +3178,7 @@ impl HidServer {
             staged.insert(handle, val);
         }
         for (handle, val) in staged {
-            let effective = if self.vibration_permitted {
+            let effective = if self.has_flag(HID_FLAG_VIBRATION_PERMITTED) {
                 val
             } else {
                 VibrationValue::DEFAULT
@@ -3211,7 +3235,7 @@ impl ServiceHandler for HidServer {
                 if req.raw_in.len() < 16 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                self.gesture_activated = true;
+                self.set_flag(HID_FLAG_GESTURE_ACTIVATED, true);
                 IpcResponse::ok()
             }
             92 => IpcResponse::ok(),
@@ -3245,11 +3269,11 @@ impl ServiceHandler for HidServer {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                self.vibration_permitted = flag != 0;
+                self.set_flag(HID_FLAG_VIBRATION_PERMITTED, flag != 0);
                 IpcResponse::ok()
             }
             // IsVibrationPermitted (205): returns current vibration permission boolean.
-            205 => IpcResponse::ok_raw(vec![u8::from(self.vibration_permitted)]),
+            205 => IpcResponse::ok_raw(vec![u8::from(self.has_flag(HID_FLAG_VIBRATION_PERMITTED))]),
             // SendVibrationValues (206): validates and stores batched per-device vibration state.
             206 => self.handle_send_vibration_values(req),
             // SendVibrationGcErmCommand (207): stores GC ERM command for device handle (capped).
@@ -3280,12 +3304,12 @@ impl ServiceHandler for HidServer {
                 if read_u64_le(req.raw_in, 0).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                self.permit_vibration_session_active = true;
+                self.set_flag(HID_FLAG_PERMIT_VIBRATION_SESSION_ACTIVE, true);
                 IpcResponse::ok()
             }
             // EndPermitVibrationSession (210).
             210 => {
-                self.permit_vibration_session_active = false;
+                self.set_flag(HID_FLAG_PERMIT_VIBRATION_SESSION_ACTIVE, false);
                 IpcResponse::ok()
             }
             // IsVibrationDeviceMounted (211): returns mounted = true.
@@ -6164,14 +6188,26 @@ mod tests {
                 .result,
             ResultCode::SUCCESS
         );
-        assert!(raw_srv.sixaxis_sensors.get(&handle).expect("h").started);
+        assert!(
+            raw_srv
+                .sixaxis_sensors
+                .get(&handle)
+                .expect("h")
+                .has_flag(SIXAXIS_FLAG_STARTED)
+        );
         assert_eq!(
             raw_srv
                 .handle_sixaxis_cmd(&make_sixaxis_raw_req(67, &h_bytes))
                 .result,
             ResultCode::SUCCESS
         );
-        assert!(!raw_srv.sixaxis_sensors.get(&handle).expect("h").started);
+        assert!(
+            !raw_srv
+                .sixaxis_sensors
+                .get(&handle)
+                .expect("h")
+                .has_flag(SIXAXIS_FLAG_STARTED)
+        );
         assert_eq!(
             raw_srv
                 .handle_sixaxis_cmd(&make_sixaxis_raw_req(310, &[0u8; 8]))
@@ -6876,11 +6912,17 @@ mod tests {
             Some(1_u32.to_le_bytes().as_slice())
         );
         assert_eq!(
-            env.cmd(82, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            env.cmd(82, &sixaxis_handle.to_le_bytes())
+                .raw_out
+                .first()
+                .copied(),
             Some(1)
         );
         assert_eq!(
-            env.cmd(83, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            env.cmd(83, &sixaxis_handle.to_le_bytes())
+                .raw_out
+                .first()
+                .copied(),
             Some(0)
         );
 
@@ -6890,7 +6932,10 @@ mod tests {
         raw_84.extend_from_slice(&1_u64.to_le_bytes()); // aruid at 8
         assert_eq!(env.cmd(84, &raw_84).result, ResultCode::SUCCESS);
         assert_eq!(
-            env.cmd(85, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            env.cmd(85, &sixaxis_handle.to_le_bytes())
+                .raw_out
+                .first()
+                .copied(),
             Some(1)
         );
 
@@ -6905,7 +6950,16 @@ mod tests {
             env.caller,
             env.hid_sess,
             &mut env.mem,
-            &build_cmif_req(false, &[], &[], &[], &b_desc, &[], 87, &sixaxis_handle.to_le_bytes()),
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &b_desc,
+                &[],
+                87,
+                &sixaxis_handle.to_le_bytes(),
+            ),
         );
         assert_eq!(r87.result, ResultCode::SUCCESS);
 
@@ -6919,7 +6973,16 @@ mod tests {
             env.caller,
             env.hid_sess,
             &mut env.mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &c_desc, 88, &sixaxis_handle.to_le_bytes()),
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &c_desc,
+                88,
+                &sixaxis_handle.to_le_bytes(),
+            ),
         );
         assert_eq!(r88.result, ResultCode::SUCCESS);
         assert_eq!(
@@ -6941,7 +7004,10 @@ mod tests {
         assert_eq!(env.cmd(130, &raw_pair).result, ResultCode::SUCCESS);
         assert_eq!(env.cmd(130, &raw_pair).result, ResultCode::SUCCESS);
         for cmd in [126_u32, 127, 136] {
-            assert_eq!(env.cmd(cmd, &1_u64.to_le_bytes()).result, ResultCode::SUCCESS);
+            assert_eq!(
+                env.cmd(cmd, &1_u64.to_le_bytes()).result,
+                ResultCode::SUCCESS
+            );
         }
 
         let mut raw_132 = Vec::new();
@@ -6995,7 +7061,10 @@ mod tests {
             env.cmd(208, &1_u32.to_le_bytes()).raw_out.get(0..8),
             Some(0xCAFE_BABE_u64.to_le_bytes().as_slice())
         );
-        assert_eq!(env.cmd(209, &1_u64.to_le_bytes()).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(209, &1_u64.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
         assert_eq!(env.cmd(210, &[]).result, ResultCode::SUCCESS);
         assert_eq!(
             env.cmd(211, &1_u32.to_le_bytes()).raw_out.first().copied(),

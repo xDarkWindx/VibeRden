@@ -522,7 +522,7 @@ pub struct SystemSettingsState {
     pub audio_output_modes: [u32; 6],
     /// Device timezone location name (`0x24` bytes, `"UTC"` by default).
     pub device_time_zone_location_name: [u8; TIMEZONE_LOCATION_NAME_SIZE],
-    /// Primary album storage (`0` = Nand, `1` = SdCard).
+    /// Primary album storage (`0` = `Nand`, `1` = `SdCard`).
     pub primary_album_storage: u32,
     /// Device nickname (`0x80` bytes, `"VibeRden"` by default).
     pub device_nickname: [u8; DEVICE_NICKNAME_SIZE],
@@ -774,7 +774,7 @@ impl SystemSettingsServer {
         IpcResponse::ok()
     }
 
-    fn handle_get_settings_item_value_size(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_get_settings_item_value_size(req: &IpcRequest<'_>) -> IpcResponse {
         let (Some(cat_buf), Some(name_buf)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -785,7 +785,7 @@ impl SystemSettingsServer {
         IpcResponse::ok_raw(size_u64.to_le_bytes().to_vec())
     }
 
-    fn handle_get_settings_item_value(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_get_settings_item_value(req: &IpcRequest<'_>) -> IpcResponse {
         let (Some(cat_buf), Some(name_buf)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -924,8 +924,8 @@ impl ServiceHandler for SystemSettingsServer {
                 Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
             },
             36 => self.handle_set_vibration_volume(req),
-            37 => self.handle_get_settings_item_value_size(req),
-            38 => self.handle_get_settings_item_value(req),
+            37 => Self::handle_get_settings_item_value_size(req),
+            38 => Self::handle_get_settings_item_value(req),
             39 => match self.state.lock() {
                 Ok(g) => IpcResponse::ok_raw(g.tv_settings.to_vec()),
                 Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
@@ -1209,26 +1209,36 @@ fn decode_cstr(bytes: &[u8]) -> &str {
 fn lookup_settings_item(category: &str, name: &str) -> Option<&'static [u8]> {
     match (category, name) {
         ("hbloader", "applet_heap_size") => Some(&[0, 0, 0, 0, 0, 0, 0, 0]),
-        ("hbloader", "applet_heap_reservation_size") => {
-            Some(&[0, 0, 0x60, 0x08, 0, 0, 0, 0])
-        }
+        ("hbloader", "applet_heap_reservation_size") => Some(&[0, 0, 0x60, 0x08, 0, 0, 0, 0]),
         ("time", "notify_time_to_fs_interval_seconds") => Some(&[0x58, 0x02, 0x00, 0x00]),
         ("time", "standard_network_clock_sufficient_accuracy_minutes") => {
             Some(&[0xC0, 0xA8, 0x00, 0x00])
         }
         ("time", "standard_steady_clock_rtc_update_interval_minutes") => Some(&[5, 0, 0, 0]),
-        ("time", "standard_steady_clock_test_offset_minutes") => Some(&[0, 0, 0, 0]),
+        ("time", "standard_steady_clock_test_offset_minutes")
+        | ("hid_debug", "failure_firmware_update") => Some(&[0, 0, 0, 0]),
         ("time", "standard_user_clock_initial_year") => Some(&[0xE9, 0x07, 0x00, 0x00]),
         ("hid", "has_rail_interface" | "has_sio_mcu")
-        | ("hid_debug", "enables_debugpad" | "manages_devices" | "manages_touch_ic_i2c"
-            | "enables_rail" | "force_handheld") => Some(&[1]),
-        ("hid_debug", "emulate_future_device" | "emulate_mcu_hardware_error"
-            | "emulate_firmware_update_failure" | "ble_disabled" | "dscale_disabled"
-            | "touch_firmware_auto_update_disabled")
+        | (
+            "hid_debug",
+            "enables_debugpad"
+            | "manages_devices"
+            | "manages_touch_ic_i2c"
+            | "enables_rail"
+            | "force_handheld",
+        ) => Some(&[1]),
+        (
+            "hid_debug",
+            "emulate_future_device"
+            | "emulate_mcu_hardware_error"
+            | "emulate_firmware_update_failure"
+            | "ble_disabled"
+            | "dscale_disabled"
+            | "touch_firmware_auto_update_disabled",
+        )
         | ("mii", "is_db_test_mode_enabled")
         | ("settings_debug", "is_debug_mode_enabled")
         | ("err", "applet_auto_close") => Some(&[0]),
-        ("hid_debug", "failure_firmware_update") => Some(&[0, 0, 0, 0]),
         ("hid_debug", "disabled_features_per_id") => Some(&[0_u8; 0xA8]),
         _ => None,
     }

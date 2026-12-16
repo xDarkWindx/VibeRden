@@ -4836,8 +4836,40 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
     gs_idx_cfg.device_caps.supports_geometry_shader = true;
     let res_gs_idx = translate_maxwell_to_spirv(&gs_indexed_ald, &gs_idx_cfg).unwrap();
     assert_spirv_val_ok("w24b_gs_indexed_ald", &res_gs_idx.spirv);
+}
 
-    // 3b. ISBERD (0xEFD0) pass-through and .SKEW in GS validate cleanly with spirv-val (#298 [D6]).
+#[test]
+fn spirv_val_validates_w26d_gs_isberd_and_out_errors() {
+    let gs_hdr = MaxwellHeader::synthetic_geometry(
+        viberden_shader::GeometryOutputTopology::TriangleStrip,
+        3,
+        2,
+        0xF,
+    );
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let mut fs_geom_cfg = TranslateConfig::default();
+    fs_geom_cfg.device_caps.supports_geometry_shader = true;
+    let enc_ald_v = |dst: u64, vreg: u64, off: u64, elems_m1: u64| -> u64 {
+        (0xEFD8u64 << 48)
+            | (elems_m1 << 47)
+            | (vreg << 39)
+            | (off << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | dst
+    };
+    let enc_ast = |src: u64, off: u64, elems_m1: u64| -> u64 {
+        (0xEFF0u64 << 48) | (elems_m1 << 47) | (off << 20) | PRED_PT | (255u64 << 8) | src
+    };
+    let enc_out_imm = |emit: bool, cut: bool, stream: u64| -> u64 {
+        (0xF6E0u64 << 48)
+            | (u64::from(cut) << 40)
+            | (u64::from(emit) << 39)
+            | ((stream & 0xF_FFFF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | 255
+    };
     let enc_isberd = |dst: u64, src: u64, skew: bool| -> u64 {
         (0xEFD0u64 << 48) | (u64::from(skew) << 31) | PRED_PT | (src << 8) | dst
     };
@@ -4856,7 +4888,7 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
         ],
     );
     let mut gs_isberd_cfg = TranslateConfig {
-        geometry_input_topology: GeometryInputTopology::Triangles,
+        geometry_input_topology: viberden_shader::GeometryInputTopology::Triangles,
         ..TranslateConfig::default()
     };
     gs_isberd_cfg.device_caps.supports_geometry_shader = true;
@@ -5186,7 +5218,8 @@ fn spirv_val_validates_tmml_sr_invocation_info_indexed_ald_ipa_and_tld4_ptp() {
     let cfg = TranslateConfig::default();
 
     // 1. TMML (OpImageQueryLod = 105) in Fragment validates with spirv-val.
-    let tmml_2d = (0xDF60u64 << 48) | (0xCu64 << 31) | (2u64 << 28) | (10u64 << 36) | PRED_PT | (2u64 << 8);
+    let tmml_2d =
+        (0xDF58u64 << 48) | (3u64 << 31) | (2u64 << 28) | (10u64 << 36) | PRED_PT | (2u64 << 8);
     let tmml_stream = build_stream(
         fs_hdr,
         &[
@@ -5203,12 +5236,18 @@ fn spirv_val_validates_tmml_sr_invocation_info_indexed_ald_ipa_and_tld4_ptp() {
     let s2r_inv_info = (0xF0C8u64 << 48) | (29u64 << 20) | PRED_PT;
     let mut tess_cfg = TranslateConfig::default();
     tess_cfg.device_caps.supports_tessellation_shader = true;
-    let tcs_stream = build_stream(MaxwellHeader::synthetic_tess_control(3), &[s2r_inv_info, enc_exit()]);
-    let tcs_res = translate_maxwell_to_spirv(&tcs_stream, &tess_cfg).unwrap();
-    assert_spirv_val_ok("tcs_sr_invocation_info", &tcs_res.spirv);
-    let tes_stream = build_stream(MaxwellHeader::synthetic_tess_eval(0xF), &[s2r_inv_info, enc_exit()]);
-    let tes_res = translate_maxwell_to_spirv(&tes_stream, &tess_cfg).unwrap();
-    assert_spirv_val_ok("tes_sr_invocation_info", &tes_res.spirv);
+    let tess_ctrl_stream = build_stream(
+        MaxwellHeader::synthetic_tess_control(3),
+        &[s2r_inv_info, enc_exit()],
+    );
+    let tess_ctrl_res = translate_maxwell_to_spirv(&tess_ctrl_stream, &tess_cfg).unwrap();
+    assert_spirv_val_ok("tcs_sr_invocation_info", &tess_ctrl_res.spirv);
+    let tess_eval_stream = build_stream(
+        MaxwellHeader::synthetic_tess_eval(0xF),
+        &[s2r_inv_info, enc_exit()],
+    );
+    let tess_eval_res = translate_maxwell_to_spirv(&tess_eval_stream, &tess_cfg).unwrap();
+    assert_spirv_val_ok("tes_sr_invocation_info", &tess_eval_res.spirv);
 
     // 3. Indexed ALD (Vertex) & Indexed IPA (Fragment) validate with spirv-val (scalar OpSelect in SPIR-V 1.3).
     let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
@@ -5223,8 +5262,22 @@ fn spirv_val_validates_tmml_sr_invocation_info_indexed_ald_ipa_and_tld4_ptp() {
     assert_spirv_val_ok("fs_indexed_ipa", &fs_idx_res.spirv);
 
     // 4. TLD4.PTP (2D ok with supports_image_gather_extended, Cube rejected).
-    let tld4_ptp_2d = (0xC800u64 << 48) | (2u64 << 54) | (7u64 << 51) | (2u64 << 28) | (10u64 << 36) | PRED_PT | (4u64 << 20) | (2u64 << 8);
-    let tld4_ptp_cube = (0xC800u64 << 48) | (2u64 << 54) | (7u64 << 51) | (4u64 << 28) | (10u64 << 36) | PRED_PT | (4u64 << 20) | (2u64 << 8);
+    let tld4_ptp_2d = (0xC800u64 << 48)
+        | (2u64 << 54)
+        | (7u64 << 51)
+        | (2u64 << 28)
+        | (10u64 << 36)
+        | PRED_PT
+        | (4u64 << 20)
+        | (2u64 << 8);
+    let tld4_ptp_cube = (0xC800u64 << 48)
+        | (2u64 << 54)
+        | (7u64 << 51)
+        | (6u64 << 28)
+        | (10u64 << 36)
+        | PRED_PT
+        | (4u64 << 20)
+        | (2u64 << 8);
     let mut gather_cfg = TranslateConfig::default();
     gather_cfg.device_caps.supports_image_gather_extended = true;
     let tld4_2d_stream = build_stream(

@@ -69,9 +69,9 @@ pub enum MmModule {
     Gpu = 1,
     /// EMC (`2`).
     Emc = 2,
-    /// SYS_BUS (`3`).
+    /// `SYS_BUS` (`3`).
     SysBus = 3,
-    /// M_SELECT (`4`).
+    /// `M_SELECT` (`4`).
     MSelect = 4,
     /// NVDEC (`5`).
     Nvdec = 5,
@@ -437,7 +437,10 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &pack_u32s(&[1, 0, 1])),
         );
         assert_eq!(r_init.result, ResultCode::SUCCESS);
-        assert_eq!(r_init.raw_out.get(..4), Some(1_u32.to_le_bytes().as_slice()));
+        assert_eq!(
+            r_init.raw_out.get(..4),
+            Some(1_u32.to_le_bytes().as_slice())
+        );
 
         // SetAndWait (6) and Get (7).
         let r_set = send_cmif(
@@ -491,7 +494,10 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &pack_u32s(&[1])),
         );
-        assert_eq!(r_get2.raw_out.get(..4), Some(0_u32.to_le_bytes().as_slice()));
+        assert_eq!(
+            r_get2.raw_out.get(..4),
+            Some(0_u32.to_le_bytes().as_slice())
+        );
 
         // InitializeOld (0), SetAndWaitOld (2), GetOld (3), FinalizeOld (1).
         assert_eq!(
@@ -513,7 +519,16 @@ mod tests {
                 caller,
                 sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &pack_u32s(&[0, 1020, 1785])),
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    2,
+                    &pack_u32s(&[0, 1020, 1785])
+                ),
             )
             .result,
             ResultCode::SUCCESS
@@ -542,7 +557,7 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
-        assert!(state.lock().expect("lock").sessions.is_empty());
+        assert_eq!(state.lock().expect("lock").sessions.len(), 0);
     }
 
     #[test]

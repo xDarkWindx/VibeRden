@@ -1141,10 +1141,10 @@ mod tests {
 
     #[test]
     fn cset_and_csetp_lowering() {
-        let cset_t = (0x5098u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 1;
+        let cset_to_reg = (0x5098u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 1;
         let cset_bf_f = (0x5098u64 << 48) | (1u64 << 44) | (7u64 << 39) | PT | 2;
-        let csetp_t = (0x50A0u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 0x0F;
-        let ir = lower_fs(&[cset_t, cset_bf_f, csetp_t, EXIT]).unwrap();
+        let cset_to_pred = (0x50A0u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 0x0F;
+        let ir = lower_fs(&[cset_to_reg, cset_bf_f, cset_to_pred, EXIT]).unwrap();
         assert!(ir.iter().any(|(_, i)| *i == Inst::ConstU32(0xFFFF_FFFF)));
         assert!(ir.iter().any(|(_, i)| *i == Inst::ConstU32(0x3F80_0000)));
         assert!(ir.iter().any(|(_, i)| matches!(i, Inst::LogicalNot(_))));

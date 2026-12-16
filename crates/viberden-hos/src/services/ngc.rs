@@ -371,7 +371,9 @@ mod tests {
         let s1 = Arc::clone(&state);
         router
             .registry_mut()
-            .register("ngc:u", move || Box::new(NgcService::with_state(Arc::clone(&s1))))
+            .register("ngc:u", move || {
+                Box::new(NgcService::with_state(Arc::clone(&s1)))
+            })
             .expect("register ngc:u");
 
         let (_gh1, ngc_sess) = open_direct_session(&mut kernel, &mut router, "ngc:u");

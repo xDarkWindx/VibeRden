@@ -1831,8 +1831,7 @@ impl KPageTable {
             }));
         };
 
-        let mut holes: Vec<(GuestVAddr, GuestPAddr, ByteLen)> =
-            Vec::with_capacity(holes_raw.len());
+        let mut holes: Vec<(GuestVAddr, GuestPAddr, ByteLen)> = Vec::with_capacity(holes_raw.len());
         let mut paddr_offset = 0_u64;
         for &(hole_start, hole_len_u64) in &holes_raw {
             let hole_va = GuestVAddr::new(hole_start);
@@ -2121,7 +2120,10 @@ impl KPageTable {
         state: MemoryState,
         permission: MemoryPermission,
     ) -> Result<MappingChangeBatch, PageTableError> {
-        if !matches!(state, MemoryState::Transferred | MemoryState::SharedTransferred) {
+        if !matches!(
+            state,
+            MemoryState::Transferred | MemoryState::SharedTransferred
+        ) {
             return Err(PageTableError::InvalidCurrentMemory {
                 addr,
                 len: ByteLen::ZERO,
@@ -2206,9 +2208,7 @@ impl KPageTable {
 
         let runs = self.collect_mapped_runs(start, end)?;
         for run in &runs {
-            if run.region.state != expected_state
-                || run.region.attribute != MemoryAttribute::NONE
-            {
+            if run.region.state != expected_state || run.region.attribute != MemoryAttribute::NONE {
                 return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
             }
         }
@@ -4930,7 +4930,9 @@ mod tests {
                 .get()
                 .saturating_add(GUEST_PAGE_SIZE),
         );
-        let over_err = pt.validate_map_physical_memory(alias_va, over_pool).unwrap_err();
+        let over_err = pt
+            .validate_map_physical_memory(alias_va, over_pool)
+            .unwrap_err();
         assert_eq!(over_err.to_result_code(), ResultCode::KERNEL_LIMIT_REACHED);
 
         // Unmap on empty range succeeds with None and leaves mapped_physical_memory_size at 0.
@@ -4952,7 +4954,10 @@ mod tests {
         assert_eq!(pt.used_memory_size(), map_size);
 
         // (a) Mapping fully already-mapped range succeeds with 0 additional bytes charged.
-        assert_eq!(pt.validate_map_physical_memory(alias_va, map_size), Ok(ByteLen::ZERO));
+        assert_eq!(
+            pt.validate_map_physical_memory(alias_va, map_size),
+            Ok(ByteLen::ZERO)
+        );
         assert_eq!(pt.mapped_physical_memory_size(), map_size);
 
         // (b) Mapping partial range [alias_va, alias_va + 2 * map_size) charges only the unmapped hole.
@@ -4976,11 +4981,17 @@ mod tests {
 
         // Unmap first half, then (d) unmap across [alias_va, alias_va + 2 * map_size) refunds only
         // the remaining mapped half.
-        let half_unmap = pt.unmap_physical_memory(alias_va, map_size).unwrap().unwrap();
+        let half_unmap = pt
+            .unmap_physical_memory(alias_va, map_size)
+            .unwrap()
+            .unwrap();
         published.apply_batch(&half_unmap).unwrap();
         assert_eq!(pt.mapped_physical_memory_size(), map_size);
 
-        let hole_unmap = pt.unmap_physical_memory(alias_va, double_size).unwrap().unwrap();
+        let hole_unmap = pt
+            .unmap_physical_memory(alias_va, double_size)
+            .unwrap()
+            .unwrap();
         published.apply_batch(&hole_unmap).unwrap();
         assert_eq!(pt.mapped_physical_memory_size(), ByteLen::ZERO);
 
@@ -5006,7 +5017,11 @@ mod tests {
         assert_eq!(info.permission, MemoryPermission::READ_WRITE);
 
         let unmap_batch = pt
-            .unmap_transfer_memory(tmem_va, ByteLen::new(0x2000), MemoryState::SharedTransferred)
+            .unmap_transfer_memory(
+                tmem_va,
+                ByteLen::new(0x2000),
+                MemoryState::SharedTransferred,
+            )
             .unwrap();
         published.apply_batch(&unmap_batch).unwrap();
         let (free_info, _) = pt.query_memory(tmem_va);

@@ -4295,6 +4295,8 @@ mod tests {
 
     #[test]
     fn compute_translate_config_sets_local_size_from_qmd() {
+        const OP_EXECUTION_MODE: u32 = 16;
+        const EXEC_MODE_LOCAL_SIZE: u32 = 17;
         let base = TranslateConfig::default();
         let qmd = sample_qmd([1, 1, 1], [8, 4, 2], 0);
         let cfg = build_compute_translate_config(&base, &qmd);
@@ -4304,8 +4306,6 @@ mod tests {
         let cfg_clamped = build_compute_translate_config(&base, &qmd_zero);
         assert_eq!(cfg_clamped.compute_local_size, [1, 3, 1]);
 
-        const OP_EXECUTION_MODE: u32 = 16;
-        const EXEC_MODE_LOCAL_SIZE: u32 = 17;
         let code = pack_bundles(&[enc_mov32i(0, 1), enc_exit()]);
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
         let tr = sink.translate_compute_cached(&qmd, &code).unwrap();

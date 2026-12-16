@@ -133,7 +133,12 @@ impl LowerCtx<'_> {
         )
     }
 
-    fn extract_int_half(&mut self, value: ValueId, half: u64, offset: u32) -> Result<ValueId, ShaderError> {
+    fn extract_int_half(
+        &mut self,
+        value: ValueId,
+        half: u64,
+        offset: u32,
+    ) -> Result<ValueId, ShaderError> {
         match half {
             0 => Ok(value),
             1 => {

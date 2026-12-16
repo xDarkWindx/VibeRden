@@ -336,7 +336,7 @@ impl LowerCtx<'_> {
                                 signed: false,
                             },
                         );
-                        self.emit_ldc_segmented_dynamic(dest, dyn_bank, dyn_off, size, guard)?;
+                        self.emit_ldc_segmented_dynamic(dest, dyn_bank, dyn_off, size, guard);
                     }
                     return Ok(());
                 }
@@ -592,7 +592,7 @@ impl LowerCtx<'_> {
         addr: ValueId,
         size: u64,
         guard: Option<ValueId>,
-    ) -> Result<(), ShaderError> {
+    ) {
         let mask = self.const_u32(!3u32);
         let aligned_addr = if size < 4 {
             self.emit(Some(IrType::U32), Inst::BitAnd(addr, mask))
@@ -653,32 +653,40 @@ impl LowerCtx<'_> {
                 );
             }
         }
-        if size < 4 {
-            let c3 = self.const_u32(3);
-            let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(addr, c3));
-            let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
-            let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
-            let signed = (size & 1) != 0;
-            let v = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: acc0,
-                    offset: bit_off,
-                    count: bit_cnt,
-                    signed,
-                },
-            );
-            self.write_u32(dest, v, guard);
-        } else if size == 4 {
-            self.write_u32(dest, acc0, guard);
-        } else {
-            self.write_u32(dest, acc0, guard);
-            self.write_u32(dest.saturating_add(1), acc1, guard);
+        match size.cmp(&4) {
+            std::cmp::Ordering::Less => {
+                let c3 = self.const_u32(3);
+                let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(addr, c3));
+                let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+                let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
+                let signed = (size & 1) != 0;
+                let v = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: acc0,
+                        offset: bit_off,
+                        count: bit_cnt,
+                        signed,
+                    },
+                );
+                self.write_u32(dest, v, guard);
+            }
+            std::cmp::Ordering::Equal => {
+                self.write_u32(dest, acc0, guard);
+            }
+            std::cmp::Ordering::Greater => {
+                self.write_u32(dest, acc0, guard);
+                self.write_u32(dest.saturating_add(1), acc1, guard);
+            }
         }
-        Ok(())
     }
 
-    fn lower_al2p(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+    fn lower_al2p(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
         let bitsize = (raw >> 47) & 3;
         if bitsize != 0 {
             return Err(ShaderError::UnsupportedFeature {
@@ -795,7 +803,11 @@ impl LowerCtx<'_> {
                         vertex,
                     },
                 );
-                self.write_f32(dest.saturating_add(u8::try_from(e).unwrap_or(0)), val, guard);
+                self.write_f32(
+                    dest.saturating_add(u8::try_from(e).unwrap_or(0)),
+                    val,
+                    guard,
+                );
             }
             return Ok(());
         }

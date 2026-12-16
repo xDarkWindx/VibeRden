@@ -459,7 +459,7 @@ impl AccountService {
         IpcResponse::ok()
     }
 
-    fn handle_store_save_data_thumbnail(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_store_save_data_thumbnail(req: &IpcRequest<'_>) -> IpcResponse {
         let Some(uid) = read_user_id(req.raw_in) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -573,7 +573,7 @@ impl ServiceHandler for AccountService {
                     always_move_handles: false,
                 }
             }
-            110 => self.handle_store_save_data_thumbnail(req),
+            110 => Self::handle_store_save_data_thumbnail(req),
             2 | 3 | 60 | 140 => self.handle_list_users(req),
             131 | 141 if !self.is_u1 => self.handle_list_users(req),
             150 if !self.is_u1 => IpcResponse::ok_raw(vec![0_u8]),
@@ -772,12 +772,11 @@ impl ServiceHandler for ManagerForSystemService {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => IpcResponse::ok(),
+            0 | 3 | 4 => IpcResponse::ok(),
             1 => {
                 let bytes: [u8; 8] = self.user_id[..8].try_into().unwrap_or([0; 8]);
                 IpcResponse::ok_raw(u64::from_le_bytes(bytes).to_le_bytes().to_vec())
             }
-            3 | 4 => IpcResponse::ok(),
             143 => IpcResponse::ok_raw(vec![0u8; 16]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);

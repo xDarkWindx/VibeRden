@@ -1095,11 +1095,8 @@ const BCAT_CREATOR_CMDS: &[CommandCatalogEntry] = &[
     cmd!(4, "CreateDeliveryCacheProgressServiceWithApplicationId"),
 ];
 
-const BCAT_DIRECTORY_SERVICE_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "Open"),
-    cmd!(1, "Read"),
-    cmd!(2, "GetCount"),
-];
+const BCAT_DIRECTORY_SERVICE_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "Open"), cmd!(1, "Read"), cmd!(2, "GetCount")];
 
 const BCAT_FILE_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "Open"),
@@ -1108,10 +1105,8 @@ const BCAT_FILE_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(3, "GetDigest"),
 ];
 
-const BCAT_PROGRESS_SERVICE_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "GetEvent"),
-    cmd!(1, "GetImpl"),
-];
+const BCAT_PROGRESS_SERVICE_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "GetEvent"), cmd!(1, "GetImpl")];
 
 const BCAT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(10100, "RequestSyncDeliveryCache"),
@@ -1174,10 +1169,8 @@ const FATAL_CMDS: &[CommandCatalogEntry] = &[
     cmd!(2, "ThrowFatalWithCpuContext"),
 ];
 
-const FATAL_PRIVATE_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "GetFatalEvent"),
-    cmd!(10, "GetFatalContext"),
-];
+const FATAL_PRIVATE_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "GetFatalEvent"), cmd!(10, "GetFatalContext")];
 
 const HWOPUS_DECODER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "DecodeInterleavedOld"),
@@ -1575,19 +1568,11 @@ const SPL_GENERAL_CMDS: &[CommandCatalogEntry] = &[
     cmd!(25, "GetBootReason"),
 ];
 
-const FSP_SAVE_DATA_INFO_READER_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "ReadSaveDataInfo"),
-];
+const FSP_SAVE_DATA_INFO_READER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "ReadSaveDataInfo")];
 
-const FSP_MULTI_COMMIT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(1, "Add"),
-    cmd!(2, "Commit"),
-];
+const FSP_MULTI_COMMIT_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(1, "Add"), cmd!(2, "Commit")];
 
-const FSP_STORAGE_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "Read"),
-    cmd!(4, "GetSize"),
-];
+const FSP_STORAGE_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "Read"), cmd!(4, "GetSize")];
 
 const ACC_U0_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "GetUserCount"),
@@ -1660,10 +1645,7 @@ const AOC_PURCHASE_EVENT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(4, "PopPurchasedProductInfoWithUid"),
 ];
 
-const NVMEMP_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "Open"),
-    cmd!(1, "GetAruid"),
-];
+const NVMEMP_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "Open"), cmd!(1, "GetAruid")];
 
 const AM_LIBRARY_APPLET_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "GetAppletStateChangedEvent"),
@@ -1688,14 +1670,11 @@ const AM_LIBRARY_APPLET_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
     cmd!(170, "Unknown170"),
 ];
 
-const AM_TRANSFER_STORAGE_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "GetSize"),
-    cmd!(1, "GetHandle"),
-];
+const AM_TRANSFER_STORAGE_ACCESSOR_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "GetSize"), cmd!(1, "GetHandle")];
 
-const HID_ACTIVE_VIBRATION_DEVICE_LIST_CMDS: &[CommandCatalogEntry] = &[
-    cmd!(0, "ActivateVibrationDevice"),
-];
+const HID_ACTIVE_VIBRATION_DEVICE_LIST_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "ActivateVibrationDevice")];
 
 const AUDOUT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "ListAudioOuts"),

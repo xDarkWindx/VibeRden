@@ -883,7 +883,9 @@ impl ServiceHandler for MiiDatabaseService {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                IpcResponse::ok_raw(vec![u8::from(guard.entries.len() >= MAX_MII_DATABASE_ENTRIES)])
+                IpcResponse::ok_raw(vec![u8::from(
+                    guard.entries.len() >= MAX_MII_DATABASE_ENTRIES,
+                )])
             }
             2 => self.handle_get_count(req),
             3 => self.handle_get_list(req, CHAR_INFO_ELEMENT_SIZE, false, true),
@@ -1133,7 +1135,11 @@ mod tests {
         router
             .registry_mut()
             .register("mii:u", move || {
-                Box::new(MiiStaticService::with_state("mii:u", false, Arc::clone(&s_u)))
+                Box::new(MiiStaticService::with_state(
+                    "mii:u",
+                    false,
+                    Arc::clone(&s_u),
+                ))
             })
             .unwrap();
         let mut mem = MockGuestMem::new();
@@ -1238,13 +1244,21 @@ mod tests {
         router
             .registry_mut()
             .register("mii:u", move || {
-                Box::new(MiiStaticService::with_state("mii:u", false, Arc::clone(&s_u)))
+                Box::new(MiiStaticService::with_state(
+                    "mii:u",
+                    false,
+                    Arc::clone(&s_u),
+                ))
             })
             .unwrap();
         router
             .registry_mut()
             .register("mii:e", move || {
-                Box::new(MiiStaticService::with_state("mii:e", true, Arc::clone(&s_e)))
+                Box::new(MiiStaticService::with_state(
+                    "mii:e",
+                    true,
+                    Arc::clone(&s_e),
+                ))
             })
             .unwrap();
         let mut mem = MockGuestMem::new();

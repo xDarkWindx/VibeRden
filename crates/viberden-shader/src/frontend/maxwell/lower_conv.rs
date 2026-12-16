@@ -265,7 +265,7 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
-    fn is_nan_f32(&mut self, val: ValueId) -> ValueId {
+    pub(super) fn is_nan_f32(&mut self, val: ValueId) -> ValueId {
         let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
         let abs_mask = self.const_u32(0x7FFF_FFFF);
         let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
@@ -1456,13 +1456,15 @@ mod tests {
         let f2i_f16_hi = f2i_f16_lo | (1u64 << 41);
         let ir_lo = lower_fs(&[f2i_f16_lo, EXIT]).unwrap();
         let ir_hi = lower_fs(&[f2i_f16_hi, EXIT]).unwrap();
-        assert!(ir_lo.iter().any(|i| matches!(
-            i,
-            Inst::UnpackHalf2x16 { high: false, .. }
-        )));
-        assert!(ir_hi.iter().any(|i| matches!(
-            i,
-            Inst::UnpackHalf2x16 { high: true, .. }
-        )));
+        assert!(
+            ir_lo
+                .iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: false, .. }))
+        );
+        assert!(
+            ir_hi
+                .iter()
+                .any(|i| matches!(i, Inst::UnpackHalf2x16 { high: true, .. }))
+        );
     }
 }

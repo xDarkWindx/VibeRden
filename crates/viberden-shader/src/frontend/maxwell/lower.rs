@@ -1703,13 +1703,13 @@ mod tests {
 
         // Invalid combinations fail closed.
         for &(hdr, insn) in &[
-            (&vs_hdr, ald_pos),     // VS ALD Position (VUID-Position-Position-04319)
-            (&vs_hdr, ald_patch),   // VS ALD patch (bit 31)
-            (&vs_hdr, ald_o),       // VS ALD.O output read
-            (&fs_hdr, ald_o),       // FS ALD.O output read
-            (&vs_hdr, ipa_gen0),    // VS IPA
-            (&fs_hdr, ast_pos),     // FS AST Position (VUID-Position-Position-04318)
-            (&fs_hdr, ast_gen0),    // FS AST Generic
+            (&vs_hdr, ald_pos),   // VS ALD Position (VUID-Position-Position-04319)
+            (&vs_hdr, ald_patch), // VS ALD patch (bit 31)
+            (&vs_hdr, ald_o),     // VS ALD.O output read
+            (&fs_hdr, ald_o),     // FS ALD.O output read
+            (&vs_hdr, ipa_gen0),  // VS IPA
+            (&fs_hdr, ast_pos),   // FS AST Position (VUID-Position-Position-04318)
+            (&fs_hdr, ast_gen0),  // FS AST Generic
         ] {
             assert!(
                 matches!(

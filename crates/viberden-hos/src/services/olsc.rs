@@ -290,9 +290,9 @@ impl ServiceHandler for OlscServiceForSystemService {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(Self::with_state(Arc::clone(
-                    &self.state,
-                ))))],
+                out_objects: vec![OutObject::Interface(Box::new(Self::with_state(
+                    Arc::clone(&self.state),
+                )))],
                 always_move_handles: false,
             },
             _ => {
@@ -435,7 +435,9 @@ mod tests {
         router
             .registry_mut()
             .register("olsc:u", move || {
-                Box::new(OlscServiceForApplication::with_state(Arc::clone(&state_ref)))
+                Box::new(OlscServiceForApplication::with_state(Arc::clone(
+                    &state_ref,
+                )))
             })
             .unwrap();
         router

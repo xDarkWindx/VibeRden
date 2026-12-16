@@ -557,9 +557,15 @@ fn emit_guarded_array_read<F>(
 where
     F: FnOnce(&mut SpirvBuilder<'_>, u32) -> u32,
 {
-    emit_guarded_array_read_cfg(b, cur_label, var_id, word_count, storage, word_index_id, |b, _, ptr| {
-        emit_op(b, ptr)
-    })
+    emit_guarded_array_read_cfg(
+        b,
+        cur_label,
+        var_id,
+        word_count,
+        storage,
+        word_index_id,
+        |b, _, ptr| emit_op(b, ptr),
+    )
 }
 
 #[expect(
@@ -638,7 +644,11 @@ fn emit_atomic_inc_dec_loop(
             &[b.ty_bool, gt_lim, old_u32, limit_u32],
         );
         let wrap = b.alloc_id();
-        push_op(&mut b.body, OP_LOGICAL_OR, &[b.ty_bool, wrap, is_zero, gt_lim]);
+        push_op(
+            &mut b.body,
+            OP_LOGICAL_OR,
+            &[b.ty_bool, wrap, is_zero, gt_lim],
+        );
         let dec_v = b.alloc_id();
         push_op(&mut b.body, OP_ISUB, &[b.ty_u32, dec_v, old_u32, one_u32]);
         let res = b.alloc_id();

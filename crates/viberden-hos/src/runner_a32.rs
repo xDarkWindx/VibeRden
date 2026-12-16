@@ -724,7 +724,12 @@ where
                 .map_or((ResultCode::SUCCESS, None), |t| {
                     (t.wait_result, t.wait_index)
                 });
-            apply_pending_writeback_a32(&mut live_ctx, ts.pending_writeback, wait_result, wait_index);
+            apply_pending_writeback_a32(
+                &mut live_ctx,
+                ts.pending_writeback,
+                wait_result,
+                wait_index,
+            );
         }
 
         let encoded = encode_a32_thread_context(&live_ctx);
@@ -768,16 +773,36 @@ fn encode_a32_thread_context(ctx: &CpuContextA32) -> [u8; 0x320] {
         let val = u64::from(ctx.r.get(i).copied().unwrap_or(0));
         write_le_u64_a32(&mut out, off, val);
     }
-    write_le_u64_a32(&mut out, 0xE8, u64::from(ctx.r.get(11).copied().unwrap_or(0)));
-    write_le_u64_a32(&mut out, 0xF0, u64::from(ctx.r.get(14).copied().unwrap_or(0)));
-    write_le_u64_a32(&mut out, 0xF8, u64::from(ctx.r.get(13).copied().unwrap_or(0)));
-    write_le_u64_a32(&mut out, 0x100, u64::from(ctx.r.get(15).copied().unwrap_or(0)));
+    write_le_u64_a32(
+        &mut out,
+        0xE8,
+        u64::from(ctx.r.get(11).copied().unwrap_or(0)),
+    );
+    write_le_u64_a32(
+        &mut out,
+        0xF0,
+        u64::from(ctx.r.get(14).copied().unwrap_or(0)),
+    );
+    write_le_u64_a32(
+        &mut out,
+        0xF8,
+        u64::from(ctx.r.get(13).copied().unwrap_or(0)),
+    );
+    write_le_u64_a32(
+        &mut out,
+        0x100,
+        u64::from(ctx.r.get(15).copied().unwrap_or(0)),
+    );
     write_le_u32_a32(&mut out, 0x108, ctx.cpsr.raw() & 0xFE0F_FE20);
     for i in 0_usize..16 {
         let off = 0x110_usize.saturating_add(i.saturating_mul(16));
         let base = i.saturating_mul(4);
         for w in 0_usize..4 {
-            let word = ctx.ext_regs.get(base.saturating_add(w)).copied().unwrap_or(0);
+            let word = ctx
+                .ext_regs
+                .get(base.saturating_add(w))
+                .copied()
+                .unwrap_or(0);
             write_le_u32_a32(&mut out, off.saturating_add(w.saturating_mul(4)), word);
         }
     }
@@ -2106,5 +2131,37 @@ mod tests {
                 .unwrap(),
             Some(StopReason::AppletExit)
         );
+    }
+
+    #[test]
+    fn encode_a32_thread_context_encodes_all_gprs_cpsr_and_fpscr() {
+        let mut ctx = CpuContextA32::default();
+        for (i, reg) in ctx.r.iter_mut().enumerate() {
+            *reg = 0x1000_0000 + u32::try_from(i).unwrap() * 0x1111;
+        }
+        ctx.cpsr = Cpsr::from_raw(0xFFFF_FFFF);
+        ctx.fpscr = Fpscr::from_raw(0xFFFF_FFFF);
+        ctx.tpidr_urw = 0xDEAD_BEEF;
+        ctx.ext_regs[0] = 0xCAFE_BABE;
+        ctx.ext_regs[63] = 0x1234_5678;
+
+        let out = encode_a32_thread_context(&ctx);
+        assert_eq!(out.len(), 0x320);
+        let read_u64 = |off: usize| u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+        let read_u32 = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+
+        for (i, &val) in ctx.r.iter().enumerate() {
+            assert_eq!(read_u64(i * 8), u64::from(val), "gpr[{i}]");
+        }
+        assert_eq!(read_u64(0xE8), u64::from(ctx.r[11]));
+        assert_eq!(read_u64(0xF0), u64::from(ctx.r[14]));
+        assert_eq!(read_u64(0xF8), u64::from(ctx.r[13]));
+        assert_eq!(read_u64(0x100), u64::from(ctx.r[15]));
+        assert_eq!(read_u32(0x108), 0xFE0F_FE20);
+        assert_eq!(read_u32(0x110), 0xCAFE_BABE);
+        assert_eq!(read_u32(0x20C), 0x1234_5678);
+        assert_eq!(read_u32(0x310), 0x07FF_9F00);
+        assert_eq!(read_u32(0x314), 0xF800_009F);
+        assert_eq!(read_u64(0x318), 0xDEAD_BEEF);
     }
 }

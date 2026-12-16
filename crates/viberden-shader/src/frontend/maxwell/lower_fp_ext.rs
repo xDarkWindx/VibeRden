@@ -220,8 +220,8 @@ impl LowerCtx<'_> {
         let c31 = self.const_u32(31);
         let c896 = self.const_u32(896);
         let c1151 = self.const_u32(1151);
-        let c7ff = self.const_u32(0x7FF);
-        let cff = self.const_u32(0xFF);
+        let exp_mask_f64 = self.const_u32(0x7FF);
+        let exp_mask_f32 = self.const_u32(0xFF);
         let sign = self.emit(
             Some(IrType::U32),
             Inst::BitFieldExtract {
@@ -294,14 +294,14 @@ impl LowerCtx<'_> {
                 op: CmpOp::Eq,
                 signed: false,
                 lhs: exp,
-                rhs: c7ff,
+                rhs: exp_mask_f64,
             },
         );
         let exp_f32 = self.emit(
             Some(IrType::U32),
             Inst::Select {
                 cond: is_overflow,
-                if_true: cff,
+                if_true: exp_mask_f32,
                 if_false: exp_no_under,
                 ty: IrType::U32,
             },
@@ -340,8 +340,8 @@ impl LowerCtx<'_> {
         let c29 = self.const_u32(29);
         let c31 = self.const_u32(31);
         let c896 = self.const_u32(896);
-        let cff = self.const_u32(0xFF);
-        let c7ff = self.const_u32(0x7FF);
+        let exp_mask_f32 = self.const_u32(0xFF);
+        let exp_mask_f64 = self.const_u32(0x7FF);
         let sign = self.emit(
             Some(IrType::U32),
             Inst::BitFieldExtract {
@@ -412,14 +412,14 @@ impl LowerCtx<'_> {
                 op: CmpOp::Eq,
                 signed: false,
                 lhs: exp,
-                rhs: cff,
+                rhs: exp_mask_f32,
             },
         );
         let exp_f64 = self.emit(
             Some(IrType::U32),
             Inst::Select {
                 cond: is_inf_nan,
-                if_true: c7ff,
+                if_true: exp_mask_f64,
                 if_false: exp_subnorm,
                 ty: IrType::U32,
             },
@@ -822,10 +822,7 @@ mod tests {
         );
 
         // FSET fail-closed: cc(47), bop=3, invalid cmp=16.
-        for bad in [
-            fset_cbuf | (1u64 << 47),
-            fset_cbuf | (3u64 << 45),
-        ] {
+        for bad in [fset_cbuf | (1u64 << 47), fset_cbuf | (3u64 << 45)] {
             assert!(matches!(
                 lower_fs(&[bad, EXIT]),
                 Err(ShaderError::UnsupportedFeature { .. })
@@ -1156,16 +1153,25 @@ mod tests {
 
     #[test]
     fn fp64_emulated_to_fp32_all_variants() {
-        let dadd_reg = (0x5C70u64 << 48) | (2u64 << 20) | PT | (0u64 << 8);
-        let dadd_cbuf = (0x4C70u64 << 48) | PT | (0u64 << 8);
-        let dadd_imm = (0x3870u64 << 48) | PT | (0u64 << 8);
-        let dmul_reg = (0x5C80u64 << 48) | (2u64 << 20) | PT | (0u64 << 8);
-        let dfma_reg = (0x5B70u64 << 48) | (4u64 << 39) | (2u64 << 20) | PT | (0u64 << 8);
-        let dmnmx_reg = (0x5C50u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT | (0u64 << 8);
-        let dset_reg = (0x5900u64 << 48) | (1u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT | 4;
-        let dsetp_reg = (0x5B80u64 << 48) | (2u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT | 0x0F;
+        let dadd_reg = (0x5C70u64 << 48) | (2u64 << 20) | PT;
+        let dadd_cbuf = (0x4C70u64 << 48) | PT;
+        let dadd_imm = (0x3870u64 << 48) | PT;
+        let dmul_reg = (0x5C80u64 << 48) | (2u64 << 20) | PT;
+        let dfma_reg = (0x5B70u64 << 48) | (4u64 << 39) | (2u64 << 20) | PT;
+        let dmnmx_reg = (0x5C50u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT;
+        let dset_to_reg = (0x5900u64 << 48) | (1u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT | 4;
+        let dset_to_pred =
+            (0x5B80u64 << 48) | (2u64 << 48) | (7u64 << 39) | (2u64 << 20) | PT | 0x0F;
         let insns = [
-            dadd_reg, dadd_cbuf, dadd_imm, dmul_reg, dfma_reg, dmnmx_reg, dset_reg, dsetp_reg, EXIT,
+            dadd_reg,
+            dadd_cbuf,
+            dadd_imm,
+            dmul_reg,
+            dfma_reg,
+            dmnmx_reg,
+            dset_to_reg,
+            dset_to_pred,
+            EXIT,
         ];
         let ir = lower_fs(&insns).unwrap();
         assert!(ir.iter().any(|(_, i)| matches!(i, Inst::FAdd(_, _))));

@@ -9986,13 +9986,8 @@ mod tests {
         let mut alloc_as = [0u8; 40];
         put_u32_le(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE);
         assert_eq!(
-            env.ioctl1(
-                as_fd,
-                make_ioctl(b'A', 0x09, 40, true, true),
-                &alloc_as,
-                40
-            )
-            .0,
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, true), &alloc_as, 40)
+                .0,
             NvResult::Success.as_u32()
         );
 
@@ -10024,12 +10019,7 @@ mod tests {
         let mut map_ex = [0u8; 40];
         put_u32_le(&mut map_ex, 8, handle);
         put_u64_le(&mut map_ex, 24, 0x1_0000);
-        let (res_m, out_m) = env.ioctl1(
-            as_fd,
-            make_ioctl(b'A', 0x06, 40, true, true),
-            &map_ex,
-            40,
-        );
+        let (res_m, out_m) = env.ioctl1(as_fd, make_ioctl(b'A', 0x06, 40, true, true), &map_ex, 40);
         assert_eq!(res_m, NvResult::Success.as_u32());
         let mapped_va = get_u64_le(&out_m, 32);
 
@@ -10119,7 +10109,7 @@ mod tests {
         );
         assert_eq!(r_unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
 
-        let svc = NvMempService::default();
+        let svc = NvMempService;
         assert_eq!(svc.service_name(), "nvmemp");
         assert_eq!(svc.interface_name(), "nvdrv::NVMEMP");
         assert_eq!(svc.command_table(), NVMEMP_COMMANDS);

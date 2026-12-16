@@ -9,6 +9,13 @@ use crate::frontend::maxwell::decode::{
 use crate::frontend::maxwell::lower::{LowerCtx, reg_field};
 use crate::ir::{Inst, IrType, SysVal, TexLodMode, TexTarget, ValueId};
 
+type TxdCoordsAndDerivs = (
+    [Option<ValueId>; 4],
+    u8,
+    [Option<ValueId>; 3],
+    [Option<ValueId>; 3],
+);
+
 fn decode_tex_target(raw_type: u64, offset: u32) -> Result<TexTarget, ShaderError> {
     match raw_type {
         0 => Ok(TexTarget::Color1D),
@@ -61,7 +68,8 @@ impl LowerCtx<'_> {
                         self.const_u32(verts << 16)
                     }
                     ShaderStage::TessControl | ShaderStage::TessEval => {
-                        let pv = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::PatchVertices));
+                        let pv =
+                            self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::PatchVertices));
                         let c16 = self.const_u32(16);
                         self.emit(Some(IrType::U32), Inst::Shl(pv, c16))
                     }
@@ -824,7 +832,7 @@ impl LowerCtx<'_> {
         target: TexTarget,
         base_reg: u8,
         deriv_reg: u8,
-    ) -> ([Option<ValueId>; 4], u8, [Option<ValueId>; 3], [Option<ValueId>; 3]) {
+    ) -> TxdCoordsAndDerivs {
         match target {
             TexTarget::Color1D => (
                 [Some(self.read_f32(base_reg)), None, None, None],
@@ -842,7 +850,7 @@ impl LowerCtx<'_> {
                     [Some(self.read_f32(deriv_reg.saturating_add(1))), None, None],
                 )
             }
-            TexTarget::Color2D => (
+            TexTarget::Color2D | TexTarget::Color2DMs => (
                 [
                     Some(self.read_f32(base_reg)),
                     Some(self.read_f32(base_reg.saturating_add(1))),
@@ -926,25 +934,6 @@ impl LowerCtx<'_> {
                     ],
                 )
             }
-            TexTarget::Color2DMs => (
-                [
-                    Some(self.read_f32(base_reg)),
-                    Some(self.read_f32(base_reg.saturating_add(1))),
-                    None,
-                    None,
-                ],
-                base_reg.saturating_add(2),
-                [
-                    Some(self.read_f32(deriv_reg)),
-                    Some(self.read_f32(deriv_reg.saturating_add(2))),
-                    None,
-                ],
-                [
-                    Some(self.read_f32(deriv_reg.saturating_add(1))),
-                    Some(self.read_f32(deriv_reg.saturating_add(3))),
-                    None,
-                ],
-            ),
         }
     }
 
@@ -1079,7 +1068,12 @@ impl LowerCtx<'_> {
         let coord_reg = reg_field(raw, 8);
         let coords = match target {
             TexTarget::Color1D => [Some(self.read_f32(coord_reg)), None, None, None],
-            TexTarget::ColorArray1D => [Some(self.read_f32(coord_reg.saturating_add(1))), None, None, None],
+            TexTarget::ColorArray1D => [
+                Some(self.read_f32(coord_reg.saturating_add(1))),
+                None,
+                None,
+                None,
+            ],
             TexTarget::Color2D | TexTarget::Color2DMs => [
                 Some(self.read_f32(coord_reg)),
                 Some(self.read_f32(coord_reg.saturating_add(1))),

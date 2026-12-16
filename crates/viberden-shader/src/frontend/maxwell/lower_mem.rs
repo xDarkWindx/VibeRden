@@ -141,8 +141,11 @@ impl LowerCtx<'_> {
         })
     }
 
-    pub(super) fn emit_predicated_side_effect<F>(&mut self, guard: Option<ValueId>, mut emit_body: F)
-    where
+    pub(super) fn emit_predicated_side_effect<F>(
+        &mut self,
+        guard: Option<ValueId>,
+        mut emit_body: F,
+    ) where
         F: FnMut(&mut Self),
     {
         if let Some(cond) = guard {
@@ -1762,12 +1765,13 @@ mod tests {
     fn sub32_stg_ldl_stl_lds_sts_and_inc_dec_atomics() {
         let cfg = TranslateConfig::default();
         // LDL.U8 / STL.U8 / LDS.U16 / STS.U16 / ATOMS.INC
-        let ldl_u8 = (0xEF40u64 << 48) | (0u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
-        let stl_u8 = (0xEF50u64 << 48) | (0u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let ldl_u8 = (0xEF40u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let stl_u8 = (0xEF50u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
         let lds_u16 = (0xEF48u64 << 48) | (2u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8) | 2;
         let sts_u16 = (0xEF58u64 << 48) | (2u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8) | 2;
         let atoms_inc = (0xEC00u64 << 48) | (3u64 << 52) | PRED_PT | (255u64 << 8) | 3;
-        let mut prog = lower_comp(&[ldl_u8, stl_u8, lds_u16, sts_u16, atoms_inc, EXIT], &cfg).unwrap();
+        let mut prog =
+            lower_comp(&[ldl_u8, stl_u8, lds_u16, sts_u16, atoms_inc, EXIT], &cfg).unwrap();
         let mut budget = crate::ir::IrPassBudget::new(4096);
         crate::ir::collect_resources(&mut prog, &mut budget).unwrap();
         let spv = crate::emit_spirv_with_config(&prog, &cfg.device_caps, &cfg).unwrap();

@@ -508,7 +508,9 @@ mod tests {
         assert_eq!(st.reports.len(), MAX_FATAL_REPORTS);
         assert_eq!(
             st.total_fatal_count,
-            u64::try_from(MAX_FATAL_REPORTS).unwrap_or(0).saturating_add(1)
+            u64::try_from(MAX_FATAL_REPORTS)
+                .unwrap_or(0)
+                .saturating_add(1)
         );
         assert_eq!(
             st.reports.front().expect("front").error_code,

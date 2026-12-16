@@ -530,7 +530,11 @@ impl NfpEventSlots {
     }
 
     fn release_all(&mut self, ctx: &mut IpcContext<'_>) {
-        for slot in [&mut self.activate, &mut self.deactivate, &mut self.availability] {
+        for slot in [
+            &mut self.activate,
+            &mut self.deactivate,
+            &mut self.availability,
+        ] {
             if let Some(h) = slot.take() {
                 let _ = ctx.release_service_ref(h);
             }

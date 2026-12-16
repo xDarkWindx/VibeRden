@@ -764,10 +764,7 @@ impl TexTarget {
     pub const fn is_arrayed(self) -> bool {
         matches!(
             self,
-            Self::ColorArray1D
-                | Self::ColorArray2D
-                | Self::ColorArray2DMs
-                | Self::ColorArrayCube
+            Self::ColorArray1D | Self::ColorArray2D | Self::ColorArray2DMs | Self::ColorArrayCube
         )
     }
 

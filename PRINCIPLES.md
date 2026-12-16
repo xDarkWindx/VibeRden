@@ -59,8 +59,20 @@
 
 ## Contra erros difíceis de rastrear
 - Nada falha em silêncio: não implementado, opção inválida ou descarte vira erro, contador ou log.
+- Comportamento definido pelo hardware/HOS real vs. lacuna do emulador:
+  - Quando o guest envia estado sujo, fora de faixa ou omisso que o Switch real tolera e define
+    (ex.: buffer/descritor OOB que lê `0` ou textura nula, cbuf não ligado ou curto, `±inf` em
+    viewport, draw com `0` vértices/índices, clear rect maior que o alvo, atributo residual não
+    lido pelo VS, `linked_tsc` com `sampler_pool.limit = 0`, RT/depth de dimensões diferentes,
+    código de erro recuperável HOS), **emule exatamente a semântica real do hardware/HOS** (ler `0`,
+    clampar, no-op, textura nula, `ResultCode` recuperável) — nunca invente aborto mais rígido
+    que o Switch real (some contador de diagnóstico se útil, sem derrubar o jogo).
+  - *Fail-closed* explícito no log aplica-se a **feature realmente não implementada no emulador**
+    (opcode Maxwell desconhecido, modo/formato Vulkan ausente, comando IPC com efeito real sem
+    contrato).
 - Defender no ponto de consumo: contagens, offsets e tamanhos vindos do guest/GPU são validados
-  antes de alterar estado compartilhado ou submeter à GPU.
+  antes de alterar estado compartilhado ou submeter à GPU para impedir UB, `panic!`, overflow ou
+  violação de contrato/VUID no host — não para rejeitar estado sujo válido no Tegra/HOS.
 - Nada funciona por acaso: UB nunca é aceito; leitura atômica relaxada com valor velho tolerado é
   declarada e documentada no código.
 - Todo teste novo de código promovido falha sem a correção, confirmado por mutação.

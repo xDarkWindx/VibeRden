@@ -24,6 +24,13 @@ ambiente alvo estiver disponível. Trate procedimentos como guias dependentes de
 nunca relaxa são as guardas firmes de `PRINCIPLES.md` (zero `if` por jogo, nada falha em silêncio,
 o log diz o que rodou, dados do guest nunca disparam `panic!`/`unwrap()`).
 
+**Fidelidade ao hardware real vs. *fail-closed*:** *fail-closed* existe para **features ainda não
+implementadas no emulador** (opcode desconhecido, formato/modo Vulkan ausente, comando IPC sem
+contrato) e para proteger o host contra UB/`panic!`/overflow/VUID. Quando o jogo envia estado sujo,
+OOB ou omisso que o hardware Tegra/HOS real tolera e define (ler `0`, clampar, no-op, textura nula,
+erro recuperável HOS), **simule o comportamento real do Switch** — nunca invente um aborto mais
+rígido que o hardware real (registre contador de diagnóstico se útil, sem derrubar o jogo).
+
 **Causa raiz, nunca remendo (*quickfix*):** ao investigar bugs, falhas de teste, divergências ou
 regressões, identifique e corrija sempre a **causa raiz** no ponto onde o defeito nasce (contrato,
 estado, decodificação, sincronização ou arquitetura). É proibido mascarar sintoma com gambiarra

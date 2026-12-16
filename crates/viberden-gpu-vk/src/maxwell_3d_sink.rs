@@ -4125,7 +4125,6 @@ impl WorkerState {
         ))
     }
 
-<<<<<<< HEAD
     fn handle_rdc_capture(&mut self, capture: &Arc<RdcCapture>, step: RdcCaptureStep) {
         // Without a session there is no device to capture yet: the step stays due.
         let Some(instance) = self
@@ -5513,7 +5512,6 @@ impl VkMaxwell3dSink {
         initial_rt_pixels: Option<Vec<u8>>,
         clear_rect: Option<Maxwell3dScissor>,
     ) -> Result<Vec<u8>, GpuExecError> {
-        self.step_rdc_capture();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::Clear {
             target,
@@ -8492,6 +8490,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.step_rdc_capture();
         if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS || cmd.layer != 0 {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_clear_unsupported_mode",

@@ -9,9 +9,34 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::ir::{Inst, IrProgram, LocalId, ValueId};
+use crate::ir::{CmpOp, Inst, IrProgram, LocalId, ValueId};
 
 const MAX_EXPR_DEPTH: u32 = 12;
+
+fn is_zero_or_carry(program: &IrProgram, value: ValueId) -> bool {
+    let inst_of = |id| program.get_inst(id).map(|n| &n.inst);
+    match inst_of(value) {
+        Some(Inst::ConstU32(0)) => true,
+        Some(&Inst::Select {
+            cond,
+            if_true,
+            if_false,
+            ..
+        }) => {
+            matches!(inst_of(if_true), Some(Inst::ConstU32(1)))
+                && matches!(inst_of(if_false), Some(Inst::ConstU32(0)))
+                && matches!(
+                    inst_of(cond),
+                    Some(Inst::CmpU32 {
+                        op: CmpOp::Lt,
+                        signed: false,
+                        ..
+                    })
+                )
+        }
+        _ => false,
+    }
+}
 
 /// Byte range of constant buffer 0 where NVN keeps its storage buffer descriptors, 16 bytes each
 /// (`Vibeden` `global_memory_to_storage_buffer_pass.cpp`).
@@ -105,10 +130,18 @@ impl OriginExpr {
             }),
             Some(&Inst::LoadLocal(local)) => reg_of(local).map_or(Self::Unrelated, Self::Register),
             Some(&(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src))) => *sub(src),
-            Some(&Inst::IAdd(a, b)) => match (*sub(a), *sub(b)) {
-                (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
-                (a, b) => Self::Sum(Box::new(a), Box::new(b)),
-            },
+            Some(&Inst::IAdd(a, b)) => {
+                if is_zero_or_carry(program, simplify(a)) {
+                    *sub(b)
+                } else if is_zero_or_carry(program, simplify(b)) {
+                    *sub(a)
+                } else {
+                    match (*sub(a), *sub(b)) {
+                        (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
+                        (lhs, rhs) => Self::Sum(Box::new(lhs), Box::new(rhs)),
+                    }
+                }
+            }
             Some(&Inst::BitOr(a, b)) => match (*sub(a), *sub(b)) {
                 (Self::Unrelated, _) | (_, Self::Unrelated) => Self::Unrelated,
                 (a, b) => Self::Joined(Box::new(a), Box::new(b)),

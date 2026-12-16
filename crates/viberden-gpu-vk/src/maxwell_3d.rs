@@ -5716,7 +5716,6 @@ pub(crate) struct ResidentDrawOutput {
     pub(crate) zeta_id: Option<(u64, u64, bool)>,
     pub(crate) ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) storage_image_readbacks: Vec<(u32, Vec<u8>)>,
-    pub(crate) dirty_surface_count: u64,
 }
 
 /// Readback payload for a dirty resident surface being landed to guest RAM.
@@ -11765,7 +11764,6 @@ impl Maxwell3dVkSession {
             zeta_id,
             ssbo_readbacks,
             storage_image_readbacks,
-            dirty_surface_count: self.resident_surfaces.dirty_count(),
         })
     }
 

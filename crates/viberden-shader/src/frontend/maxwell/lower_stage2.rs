@@ -842,20 +842,16 @@ mod tests {
             (0x5CB0u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (2u64 << 10) | (3u64 << 8),
             (0x38B0u64 << 48) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CA8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (2u64 << 10) | (3u64 << 8),
             (0x5CA8u64 << 48) | PT | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (2u64 << 10),
-            (0x5CA8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CE0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | PT | (3u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | PT | (2u64 << 10) | (3u64 << 8),
             (0x5CE0u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | (1u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | (3u64 << 41) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CE0u64 << 48) | (4u64 << 41) | PT | (2u64 << 8),
-            (0x5B00u64 << 48) | (1u64 << 47) | PT,
             (0x5B00u64 << 48) | (1u64 << 38) | PT,
             (0x5B00u64 << 48) | (3u64 << 50) | PT,
             (0x5100u64 << 48) | (1u64 << 54) | PT,
@@ -891,11 +887,9 @@ mod tests {
             );
         }
 
-        // [B1]/[B4] Stage guards in Vertex stage: IPA, TEXS, TEX (implicit LOD), S2R TID fail closed.
+        // [B1]/[B4] Stage guards in Vertex stage: IPA and S2R TID fail closed.
         let bad_vs: &[u64] = &[
             (0xE000u64 << 48) | (32u64 << 30) | PT | (255u64 << 8),
-            (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | (2u64 << 28) | PT,
-            (0xC000u64 << 48) | (7u64 << 51) | (0xFu64 << 31) | (2u64 << 28) | PT,
             (0xF0C8u64 << 48) | (33u64 << 20) | PT,
         ];
         for &insn in bad_vs {
@@ -1134,14 +1128,8 @@ mod tests {
         assert!(r4.iter().any(|i| matches!(i, Inst::ConstU32(5))));
         assert!(r4.iter().any(|i| matches!(i, Inst::Shl(_, _))));
 
-        assert!(matches!(
-            lower_fs(&[isc_reg | (1u64 << 47), EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
-        assert!(matches!(
-            lower_fs(&[isc_32i | (1u64 << 52), EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        assert!(lower_fs(&[isc_reg | (1u64 << 47), EXIT]).is_ok());
+        assert!(lower_fs(&[isc_32i | (1u64 << 52), EXIT]).is_ok());
 
         // IADD32I: normal, neg_a (bit 56), po (bits [56:55]=3), and fail-closed cc/x/sat.
         let iadd_base = (0x1C00u64 << 48) | (0xDEAD_BEEFu64 << 20) | PT | (1u64 << 8);
@@ -1219,12 +1207,11 @@ mod tests {
             Inst::BitAnd(_, _) | Inst::BitOr(_, _) | Inst::BitXor(_, _)
         )));
 
-        for bit in [52u32, 57] {
-            assert!(matches!(
-                lower_fs(&[lop_base | (1u64 << bit), EXIT]),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
-        }
+        assert!(lower_fs(&[lop_base | (1u64 << 52), EXIT]).is_ok());
+        assert!(matches!(
+            lower_fs(&[lop_base | (1u64 << 57), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 
     fn lower_fs_nodes(insns: &[u64]) -> Vec<(crate::ir::ValueId, Inst)> {

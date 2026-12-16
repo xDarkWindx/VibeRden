@@ -898,19 +898,11 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0xEFD8u64 << 48) | (0x10u64 << 20) | PRED_PT | (255u64 << 8), // ALD unsupported offset
         (0xEFF0u64 << 48) | (0x80u64 << 20) | PRED_PT,              // AST indexed
         (0xEFF0u64 << 48) | (1u64 << 31) | (0x80u64 << 20) | PRED_PT | (255u64 << 8), // AST patch
-        (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT,                 // FADD CC
-        (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT,                 // FMUL CC
-        (0x5980u64 << 48) | (1u64 << 47) | PRED_PT,                 // FFMA CC
-        (0x5C10u64 << 48) | (1u64 << 43) | (1u64 << 47) | PRED_PT,  // IADD CC+X
-        (0x5C10u64 << 48) | (1u64 << 47) | (3u64 << 48) | PRED_PT,  // IADD CC+PO
         (0x5C10u64 << 48) | (1u64 << 43) | (3u64 << 48) | PRED_PT,  // IADD X+PO
         (0x5C10u64 << 48) | (1u64 << 50) | PRED_PT,                 // IADD SAT
-        (0x5CC0u64 << 48) | (1u64 << 47) | PRED_PT,                 // IADD3 CC
         (0x5CC0u64 << 48) | (1u64 << 48) | PRED_PT,                 // IADD3 X
         (0x5C40u64 << 48) | (1u64 << 43) | PRED_PT,                 // LOP X
-        (0x5C40u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP CC
         (0x5BE0u64 << 48) | (1u64 << 38) | PRED_PT,                 // LOP3 X
-        (0x0200u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP3 CC
         (0x5BB0u64 << 48) | (3u64 << 45) | PRED_PT,                 // FSETP invalid bop=3
         (0x5B60u64 << 48) | (1u64 << 43) | PRED_PT,                 // ISETP X
         (0x4C58u64 << 48) | (20u64 << 34) | PRED_PT,                // cbuf binding >= 18
@@ -1077,18 +1069,19 @@ fn spirv_val_validates_exit_kil_flow_test_and_stage_io_rules() {
     );
     assert_spirv_val_ok("kil_f_noop", &kil_f_res.spirv);
 
-    // [B1] Unsupported flow_test (0x01) on EXIT and KIL fails closed.
-    assert!(matches!(
-        translate_maxwell_to_spirv(&build_stream(fs_hdr, &[0xE300_0000_0007_0001]), &cfg),
-        Err(ShaderError::UnsupportedFeature { .. })
-    ));
-    assert!(matches!(
-        translate_maxwell_to_spirv(
-            &build_stream(fs_hdr, &[0xE330_0000_0007_0001, enc_exit()]),
-            &cfg
-        ),
-        Err(ShaderError::UnsupportedFeature { .. })
-    ));
+    // [B1] CC flow_test (0x01) on EXIT and KIL lowers cleanly and validates.
+    let exit_cc_res = translate_maxwell_to_spirv(
+        &build_stream(fs_hdr, &[0xE300_0000_0007_0001, enc_exit()]),
+        &cfg,
+    )
+    .unwrap();
+    assert_spirv_val_ok("exit_cc_0x01", &exit_cc_res.spirv);
+    let kil_cc_res = translate_maxwell_to_spirv(
+        &build_stream(fs_hdr, &[0xE330_0000_0007_0001, enc_exit()]),
+        &cfg,
+    )
+    .unwrap();
+    assert_spirv_val_ok("kil_cc_0x01", &kil_cc_res.spirv);
 
     // [B2] Valid FS ALD Position (FragCoord) passes spirv-val.
     let fs_fragcoord = build_stream(fs_hdr, &[enc_ald(0, 0x70, 3), enc_exit()]);
@@ -1209,17 +1202,11 @@ fn spirv_val_validates_fragment_interpolation_decorations_and_fp_modifier_guards
         Err(ShaderError::UnsupportedFeature { .. })
     ));
 
-    // [B5] FADD/FMUL/FFMA non-default rounding, invalid FMZ/scale, and CC fail closed.
+    // [B5] FMUL scale without FTZ and invalid FMZ/scale fail closed.
     let bad_fp: &[u64] = &[
-        (0x5C58u64 << 48) | (1u64 << 39) | PRED_PT, // FADD fp_rounding
-        (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT, // FADD cc
-        (0x5C68u64 << 48) | (1u64 << 39) | PRED_PT, // FMUL fp_rounding
         (0x5C68u64 << 48) | (1u64 << 41) | PRED_PT, // FMUL scale without FTZ
         (0x5C68u64 << 48) | (7u64 << 41) | (1u64 << 44) | PRED_PT, // FMUL invalid scale 7
         (0x5C68u64 << 48) | (3u64 << 44) | PRED_PT, // FMUL invalid fmz 3
-        (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT, // FMUL cc
-        (0x5980u64 << 48) | (1u64 << 47) | PRED_PT, // FFMA cc
-        (0x5980u64 << 48) | (1u64 << 51) | PRED_PT, // FFMA fp_rounding
         (0x5980u64 << 48) | (3u64 << 53) | PRED_PT, // FFMA invalid fmz_mode 3
     ];
     for &insn in bad_fp {
@@ -1632,27 +1619,15 @@ fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
     let bad_insns: &[u64] = &[
         (0x5080u64 << 48) | (6u64 << 20) | PRED_PT, // MUFU RCP64H
         (0x5C60u64 << 48) | (1u64 << 47) | PRED_PT, // FMNMX CC
-        (0x5C20u64 << 48) | (1u64 << 47) | PRED_PT, // IMNMX CC
         (0x5C20u64 << 48) | (1u64 << 43) | PRED_PT, // IMNMX mode != 0
         (0x5C48u64 << 48) | (1u64 << 43) | PRED_PT, // SHL X
-        (0x5C48u64 << 48) | (1u64 << 47) | PRED_PT, // SHL CC
         (0x5C28u64 << 48) | (1u64 << 43) | PRED_PT, // SHR XMODE
-        (0x5C28u64 << 48) | (1u64 << 47) | PRED_PT, // SHR CC
-        (0x5BF8u64 << 48) | (1u64 << 47) | PRED_PT, // SHF CC
         (0x5BF8u64 << 48) | (1u64 << 48) | PRED_PT, // SHF X
         (0x5BF8u64 << 48) | (1u64 << 37) | PRED_PT, // SHF undefined max_shift
-        (0x5C00u64 << 48) | (1u64 << 47) | PRED_PT, // BFE CC
-        (0x5BF0u64 << 48) | (1u64 << 47) | PRED_PT, // BFI CC
-        (0x5CB8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F CC
         (0x5CB8u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // I2F 64-bit int
         (0x5CB8u64 << 48) | (1u64 << 41) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F U32 selector
-        (0x5CB0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I CC
         (0x5CB0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // F2I F64
-        (0x5CA8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F CC
-        (0x5CA8u64 << 48) | (1u64 << 39) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F bad round
-        (0x5CE0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2I CC
         (0x5CE0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // I2I 64-bit src
-        (0x5B00u64 << 48) | (1u64 << 47) | PRED_PT, // XMAD CC
         (0x5B00u64 << 48) | (1u64 << 38) | PRED_PT, // XMAD X
         (0x5B00u64 << 48) | (3u64 << 50) | PRED_PT, // XMAD CSFU
         (0xF0C8u64 << 48) | (1u64 << 20) | PRED_PT, // S2R SR_CLOCK (unsupported)

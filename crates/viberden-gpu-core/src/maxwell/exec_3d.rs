@@ -1778,10 +1778,21 @@ mod tests {
         let mut w = Vec::new();
         bind_3d(&mut w);
 
-        // Draw 0: default register state (all false / 0).
+        // Draw 0: default register state (all false / 0), plus STENCIL_ENABLE=1 without ZETA stays false.
         push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
         push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::STENCIL_ENABLE, 1);
         push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Bind a ZETA target so Draws 1..3 exercise real stencil enable/disable transitions.
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 1, 0x0040_0000);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 2, 0x14);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 3, 0x0040);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE, 64);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 1, 32);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 2, 1);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_ENABLE, 1);
 
         // Draw 1: enable cull (CW=0x900, Front=0x404), stencil, color_mask_common.
         push_one(&mut w, 0, maxwell3d_reg::GL_CULL_TEST_ENABLED, 1);

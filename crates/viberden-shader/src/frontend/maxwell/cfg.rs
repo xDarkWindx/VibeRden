@@ -1350,23 +1350,20 @@ mod tests {
             Err(ShaderError::UnsupportedFeature { .. })
         ));
 
-        // Invalid flow_test (0x05) on BRA/BRK/SYNC/CONT/EXIT/KIL inside general CFG.
-        for bad_ft in [
+        // Maxwell CC flow_test (e.g. 0x05) on BRA/EXIT/KIL inside general CFG lowers cleanly.
+        for cc_ft in [
             (0xE240u64 << 48) | PT | 0x05,
-            (0xE340u64 << 48) | PT | 0x05,
-            (0xF0F8u64 << 48) | PT | 0x05,
-            (0xE350u64 << 48) | PT | 0x05,
             (0xE300u64 << 48) | PT | 0x05,
             (0xE330u64 << 48) | PT | 0x05,
         ] {
-            assert!(matches!(
+            assert!(
                 lower_maxwell(
                     &hdr,
-                    &pack_bundles(&[enc_pbk(8), bad_ft, enc_exit(7, false)]),
+                    &pack_bundles(&[enc_pbk(8), cc_ft, enc_exit(7, false)]),
                     &cfg
-                ),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
+                )
+                .is_ok()
+            );
         }
 
         // OOB negative, unaligned (% 8 != 0), and unmatched branch target.

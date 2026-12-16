@@ -825,13 +825,12 @@ mod tests {
                 .any(|(_, i)| matches!(i, Inst::CmpF32 { op: CmpOp::Ge, .. }))
         );
 
-        // FSET fail-closed: cc(47), bop=3, invalid cmp=16.
-        for bad in [fset_cbuf | (1u64 << 47), fset_cbuf | (3u64 << 45)] {
-            assert!(matches!(
-                lower_fs(&[bad, EXIT]),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
-        }
+        // FSET CC is now supported; bop=3 still fails closed.
+        assert!(lower_fs(&[fset_cbuf | (1u64 << 47), EXIT]).is_ok());
+        assert!(matches!(
+            lower_fs(&[fset_cbuf | (3u64 << 45), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
         // FSET NaN/NUM (cmp=7) now succeeds!
         let fset_num = (0x4800u64 << 48) | (7u64 << 48) | (7u64 << 39) | PT;
         assert!(lower_fs(&[fset_num, EXIT]).is_ok());
@@ -967,10 +966,7 @@ mod tests {
                     ..
                 }
         )));
-        assert!(matches!(
-            lower_fs(&[fadd32i | (1u64 << 52), EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        assert!(lower_fs(&[fadd32i | (1u64 << 52), EXIT]).is_ok());
 
         // FMUL32I: FMZ=2 (!sat -> emits zero-override LogicalOr + Select), sat=1 (no FMZ zero-override), CC/FMZ=3 fail-closed.
         let fmul32i_fmz = (0x1E00u64 << 48) | (2u64 << 53) | (one_bits << 20) | PT | (1u64 << 8);
@@ -981,10 +977,7 @@ mod tests {
         let fmul32i_sat = fmul32i_fmz | (1u64 << 55);
         let fms = lower_fs(&[fmul32i_sat, EXIT]).unwrap();
         assert!(!fms.iter().any(|(_, i)| matches!(i, Inst::LogicalOr(_, _))));
-        assert!(matches!(
-            lower_fs(&[fmul32i_fmz | (1u64 << 52), EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        assert!(lower_fs(&[fmul32i_fmz | (1u64 << 52), EXIT]).is_ok());
         assert!(matches!(
             lower_fs(&[(0x1E00u64 << 48) | (3u64 << 53) | PT, EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
@@ -1012,10 +1005,7 @@ mod tests {
         assert!(!ffp.iter().any(|(_, i)| matches!(i, Inst::FNeg(_))));
         let ffs = lower_fs(&[ffma32i | (1u64 << 55), EXIT]).unwrap();
         assert!(!ffs.iter().any(|(_, i)| matches!(i, Inst::LogicalOr(_, _))));
-        assert!(matches!(
-            lower_fs(&[ffma32i | (1u64 << 52), EXIT]),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        assert!(lower_fs(&[ffma32i | (1u64 << 52), EXIT]).is_ok());
         assert!(matches!(
             lower_fs(&[(0x0C00u64 << 48) | (3u64 << 53) | PT, EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })

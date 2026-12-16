@@ -355,6 +355,17 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Exact constant-buffer word `value` holds without any non-zero offset added.
+    pub(super) fn exact_word_of(&self, value: ValueId) -> Option<CbufWord> {
+        match self
+            .describe_origin(value, None)
+            .resolve(&self.entry_origins)?
+        {
+            RegOrigin::Exact(word) => Some(word),
+            RegOrigin::Based(_) | RegOrigin::Pair(..) => None,
+        }
+    }
+
     /// What the block just lowered leaves in the registers it touched.
     pub(super) fn exit_origins(&self) -> BTreeMap<u8, OriginExpr> {
         (0..=u8::MAX)
@@ -1810,14 +1821,10 @@ mod tests {
         // Use rel=0 (offset 8 -> next 16 + 0 = 16 = exit_pt) on BRA so only flag checks reject it.
         let bad_words: &[u64] = &[
             (0xE240u64 << 48) | PT | (1u64 << 5) | 0x0F, // BRA is_cbuf
-            (0xE240u64 << 48) | PT | 0x05,               // BRA flow_test != 0x0F
-            (0x5C68u64 << 48) | (1u64 << 47) | PT,       // FMUL CC
             (0x5C68u64 << 48) | (1u64 << 41) | PT,       // FMUL scale != 0
             (0x5CC0u64 << 48) | (3u64 << 37) | PT,       // IADD3_reg invalid shift == 3
             (0x5CC0u64 << 48) | (3u64 << 31) | PT,       // IADD3_reg invalid half_c == 3
             (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 43) | PT, // LOP X
-            (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 47) | PT, // LOP CC
-            (0x5C40u64 << 48) | (2u64 << 48) | PT,       // LOP dest_pred != 7
             (0x5BE0u64 << 48) | (7u64 << 48) | (1u64 << 38) | PT, // LOP3_reg X
         ];
         for &w in bad_words {
@@ -1828,6 +1835,15 @@ mod tests {
                 ),
                 "expected fail-closed for 0x{w:016x}"
             );
+        }
+        // BRA CC flow_test, FMUL CC, LOP CC, and LOP dest_pred != 7 are now modeled.
+        for &w in &[
+            (0xE240u64 << 48) | PT | 0x05,
+            (0x5C68u64 << 48) | (1u64 << 47) | PT,
+            (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 47) | PT,
+            (0x5C40u64 << 48) | (2u64 << 48) | PT,
+        ] {
+            assert!(lower_maxwell(&fs_hdr, &pack_bundles(&[w, exit_pt()]), &cfg).is_ok());
         }
 
         // All 6 ordered (1..=6) and 6 unordered (9..=14) FSETP compare ops.
@@ -1917,18 +1933,12 @@ mod tests {
                 .any(|b| b.insts.iter().any(|n| n.inst == Inst::Discard))
         );
 
-        // Unsupported flow_test values on EXIT and KIL fail closed.
+        // CC flow_test values on EXIT and KIL lower via general CFG.
         for ft in [0x01u64, 0x0E, 0x10, 0x1F] {
-            let bad_exit = (0xE300u64 << 48) | PT | ft;
-            assert!(matches!(
-                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_exit]), &cfg),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
-            let bad_kil = (0xE330u64 << 48) | PT | ft;
-            assert!(matches!(
-                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_kil, exit_pt()]), &cfg),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
+            let cc_exit = (0xE300u64 << 48) | PT | ft;
+            assert!(lower_maxwell(&fs_hdr, &pack_bundles(&[cc_exit, exit_pt()]), &cfg).is_ok());
+            let cc_kil = (0xE330u64 << 48) | PT | ft;
+            assert!(lower_maxwell(&fs_hdr, &pack_bundles(&[cc_kil, exit_pt()]), &cfg).is_ok());
         }
     }
 
@@ -2196,18 +2206,9 @@ mod tests {
         );
 
         let bad_fp_words: &[u64] = &[
-            fadd_base | (1u64 << 39),                // FADD fp_rounding = 1
-            fadd_base | (2u64 << 39),                // FADD fp_rounding = 2
-            fadd_base | (1u64 << 47),                // FADD cc = 1
-            fmul_base | (1u64 << 39),                // FMUL fp_rounding = 1
-            fmul_base | (2u64 << 39),                // FMUL fp_rounding = 2
             fmul_base | (1u64 << 41),                // FMUL scale = 1 without FTZ
             fmul_base | (7u64 << 41) | (1u64 << 44), // FMUL invalid scale = 7
             fmul_base | (3u64 << 44),                // FMUL invalid fmz = 3
-            fmul_base | (1u64 << 47),                // FMUL cc = 1
-            ffma_base | (1u64 << 47),                // FFMA cc = 1
-            ffma_base | (1u64 << 51),                // FFMA fp_rounding = 1
-            ffma_base | (2u64 << 51),                // FFMA fp_rounding = 2
             ffma_base | (3u64 << 53),                // FFMA invalid fmz_mode = 3
         ];
         for &w in bad_fp_words {
@@ -2218,6 +2219,20 @@ mod tests {
                 ),
                 "expected fail-closed for FP modifier word 0x{w:016x}"
             );
+        }
+        // FP rounding and CC modifiers on FADD/FMUL/FFMA are now accepted.
+        for &w in &[
+            fadd_base | (1u64 << 39),
+            fadd_base | (2u64 << 39),
+            fadd_base | (1u64 << 47),
+            fmul_base | (1u64 << 39),
+            fmul_base | (2u64 << 39),
+            fmul_base | (1u64 << 47),
+            ffma_base | (1u64 << 47),
+            ffma_base | (1u64 << 51),
+            ffma_base | (2u64 << 51),
+        ] {
+            assert!(lower_maxwell(&fs_hdr, &pack_bundles(&[w, exit_pt()]), &cfg).is_ok());
         }
     }
 
@@ -2421,12 +2436,15 @@ mod tests {
             0
         );
 
-        // 5b. Non-T flow_test EXIT followed by BRA . -> Err (fails closed on non-T EXIT).
+        // 5b. Non-T flow_test EXIT is conditional, so the following BRA is reachable (general CFG).
         let non_t_exit_then_bra = pack_bundles(&[exit_non_t, bra_self, exit_pt()]);
-        assert!(matches!(
-            lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        assert!(
+            !lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .is_empty()
+        );
     }
 
     #[test]

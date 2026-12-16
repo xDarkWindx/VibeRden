@@ -38,7 +38,7 @@ impl LowerCtx<'_> {
         raw: u64,
         src_b: ValueId,
         guard: Option<ValueId>,
-        offset: u32,
+        _offset: u32,
     ) -> Result<(), ShaderError> {
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));

@@ -158,25 +158,28 @@ impl LowerCtx<'_> {
         }
 
         // The pointer went through several additions or another block: what it is based on is still
-        // known, and the run-time part is the distance from there.
-        let hi_val = self.read_u32(hi_reg);
-        if let Some(lo) = self.base_word_of(base_val)
-            && self.base_word_of(hi_val)
-                == Some(CbufWord {
-                    binding: lo.binding,
-                    byte_offset: lo.byte_offset.saturating_add(4),
-                })
-        {
-            let descriptor_lo = self.emit(
-                Some(IrType::U32),
-                Inst::LoadCbuf {
-                    binding: lo.binding,
-                    byte_offset: lo.byte_offset,
-                },
-            );
-            let distance = self.emit(Some(IrType::U32), Inst::ISub(base_val, descriptor_lo));
-            let dyn_off = self.add_byte_delta(distance, imm_off);
-            return Ok((lo.binding, lo.byte_offset, dyn_off));
+        // known, and the run-time part is the distance from there. The high register must remain
+        // exact (modulo carry from IADD.CC/IADD.X) so non-zero high-word additions still fail closed.
+        if !hi_mismatch {
+            let hi_val = self.read_u32(hi_reg);
+            if let Some(lo) = self.base_word_of(base_val)
+                && self.exact_word_of(hi_val)
+                    == Some(CbufWord {
+                        binding: lo.binding,
+                        byte_offset: lo.byte_offset.saturating_add(4),
+                    })
+            {
+                let descriptor_lo = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding: lo.binding,
+                        byte_offset: lo.byte_offset,
+                    },
+                );
+                let distance = self.emit(Some(IrType::U32), Inst::ISub(base_val, descriptor_lo));
+                let dyn_off = self.add_byte_delta(distance, imm_off);
+                return Ok((lo.binding, lo.byte_offset, dyn_off));
+            }
         }
 
         self.origin_missing = true;

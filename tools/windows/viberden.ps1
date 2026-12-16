@@ -20,6 +20,9 @@
       gui     build `viberden-cli` + `viberden-gui` (--release by default, or -DebugBuild; optional -Update) and launch GUI
       replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
       run     run `viberden-cli` with composable profiles (`viberden.profiles.psd1`) and external log capture
+      perf    record a Windows CPU profile of a game and report hot functions and thread waits; keeps the
+              last -Keep recordings. With -Game it starts and closes the emulator, without it, it records
+              the viberden-cli already running (a game opened by the GUI)
       gate    full Phase 0 Windows GPU validation (doctor + xtask check + release build + bilinear/nearest
               replays with validation & round-trip), generating a copy-pasteable report.txt
       runs    list recent run directories (or open the runs folder with -Open)
@@ -35,6 +38,8 @@
     .\tools\windows\viberden.ps1 replay -Filter nearest -Frames 3
     .\tools\windows\viberden.ps1 replay -Trace C:\traces\sample.vrtrace
     .\tools\windows\viberden.ps1 run -Profile base,guestdbg -Game C:\games\demo.nro
+    .\tools\windows\viberden.ps1 perf -Game C:\games\demo.nsp -Keys C:\keys\prod.keys -Seconds 40
+    .\tools\windows\viberden.ps1 perf -DelaySeconds 5
     .\tools\windows\viberden.ps1 build -DebugBuild
     .\tools\windows\viberden.ps1 gui
     .\tools\windows\viberden.ps1 gui -Update
@@ -42,7 +47,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'replay', 'run', 'gate', 'runs')]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'gui', 'replay', 'run', 'perf', 'gate', 'runs')]
     [string]$Action = 'menu',
 
     [string]$Gpu = 'default',
@@ -60,10 +65,18 @@ param(
     [string]$Profile = 'play',
     [string]$Game = '',
     [string]$SdDir = '',
+    [string]$Keys = '',
     [string]$DebugServer = '',
     [string]$CliExe = '',
     [string]$Branch = 'dev',
     [string]$OutDir = '',
+
+    [ValidateRange(1, 600)]
+    [int]$Seconds = 40,
+    [ValidateRange(0, 3600)]
+    [int]$DelaySeconds = 0,
+    [ValidateRange(1, 1000)]
+    [int]$Keep = 5,
 
     [switch]$DebugBuild,
     [switch]$Update,
@@ -826,6 +839,23 @@ function Resolve-RunProfiles {
     }
 }
 
+function New-RunEnvironment {
+    # Clears every inherited VIBERDEN_* variable, then applies the composed profiles and the GPU selection.
+    param($Resolved, $Target)
+    $envMap = @{}
+    foreach ($entry in [System.Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+        $key = [string]$entry.Key
+        if ($key.StartsWith('VIBERDEN_', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $envMap[$key] = $null
+        }
+    }
+    if ($Resolved.StatsSpec) { $envMap['VIBERDEN_STATS'] = $Resolved.StatsSpec }
+    if ($Resolved.PolicySpec) { $envMap['VIBERDEN_POLICY'] = $Resolved.PolicySpec }
+    foreach ($k in $Resolved.EnvOverrides.Keys) { $envMap[$k] = $Resolved.EnvOverrides[$k] }
+    if ($null -ne $Target.Pattern) { $envMap['VK_LOADER_DRIVERS_SELECT'] = $Target.Pattern }
+    return $envMap
+}
+
 function Invoke-Run {
     param(
         [string]$RepoRoot,
@@ -871,27 +901,7 @@ function Invoke-Run {
 
         Write-Section ("Run (profile={0}, gpu={1})" -f ($resolved.Names -join ','), $target.Label)
 
-        # Clear every inherited VIBERDEN_* variable before applying composed profiles.
-        $envMap = @{}
-        $procEnv = [System.Environment]::GetEnvironmentVariables('Process')
-        foreach ($entry in $procEnv.GetEnumerator()) {
-            $key = [string]$entry.Key
-            if ($key.StartsWith('VIBERDEN_', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $envMap[$key] = $null
-            }
-        }
-        if ($resolved.StatsSpec) {
-            $envMap['VIBERDEN_STATS'] = $resolved.StatsSpec
-        }
-        if ($resolved.PolicySpec) {
-            $envMap['VIBERDEN_POLICY'] = $resolved.PolicySpec
-        }
-        foreach ($k in $resolved.EnvOverrides.Keys) {
-            $envMap[$k] = $resolved.EnvOverrides[$k]
-        }
-        if ($null -ne $target.Pattern) {
-            $envMap['VK_LOADER_DRIVERS_SELECT'] = $target.Pattern
-        }
+        $envMap = New-RunEnvironment -Resolved $resolved -Target $target
 
         $cliArgs = New-Object System.Collections.Generic.List[string]
         $cliArgs.Add('run')
@@ -899,6 +909,10 @@ function Invoke-Run {
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
             $cliArgs.Add($script:ResolvedSdDir)
+        }
+        if ($script:ResolvedKeys) {
+            $cliArgs.Add('--keys')
+            $cliArgs.Add($script:ResolvedKeys)
         }
         if ($controlPipePath) {
             $cliArgs.Add('--control-pipe')
@@ -962,6 +976,237 @@ function Invoke-Run {
         if (Test-Path -LiteralPath $activeMarker -PathType Leaf) {
             Remove-Item -LiteralPath $activeMarker -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+# ------------------------------------------------------------------------------------------ CPU profile (perf)
+
+# Recording kernel events needs elevation. These scheduled tasks (docs/tools.md, 8.4) run wpr.exe elevated, so this
+# script itself never has to.
+$script:WprStartTask = 'WPR-Start'
+$script:WprStopTask = 'WPR-Stop'
+$script:WprCancelTask = 'WPR-Cancel'
+
+function Get-WprStopPath {
+    # The stop task always writes the same file: its argument says which.
+    foreach ($name in @($script:WprStartTask, $script:WprStopTask, $script:WprCancelTask)) {
+        if ($null -eq (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) {
+            throw ("Scheduled task '{0}' not found: create the WPR tasks once, see docs/tools.md (8.4)." -f $name)
+        }
+    }
+    $arguments = [string](Get-ScheduledTask -TaskName $script:WprStopTask).Actions[0].Arguments
+    if ($arguments -notmatch '-stop\s+(?:"([^"]+)"|(\S+))') {
+        throw ("Scheduled task '{0}' has no '-stop <file.etl>' argument: {1}" -f $script:WprStopTask, $arguments)
+    }
+    return $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] })
+}
+
+function Invoke-WprTask {
+    param([string]$Name, [int]$TimeoutSeconds = 180)
+    Start-ScheduledTask -TaskName $Name
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 200
+        $state = [string](Get-ScheduledTask -TaskName $Name).State
+        if ($clock.Elapsed.TotalSeconds -gt $TimeoutSeconds) {
+            throw ("Scheduled task '{0}' still running after {1} s." -f $Name, $TimeoutSeconds)
+        }
+    } while ($state -eq 'Running' -or $state -eq 'Queued')
+    $result = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
+    if ($result -ne 0) {
+        throw ("Scheduled task '{0}' failed (0x{1:X8}). Is another recording active?" -f $Name, $result)
+    }
+}
+
+function Format-NativeArg {
+    # Windows PowerShell joins -ArgumentList without quoting it.
+    param([string]$Value)
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Stop-PerfGame {
+    # Only ever called for the process this script started: orderly quit first, so the session log is complete.
+    param($Process, [string]$PipePath, [string]$RepoRoot)
+    if ($Process.HasExited) { return 'exited by itself' }
+    $ctl = Join-Path $RepoRoot 'tools\debug-server\ctl.py'
+    [void](Invoke-Captured -Exe 'python' -CmdArgs @('-I', $ctl, '--pipe', $PipePath, 'quit') -WorkingDir $RepoRoot -Quiet)
+    if ($Process.WaitForExit(15000)) { return 'quit by request' }
+    Write-Warn ("The emulator did not quit in 15 s; stopping process {0}." -f $Process.Id)
+    Stop-Process -Id $Process.Id -Force
+    [void]$Process.WaitForExit(5000)
+    return 'stopped by force'
+}
+
+function Remove-OldPerfRuns {
+    # Recordings are close to 1 GB each. Touches only finished perf-* runs written by this action.
+    param([string]$RunsRoot, [int]$KeepCount)
+    $finished = @(Get-ChildItem -LiteralPath $RunsRoot -Directory -Filter 'perf-*' | Where-Object {
+            $_.Name -match '^perf-\d{8}-\d{6}(-\d+)?$' -and
+            -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'run.info') -PathType Leaf) -and
+            -not (Test-Path -LiteralPath (Join-Path $_.FullName '.active'))
+        } | Sort-Object CreationTimeUtc, Name -Descending)
+    # Counted apart, so attempts that failed never push a good recording out.
+    $recorded, $failed = $finished.Where({ Test-Path -LiteralPath (Join-Path $_.FullName 'profile.etl') -PathType Leaf }, 'Split')
+    foreach ($old in @($recorded | Select-Object -Skip $KeepCount) + @($failed | Select-Object -Skip $KeepCount)) {
+        try {
+            # The recording first (the bulk), run.info last: what is in use stays a known run and is retried later.
+            $etl = Join-Path $old.FullName 'profile.etl'
+            if (Test-Path -LiteralPath $etl) { Remove-Item -LiteralPath $etl -Force -ErrorAction Stop }
+            Get-ChildItem -LiteralPath $old.FullName -Force | Where-Object { $_.Name -ne 'run.info' } |
+                Remove-Item -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop
+            Write-Host ("Removed old recording: {0}" -f $old.Name)
+        } catch {
+            Write-Warn ("Could not fully remove the old recording {0}: {1}" -f $old.Name, $_.Exception.Message)
+        }
+    }
+}
+
+function Invoke-Perf {
+    param(
+        [string]$RepoRoot,
+        [string]$ProfileSpec,
+        [string]$GpuSpec
+    )
+    if (-not (Test-CommandExists 'python')) { throw "Action 'perf' needs python on PATH." }
+    $wprOutput = Get-WprStopPath
+    $attached = $null
+    if (-not $script:ResolvedGame) {
+        $running = @(Get-Process -Name 'viberden-cli' -ErrorAction SilentlyContinue)
+        if ($running.Count -ne 1) {
+            throw ("Pass -Game <path>, or open one game first (viberden-cli processes running: {0})." -f $running.Count)
+        }
+        $attached = $running[0]
+    }
+    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $Policy
+    $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
+    if ($targets.Count -ne 1) {
+        throw ("Action 'perf' requires a single GPU target (got '{0}')." -f $GpuSpec)
+    }
+
+    $runDir = New-RunDir -Prefix 'perf' -RepoRoot $RepoRoot
+    $activeMarker = Join-Path $runDir '.active'
+    $etlPath = Join-Path $runDir 'profile.etl'
+    $symbolDirs = @()
+    $game = $null
+    $recording = $false
+    $pipePath = ("\\.\pipe\viberden-debug-{0}" -f (Split-Path -Leaf $runDir))
+    Write-Utf8NoBom -Path $activeMarker -Lines @("pid=$PID")
+    try {
+        $git = Get-GitState -RepoRoot $RepoRoot
+        if ($attached) {
+            $exePath = $attached.Path
+            $cmdLine = ("(already running, pid {0})" -f $attached.Id)
+            $symbolDirs += (Split-Path -Parent $exePath)
+            $ending = 'left running'
+        } else {
+            # Same optimized code, with function names. Cargo keeps it apart from the normal build's objects.
+            $symbolEnv = @{ 'CARGO_PROFILE_RELEASE_DEBUG' = 'line-tables-only'; 'CARGO_PROFILE_RELEASE_STRIP' = 'none' }
+            $exePath = Invoke-WithScopedEnv -Overrides $symbolEnv -Body {
+                Resolve-CliExeForReplay -RepoRoot $RepoRoot -RunDir $runDir
+            }
+            $symbolDirs += (Split-Path -Parent $exePath)
+            if (-not $script:ResolvedCliExe) {
+                # The build folder is overwritten by the next build: keep the matching PDB with the recording.
+                $buildProfile = if ($DebugBuild) { 'debug' } else { 'release' }
+                $pdb = Join-Path $RepoRoot ("target\controlled\{0}\viberden_cli.pdb" -f $buildProfile)
+                if (Test-Path -LiteralPath $pdb -PathType Leaf) {
+                    Copy-Item -LiteralPath $pdb -Destination (Split-Path -Parent $exePath)
+                } else {
+                    Write-Warn ("PDB not found ({0}): functions may have no names." -f $pdb)
+                }
+            }
+            # The CPU backend the GUI uses (the CLI alone defaults to the interpreter); the recording time is the limit.
+            $cliArgs = @('run', $script:ResolvedGame, '--cpu', 'dynarmic', '--max-steps', [string][uint64]::MaxValue)
+            if ($script:ResolvedKeys) { $cliArgs += @('--keys', $script:ResolvedKeys) }
+            if ($script:ResolvedSdDir) { $cliArgs += @('--sd-dir', $script:ResolvedSdDir) }
+            $cliArgs += @('--control-pipe', $pipePath, '--log-file', (Join-Path $runDir 'viberden.log'))
+            $cmdLine = (($cliArgs | ForEach-Object { Format-NativeArg -Value $_ }) -join ' ')
+            $ending = ''
+        }
+        $startGame = {
+            Start-Process -FilePath $exePath -ArgumentList $cmdLine -WorkingDirectory $RepoRoot -PassThru -NoNewWindow `
+                -RedirectStandardOutput (Join-Path $runDir 'viberden-stdout.log') `
+                -RedirectStandardError (Join-Path $runDir 'viberden-stderr.log')
+        }
+
+        Write-Section ("CPU profile ({0} s, after {1} s)" -f $Seconds, $DelaySeconds)
+        if (Test-Path -LiteralPath $wprOutput) {
+            # Not ours: a recording made by hand with the same tasks. The stop task would overwrite it.
+            $aside = [System.IO.Path]::ChangeExtension($wprOutput, ('{0}.etl' -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
+            Move-Item -LiteralPath $wprOutput -Destination $aside
+            Write-Warn ("Kept an earlier recording as {0}" -f $aside)
+        }
+        $envMap = New-RunEnvironment -Resolved $resolved -Target $targets[0]
+        if (-not $attached -and $DelaySeconds -gt 0) {
+            $game = Invoke-WithScopedEnv -Overrides $envMap -Body $startGame
+        }
+        if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
+        Invoke-WprTask -Name $script:WprStartTask
+        $recording = $true
+        if (-not $attached -and -not $game) {
+            $game = Invoke-WithScopedEnv -Overrides $envMap -Body $startGame
+        }
+        $watched = if ($attached) { $attached } else { $game }
+        if ($watched.WaitForExit($Seconds * 1000)) {
+            Write-Warn 'The emulator closed before the end of the recording; see viberden.log.'
+        }
+        Write-Host 'Saving the recording...'
+        Invoke-WprTask -Name $script:WprStopTask
+        $recording = $false
+        if ($game) { $ending = Stop-PerfGame -Process $game -PipePath $pipePath -RepoRoot $RepoRoot }
+        Move-Item -LiteralPath $wprOutput -Destination $etlPath
+        $managedSymbols = $wprOutput + '.NGENPDB'
+        if (Test-Path -LiteralPath $managedSymbols -PathType Container) {
+            # Symbols of .NET programs that wpr adds on its own; nothing here reads them.
+            Remove-Item -LiteralPath $managedSymbols -Recurse -Force
+        }
+
+        $infoLines = @(
+            'VibeRden Run Info',
+            ("Timestamp       : {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')),
+            ("Repo            : {0}" -f $RepoRoot),
+            ("Git             : branch={0} sha={1} dirty={2}" -f $git.Branch, $git.Sha, $git.Dirty),
+            ("Profile         : {0}" -f ($resolved.Names -join ',')),
+            ("GPU             : {0}" -f $targets[0].Label),
+            ("Game            : {0}" -f $script:ResolvedGame),
+            ("CliExe          : {0}" -f $exePath),
+            ("CliArgs         : {0}" -f $cmdLine),
+            ("Recording       : {0} s after {1} s" -f $Seconds, $DelaySeconds),
+            ("Emulator        : {0}" -f $ending)
+        )
+        Write-Utf8NoBom -Path (Join-Path $runDir 'run.info') -Lines $infoLines
+
+        $cpuArgs = @('-I', (Join-Path $RepoRoot 'tools\diagsession-json\diagsession_json.py'), $etlPath,
+            '--process', 'viberden-cli', '--summary', '--quiet', '-o', (Join-Path $runDir 'profile.json'))
+        foreach ($dir in $symbolDirs) { $cpuArgs += @('--symbol-path', $dir) }
+        Write-Section 'Where the CPU time goes'
+        $cpu = Invoke-Captured -Exe 'python' -CmdArgs $cpuArgs -WorkingDir $RepoRoot -LogFile (Join-Path $runDir 'profile.txt')
+        Write-Section 'Who waits for whom'
+        $wait = Invoke-Captured -Exe 'python' -CmdArgs @('-I', (Join-Path $RepoRoot 'tools\etl-ledger\etl_ledger.py'),
+            $etlPath, '--process', 'viberden-cli') -WorkingDir $RepoRoot -LogFile (Join-Path $runDir 'waits.txt')
+        if ($cpu.ExitCode -ne 0 -or $wait.ExitCode -ne 0) {
+            throw ("Could not analyze the recording. Artifacts: {0}" -f $runDir)
+        }
+        Write-Host ''
+        Write-Ok ("Recording and reports: {0}" -f $runDir)
+    } finally {
+        if ($recording) {
+            try { Invoke-WprTask -Name $script:WprCancelTask } catch { Write-Warn $_.Exception.Message }
+        }
+        if ($game -and -not $game.HasExited) {
+            [void](Stop-PerfGame -Process $game -PipePath $pipePath -RepoRoot $RepoRoot)
+        }
+        if (Test-Path -LiteralPath $activeMarker -PathType Leaf) {
+            Remove-Item -LiteralPath $activeMarker -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $runDir 'run.info') -PathType Leaf)) {
+            # A failed attempt still carries a build: mark it as a run, so it gets removed in time.
+            Write-Utf8NoBom -Path (Join-Path $runDir 'run.info') -Lines @('VibeRden Run Info', 'Recording       : failed')
+        }
+        Remove-OldPerfRuns -RunsRoot (Split-Path -Parent $runDir) -KeepCount $Keep
     }
 }
 
@@ -1162,6 +1407,7 @@ $script:ResolvedTrace = Resolve-UserPath -RawPath $Trace
 $script:ResolvedCliExe = Resolve-UserPath -RawPath $CliExe
 $script:ResolvedGame = Resolve-UserPath -RawPath $Game
 $script:ResolvedSdDir = Resolve-UserPath -RawPath $SdDir
+$script:ResolvedKeys = Resolve-UserPath -RawPath $Keys
 
 $repoRoot = Get-RepoRoot
 try {
@@ -1195,6 +1441,7 @@ try {
             if ($failed) { throw ("Replay failed. Logs: {0}" -f $runDir) }
         }
         'run'    { Invoke-Run -RepoRoot $repoRoot -ProfileSpec $Profile -GpuSpec $Gpu }
+        'perf'   { Invoke-Perf -RepoRoot $repoRoot -ProfileSpec $Profile -GpuSpec $Gpu }
         'gate'   { Invoke-Gate -RepoRoot $repoRoot -GpuSpec $Gpu }
         'runs'   { Invoke-Runs -RepoRoot $repoRoot }
     }

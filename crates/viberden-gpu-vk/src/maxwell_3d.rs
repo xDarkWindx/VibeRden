@@ -3726,6 +3726,10 @@ fn find_vertex_buffer_bytes<'a>(
         .map(|(_, bytes)| *bytes)
 }
 
+const DUMMY_ZERO_VERTEX_INDEX_BYTES: [u8; 16] = [0u8; 16];
+
+/// Returns `Ok(true)` if all vertex stream accesses are within bounds, `Ok(false)` if OOB
+/// (hardware `robustBufferAccess` returns 0), or `Err` on integer/host-limit overflow.
 fn validate_vertex_bounds(
     vertex_layout: &Maxwell3dVertexLayout,
     vertex_buffers: &[(u32, &[u8])],
@@ -3733,12 +3737,9 @@ fn validate_vertex_bounds(
     vertex_count: u32,
     first_instance: u32,
     instance_count: u32,
-) -> Res<()> {
-    if vertex_count == 0 {
-        return Err(E::RecorderStateViolation("draw_zero_vertices"));
-    }
-    if vertex_layout.attributes.is_empty() {
-        return Ok(());
+) -> Res<bool> {
+    if vertex_count == 0 || vertex_layout.attributes.is_empty() {
+        return Ok(true);
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
     let end_v = u64::from(first_vertex)
@@ -3748,7 +3749,9 @@ fn validate_vertex_bounds(
         .checked_add(u64::from(instance_count))
         .ok_or_else(oob)?;
     for stream in &vertex_layout.streams {
-        let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
+        let Some(bytes) = find_vertex_buffer_bytes(vertex_buffers, stream.binding) else {
+            return Ok(false);
+        };
         let end_elem = match stream.input_rate {
             Maxwell3dVertexInputRate::Vertex => end_v,
             Maxwell3dVertexInputRate::Instance => end_i,
@@ -3758,20 +3761,22 @@ fn validate_vertex_bounds(
             .ok_or_else(oob)?;
         let actual = u64::try_from(bytes.len()).map_err(|_| oob())?;
         if required > actual {
-            return Err(oob());
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
+/// Returns `Ok(true)` if all index buffer accesses are within bounds, `Ok(false)` if OOB
+/// (hardware `robustBufferAccess` returns 0), or `Err` on integer overflow.
 fn validate_index_bounds(
     indices_len: usize,
     index_type: Maxwell3dIndexType,
     first_index: u32,
     index_count: u32,
-) -> Res<()> {
+) -> Res<bool> {
     if index_count == 0 {
-        return Err(E::RecorderStateViolation("draw_zero_indices"));
+        return Ok(true);
     }
     let oob = || E::RecorderStateViolation("draw_index_buffer_oob");
     let end_idx = u64::from(first_index)
@@ -3781,10 +3786,7 @@ fn validate_index_bounds(
         .checked_mul(index_type.byte_size())
         .ok_or_else(oob)?;
     let actual = u64::try_from(indices_len).map_err(|_| oob())?;
-    if required > actual {
-        return Err(oob());
-    }
-    Ok(())
+    Ok(required <= actual)
 }
 
 #[cfg(test)]
@@ -3802,7 +3804,7 @@ fn validate_indexed_vertex_bounds(
     vertex_offset: i32,
     first_instance: u32,
     instance_count: u32,
-) -> Res<()> {
+) -> Res<bool> {
     validate_indexed_vertex_bounds_with_restart(
         vertex_layout,
         vertex_buffers,
@@ -3832,9 +3834,9 @@ fn validate_indexed_vertex_bounds_with_restart(
     first_instance: u32,
     instance_count: u32,
     primitive_restart: PrimitiveRestartMode,
-) -> Res<()> {
-    if vertex_layout.attributes.is_empty() {
-        return Ok(());
+) -> Res<bool> {
+    if index_count == 0 || vertex_layout.attributes.is_empty() {
+        return Ok(true);
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
     let end_i = u64::from(first_instance)
@@ -3842,26 +3844,28 @@ fn validate_indexed_vertex_bounds_with_restart(
         .ok_or_else(oob)?;
     let mut vertex_stream_bounds: Vec<(u64, u64)> = Vec::with_capacity(vertex_layout.streams.len());
     for stream in &vertex_layout.streams {
-        let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
+        let Some(bytes) = find_vertex_buffer_bytes(vertex_buffers, stream.binding) else {
+            return Ok(false);
+        };
         let stride_u64 = u64::from(stream.stride);
         let vb_len_u64 = u64::try_from(bytes.len()).map_err(|_| oob())?;
         match stream.input_rate {
             Maxwell3dVertexInputRate::Vertex => {
                 if vb_len_u64 < stride_u64 {
-                    return Err(oob());
+                    return Ok(false);
                 }
                 vertex_stream_bounds.push((stride_u64, vb_len_u64));
             }
             Maxwell3dVertexInputRate::Instance => {
                 let required = end_i.checked_mul(stride_u64).ok_or_else(oob)?;
                 if required > vb_len_u64 {
-                    return Err(oob());
+                    return Ok(false);
                 }
             }
         }
     }
     if vertex_stream_bounds.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let elem_sz = index_type.byte_size();
     let start_u64 = u64::from(first_index)
@@ -3873,21 +3877,29 @@ fn validate_indexed_vertex_bounds_with_restart(
     let end_u64 = start_u64.checked_add(span_u64).ok_or_else(oob)?;
     let start = usize::try_from(start_u64).map_err(|_| oob())?;
     let end = usize::try_from(end_u64).map_err(|_| oob())?;
-    let slice = indices.get(start..end).ok_or_else(oob)?;
+    let Some(slice) = indices.get(start..end) else {
+        return Ok(false);
+    };
 
-    let check_idx = |raw_idx: u32| -> Res<()> {
-        let effective = i64::from(raw_idx)
-            .checked_add(i64::from(vertex_offset))
-            .ok_or_else(oob)?;
-        let eff_u64 = u64::try_from(effective).map_err(|_| oob())?;
-        let count_u64 = eff_u64.checked_add(1).ok_or_else(oob)?;
+    let check_idx = |raw_idx: u32| -> Res<bool> {
+        let Some(effective) = i64::from(raw_idx).checked_add(i64::from(vertex_offset)) else {
+            return Ok(false);
+        };
+        let Ok(eff_u64) = u64::try_from(effective) else {
+            return Ok(false);
+        };
+        let Some(count_u64) = eff_u64.checked_add(1) else {
+            return Ok(false);
+        };
         for &(stride_u64, vb_len_u64) in &vertex_stream_bounds {
-            let required = count_u64.checked_mul(stride_u64).ok_or_else(oob)?;
+            let Some(required) = count_u64.checked_mul(stride_u64) else {
+                return Ok(false);
+            };
             if required > vb_len_u64 {
-                return Err(oob());
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     };
 
     match index_type {
@@ -3897,7 +3909,9 @@ fn validate_indexed_vertex_bounds_with_restart(
                 if primitive_restart == PrimitiveRestartMode::Enabled && raw == u16::MAX {
                     continue;
                 }
-                check_idx(u32::from(raw))?;
+                if !check_idx(u32::from(raw))? {
+                    return Ok(false);
+                }
             }
         }
         Maxwell3dIndexType::U32 => {
@@ -3906,11 +3920,13 @@ fn validate_indexed_vertex_bounds_with_restart(
                 if primitive_restart == PrimitiveRestartMode::Enabled && raw == u32::MAX {
                     continue;
                 }
-                check_idx(raw)?;
+                if !check_idx(raw)? {
+                    return Ok(false);
+                }
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn validate_cbuf_upload_range(
@@ -4527,7 +4543,8 @@ fn upload_transient_vertex_buffers(
     }
     for stream in &layout.streams {
         let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding)
-            .ok_or(E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&DUMMY_ZERO_VERTEX_INDEX_BYTES);
         let vb_len = u64::try_from(bytes.len())
             .map_err(|_| E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
         let vb = VkBufferEntry::create(ctx, vb_len, BufUse::VERTEX_BUFFER, host_flags, false)?;
@@ -4909,6 +4926,7 @@ pub struct Maxwell3dVkSession {
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
     d24_early_z_unquantized_fallback_count: u64,
+    oob_vertex_index_draws: u64,
     ssbo_conservative_dirty_bytes: u64,
     depth_fallback_logs: Vec<String>,
     blend_constants: [f32; 4],
@@ -5111,6 +5129,7 @@ impl Maxwell3dVkSession {
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
             d24_early_z_unquantized_fallback_count: 0,
+            oob_vertex_index_draws: 0,
             ssbo_conservative_dirty_bytes: 0,
             depth_fallback_logs,
             blend_constants: [0.0; 4],
@@ -6915,17 +6934,22 @@ impl Maxwell3dVkSession {
                 first_vertex,
                 first_instance,
             } => {
+                if vertex_count == 0 {
+                    return Ok(Maxwell3dResourceReadbacks::default());
+                }
                 if instance_count == 0 {
                     return Err(E::RecorderStateViolation("draw_zero_instances"));
                 }
-                validate_vertex_bounds(
+                if !validate_vertex_bounds(
                     desc.vertex_layout,
                     desc.vertex_buffers,
                     first_vertex,
                     vertex_count,
                     first_instance,
                     instance_count,
-                )?;
+                )? {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
             }
             DrawKind::Indexed {
                 indices,
@@ -6936,11 +6960,19 @@ impl Maxwell3dVkSession {
                 vertex_offset,
                 first_instance,
             } => {
+                if index_count == 0 {
+                    return Ok(Maxwell3dResourceReadbacks::default());
+                }
                 if instance_count == 0 {
                     return Err(E::RecorderStateViolation("draw_zero_instances"));
                 }
-                validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
-                validate_indexed_vertex_bounds_with_restart(
+                let ib_ok = validate_index_bounds(
+                    indices.len(),
+                    index_type,
+                    first_index,
+                    index_count,
+                )?;
+                let vb_ok = validate_indexed_vertex_bounds_with_restart(
                     desc.vertex_layout,
                     desc.vertex_buffers,
                     indices,
@@ -6952,6 +6984,9 @@ impl Maxwell3dVkSession {
                     instance_count,
                     desc.rasterizer_state.primitive_restart_mode,
                 )?;
+                if !ib_ok || !vb_ok {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
             }
         }
 
@@ -7056,11 +7091,16 @@ impl Maxwell3dVkSession {
                 transient,
             )?;
             if let DrawKind::Indexed { indices, .. } = kind {
-                let ib_len = u64::try_from(indices.len())
+                let ib_bytes = if indices.is_empty() {
+                    &DUMMY_ZERO_VERTEX_INDEX_BYTES[..]
+                } else {
+                    indices
+                };
+                let ib_len = u64::try_from(ib_bytes.len())
                     .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
                 let ib =
                     VkBufferEntry::create(ctx, ib_len, BufUse::INDEX_BUFFER, host_flags, false)?;
-                if let Err(e) = ib.write_host(ctx, indices) {
+                if let Err(e) = ib.write_host(ctx, ib_bytes) {
                     ib.destroy(ctx);
                     return Err(e);
                 }
@@ -8534,7 +8574,7 @@ mod tests {
                 3,
                 -1
             ),
-            Ok(())
+            Ok(true)
         );
         // index + vertex_offset < 0 (U16 and U32).
         for (idx, ty, off) in [
@@ -8543,19 +8583,12 @@ mod tests {
             (u16_bytes(&[0, 1, 3]), Maxwell3dIndexType::U16, 0),
             (u32_bytes(&[0, 1, 3]), Maxwell3dIndexType::U32, 0),
         ] {
-            assert_eq!(
-                chk(&vb48, &idx, ty, 3, off),
-                Err(VkBackendError::RecorderStateViolation(
-                    "draw_vertex_buffer_oob"
-                ))
-            );
+            assert_eq!(chk(&vb48, &idx, ty, 3, off), Ok(false));
         }
-        // vertex_data.len() < stride (8 < 16).
+        // vertex_data.len() < stride (8 < 16) -> Ok(false) (OOB tolerated via robustBufferAccess).
         assert_eq!(
             chk(&short_vb, &u16_bytes(&[0]), Maxwell3dIndexType::U16, 1, 0),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
+            Ok(false)
         );
 
         // [B2] Viewport depth bounds (VUID 01234/01235) and scissor i32::MAX sum bounds (VUID 00596/00597).
@@ -11220,7 +11253,7 @@ mod tests {
                 0,
                 1,
             ),
-            Ok(())
+            Ok(true)
         );
     }
 
@@ -11336,9 +11369,9 @@ mod tests {
                 0,
                 2,
             ),
-            Ok(())
+            Ok(true)
         );
-        // first_instance=1, instance_count=2 requires 3 instances (12B > 8B) -> OOB.
+        // first_instance=1, instance_count=2 requires 3 instances (12B > 8B) -> OOB (Ok(false)).
         assert_eq!(
             validate_vertex_bounds(
                 &mixed_layout,
@@ -11348,9 +11381,7 @@ mod tests {
                 1,
                 2,
             ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
+            Ok(false)
         );
         // Indexed draw with 3 indices [0,1,2] and 2 instances fits (instance stream checked against end_i, not indices).
         let idx: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -11366,7 +11397,7 @@ mod tests {
                 0,
                 2,
             ),
-            Ok(())
+            Ok(true)
         );
         assert_eq!(
             validate_indexed_vertex_bounds(
@@ -11380,9 +11411,7 @@ mod tests {
                 1,
                 2,
             ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
+            Ok(false)
         );
         // Instance-only layout in indexed draw succeeds when instance range fits.
         let inst_only = Maxwell3dVertexLayout {
@@ -11406,7 +11435,7 @@ mod tests {
                 0,
                 2,
             ),
-            Ok(())
+            Ok(true)
         );
     }
 
@@ -12982,7 +13011,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        assert!(
+        assert_eq!(
             super::validate_indexed_vertex_bounds_with_restart(
                 &layout,
                 &[(0, &vb)],
@@ -12994,10 +13023,10 @@ mod tests {
                 0,
                 1,
                 PrimitiveRestartMode::Enabled,
-            )
-            .is_ok()
+            ),
+            Ok(true)
         );
-        assert!(
+        assert_eq!(
             super::validate_indexed_vertex_bounds_with_restart(
                 &layout,
                 &[(0, &vb)],
@@ -13009,14 +13038,14 @@ mod tests {
                 0,
                 1,
                 PrimitiveRestartMode::Disabled,
-            )
-            .is_err()
+            ),
+            Ok(false)
         );
         let u32_idx: Vec<u8> = [0u32, 1, 2, u32::MAX]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        assert!(
+        assert_eq!(
             super::validate_indexed_vertex_bounds_with_restart(
                 &layout,
                 &[(0, &vb)],
@@ -13028,10 +13057,10 @@ mod tests {
                 0,
                 1,
                 PrimitiveRestartMode::Enabled,
-            )
-            .is_ok()
+            ),
+            Ok(true)
         );
-        assert!(
+        assert_eq!(
             super::validate_indexed_vertex_bounds_with_restart(
                 &layout,
                 &[(0, &vb)],
@@ -13043,8 +13072,8 @@ mod tests {
                 0,
                 1,
                 PrimitiveRestartMode::Disabled,
-            )
-            .is_err()
+            ),
+            Ok(false)
         );
 
         // compute_pipeline_key distinguishes viewport_swizzle and convert_depth_mode_minus_one_to_one.

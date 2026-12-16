@@ -693,6 +693,9 @@ fn init_logical_device(
         .queue_family_index(qfi)
         .queue_priorities(&prio);
     let (mut enabled_flags, mut en10) = select_enabled_10_features(allow_features, &supported_10);
+    if supported_10.robust_buffer_access == vk::TRUE {
+        en10 = en10.robust_buffer_access(true);
+    }
     if opt.robust_buffer_access2 {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::ROBUST_BUFFER_ACCESS2;
         en10 = en10.robust_buffer_access(true);

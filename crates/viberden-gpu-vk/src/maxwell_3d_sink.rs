@@ -495,12 +495,24 @@ pub const fn map_maxwell_vertex_format(
 /// multi-stream [`Maxwell3dVertexLayout`], ignoring disabled `constant` slots, accepting
 /// `divisor == 0` (`Vertex`) and `divisor == 1` (`Instance`), and failing closed on missing
 /// streams, `divisor > 1`, or unsupported attribute formats.
-pub fn map_maxwell_vertex_layout(
+/// Filters active attributes by `vs_inputs` when provided so residual attributes not read by
+/// the vertex shader (unless `LoadAttrIndexed` populated all 16 generic slots) do not break draws.
+pub fn map_maxwell_vertex_layout_for_inputs(
     vertex_streams: &[Maxwell3dVertexStream],
     vertex_attribs: &[Maxwell3dVertexAttrib],
+    vs_inputs: Option<&[AttrId]>,
 ) -> Result<Maxwell3dVertexLayout, GpuExecError> {
-    let active: Vec<&Maxwell3dVertexAttrib> =
-        vertex_attribs.iter().filter(|a| !a.constant).collect();
+    let active: Vec<&Maxwell3dVertexAttrib> = vertex_attribs
+        .iter()
+        .filter(|a| {
+            !a.constant
+                && vs_inputs.is_none_or(|inputs| {
+                    inputs
+                        .iter()
+                        .any(|id| matches!(id, AttrId::Generic(loc, _) if *loc == a.location))
+                })
+        })
+        .collect();
     if active.is_empty() {
         return Ok(Maxwell3dVertexLayout::default());
     }
@@ -546,6 +558,13 @@ pub fn map_maxwell_vertex_layout(
         streams,
         attributes,
     })
+}
+
+pub fn map_maxwell_vertex_layout(
+    vertex_streams: &[Maxwell3dVertexStream],
+    vertex_attribs: &[Maxwell3dVertexAttrib],
+) -> Result<Maxwell3dVertexLayout, GpuExecError> {
+    map_maxwell_vertex_layout_for_inputs(vertex_streams, vertex_attribs, None)
 }
 
 /// Translates a Maxwell viewport transform + clip snapshot into [`Maxwell3dViewport`], applying
@@ -5708,7 +5727,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
-        let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
         let viewport = resolve_draw_viewport(cmd, ctx.pixel_width, ctx.height)?;
         let scissor = map_draw_scissor(
             cmd.scissor,
@@ -5729,6 +5747,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
         let (vs_tr, fs_tr) =
             self.translate_draw_shaders(cmd, &ctx, &vs_bytecode, &fs_bytecode, alpha_test)?;
+        let vertex_layout = map_maxwell_vertex_layout_for_inputs(
+            &cmd.vertex_streams,
+            &cmd.vertex_attribs,
+            Some(&vs_tr.resources.input_attrs),
+        )?;
         let lower_left_frag_coord_height_bits = resolve_lower_left_frag_coord_height_bits(
             cmd,
             ctx.height,
@@ -6527,6 +6550,24 @@ mod tests {
                 offset: 0,
             }]
         );
+        // Residual attribute at location 1 on missing stream 5 is ignored when VS only reads location 0.
+        let residual = Maxwell3dVertexAttrib {
+            location: 1,
+            stream: 5,
+            offset: 0,
+            size: 0x04,
+            format: 2,
+            bgra: false,
+            constant: false,
+        };
+        let filtered = super::map_maxwell_vertex_layout_for_inputs(
+            &[stream0],
+            &[attribs[0], residual],
+            Some(&[viberden_shader::AttrId::Generic(0, 0)]),
+        )
+        .unwrap();
+        assert_eq!(filtered.attributes.len(), 1);
+        assert_eq!(filtered.attributes[0].location, 0);
 
         // Missing stream, instanced with divisor != 1 (including 0 and 2), bgra on float, and
         // unsupported format/size all fail closed; instanced + divisor == 1 maps to Instance.

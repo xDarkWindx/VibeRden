@@ -555,6 +555,12 @@ impl MappingPublisher for HostMappingPublisher<'_> {
             .write_physical_bytes(paddr, src, writer)
             .map_err(|err| RunnerError::MappingPublish(err.to_string()))
     }
+
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError> {
+        self.host
+            .read_physical_bytes(paddr, dst)
+            .map_err(|err| RunnerError::MappingPublish(err.to_string()))
+    }
 }
 
 /// Layer 1 + Layer 2 execution environment binding two distinct SPSC guards on one [`HostMemory`]:
@@ -1195,6 +1201,9 @@ struct CliGpuExecDiagnostics {
     last_failed_shader_dump_error: Option<String>,
     ssbo_probed_bytes: u64,
     ssbo_alias_rejects: u64,
+    null_texture_bindings: u64,
+    zero_cbuf_bindings: u64,
+    oob_vertex_index_draws: u64,
     /// Monotonic count of NVDEC submit attempts (`NvDrvState::nvdec_submits`).
     nvdec_submits: u64,
     /// Monotonic count of failed NVDEC submits (`NvDrvState::nvdec_errors`).
@@ -1254,6 +1263,13 @@ impl CliGpuExecDiagnostics {
         self.ssbo_alias_rejects = sink_3d
             .ssbo_alias_rejects()
             .saturating_add(sink_compute.ssbo_alias_rejects());
+        self.null_texture_bindings = sink_3d
+            .null_texture_bindings()
+            .saturating_add(sink_compute.null_texture_bindings());
+        self.zero_cbuf_bindings = sink_3d
+            .zero_cbuf_bindings()
+            .saturating_add(sink_compute.zero_cbuf_bindings());
+        self.oob_vertex_index_draws = sink_3d.oob_vertex_index_draws();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -4680,6 +4696,12 @@ impl MappingPublisher for MirroringPublisher<'_> {
             .write_physical_bytes(paddr, src, writer)
             .map_err(|err| RunnerError::MappingPublish(err.to_string()))
     }
+
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError> {
+        self.host_a
+            .read_physical_bytes(paddr, dst)
+            .map_err(|err| RunnerError::MappingPublish(err.to_string()))
+    }
 }
 
 /// [`GuestMemoryAccess`] wrapper for single-kernel dual-CPU SVC/IPC dispatch:
@@ -4768,6 +4790,10 @@ where
         writer: WriterId,
     ) -> Result<(), Self::Error> {
         self.publisher.write_physical(paddr, src, writer)
+    }
+
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.publisher.read_physical(paddr, dst)
     }
 
     fn invalidate_icache_range(
@@ -6437,7 +6463,7 @@ fn append_text_gpu_exec_diag(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -6460,6 +6486,9 @@ fn append_text_gpu_exec_diag(
                 diag.failed_shader_dump_errors,
                 diag.ssbo_probed_bytes,
                 diag.ssbo_alias_rejects,
+                diag.null_texture_bindings,
+                diag.zero_cbuf_bindings,
+                diag.oob_vertex_index_draws,
                 diag.nvdec_submits,
                 diag.nvdec_errors,
                 diag.vic_submits,
@@ -6638,7 +6667,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -6657,6 +6686,9 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.failed_shader_dump_errors,
         diag.ssbo_probed_bytes,
         diag.ssbo_alias_rejects,
+        diag.null_texture_bindings,
+        diag.zero_cbuf_bindings,
+        diag.oob_vertex_index_draws,
         diag.nvdec_submits,
         diag.nvdec_errors,
         diag.vic_submits,
@@ -7874,7 +7906,7 @@ fn write_unclean_crash_diagnostics(
     }
 
     writer.write_config_line(&format!(
-        "[Crash] gpu_diag vi_queued={} vi_displayed={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} compute_dispatches={} nvdrv_rejected={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={}",
+        "[Crash] gpu_diag vi_queued={} vi_displayed={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} compute_dispatches={} nvdrv_rejected={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={}",
         report.gpu_counters.vi_queued_frames,
         report.gpu_counters.vi_displayed_frames,
         diag.submits_ok,
@@ -7885,6 +7917,9 @@ fn write_unclean_crash_diagnostics(
         diag.dma_ops,
         diag.compute_dispatches,
         report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+        diag.null_texture_bindings,
+        diag.zero_cbuf_bindings,
+        diag.oob_vertex_index_draws,
         diag.nvdec_submits,
         diag.nvdec_errors,
         diag.vic_submits,
@@ -12618,6 +12653,13 @@ mod tests {
                 bytes,
                 writer,
             )
+        }
+        fn read_physical(
+            &self,
+            paddr: viberden_types::GuestPAddr,
+            dst: &mut [u8],
+        ) -> Result<(), viberden_hos::runner::RunnerError> {
+            viberden_hos::runner::MappingPublisher::read_physical(self.publisher, paddr, dst)
         }
         fn invalidate_icache_range(
             &mut self,
@@ -17896,6 +17938,9 @@ mod tests {
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
+            control_state: None,
+            active_control_hold: None,
+            control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
             last_present_pass_error: None,
@@ -18180,6 +18225,9 @@ mod tests {
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
+            control_state: None,
+            active_control_hold: None,
+            control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
             last_present_pass_error: None,
@@ -18843,6 +18891,9 @@ mod tests {
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
+            control_state: None,
+            active_control_hold: None,
+            control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
             last_present_pass_error: None,
@@ -19213,6 +19264,9 @@ mod tests {
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
+            control_state: None,
+            active_control_hold: None,
+            control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
             last_present_pass_error: None,
@@ -23018,6 +23072,9 @@ mod tests {
         gpu_diag.blits_2d_cpu_fallback = 2;
         gpu_diag.dma_ops = 8;
         gpu_diag.compute_dispatches = 3;
+        gpu_diag.null_texture_bindings = 9;
+        gpu_diag.zero_cbuf_bindings = 10;
+        gpu_diag.oob_vertex_index_draws = 12;
         gpu_diag.nvdec_submits = 1;
         gpu_diag.nvdec_errors = 2;
         gpu_diag.vic_submits = 4;
@@ -23116,7 +23173,7 @@ mod tests {
             "[Crash][service_gap] kind=unimplemented_command service=\"non_causal_high\" cmd=0x99 hits=3 causal=false"
         );
         assert!(text.contains(
-            "[Crash] gpu_diag vi_queued=3 vi_displayed=2 submits_ok=11 clears_3d=4 draws_3d=5 blits_2d=6 blits_2d_cpu_fallback=2 dma_ops=8 compute_dispatches=3 nvdrv_rejected=1 nvdec_submits=1 nvdec_errors=2 vic_submits=4 vic_errors=5"
+            "[Crash] gpu_diag vi_queued=3 vi_displayed=2 submits_ok=11 clears_3d=4 draws_3d=5 blits_2d=6 blits_2d_cpu_fallback=2 dma_ops=8 compute_dispatches=3 nvdrv_rejected=1 null_texture_bindings=9 zero_cbuf_bindings=10 oob_vertex_index_draws=12 nvdec_submits=1 nvdec_errors=2 vic_submits=4 vic_errors=5"
         ));
 
         let _ = fs::remove_dir_all(&dir);

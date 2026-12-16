@@ -309,7 +309,7 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
 
 - [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) +
   [`tools/windows/viberden.profiles.psd1`](../tools/windows/viberden.profiles.psd1): fluxo Windows
-  (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ...`, `gate -Gpu amd|nvidia|both`,
+  (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ...`, `perf` (§8.4), `gate -Gpu amd|nvidia|both`,
   `gui [-Update] [-DebugBuild]`, `runs`) com perfis componíveis (`play`, `base`, `medio`, `full`,
   `verify`, `renderdoc`, `guestdbg`, `vkval`).
 - [`tools/debug-server/ctl.py`](../tools/debug-server/ctl.py),
@@ -318,10 +318,54 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   nunca TCP), adaptador MCP stdio e executor de rotas JSON com aborto imediato em erro de saúde.
 - [`tools/perf-report/perf_report.py`](../tools/perf-report/perf_report.py): resumo de logs e CSV
   de frametimes (saúde, FPS, percentis e validação de benchmark).
-- [`tools/renderdoc/rdc.py`](../tools/renderdoc/rdc.py): wrapper `renderdoccmd` (`capture`,
-  `actions`, `draw`, `history`, `pixel`).
+- [`tools/renderdoc/rdc.py`](../tools/renderdoc/rdc.py): captura e inspeção do RenderDoc por linha de
+  comando. Com o jogo aberto em `run -Profile renderdoc`: `capture`, depois `actions`, `draw`,
+  `history`, `walk` (segue um ponto até a primeira divergência) ou `script` no `.rdc`. Saída em JSON;
+  precisa do `qrenderdoc.exe` e do `python.exe` real (não o atalho da `WindowsApps`). **Limite atual:**
+  `capture` conecta, mas não dispara, porque a CLI não apresenta quadros por swapchain e o método
+  `capture_rdc` do servidor de depuração ainda responde `NotImplemented`.
+- [`tools/diagsession-json/`](../tools/diagsession-json/README.md): perfil de CPU (`.etl` ou
+  `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
+- [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das
+  trocas de contexto do mesmo `.etl`.
+- [`tools/windows/symbolize_pdb.py`](../tools/windows/symbolize_pdb.py): endereço de crash
+  (`modulo+0x...` ou RVA) → função e `arquivo:linha`, com o PDB do mesmo build.
 - [`tools/logs-prune/logs_prune.py`](../tools/logs-prune/logs_prune.py): limpeza segura de pastas
   de runs (só remove diretórios com marcador `VibeRden` e sem `.active`).
+
+### 8.4 Perfil de CPU no Windows (`viberden.ps1 perf`)
+
+```powershell
+# Compila com símbolos, abre o jogo, grava 40 s, fecha e analisa
+.\tools\windows\viberden.ps1 perf -Game <jogo.nsp> -Keys <prod.keys> -Seconds 40
+# Grava o jogo já aberto (pela GUI, por exemplo); ele continua aberto
+.\tools\windows\viberden.ps1 perf -Seconds 20
+```
+
+- **Opções:** `-DelaySeconds` espera a cena antes de gravar; `-CliExe` usa um executável pronto;
+  `-Profile`, `-Policy` e `-Gpu` valem como no `run`.
+- **Saída:** `%LOCALAPPDATA%\VibeRden\runs\perf-<data>\` (ou `-OutDir`) com `profile.txt` (onde a CPU
+  gasta), `waits.txt` (quem espera quem), `profile.json`, `profile.etl`, `run.info`, o log do jogo e o
+  executável com o PDB.
+- **Retenção:** ficam as **5 gravações mais recentes** (`-Keep N`); cada uma tem de 0,5 a 1 GB. Só apaga
+  pastas `perf-*` concluídas, criadas por este comando. Para guardar uma, renomeie a pasta.
+- **Leitura:** `profile.txt` só enxerga thread trabalhando; comece por `waits.txt` quando a CPU não
+  explicar o tempo. A gravação deixa o jogo mais lento: serve para achar gargalo, não para A/B.
+  Sem `--download-symbols`, funções do Windows e do driver aparecem como `modulo+0x...`.
+- **Jogo aberto pela GUI:** build sem símbolos também aparece como `viberden-cli.exe+0x...`.
+- **Preparação (uma vez, PowerShell como administrador):** gravar exige elevação; estas tarefas evitam
+  abrir o terminal elevado a cada uso. O caminho do `-stop` é livre (a pasta precisa existir).
+
+```powershell
+$stop = "$env:LOCALAPPDATA\VibeRden\profile.etl"
+$who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -RunLevel Highest
+foreach ($t in @(@('WPR-Start', '-start CPU -filemode'), @('WPR-Stop', "-stop `"$stop`""), @('WPR-Cancel', '-cancel'))) {
+  Register-ScheduledTask -TaskName $t[0] -Principal $who -Action (New-ScheduledTaskAction -Execute wpr.exe -Argument $t[1])
+}
+```
+
+Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
+`python -I tools/diagsession-json/test_diagsession_json.py`, `python -I tools/renderdoc/test_rdc.py`.
 
 ---
 

@@ -11,7 +11,7 @@ use viberden_types::{GuestVAddr, KernelObjectHandle};
 
 use crate::kernel_objects::{
     IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE, KObject, KThread, KernelObjectStore,
-    ThreadState, validate_core_affinity, validate_thread_priority,
+    ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
 };
 use crate::result::ResultCode;
 
@@ -582,15 +582,8 @@ impl KernelScheduler {
             let thread = get_thread(objects, target)?;
             (thread.ideal_core, thread.current_core)
         };
-        let resolved_ideal = if ideal_core == IDEAL_CORE_NO_UPDATE {
-            i32::from(cur_ideal)
-        } else if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
-            0
-        } else {
-            ideal_core
-        };
         let (new_ideal, new_mask) =
-            validate_core_affinity(resolved_ideal, affinity_mask, self.core_count)?;
+            resolve_set_core_mask(ideal_core, affinity_mask, cur_ideal, self.core_count)?;
 
         let thread = get_thread_mut(objects, target)?;
         thread.ideal_core = new_ideal;
@@ -1207,8 +1200,73 @@ fn get_thread_mut(
         .ok_or(ResultCode::KERNEL_INVALID_HANDLE)
 }
 
+/// `svcSetThreadCoreMask` argument rules (Mesosphere `svc_thread.cpp` + `KThread::SetCoreMask`):
+/// `UseProcessValue` replaces the mask with the process ideal core; otherwise the mask must sit in
+/// the process cores (`InvalidCoreId`) and be non-zero (`InvalidCombination`); `NoUpdate` keeps the
+/// current ideal core, or moves it to the mask's highest core when the mask excludes it.
+fn resolve_set_core_mask(
+    ideal_core: i32,
+    affinity_mask: u64,
+    current_ideal: u8,
+    core_count: u8,
+) -> Result<(u8, u64), ResultCode> {
+    // The process ideal core is the main thread's default core (core 0 for applications).
+    const PROCESS_IDEAL_CORE: u8 = 0;
+    if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
+        return Ok((PROCESS_IDEAL_CORE, 1u64 << PROCESS_IDEAL_CORE));
+    }
+    if affinity_mask & !valid_core_mask(core_count) != 0 {
+        return Err(ResultCode::KERNEL_INVALID_CORE_ID);
+    }
+    if affinity_mask == 0 {
+        return Err(ResultCode::KERNEL_INVALID_COMBINATION);
+    }
+    if ideal_core == IDEAL_CORE_NO_UPDATE {
+        if affinity_mask & (1u64 << current_ideal) != 0 {
+            return Ok((current_ideal, affinity_mask));
+        }
+        let highest = 63_u32.saturating_sub(affinity_mask.leading_zeros());
+        let core = u8::try_from(highest).map_err(|_| ResultCode::KERNEL_INVALID_CORE_ID)?;
+        return Ok((core, affinity_mask));
+    }
+    validate_core_affinity(ideal_core, affinity_mask, core_count)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn set_core_mask_follows_mesosphere_rules() {
+        use super::resolve_set_core_mask;
+        use crate::kernel_objects::{IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE};
+        // UseProcessValue ignores the passed mask (Pokemon Let's Go passes 0).
+        assert_eq!(
+            resolve_set_core_mask(IDEAL_CORE_USE_PROCESS_VALUE, 0, 2, 4),
+            Ok((0, 0b1))
+        );
+        assert_eq!(
+            resolve_set_core_mask(1, 0, 0, 4),
+            Err(ResultCode::KERNEL_INVALID_COMBINATION)
+        );
+        assert_eq!(
+            resolve_set_core_mask(1, 0b1_0000, 0, 4),
+            Err(ResultCode::KERNEL_INVALID_CORE_ID)
+        );
+        // NoUpdate keeps the ideal core when allowed, else takes the mask's highest core.
+        assert_eq!(
+            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 2, 4),
+            Ok((2, 0b0110))
+        );
+        assert_eq!(
+            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 0, 4),
+            Ok((2, 0b0110))
+        );
+        assert_eq!(resolve_set_core_mask(1, 0b0011, 0, 4), Ok((1, 0b0011)));
+        assert_eq!(
+            resolve_set_core_mask(2, 0b0011, 0, 4),
+            Err(ResultCode::KERNEL_INVALID_COMBINATION)
+        );
+    }
     use viberden_hw_spec::PlatformFacts;
     use viberden_types::{GuestVAddr, SlotMap};
 

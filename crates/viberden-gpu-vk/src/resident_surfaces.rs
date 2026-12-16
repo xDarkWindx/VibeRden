@@ -51,9 +51,21 @@ impl ResidentSurfaceLayout {
     }
 }
 
+/// Normalizes sRGB/UNORM color format pairs so alias views share one `ResidentSurfaceKey`,
+/// while keeping incompatible formats (e.g. `R8G8B8A8_UNORM` vs `A2B10G10R10_UNORM_PACK32`) distinct (`[B3]`).
+#[must_use]
+pub(crate) const fn canonical_resident_color_format(vk_format: vk::Format) -> vk::Format {
+    match vk_format {
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        _ => vk_format,
+    }
+}
+
 /// Canonical key for a resident Color RT or Depth/Stencil ZETA surface.
 ///
-/// Intentionally omits sRGB vs UNORM distinction so alias views share one `VkImage`.
+/// Normalizes sRGB vs UNORM alias pairs so compatible views share one `VkImage`,
+/// while keeping incompatible formats distinct (`[B3]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResidentSurfaceKey {
     pub(crate) phys_ranges: Vec<(u64, u64)>,
@@ -63,6 +75,7 @@ pub(crate) struct ResidentSurfaceKey {
     pub(crate) layout: ResidentSurfaceLayout,
     pub(crate) sample_count: Maxwell3dSampleCount,
     pub(crate) is_depth_stencil: bool,
+    pub(crate) canonical_format: vk::Format,
 }
 
 /// Packing metadata required to read back and swizzle a resident surface to guest RAM on landing.
@@ -330,19 +343,63 @@ impl ResidentSurfaceTable {
 
     /// Evicts clean LRU entries until `incoming_bytes` and one new entry fit within budget,
     /// returning evicted entries so the caller can tear down their Vulkan handles.
-    /// Dirty entries (`dirty_on_gpu == true`) are never evicted without landing first (`[D1]`).
-    pub(crate) fn evict_for(&mut self, incoming_bytes: usize) -> Vec<ResidentSurfaceEntry> {
+    /// Dirty entries (`dirty_on_gpu == true`) and `protected_keys` are never evicted (`[D1]`, `[D3]`).
+    pub(crate) fn evict_for(
+        &mut self,
+        incoming_bytes: usize,
+        protected_keys: &[ResidentSurfaceKey],
+    ) -> Vec<ResidentSurfaceEntry> {
         let mut evicted = Vec::new();
         while (self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
             && let Some(evict_key) = self
                 .entries
                 .iter()
-                .filter(|(_, e)| !e.dirty_on_gpu)
+                .filter(|(k, e)| !e.dirty_on_gpu && !protected_keys.contains(k))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone())
         {
             if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
+                evicted.push(removed);
+            }
+        }
+        evicted
+    }
+
+    /// Removes and returns any clean entries overlapping `key.phys_ranges` with a different key (`[B3]`).
+    pub(crate) fn remove_clean_overlapping(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Vec<ResidentSurfaceEntry> {
+        let keys: Vec<ResidentSurfaceKey> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                !e.dirty_on_gpu && *k != key && ranges_overlap(&k.phys_ranges, &key.phys_ranges)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
+                removed.push(entry);
+            }
+        }
+        removed
+    }
+
+    /// Evicts the specified clean entries by key (used for 75% high-watermark trim `[D1]`).
+    pub(crate) fn evict_by_keys(
+        &mut self,
+        keys: &[ResidentSurfaceKey],
+    ) -> Vec<ResidentSurfaceEntry> {
+        let mut evicted = Vec::new();
+        for key in keys {
+            if self.entries.get(key).is_some_and(|e| !e.dirty_on_gpu)
+                && let Some(removed) = self.entries.remove(key)
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
                 evicted.push(removed);
             }
@@ -355,13 +412,14 @@ impl ResidentSurfaceTable {
     pub(crate) fn insert_or_replace(
         &mut self,
         mut entry: ResidentSurfaceEntry,
+        protected_keys: &[ResidentSurfaceKey],
     ) -> Vec<ResidentSurfaceEntry> {
         let mut retired = Vec::new();
         if let Some(prev) = self.entries.remove(&entry.key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.footprint_bytes);
             retired.push(prev);
         }
-        retired.extend(self.evict_for(entry.footprint_bytes));
+        retired.extend(self.evict_for(entry.footprint_bytes, protected_keys));
         entry.last_used_seq = self.next_seq();
         self.total_bytes = self.total_bytes.saturating_add(entry.footprint_bytes);
         self.entries.insert(entry.key.clone(), entry);
@@ -393,6 +451,11 @@ mod tests {
             layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
             sample_count: Maxwell3dSampleCount::S1,
             is_depth_stencil,
+            canonical_format: if is_depth_stencil {
+                vk::Format::D32_SFLOAT
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            },
         }
     }
 
@@ -457,12 +520,12 @@ mod tests {
     #[test]
     fn lru_eviction_prefers_clean_and_respects_budget() {
         let mut table = ResidentSurfaceTable::with_limits(1024, 3);
-        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 400, true, 1, false));
+        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 400, true, 1, false), &[]);
         assert!(r0.is_empty());
-        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 400, false, 2, false));
+        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 400, false, 2, false), &[]);
         assert!(r1.is_empty());
         // Adding 400 bytes exceeds 1024 -> should evict clean entry (image_id=2) over dirty (image_id=1).
-        let r2 = table.insert_or_replace(dummy_entry(0x3000, 256, 400, false, 3, true));
+        let r2 = table.insert_or_replace(dummy_entry(0x3000, 256, 400, false, 3, true), &[]);
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].image_id, 2);
         assert_eq!(table.len(), 2);
@@ -481,14 +544,39 @@ mod tests {
     #[test]
     fn evict_for_never_evicts_dirty_entries() {
         let mut table = ResidentSurfaceTable::with_limits(512, 2);
-        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 300, true, 1, false));
+        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 300, true, 1, false), &[]);
         assert!(r0.is_empty());
-        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 300, true, 2, false));
+        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 300, true, 2, false), &[]);
         assert!(
             r1.is_empty(),
             "dirty entries must never be evicted by evict_for without landing"
         );
         assert_eq!(table.len(), 2);
         assert_eq!(table.dirty_count(), 2);
+    }
+
+    #[test]
+    fn evict_for_protects_active_draw_keys_and_canonical_format_distinguishes() {
+        let mut table = ResidentSurfaceTable::with_limits(600, 2);
+        let e1 = dummy_entry(0x1000, 256, 300, false, 1, false);
+        let protected = e1.key.clone();
+        assert!(table.insert_or_replace(e1, &[]).is_empty());
+        let e2 = dummy_entry(0x2000, 256, 300, false, 2, false);
+        assert!(table.insert_or_replace(e2, &[]).is_empty());
+
+        // Protected oldest key (0x1000) must be skipped; e2 (0x2000) is evicted instead.
+        let evicted = table.evict_for(300, std::slice::from_ref(&protected));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].image_id, 2);
+        assert!(table.get(&protected).is_some());
+
+        // Incompatible canonical format at the same phys range creates a distinct key and is
+        // removed cleanly by `remove_clean_overlapping`.
+        let mut alt_key = protected;
+        alt_key.canonical_format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let removed = table.remove_clean_overlapping(&alt_key);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].image_id, 1);
+        assert_eq!(table.len(), 0);
     }
 }

@@ -4849,7 +4849,7 @@ fn prepare_descriptors(
         let info = vk::DescriptorImageInfo::default()
             .sampler(tex.sampler)
             .image_view(tex.view)
-            .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL);
+            .image_layout(tex.layout);
         image_infos.push((spec.descriptor_binding, info));
     }
     let storage_img_infos = prepare_graphics_storage_images(
@@ -5436,7 +5436,10 @@ pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) base_format: vk::Format,
     pub(crate) dirty_on_gpu: bool,
+    pub(crate) region_write_epoch: Option<u64>,
     pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) footprint_bytes: usize,
+    pub(crate) last_used_seq: u64,
 }
 
 /// Color RT clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
@@ -6523,6 +6526,7 @@ impl Maxwell3dVkSession {
                         image,
                         view,
                         sampler,
+                        layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                     },
                 );
                 return Ok(());
@@ -6587,6 +6591,7 @@ impl Maxwell3dVkSession {
                 image,
                 view,
                 sampler,
+                layout: Lay::SHADER_READ_ONLY_OPTIMAL,
             },
         );
         if !retired.is_empty()
@@ -6763,6 +6768,7 @@ impl Maxwell3dVkSession {
                 image,
                 view,
                 sampler,
+                layout: Lay::SHADER_READ_ONLY_OPTIMAL,
             },
         );
         if !retired.is_empty()
@@ -8692,6 +8698,7 @@ impl Maxwell3dVkSession {
                             image,
                             view,
                             sampler,
+                            layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                         },
                     );
                     continue;
@@ -8713,6 +8720,7 @@ impl Maxwell3dVkSession {
                         image,
                         view,
                         sampler,
+                        layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                     },
                 );
                 continue;
@@ -8764,6 +8772,7 @@ impl Maxwell3dVkSession {
                     image,
                     view,
                     sampler,
+                    layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                 },
             );
             uploads.push(FusedTexUpload {
@@ -9917,7 +9926,10 @@ impl Maxwell3dVkSession {
                 key: e.key.clone(),
                 base_format: e.base_format,
                 dirty_on_gpu: e.dirty_on_gpu,
+                region_write_epoch: e.region_write_epoch,
                 page_stamps: e.page_stamps.clone(),
+                footprint_bytes: e.footprint_bytes,
+                last_used_seq: e.last_used_seq,
             })
             .collect()
     }
@@ -9946,24 +9958,44 @@ impl Maxwell3dVkSession {
         false
     }
 
+    pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
+        let retired = self.resident_surfaces.evict_by_keys(keys);
+        if !retired.is_empty()
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            for r in retired {
+                r.destroy(dev);
+            }
+        }
+        self.resident_surfaces.dirty_count()
+    }
+
     fn ensure_resident_color_entry(
         &mut self,
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,
         packing_meta: ResidentSurfacePackingMeta,
-        region_write_epoch: Option<u64>,
-        page_stamps: Vec<(PageIndex, ContentEpoch)>,
+        clear_coherence: bool,
+        protected_keys: &[ResidentSurfaceKey],
     ) -> Res<()> {
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
             entry.packing_meta = packing_meta;
-            if region_write_epoch.is_some() {
-                entry.region_write_epoch = region_write_epoch;
-            }
-            if !page_stamps.is_empty() {
-                entry.page_stamps = page_stamps;
+            if clear_coherence {
+                entry.region_write_epoch = None;
+                entry.page_stamps.clear();
             }
             self.resident_surfaces.touch(key);
             return Ok(());
+        }
+        let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
+        if !overlap_retired.is_empty()
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            for r in overlap_retired {
+                r.destroy(dev);
+            }
         }
         let footprint_bytes = usize::try_from(
             u64::from(key.width)
@@ -9999,13 +10031,15 @@ impl Maxwell3dVkSession {
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
-            region_write_epoch,
-            page_stamps,
+            region_write_epoch: None,
+            page_stamps: Vec::new(),
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
         };
-        let retired = self.resident_surfaces.insert_or_replace(entry);
+        let retired = self
+            .resident_surfaces
+            .insert_or_replace(entry, protected_keys);
         if let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
@@ -10021,19 +10055,26 @@ impl Maxwell3dVkSession {
         key: &ResidentSurfaceKey,
         depth_format: MaxwellDepthFormat,
         packing_meta: ResidentSurfacePackingMeta,
-        region_write_epoch: Option<u64>,
-        page_stamps: Vec<(PageIndex, ContentEpoch)>,
+        clear_coherence: bool,
+        protected_keys: &[ResidentSurfaceKey],
     ) -> Res<()> {
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
             entry.packing_meta = packing_meta;
-            if region_write_epoch.is_some() {
-                entry.region_write_epoch = region_write_epoch;
-            }
-            if !page_stamps.is_empty() {
-                entry.page_stamps = page_stamps;
+            if clear_coherence {
+                entry.region_write_epoch = None;
+                entry.page_stamps.clear();
             }
             self.resident_surfaces.touch(key);
             return Ok(());
+        }
+        let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
+        if !overlap_retired.is_empty()
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            for r in overlap_retired {
+                r.destroy(dev);
+            }
         }
         let (vk_format, _) = resolve_host_depth_vk_format(
             depth_format,
@@ -10073,13 +10114,15 @@ impl Maxwell3dVkSession {
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
-            region_write_epoch,
-            page_stamps,
+            region_write_epoch: None,
+            page_stamps: Vec::new(),
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
         };
-        let retired = self.resident_surfaces.insert_or_replace(entry);
+        let retired = self
+            .resident_surfaces
+            .insert_or_replace(entry, protected_keys);
         if let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
@@ -10102,13 +10145,20 @@ impl Maxwell3dVkSession {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut stagings = Vec::new();
 
+        let mut protected_keys = Vec::new();
+        if let Some(c) = color_req {
+            protected_keys.push(c.key.clone());
+        }
+        if let Some(z) = zeta_req {
+            protected_keys.push(z.key.clone());
+        }
         let color_info = if let Some(c) = color_req {
             self.ensure_resident_color_entry(
                 &c.key,
                 c.vk_format,
                 c.packing_meta.clone(),
-                c.region_write_epoch,
-                c.page_stamps.clone(),
+                c.initial_pixels.is_some(),
+                &protected_keys,
             )?;
             let vk_cc = clear_color_to_vk(c.clear_color, c.rt_format)?;
             let staging = if let Some(pixels) = c.initial_pixels {
@@ -10138,8 +10188,8 @@ impl Maxwell3dVkSession {
                 &z.key,
                 z.depth_format,
                 z.packing_meta.clone(),
-                z.region_write_epoch,
-                z.page_stamps.clone(),
+                z.initial_depth.is_some() || z.initial_stencil.is_some(),
+                &protected_keys,
             )?;
             let d_staging = if let Some(bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
@@ -10494,6 +10544,14 @@ impl Maxwell3dVkSession {
                 .resident_surfaces
                 .get_mut(key)
                 .ok_or_else(finished_err)?;
+            if let Some(c) = color_req {
+                if c.region_write_epoch.is_some() {
+                    entry.region_write_epoch = c.region_write_epoch;
+                }
+                if !c.page_stamps.is_empty() {
+                    entry.page_stamps.clone_from(&c.page_stamps);
+                }
+            }
             entry.dirty_on_gpu = true;
             entry.producer_gen = entry.producer_gen.saturating_add(1);
             Some((entry.image_id, entry.producer_gen))
@@ -10505,6 +10563,14 @@ impl Maxwell3dVkSession {
                 .resident_surfaces
                 .get_mut(key)
                 .ok_or_else(finished_err)?;
+            if let Some(z) = zeta_req {
+                if z.region_write_epoch.is_some() {
+                    entry.region_write_epoch = z.region_write_epoch;
+                }
+                if !z.page_stamps.is_empty() {
+                    entry.page_stamps.clone_from(&z.page_stamps);
+                }
+            }
             entry.dirty_on_gpu = true;
             entry.producer_gen = entry.producer_gen.saturating_add(1);
             Some((entry.image_id, entry.producer_gen))
@@ -10579,6 +10645,28 @@ impl Maxwell3dVkSession {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let tex_uploads = self.prepare_fused_texture_uploads(req.normal_textures, transient)?;
 
+        // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
+        let mut protected_keys = Vec::with_capacity(
+            req.rts
+                .len()
+                .saturating_add(usize::from(req.zeta.is_some()))
+                .saturating_add(req.resident_textures.len()),
+        );
+        for rt in &req.rts {
+            protected_keys.push(rt.key.clone());
+        }
+        if let Some(ref z) = req.zeta {
+            protected_keys.push(z.key.clone());
+        }
+        for rtex in &req.resident_textures {
+            match &rtex.source {
+                ResidentTexSource::Direct { surface_key, .. }
+                | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
+                    protected_keys.push(surface_key.clone());
+                }
+            }
+        }
+
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let mut rt_upload_bufs: Vec<Option<(ResidentSurfaceKey, vk::Buffer, u32, u32)>> =
             Vec::with_capacity(req.rts.len());
@@ -10587,8 +10675,8 @@ impl Maxwell3dVkSession {
                 &rt.key,
                 rt.vk_format,
                 rt.packing_meta.clone(),
-                rt.region_write_epoch,
-                rt.page_stamps.clone(),
+                rt.initial_pixels.is_some(),
+                &protected_keys,
             )?;
             if let Some(ref pixels) = rt.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -10610,8 +10698,8 @@ impl Maxwell3dVkSession {
                 &z.key,
                 z.depth_format,
                 z.packing_meta.clone(),
-                z.region_write_epoch,
-                z.page_stamps.clone(),
+                z.initial_depth.is_some() || z.initial_stencil.is_some(),
+                &protected_keys,
             )?;
             let d_buf = if let Some(ref bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
@@ -10656,6 +10744,7 @@ impl Maxwell3dVkSession {
             vk::ImageAspectFlags,
             u32,
             u32,
+            vk::ImageLayout,
         )> = Vec::new();
         let mut direct_tex_transitions: Vec<(ResidentSurfaceKey, vk::ImageAspectFlags)> =
             Vec::new();
@@ -10678,12 +10767,18 @@ impl Maxwell3dVkSession {
                         .ok_or_else(finished_err)?;
                     let view = entry.get_or_create_view(dev, (*vk_format, *aspect, *swizzle))?;
                     let image = entry.image;
+                    let tex_layout = if entry.key.is_depth_stencil {
+                        Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        Lay::SHADER_READ_ONLY_OPTIMAL
+                    };
                     self.bound_textures.insert(
                         map_key,
                         BoundTextureSlot {
                             image,
                             view,
                             sampler,
+                            layout: tex_layout,
                         },
                     );
                     let aspect_all = if entry.key.is_depth_stencil {
@@ -10758,15 +10853,26 @@ impl Maxwell3dVkSession {
                     let fb_view = unsafe { dev.create_image_view(&view_info, None) }
                         .map_err(|e| vk_err("vkCreateImageView", e))?;
                     transient.feedback_images.push((fb_img, fb_mem, fb_view));
+                    // `fb_img` is created with `TRANSFER_DST | SAMPLED` only, so it transitions to
+                    // `SHADER_READ_ONLY_OPTIMAL` (even for depth/stencil copies).
+                    let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
                     self.bound_textures.insert(
                         map_key,
                         BoundTextureSlot {
                             image: fb_img,
                             view: fb_view,
                             sampler,
+                            layout: tex_layout,
                         },
                     );
-                    feedback_copies.push((surface_key.clone(), fb_img, aspect_all, src_w, src_h));
+                    feedback_copies.push((
+                        surface_key.clone(),
+                        fb_img,
+                        aspect_all,
+                        src_w,
+                        src_h,
+                        tex_layout,
+                    ));
                 }
             }
         }
@@ -10950,7 +11056,7 @@ impl Maxwell3dVkSession {
             Self::record_fused_tex_uploads(dev, cb, &tex_uploads, transient)?;
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
-            for (key, fb_img, aspect_all, w, h) in &feedback_copies {
+            for (key, fb_img, aspect_all, w, h, target_layout) in &feedback_copies {
                 let entry = self
                     .resident_surfaces
                     .get_mut(key)
@@ -11003,7 +11109,7 @@ impl Maxwell3dVkSession {
                     *fb_img,
                     *aspect_all,
                     Lay::TRANSFER_DST_OPTIMAL,
-                    Lay::SHADER_READ_ONLY_OPTIMAL,
+                    *target_layout,
                 );
             }
             for (key, aspect_all) in &direct_tex_transitions {
@@ -11208,6 +11314,35 @@ impl Maxwell3dVkSession {
             && let Some(d) = self.depth_target.as_mut()
         {
             d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+
+        for rt in &req.rts {
+            if rt.region_write_epoch.is_some() || !rt.page_stamps.is_empty() {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(&rt.key)
+                    .ok_or_else(finished_err)?;
+                if rt.region_write_epoch.is_some() {
+                    entry.region_write_epoch = rt.region_write_epoch;
+                }
+                if !rt.page_stamps.is_empty() {
+                    entry.page_stamps.clone_from(&rt.page_stamps);
+                }
+            }
+        }
+        if let Some(ref z) = req.zeta
+            && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
+        {
+            let entry = self
+                .resident_surfaces
+                .get_mut(&z.key)
+                .ok_or_else(finished_err)?;
+            if z.region_write_epoch.is_some() {
+                entry.region_write_epoch = z.region_write_epoch;
+            }
+            if !z.page_stamps.is_empty() {
+                entry.page_stamps.clone_from(&z.page_stamps);
+            }
         }
 
         let mut rt_ids = Vec::with_capacity(req.rts.len());
@@ -23212,6 +23347,7 @@ mod tests {
                 image: vk::Image::null(),
                 view: vk::ImageView::null(),
                 sampler: bound_sampler,
+                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             },
         );
 

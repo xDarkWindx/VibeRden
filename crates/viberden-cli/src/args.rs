@@ -153,6 +153,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) update: Option<PathBuf>,
     pub(crate) dlc: Option<PathBuf>,
     pub(crate) mod_dir: Option<PathBuf>,
+    /// Mod folder names under `<mod_dir>/<TITLE_ID>/` that must not load.
+    pub(crate) disabled_mods: Vec<String>,
     pub(crate) nand_dir: Option<PathBuf>,
     pub(crate) gpu: Option<String>,
     pub(crate) present_filter_explicit: bool,
@@ -262,6 +264,17 @@ fn next_arg<'a>(it: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str,
     it.next()
         .map(String::as_str)
         .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+/// A mod folder name for `--disable-mod`: one path component, not empty.
+fn parse_mod_folder_name(it: &mut slice::Iter<'_, String>) -> Result<String, String> {
+    let raw = next_arg(it, "--disable-mod")?;
+    if raw.trim().is_empty() || raw.contains(['/', '\\']) || raw == "." || raw == ".." {
+        return Err(format!(
+            "invalid `--disable-mod` `{raw}` (expected a mod folder name)"
+        ));
+    }
+    Ok(raw.to_owned())
 }
 
 fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), String> {
@@ -457,6 +470,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 parse_run_display_locale_flag(arg, &mut it, &mut disp_loc)?;
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
+            "--disable-mod" => log.disabled_mods.push(parse_mod_folder_name(&mut it)?),
             "--gamepad" => set_once(
                 &mut log.gamepad,
                 parse_gamepad_selection(next_arg(&mut it, arg)?)?,

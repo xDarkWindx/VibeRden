@@ -897,8 +897,11 @@ fn render_details_sidebar(
                     RichText::new(format!("• {}", format_size(game.size_bytes))).color(pal.muted),
                 );
                 ui.label(
-                    RichText::new(format!("• {}", platform_label(game.platform.or(settings.platform))))
-                        .color(pal.muted),
+                    RichText::new(format!(
+                        "• {}",
+                        platform_label(game.platform.or(settings.platform))
+                    ))
+                    .color(pal.muted),
                 );
                 if let Some(ref dev) = game.metadata.developer {
                     ui.label(RichText::new(format!("• {dev}")).color(pal.muted));

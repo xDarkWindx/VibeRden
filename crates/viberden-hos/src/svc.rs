@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::MappingEpochClock;
 use viberden_types::{
-    ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestVAddr, KernelObjectHandle, MappingEpoch, Platform,
-    SlotMap, TitleId,
+    ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestVAddr, KernelObjectHandle, MappingEpoch,
+    Platform, SlotMap, TitleId,
 };
 
 use crate::handle_table::{

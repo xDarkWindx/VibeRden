@@ -16,7 +16,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{ContainerError, check_range, read_array, read_u16_le, read_u32_le, read_u64_le, sha256};
+use super::{
+    ContainerError, check_range, read_array, read_u16_le, read_u32_le, read_u64_le, sha256,
+};
 use crate::loader::{EXEFS_NSO_LOAD_ORDER, ExefsModuleInput};
 
 use super::ExefsExtracted;
@@ -244,7 +246,9 @@ fn pool_string(pool: &[u8], offset: u32, length: u32) -> Result<String, Containe
     let end = start
         .checked_add(to_usize(u64::from(length))?)
         .ok_or(ContainerError::Overflow)?;
-    let bytes = pool.get(start..end).ok_or(bad("NUP name outside string pool"))?;
+    let bytes = pool
+        .get(start..end)
+        .ok_or(bad("NUP name outside string pool"))?;
     String::from_utf8(bytes.to_vec()).map_err(|_| ContainerError::InvalidUtf8)
 }
 
@@ -295,9 +299,11 @@ impl NupArchive {
     /// package's meta TLVs.
     pub fn parse<R: Read + Seek>(reader: &mut R) -> Result<Self, ContainerError> {
         let stream_len = reader.seek(SeekFrom::End(0))?;
-        let sb = read_exact_at(reader, 0, NUP_SUPERBLOCK_SIZE).map_err(|_| ContainerError::Truncated {
-            needed: 0x80,
-            actual: stream_len,
+        let sb = read_exact_at(reader, 0, NUP_SUPERBLOCK_SIZE).map_err(|_| {
+            ContainerError::Truncated {
+                needed: 0x80,
+                actual: stream_len,
+            }
         })?;
         let magic = read_array::<4>(&sb, 0)?;
         if magic != NUP_MAGIC {
@@ -398,7 +404,9 @@ impl NupArchive {
             .ok_or(bad("NUP string pool"))?;
         let dir_count_usize = to_usize(dir_count)?;
         let file_count_usize = to_usize(file_count)?;
-        let total_nodes = dir_count.checked_add(file_count).ok_or(ContainerError::Overflow)?;
+        let total_nodes = dir_count
+            .checked_add(file_count)
+            .ok_or(ContainerError::Overflow)?;
 
         let mut pos = TOC_HEADER_SIZE;
         let mut packages = Vec::with_capacity(to_usize(u64::from(toc_packages))?);
@@ -413,7 +421,8 @@ impl NupArchive {
         let children_bytes = toc
             .get(children_offset..children_end)
             .ok_or(bad("NUP children array"))?;
-        let child_slots = u64::try_from(children_bytes.len() / 4).map_err(|_| ContainerError::Overflow)?;
+        let child_slots =
+            u64::try_from(children_bytes.len() / 4).map_err(|_| ContainerError::Overflow)?;
 
         let mut dirs = Vec::with_capacity(dir_count_usize);
         for _ in 0..dir_count_usize {
@@ -421,7 +430,9 @@ impl NupArchive {
             let name_length = read_u32_le(toc, pos.saturating_add(0x04))?;
             let first_child = read_u32_le(toc, pos.saturating_add(0x08))?;
             let child_count = read_u32_le(toc, pos.saturating_add(0x0C))?;
-            pos = pos.checked_add(DIR_RECORD_SIZE).ok_or(ContainerError::Overflow)?;
+            pos = pos
+                .checked_add(DIR_RECORD_SIZE)
+                .ok_or(ContainerError::Overflow)?;
             if u64::from(first_child).saturating_add(u64::from(child_count)) > child_slots {
                 return Err(bad("NUP directory children range"));
             }
@@ -435,7 +446,9 @@ impl NupArchive {
         let mut files = Vec::with_capacity(file_count_usize);
         for _ in 0..file_count_usize {
             files.push(parse_file_record(toc, pos, pool, blob_offset, file_size)?);
-            pos = pos.checked_add(FILE_RECORD_SIZE).ok_or(ContainerError::Overflow)?;
+            pos = pos
+                .checked_add(FILE_RECORD_SIZE)
+                .ok_or(ContainerError::Overflow)?;
         }
         let mut children = Vec::with_capacity(children_bytes.len() / 4);
         for chunk in children_bytes.as_chunks::<4>().0 {
@@ -518,7 +531,9 @@ impl NupArchive {
                         stack.push((child, 0));
                     }
                 }
-                if stack.len().saturating_add(height.get(child).copied().unwrap_or(0))
+                if stack
+                    .len()
+                    .saturating_add(height.get(child).copied().unwrap_or(0))
                     > MAX_NUP_DIR_DEPTH
                 {
                     return Err(bad("NUP directory tree is nested too deeply"));
@@ -613,7 +628,8 @@ impl NupArchive {
     pub fn walk_files(&self, dir: u32) -> Result<Vec<NupTreeFile>, ContainerError> {
         let dir_count = self.dirs.len();
         let mut out = Vec::new();
-        let mut stack: Vec<(usize, String, usize)> = vec![(to_usize(u64::from(dir))?, String::new(), 0)];
+        let mut stack: Vec<(usize, String, usize)> =
+            vec![(to_usize(u64::from(dir))?, String::new(), 0)];
         while let Some((d, prefix, depth)) = stack.pop() {
             if depth > MAX_NUP_DIR_DEPTH {
                 return Err(bad("NUP directory tree is nested too deeply"));
@@ -623,7 +639,10 @@ impl NupArchive {
             let end = start
                 .checked_add(to_usize(u64::from(node.child_count))?)
                 .ok_or(ContainerError::Overflow)?;
-            let slots = self.children.get(start..end).ok_or(bad("NUP children slot"))?;
+            let slots = self
+                .children
+                .get(start..end)
+                .ok_or(bad("NUP children slot"))?;
             // Push sub-directories in reverse so they are visited in stored order.
             for &child in slots.iter().rev() {
                 let child = to_usize(u64::from(child))?;

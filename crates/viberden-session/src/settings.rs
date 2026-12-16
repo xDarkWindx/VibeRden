@@ -36,6 +36,8 @@ pub struct RuntimeSettings {
     pub mod_dir: Option<String>,
     /// Optional host shared-font / firmware directory (`--shared-font-dir`).
     pub shared_font_dir: Option<String>,
+    /// Mod folder names under `<mod_dir>/<TITLE_ID>/` that must not load (`--disable-mod`).
+    pub disabled_mods: Vec<String>,
 }
 
 impl RuntimeSettings {
@@ -87,6 +89,9 @@ impl RuntimeSettings {
         if let Some(ref d) = self.shared_font_dir {
             let _ = writeln!(out, "shared_font_dir={d}");
         }
+        for name in &self.disabled_mods {
+            let _ = writeln!(out, "disabled_mod={name}");
+        }
         out
     }
 
@@ -111,6 +116,9 @@ impl RuntimeSettings {
         }
         if let Some(ref d) = self.shared_font_dir {
             check_no_control_chars("shared_font_dir", d)?;
+        }
+        for name in &self.disabled_mods {
+            check_no_control_chars("disabled_mod", name)?;
         }
         Ok(())
     }
@@ -209,6 +217,11 @@ impl RuntimeSettings {
                 }
                 "shared_font_dir" => {
                     cfg.shared_font_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "disabled_mod" => {
+                    if !val.is_empty() {
+                        cfg.disabled_mods.push(val.to_owned());
+                    }
                 }
                 other => return Err(format!("unknown key `{other}`")),
             }

@@ -245,13 +245,14 @@ impl NupRomFsStorage {
             )));
         }
         let file = File::open(&path).map_err(|err| {
-            self.fail(format!("NUP spill reopen `{}` failed: {err}", path.display()))
+            self.fail(format!(
+                "NUP spill reopen `{}` failed: {err}",
+                path.display()
+            ))
         })?;
         let _ = self.stats.zstd_spills.fetch_add(1, Ordering::Relaxed);
         let spill = Arc::new(SpillFile { path, file });
-        let _ = cache
-            .spills
-            .insert(member.file_index, Arc::clone(&spill));
+        let _ = cache.spills.insert(member.file_index, Arc::clone(&spill));
         Ok(spill)
     }
 
@@ -344,13 +345,7 @@ impl VirtualStorage for NupRomFsStorage {
             .layout
             .files
             .partition_point(|span| span.data_offset.saturating_add(span.size) <= offset);
-        for (span, member) in self
-            .layout
-            .files
-            .iter()
-            .zip(&self.members)
-            .skip(first)
-        {
+        for (span, member) in self.layout.files.iter().zip(&self.members).skip(first) {
             if span.data_offset >= end {
                 break;
             }
@@ -360,8 +355,8 @@ impl VirtualStorage for NupRomFsStorage {
             if ov_start >= ov_end {
                 continue;
             }
-            let dst_off =
-                usize::try_from(ov_start.saturating_sub(offset)).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+            let dst_off = usize::try_from(ov_start.saturating_sub(offset))
+                .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
             let n = usize::try_from(ov_end.saturating_sub(ov_start))
                 .map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
             let slice = dst

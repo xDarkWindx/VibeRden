@@ -8,6 +8,7 @@ use crate::contract::{
     DeviceCaps, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
 };
 use crate::ir::pack_handle_pair;
+use crate::frontend::maxwell::jump_table::split_jump_tables;
 use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
@@ -1465,9 +1466,16 @@ pub fn lower_maxwell(
         });
     }
 
+    let (code, jump_tables) = split_jump_tables(code);
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words, config.demote_to_helper_invocation) {
-        let mut out = cfg::lower_maxwell_general_cfg(header, &words, config, geometry_info)?;
+        let mut out = cfg::lower_maxwell_general_cfg(
+            header,
+            &words,
+            &jump_tables,
+            config,
+            geometry_info,
+        )?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
         out.program.compute_local_size = config.compute_local_size;

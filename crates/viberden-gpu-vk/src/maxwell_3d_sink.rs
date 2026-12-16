@@ -522,6 +522,52 @@ pub const fn map_maxwell_vertex_format(
         (3, 0x04, false) => Ok(Maxwell3dVertexFormat::Sint32x2),
         (3, 0x02, false) => Ok(Maxwell3dVertexFormat::Sint32x3),
         (3, 0x01, false) => Ok(Maxwell3dVertexFormat::Sint32x4),
+        (2, 0x34, false) => Ok(Maxwell3dVertexFormat::Unorm8x1),
+        (2, 0x32, false) => Ok(Maxwell3dVertexFormat::Unorm8x2),
+        (2, 0x13, false) => Ok(Maxwell3dVertexFormat::Unorm8x3),
+        (2, 0x33, false) => Ok(Maxwell3dVertexFormat::Unorm8x4),
+        (2, 0x05, false) => Ok(Maxwell3dVertexFormat::Unorm16x3),
+        (2, 0x30, false) => Ok(Maxwell3dVertexFormat::Unorm1010102),
+        (1, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Snorm8x1),
+        (1, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Snorm8x2),
+        (1, 0x13, false) => Ok(Maxwell3dVertexFormat::Snorm8x3),
+        (1, 0x33, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
+        (1, 0x1B, false) => Ok(Maxwell3dVertexFormat::Snorm16x1),
+        (1, 0x05, false) => Ok(Maxwell3dVertexFormat::Snorm16x3),
+        (1, 0x30, false) => Ok(Maxwell3dVertexFormat::Snorm1010102),
+        (4, 0x34, false) => Ok(Maxwell3dVertexFormat::Uint8x1),
+        (4, 0x32, false) => Ok(Maxwell3dVertexFormat::Uint8x2),
+        (4, 0x13, false) => Ok(Maxwell3dVertexFormat::Uint8x3),
+        (4, 0x33, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
+        (4, 0x05, false) => Ok(Maxwell3dVertexFormat::Uint16x3),
+        (4, 0x30, false) => Ok(Maxwell3dVertexFormat::Uint1010102),
+        (3, 0x34, false) => Ok(Maxwell3dVertexFormat::Sint8x1),
+        (3, 0x32, false) => Ok(Maxwell3dVertexFormat::Sint8x2),
+        (3, 0x13, false) => Ok(Maxwell3dVertexFormat::Sint8x3),
+        (3, 0x33, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
+        (3, 0x05, false) => Ok(Maxwell3dVertexFormat::Sint16x3),
+        (3, 0x30, false) => Ok(Maxwell3dVertexFormat::Sint1010102),
+        (5, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Uscaled8x1),
+        (5, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Uscaled8x2),
+        (5, 0x13, false) => Ok(Maxwell3dVertexFormat::Uscaled8x3),
+        (5, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Uscaled8x4),
+        (5, 0x1B, false) => Ok(Maxwell3dVertexFormat::Uscaled16x1),
+        (5, 0x0F, false) => Ok(Maxwell3dVertexFormat::Uscaled16x2),
+        (5, 0x05, false) => Ok(Maxwell3dVertexFormat::Uscaled16x3),
+        (5, 0x03, false) => Ok(Maxwell3dVertexFormat::Uscaled16x4),
+        (5, 0x30, false) => Ok(Maxwell3dVertexFormat::Uscaled1010102),
+        (6, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Sscaled8x1),
+        (6, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Sscaled8x2),
+        (6, 0x13, false) => Ok(Maxwell3dVertexFormat::Sscaled8x3),
+        (6, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Sscaled8x4),
+        (6, 0x1B, false) => Ok(Maxwell3dVertexFormat::Sscaled16x1),
+        (6, 0x0F, false) => Ok(Maxwell3dVertexFormat::Sscaled16x2),
+        (6, 0x05, false) => Ok(Maxwell3dVertexFormat::Sscaled16x3),
+        (6, 0x03, false) => Ok(Maxwell3dVertexFormat::Sscaled16x4),
+        (6, 0x30, false) => Ok(Maxwell3dVertexFormat::Sscaled1010102),
+        (7, 0x1B, false) => Ok(Maxwell3dVertexFormat::Half1),
+        (7, 0x05, false) => Ok(Maxwell3dVertexFormat::Half3),
+        (7, 0x31, false) => Ok(Maxwell3dVertexFormat::Float111110),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_vertex_format",
         }),
@@ -754,6 +800,10 @@ fn forward_branch_target(word_offset: u32, raw: u64) -> Option<u32> {
     }
 }
 
+/// `BRA` to itself, directly or through the scheduling word before it (`Vibeden` `shader_environment.cpp`).
+const SELF_BRANCH: u64 = 0xE240_0FFF_FF00_000F;
+const SELF_BRANCH_MASK: u64 = 0xFFFF_FFFF_FF70_FFFF;
+
 /// Fetches raw 32-byte Maxwell `SM_53` SASS bundles from `code_va` up to [`MAX_SHADER_CODE_BYTES`],
 /// stopping after an unconditional `EXIT` at or past all forward `BRA`/`PBK`/`SSY`/`PCNT`/`PRET`
 /// targets (or if the next bundle is unmapped after a valid `EXIT` was seen).
@@ -771,6 +821,7 @@ pub(crate) fn fetch_maxwell_sass_bundles(
     let mut code_off: u32 = 0;
     let mut max_branch_target: u32 = 0;
     let mut saw_exit = false;
+    let mut saw_brx = false;
     let mut reached_final_exit = false;
 
     while code_off < MAX_SHADER_CODE_BYTES {
@@ -815,12 +866,18 @@ pub(crate) fn fetch_maxwell_sass_bundles(
                 {
                     max_branch_target = max_branch_target.max(target);
                 }
+                saw_brx |= insn.opcode == MaxwellOpcode::Brx;
+                // Where `BRX` goes is not known yet, so only the branch to itself that compilers put
+                // after the last instruction ends such a program.
+                if saw_brx && raw & SELF_BRANCH_MASK == SELF_BRANCH {
+                    reached_final_exit = saw_exit;
+                }
                 if insn.opcode == MaxwellOpcode::Exit
                     && insn.pred.is_always_true()
                     && (raw & 0x1F) == 0x0F
                 {
                     saw_exit = true;
-                    if word_off >= max_branch_target {
+                    if word_off >= max_branch_target && !saw_brx {
                         reached_final_exit = true;
                     }
                 }
@@ -1549,7 +1606,6 @@ fn read_tic_texture_data_with_reader(
 ) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
         map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).map_err(|_| {
-            eprintln!("DBGTIC {:?} {:?} {}", tic.format, tic.component_types, tic.srgb);
             GpuExecError::UnsupportedOp {
                 op: "maxwell3d_tic_format",
             }
@@ -1579,7 +1635,7 @@ fn read_tic_texture_data_with_reader(
     if tic.address.get() == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
     }
-    let swizzle = tic.swizzle.map(map_tic_swizzle);
+    let swizzle = tic_host_swizzle(tic)?;
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
         TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
@@ -1662,6 +1718,12 @@ fn read_tic_texture_data_with_reader(
             });
         }
     };
+    let mut raw_pixels = raw_pixels;
+    match tic.format.raw() {
+        0x29 => convert_d24_texels_to_f32(&mut raw_pixels, 8),
+        0x2B => convert_d24_texels_to_f32(&mut raw_pixels, 0),
+        _ => {}
+    }
     let (pixels, mip_regions) = if is_astc {
         decode_astc_2d_mip_chain(
             &raw_pixels,
@@ -2348,6 +2410,38 @@ struct ResidentTexLookupCtx<'a> {
     feedback_copies: &'a AtomicU64,
 }
 
+/// Component swizzle of `tic` on its host format. Depth-stencil formats are bound by their depth half,
+/// which the host returns in `R` and `Z24S8` keeps in `G` (`Vibeden` `vk_texture_cache.cpp:550`).
+fn tic_host_swizzle(tic: &TicDescriptor) -> Result<[vk::ComponentSwizzle; 4], GpuExecError> {
+    let swizzle = tic.swizzle.map(map_tic_swizzle);
+    let (depth, stencil) = match tic.format.raw() {
+        0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
+        0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),
+        _ => return Ok(swizzle),
+    };
+    if swizzle.contains(&stencil) && !swizzle.contains(&depth) {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_stencil_sampling",
+        });
+    }
+    Ok(swizzle.map(|source| match source {
+        s if s == depth => vk::ComponentSwizzle::R,
+        vk::ComponentSwizzle::ONE => vk::ComponentSwizzle::ONE,
+        _ => vk::ComponentSwizzle::ZERO,
+    }))
+}
+
+/// Replaces 24-bit depth texels by their `f32` value, the texel layout of `D32_SFLOAT`.
+fn convert_d24_texels_to_f32(pixels: &mut [u8], depth_shift: u32) {
+    for texel in pixels.as_chunks_mut::<4>().0 {
+        let depth = (u32::from_le_bytes(*texel) >> depth_shift) & 0x00FF_FFFF;
+        // 24 bits are exact in `f32`.
+        #[expect(clippy::cast_precision_loss, reason = "24-bit values are exact in f32")]
+        let value = depth as f32 / 16_777_215.0;
+        *texel = value.to_le_bytes();
+    }
+}
+
 fn vk_formats_alias_compatible(a: vk::Format, b: vk::Format) -> bool {
     if a == b {
         return true;
@@ -2454,7 +2548,7 @@ fn try_resolve_resident_tex_binding(
         } else {
             vk_format
         };
-        let swizzle = tic.swizzle.map(map_tic_swizzle);
+        let swizzle = tic_host_swizzle(tic)?;
         let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
         let source = if is_feedback {
             ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
@@ -6283,11 +6377,14 @@ pub(crate) fn classify_zeta_msaa_scale(
     None
 }
 
+/// `A8B8G8R8_UNORM`, the format of the unused color target of a depth-only draw.
+const DEPTH_ONLY_COLOR_FORMAT: u32 = 0xD5;
+
 fn validate_zeta_matches(
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     _width: u32,
     _height: u32,
-    rt_range: viberden_gpu_core::GpuVAddrRange,
+    rt_range: Option<viberden_gpu_core::GpuVAddrRange>,
     need_depth: bool,
     need_stencil: bool,
     bus: &dyn GpuMemoryBus,
@@ -6297,7 +6394,9 @@ fn validate_zeta_matches(
     if z.width == 0 || z.height == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
     }
-    if gpu_ranges_alias(rt_range, z.range, bus)? {
+    if let Some(rt_range) = rt_range
+        && gpu_ranges_alias(rt_range, z.range, bus)?
+    {
         return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
     }
     Ok(fmt)
@@ -6797,6 +6896,33 @@ struct StageStorageImageAcc {
     images: Vec<WorkerStorageImage>,
     writebacks: Vec<StorageImageWriteback>,
     ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+}
+
+/// A fragment shader that only lets the fixed-function depth and stencil tests run.
+fn empty_fragment_shader() -> Vec<u8> {
+    const EXIT: u64 = 0xE300_0000_0007_000F;
+    let mut shader = MaxwellHeader::synthetic_fragment(&[], 0, false).to_vec();
+    shader.extend_from_slice(&viberden_shader::frontend::maxwell::pack_bundles(&[EXIT]));
+    shader
+}
+
+/// Appends the jump tables a shader reads from its constant buffers.
+fn attach_stage_jump_tables(
+    bytecode: &mut Vec<u8>,
+    stage_cbufs: &[Option<viberden_gpu_core::Maxwell3dConstBufferBinding>],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    viberden_shader::frontend::maxwell::attach_jump_tables(
+        bytecode,
+        MAXWELL_HEADER_BYTES,
+        |bank, offset| {
+            let cb = usize::try_from(bank)
+                .ok()
+                .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_jump_table_cbuf"))?;
+            read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
+        },
+    )
 }
 
 fn read_cbuf_word(
@@ -7387,10 +7513,10 @@ fn validate_draw_preconditions(
     if cmd.instance_count == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
     }
-    if cmd.render_targets.is_empty()
-        || cmd.render_targets.len() > MAX_COLOR_ATTACHMENTS
+    let has_color = cmd.render_targets.iter().any(Option::is_some);
+    if cmd.render_targets.len() > MAX_COLOR_ATTACHMENTS
         || !cmd.vertex_program.enabled
-        || !cmd.fragment_program.enabled
+        || (has_color && !cmd.fragment_program.enabled)
     {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_draw_unsupported_mode",
@@ -7399,7 +7525,12 @@ fn validate_draw_preconditions(
     let mut rts: Vec<Maxwell3dRenderTarget> = Vec::with_capacity(cmd.render_targets.len());
     let mut formats = Vec::with_capacity(cmd.render_targets.len());
     let mut target_dims: Option<(u32, u32)> = None;
-    for opt_rt in &cmd.render_targets {
+    let color_slots = if has_color {
+        cmd.render_targets.as_slice()
+    } else {
+        &[]
+    };
+    for opt_rt in color_slots {
         let rt = opt_rt.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
         let (w, raw_format) = rt_pixel_width_and_format(&rt)?;
         let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
@@ -7415,6 +7546,14 @@ fn validate_draw_preconditions(
         rts.push(rt);
         formats.push(format);
     }
+    if !has_color {
+        let zeta = cmd.zeta.ok_or(GpuExecError::InvalidSurface(
+            "maxwell3d_draw_without_targets",
+        ))?;
+        target_dims = Some((zeta.width, zeta.height));
+        // The pipeline keeps one color target, masked out by the blend state.
+        formats.push(map_maxwell_rt_format(DEPTH_ONLY_COLOR_FORMAT)?);
+    }
     let (mut pixel_width, mut height) =
         target_dims.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
     let need_depth = cmd.depth_state.test_enable
@@ -7422,14 +7561,11 @@ fn validate_draw_preconditions(
         || cmd.depth_state.bounds_test_enable;
     let need_stencil = stencil_state.enable;
     if need_depth || need_stencil {
-        let rt0 = rts
-            .first()
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
         validate_zeta_matches(
             cmd.zeta,
             pixel_width,
             height,
-            rt0.range,
+            rts.first().map(|rt| rt.range),
             need_depth,
             need_stencil,
             bus,
@@ -7662,7 +7798,7 @@ impl VkMaxwell3dSink {
                     cmd.zeta,
                     pw,
                     rt.height,
-                    rt.range,
+                    Some(rt.range),
                     cmd.clear_z,
                     cmd.clear_s,
                     bus,
@@ -7953,7 +8089,7 @@ impl VkMaxwell3dSink {
                 cmd.zeta,
                 pixel_width,
                 rt.height,
-                rt.range,
+                Some(rt.range),
                 cmd.clear_z,
                 cmd.clear_s,
                 bus,
@@ -8599,12 +8735,29 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.height,
         )?;
         let depth_state = map_draw_depth_state(cmd.depth_state)?;
-        let blend_states = map_draw_blend_states(cmd, ctx.rts.len())?;
+        let blend_states = if ctx.rts.is_empty() {
+            if self.config.residency_mode == GpuResidencyMode::Exact {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_draw_depth_only_exact",
+                });
+            }
+            vec![BlendState {
+                color_write_mask: 0,
+                ..BlendState::default()
+            }]
+        } else {
+            map_draw_blend_states(cmd, ctx.rts.len())?
+        };
 
-        let vs_bytecode =
+        let mut vs_bytecode =
             fetch_maxwell_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
-        let fs_bytecode =
-            fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
+        attach_stage_jump_tables(&mut vs_bytecode, &cmd.const_buffers[0], bus)?;
+        let mut fs_bytecode = if cmd.fragment_program.enabled {
+            fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?
+        } else {
+            empty_fragment_shader()
+        };
+        attach_stage_jump_tables(&mut fs_bytecode, &cmd.const_buffers[4], bus)?;
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
@@ -13806,17 +13959,17 @@ mod tests {
         // Exact same VA, partial overlap at start, partial overlap at end -> rejected.
         for bad_va in [0x2000u64, 0x1FC4, 0x203C] {
             assert_eq!(
-                validate_zeta_matches(Some(mk_zeta(bad_va)), 4, 4, rt_range, true, false, &bus),
+                validate_zeta_matches(Some(mk_zeta(bad_va)), 4, 4, Some(rt_range), true, false, &bus),
                 Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
             );
         }
         // Adjacent non-overlapping (rt_end == zeta_start and zeta_end == rt_start) -> accepted.
         assert_eq!(
-            validate_zeta_matches(Some(mk_zeta(0x2040)), 4, 4, rt_range, true, false, &bus),
+            validate_zeta_matches(Some(mk_zeta(0x2040)), 4, 4, Some(rt_range), true, false, &bus),
             Ok(MaxwellZetaFormat::Z32Float)
         );
         assert_eq!(
-            validate_zeta_matches(Some(mk_zeta(0x1FC0)), 4, 4, rt_range, true, false, &bus),
+            validate_zeta_matches(Some(mk_zeta(0x1FC0)), 4, 4, Some(rt_range), true, false, &bus),
             Ok(MaxwellZetaFormat::Z32Float)
         );
 
@@ -22289,19 +22442,19 @@ mod tests {
                 .unwrap(),
         };
         assert_eq!(
-            super::validate_zeta_matches(Some(mk_zeta(4, 4)), 4, 4, rt_range, true, false, &bus),
+            super::validate_zeta_matches(Some(mk_zeta(4, 4)), 4, 4, Some(rt_range), true, false, &bus),
             Ok(MaxwellZetaFormat::Z32Float)
         );
         assert_eq!(
-            super::validate_zeta_matches(Some(mk_zeta(8, 8)), 4, 4, rt_range, true, false, &bus),
+            super::validate_zeta_matches(Some(mk_zeta(8, 8)), 4, 4, Some(rt_range), true, false, &bus),
             Ok(MaxwellZetaFormat::Z32Float)
         );
         assert_eq!(
-            super::validate_zeta_matches(Some(mk_zeta(6, 4)), 4, 4, rt_range, true, false, &bus),
+            super::validate_zeta_matches(Some(mk_zeta(6, 4)), 4, 4, Some(rt_range), true, false, &bus),
             Ok(MaxwellZetaFormat::Z32Float)
         );
         assert_eq!(
-            super::validate_zeta_matches(Some(mk_zeta(0, 4)), 4, 4, rt_range, true, false, &bus),
+            super::validate_zeta_matches(Some(mk_zeta(0, 4)), 4, 4, Some(rt_range), true, false, &bus),
             Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"))
         );
     }

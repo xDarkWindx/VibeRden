@@ -1632,9 +1632,21 @@ fn emit_load_attr_indexed_inst(
         }
     };
 
-    let mut acc_vec = load_slot_vec4(b, 0)?;
+    let first_vec = load_slot_vec4(b, 0)?;
+    let mut acc = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_VECTOR_EXTRACT_DYNAMIC,
+        &[b.ty_f32, acc, first_vec, comp],
+    );
     for s in 1u8..16u8 {
         let s_vec = load_slot_vec4(b, s)?;
+        let s_comp = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_VECTOR_EXTRACT_DYNAMIC,
+            &[b.ty_f32, s_comp, s_vec, comp],
+        );
         let s_const = b.const_u32(u32::from(s));
         let eq_id = b.alloc_id();
         push_op(
@@ -1646,17 +1658,11 @@ fn emit_load_attr_indexed_inst(
         push_op(
             &mut b.body,
             OP_SELECT,
-            &[b.ty_vec4_f32, next_acc, eq_id, s_vec, acc_vec],
+            &[b.ty_f32, next_acc, eq_id, s_comp, acc],
         );
-        acc_vec = next_acc;
+        acc = next_acc;
     }
-    let res_id = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_VECTOR_EXTRACT_DYNAMIC,
-        &[b.ty_f32, res_id, acc_vec, comp],
-    );
-    Ok(res_id)
+    Ok(acc)
 }
 
 fn emit_block_inst(

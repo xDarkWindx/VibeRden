@@ -118,7 +118,7 @@ pub(super) struct LowerCtx<'a> {
     preds: [Option<ValueId>; 8],
     cc_carry: Option<ValueId>,
     pending_joins: BTreeMap<u32, PendingJoin>,
-    unknown_mitigated: u32,
+    pub(super) unknown_mitigated: u32,
     use_locals: bool,
     reg_locals: [Option<LocalId>; 256],
     pred_locals: [Option<LocalId>; 8],
@@ -1195,20 +1195,21 @@ pub fn lower_maxwell(
 
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words) {
-        let mut out = cfg::lower_maxwell_general_cfg(header, &words, config)?;
-        out.program.geometry = geometry_info;
+        let mut out = cfg::lower_maxwell_general_cfg(header, &words, config, geometry_info)?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
         out.program.compute_local_size = config.compute_local_size;
+        out.program.y_negate = config.y_negate;
         return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
-    ctx.y_negate = config.lower_left_frag_coord_height_bits.is_some();
+    ctx.y_negate = config.y_negate;
     ctx.program.geometry = geometry_info;
     ctx.program.tess_control = tess_control_info;
     ctx.program.tess_eval = tess_eval_info;
     ctx.program.compute_local_size = config.compute_local_size;
+    ctx.program.y_negate = config.y_negate;
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`
@@ -1693,19 +1694,19 @@ mod tests {
             .is_ok()
         );
 
-        // Supported indexed and .O loads succeed.
-        for &(hdr, insn) in &[(&vs_hdr, ald_indexed), (&vs_hdr, ald_o), (&fs_hdr, ald_o)] {
-            assert!(
-                lower_maxwell(hdr, &pack_bundles(&[insn, exit_pt()]), &cfg).is_ok(),
-                "expected ok for stage={:?} insn=0x{insn:016x}",
-                hdr.stage
-            );
-        }
+        // Supported indexed load succeeds.
+        assert!(
+            lower_maxwell(&vs_hdr, &pack_bundles(&[ald_indexed, exit_pt()]), &cfg).is_ok(),
+            "expected ok for stage={:?} insn=0x{ald_indexed:016x}",
+            vs_hdr.stage
+        );
 
         // Invalid combinations fail closed.
         for &(hdr, insn) in &[
             (&vs_hdr, ald_pos),     // VS ALD Position (VUID-Position-Position-04319)
             (&vs_hdr, ald_patch),   // VS ALD patch (bit 31)
+            (&vs_hdr, ald_o),       // VS ALD.O output read
+            (&fs_hdr, ald_o),       // FS ALD.O output read
             (&vs_hdr, ipa_gen0),    // VS IPA
             (&fs_hdr, ast_pos),     // FS AST Position (VUID-Position-Position-04318)
             (&fs_hdr, ast_gen0),    // FS AST Generic
@@ -1973,15 +1974,21 @@ mod tests {
             )
             .is_ok()
         );
-        // IPA with idx_flag = 1 and index_reg = R1 -> Err(UnsupportedFeature).
-        assert!(matches!(
-            lower_maxwell(
-                &fs_hdr,
-                &pack_bundles(&[ipa_base | (1u64 << 38) | (1u64 << 8), exit_pt()]),
-                &cfg,
-            ),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        // IPA with idx_flag = 1 and index_reg = R1 -> Ok and emits LoadAttrIndexed.
+        let p_idx = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[ipa_base | (1u64 << 38) | (1u64 << 8), exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            p_idx
+                .program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.inst, Inst::LoadAttrIndexed { .. }))
+        );
         // IPA with sat (bit 51 = 1) -> emits apply_fp_sat Select clamp.
         let p_sat = lower_maxwell(
             &fs_hdr,

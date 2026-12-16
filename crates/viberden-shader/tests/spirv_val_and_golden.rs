@@ -893,14 +893,11 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0xEF90u64 << 48) | (5u64 << 48) | PRED_PT | 1, // LDC dynamic B64 unaligned dest
         (0xEF90u64 << 48) | (4u64 << 48) | (1u64 << 44) | PRED_PT | (255u64 << 8), // LDC mode != 0
         (0xEF90u64 << 48) | (4u64 << 48) | (20u64 << 36) | PRED_PT | (255u64 << 8), // LDC binding>=18
-        (0xEF90u64 << 48) | (1u64 << 48) | PRED_PT | (255u64 << 8), // LDC sub-32 size
-        (0xEFD8u64 << 48) | (0x80u64 << 20) | PRED_PT,              // ALD indexed
         (0xEFD8u64 << 48) | (1u64 << 31) | (0x80u64 << 20) | PRED_PT | (255u64 << 8), // ALD patch
         (0xEFD8u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8), // ALD unaligned offset
         (0xEFD8u64 << 48) | (0x10u64 << 20) | PRED_PT | (255u64 << 8), // ALD unsupported offset
         (0xEFF0u64 << 48) | (0x80u64 << 20) | PRED_PT,              // AST indexed
         (0xEFF0u64 << 48) | (1u64 << 31) | (0x80u64 << 20) | PRED_PT | (255u64 << 8), // AST patch
-        (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | PRED_PT, // IPA indexed
         (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT,                 // FADD CC
         (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT,                 // FMUL CC
         (0x5980u64 << 48) | (1u64 << 47) | PRED_PT,                 // FFMA CC
@@ -914,7 +911,6 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0x5C40u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP CC
         (0x5BE0u64 << 48) | (1u64 << 38) | PRED_PT,                 // LOP3 X
         (0x0200u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP3 CC
-        (0x5BB0u64 << 48) | (7u64 << 48) | PRED_PT,                 // FSETP NUM
         (0x5BB0u64 << 48) | (3u64 << 45) | PRED_PT,                 // FSETP invalid bop=3
         (0x5B60u64 << 48) | (1u64 << 43) | PRED_PT,                 // ISETP X
         (0x4C58u64 << 48) | (20u64 << 34) | PRED_PT,                // cbuf binding >= 18
@@ -1640,7 +1636,6 @@ fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
         (0x5C20u64 << 48) | (1u64 << 43) | PRED_PT, // IMNMX mode != 0
         (0x5C48u64 << 48) | (1u64 << 43) | PRED_PT, // SHL X
         (0x5C48u64 << 48) | (1u64 << 47) | PRED_PT, // SHL CC
-        (0x5C28u64 << 48) | (1u64 << 40) | PRED_PT, // SHR BREV
         (0x5C28u64 << 48) | (1u64 << 43) | PRED_PT, // SHR XMODE
         (0x5C28u64 << 48) | (1u64 << 47) | PRED_PT, // SHR CC
         (0x5BF8u64 << 48) | (1u64 << 47) | PRED_PT, // SHF CC
@@ -1653,7 +1648,6 @@ fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
         (0x5CB8u64 << 48) | (1u64 << 41) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F U32 selector
         (0x5CB0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I CC
         (0x5CB0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // F2I F64
-        (0x38B0u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I imm
         (0x5CA8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F CC
         (0x5CA8u64 << 48) | (1u64 << 39) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F bad round
         (0x5CE0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2I CC
@@ -4822,14 +4816,26 @@ fn spirv_val_validates_w24b_geometry_shader_and_primitive_id() {
     let fs_res = translate_maxwell_to_spirv(&fs_prim, &fs_geom_cfg).unwrap();
     assert_spirv_val_ok("w24b_fs_primitive_id", &fs_res.spirv);
 
-    // 3. Fail-closed: GS ALD with non-RZ index_reg (bit 8..15), OUT with stream != 0, OUT in FS, GS invalid output_topology.
+    // 3. GS indexed ALD with vertex_reg = RZ (defaults to vertex 0) validates cleanly with spirv-val.
     let enc_ald_indexed =
         (0xEFD8u64 << 48) | (255u64 << 39) | (0x70u64 << 20) | PRED_PT | (10u64 << 8);
-    let gs_indexed_ald = build_stream(gs_hdr, &[enc_mov32i(10, 0), enc_ald_indexed, enc_exit()]);
-    assert!(matches!(
-        translate_maxwell_to_spirv(&gs_indexed_ald, &fs_geom_cfg),
-        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
-    ));
+    let gs_indexed_ald = build_stream(
+        gs_hdr,
+        &[
+            enc_mov32i(10, 0x80),
+            enc_ald_indexed,
+            enc_ast(0, 0x70, 3),
+            enc_out_imm(true, true, 0),
+            enc_exit(),
+        ],
+    );
+    let mut gs_idx_cfg = TranslateConfig {
+        geometry_input_topology: GeometryInputTopology::Triangles,
+        ..TranslateConfig::default()
+    };
+    gs_idx_cfg.device_caps.supports_geometry_shader = true;
+    let res_gs_idx = translate_maxwell_to_spirv(&gs_indexed_ald, &gs_idx_cfg).unwrap();
+    assert_spirv_val_ok("w24b_gs_indexed_ald", &res_gs_idx.spirv);
 
     // 3b. ISBERD (0xEFD0) pass-through and .SKEW in GS validate cleanly with spirv-val (#298 [D6]).
     let enc_isberd = |dst: u64, src: u64, skew: bool| -> u64 {
@@ -5172,4 +5178,81 @@ fn spirv_val_validates_w25b_tessellation_tes() {
     );
     assert_ne!(k_default, k_enabled);
     assert_ne!(k_enabled, k_quads);
+}
+
+#[test]
+fn spirv_val_validates_tmml_sr_invocation_info_indexed_ald_ipa_and_tld4_ptp() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let cfg = TranslateConfig::default();
+
+    // 1. TMML (OpImageQueryLod = 105) in Fragment validates with spirv-val.
+    let tmml_2d = (0xDF60u64 << 48) | (0xCu64 << 31) | (2u64 << 28) | (10u64 << 36) | PRED_PT | (2u64 << 8);
+    let tmml_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(2, 0.5_f32.to_bits()),
+            enc_mov32i(3, 0.5_f32.to_bits()),
+            tmml_2d,
+            enc_exit(),
+        ],
+    );
+    let tmml_res = translate_maxwell_to_spirv(&tmml_stream, &cfg).unwrap();
+    assert_spirv_val_ok("tmml_2d", &tmml_res.spirv);
+
+    // 2. SR_INVOCATION_INFO (BuiltIn PatchVertices = 14) in TCS & TES validates with spirv-val.
+    let s2r_inv_info = (0xF0C8u64 << 48) | (29u64 << 20) | PRED_PT;
+    let mut tess_cfg = TranslateConfig::default();
+    tess_cfg.device_caps.supports_tessellation_shader = true;
+    let tcs_stream = build_stream(MaxwellHeader::synthetic_tess_control(3), &[s2r_inv_info, enc_exit()]);
+    let tcs_res = translate_maxwell_to_spirv(&tcs_stream, &tess_cfg).unwrap();
+    assert_spirv_val_ok("tcs_sr_invocation_info", &tcs_res.spirv);
+    let tes_stream = build_stream(MaxwellHeader::synthetic_tess_eval(0xF), &[s2r_inv_info, enc_exit()]);
+    let tes_res = translate_maxwell_to_spirv(&tes_stream, &tess_cfg).unwrap();
+    assert_spirv_val_ok("tes_sr_invocation_info", &tes_res.spirv);
+
+    // 3. Indexed ALD (Vertex) & Indexed IPA (Fragment) validate with spirv-val (scalar OpSelect in SPIR-V 1.3).
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let ald_idx_vs = (0xEFD8u64 << 48) | (0x80u64 << 20) | PRED_PT | (4u64 << 8);
+    let vs_idx_stream = build_stream(vs_hdr, &[enc_mov32i(4, 0x80), ald_idx_vs, enc_exit()]);
+    let vs_idx_res = translate_maxwell_to_spirv(&vs_idx_stream, &cfg).unwrap();
+    assert_spirv_val_ok("vs_indexed_ald", &vs_idx_res.spirv);
+
+    let ipa_idx_fs = (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | PRED_PT | (4u64 << 8);
+    let fs_idx_stream = build_stream(fs_hdr, &[enc_mov32i(4, 0x80), ipa_idx_fs, enc_exit()]);
+    let fs_idx_res = translate_maxwell_to_spirv(&fs_idx_stream, &cfg).unwrap();
+    assert_spirv_val_ok("fs_indexed_ipa", &fs_idx_res.spirv);
+
+    // 4. TLD4.PTP (2D ok with supports_image_gather_extended, Cube rejected).
+    let tld4_ptp_2d = (0xC800u64 << 48) | (2u64 << 54) | (7u64 << 51) | (2u64 << 28) | (10u64 << 36) | PRED_PT | (4u64 << 20) | (2u64 << 8);
+    let tld4_ptp_cube = (0xC800u64 << 48) | (2u64 << 54) | (7u64 << 51) | (4u64 << 28) | (10u64 << 36) | PRED_PT | (4u64 << 20) | (2u64 << 8);
+    let mut gather_cfg = TranslateConfig::default();
+    gather_cfg.device_caps.supports_image_gather_extended = true;
+    let tld4_2d_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(2, 0.5_f32.to_bits()),
+            enc_mov32i(3, 0.5_f32.to_bits()),
+            enc_mov32i(4, 0),
+            enc_mov32i(5, 0),
+            tld4_ptp_2d,
+            enc_exit(),
+        ],
+    );
+    let tld4_2d_res = translate_maxwell_to_spirv(&tld4_2d_stream, &gather_cfg).unwrap();
+    assert_spirv_val_ok("tld4_ptp_2d", &tld4_2d_res.spirv);
+    let tld4_cube_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(2, 0.5_f32.to_bits()),
+            enc_mov32i(3, 0.5_f32.to_bits()),
+            enc_mov32i(4, 0),
+            enc_mov32i(5, 0),
+            tld4_ptp_cube,
+            enc_exit(),
+        ],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&tld4_cube_stream, &gather_cfg),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
 }

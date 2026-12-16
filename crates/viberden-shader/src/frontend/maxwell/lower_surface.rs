@@ -266,20 +266,13 @@ impl LowerCtx<'_> {
         let is_bound = ((raw >> 51) & 1) != 0;
         let is_typed = ((raw >> 52) & 1) != 0;
         let byte_address = is_typed && ((raw >> 23) & 1) != 0;
-        let dim = decode_surface_dim(raw >> 33, offset)?;
-        let size_bits = (raw >> 20) & 7;
-        if byte_address
-            && (self.header.stage != crate::contract::ShaderStage::Compute
-                || !is_bound
-                || size_bits != 4
-                || dim != StorageImageDim::Dim2D
-                || cache != 0)
-        {
+        if byte_address {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "SUST.D.BA byte-addressed mode requires Compute bound 2D B32 WB",
+                detail: "SUST.D.BA byte-addressed mode not supported",
             });
         }
+        let dim = decode_surface_dim(raw >> 33, offset)?;
         if !is_typed && !self.device_caps.supports_storage_image_write_without_format {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
@@ -465,7 +458,7 @@ impl LowerCtx<'_> {
             value,
         };
         self.emit_predicated_side_effect(guard, |ctx| {
-            ctx.emit(Some(IrType::U32), atom_inst);
+            ctx.emit(Some(IrType::U32), atom_inst.clone());
         });
         Ok(())
     }

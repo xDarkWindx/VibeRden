@@ -1481,6 +1481,12 @@ impl LowerCtx<'_> {
             )
         };
         if offset_type == 2 {
+            if matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube) {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TLD4.PTP ConstOffsets not valid for Cube/CubeArray targets",
+                });
+            }
             // TLD4.PTP: 4x2 6-bit signed offsets packed in two consecutive registers.
             let packed1 = self.read_u32(meta_reg);
             let packed2 = self.read_u32(meta_reg.saturating_add(1));

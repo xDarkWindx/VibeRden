@@ -582,13 +582,21 @@ mod tests {
         let ald_r10 = (0xEFD8u64 << 48) | (10u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
         let ald_rz =
             (0xEFD8u64 << 48) | (255u64 << 39) | (0x70u64 << 20) | PRED_PT | (255u64 << 8) | 1;
-        let ald_bad_idx =
+        let ald_indexed_gs =
             (0xEFD8u64 << 48) | (255u64 << 39) | (0x70u64 << 20) | PRED_PT | (10u64 << 8);
-        let gs_bad_idx = build_gs(&[enc_mov32i(10, 2), ald_bad_idx, enc_exit()]);
-        assert!(matches!(
-            lower_maxwell(&gs_hdr, &gs_bad_idx[80..], &cfg32),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        let gs_indexed = build_gs(&[enc_mov32i(10, 0x70), ald_indexed_gs, enc_exit()]);
+        let ir_indexed = lower_maxwell(&gs_hdr, &gs_indexed[80..], &cfg32)
+            .unwrap()
+            .program;
+        assert!(ir_indexed.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.inst,
+                Inst::LoadAttrIndexed {
+                    vertex: Some(_),
+                    ..
+                }
+            )
+        }));
         let gs_s = build_gs(&[
             enc_mov32i(10, 2),
             ald_r10,

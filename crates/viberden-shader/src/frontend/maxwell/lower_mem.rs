@@ -141,7 +141,7 @@ impl LowerCtx<'_> {
         })
     }
 
-    fn emit_predicated_side_effect<F>(&mut self, guard: Option<ValueId>, mut emit_body: F)
+    pub(super) fn emit_predicated_side_effect<F>(&mut self, guard: Option<ValueId>, mut emit_body: F)
     where
         F: FnMut(&mut Self),
     {
@@ -310,8 +310,6 @@ impl LowerCtx<'_> {
             };
             let mask_imm = if bit_cnt == 8 { 0xFFu32 } else { 0xFFFFu32 };
             let val = self.read_u32(desc.data_reg);
-            let align_mask = self.const_u32(!3u32);
-            let aligned_off = self.emit(Some(IrType::U32), Inst::BitAnd(byte_offset, align_mask));
             let addr_lo = self.emit(
                 Some(IrType::U32),
                 Inst::LoadCbuf {
@@ -333,8 +331,8 @@ impl LowerCtx<'_> {
                 Inst::SsboInBounds {
                     cbuf_binding,
                     cbuf_byte_offset,
-                    byte_offset: aligned_off,
-                    width_bytes: 4,
+                    byte_offset,
+                    width_bytes: bit_cnt / 8,
                 },
             );
             let effective_guard = match guard {
@@ -347,7 +345,7 @@ impl LowerCtx<'_> {
                     Inst::AtomicGlobalU32 {
                         cbuf_binding,
                         cbuf_byte_offset,
-                        byte_offset: aligned_off,
+                        byte_offset,
                         op: AtomicOp::And,
                         value: clear_mask,
                     },
@@ -357,7 +355,7 @@ impl LowerCtx<'_> {
                     Inst::AtomicGlobalU32 {
                         cbuf_binding,
                         cbuf_byte_offset,
-                        byte_offset: aligned_off,
+                        byte_offset,
                         op: AtomicOp::Or,
                         value: set_bits,
                     },

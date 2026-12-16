@@ -61,10 +61,10 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 43) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "SHR CC not supported",
+                detail: "SHR CC/XMODE not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -765,7 +765,7 @@ mod tests {
     use crate::contract::{ShaderError, TranslateConfig};
     use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
     use crate::header::{MaxwellHeader, PixelImap};
-    use crate::ir::Inst;
+    use crate::ir::{CmpOp, Inst};
 
     const PT: u64 = 7 << 16;
     const EXIT: u64 = (0xE300u64 << 48) | PT | 0x0F;
@@ -1143,7 +1143,7 @@ mod tests {
 
     #[test]
     fn shr_brev_xmode_and_vmad_vmnmx_vsetp() {
-        let shr_brev = (0x5C28u64 << 48) | (1u64 << 40) | (1u64 << 43) | (2u64 << 20) | PT | (1u64 << 8);
+        let shr_brev = (0x5C28u64 << 48) | (1u64 << 40) | (2u64 << 20) | PT | (1u64 << 8);
         let vmad_imm = (0x5F00u64 << 48) | (3u64 << 39) | (2u64 << 37) | (5u64 << 20) | PT | (1u64 << 8);
         let vmnmx_min = (0x3A00u64 << 48) | (5u64 << 51) | (3u64 << 39) | (2u64 << 37) | (4u64 << 20) | PT | (1u64 << 8);
         let vsetp_eq = (0x50F0u64 << 48) | (2u64 << 43) | (7u64 << 39) | (2u64 << 37) | (4u64 << 20) | PT | (1u64 << 8) | 0x0F;
@@ -1152,5 +1152,9 @@ mod tests {
         assert!(ir.iter().any(|i| matches!(i, Inst::IMul(_, _))));
         assert!(ir.iter().any(|i| matches!(i, Inst::UMin(_, _))));
         assert!(ir.iter().any(|i| matches!(i, Inst::CmpU32 { op: CmpOp::Eq, .. })));
+        assert!(matches!(
+            lower_fs(&[shr_brev | (1u64 << 43), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 }

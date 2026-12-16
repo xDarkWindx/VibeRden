@@ -305,11 +305,12 @@ impl LowerCtx<'_> {
         let abs = ((raw >> 49) & 1) != 0;
         let f32_src = if src_fmt == 1 {
             let raw_u32 = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(src));
+            let high = ((raw >> 41) & 1) != 0;
             self.emit(
                 Some(IrType::F32),
                 Inst::UnpackHalf2x16 {
                     packed: raw_u32,
-                    high: false,
+                    high,
                 },
             )
         } else {
@@ -1449,5 +1450,19 @@ mod tests {
         assert!(hh.iter().any(|i| matches!(i, Inst::UnpackHalf2x16 { .. })));
         assert!(hh.iter().any(|i| matches!(i, Inst::FRoundEven(_))));
         assert!(hh.iter().any(|i| matches!(i, Inst::PackHalf2x16(_, _))));
+
+        // F2I with F16 source selects low vs high lane via bit 41.
+        let f2i_f16_lo = (0x5CB0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8);
+        let f2i_f16_hi = f2i_f16_lo | (1u64 << 41);
+        let ir_lo = lower_fs(&[f2i_f16_lo, EXIT]).unwrap();
+        let ir_hi = lower_fs(&[f2i_f16_hi, EXIT]).unwrap();
+        assert!(ir_lo.iter().any(|i| matches!(
+            i,
+            Inst::UnpackHalf2x16 { high: false, .. }
+        )));
+        assert!(ir_hi.iter().any(|i| matches!(
+            i,
+            Inst::UnpackHalf2x16 { high: true, .. }
+        )));
     }
 }

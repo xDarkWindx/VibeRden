@@ -417,7 +417,7 @@ impl CfgDiscoverer<'_> {
                 *control_insns = control_insns.saturating_add(1);
                 Ok(None)
             }
-            MaxwellOpcode::Bra | MaxwellOpcode::Jmp => {
+            MaxwellOpcode::Bra => {
                 if (word.raw & 0x20) != 0 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: word.offset,
@@ -428,11 +428,7 @@ impl CfgDiscoverer<'_> {
                 if !check_flow_test(word.raw, word.offset, "BRA non-T/F flow_test not supported")? {
                     return Ok(None);
                 }
-                let target_idx = if opcode == MaxwellOpcode::Jmp {
-                    compute_abs_branch_target(word, self.offset_to_idx)?
-                } else {
-                    compute_branch_target(word, self.offset_to_idx)?
-                };
+                let target_idx = compute_branch_target(word, self.offset_to_idx)?;
                 let true_pc = self.intern_block((target_idx, stack.clone()), word.offset)?;
                 if pred.is_always_true() {
                     Ok(Some(CfgTerm::Jump(true_pc)))
@@ -446,9 +442,17 @@ impl CfgDiscoverer<'_> {
                     }))
                 }
             }
-            MaxwellOpcode::Cal | MaxwellOpcode::Jcal => {
+            MaxwellOpcode::Jmp => Err(ShaderError::UnsupportedFeature {
+                offset: word.offset,
+                detail: "absolute JMP branch not supported without program base",
+            }),
+            MaxwellOpcode::Cal => {
                 self.step_cal_insn(idx, word, opcode, pred, stack, control_insns)
             }
+            MaxwellOpcode::Jcal => Err(ShaderError::UnsupportedFeature {
+                offset: word.offset,
+                detail: "absolute JCAL call not supported without program base",
+            }),
             MaxwellOpcode::Brx | MaxwellOpcode::Jmx => Err(ShaderError::UnsupportedFeature {
                 offset: word.offset,
                 detail: "indirect register branch BRX/JMX not supported",
@@ -641,6 +645,7 @@ pub(super) fn lower_maxwell_general_cfg(
     header: &MaxwellHeader,
     words: &[DecodedWord],
     config: &TranslateConfig,
+    geometry_info: Option<crate::ir::GeometryInfo>,
 ) -> Result<MaxwellLowerOutput, ShaderError> {
     let offset_to_idx: BTreeMap<u32, usize> = words
         .iter()
@@ -663,7 +668,8 @@ pub(super) fn lower_maxwell_general_cfg(
 
     let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
-    ctx.y_negate = config.lower_left_frag_coord_height_bits.is_some();
+    ctx.y_negate = config.y_negate;
+    ctx.program.geometry = geometry_info;
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);
 

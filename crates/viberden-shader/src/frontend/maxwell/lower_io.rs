@@ -1155,13 +1155,34 @@ impl LowerCtx<'_> {
         }
         let mut val = if is_indexed {
             let byte_offset = self.read_u32(index_reg);
-            self.emit(
+            let mut v = self.emit(
                 Some(IrType::F32),
                 Inst::LoadAttrIndexed {
                     byte_offset,
                     vertex: None,
                 },
-            )
+            );
+            let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
+            if let Ok(AttrId::Generic(slot, _)) =
+                attr_from_byte_offset(attr_word.saturating_mul(4), off)
+            {
+                let modes = self.header.ps_generic_imap(slot);
+                let effective = modes
+                    .iter()
+                    .copied()
+                    .find(|&m| m != PixelImap::Unused)
+                    .unwrap_or(PixelImap::Unused);
+                if matches!(effective, PixelImap::Perspective | PixelImap::Unused) {
+                    let pos_w = self.emit(
+                        Some(IrType::F32),
+                        Inst::LoadAttr {
+                            attr: AttrId::Position(3),
+                        },
+                    );
+                    v = self.emit(Some(IrType::F32), Inst::FMul(v, pos_w));
+                }
+            }
+            v
         } else {
             let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
             if attr_word.saturating_mul(4) == 0x3FC {

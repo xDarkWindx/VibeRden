@@ -761,7 +761,7 @@ fn emit_global_atomic_u32(
         cbuf_binding,
         cbuf_byte_offset,
         byte_offset_id,
-        4,
+        1,
     )?;
     let zero_id = b.const_u32(0);
     let scope_id = b.const_u32(SCOPE_DEVICE);

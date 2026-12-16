@@ -833,6 +833,9 @@ pub struct TranslateConfig {
     pub sint_tex_mask: u128,
     /// Bitmask of texture binding ranks (`0..128`) that are sampled buffer textures (`Dim = Buffer`).
     pub sampled_buffer_tex_mask: u128,
+    /// When `true`, `S2R SR_Y_DIRECTION (18)` returns `-1.0_f32` instead of `+1.0_f32`.
+    /// Default `false`.
+    pub y_negate: bool,
 }
 
 impl Default for TranslateConfig {
@@ -863,6 +866,7 @@ impl Default for TranslateConfig {
             uint_tex_mask: 0,
             sint_tex_mask: 0,
             sampled_buffer_tex_mask: 0,
+            y_negate: false,
         }
     }
 }
@@ -1092,17 +1096,30 @@ impl ShaderCacheKey {
             hasher.write_u64(lo);
             hasher.write_u64(hi);
         }
-        for (tag, mask) in [
-            (1u64, config.uint_tex_mask),
-            (2u64, config.sint_tex_mask),
-            (3u64, config.sampled_buffer_tex_mask),
-        ] {
-            if mask != 0 {
-                hasher.write_u64(tag);
-                let lo = u64::try_from(mask & u128::from(u64::MAX)).unwrap_or(0);
-                let hi = u64::try_from(mask >> 64).unwrap_or(0);
-                hasher.write_u64(lo);
-                hasher.write_u64(hi);
+        if config.uint_tex_mask != 0
+            || config.sint_tex_mask != 0
+            || config.sampled_buffer_tex_mask != 0
+            || config.y_negate
+        {
+            const EXT_TAG: u64 = 0x5644_4558_5431_0001;
+            let uint_lo = u64::try_from(config.uint_tex_mask & u128::from(u64::MAX)).unwrap_or(0);
+            let uint_hi = u64::try_from(config.uint_tex_mask >> 64).unwrap_or(0);
+            let sint_lo = u64::try_from(config.sint_tex_mask & u128::from(u64::MAX)).unwrap_or(0);
+            let sint_hi = u64::try_from(config.sint_tex_mask >> 64).unwrap_or(0);
+            let buf_lo =
+                u64::try_from(config.sampled_buffer_tex_mask & u128::from(u64::MAX)).unwrap_or(0);
+            let buf_hi = u64::try_from(config.sampled_buffer_tex_mask >> 64).unwrap_or(0);
+            for w in [
+                EXT_TAG,
+                uint_lo,
+                uint_hi,
+                sint_lo,
+                sint_hi,
+                buf_lo,
+                buf_hi,
+                u64::from(config.y_negate),
+            ] {
+                hasher.write_u64(w);
             }
         }
         Self(hasher.finish())

@@ -579,4 +579,58 @@ mod tests {
         assert_eq!(removed[0].image_id, 1);
         assert_eq!(table.len(), 0);
     }
+
+    #[test]
+    fn table_helpers_and_canonical_format_cover_mutations() {
+        assert_eq!(RESIDENT_SURFACE_MAX_BYTES, 256 * 1024 * 1024);
+        assert_eq!(
+            canonical_resident_color_format(vk::Format::R8G8B8A8_SRGB),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            canonical_resident_color_format(vk::Format::B8G8R8A8_SRGB),
+            vk::Format::B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            canonical_resident_color_format(vk::Format::A2B10G10R10_UNORM_PACK32),
+            vk::Format::A2B10G10R10_UNORM_PACK32
+        );
+        // Adjacent non-overlapping intervals ([0x1000..0x2000) and [0x2000..0x3000)) must not overlap.
+        assert!(!ranges_overlap(&[(0x1000, 0x1000)], &[(0x2000, 0x1000)]));
+
+        let mut table = ResidentSurfaceTable::default();
+        assert_eq!(table.allocate_image_id(), 1);
+        assert_eq!(table.allocate_image_id(), 2);
+        assert_eq!(table.next_seq(), 1);
+
+        let clean = dummy_entry(0x1000, 256, 400, false, 10, false);
+        let clean_key = clean.key.clone();
+        let dirty = dummy_entry(0x2000, 256, 400, true, 20, false);
+        let dirty_key = dirty.key.clone();
+        assert!(table.insert_or_replace(clean, &[]).is_empty());
+        assert!(table.insert_or_replace(dirty, &[]).is_empty());
+        assert_eq!(table.values().count(), 2);
+
+        assert_eq!(table.find_by_image_id(10).map(|e| e.image_id), Some(10));
+        assert!(table.find_by_image_id(99).is_none());
+        if let Some(e) = table.find_by_image_id_mut(10) {
+            e.producer_gen = 42;
+        }
+        assert_eq!(table.get_mut(&clean_key).map(|e| e.producer_gen), Some(42));
+        let prev_seq = table.get(&clean_key).unwrap().last_used_seq;
+        table.touch(&clean_key);
+        assert!(table.get(&clean_key).unwrap().last_used_seq > prev_seq);
+
+        // `remove_clean_overlapping` must ignore exact-same key and dirty entries.
+        assert!(table.remove_clean_overlapping(&clean_key).is_empty());
+        let mut dirty_alt = dirty_key.clone();
+        dirty_alt.canonical_format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        assert!(table.remove_clean_overlapping(&dirty_alt).is_empty());
+
+        // `evict_by_keys` evicts clean keys and refuses dirty keys.
+        let evicted = table.evict_by_keys(&[clean_key, dirty_key]);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].image_id, 10);
+        assert_eq!(table.len(), 1);
+    }
 }

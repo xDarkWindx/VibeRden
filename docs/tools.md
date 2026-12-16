@@ -82,6 +82,8 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
   do lote. Quando o diff em `viberden-cli` **não** tocar `dynarmic` (ex.: `session_log.rs`, `args.rs`,
   `main.rs`), acrescente `--no-default-features` e filtre os testes do módulo (`-- <modulo>::`) para
   evitar linkar C++20 e rodar a suíte inteira em cada mutante.
+- **Filtro padrão em `.cargo/mutants.toml`:** `exclude_re` ignora `replace && with ||` por padrão
+  para evitar ruído em matrizes de guardas booleanos (passe `--no-config` para sobrescrever).
 - **Receita em 2 passos para `viberden-gpu-vk`** (evita abrir Vulkan/`rtx_*` para mutantes de
   funções puras de CPU):
   ```powershell

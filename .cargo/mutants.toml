@@ -10,3 +10,9 @@ exclude_globs = [
     "crates/viberden-host-mem/src/os_vm_win.rs",
     "crates/viberden-host-mem/src/os_vm_unix.rs",
 ]
+
+# Skip noisy boolean-combinator flips (`&&` -> `||`) that create large guard-matrix churn;
+# pass `--no-config` to override when auditing a specific condition in full.
+exclude_re = [
+    'replace && with \|\|',
+]

@@ -451,6 +451,10 @@ pub enum BlendFactor {
     OneMinusConstantColor,
     ConstantAlpha,
     OneMinusConstantAlpha,
+    Src1Color,
+    OneMinusSrc1Color,
+    Src1Alpha,
+    OneMinusSrc1Alpha,
 }
 
 impl BlendFactor {
@@ -471,6 +475,10 @@ impl BlendFactor {
             Self::OneMinusConstantColor => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
             Self::ConstantAlpha => vk::BlendFactor::CONSTANT_ALPHA,
             Self::OneMinusConstantAlpha => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+            Self::Src1Color => vk::BlendFactor::SRC1_COLOR,
+            Self::OneMinusSrc1Color => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+            Self::Src1Alpha => vk::BlendFactor::SRC1_ALPHA,
+            Self::OneMinusSrc1Alpha => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
         }
     }
 }

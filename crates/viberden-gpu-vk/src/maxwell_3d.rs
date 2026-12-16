@@ -25,7 +25,7 @@ use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
     MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderCacheKey, ShaderError, ShaderStage,
-    SsboBinding, TranslateConfig, build_binding_plan, resolve_descriptor_binding,
+    SsboBinding, TranslateConfig, TranslateResult, build_binding_plan, resolve_descriptor_binding,
     translate_maxwell_to_spirv, validate_spirv_structure,
 };
 use viberden_types::GpuFenceSeq;
@@ -429,6 +429,8 @@ pub struct Maxwell3dDeviceLimits {
     pub multi_viewport: bool,
     /// Whether Vulkan 1.0 `dualSrcBlend` is enabled.
     pub dual_src_blend: bool,
+    /// Host `VkPhysicalDeviceLimits::maxFragmentDualSrcAttachments`.
+    pub max_fragment_dual_src_attachments: u32,
     /// Whether Vulkan 1.3 `shaderDemoteToHelperInvocation` is enabled.
     pub shader_demote_to_helper_invocation: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
@@ -587,6 +589,7 @@ impl Maxwell3dDeviceLimits {
             tessellation_shader: false,
             multi_viewport: false,
             dual_src_blend: false,
+            max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
             shader_demote_to_helper_invocation: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
@@ -915,19 +918,32 @@ impl Maxwell3dViewport {
         let max_b = f64::from(limits.viewport_bounds_range[1]);
         let x = f64::from(self.x);
         let y = f64::from(self.y);
-        let w = f64::from(self.width);
-        let h = f64::from(self.height);
-        let x_end = x + w;
-        let y_end = y + h;
+        let raw_w = f64::from(self.width);
+        let raw_h = f64::from(self.height);
         if !(self.min_depth >= 0.0
             && self.min_depth <= 1.0
             && self.max_depth >= 0.0
             && self.max_depth <= 1.0
-            && w > 0.0
-            && h != 0.0
-            && w <= f64::from(limits.max_viewport_dimensions[0])
-            && h.abs() <= f64::from(limits.max_viewport_dimensions[1])
-            && x >= min_b
+            && x.is_finite()
+            && y.is_finite()
+            && raw_w > 0.0
+            && raw_h != 0.0
+            && raw_w.is_finite()
+            && raw_h.is_finite())
+        {
+            return Err(E::RecorderStateViolation("invalid_viewport"));
+        }
+        let max_w = f64::from(limits.max_viewport_dimensions[0]);
+        let max_h = f64::from(limits.max_viewport_dimensions[1]);
+        let w = raw_w.min(max_w);
+        let h = if raw_h < 0.0 {
+            raw_h.max(-max_h)
+        } else {
+            raw_h.min(max_h)
+        };
+        let x_end = x + w;
+        let y_end = y + h;
+        if !(x >= min_b
             && x_end <= max_b
             && y >= min_b
             && y <= max_b
@@ -936,11 +952,15 @@ impl Maxwell3dViewport {
         {
             return Err(E::RecorderStateViolation("invalid_viewport"));
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped viewport dimensions are within max_viewport_dimensions (u32) <= f32 range"
+        )]
         Ok(vk::Viewport {
             x: self.x,
             y: self.y,
-            width: self.width,
-            height: self.height,
+            width: w as f32,
+            height: h as f32,
             min_depth: self.min_depth,
             max_depth: self.max_depth,
         })
@@ -988,7 +1008,7 @@ impl Maxwell3dScissor {
     }
 
     fn to_vk(self) -> Res<vk::Rect2D> {
-        if self.x < 0 || self.y < 0 || self.width == 0 || self.height == 0 {
+        if self.x < 0 || self.y < 0 {
             return Err(E::RecorderStateViolation("invalid_scissor"));
         }
         let max_i32 = i64::from(i32::MAX);
@@ -2508,6 +2528,20 @@ fn validate_mrt_blend_attachments(
     {
         return Err(E::RecorderStateViolation("invalid_color_attachment_count"));
     }
+    if blend_states.iter().any(blend_state_uses_dual_source) {
+        if !device_limits.dual_src_blend {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_dual_src_blend_unsupported",
+            ));
+        }
+        let max_dual_src = usize::try_from(device_limits.max_fragment_dual_src_attachments)
+            .unwrap_or(0);
+        if target_formats.len() > max_dual_src {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_dual_src_attachments_exceeded",
+            ));
+        }
+    }
     if !device_limits.independent_blend
         && let Some((&first, rest)) = blend_states.split_first()
     {
@@ -2972,7 +3006,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
     fs_cfg.dual_source_blend =
-        device_limits.dual_src_blend && blend_states.first().is_some_and(blend_state_uses_dual_source);
+        device_limits.dual_src_blend && blend_states.iter().any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = device_limits.shader_demote_to_helper_invocation;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
@@ -3628,8 +3662,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.dual_source_blend = inputs.device_limits.dual_src_blend
         && inputs
             .blend_states
-            .first()
-            .is_some_and(blend_state_uses_dual_source);
+            .iter()
+            .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
     let fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
@@ -5444,6 +5478,12 @@ impl Maxwell3dVkSession {
         self.ssbo_conservative_dirty_bytes
     }
 
+    /// Cumulative draws with OOB vertex or index buffers tolerated via zero-padding / `robustBufferAccess`.
+    #[must_use]
+    pub const fn oob_vertex_index_draws(&self) -> u64 {
+        self.oob_vertex_index_draws
+    }
+
     /// Returns the physical-device limits snapshot captured at session creation.
     #[must_use]
     pub const fn device_limits(&self) -> Maxwell3dDeviceLimits {
@@ -7163,11 +7203,8 @@ impl Maxwell3dVkSession {
                 first_vertex,
                 first_instance,
             } => {
-                if vertex_count == 0 {
+                if vertex_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
-                }
-                if instance_count == 0 {
-                    return Err(E::RecorderStateViolation("draw_zero_instances"));
                 }
                 if !validate_vertex_bounds(
                     desc.vertex_layout,
@@ -7189,11 +7226,8 @@ impl Maxwell3dVkSession {
                 vertex_offset,
                 first_instance,
             } => {
-                if index_count == 0 {
+                if index_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
-                }
-                if instance_count == 0 {
-                    return Err(E::RecorderStateViolation("draw_zero_instances"));
                 }
                 let ib_ok = validate_index_bounds(
                     indices.len(),
@@ -7319,8 +7353,36 @@ impl Maxwell3dVkSession {
                 host_flags,
                 transient,
             )?;
-            if let DrawKind::Indexed { indices, .. } = kind {
-                let ib_bytes = if indices.is_empty() {
+            if let DrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                first_index,
+                ..
+            } = kind
+            {
+                let padded_buf;
+                let ib_bytes: &[u8] = if !validate_index_bounds(
+                    indices.len(),
+                    index_type,
+                    first_index,
+                    index_count,
+                )? {
+                    let required = u64::from(first_index)
+                        .checked_add(u64::from(index_count))
+                        .and_then(|end| end.checked_mul(index_type.byte_size()))
+                        .ok_or(E::RecorderStateViolation("draw_index_buffer_oob"))?;
+                    let required_usize = usize::try_from(required)
+                        .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
+                    if required_usize > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES {
+                        return Err(E::RecorderStateViolation("draw_index_buffer_oob"));
+                    }
+                    let mut v = vec![0u8; required_usize];
+                    let copy_len = indices.len().min(required_usize);
+                    v[..copy_len].copy_from_slice(&indices[..copy_len]);
+                    padded_buf = v;
+                    &padded_buf
+                } else if indices.is_empty() {
                     &DUMMY_ZERO_VERTEX_INDEX_BYTES[..]
                 } else {
                     indices
@@ -8969,6 +9031,9 @@ mod tests {
             geometry_shader: true,
             tessellation_shader: true,
             multi_viewport: true,
+            dual_src_blend: true,
+            max_fragment_dual_src_attachments: 1,
+            shader_demote_to_helper_invocation: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -9547,6 +9612,29 @@ mod tests {
             max_depth: 1.0,
         };
         assert!(vp_neg_bottom.to_vk_against(&lim).is_ok());
+        // Oversized width/height clamp to max_viewport_dimensions ([D3]).
+        let clamped_w = Maxwell3dViewport {
+            width: 65.0,
+            ..vp_ok
+        }
+        .to_vk_against(&lim)
+        .unwrap();
+        assert_eq!(clamped_w.width, 64.0);
+        let clamped_h = Maxwell3dViewport {
+            height: 49.0,
+            ..vp_ok
+        }
+        .to_vk_against(&lim)
+        .unwrap();
+        assert_eq!(clamped_h.height, 48.0);
+        let clamped_neg_h = Maxwell3dViewport {
+            height: -49.0,
+            ..vp_neg_top
+        }
+        .to_vk_against(&lim)
+        .unwrap();
+        assert_eq!(clamped_neg_h.height, -48.0);
+
         for bad_vp in [
             Maxwell3dViewport {
                 width: 0.0,
@@ -9555,18 +9643,6 @@ mod tests {
             Maxwell3dViewport {
                 height: 0.0,
                 ..vp_ok
-            },
-            Maxwell3dViewport {
-                width: 65.0,
-                ..vp_ok
-            },
-            Maxwell3dViewport {
-                height: 49.0,
-                ..vp_ok
-            },
-            Maxwell3dViewport {
-                height: -49.0,
-                ..vp_neg_top
             },
             Maxwell3dViewport {
                 height: f32::NAN,
@@ -11312,12 +11388,8 @@ mod tests {
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
-        assert_eq!(
-            session.draw_arrays_instanced(&desc, 3, 0, 0, 0),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_zero_instances"
-            ))
-        );
+        // [D4] instance_count == 0 is a no-op (matches Vibeden/Vulkan).
+        assert_eq!(session.draw_arrays_instanced(&desc, 3, 0, 0, 0), Ok(()));
         assert_eq!(
             session.draw_indexed_instanced(
                 &desc,
@@ -11329,9 +11401,7 @@ mod tests {
                 0,
                 0
             ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_zero_instances"
-            ))
+            Ok(())
         );
         assert_eq!(
             session.prefetch_pipeline(PipelineCompileRequest {

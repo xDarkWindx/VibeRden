@@ -609,7 +609,7 @@ fn make_null_compute_texture_2d(
         width: 1,
         height: 1,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-        pixels: vec![0, 0, 0, 255],
+        pixels: vec![0, 0, 0, 0],
         sampler,
     }
 }
@@ -686,10 +686,14 @@ fn fetch_compute_textures_2d_with_counter(
                 sampler_index,
                 bus,
             )?;
-            let tsc = TscDescriptor::decode(sampler_words).map_err(|_| {
-                GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor")
-            })?;
-            build_sampler_from_tsc(&tsc)?
+            if sampler_words == [0u32; 8] {
+                Maxwell3dSamplerConfig::default()
+            } else {
+                let tsc = TscDescriptor::decode(sampler_words).map_err(|_| {
+                    GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor")
+                })?;
+                build_sampler_from_tsc(&tsc)?
+            }
         };
         if snapshot.tex_header_pool.address.get() == 0
             || tic_index > snapshot.tex_header_pool.limit
@@ -706,6 +710,13 @@ fn fetch_compute_textures_2d_with_counter(
             tic_index,
             bus,
         )?;
+        if tic_words == [0u32; 8] {
+            if let Some(c) = null_tex_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            reqs.push(make_null_compute_texture_2d(tex.binding, sampler));
+            continue;
+        }
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
         if tic.address.get() == 0 || tic.width == 0 || tic.height == 0 {
@@ -2105,6 +2116,18 @@ impl VkKeplerComputeSink {
         self.ssbo_probed_bytes
     }
 
+    /// Cumulative null texture bindings recorded for OOB or zeroed compute TIC/TSC descriptors.
+    #[must_use]
+    pub const fn null_texture_bindings(&self) -> u64 {
+        self.null_texture_bindings
+    }
+
+    /// Cumulative zero-filled fallback constant buffer bindings in compute dispatches.
+    #[must_use]
+    pub const fn zero_cbuf_bindings(&self) -> u64 {
+        self.zero_cbuf_bindings
+    }
+
     /// Cumulative compute shader translation cache hits (`#298 [D5]`).
     #[must_use]
     pub const fn translation_cache_hits(&self) -> u64 {
@@ -3462,8 +3485,39 @@ mod tests {
             fetch_compute_textures_2d(&[tex_b], &cb1, &oob_snap, &limits, &mut bus).unwrap();
         assert_eq!(oob_fetched.len(), 1);
         assert_eq!((oob_fetched[0].width, oob_fetched[0].height), (1, 1));
-        assert_eq!(oob_fetched[0].pixels, vec![0, 0, 0, 255]);
+        assert_eq!(oob_fetched[0].pixels, vec![0, 0, 0, 0]);
         assert!(oob_ranges.is_empty());
+
+        // [B4] Zeroed TIC/TSC ([0u32; 8]) checked before decode -> null texture + default sampler.
+        let zero_tic_va = 0x0040_0000u64;
+        let zero_tsc_va = 0x0041_0000u64;
+        bus.write_gpu(GpuVAddr::new(zero_tic_va), &[0u8; 32]).unwrap();
+        bus.write_gpu(GpuVAddr::new(zero_tsc_va), &[0u8; 32]).unwrap();
+        let mut zero_snap = snap;
+        zero_snap.tex_header_pool = ComputeDescriptorPool {
+            address: GpuVAddr::new(zero_tic_va),
+            limit: 1,
+        };
+        zero_snap.tex_sampler_pool = ComputeDescriptorPool {
+            address: GpuVAddr::new(zero_tsc_va),
+            limit: 1,
+        };
+        let cb_zero = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
+        let mut null_count = 0u64;
+        let (zero_fetched, zero_ranges) = fetch_compute_textures_2d_with_counter(
+            &[tex_b],
+            &cb_zero,
+            &zero_snap,
+            &limits,
+            &mut bus,
+            Some(&mut null_count),
+        )
+        .unwrap();
+        assert_eq!(null_count, 1);
+        assert_eq!(zero_fetched.len(), 1);
+        assert_eq!(zero_fetched[0].pixels, vec![0, 0, 0, 0]);
+        assert_eq!(zero_fetched[0].sampler, Maxwell3dSamplerConfig::default());
+        assert!(zero_ranges.is_empty());
     }
 
     #[test]

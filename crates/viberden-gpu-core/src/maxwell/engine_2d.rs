@@ -487,9 +487,15 @@ impl Fermi2dEngine {
                     ));
                 }
                 let new_addr = GpuVAddr::new(new_addr_raw);
-                let total = u64::from(pitch).checked_mul(u64::from(src.height)).ok_or(
-                    MaxwellFrontError::InvalidEngineConfig("2D linear surface footprint overflow"),
+                let row_bytes = new_width.checked_mul(bpp).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
                 )?;
+                let total = u64::from(pitch)
+                    .checked_mul(u64::from(src.height.saturating_sub(1)))
+                    .and_then(|v| v.checked_add(u64::from(row_bytes)))
+                    .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                        "2D linear surface footprint overflow",
+                    ))?;
                 *src_range = make_gpu_range("fermi2d_src", new_addr, ByteLen::new(total))?;
                 src.address = new_addr;
                 src.width = new_width;
@@ -1488,6 +1494,7 @@ mod tests {
             .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
         assert_eq!(op.src.address.raw(), 0x0010_0000 + 64 * 4);
         assert_eq!(op.src.width, 64);
+        assert_eq!(op.reads[0].len().get(), 256 * 31 + 64 * 4);
         assert_eq!(op.src_x0, 0);
         assert_eq!(
             op.src_rect,

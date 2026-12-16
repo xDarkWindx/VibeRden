@@ -593,8 +593,12 @@ fn handle_list_devices(
     is_nfc: bool,
     wrong_state: ResultCode,
 ) -> IpcResponse {
-    let cap_bytes = req.buffer_b_lens.first().copied().unwrap_or(0);
-    let max_devs = cap_bytes.checked_div(8).unwrap_or(0);
+    let (use_buffer_c, cap_bytes) = if let Some(&len) = req.buffer_c_lens.first() {
+        (true, len)
+    } else {
+        (false, req.buffer_b_lens.first().copied().unwrap_or(0))
+    };
+    let max_devs = cap_bytes.checked_div(8).unwrap_or(0).min(10);
     if max_devs == 0 {
         return IpcResponse::err(if is_nfc {
             nfc_err(65)
@@ -608,11 +612,17 @@ fn handle_list_devices(
     if guard.service_state != NfcState::Initialized {
         return IpcResponse::err(wrong_state);
     }
+    let payload = DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes().to_vec();
+    let (out_buffers_b, out_buffers_c) = if use_buffer_c {
+        (Vec::new(), vec![(0, payload)])
+    } else {
+        (vec![(0, payload)], Vec::new())
+    };
     IpcResponse {
         result: ResultCode::SUCCESS,
         raw_out: 1_i32.to_le_bytes().to_vec(),
-        out_buffers_b: vec![(0, DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes().to_vec())],
-        out_buffers_c: Vec::new(),
+        out_buffers_b,
+        out_buffers_c,
         out_objects: Vec::new(),
         always_move_handles: false,
     }
@@ -1117,10 +1127,10 @@ mod tests {
     use viberden_hw_spec::PlatformFacts;
 
     use super::*;
-    use crate::ipc::wire::BufferDescriptorABW;
+    use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC};
     use crate::ipc::{IpcBridge, IpcRouter};
     use crate::services::test_harness::{
-        BUF_B0_VA, MockGuestMem, build_cmif_req, make_kernel, open_direct_session,
+        BUF_B0_VA, BUF_C0_VA, MockGuestMem, build_cmif_req, make_kernel, open_direct_session,
         resolve_move_session, send_cmif,
     };
 
@@ -1205,6 +1215,10 @@ mod tests {
             i32::from_le_bytes(devs.raw_out.get(..4).unwrap().try_into().unwrap()),
             1
         );
+        assert_eq!(
+            mem.read_raw(BUF_B0_VA, 8),
+            DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes()
+        );
 
         let dev_bytes = DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes();
         let area_sz = send_cmif(
@@ -1257,6 +1271,83 @@ mod tests {
             )
             .result,
             NFP_TAG_REMOVED
+        );
+    }
+
+    #[test]
+    fn nfp_list_devices_buffer_c_and_zero_capacity() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("nfp:user", || Box::new(NfpUserManager::new()))
+            .unwrap();
+        let (_gh, mgr_sess) = open_direct_session(&mut kernel, &mut router, "nfp:user");
+        let mut mem = MockGuestMem::new();
+        let iface_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let user_sess = resolve_move_session(&kernel, *iface_resp.move_handles.first().unwrap());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                user_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        let c0 = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 16,
+        }];
+        let devs_c = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            user_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &c0, 2, &[]),
+        );
+        assert_eq!(devs_c.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(devs_c.raw_out.get(..4).unwrap().try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            mem.read_raw(BUF_C0_VA, 8),
+            DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes()
+        );
+
+        let b0 = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        let c_zero = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                user_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &b0, &c_zero, 2, &[]),
+            )
+            .result,
+            NFP_INVALID_ARGUMENT
         );
     }
 
@@ -1379,6 +1470,27 @@ mod tests {
             )
             .result,
             ResultCode::SUCCESS
+        );
+        let c0 = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 80,
+        }];
+        let nfc_devs = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            nfc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &c0, 404, &[]),
+        );
+        assert_eq!(nfc_devs.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(nfc_devs.raw_out.get(..4).unwrap().try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            mem.read_raw(BUF_C0_VA, 8),
+            DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes()
         );
         // SetNfcEnabled (500) is restricted to nfc:sys.
         assert_eq!(

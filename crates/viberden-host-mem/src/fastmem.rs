@@ -672,7 +672,8 @@ impl FastmemArena {
         protect: VmProtect,
     ) -> Result<(), OsVmError> {
         let (ops, section) = self.shared_backing()?;
-        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let section_len = u64::try_from(section.len())
             .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
         let _ = validate_aligned_range(paddr_offset, len, self.view_granularity, section_len)?;
@@ -707,7 +708,8 @@ impl FastmemArena {
         #[cfg(test)]
         self.check_injected_vm_failure("map_physical_range_with_protects")?;
         let (ops, section) = self.shared_backing()?;
-        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let section_len = u64::try_from(section.len())
             .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
         let _ = validate_aligned_range(paddr_offset, len, self.view_granularity, section_len)?;
@@ -743,7 +745,8 @@ impl FastmemArena {
         #[cfg(test)]
         self.check_injected_vm_failure("unmap_physical_range")?;
         let (ops, section) = self.shared_backing()?;
-        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)
     }
@@ -1533,7 +1536,12 @@ mod tests {
 
         // Misaligned byte offsets (`+1`) must still be rejected.
         assert!(matches!(
-            arena.map_physical_range(virt_off.saturating_add(1), phys_off, hp.get(), VmProtect::ReadWrite),
+            arena.map_physical_range(
+                virt_off.saturating_add(1),
+                phys_off,
+                hp.get(),
+                VmProtect::ReadWrite
+            ),
             Err(OsVmError::MisalignedRange { .. })
         ));
         assert!(matches!(

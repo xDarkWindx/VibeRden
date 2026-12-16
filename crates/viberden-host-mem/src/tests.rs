@@ -6181,13 +6181,8 @@ fn w30_shared_fastmem_direct_write_is_marked_dirty_on_map_and_zeroed_by_kernel_z
     assert_eq!(check, [0xCD; 64]);
 
     // Subsequent `kernel_zero_physical_range` (`zero_physical`) must zero the fastmem-written pages.
-    host.kernel_zero_physical_range(
-        pa,
-        ByteLen::new(gran),
-        hle,
-        KernelZeroKind::HeapGrowthZero,
-    )
-    .unwrap();
+    host.kernel_zero_physical_range(pa, ByteLen::new(gran), hle, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
     host.read_physical_bytes(pa, &mut check).unwrap();
     assert_eq!(check, [0_u8; 64]);
 
@@ -6200,8 +6195,12 @@ fn w30_shared_fastmem_direct_write_is_marked_dirty_on_map_and_zeroed_by_kernel_z
 #[test]
 fn w30_zero_physical_keeps_rw_fastmem_page_dirty_for_subsequent_zero() {
     let hp = probe_host_page_size().unwrap();
-    let dram_bytes =
-        ByteLen::new(probe_allocation_granularity().unwrap().max(hp.get()).saturating_mul(2));
+    let dram_bytes = ByteLen::new(
+        probe_allocation_granularity()
+            .unwrap()
+            .max(hp.get())
+            .saturating_mul(2),
+    );
     let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
     let cfg = HostMemoryConfig {
         dram_bytes,
@@ -6245,7 +6244,9 @@ fn w30_zero_physical_keeps_rw_fastmem_page_dirty_for_subsequent_zero() {
     host.kernel_zero_physical_range(pa, page_len, hle, KernelZeroKind::HeapGrowthZero)
         .unwrap();
     // Simulate a direct JIT fastmem store after the first zero.
-    arena.write_committed(va.get(), &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    arena
+        .write_committed(va.get(), &[0xDE, 0xAD, 0xBE, 0xEF])
+        .unwrap();
     // Second zero must NOT skip the page and must zero the JIT-written bytes back to 0.
     host.kernel_zero_physical_range(pa, page_len, hle, KernelZeroKind::HeapGrowthZero)
         .unwrap();
@@ -6263,8 +6264,12 @@ fn w30_zero_physical_keeps_rw_fastmem_page_dirty_for_subsequent_zero() {
 #[test]
 fn apply_va_mapping_change_rejects_shared_physical_fastmem() {
     let hp = probe_host_page_size().unwrap();
-    let dram_bytes =
-        ByteLen::new(probe_allocation_granularity().unwrap().max(hp.get()).saturating_mul(2));
+    let dram_bytes = ByteLen::new(
+        probe_allocation_granularity()
+            .unwrap()
+            .max(hp.get())
+            .saturating_mul(2),
+    );
     let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
     let cfg = HostMemoryConfig {
         dram_bytes,
@@ -6426,7 +6431,9 @@ fn lote3b_validate_physical_page_epochs_detects_cpu_write_and_rearms() {
 
     {
         let mut guard = host.open_producer_view(writer).unwrap();
-        guard.write_bytes(va, writer, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        guard
+            .write_bytes(va, writer, &[0xAA, 0xBB, 0xCC, 0xDD])
+            .unwrap();
     }
     assert!(host.global_write_epoch() > epoch0);
     assert!(!host.validate_physical_page_epochs(&stamps));
@@ -6442,6 +6449,220 @@ fn lote3b_validate_physical_page_epochs_detects_cpu_write_and_rearms() {
         .unwrap();
     assert_ne!(stamps2[0].1, stamps[0].1);
     assert!(host.validate_physical_page_epochs(&stamps2));
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn o1_region_write_epoch_tracks_2mib_regions_independently() {
+    let hp = probe_host_page_size().unwrap();
+    let dram_bytes = ByteLen::new(6 * 1024 * 1024);
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    // Empty, zero-length, and out-of-bounds ranges return 0 without panicking.
+    assert_eq!(host.region_write_epoch_for_ranges(&[]), 0);
+    assert_eq!(
+        host.region_write_epoch_for_ranges(&[(GuestPAddr::new(0), ByteLen::new(0))]),
+        0
+    );
+    assert_eq!(
+        host.region_write_epoch_for_ranges(&[(
+            GuestPAddr::new(64 * 1024 * 1024),
+            ByteLen::new(4096)
+        )]),
+        0
+    );
+
+    let reg_a = [(GuestPAddr::new(0), ByteLen::new(4096))];
+    let reg_b = [(GuestPAddr::new(2 * 1024 * 1024), ByteLen::new(4096))];
+    let reg_c = [(GuestPAddr::new(4 * 1024 * 1024), ByteLen::new(4096))];
+
+    // Distinct-region deduplication: two subranges in region A match one combined range in region A.
+    assert_eq!(
+        host.region_write_epoch_for_ranges(&[
+            (GuestPAddr::new(0), ByteLen::new(4096)),
+            (GuestPAddr::new(4096), ByteLen::new(4096)),
+        ]),
+        host.region_write_epoch_for_ranges(&[(GuestPAddr::new(0), ByteLen::new(8192))])
+    );
+
+    let a0 = host.region_write_epoch_for_ranges(&reg_a);
+    let b0 = host.region_write_epoch_for_ranges(&reg_b);
+    let c0 = host.region_write_epoch_for_ranges(&reg_c);
+    assert_ne!(a0, 0);
+    assert_ne!(a0, b0);
+
+    // Write to region B must change region B's epoch, leaving region A and C unchanged.
+    host.write_physical_bytes(GuestPAddr::new(2 * 1024 * 1024), &[1, 2, 3, 4], writer)
+        .unwrap();
+    assert_eq!(host.region_write_epoch_for_ranges(&reg_a), a0);
+    let b1 = host.region_write_epoch_for_ranges(&reg_b);
+    assert_ne!(b1, b0);
+    assert_eq!(host.region_write_epoch_for_ranges(&reg_c), c0);
+
+    // Kernel zero in region C must change region C's epoch, leaving region A and B unchanged.
+    host.kernel_zero_physical_range(
+        GuestPAddr::new(4 * 1024 * 1024),
+        ByteLen::new(4096),
+        writer,
+        KernelZeroKind::HeapGrowthZero,
+    )
+    .unwrap();
+    assert_eq!(host.region_write_epoch_for_ranges(&reg_a), a0);
+    assert_eq!(host.region_write_epoch_for_ranges(&reg_b), b1);
+    assert_ne!(host.region_write_epoch_for_ranges(&reg_c), c0);
+
+    // Guest VA write mapped to region A must change region A's epoch, leaving region B unchanged.
+    let va_a = GuestVAddr::new(0x1000_0000);
+    let pa_a = GuestPAddr::new(0);
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    host.apply_va_backing_change(
+        &[(pa_a, page_len)],
+        &[VaBackingUpdate {
+            va_start: va_a,
+            len: page_len,
+            mapping: Some((pa_a, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va_a, pa_a, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard.write_bytes(va_a, writer, &[0xDE, 0xAD]).unwrap();
+    }
+    assert_ne!(host.region_write_epoch_for_ranges(&reg_a), a0);
+    assert_eq!(host.region_write_epoch_for_ranges(&reg_b), b1);
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn o2_sync_shared_fastmem_coalesces_contiguous_4k_pages() {
+    let hp = probe_host_page_size().unwrap();
+    let alloc_gran = probe_allocation_granularity().unwrap().max(GUEST_PAGE_SIZE);
+    let tex_bytes: u64 = 8 * 1024 * 1024;
+    let dram_bytes = ByteLen::new(
+        alloc_gran
+            .saturating_add(tex_bytes)
+            .div_ceil(alloc_gran)
+            .saturating_mul(alloc_gran),
+    );
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 26).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    let va = GuestVAddr::new(arena.view_granularity());
+    let pa = GuestPAddr::new(arena.view_granularity());
+    let tex_len = ByteLen::new(tex_bytes);
+    let page_count = usize::try_from(tex_bytes / GUEST_PAGE_SIZE).unwrap();
+    host.apply_va_backing_change(
+        &[(pa, tex_len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: tex_len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| {
+            tr.prepare_map_pages(
+                va,
+                pa,
+                u64::try_from(page_count).unwrap(),
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    let before_arm = host.counters().fastmem_protection_updates;
+    let stamps = host
+        .arm_ro_and_snapshot_physical_pages(&[(pa, tex_len)])
+        .unwrap();
+    let after_arm = host.counters().fastmem_protection_updates;
+    assert_eq!(stamps.len(), page_count);
+    assert_eq!(
+        after_arm - before_arm,
+        1,
+        "2048 contiguous 4 KiB pages should coalesce into a single ReadOnly protect_range call"
+    );
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    assert_eq!(
+        arena.classify_access(va.get() + tex_bytes / 2, 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    assert_eq!(
+        arena.classify_access(va.get() + tex_bytes - GUEST_PAGE_SIZE, 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+
+    let before_disarm = host.counters().fastmem_protection_updates;
+    let payload = vec![0x5A_u8; usize::try_from(tex_bytes).unwrap()];
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard.write_bytes(va, writer, &payload).unwrap();
+    }
+    let after_disarm = host.counters().fastmem_protection_updates;
+    assert_eq!(
+        after_disarm - before_disarm,
+        1,
+        "disarming 2048 contiguous 4 KiB pages should coalesce into a single ReadWrite protect_range call"
+    );
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Marked
+    );
+    assert_eq!(
+        arena.classify_access(va.get() + tex_bytes / 2, 4, true),
+        crate::fastmem::FastmemAccessCause::Marked
+    );
+    assert_eq!(
+        arena.classify_access(va.get() + tex_bytes - GUEST_PAGE_SIZE, 4, true),
+        crate::fastmem::FastmemAccessCause::Marked
+    );
 
     host.begin_shutdown();
     host.drain_and_close();

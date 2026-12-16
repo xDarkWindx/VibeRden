@@ -594,6 +594,65 @@ const DEPTH_D24_EARLY_Z_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::GpuResidency` (`Lote 3B`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuResidencyMode {
+    /// Exact reference mode (`gpu_residency=exact`).
+    #[default]
+    Exact,
+    /// Keeps read-only textures and eligible GPU surfaces resident on device with write-epoch coherence (`gpu_residency=resident`).
+    Resident,
+    /// Verification oracle mode (`gpu_residency=verify`).
+    Verify,
+}
+
+impl GpuResidencyMode {
+    /// Every declared `gpu_residency` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Exact, Self::Resident, Self::Verify];
+
+    /// Canonical lowercase mode token matching `PolicyId::GpuResidency`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Resident => "resident",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// Parses a `gpu_residency` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for GpuResidencyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const GPU_RESIDENCY_EXACT: PolicyModeSpec = PolicyModeSpec::exact(GpuResidencyMode::Exact.as_str());
+const GPU_RESIDENCY_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_residency",
+    modes: &[
+        GPU_RESIDENCY_EXACT,
+        PolicyModeSpec::relaxed(
+            GpuResidencyMode::Resident.as_str(),
+            "keeps read-only textures and eligible GPU surfaces resident on device with write-epoch coherence",
+            None,
+            false,
+        ),
+        PolicyModeSpec::verify(GpuResidencyMode::Verify.as_str()),
+    ],
+    default_mode: GpuResidencyMode::Exact.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -703,6 +762,8 @@ define_policy_ids! {
     DetachedSurface => (detached_surface, DETACHED_SURFACE_SPEC, DETACHED_SURFACE_EXACT),
     /// Emulated D24-via-D32 depth behavior when `mandated_early_z` is set (`early_z_preserved | fail_on_conflict`).
     DepthD24EarlyZ => (depth_d24_early_z, DEPTH_D24_EARLY_Z_SPEC, DEPTH_D24_EARLY_Z_EXACT),
+    /// Device-resident GPU texture/surface caching with write-epoch coherence (`exact | resident | verify`).
+    GpuResidency => (gpu_residency, GPU_RESIDENCY_SPEC, GPU_RESIDENCY_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -919,6 +980,12 @@ impl PolicySet {
     pub fn depth_d24_early_z_mode(&self) -> DepthD24EarlyZMode {
         DepthD24EarlyZMode::from_mode_name(self.mode_name(PolicyId::DepthD24EarlyZ))
             .unwrap_or_default()
+    }
+
+    /// Returns the typed [`GpuResidencyMode`] selected for `PolicyId::GpuResidency`.
+    #[must_use]
+    pub fn gpu_residency_mode(&self) -> GpuResidencyMode {
+        GpuResidencyMode::from_mode_name(self.mode_name(PolicyId::GpuResidency)).unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.
@@ -1544,9 +1611,9 @@ mod tests {
 
     use super::{
         DepthD24EarlyZMode, DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS,
-        MemoryLayoutMode, PolicyId, PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode,
-        RequirementResolutionAction, apply_downgrade_and_enforce, decide_requirement_action,
-        enforce_requirements_on_specs, fnv1a_update, read_env_policy,
+        GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySelection, PolicySet,
+        PresentFilterMode, ReadTrapMode, RequirementResolutionAction, apply_downgrade_and_enforce,
+        decide_requirement_action, enforce_requirements_on_specs, fnv1a_update, read_env_policy,
     };
     use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
     use crate::spec::{
@@ -2247,6 +2314,57 @@ mod tests {
                 assert_ne!(set.shader_cache_policy_bits(), default_fp);
             } else {
                 assert_eq!(set.shader_cache_policy_bits(), default_fp);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_residency_mode_enum_resolution_and_verify_support() {
+        let spec_modes: Vec<&str> = PolicyId::GpuResidency
+            .spec()
+            .modes
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        let enum_modes: Vec<&str> = GpuResidencyMode::ALL.iter().map(|m| m.as_str()).collect();
+        assert_eq!(spec_modes, enum_modes);
+        assert_eq!(GpuResidencyMode::default(), GpuResidencyMode::Exact);
+        assert_eq!(GpuResidencyMode::from_mode_name("invalid"), None);
+        assert_eq!(
+            PolicyId::from_name("gpu_residency"),
+            Some(PolicyId::GpuResidency)
+        );
+        assert!(PolicyId::GpuResidency.spec().supports_verify);
+        assert!(!PolicyId::GpuResidency.spec().affects_shader_cache);
+
+        let defaults = PolicySet::defaults();
+        assert_eq!(defaults.gpu_residency_mode(), GpuResidencyMode::Exact);
+        assert!(
+            defaults
+                .format_effective_log()
+                .contains("gpu_residency=exact")
+        );
+
+        for &mode in GpuResidencyMode::ALL {
+            assert_eq!(mode.to_string(), mode.as_str());
+            assert_eq!(GpuResidencyMode::from_mode_name(mode.as_str()), Some(mode));
+            let mut problems: Vec<PolicyProblem> = Vec::new();
+            let mut set = PolicySet::defaults();
+            set.apply_title_profile(
+                &[(String::from("gpu_residency"), String::from(mode.as_str()))],
+                &[],
+                &mut problems,
+            );
+            assert_eq!(problems, Vec::new());
+            assert_eq!(set.gpu_residency_mode(), mode);
+            assert!(
+                set.format_effective_log()
+                    .contains(&format!("gpu_residency={}", mode.as_str()))
+            );
+            if mode == GpuResidencyMode::Verify {
+                assert!(!set.is_benchmark_compatible());
+            } else {
+                assert!(set.is_benchmark_compatible());
             }
         }
     }

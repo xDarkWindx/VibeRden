@@ -208,6 +208,18 @@ pub trait GpuMemoryBus {
     fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         false
     }
+
+    /// Returns the monotonic GMMU mapping generation counter for the active address space,
+    /// or `None` when not backed by an address space with mapping generation tracking.
+    fn gmmu_mapping_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the maximum write-epoch across all physical guest pages backing `[gpu_va, gpu_va + len)`,
+    /// or `None` when not backed by a coherent host-memory session.
+    fn region_write_epoch_for_gpu_range(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
+        None
+    }
 }
 
 /// Pure Layer 1 execution sink for Fermi 2D (`0x902D`) blit operations.
@@ -447,8 +459,7 @@ struct BlockLinearLayout {
 
 impl BlockLinearLayout {
     fn new(surface: BlockLinearSurfaceDesc) -> Result<Self, GpuExecError> {
-        if surface.block_height_log2 > MAX_BLOCK_LOG2 || surface.block_depth_log2 > MAX_BLOCK_LOG2
-        {
+        if surface.block_height_log2 > MAX_BLOCK_LOG2 || surface.block_depth_log2 > MAX_BLOCK_LOG2 {
             return Err(GpuExecError::InvalidSurface(
                 "block-linear log2 exceeds hardware maximum 5",
             ));
@@ -6934,7 +6945,11 @@ mod tests {
         assert_eq!(stats_ok.blits_2d_cpu_fallback, 0);
     }
 
-    fn verify_subrect_against_oracle(rect: BlockLinearSubrect, tiled_len: usize, linear_len: usize) {
+    fn verify_subrect_against_oracle(
+        rect: BlockLinearSubrect,
+        tiled_len: usize,
+        linear_len: usize,
+    ) {
         let pre_tiled: Vec<u8> = (0..tiled_len)
             .map(|i| ((i * 73 + 91) & 0xFF) as u8)
             .collect();
@@ -7068,15 +7083,10 @@ mod tests {
                     block_height_log2: bh,
                     block_depth_log2: bd,
                 };
-                let tiled_len = block_linear_footprint_bytes(
-                    surf.width_bytes,
-                    surf.height,
-                    surf.depth,
-                    bh,
-                    bd,
-                )
-                .unwrap()
-                .get() as usize;
+                let tiled_len =
+                    block_linear_footprint_bytes(surf.width_bytes, surf.height, surf.depth, bh, bd)
+                        .unwrap()
+                        .get() as usize;
 
                 for origin_y in 0_u32..=9 {
                     let origin_z = origin_y % 3;

@@ -93,12 +93,14 @@ use viberden_memory_model::{
     CoherenceFaultKind, GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
     PageRewatchConfig, ReadTrapMode,
 };
-use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
+use viberden_policy::{
+    GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet,
+};
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
-    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch,
-    GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, PageIndex,
-    Platform, TitleId, WorkSeq, WriterId,
+    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch, GuestPAddr,
+    GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, PageIndex, Platform, TitleId,
+    WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{HaltReason, InterruptMask};
@@ -1077,7 +1079,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .into_iter()
             .map(|(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len)))
             .collect();
-        match primary.host().arm_ro_and_snapshot_physical_pages(&phys_ranges) {
+        match primary
+            .host()
+            .arm_ro_and_snapshot_physical_pages(&phys_ranges)
+        {
             Ok(stamps) => Ok(Some(stamps)),
             Err(_) => Ok(None),
         }
@@ -1087,6 +1092,25 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         self.guards
             .first()
             .is_some_and(|primary| primary.host().validate_physical_page_epochs(stamps))
+    }
+
+    fn gmmu_mapping_generation(&self) -> Option<u64> {
+        Some(self.as_space.mapping_generation())
+    }
+
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        let primary = self.guards.first()?;
+        if len.is_zero() {
+            return Some(0);
+        }
+        let mut raw_ranges = Vec::new();
+        self.resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
+            .ok()?;
+        let phys_ranges: Vec<(GuestPAddr, ByteLen)> = raw_ranges
+            .into_iter()
+            .map(|(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len)))
+            .collect();
+        Some(primary.host().region_write_epoch_for_ranges(&phys_ranges))
     }
 }
 
@@ -1223,6 +1247,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
     fn validate_gpu_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         self.inner.validate_gpu_page_epochs(stamps)
     }
+
+    fn gmmu_mapping_generation(&self) -> Option<u64> {
+        self.inner.gmmu_mapping_generation()
+    }
+
+    fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
+        self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
+    }
 }
 
 /// Maximum distinct GPU execution error detail strings tracked per run before incrementing
@@ -1256,6 +1288,10 @@ struct CliGpuExecDiagnostics {
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     oob_vertex_index_draws: u64,
+    volatile_promotions: u64,
+    epoch_fast_hits: u64,
+    epoch_fallback_hits: u64,
+    texture_verify_mismatches: u64,
     /// Monotonic count of NVDEC submit attempts (`NvDrvState::nvdec_submits`).
     nvdec_submits: u64,
     /// Monotonic count of failed NVDEC submits (`NvDrvState::nvdec_errors`).
@@ -1322,6 +1358,10 @@ impl CliGpuExecDiagnostics {
             .zero_cbuf_bindings()
             .saturating_add(sink_compute.zero_cbuf_bindings());
         self.oob_vertex_index_draws = sink_3d.oob_vertex_index_draws();
+        self.volatile_promotions = sink_3d.volatile_promotions();
+        self.epoch_fast_hits = sink_3d.epoch_fast_hits();
+        self.epoch_fallback_hits = sink_3d.epoch_fallback_hits();
+        self.texture_verify_mismatches = sink_3d.texture_verify_mismatches();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -1609,6 +1649,7 @@ impl CliMaxwellGpuBackend {
         let verified_cache_path = pipeline_cache_path
             .and_then(|p| normalize_path_for_containment(&p).map(|(resolved, _)| resolved));
         let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            residency_mode: policies.gpu_residency_mode(),
             policies: policies.clone(),
             validation: vk_validation,
             device_name_filter: gpu_adapter.clone(),
@@ -3217,7 +3258,7 @@ fn create_dynarmic_base_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     mode: CoreExecutionMode,
 ) -> Result<DynarmicA64<E>, String> {
-    create_dynarmic_base_core_opt_fastmem(platform_facts, mode, None)
+    create_dynarmic_base_core_opt_fastmem(platform_facts, mode, None, GpuResidencyMode::Exact)
 }
 
 #[cfg(feature = "dynarmic")]
@@ -3225,6 +3266,7 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     platform_facts: PlatformFacts,
     mode: CoreExecutionMode,
     fastmem_arena: Option<Arc<FastmemArena>>,
+    gpu_residency_mode: GpuResidencyMode,
 ) -> Result<DynarmicA64<E>, String> {
     let image = process_image_registry()
         .load_from_path(DynarmicImageKind::Base, base_library_path())
@@ -3249,7 +3291,11 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         check_halt_on_memory_access: 1,
         detect_misaligned_vaddr: 0,
         fastmem_fault_site_mode: if fastmem_arena.is_some() {
-            FastmemFaultSiteMode::ByCause as u8
+            if gpu_residency_mode == GpuResidencyMode::Exact {
+                FastmemFaultSiteMode::Recompile as u8
+            } else {
+                FastmemFaultSiteMode::ByCause as u8
+            }
         } else {
             0
         },
@@ -6127,7 +6173,7 @@ pub(crate) fn resolve_run_config(
                     selected == default
                 }
             }
-            PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ => true,
+            PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ | PolicyId::GpuResidency => true,
             _ => selected == default,
         };
         if !supported {
@@ -6555,7 +6601,7 @@ fn append_text_gpu_exec_diag(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} volatile_promotions={} epoch_fast_hits={} epoch_fallback_hits={} texture_verify_mismatches={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -6581,6 +6627,10 @@ fn append_text_gpu_exec_diag(
                 diag.null_texture_bindings,
                 diag.zero_cbuf_bindings,
                 diag.oob_vertex_index_draws,
+                diag.volatile_promotions,
+                diag.epoch_fast_hits,
+                diag.epoch_fallback_hits,
+                diag.texture_verify_mismatches,
                 diag.nvdec_submits,
                 diag.nvdec_errors,
                 diag.vic_submits,
@@ -6759,7 +6809,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"volatile_promotions\":{},\"epoch_fast_hits\":{},\"epoch_fallback_hits\":{},\"texture_verify_mismatches\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -6781,6 +6831,10 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.null_texture_bindings,
         diag.zero_cbuf_bindings,
         diag.oob_vertex_index_draws,
+        diag.volatile_promotions,
+        diag.epoch_fast_hits,
+        diag.epoch_fallback_hits,
+        diag.texture_verify_mismatches,
         diag.nvdec_submits,
         diag.nvdec_errors,
         diag.vic_submits,
@@ -7411,7 +7465,7 @@ fn compute_run_health_summary(
         unmapped_faults,
         oom_alloc_failures: 0,
         gpu_device_errors,
-        verify_mismatches: 0,
+        verify_mismatches: gpu_exec_diag.texture_verify_mismatches,
         benchmark_valid,
         exit_marker: Some(if matches!(report.stop_reason, StopReason::QuitRequested) {
             ExitMarker::QuitRequested
@@ -8536,6 +8590,7 @@ fn execute_run_guest_backend(
                                 facts,
                                 CoreExecutionMode::Exact,
                                 arena,
+                                resolved.policies.gpu_residency_mode(),
                             )
                         },
                     )
@@ -8702,6 +8757,10 @@ fn run_guest_image(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "session orchestration with log, control, and trace lifecycle"
+)]
 fn run_guest_image_with_meta(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
@@ -8819,7 +8878,11 @@ fn run_guest_image_with_meta(
 
     let control_err = shutdown_control_and_log_error(control_ctx, session_log.as_ref());
     let GuestBackendRunOutput {
-        report, gpu_exec_diag, service_diag, verify_ok, fastmem_diag,
+        report,
+        gpu_exec_diag,
+        service_diag,
+        verify_ok,
+        fastmem_diag,
     } = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
@@ -11304,7 +11367,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -11318,7 +11381,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
         assert!(
@@ -16140,6 +16203,12 @@ mod tests {
             super::compute_run_health_summary(&clean_report, &overflow_diag, ok_sel, true);
         assert_eq!(overflow_health.gpu_device_errors, 2);
         assert!(!overflow_health.benchmark_valid);
+
+        let mut mismatch_diag = clean_diag.clone();
+        mismatch_diag.texture_verify_mismatches = 3;
+        let mismatch_health =
+            super::compute_run_health_summary(&clean_report, &mismatch_diag, ok_sel, true);
+        assert_eq!(mismatch_health.verify_mismatches, 3);
 
         let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
         assert!(

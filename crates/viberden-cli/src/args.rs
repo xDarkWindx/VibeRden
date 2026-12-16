@@ -126,6 +126,7 @@ pub(crate) struct RunCliExplicit {
     pub(crate) region: bool,
     pub(crate) controller: bool,
     pub(crate) gamepad_layout: bool,
+    pub(crate) profile_name: bool,
 }
 
 /// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
@@ -451,7 +452,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             | "--nand-dir" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
             "--gpu" | "--resolution-scale" | "--present-filter" | "--present-aa"
             | "--fsr-sharpness" | "--vsync" | "--aspect-ratio" | "--speed-limit" | "--docked"
-            | "--handheld" | "--language" | "--region" | "--timezone" | "--controller" => {
+            | "--handheld" | "--language" | "--region" | "--timezone" | "--controller"
+            | "--profile-name" => {
                 parse_run_display_locale_flag(arg, &mut it, &mut disp_loc)?;
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
@@ -569,6 +571,7 @@ struct DisplayLocaleScratch {
     region: Option<SystemRegion>,
     timezone: Option<String>,
     controller: Option<ControllerStyle>,
+    profile_name: Option<String>,
 }
 
 fn parse_run_display_locale_flag(
@@ -646,6 +649,10 @@ fn parse_run_display_locale_flag(
             let raw = next_arg(it, flag)?;
             set_once(&mut out.timezone, raw.to_owned(), flag)
         }
+        "--profile-name" => {
+            let raw = next_arg(it, flag)?;
+            set_once(&mut out.profile_name, raw.to_owned(), flag)
+        }
         "--controller" => {
             let raw = next_arg(it, flag)?;
             let parsed = ControllerStyle::from_str(raw)
@@ -713,6 +720,10 @@ fn finalize_display_locale(
     }
     if let Some(tz) = scratch.timezone {
         log.locale.time_zone = tz;
+    }
+    if let Some(name) = scratch.profile_name {
+        log.locale.profile_name = name;
+        log.explicit.profile_name = true;
     }
     if let Some(ctrl) = scratch.controller {
         log.controller = ctrl;

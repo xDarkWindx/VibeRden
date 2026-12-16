@@ -1271,6 +1271,10 @@ fn append_runtime_cli_args(
     args.push(OsString::from(runtime.locale.language.as_str()));
     args.push(OsString::from("--region"));
     args.push(OsString::from(runtime.locale.region.as_str()));
+    if !runtime.locale.profile_name.trim().is_empty() {
+        args.push(OsString::from("--profile-name"));
+        args.push(OsString::from(runtime.locale.profile_name.as_str()));
+    }
     args.push(OsString::from("--controller"));
     args.push(OsString::from(runtime.controller.as_str()));
     if let Some(ref dir) = runtime.save_dir

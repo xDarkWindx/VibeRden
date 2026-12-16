@@ -342,6 +342,21 @@ impl AccountState {
         }
     }
 
+    /// Replaces the NUL-padded nickname, truncating on a UTF-8 boundary so one byte stays NUL.
+    pub fn set_username(&mut self, name: &str) {
+        let mut end = name.len().min(PROFILE_USERNAME_SIZE.saturating_sub(1));
+        while end > 0 && !name.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        self.username = [0u8; PROFILE_USERNAME_SIZE];
+        if let (Some(dst), Some(src)) = (
+            self.username.get_mut(..end),
+            name.as_bytes().get(..end),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+
     /// Encodes the launch parameter naming the user chosen before the title started
     /// (`nn::account::detail::LaunchParameter`): magic, "is selected" flag, then the user id.
     #[must_use]

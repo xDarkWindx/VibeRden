@@ -472,6 +472,24 @@ fn render_system_section(
                 });
             ui.end_row();
 
+            ui.label("Nome do perfil:");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut runtime.locale.profile_name)
+                    .desired_width(220.0)
+                    .char_limit(32)
+                    .hint_text("VibeRden"),
+            );
+            if resp.lost_focus() {
+                let trimmed = runtime.locale.profile_name.trim().to_owned();
+                runtime.locale.profile_name = if trimmed.is_empty() {
+                    String::from(viberden_session::DEFAULT_PROFILE_NAME)
+                } else {
+                    trimmed
+                };
+                actions.save_settings = true;
+            }
+            ui.end_row();
+
             ui.label("Fuso Horário (IANA):");
             ui.horizontal(|ui| {
                 let resp = ui.add(

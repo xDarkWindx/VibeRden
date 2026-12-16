@@ -1057,6 +1057,9 @@ pub struct SystemLocaleConfig {
     pub device_name: String,
     /// Console operation mode (`Docked` or `Handheld`).
     pub docked_mode: DockedMode,
+    /// Nickname of the emulated user account (`1..=32` UTF-8 bytes, the size of
+    /// `nn::account::ProfileBase::nickname`).
+    pub profile_name: String,
 }
 
 impl Default for SystemLocaleConfig {
@@ -1067,9 +1070,15 @@ impl Default for SystemLocaleConfig {
             time_zone: String::from("Auto"),
             device_name: String::from("VibeRden"),
             docked_mode: DockedMode::default(),
+            profile_name: String::from(DEFAULT_PROFILE_NAME),
         }
     }
 }
+
+/// Default nickname of the emulated user account.
+pub const DEFAULT_PROFILE_NAME: &str = "VibeRden";
+/// Largest nickname in bytes (`nn::account::ProfileBase::nickname` is `0x20` bytes, NUL padded).
+pub const MAX_PROFILE_NAME_BYTES: usize = 0x20;
 
 fn is_valid_locale_text(text: &str) -> bool {
     !text.trim().is_empty()
@@ -1088,6 +1097,11 @@ impl SystemLocaleConfig {
         }
         if !is_valid_locale_text(&self.device_name) {
             return Err(DisplayConfigError::InvalidLocaleField("device_name"));
+        }
+        if !is_valid_locale_text(&self.profile_name)
+            || self.profile_name.len() > MAX_PROFILE_NAME_BYTES
+        {
+            return Err(DisplayConfigError::InvalidLocaleField("profile_name"));
         }
         Ok(())
     }

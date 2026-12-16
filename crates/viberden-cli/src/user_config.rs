@@ -621,4 +621,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn gui_and_runtime_blank_strings_env_stats_and_unwired_guards() {
+        let gui = GuiSettings {
+            sd_dir: Some(String::from("   ")),
+            debug_server_enabled: true,
+            debug_server_pipe: String::from("   "),
+            log_window_secs: 5,
+            log_groups: 1,
+            ..GuiSettings::default()
+        };
+
+        let mut rt = RuntimeSettings::default();
+        rt.display.resolution_scale = viberden_session::ResolutionScale::Half;
+        rt.display.speed_limiter.limit_percent = 200;
+
+        let cfg = PersistedUserConfig {
+            gui: Some(gui),
+            runtime: Some(rt),
+            default_sd_dir: Some(PathBuf::from("default_sd")),
+            ..PersistedUserConfig::default()
+        };
+
+        // `has_env_stats = true` suppresses GUI stats/stats_window; blank sd/pipe are ignored;
+        // non-default resolution_scale + speed_limit appear in `config_notes`.
+        let mut run_args = parse_run(&["run", "a.nro", "--log-file", "run.log"]);
+        let _ = apply_persisted_config_to_run(&mut run_args, Ok(None), &cfg, true).unwrap();
+        assert_eq!(run_args.sd_dir, Some(PathBuf::from("default_sd")));
+        assert_eq!(run_args.log.control_pipe, None);
+        assert_eq!(run_args.log.stats, None);
+        assert_eq!(run_args.log.stats_window, None);
+        assert!(
+            run_args
+                .log
+                .config_notes
+                .iter()
+                .any(|n| n.contains("resolution_scale") && n.contains("speed_limit"))
+        );
+
+        // Default Native + 100% produce no unwired config note.
+        let mut default_run = parse_run(&["run", "a.nro"]);
+        let default_cfg = PersistedUserConfig {
+            runtime: Some(RuntimeSettings::default()),
+            ..PersistedUserConfig::default()
+        };
+        let _ =
+            apply_persisted_config_to_run(&mut default_run, Ok(None), &default_cfg, false).unwrap();
+        assert_eq!(default_run.log.config_notes, Vec::<String>::new());
+    }
 }

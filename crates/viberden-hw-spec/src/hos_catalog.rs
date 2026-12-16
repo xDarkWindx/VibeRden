@@ -1109,6 +1109,19 @@ const BCAT_FILE_SERVICE_CMDS: &[CommandCatalogEntry] = &[
 const BCAT_PROGRESS_SERVICE_CMDS: &[CommandCatalogEntry] =
     &[cmd!(0, "GetEvent"), cmd!(1, "GetImpl")];
 
+const BT_USER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "LeClientReadCharacteristic"),
+    cmd!(1, "LeClientReadDescriptor"),
+    cmd!(2, "LeClientWriteCharacteristic"),
+    cmd!(3, "LeClientWriteDescriptor"),
+    cmd!(4, "LeClientRegisterNotification"),
+    cmd!(5, "LeClientDeregisterNotification"),
+    cmd!(6, "SetLeResponse"),
+    cmd!(7, "LeSendIndication"),
+    cmd!(8, "GetLeEventInfo"),
+    cmd!(9, "RegisterBleEvent"),
+];
+
 const BCAT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(10100, "RequestSyncDeliveryCache"),
     cmd!(10101, "RequestSyncDeliveryCacheWithDirectoryName"),
@@ -1906,6 +1919,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "bt",
+        root_interface: "nn::bluetooth::IBluetoothUser",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "caps:a",
         root_interface: "nn::capsrv::sf::IAlbumAccessorService",
         tipc_interface: None,
@@ -2585,6 +2603,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "nn::bcat::detail::ipc::IServiceCreator",
         commands: BCAT_CREATOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bluetooth::IBluetoothUser",
+        commands: BT_USER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "nn::capsrv::sf::IAlbumAccessorService",

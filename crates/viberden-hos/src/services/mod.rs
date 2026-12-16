@@ -9,6 +9,7 @@ pub mod applet;
 pub mod audio;
 pub mod bcat;
 pub mod bsd;
+pub mod bt;
 pub mod caps;
 pub mod csrng;
 pub mod fatal;
@@ -92,6 +93,7 @@ pub use bsd::{
     BSD_SOCK_STREAM, BSD_SOCKADDR_IN_SIZE, BsdErrno, BsdService, BsdState, MAX_BSD_FDS,
     OfflineSocket,
 };
+pub use bt::{BT_USER_COMMANDS, BluetoothUser};
 pub use caps::{
     ALBUM_ENTRY_SIZE, APPLICATION_ALBUM_ENTRY_SIZE, AlbumAccessorService, AlbumApplicationService,
     AlbumControlService, CAPS_A_COMMANDS, CAPS_C_COMMANDS, CAPS_DC_COMMANDS, CAPS_SC_COMMANDS,
@@ -1013,6 +1015,7 @@ impl ServiceSet {
                 &hwopus_state,
             )))
         })?;
+        registry.register("bt", || Box::new(BluetoothUser::new()))?;
         Ok(())
     }
 }
@@ -1445,7 +1448,7 @@ mod tests {
             "spl:mig", "spl:ssl", "ngc:u", "ngct:u", "mii:u", "mii:e", "miiimg", "nfp:user",
             "nfp:sys", "nfp:dbg", "nfc:user", "nfc:sys", "nfc:am", "bcat:u", "bcat:a", "bcat:m",
             "bcat:s", "caps:u", "caps:su", "caps:sc", "caps:a", "caps:c", "caps:dc", "caps:ss",
-            "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus",
+            "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus", "bt",
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
@@ -1764,6 +1767,7 @@ mod tests {
             "nn::codec::detail::IHardwareOpusDecoder",
             hwopus::HWOPUS_DECODER_COMMANDS,
         ),
+        ("nn::bluetooth::IBluetoothUser", bt::BT_USER_COMMANDS),
     ];
 
     #[test]

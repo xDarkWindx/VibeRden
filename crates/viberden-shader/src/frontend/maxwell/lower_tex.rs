@@ -101,7 +101,7 @@ impl LowerCtx<'_> {
                     Inst::LoadSysVal(SysVal::LocalInvocationId(2)),
                 );
                 let c16 = self.const_u32(16);
-                let c8 = self.const_u32(8);
+                let c10 = self.const_u32(10);
                 let c26 = self.const_u32(26);
                 let c6 = self.const_u32(6);
                 let xy = self.emit(
@@ -110,7 +110,7 @@ impl LowerCtx<'_> {
                         base: tx,
                         insert: ty,
                         offset: c16,
-                        count: c8,
+                        count: c10,
                     },
                 );
                 let xyz = self.emit(
@@ -1759,6 +1759,11 @@ mod tests {
         ])
         .unwrap();
         assert!(ipa_m.iter().any(|i| matches!(i, Inst::FMul(_, _))));
+
+        // S2R SR_TID (sysreg 32) packs tid.y into bits [25:16] with width 10 (supports ty >= 256).
+        let tid_ir = lower_cs(&[(0xF0C8u64 << 48) | (32u64 << 20) | PT, EXIT]).unwrap();
+        assert!(tid_ir.contains(&Inst::ConstU32(10)));
+        assert!(!tid_ir.contains(&Inst::ConstU32(8)));
     }
 
     #[test]

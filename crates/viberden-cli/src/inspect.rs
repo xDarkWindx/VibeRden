@@ -1499,17 +1499,14 @@ pub(crate) mod tests {
             Err(InspectError::Loader(LoaderError::Lz4Corrupt))
         );
 
-        // ZBIC-compressed NSO .rodata fails closed.
+        // Undecodable ZBIC-compressed NSO .rodata fails closed.
         let zbic = build_nso(
             (1 << 1) | (1 << 7),
             [(b"TEXT", 4), (&[0x10, b'A'], 1), (b"DATA", 4)],
             0,
         );
         let zbic_err = inspect_bytes(&zbic).unwrap_err();
-        assert_eq!(
-            zbic_err,
-            InspectError::Loader(LoaderError::UnsupportedCompression)
-        );
+        assert_eq!(zbic_err, InspectError::Loader(LoaderError::ZbicCorrupt));
 
         // Oversized LZ4 `.rodata` (e.g. RLE bomb declaring u32::MAX) fails closed before allocating.
         let rle_bomb_ro: &[u8] = &[0x1F, b'A', 0x01, 0x00, 0xFF, 0xFF, 0x00];

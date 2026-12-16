@@ -1616,7 +1616,7 @@ mod tests {
                 argv: Some(String::from("--diag --all")),
                 max_steps: Some(NonZeroU64::new(12_345).unwrap()),
                 platform: Some(Platform::Switch2),
-                platform_explicit: false,
+                platform_explicit: true,
                 no_config: false,
                 json: true,
                 log: RunLogArgs {
@@ -1651,7 +1651,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: Some(Platform::Switch1),
-                platform_explicit: false,
+                platform_explicit: true,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),

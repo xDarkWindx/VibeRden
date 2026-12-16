@@ -1627,6 +1627,8 @@ mod tests {
                 OsString::from("american_english"),
                 OsString::from("--region"),
                 OsString::from("usa"),
+                OsString::from("--profile-name"),
+                OsString::from("VibeRden"),
                 OsString::from("--controller"),
                 OsString::from("pro"),
                 OsString::from("--max-steps"),
@@ -1695,7 +1697,7 @@ mod tests {
             OsString::from("--cpu"),
             OsString::from("dynarmic"),
             OsString::from("--platform"),
-            OsString::from("switch1"),
+            OsString::from("auto"),
         ]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1725,7 +1727,7 @@ mod tests {
             OsString::from("--cpu"),
             OsString::from("dynarmic"),
             OsString::from("--platform"),
-            OsString::from("switch1"),
+            OsString::from("auto"),
         ]));
         let _ = fs::remove_dir_all(&dir);
     }

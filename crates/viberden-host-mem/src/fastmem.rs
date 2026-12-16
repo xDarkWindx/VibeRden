@@ -964,8 +964,97 @@ pub struct HostPageTransition {
 }
 
 #[derive(Debug, Clone, Default)]
+enum SubpageMap {
+    #[default]
+    Empty,
+    One(PageIndex, VmProtect),
+    Many(BTreeMap<PageIndex, VmProtect>),
+}
+
+impl SubpageMap {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    fn get(&self, key: PageIndex) -> Option<VmProtect> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => (*k == key).then_some(*v),
+            Self::Many(map) => map.get(&key).copied(),
+        }
+    }
+
+    fn insert(&mut self, key: PageIndex, val: VmProtect) {
+        match self {
+            Self::Empty => *self = Self::One(key, val),
+            Self::One(k, v) => {
+                if *k == key {
+                    *v = val;
+                } else {
+                    let mut map = BTreeMap::new();
+                    map.insert(*k, *v);
+                    map.insert(key, val);
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(map) => {
+                map.insert(key, val);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: PageIndex) -> Option<VmProtect> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => {
+                if *k == key {
+                    let old = *v;
+                    *self = Self::Empty;
+                    Some(old)
+                } else {
+                    None
+                }
+            }
+            Self::Many(map) => {
+                let removed = map.remove(&key)?;
+                if map.len() == 1
+                    && let Some((&k, &v)) = map.iter().next()
+                {
+                    *self = Self::One(k, v);
+                } else if map.is_empty() {
+                    *self = Self::Empty;
+                }
+                Some(removed)
+            }
+        }
+    }
+
+    fn values_fold<F>(&self, init: VmProtect, f: F) -> VmProtect
+    where
+        F: FnMut(VmProtect, VmProtect) -> VmProtect,
+    {
+        match self {
+            Self::Empty => init,
+            Self::One(_, v) => {
+                let mut f = f;
+                f(init, *v)
+            }
+            Self::Many(map) => map.values().copied().fold(init, f),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct HostPageEntry {
-    subpages: BTreeMap<PageIndex, VmProtect>,
+    subpages: SubpageMap,
     effective: Option<VmProtect>,
 }
 
@@ -979,9 +1068,7 @@ impl HostPageEntry {
             VmProtect::NoAccess
         } else {
             self.subpages
-                .values()
-                .copied()
-                .fold(VmProtect::ReadWrite, VmProtect::most_restrictive)
+                .values_fold(VmProtect::ReadWrite, VmProtect::most_restrictive)
         };
         self.effective = Some(next);
         next
@@ -1037,6 +1124,15 @@ impl HostPageProtectionTable {
             .map_or(VmProtect::NoAccess, HostPageEntry::effective_protect)
     }
 
+    /// Returns the currently tracked protection of `guest_page`, or `None` if unmapped.
+    #[must_use]
+    pub fn subpage_protection(&self, guest_page: PageIndex) -> Option<VmProtect> {
+        let host_page = self.host_page_size.host_page_of(guest_page);
+        self.pages
+            .get(&host_page)
+            .and_then(|entry| entry.subpages.get(guest_page))
+    }
+
     /// Maps or updates the protection of a 4 KiB `guest_page`, returning `Some(transition)` only
     /// if the containing host page's effective protection changed.
     pub fn set_subpage_protection(
@@ -1076,7 +1172,7 @@ impl HostPageProtectionTable {
         let subpages_per_host = self.subpages_per_host_page();
         let host_page = self.host_page_size.host_page_of(guest_page);
         let entry = self.pages.get_mut(&host_page)?;
-        entry.subpages.remove(&guest_page)?;
+        entry.subpages.remove(guest_page)?;
         let old_protect = entry.effective_protect();
         let new_protect = entry.recompute_effective(subpages_per_host);
         if entry.subpages.is_empty() {
@@ -1198,5 +1294,119 @@ mod tests {
             .unmap_views_locked(ops, section, &mut state, gran.saturating_mul(2), gran)
             .unwrap();
         assert_eq!(state.mapped_views.len(), 2);
+    }
+
+    #[test]
+    fn subpage_map_and_host_page_protection_table_transitions_4k_16k_64k() {
+        let mut map = SubpageMap::default();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.get(PageIndex::new(0)), None);
+        assert_eq!(map.remove(PageIndex::new(0)), None);
+
+        // Empty -> One
+        map.insert(PageIndex::new(0), VmProtect::ReadWrite);
+        assert!(!map.is_empty());
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(PageIndex::new(0)), Some(VmProtect::ReadWrite));
+        // Update in-place in One
+        map.insert(PageIndex::new(0), VmProtect::ReadOnly);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(PageIndex::new(0)), Some(VmProtect::ReadOnly));
+        assert_eq!(
+            map.values_fold(VmProtect::ReadWrite, VmProtect::most_restrictive),
+            VmProtect::ReadOnly
+        );
+
+        // One -> Many -> One -> Empty
+        map.insert(PageIndex::new(1), VmProtect::ReadWrite);
+        assert_eq!(map.len(), 2);
+        assert!(matches!(map, SubpageMap::Many(_)));
+        assert_eq!(map.remove(PageIndex::new(0)), Some(VmProtect::ReadOnly));
+        assert_eq!(map.len(), 1);
+        assert!(matches!(map, SubpageMap::One(_, VmProtect::ReadWrite)));
+        assert_eq!(map.remove(PageIndex::new(99)), None);
+        assert_eq!(map.remove(PageIndex::new(1)), Some(VmProtect::ReadWrite));
+        assert!(map.is_empty());
+        assert!(matches!(map, SubpageMap::Empty));
+
+        // HostPageProtectionTable across 4 KiB, 16 KiB, and 64 KiB
+        for host_bytes in [4096_u64, 16384_u64, 65536_u64] {
+            let hp = HostPageSize::new(host_bytes).unwrap();
+            let subpages = hp.guest_pages_per_host_page();
+            let mut tbl = HostPageProtectionTable::new(hp);
+            let hp0 = HostPageIndex::new(0);
+
+            for idx in 0..subpages {
+                let gp = PageIndex::new(idx);
+                assert_eq!(tbl.subpage_protection(gp), None);
+                let prot = if idx == 0 {
+                    VmProtect::ReadOnly
+                } else {
+                    VmProtect::ReadWrite
+                };
+                let tr = tbl.set_subpage_protection(gp, prot);
+                assert_eq!(tbl.subpage_protection(gp), Some(prot));
+                if idx.saturating_add(1) < subpages {
+                    assert_eq!(tr, None);
+                    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+                } else {
+                    assert_eq!(
+                        tr,
+                        Some(HostPageTransition {
+                            host_page_index: hp0,
+                            old_protect: VmProtect::NoAccess,
+                            new_protect: VmProtect::ReadOnly,
+                        })
+                    );
+                    assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
+                }
+            }
+
+            // Unmap all subpages except the last one (Many -> One on >4 KiB).
+            for idx in 0..subpages.saturating_sub(1) {
+                let gp = PageIndex::new(idx);
+                let tr = tbl.unmap_subpage(gp);
+                assert_eq!(tbl.subpage_protection(gp), None);
+                if idx == 0 {
+                    assert_eq!(
+                        tr,
+                        Some(HostPageTransition {
+                            host_page_index: hp0,
+                            old_protect: VmProtect::ReadOnly,
+                            new_protect: VmProtect::NoAccess,
+                        })
+                    );
+                } else {
+                    assert_eq!(tr, None);
+                }
+            }
+
+            let last_gp = PageIndex::new(subpages.saturating_sub(1));
+            let expected_last_prot = if subpages == 1 {
+                VmProtect::ReadOnly
+            } else {
+                VmProtect::ReadWrite
+            };
+            assert_eq!(tbl.subpage_protection(last_gp), Some(expected_last_prot));
+            assert_eq!(tbl.tracked_host_pages(), 1);
+
+            // Unmap the sole remaining subpage (One -> Empty).
+            let tr = tbl.unmap_subpage(last_gp);
+            assert_eq!(tbl.subpage_protection(last_gp), None);
+            assert_eq!(tbl.tracked_host_pages(), 0);
+            if subpages == 1 {
+                assert_eq!(
+                    tr,
+                    Some(HostPageTransition {
+                        host_page_index: hp0,
+                        old_protect: VmProtect::ReadOnly,
+                        new_protect: VmProtect::NoAccess,
+                    })
+                );
+            } else {
+                assert_eq!(tr, None);
+            }
+        }
     }
 }

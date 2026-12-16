@@ -91,6 +91,54 @@ impl LibraryMetadata {
     }
 }
 
+impl LibraryMetadata {
+    /// Serializes the set fields as a Vibeden-compatible `metadata.json` object.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let fields = [
+            ("title", self.title.as_deref()),
+            ("description", self.description.as_deref()),
+            ("developer", self.developer.as_deref()),
+            ("publisher", self.publisher.as_deref()),
+            ("genre", self.genre.as_deref()),
+            ("releaseDate", self.release_date.as_deref()),
+            ("players", self.players.as_deref()),
+        ];
+        let mut parts: Vec<String> = fields
+            .iter()
+            .filter_map(|(k, v)| v.map(|v| format!("  \"{k}\": {}", json_string(v))))
+            .collect();
+        if let Some(r) = self.rating {
+            parts.push(format!("  \"rating\": {r}"));
+        }
+        if parts.is_empty() {
+            return String::from("{}\n");
+        }
+        format!("{{\n{}\n}}\n", parts.join(",\n"))
+    }
+}
+
+fn json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().saturating_add(2));
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Parses a Vibeden `metadata.json` document (max 16 KiB, fail-closed on malformed JSON).
 ///
 /// Unknown keys (such as scraper `"source"` maps) are gracefully ignored, matching Vibeden's

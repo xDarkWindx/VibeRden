@@ -125,13 +125,21 @@ impl RuntimeSettings {
 
     /// Parses settings from a `key=value` string, failing closed on unknown keys, oversized input, or invalid values.
     pub fn from_kv_str(raw: &str) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        cfg.apply_kv_overrides(raw)?;
+        Ok(cfg)
+    }
+
+    /// Applies the keys present in `raw` over `self` (per-game overlays), with the same
+    /// fail-closed rules as [`Self::from_kv_str`]; `disabled_mod` lines append.
+    pub fn apply_kv_overrides(&mut self, raw: &str) -> Result<(), String> {
         if raw.len() > MAX_RUNTIME_SETTINGS_BYTES {
             return Err(format!(
                 "settings payload exceeds {MAX_RUNTIME_SETTINGS_BYTES} bytes ({} bytes)",
                 raw.len()
             ));
         }
-        let mut cfg = Self::default();
+        let cfg = self;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -226,8 +234,28 @@ impl RuntimeSettings {
                 other => return Err(format!("unknown key `{other}`")),
             }
         }
-        cfg.validate()?;
-        Ok(cfg)
+        cfg.validate()
+    }
+
+    /// Serializes only the per-game overridable keys (presentation, locale, controller, GPU),
+    /// leaving host directories and mod toggles to their own owners.
+    #[must_use]
+    pub fn to_game_override_kv(&self) -> String {
+        const HOST_KEYS: [&str; 5] = [
+            "nand_dir=",
+            "save_dir=",
+            "mod_dir=",
+            "shared_font_dir=",
+            "disabled_mod=",
+        ];
+        let mut out = String::new();
+        for line in self.to_kv_string().lines() {
+            if !HOST_KEYS.iter().any(|k| line.starts_with(k)) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// Short human-readable console mode label for status bars.

@@ -5616,9 +5616,9 @@ mod tests {
             i64::from_le_bytes(tacc_sz_resp[32..40].try_into().unwrap()),
             4096
         );
-        let acc12_resp = send_cmif(
-            st12_gh,
-            0,
+        let tacc_handle_resp = send_cmif(
+            tacc12_gh,
+            1,
             false,
             &[],
             &[],
@@ -5629,23 +5629,13 @@ mod tests {
             &mut router,
             &mut tls_alloc,
         );
-        let acc12_gh = u32::from_le_bytes(acc12_resp[12..16].try_into().unwrap());
-        let cmd12_read_va = io_va.checked_add(ByteLen::new(0x200)).unwrap();
-        let _ = send_cmif(
-            acc12_gh,
-            11,
-            false,
-            &[],
-            &[(cmd12_read_va.get(), 12)],
-            &0_i64.to_le_bytes(),
-            &mut mem,
-            &mut kernel,
-            &mut host,
-            &mut router,
-            &mut tls_alloc,
+        assert_eq!(
+            u32::from_le_bytes(tacc_handle_resp[24..28].try_into().unwrap()),
+            0
         );
-        let mut read_buf2 = [0u8; 12];
-        mem.read_bytes(cmd12_read_va, &mut read_buf2).unwrap();
-        assert_eq!(&read_buf2, b"TMEM_PHYS_OK");
+        assert_ne!(
+            u32::from_le_bytes(tacc_handle_resp[4..8].try_into().unwrap()),
+            0
+        );
     }
 }

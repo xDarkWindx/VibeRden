@@ -42,7 +42,7 @@ use crate::maxwell_3d_pool::{
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, DEPTH_LAYERS, DepthBiasMode, DepthBiasParams, DepthState,
     MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSampleCount,
-    Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget,
+    Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload, Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget,
     MaxwellTexture2d, PolygonMode, PrimitiveRestartMode, RasterizerState, STENCIL_LAYERS,
     StencilState, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
     cmd_image_barrier_range, cmd_tex_to_shader_read_range,
@@ -1489,6 +1489,22 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Fast 8-byte-chunked 64-bit FNV-1a content hash for texture decode cache validation.
+#[must_use]
+pub(crate) fn fnv1a_64_fast(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        hash ^= u64::from_le_bytes(chunk);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in rem {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Serializes a driver `VkPipelineCache` blob with magic, device identity, length, and 64-bit
 /// integrity checksum for safe on-disk persistence.
 #[must_use]
@@ -2327,6 +2343,8 @@ struct DrawTransient {
     ubos: Vec<VkBufferEntry>,
     ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
     storage_images: Vec<TransientGraphicsStorageImage>,
+    tex_stagings: Vec<VkBufferEntry>,
+    replaced_textures: Vec<MaxwellTexture2d>,
     desc_pool: vk::DescriptorPool,
 }
 
@@ -2338,16 +2356,24 @@ impl DrawTransient {
             ubos: Vec::new(),
             ssbos: Vec::new(),
             storage_images: Vec::new(),
+            tex_stagings: Vec::new(),
+            replaced_textures: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
         }
     }
 
     fn destroy(self, ctx: &VkHeadlessContext) {
-        if self.desc_pool != vk::DescriptorPool::null()
-            && let Ok((_, dev)) = dev_handles(ctx)
-        {
-            // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
-            unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            if self.desc_pool != vk::DescriptorPool::null() {
+                // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
+                unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+            }
+            for tex in self.replaced_textures {
+                tex.destroy(dev);
+            }
+        }
+        for staging in self.tex_stagings {
+            staging.destroy(ctx);
         }
         for si in self.storage_images {
             si.destroy(ctx);
@@ -5129,7 +5155,7 @@ fn cmd_ssbo_write_barrier_if_needed(
 }
 
 #[derive(Clone, Copy)]
-enum DrawKind<'a> {
+pub(crate) enum DrawKind<'a> {
     Arrays {
         vertex_count: u32,
         instance_count: u32,
@@ -5145,6 +5171,122 @@ enum DrawKind<'a> {
         vertex_offset: i32,
         first_instance: u32,
     },
+}
+
+pub(crate) struct FusedDrawRequest<'a> {
+    pub initial_rt_pixels: &'a [Vec<u8>],
+    pub depth_format: MaxwellDepthFormat,
+    pub initial_depth: Option<&'a [u8]>,
+    pub initial_stencil: Option<&'a [u8]>,
+    pub textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    pub desc: &'a Maxwell3dDrawDesc<'a>,
+    pub tessellation: Option<Maxwell3dTessellationStages<'a>>,
+    pub extra_blend_states: &'a [BlendState],
+    pub ssbos: &'a [(ShaderStage, u32, &'a [u8])],
+    pub shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
+    pub storage_images: &'a [Maxwell3dStorageImageInput<'a>],
+    pub kind: DrawKind<'a>,
+    pub readback_color_count: usize,
+    pub readback_depth: bool,
+    pub readback_stencil: bool,
+}
+
+pub(crate) struct FusedDrawOutput {
+    pub color_raw: Vec<Vec<u8>>,
+    pub depth: Option<Vec<u8>>,
+    pub stencil: Option<Vec<u8>>,
+    pub ssbo_readbacks: Vec<(u32, Vec<u8>)>,
+    pub storage_image_readbacks: Vec<(u32, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedTextureUploadKey {
+    content_id: u64,
+    vk_format: vk::Format,
+    target: viberden_shader::TexTarget,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_layers: u32,
+    mip_levels: u32,
+    swizzle: [vk::ComponentSwizzle; 4],
+    sampler: Maxwell3dSamplerConfig,
+}
+
+impl CachedTextureUploadKey {
+    const fn from_upload(content_id: u64, upload: &Maxwell3dTextureUpload<'_>) -> Self {
+        Self {
+            content_id,
+            vk_format: upload.vk_format,
+            target: upload.target,
+            width: upload.width,
+            height: upload.height,
+            depth: upload.depth,
+            array_layers: upload.array_layers,
+            mip_levels: upload.mip_levels,
+            swizzle: upload.swizzle,
+            sampler: upload.sampler,
+        }
+    }
+}
+
+struct FusedRtUpload {
+    attachment_index: usize,
+    image: vk::Image,
+    old_layout: Lay,
+    width: u32,
+    height: u32,
+}
+
+struct FusedDsUpload {
+    depth_uploaded: bool,
+    stencil_uploaded: bool,
+    image: vk::Image,
+    old_layout: Lay,
+    width: u32,
+    height: u32,
+}
+
+struct FusedTexUpload {
+    image: vk::Image,
+    staging_idx: usize,
+    aspect: vk::ImageAspectFlags,
+    mip_levels: u32,
+    array_layers: u32,
+    mip_regions: Vec<Maxwell3dMipCopyRegion>,
+}
+
+struct FusedReadbackPlan {
+    color_targets: Vec<(usize, u64, usize)>,
+    depth_rb: Option<(u64, usize)>,
+    stencil_rb: Option<(u64, usize)>,
+}
+
+fn ensure_staging_buffer<'a>(
+    slot: &'a mut Option<VkBufferEntry>,
+    ctx: &VkHeadlessContext,
+    min_size: u64,
+    usage: BufUse,
+    readback: bool,
+) -> Res<&'a VkBufferEntry> {
+    let alloc_size = min_size.max(1);
+    let needs_new = match slot.as_ref() {
+        Some(buf) => buf.size_bytes < alloc_size,
+        None => true,
+    };
+    if needs_new {
+        if let Some(old) = slot.take() {
+            old.destroy(ctx);
+        }
+        let buf = if readback {
+            VkBufferEntry::create_readback(ctx, alloc_size, usage)?
+        } else {
+            let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            VkBufferEntry::create(ctx, alloc_size, usage, host_flags, false)?
+        };
+        *slot = Some(buf);
+    }
+    slot.as_ref().ok_or_else(finished_err)
 }
 
 pub(crate) const DEPTH_FALLBACK_D24_VIA_D32_LOG: &str = "[VkDepthFallback] logical=D24UnormS8Uint physical=D32_SFLOAT_S8_UINT reason=d24_unorm_s8_unsupported";
@@ -5237,6 +5379,13 @@ pub struct Maxwell3dVkSession {
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     textures_2d: BTreeMap<(u8, u32), MaxwellTexture2d>,
+    texture_upload_keys: BTreeMap<(u8, u32), CachedTextureUploadKey>,
+    rt_upload_staging: Vec<Option<VkBufferEntry>>,
+    rt_readback_staging: Vec<Option<VkBufferEntry>>,
+    depth_upload_staging: Option<VkBufferEntry>,
+    depth_readback_staging: Option<VkBufferEntry>,
+    stencil_upload_staging: Option<VkBufferEntry>,
+    stencil_readback_staging: Option<VkBufferEntry>,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
@@ -5440,6 +5589,13 @@ impl Maxwell3dVkSession {
             vk_pipeline_cache,
             device_limits,
             textures_2d: BTreeMap::new(),
+            texture_upload_keys: BTreeMap::new(),
+            rt_upload_staging: Vec::new(),
+            rt_readback_staging: Vec::new(),
+            depth_upload_staging: None,
+            depth_readback_staging: None,
+            stencil_upload_staging: None,
+            stencil_readback_staging: None,
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
@@ -5873,7 +6029,26 @@ impl Maxwell3dVkSession {
         slot: u32,
         upload: &Maxwell3dTextureUpload<'_>,
     ) -> Res<()> {
+        self.upload_texture_with_content_id(stage, slot, upload, 0)
+    }
+
+    pub(crate) fn upload_texture_with_content_id(
+        &mut self,
+        stage: ShaderStage,
+        slot: u32,
+        upload: &Maxwell3dTextureUpload<'_>,
+        content_id: u64,
+    ) -> Res<()> {
         Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
+        let map_key = (stage.as_u8(), slot);
+        let cache_key = (content_id != 0)
+            .then(|| CachedTextureUploadKey::from_upload(content_id, upload));
+        if let Some(ref expected) = cache_key
+            && self.textures_2d.contains_key(&map_key)
+            && self.texture_upload_keys.get(&map_key) == Some(expected)
+        {
+            return Ok(());
+        }
         let data_len = u64::try_from(upload.data.len())
             .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -5928,11 +6103,16 @@ impl Maxwell3dVkSession {
             }
             return Err(e);
         }
-        if let Some(old) = self.textures_2d.insert((stage.as_u8(), slot), tex)
+        if let Some(old) = self.textures_2d.insert(map_key, tex)
             && let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
             old.destroy(dev);
+        }
+        if let Some(key) = cache_key {
+            self.texture_upload_keys.insert(map_key, key);
+        } else {
+            self.texture_upload_keys.remove(&map_key);
         }
         Ok(())
     }
@@ -6063,6 +6243,7 @@ impl Maxwell3dVkSession {
             return Err(e);
         }
 
+        self.texture_upload_keys.remove(&(stage.as_u8(), slot));
         if let Some(old) = self.textures_2d.insert((stage.as_u8(), slot), tex)
             && let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
@@ -7529,6 +7710,1092 @@ impl Maxwell3dVkSession {
         Ok((ssbo_readbacks, storage_image_readbacks))
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "fused draw descriptor passed directly by value from worker"
+    )]
+    pub(crate) fn execute_draw_fused(&mut self, req: FusedDrawRequest<'_>) -> Res<FusedDrawOutput> {
+        self.invalidate_depth_target();
+        let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
+            req.desc.viewport,
+            req.desc.scissor,
+            self.resolution_scale,
+            &self.device_limits,
+        )?;
+        let depth_bias = validate_depth_bias_params(
+            req.desc.rasterizer_state.depth_bias_mode,
+            self.depth_bias,
+            &self.device_limits,
+        )?;
+        req.desc.vertex_layout.validate_against(&self.device_limits)?;
+        let (prepared_ib, zero_draw) = self.validate_fused_draw_kind(req.desc, req.kind)?;
+
+        let rt_uploads = self.prepare_fused_rt_uploads(req.initial_rt_pixels)?;
+        let ds_upload = self.prepare_fused_depth_stencil_uploads(
+            req.depth_format,
+            req.initial_depth,
+            req.initial_stencil,
+        )?;
+        let mut transient = DrawTransient::empty();
+        let res = self.execute_draw_fused_inner(
+            &req,
+            &rt_uploads,
+            &ds_upload,
+            prepared_ib.as_deref(),
+            zero_draw,
+            vk_vp,
+            vk_sc,
+            depth_bias,
+            &mut transient,
+        );
+        if let Some(ctx) = self.context.as_ref() {
+            transient.destroy(ctx);
+        }
+        res
+    }
+
+    fn validate_fused_draw_kind<'a>(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        kind: DrawKind<'a>,
+    ) -> Res<(Option<std::borrow::Cow<'a, [u8]>>, bool)> {
+        match kind {
+            DrawKind::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                if vertex_count == 0 || instance_count == 0 {
+                    return Ok((None, true));
+                }
+                if !validate_vertex_bounds(
+                    desc.vertex_layout,
+                    desc.vertex_buffers,
+                    first_vertex,
+                    vertex_count,
+                    first_instance,
+                    instance_count,
+                )? {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
+                Ok((None, false))
+            }
+            DrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => {
+                if index_count == 0 || instance_count == 0 {
+                    return Ok((None, true));
+                }
+                let (ib_slice, ib_ok) =
+                    slice_indexed_draw_buffer(indices, index_type, first_index, index_count)?;
+                let vb_ok = validate_indexed_vertex_bounds_with_restart(
+                    desc.vertex_layout,
+                    desc.vertex_buffers,
+                    indices,
+                    index_type,
+                    first_index,
+                    index_count,
+                    vertex_offset,
+                    first_instance,
+                    instance_count,
+                    desc.rasterizer_state.primitive_restart_mode,
+                )?;
+                if !ib_ok || !vb_ok {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
+                Ok((Some(ib_slice), false))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal fused draw orchestrator consumes prevalidated uploads and dynamic state"
+    )]
+    fn execute_draw_fused_inner(
+        &mut self,
+        req: &FusedDrawRequest<'_>,
+        rt_uploads: &[FusedRtUpload],
+        ds_upload: &FusedDsUpload,
+        prepared_ib: Option<&[u8]>,
+        zero_draw: bool,
+        vk_vp: vk::Viewport,
+        vk_sc: vk::Rect2D,
+        depth_bias: (f32, f32, f32),
+        transient: &mut DrawTransient,
+    ) -> Res<FusedDrawOutput> {
+        let tex_uploads = self.prepare_fused_texture_uploads(req.textures, transient)?;
+        let depth_initialized = ds_upload.depth_uploaded;
+        let stencil_initialized = ds_upload.stencil_uploaded;
+        if !zero_draw {
+            for (idx, t) in self.targets.iter().enumerate() {
+                if !t.initialized && idx >= req.initial_rt_pixels.len() {
+                    return Err(E::RecorderStateViolation("draw_uninitialized_target"));
+                }
+            }
+            if (req.desc.depth_state.test_enable || req.desc.depth_state.bounds_test_enable)
+                && !depth_initialized
+            {
+                return Err(E::RecorderStateViolation("draw_uninitialized_depth"));
+            }
+            if req.desc.stencil_state.enable && !stencil_initialized {
+                return Err(E::RecorderStateViolation("draw_uninitialized_stencil"));
+            }
+        }
+        let native_1x = self.resolution_scale == ResolutionScale::Native;
+        let readback_plan = self.prepare_fused_readback_plan(
+            req,
+            native_1x,
+            depth_initialized,
+            stencil_initialized,
+        )?;
+        let pipe = if zero_draw {
+            None
+        } else {
+            let mut blend_states =
+                Vec::with_capacity(req.extra_blend_states.len().saturating_add(1));
+            blend_states.push(req.desc.blend_state);
+            blend_states.extend_from_slice(req.extra_blend_states);
+            Some(self.get_or_compile_pipeline(
+                req.desc.vs_bytecode,
+                req.tessellation,
+                req.desc.gs_bytecode,
+                req.desc.fs_bytecode,
+                req.desc.topology,
+                req.desc.vertex_layout,
+                req.desc.depth_state,
+                req.desc.stencil_state,
+                &blend_states,
+                req.desc.rasterizer_state,
+            )?)
+        };
+        let emulated_d24 = self
+            .depth_target
+            .as_ref()
+            .is_some_and(|d| d.emulated_d24_via_d32);
+        let eff_vp = effective_vk_viewport_for_depth_clamp(
+            vk_vp,
+            emulated_d24,
+            req.desc.rasterizer_state.depth_clamp_enable,
+        );
+        let desc_set = self.prepare_fused_descriptors(
+            req,
+            pipe.as_deref(),
+            prepared_ib,
+            transient,
+        )?;
+
+        let cb = self.begin_command_buffer()?;
+        let final_depth_layout = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let mut cur_depth_layout =
+                self.record_fused_rt_and_ds_uploads(dev, cb, rt_uploads, ds_upload)?;
+            Self::record_fused_tex_uploads(dev, cb, &tex_uploads, transient)?;
+            if let Some(ref p) = pipe {
+                self.record_fused_rendering_pass(
+                    dev,
+                    cb,
+                    req,
+                    p,
+                    desc_set,
+                    transient,
+                    eff_vp,
+                    vk_sc,
+                    depth_bias,
+                    cur_depth_layout,
+                    depth_initialized,
+                    stencil_initialized,
+                )?;
+                cur_depth_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            }
+            if native_1x {
+                self.record_fused_readbacks_in_cb(dev, cb, &readback_plan, cur_depth_layout)?;
+                if readback_plan.depth_rb.is_some() || readback_plan.stencil_rb.is_some() {
+                    cur_depth_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+            }
+            cur_depth_layout
+        };
+        self.submit_and_wait(cb)?;
+        self.update_fused_target_layouts(
+            req.initial_rt_pixels.len(),
+            !zero_draw,
+            native_1x,
+            req.readback_color_count,
+            depth_initialized,
+            stencil_initialized,
+            final_depth_layout,
+        );
+        self.collect_fused_readbacks(req, transient, &readback_plan, native_1x, zero_draw)
+    }
+
+    fn prepare_fused_rt_uploads(&mut self, initial_rt_pixels: &[Vec<u8>]) -> Res<Vec<FusedRtUpload>> {
+        if !initial_rt_pixels.is_empty() && self.sample_count.is_multisampled() {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
+        if self.rt_upload_staging.len() < initial_rt_pixels.len() {
+            self.rt_upload_staging
+                .resize_with(initial_rt_pixels.len(), || None);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let mut uploads = Vec::with_capacity(initial_rt_pixels.len());
+        for (idx, pixels) in initial_rt_pixels.iter().enumerate() {
+            let t = self.targets.get(idx).ok_or_else(finished_err)?;
+            let expected_u64 = u64::from(t.width)
+                .checked_mul(u64::from(t.height))
+                .and_then(|px| px.checked_mul(u64::from(t.rt_format.bytes_per_pixel())))
+                .ok_or(E::RecorderStateViolation("color_upload_size_mismatch"))?;
+            let actual_u64 = u64::try_from(pixels.len())
+                .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
+            if actual_u64 != expected_u64 {
+                return Err(E::RecorderStateViolation("color_upload_size_mismatch"));
+            }
+            let slot = self.rt_upload_staging.get_mut(idx).ok_or_else(finished_err)?;
+            let buf = ensure_staging_buffer(slot, ctx, expected_u64, BufUse::TRANSFER_SRC, false)?;
+            buf.write_host(ctx, pixels)?;
+            uploads.push(FusedRtUpload {
+                attachment_index: idx,
+                image: t.image,
+                old_layout: t.layout,
+                width: t.width,
+                height: t.height,
+            });
+        }
+        Ok(uploads)
+    }
+
+    fn prepare_fused_depth_stencil_uploads(
+        &mut self,
+        depth_format: MaxwellDepthFormat,
+        initial_depth: Option<&[u8]>,
+        initial_stencil: Option<&[u8]>,
+    ) -> Res<FusedDsUpload> {
+        if (initial_depth.is_some() || initial_stencil.is_some())
+            && self.sample_count.is_multisampled()
+        {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
+        let (old_layout, image, width, height, emulated_d24) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.image, d.width, d.height, d.emulated_d24_via_d32)
+        };
+        let mut depth_uploaded = false;
+        let mut stencil_uploaded = false;
+        if let Some(depth_bytes) = initial_depth {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            let expected_u64 = validate_depth_upload_bytes(d, depth_format, depth_bytes.len())?;
+            let converted;
+            let host_bytes: &[u8] = match depth_format {
+                MaxwellDepthFormat::D32SfloatS8Uint => depth_bytes,
+                MaxwellDepthFormat::D24UnormS8Uint => {
+                    converted = if emulated_d24 {
+                        encode_u24_le_to_f32_le(depth_bytes)
+                    } else {
+                        let mut masked = depth_bytes.to_vec();
+                        for chunk in masked.as_chunks_mut::<4>().0 {
+                            chunk[3] = 0;
+                        }
+                        masked
+                    };
+                    &converted
+                }
+            };
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let buf = ensure_staging_buffer(
+                &mut self.depth_upload_staging,
+                ctx,
+                expected_u64,
+                BufUse::TRANSFER_SRC,
+                false,
+            )?;
+            buf.write_host(ctx, host_bytes)?;
+            depth_uploaded = true;
+        }
+        if let Some(stencil_bytes) = initial_stencil {
+            let expected_u64 = u64::from(width)
+                .checked_mul(u64::from(height))
+                .ok_or(E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+            let actual_u64 = u64::try_from(stencil_bytes.len())
+                .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+            if actual_u64 != expected_u64 {
+                return Err(E::RecorderStateViolation("stencil_upload_size_mismatch"));
+            }
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let buf = ensure_staging_buffer(
+                &mut self.stencil_upload_staging,
+                ctx,
+                expected_u64,
+                BufUse::TRANSFER_SRC,
+                false,
+            )?;
+            buf.write_host(ctx, stencil_bytes)?;
+            stencil_uploaded = true;
+        }
+        Ok(FusedDsUpload {
+            depth_uploaded,
+            stencil_uploaded,
+            image,
+            old_layout,
+            width,
+            height,
+        })
+    }
+
+    fn prepare_fused_texture_uploads(
+        &mut self,
+        textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        transient: &mut DrawTransient,
+    ) -> Res<Vec<FusedTexUpload>> {
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let aniso_ok = self.device_limits.sampler_anisotropy();
+        let max_aniso = self.device_limits.max_sampler_anisotropy;
+        let max_lod_bias = self.device_limits.max_sampler_lod_bias;
+        let mut uploads = Vec::new();
+        for &(stage, slot, ref upload, content_id) in textures {
+            Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
+            let map_key = (stage.as_u8(), slot);
+            let cache_key = (content_id != 0)
+                .then(|| CachedTextureUploadKey::from_upload(content_id, upload));
+            if let Some(ref expected) = cache_key
+                && self.textures_2d.contains_key(&map_key)
+                && self.texture_upload_keys.get(&map_key) == Some(expected)
+            {
+                continue;
+            }
+            let data_len = u64::try_from(upload.data.len())
+                .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
+            let (tex, staging) = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let tex = MaxwellTexture2d::create_uninitialized_general(
+                    ctx,
+                    upload,
+                    aniso_ok,
+                    max_aniso,
+                    max_lod_bias,
+                )?;
+                let staging =
+                    match VkBufferEntry::create(ctx, data_len, BufUse::TRANSFER_SRC, host_flags, false)
+                    {
+                        Ok(buf) => buf,
+                        Err(e) => {
+                            if let Ok((_, dev)) = dev_handles(ctx) {
+                                tex.destroy(dev);
+                            }
+                            return Err(e);
+                        }
+                    };
+                if let Err(e) = staging.write_host(ctx, upload.data) {
+                    staging.destroy(ctx);
+                    if let Ok((_, dev)) = dev_handles(ctx) {
+                        tex.destroy(dev);
+                    }
+                    return Err(e);
+                }
+                (tex, staging)
+            };
+            let image = tex.image;
+            let staging_idx = transient.tex_stagings.len();
+            transient.tex_stagings.push(staging);
+            if let Some(old) = self.textures_2d.insert(map_key, tex) {
+                transient.replaced_textures.push(old);
+            }
+            if let Some(key) = cache_key {
+                self.texture_upload_keys.insert(map_key, key);
+            } else {
+                self.texture_upload_keys.remove(&map_key);
+            }
+            uploads.push(FusedTexUpload {
+                image,
+                staging_idx,
+                aspect: upload.aspect,
+                mip_levels: upload.mip_levels,
+                array_layers: upload.array_layers,
+                mip_regions: upload.mip_regions.clone(),
+            });
+        }
+        Ok(uploads)
+    }
+
+    fn prepare_fused_readback_plan(
+        &mut self,
+        req: &FusedDrawRequest<'_>,
+        native_1x: bool,
+        depth_initialized: bool,
+        stencil_initialized: bool,
+    ) -> Res<FusedReadbackPlan> {
+        if !native_1x {
+            return Ok(FusedReadbackPlan {
+                color_targets: Vec::new(),
+                depth_rb: None,
+                stencil_rb: None,
+            });
+        }
+        if (req.readback_color_count > 0 || req.readback_depth || req.readback_stencil)
+            && self.sample_count.is_multisampled()
+        {
+            return Err(E::UnsupportedPacket("msaa_direct_transfer_unsupported"));
+        }
+        if self.rt_readback_staging.len() < req.readback_color_count {
+            self.rt_readback_staging
+                .resize_with(req.readback_color_count, || None);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let mut color_targets = Vec::with_capacity(req.readback_color_count);
+        for idx in 0..req.readback_color_count {
+            let t = self.targets.get(idx).ok_or_else(finished_err)?;
+            let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
+            let rb_u64 = u64::from(t.width)
+                .checked_mul(u64::from(t.height))
+                .and_then(|px| px.checked_mul(u64::from(t.rt_format.bytes_per_pixel())))
+                .ok_or_else(rb_err)?;
+            let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+            let slot = self.rt_readback_staging.get_mut(idx).ok_or_else(finished_err)?;
+            let _ = ensure_staging_buffer(slot, ctx, rb_u64, BufUse::TRANSFER_DST, true)?;
+            color_targets.push((idx, rb_u64, rb_usize));
+        }
+        let depth_rb = if req.readback_depth {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            if d.format != req.depth_format {
+                return Err(E::RecorderStateViolation("depth_format_mismatch"));
+            }
+            if !depth_initialized {
+                return Err(E::RecorderStateViolation("readback_uninitialized_depth"));
+            }
+            let rb_err = || E::ReadbackError(String::from("depth_readback_size_overflow"));
+            let rb_u64 = u64::from(d.width)
+                .checked_mul(u64::from(d.height))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(rb_err)?;
+            let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+            let _ = ensure_staging_buffer(
+                &mut self.depth_readback_staging,
+                ctx,
+                rb_u64,
+                BufUse::TRANSFER_DST,
+                true,
+            )?;
+            Some((rb_u64, rb_usize))
+        } else {
+            None
+        };
+        let stencil_rb = if req.readback_stencil {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            if !stencil_initialized {
+                return Err(E::RecorderStateViolation("readback_uninitialized_stencil"));
+            }
+            let rb_err = || E::ReadbackError(String::from("stencil_readback_size_overflow"));
+            let rb_u64 = u64::from(d.width)
+                .checked_mul(u64::from(d.height))
+                .ok_or_else(rb_err)?;
+            let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+            let _ = ensure_staging_buffer(
+                &mut self.stencil_readback_staging,
+                ctx,
+                rb_u64,
+                BufUse::TRANSFER_DST,
+                true,
+            )?;
+            Some((rb_u64, rb_usize))
+        } else {
+            None
+        };
+        Ok(FusedReadbackPlan {
+            color_targets,
+            depth_rb,
+            stencil_rb,
+        })
+    }
+
+    fn prepare_fused_descriptors(
+        &self,
+        req: &FusedDrawRequest<'_>,
+        pipe: Option<&Maxwell3dVkPipeline>,
+        prepared_ib: Option<&[u8]>,
+        transient: &mut DrawTransient,
+    ) -> Res<Option<vk::DescriptorSet>> {
+        let Some(p) = pipe else {
+            return Ok(None);
+        };
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        upload_transient_vertex_buffers(
+            ctx,
+            req.desc.vertex_layout,
+            req.desc.vertex_buffers,
+            host_flags,
+            transient,
+        )?;
+        if let Some(ib_bytes) = prepared_ib {
+            let ib_len = u64::try_from(ib_bytes.len())
+                .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
+            let ib = VkBufferEntry::create(ctx, ib_len, BufUse::INDEX_BUFFER, host_flags, false)?;
+            if let Err(e) = ib.write_host(ctx, ib_bytes) {
+                ib.destroy(ctx);
+                return Err(e);
+            }
+            transient.ib = Some(ib);
+        }
+        prepare_descriptors(
+            ctx,
+            dev,
+            p,
+            req.desc.cbufs,
+            req.ssbos,
+            req.shared_ssbos,
+            req.storage_images,
+            &self.textures_2d,
+            self.device_limits.max_uniform_buffer_range,
+            u64::from(self.device_limits.effective_ssbo_offset_align()),
+            transient,
+        )
+    }
+
+    fn record_fused_rt_and_ds_uploads(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        rt_uploads: &[FusedRtUpload],
+        ds_upload: &FusedDsUpload,
+    ) -> Res<Lay> {
+        for up in rt_uploads {
+            let staging = self
+                .rt_upload_staging
+                .get(up.attachment_index)
+                .and_then(|s| s.as_ref())
+                .ok_or_else(finished_err)?;
+            cmd_image_barrier(dev, cb, up.image, up.old_layout, Lay::TRANSFER_DST_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width: up.width,
+                    height: up.height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds the exact color target byte size and `up.image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    up.image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            cmd_image_barrier(
+                dev,
+                cb,
+                up.image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )?;
+        }
+        let mut cur_depth_layout = ds_upload.old_layout;
+        if ds_upload.depth_uploaded {
+            let staging = self.depth_upload_staging.as_ref().ok_or_else(finished_err)?;
+            cmd_depth_barrier(
+                dev,
+                cb,
+                ds_upload.image,
+                cur_depth_layout,
+                Lay::TRANSFER_DST_OPTIMAL,
+            )?;
+            cur_depth_layout = Lay::TRANSFER_DST_OPTIMAL;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(DEPTH_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width: ds_upload.width,
+                    height: ds_upload.height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds the exact depth aspect byte size and `ds_upload.image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    ds_upload.image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+        }
+        if ds_upload.stencil_uploaded {
+            let staging = self
+                .stencil_upload_staging
+                .as_ref()
+                .ok_or_else(finished_err)?;
+            if cur_depth_layout != Lay::TRANSFER_DST_OPTIMAL {
+                cmd_depth_barrier(
+                    dev,
+                    cb,
+                    ds_upload.image,
+                    cur_depth_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                )?;
+                cur_depth_layout = Lay::TRANSFER_DST_OPTIMAL;
+            }
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(STENCIL_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width: ds_upload.width,
+                    height: ds_upload.height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds the exact stencil aspect byte size and `ds_upload.image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    ds_upload.image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+        }
+        if cur_depth_layout == Lay::TRANSFER_DST_OPTIMAL {
+            cmd_depth_barrier(
+                dev,
+                cb,
+                ds_upload.image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            )?;
+            cur_depth_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+        Ok(cur_depth_layout)
+    }
+
+    fn record_fused_tex_uploads(
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        tex_uploads: &[FusedTexUpload],
+        transient: &DrawTransient,
+    ) -> Res<()> {
+        for up in tex_uploads {
+            let staging = transient
+                .tex_stagings
+                .get(up.staging_idx)
+                .ok_or_else(finished_err)?;
+            let full_range = vk::ImageSubresourceRange {
+                aspect_mask: up.aspect,
+                base_mip_level: 0,
+                level_count: up.mip_levels,
+                base_array_layer: 0,
+                layer_count: up.array_layers,
+            };
+            cmd_image_barrier_range(
+                dev,
+                cb,
+                up.image,
+                full_range,
+                Lay::UNDEFINED,
+                Lay::TRANSFER_DST_OPTIMAL,
+            );
+            let copies: Vec<vk::BufferImageCopy> = up
+                .mip_regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .buffer_row_length(r.buffer_row_length)
+                        .buffer_image_height(r.buffer_image_height)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: up.aspect,
+                            mip_level: r.mip_level,
+                            base_array_layer: 0,
+                            layer_count: up.array_layers,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: r.width,
+                            height: r.height,
+                            depth: r.depth,
+                        })
+                })
+                .collect();
+            // SAFETY: `staging.buffer` holds all mip regions and `up.image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    up.image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+            }
+            cmd_tex_to_shader_read_range(dev, cb, up.image, full_range);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records dynamic rendering pass and draw commands in the fused command buffer"
+    )]
+    fn record_fused_rendering_pass(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        req: &FusedDrawRequest<'_>,
+        pipe: &Maxwell3dVkPipeline,
+        desc_set: Option<vk::DescriptorSet>,
+        transient: &DrawTransient,
+        vk_vp: vk::Viewport,
+        vk_sc: vk::Rect2D,
+        depth_bias: (f32, f32, f32),
+        depth_layout: Lay,
+        depth_initialized: bool,
+        stencil_initialized: bool,
+    ) -> Res<()> {
+        let t0 = self.targets.first().ok_or_else(finished_err)?;
+        let (width, height) = (t0.width, t0.height);
+        let mut color_atts = Vec::with_capacity(self.targets.len());
+        for (idx, t) in self.targets.iter().enumerate() {
+            if idx >= req.initial_rt_pixels.len() {
+                cmd_image_barrier(dev, cb, t.image, t.layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+            }
+            color_atts.push(
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(t.view)
+                    .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE),
+            );
+        }
+        let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+        if depth_layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+            cmd_depth_barrier_to_attachment(dev, cb, d.image, depth_layout);
+        }
+        record_storage_images_upload(dev, cb, &transient.storage_images)?;
+        let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
+        let depth_att = vk::RenderingAttachmentInfo::default()
+            .image_view(d.view)
+            .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(depth_load_op)
+            .store_op(depth_store_op);
+        let (stencil_load_op, stencil_store_op) = depth_attachment_ops(stencil_initialized);
+        let stencil_att = vk::RenderingAttachmentInfo::default()
+            .image_view(d.view)
+            .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(stencil_load_op)
+            .store_op(stencil_store_op);
+        let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+        let info = if req.desc.rasterizer_state.rasterizer_discard_enable {
+            vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+        } else {
+            vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&color_atts)
+                .depth_attachment(&depth_att)
+                .stencil_attachment(&stencil_att)
+        };
+        // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in `COLOR_ATTACHMENT_OPTIMAL`.
+        unsafe { dev.cmd_begin_rendering(cb, &info) };
+        // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
+        unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline) };
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
+        unsafe { dev.cmd_set_viewport(cb, 0, &[vk_vp]) };
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
+        unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
+        unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+        unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+        if let Some(set) = desc_set {
+            // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
+            unsafe {
+                dev.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipe.pipeline_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            }
+        }
+        for (binding, vb) in &transient.vbs {
+            // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range for `binding`.
+            unsafe { dev.cmd_bind_vertex_buffers(cb, *binding, &[vb.buffer], &[0]) };
+        }
+        record_draw_invocation(dev, cb, req.kind, transient)?;
+        // SAFETY: Dynamic rendering pass was opened in this function.
+        unsafe { dev.cmd_end_rendering(cb) };
+        cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
+        record_storage_images_readback(dev, cb, &transient.storage_images);
+        Ok(())
+    }
+
+    fn record_fused_readbacks_in_cb(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        plan: &FusedReadbackPlan,
+        depth_layout: Lay,
+    ) -> Res<()> {
+        for &(idx, rb_u64, _) in &plan.color_targets {
+            let t = self.targets.get(idx).ok_or_else(finished_err)?;
+            let staging = self
+                .rt_readback_staging
+                .get(idx)
+                .and_then(|s| s.as_ref())
+                .ok_or_else(finished_err)?;
+            cmd_image_barrier(
+                dev,
+                cb,
+                t.image,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+            )?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width: t.width,
+                    height: t.height,
+                    depth: 1,
+                })];
+            // SAFETY: `t.image` is single-sample in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes >= rb_u64`.
+            unsafe {
+                dev.cmd_copy_image_to_buffer(
+                    cb,
+                    t.image,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &copy,
+                );
+            }
+            let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
+            // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &post_bar,
+                    &[],
+                );
+            }
+        }
+        if plan.depth_rb.is_some() || plan.stencil_rb.is_some() {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            cmd_depth_barrier(dev, cb, d.image, depth_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
+            if let Some((rb_u64, _)) = plan.depth_rb {
+                let staging = self
+                    .depth_readback_staging
+                    .as_ref()
+                    .ok_or_else(finished_err)?;
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(DEPTH_LAYERS)
+                    .image_extent(vk::Extent3D {
+                        width: d.width,
+                        height: d.height,
+                        depth: 1,
+                    })];
+                // SAFETY: `d.image` is single-sample in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes >= rb_u64`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        d.image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        &copy,
+                    );
+                }
+                let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
+                // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::TRANSFER,
+                        Stg::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &post_bar,
+                        &[],
+                    );
+                }
+            }
+            if let Some((rb_u64, _)) = plan.stencil_rb {
+                let staging = self
+                    .stencil_readback_staging
+                    .as_ref()
+                    .ok_or_else(finished_err)?;
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(STENCIL_LAYERS)
+                    .image_extent(vk::Extent3D {
+                        width: d.width,
+                        height: d.height,
+                        depth: 1,
+                    })];
+                // SAFETY: `d.image` is single-sample in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes >= rb_u64`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        d.image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        &copy,
+                    );
+                }
+                let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
+                // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::TRANSFER,
+                        Stg::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &post_bar,
+                        &[],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "updates tracked target/depth layouts and initialization flags after fused submit"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "post-submit target and depth/stencil layout state flags"
+    )]
+    fn update_fused_target_layouts(
+        &mut self,
+        uploaded_rt_count: usize,
+        drew: bool,
+        native_1x: bool,
+        readback_color_count: usize,
+        depth_initialized: bool,
+        stencil_initialized: bool,
+        final_depth_layout: Lay,
+    ) {
+        for (idx, t) in self.targets.iter_mut().enumerate() {
+            if idx < uploaded_rt_count {
+                t.initialized = true;
+            }
+            if native_1x && idx < readback_color_count {
+                t.layout = Lay::TRANSFER_SRC_OPTIMAL;
+            } else if drew || idx < uploaded_rt_count {
+                t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+            }
+        }
+        if let Some(d) = self.depth_target.as_mut() {
+            d.initialized = depth_initialized;
+            d.stencil_initialized = stencil_initialized;
+            d.layout = final_depth_layout;
+        }
+    }
+
+    fn collect_fused_readbacks(
+        &mut self,
+        req: &FusedDrawRequest<'_>,
+        transient: &DrawTransient,
+        plan: &FusedReadbackPlan,
+        native_1x: bool,
+        zero_draw: bool,
+    ) -> Res<FusedDrawOutput> {
+        let (ssbo_readbacks, storage_image_readbacks) = if zero_draw {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.readback_writable_ssbos(&transient.ssbos)?,
+                self.readback_writable_storage_images(&transient.storage_images)?,
+            )
+        };
+        if !native_1x {
+            let mut color_raw = Vec::with_capacity(req.readback_color_count);
+            for idx in 0..req.readback_color_count {
+                color_raw.push(self.readback_color_raw_at(idx)?);
+            }
+            let depth = if req.readback_depth {
+                Some(match req.depth_format {
+                    MaxwellDepthFormat::D32SfloatS8Uint => self.readback_depth_f32()?,
+                    MaxwellDepthFormat::D24UnormS8Uint => self.readback_depth_u24()?,
+                })
+            } else {
+                None
+            };
+            let stencil = if req.readback_stencil {
+                Some(self.readback_stencil_u8()?)
+            } else {
+                None
+            };
+            return Ok(FusedDrawOutput {
+                color_raw,
+                depth,
+                stencil,
+                ssbo_readbacks,
+                storage_image_readbacks,
+            });
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let mut color_raw = Vec::with_capacity(plan.color_targets.len());
+        for &(idx, _, rb_usize) in &plan.color_targets {
+            let staging = self
+                .rt_readback_staging
+                .get(idx)
+                .and_then(|s| s.as_ref())
+                .ok_or_else(finished_err)?;
+            color_raw.push(staging.read_host(ctx, rb_usize)?);
+        }
+        let depth = if let Some((_, rb_usize)) = plan.depth_rb {
+            let staging = self
+                .depth_readback_staging
+                .as_ref()
+                .ok_or_else(finished_err)?;
+            let mut bytes = staging.read_host(ctx, rb_usize)?;
+            if req.depth_format == MaxwellDepthFormat::D24UnormS8Uint {
+                let emulated = self
+                    .depth_target
+                    .as_ref()
+                    .ok_or_else(finished_err)?
+                    .emulated_d24_via_d32;
+                if emulated {
+                    decode_f32_le_to_u24_le(&mut bytes);
+                } else {
+                    for chunk in bytes.as_chunks_mut::<4>().0 {
+                        chunk[3] = 0;
+                    }
+                }
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let stencil = if let Some((_, rb_usize)) = plan.stencil_rb {
+            let staging = self
+                .stencil_readback_staging
+                .as_ref()
+                .ok_or_else(finished_err)?;
+            Some(staging.read_host(ctx, rb_usize)?)
+        } else {
+            None
+        };
+        Ok(FusedDrawOutput {
+            color_raw,
+            depth,
+            stencil,
+            ssbo_readbacks,
+            storage_image_readbacks,
+        })
+    }
+
     fn readback_writable_storage_images(
         &self,
         storage_images: &[TransientGraphicsStorageImage],
@@ -7980,6 +9247,27 @@ impl Maxwell3dVkSession {
         }
         for (_, tex) in std::mem::take(&mut self.textures_2d) {
             tex.destroy(dev);
+        }
+        self.texture_upload_keys.clear();
+        for slot in self
+            .rt_upload_staging
+            .drain(..)
+            .chain(self.rt_readback_staging.drain(..))
+            .flatten()
+        {
+            slot.destroy(ctx);
+        }
+        if let Some(buf) = self.depth_upload_staging.take() {
+            buf.destroy(ctx);
+        }
+        if let Some(buf) = self.depth_readback_staging.take() {
+            buf.destroy(ctx);
+        }
+        if let Some(buf) = self.stencil_upload_staging.take() {
+            buf.destroy(ctx);
+        }
+        if let Some(buf) = self.stencil_readback_staging.take() {
+            buf.destroy(ctx);
         }
         if let Some(depth) = self.depth_target.take() {
             depth.destroy(dev);
@@ -18936,5 +20224,206 @@ mod tests {
                 "draw_index_buffer_oob"
             ))
         );
+    }
+
+    #[test]
+    fn fnv1a_64_fast_detects_single_byte_changes_head_mid_tail() {
+        let mut data = [0u8; 37];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = u8::try_from(i.wrapping_mul(13).wrapping_add(7) & 0xFF).unwrap();
+        }
+        let base = super::fnv1a_64_fast(&data);
+        for idx in [0usize, 19, 31, 36] {
+            let mut mutated = data;
+            mutated[idx] ^= 0x01;
+            assert_ne!(
+                super::fnv1a_64_fast(&mutated),
+                base,
+                "single-byte flip at offset {idx} must change hash"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_texture_content_id_hit_skips_reupload_and_miss_reuploads() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        let pixels = [0xFFu8; 16];
+        let mut upload = Maxwell3dTextureUpload {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            is_bc: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            target: viberden_shader::TexTarget::Color2D,
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            mip_regions: vec![Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }],
+            data: &pixels,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &upload, 42)
+            .unwrap();
+        let img0 = session
+            .textures_2d
+            .get(&(ShaderStage::Fragment.as_u8(), 0))
+            .unwrap()
+            .image;
+
+        // Identical content_id + metadata + sampler: must reuse VkImage without recreating.
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &upload, 42)
+            .unwrap();
+        let img_hit = session
+            .textures_2d
+            .get(&(ShaderStage::Fragment.as_u8(), 0))
+            .unwrap()
+            .image;
+        assert_eq!(img_hit, img0, "content_id cache hit must reuse VkImage");
+
+        // Sampler change with same content_id: must recreate VkImage/VkSampler.
+        upload.sampler.min_filter = Maxwell3dFilter::Linear;
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &upload, 42)
+            .unwrap();
+        let img_sampler_miss = session
+            .textures_2d
+            .get(&(ShaderStage::Fragment.as_u8(), 0))
+            .unwrap()
+            .image;
+        assert_ne!(
+            img_sampler_miss, img0,
+            "sampler change must trigger re-upload"
+        );
+
+        // New content_id: must recreate VkImage.
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &upload, 43)
+            .unwrap();
+        let img_id_miss = session
+            .textures_2d
+            .get(&(ShaderStage::Fragment.as_u8(), 0))
+            .unwrap()
+            .image;
+        assert_ne!(
+            img_id_miss, img_sampler_miss,
+            "new content_id must trigger re-upload"
+        );
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn execute_draw_fused_produces_exact_color_depth_stencil_readback() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.25, 1.0, //
+            3.0, -1.0, 0.25, 1.0, //
+            -1.0, 3.0, 0.25, 1.0,
+        ]);
+        let layout = Maxwell3dVertexLayout {
+            streams: vec![Maxwell3dVertexStreamLayout::vertex(0, 16)],
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                offset: 0,
+                format: Maxwell3dVertexFormat::Float4,
+            }],
+        };
+        let depth_state = DepthState {
+            test_enable: true,
+            write_enable: true,
+            compare_op: CompareOp::Less,
+            ..DepthState::default()
+        };
+        let stencil_face = StencilFaceState {
+            fail_op: crate::maxwell_3d_state::StencilOp::Keep,
+            pass_op: crate::maxwell_3d_state::StencilOp::Replace,
+            depth_fail_op: crate::maxwell_3d_state::StencilOp::Keep,
+            compare_op: CompareOp::Always,
+            compare_mask: 0xFF,
+            write_mask: 0xFF,
+            reference: 0x5A,
+        };
+        let stencil_state = StencilState {
+            enable: true,
+            front: stencil_face,
+            back: stencil_face,
+        };
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            gs_bytecode: None,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Maxwell3dScissor {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            depth_state,
+            stencil_state,
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let init_color = vec![0u8; 4 * 4 * 4];
+        let init_depth = encode_f32s(&[1.0f32; 16]);
+        let init_stencil = vec![0x11u8; 16];
+        let out = session
+            .execute_draw_fused(super::FusedDrawRequest {
+                initial_rt_pixels: &[init_color],
+                depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
+                initial_depth: Some(&init_depth),
+                initial_stencil: Some(&init_stencil),
+                textures: &[],
+                desc: &desc,
+                tessellation: None,
+                extra_blend_states: &[],
+                ssbos: &[],
+                shared_ssbos: &[],
+                storage_images: &[],
+                kind: super::DrawKind::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                readback_color_count: 1,
+                readback_depth: true,
+                readback_stencil: true,
+            })
+            .unwrap();
+
+        assert_eq!(out.color_raw.len(), 1);
+        assert_eq!(pixel_at(&out.color_raw[0], 4, 1, 1), [0, 255, 0, 255]);
+        let depth_bytes = out.depth.unwrap();
+        let d0 = f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap());
+        assert!((d0 - 0.25).abs() < 1e-4, "expected depth 0.25, got {d0}");
+        let stencil_bytes = out.stencil.unwrap();
+        assert_eq!(stencil_bytes, vec![0x5Au8; 16]);
+        session.finish().unwrap();
     }
 }

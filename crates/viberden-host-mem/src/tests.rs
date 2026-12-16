@@ -16,7 +16,8 @@ use viberden_types::cpu::{
 };
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    GuestVAddr, HostPageIndex, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
+    GuestVAddr, HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, Platform,
+    WorkSeq, WriterId,
 };
 
 use crate::coherence::has_mapping_epoch_headroom;
@@ -58,6 +59,10 @@ fn small_config(pages: u64, max_writers: usize, cap: usize, retries: u32) -> Hos
 
 fn make_buffer_handle(index: u32) -> BufferHandle {
     BufferHandle::from_raw_parts(index, 1).unwrap()
+}
+
+fn make_image_handle(index: u32) -> ImageHandle {
+    ImageHandle::from_raw_parts(index, 1).unwrap()
 }
 
 fn read_phys_vec(mem: &DeviceMemory, paddr: GuestPAddr, len: usize) -> Vec<u8> {
@@ -6662,6 +6667,350 @@ fn o2_sync_shared_fastmem_coalesces_contiguous_4k_pages() {
     assert_eq!(
         arena.classify_access(va.get() + tex_bytes - GUEST_PAGE_SIZE, 4, true),
         crate::fastmem::FastmemAccessCause::Marked
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn d1_d2_region_write_epoch_distinguishes_physical_ranges_in_same_region() {
+    let hp = probe_host_page_size().unwrap();
+    let dram_bytes = ByteLen::new(2 * 1024 * 1024);
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+
+    // Two distinct physical ranges inside the exact same 2 MiB region (region 0)
+    // must produce distinct digests even when no writes have occurred yet.
+    let range_a = [(GuestPAddr::new(0), ByteLen::new(4096))];
+    let range_b = [(GuestPAddr::new(4096), ByteLen::new(4096))];
+    let range_c = [(GuestPAddr::new(0), ByteLen::new(8192))];
+
+    let digest_a = host.region_write_epoch_for_ranges(&range_a);
+    let digest_b = host.region_write_epoch_for_ranges(&range_b);
+    let digest_c = host.region_write_epoch_for_ranges(&range_c);
+
+    assert_ne!(digest_a, 0);
+    assert_ne!(digest_a, digest_b);
+    assert_ne!(digest_a, digest_c);
+    assert_ne!(digest_b, digest_c);
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn mark_image_producer_sets_no_access_and_triggers_wait_and_land_on_cpu_read_and_write() {
+    let hp = probe_host_page_size().unwrap();
+    let alloc_gran = probe_allocation_granularity().unwrap().max(GUEST_PAGE_SIZE);
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 26).unwrap();
+
+    let va = GuestVAddr::new(alloc_gran);
+    let pa = GuestPAddr::new(alloc_gran);
+    let range_len = ByteLen::new(GUEST_PAGE_SIZE);
+    let img = make_image_handle(7);
+
+    let land_calls = Arc::new(AtomicUsize::new(0));
+    let land_calls_cb = Arc::clone(&land_calls);
+    let host_slot: HookHostSlot = Arc::new(Mutex::new(None));
+    let host_slot_cb = Arc::clone(&host_slot);
+
+    let lander = HookLander::new(move |req| {
+        let count = land_calls_cb.fetch_add(1, Ordering::SeqCst);
+        let host = host_slot_cb.lock().unwrap().clone().unwrap();
+        let fill = if count == 0 { 0xA5_u8 } else { 0x5A_u8 };
+        let payload = vec![fill; usize::try_from(GUEST_PAGE_SIZE).unwrap()];
+        let landed = host
+            .commit_image_producer_landing_bytes(img, &[(pa, &payload)], req.fence_seq, || true)
+            .unwrap();
+        assert!(landed);
+        Ok(LandOutcome::Landed)
+    });
+
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = Arc::new(
+        HostMemory::with_fastmem(
+            cfg,
+            dev_mem,
+            FlatGuestMap::new(),
+            lander,
+            Arc::clone(&arena),
+        )
+        .unwrap(),
+    );
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+    host.apply_va_backing_change(
+        &[(pa, range_len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: range_len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    // 1. Mark image producer -> shared fastmem page becomes NoAccess (Protected for both R and W).
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, range_len)],
+        GpuFenceSeq::new(10),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+    assert_eq!(
+        arena.classify_access(va.get(), 4, false),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.page_snapshot(pa.page_index()).unwrap().protection_state)
+            .unwrap(),
+        PageProtectionState::Producer
+    );
+
+    // 2. CPU read triggers ProducerLander::wait_and_land -> lands 0xA5 and restores ReadWrite.
+    let mut read_buf = [0_u8; 4];
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard.read_bytes(va, &mut read_buf).unwrap();
+    }
+    assert_eq!(land_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_buf, [0xA5; 4]);
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Marked
+    );
+    assert!(
+        host.device_memory()
+            .is_page_dirty_for_test(pa.page_index().get())
+    );
+
+    // 3. Re-mark image producer -> CPU write triggers ProducerLander::wait_and_land.
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, range_len)],
+        GpuFenceSeq::new(11),
+        WorkSeq::new(2),
+    )
+    .unwrap();
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard
+            .write_bytes(va, writer, &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+    }
+    assert_eq!(land_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), pa, 8),
+        vec![0x11, 0x22, 0x33, 0x44, 0x5A, 0x5A, 0x5A, 0x5A]
+    );
+
+    *host_slot.lock().unwrap() = None;
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn commit_image_producer_landing_bytes_stale_guard_preserves_producer_and_ram() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let img = make_image_handle(9);
+    let pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let len = ByteLen::new(GUEST_PAGE_SIZE);
+
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, len)],
+        GpuFenceSeq::new(5),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+
+    let epoch_before = host.global_write_epoch();
+    let region_epoch_before = host.region_write_epoch_for_ranges(&[(pa, len)]);
+    let payload = vec![0xCC_u8; usize::try_from(GUEST_PAGE_SIZE).unwrap()];
+
+    let committed = host
+        .commit_image_producer_landing_bytes(img, &[(pa, &payload)], GpuFenceSeq::new(5), || false)
+        .unwrap();
+    assert!(!committed);
+    assert_eq!(host.global_write_epoch(), epoch_before);
+    assert_eq!(
+        host.region_write_epoch_for_ranges(&[(pa, len)]),
+        region_epoch_before
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.page_snapshot(pa.page_index()).unwrap().protection_state)
+            .unwrap(),
+        PageProtectionState::Producer
+    );
+    assert_eq!(read_phys_vec(host.device_memory(), pa, 4), vec![0, 0, 0, 0]);
+    assert!(
+        !host
+            .device_memory()
+            .is_page_dirty_for_test(pa.page_index().get())
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn commit_image_producer_landing_bytes_disarms_producer_and_allows_cpu_access() {
+    let hp = probe_host_page_size().unwrap();
+    let land_calls = Arc::new(AtomicUsize::new(0));
+    let land_calls_cb = Arc::clone(&land_calls);
+    let lander = HookLander::new(move |_req| {
+        land_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Err(CoherenceFaultKind::ReadbackFailed)
+    });
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), lander).unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    let va = GuestVAddr::new(0x1000_0000);
+    let pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let len = ByteLen::new(GUEST_PAGE_SIZE);
+    host.apply_va_backing_change(
+        &[(pa, len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    let img = make_image_handle(11);
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, len)],
+        GpuFenceSeq::new(5),
+        WorkSeq::new(5),
+    )
+    .unwrap();
+
+    let payload = vec![0x7E_u8; usize::try_from(GUEST_PAGE_SIZE).unwrap()];
+    let committed = host
+        .commit_image_producer_landing_bytes(
+            img,
+            &[(pa, &payload)],
+            GpuFenceSeq::new(u64::MAX),
+            || true,
+        )
+        .unwrap();
+    assert!(committed);
+
+    let mut read_buf = [0_u8; 4];
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard.read_bytes(va, &mut read_buf).unwrap();
+        guard
+            .write_bytes(va, writer, &[0x12, 0x34, 0x56, 0x78])
+            .unwrap();
+    }
+    assert_eq!(read_buf, [0x7E; 4]);
+    assert_eq!(land_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), pa, 4),
+        vec![0x12, 0x34, 0x56, 0x78]
+    );
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn commit_image_producer_landing_bytes_rejects_insufficient_fence_seq() {
+    let hp = probe_host_page_size().unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes: ByteLen::new(4 * GUEST_PAGE_SIZE),
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::new(cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+    let img = make_image_handle(12);
+    let pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let len = ByteLen::new(GUEST_PAGE_SIZE);
+
+    host.mark_image_producer_physical_ranges(
+        img,
+        &[(pa, len)],
+        GpuFenceSeq::new(5),
+        WorkSeq::new(5),
+    )
+    .unwrap();
+
+    let payload = vec![0x33_u8; usize::try_from(GUEST_PAGE_SIZE).unwrap()];
+    let err = host
+        .commit_image_producer_landing_bytes(img, &[(pa, &payload)], GpuFenceSeq::new(0), || true)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError)
     );
 
     host.begin_shutdown();

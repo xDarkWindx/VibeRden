@@ -22,7 +22,10 @@ use viberden_cpu_interp::{InterpA32, InterpA64};
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor, SubmitStats};
+use viberden_gpu_core::maxwell::{
+    Fermi2dBlitSink, GpuExecError, GpuMemoryBus, KeplerComputeDispatchSnapshot, KeplerComputeSink,
+    Maxwell2dBlitOp, MaxwellChannelExecutor, SubmitStats,
+};
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
     PixelFormat, PresentLayer, PresentTransform, SurfaceBacking, SurfaceMemoryLayout, SurfaceRect,
@@ -30,7 +33,7 @@ use viberden_gpu_core::{
 };
 use viberden_gpu_vk::{
     VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
-    VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkMaxwell3dLandHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
 };
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -85,8 +88,8 @@ use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc
 use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
-    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, NoopProducerLander, PendingIcacheOp,
-    VaBackingUpdate, probe_host_page_size,
+    HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
+    PendingIcacheOp, ProducerLander, VaBackingUpdate, probe_host_page_size,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -98,9 +101,9 @@ use viberden_policy::{
 };
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
-    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestArch, GuestPAddr,
-    GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, PageIndex, Platform, TitleId,
-    WorkSeq, WriterId,
+    CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuFenceSeq,
+    GpuVAddr, GuestArch, GuestPAddr, GuestVAddr, ImageHandle, InstructionCacheOp,
+    KernelObjectHandle, MappingEpoch, PageIndex, Platform, TitleId, WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{HaltReason, InterruptMask};
@@ -171,7 +174,117 @@ const DYNARMIC_FLAG_HOOK_DC_OPS: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_H
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
 
-type CliHostMemory = HostMemory<PublishedTranslator, NoopProducerLander>;
+type ProducerLandCallback =
+    Box<dyn Fn(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + Sync>;
+
+/// Dynamic [`ProducerLander`] for [`CliHostMemory`] that fails closed with
+/// [`CoherenceFaultKind::ReadbackFailed`] when no GPU residency backend is attached.
+#[derive(Clone, Default)]
+struct DynamicGpuProducerLander {
+    callback: Arc<Mutex<Option<ProducerLandCallback>>>,
+    land_handle: Arc<Mutex<Option<VkMaxwell3dLandHandle>>>,
+}
+
+impl std::fmt::Debug for DynamicGpuProducerLander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let attached = self.callback.lock().is_ok_and(|g| g.is_some());
+        let has_land_handle = self.land_handle.lock().is_ok_and(|g| g.is_some());
+        f.debug_struct("DynamicGpuProducerLander")
+            .field("attached", &attached)
+            .field("land_handle", &has_land_handle)
+            .finish()
+    }
+}
+
+fn commit_image_landing_to_host(
+    host: &CliHostMemory,
+    image_id: u64,
+    writes: &[(u64, &[u8])],
+    still_current: bool,
+) -> Result<bool, GpuExecError> {
+    let handle = image_handle_from_id(image_id)
+        .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+    let paddr_writes: Vec<(GuestPAddr, &[u8])> = writes
+        .iter()
+        .map(|&(paddr, bytes)| (GuestPAddr::new(paddr), bytes))
+        .collect();
+    host.commit_image_producer_landing_bytes(
+        handle,
+        &paddr_writes,
+        GpuFenceSeq::new(u64::MAX),
+        || still_current,
+    )
+    .map_err(|_| GpuExecError::InvalidSurface("commit_image_producer_landing_bytes_failed"))
+}
+
+impl DynamicGpuProducerLander {
+    fn attach_land_handle(
+        &self,
+        handle: VkMaxwell3dLandHandle,
+        host_weak: std::sync::Weak<CliHostMemory>,
+    ) {
+        let cb_handle = handle.clone();
+        if let Ok(mut guard) = self.callback.lock() {
+            *guard = Some(Box::new(move |req| {
+                let Some(host) = host_weak.upgrade() else {
+                    return Err(CoherenceFaultKind::ReadbackFailed);
+                };
+                let Some(paddr) = req.page.base_paddr() else {
+                    return Err(CoherenceFaultKind::ReadbackFailed);
+                };
+                match cb_handle.land_overlapping_phys_ranges_with(
+                    &[(paddr.get(), GUEST_PAGE_SIZE)],
+                    &mut |image_id, writes, still_current| {
+                        commit_image_landing_to_host(&host, image_id, writes, still_current)
+                    },
+                ) {
+                    Ok(_) => Ok(LandOutcome::Landed),
+                    Err(_) => Err(CoherenceFaultKind::ReadbackFailed),
+                }
+            }));
+        }
+        if let Ok(mut guard) = self.land_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn detach(&self) {
+        if let Ok(mut guard) = self.callback.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.land_handle.lock() {
+            *guard = None;
+        }
+    }
+
+    fn flush_dirty_surfaces(&self, host: &CliHostMemory) -> Result<(), GpuExecError> {
+        let handle = self.land_handle.lock().ok().and_then(|guard| guard.clone());
+        if let Some(handle) = handle
+            && handle.dirty_surface_count() > 0
+        {
+            let _ =
+                handle.land_all_dirty_surfaces_with(&mut |image_id, writes, still_current| {
+                    commit_image_landing_to_host(host, image_id, writes, still_current)
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl ProducerLander for DynamicGpuProducerLander {
+    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        let guard = self
+            .callback
+            .lock()
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+        let Some(cb) = guard.as_ref() else {
+            return Err(CoherenceFaultKind::ReadbackFailed);
+        };
+        cb(req)
+    }
+}
+
+type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
 
 /// Leaf `RwLock<PublishedPageTable>` translator implementing [`GuestAddressTranslator`]
 /// (strict lock rank `3a`, never acquires `KernelLock` or `SessionCoherenceGate`).
@@ -571,8 +684,8 @@ impl MappingPublisher for HostMappingPublisher<'_> {
 /// IPC/mutex/time-shmem accesses (`#47 [B4]`, `#48 [B2]`).
 struct HostRunnerEnv<'a> {
     host: &'a CliHostMemory,
-    cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, NoopProducerLander>,
-    hle: HostMemoryAccessGuard<'a, PublishedTranslator, NoopProducerLander>,
+    cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
+    hle: HostMemoryAccessGuard<'a, PublishedTranslator, DynamicGpuProducerLander>,
     icache_scratch: Vec<PendingIcacheOp>,
     write_log_error: Rc<RefCell<Option<String>>>,
 }
@@ -772,7 +885,7 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
     let host = HostMemory::new(
         config,
         PublishedTranslator::new(MappingEpoch::ZERO),
-        NoopProducerLander,
+        DynamicGpuProducerLander::default(),
     )
     .map_err(|err| format!("failed to initialize HostMemory: {err}"))?;
     host.register_writer(WriterId::CpuCore(0))
@@ -809,7 +922,7 @@ fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, Str
         config,
         device_mem,
         PublishedTranslator::new(MappingEpoch::ZERO),
-        NoopProducerLander,
+        DynamicGpuProducerLander::default(),
         arena,
     )
     .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?;
@@ -848,17 +961,76 @@ const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
     }
 }
 
+fn image_handle_from_id(image_id: u64) -> Option<ImageHandle> {
+    let index = u32::try_from(image_id & u64::from(u32::MAX)).ok()?;
+    let generation = u32::try_from(image_id >> 32).ok()?.max(1);
+    ImageHandle::from_raw_parts(index, generation)
+}
+
+/// Maps a [`GuestAccessError`] from [`HostMemoryAccessGuard`] to [`GpuExecError`], preserving
+/// coherence failures as `InvalidSurface("gpu_coherence_fault")` rather than `UnmappedGpuVa`.
+const fn map_guest_access_error(
+    err: GuestAccessError,
+    gpu_va: GpuVAddr,
+    len: ByteLen,
+) -> GpuExecError {
+    match err {
+        GuestAccessError::CoherenceFault { .. } => {
+            GpuExecError::InvalidSurface("gpu_coherence_fault")
+        }
+        GuestAccessError::Unmapped { .. }
+        | GuestAccessError::PermissionDenied { .. }
+        | GuestAccessError::Alignment { .. }
+        | GuestAccessError::AddressOverflow { .. }
+        | GuestAccessError::BufferLengthMismatch { .. } => {
+            GpuExecError::UnmappedGpuVa { gpu_va, len }
+        }
+    }
+}
+
 /// Stack-local [`GpuMemoryBus`] bridging [`OwnedNvGpuAsView`] GPU VA translations and
 /// [`SyncpointTable`] to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
 struct CliGpuMemoryBus<'a> {
-    guards: Vec<HostMemoryAccessGuard<'a, PublishedTranslator, NoopProducerLander>>,
+    guards: Vec<HostMemoryAccessGuard<'a, PublishedTranslator, DynamicGpuProducerLander>>,
     as_space: &'a OwnedNvGpuAsView,
     syncpoints: &'a mut SyncpointTable,
     gpu_time_ns: u64,
+    land_handle: Option<VkMaxwell3dLandHandle>,
+}
+
+impl CliGpuMemoryBus<'_> {
+    fn flush_overlapping_resident_surfaces(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: usize,
+    ) -> Result<(), GpuExecError> {
+        let Some(handle) = self.land_handle.clone() else {
+            return Ok(());
+        };
+        if len == 0 || handle.dirty_surface_count() == 0 {
+            return Ok(());
+        }
+        let Ok(len_u64) = u64::try_from(len) else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(u64::MAX),
+            });
+        };
+        let mut phys_ranges = Vec::new();
+        if self
+            .resolve_backing_ranges(gpu_va, len_u64, &mut phys_ranges)
+            .is_ok()
+            && !phys_ranges.is_empty()
+        {
+            let _ = handle.land_overlapping_phys_ranges(&phys_ranges, self)?;
+        }
+        Ok(())
+    }
 }
 
 impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
         let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
         let Some(primary) = self.guards.first_mut() else {
             return Err(GpuExecError::UnmappedGpuVa {
@@ -898,12 +1070,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     len: ByteLen::new(rem_u64),
                 });
             }
-            primary
-                .read_bytes(guest_va, head)
-                .map_err(|_| GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(chunk_u64),
-                })?;
+            primary.read_bytes(guest_va, head).map_err(|err| {
+                map_guest_access_error(err, GpuVAddr::new(cur_gpu_va), ByteLen::new(chunk_u64))
+            })?;
             cur_gpu_va = cur_gpu_va
                 .checked_add(chunk_u64)
                 .ok_or(GpuExecError::UnmappedGpuVa {
@@ -916,6 +1085,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     }
 
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;
         let total_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
         if self.guards.is_empty() {
             return Err(GpuExecError::UnmappedGpuVa {
@@ -958,9 +1128,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             for guard in &mut self.guards {
                 guard
                     .write_bytes(guest_va, GPU_WRITER_ID, head)
-                    .map_err(|_| GpuExecError::UnmappedGpuVa {
-                        gpu_va: GpuVAddr::new(cur_gpu_va),
-                        len: ByteLen::new(chunk_u64),
+                    .map_err(|err| {
+                        map_guest_access_error(
+                            err,
+                            GpuVAddr::new(cur_gpu_va),
+                            ByteLen::new(chunk_u64),
+                        )
                     })?;
             }
             cur_gpu_va = cur_gpu_va
@@ -1112,6 +1285,111 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .collect();
         Some(primary.host().region_write_epoch_for_ranges(&phys_ranges))
     }
+
+    fn validate_gpu_page_epochs_for_range(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        if len.is_zero() {
+            return stamps.is_empty() && primary.host().validate_physical_page_epochs(stamps);
+        }
+        let mut raw_ranges = Vec::new();
+        if self
+            .resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
+            .is_err()
+        {
+            return false;
+        }
+        let mut unique_pages = Vec::new();
+        for (start, run_len) in raw_ranges {
+            if run_len == 0 {
+                continue;
+            }
+            let Some(end) = start.checked_add(run_len) else {
+                return false;
+            };
+            let Some(last_byte) = end.checked_sub(1) else {
+                continue;
+            };
+            let start_page = start >> GUEST_PAGE_SHIFT;
+            let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
+            for page_idx in start_page..end_page {
+                unique_pages.push(PageIndex::new(page_idx));
+            }
+        }
+        unique_pages.sort_unstable();
+        unique_pages.dedup();
+        if stamps.len() != unique_pages.len()
+            || !stamps
+                .iter()
+                .zip(unique_pages.iter())
+                .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
+        {
+            return false;
+        }
+        primary.host().validate_physical_page_epochs(stamps)
+    }
+
+    fn resolve_gpu_physical_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.resolve_backing_ranges(gpu_va, len.get(), out)
+    }
+
+    fn mark_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        if phys_ranges.is_empty() {
+            return Ok(());
+        }
+        let handle = image_handle_from_id(image_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
+            .iter()
+            .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
+            .collect();
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        for guard in &self.guards {
+            guard
+                .host()
+                .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
+                .map_err(|_| {
+                    GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
+                })?;
+        }
+        Ok(())
+    }
+
+    fn land_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        writes: &[(u64, &[u8])],
+        still_current: bool,
+    ) -> Result<bool, GpuExecError> {
+        if self.guards.is_empty() {
+            return Err(GpuExecError::InvalidSurface(
+                "land_gpu_image_producer_ranges_no_host",
+            ));
+        }
+        let mut all_committed = true;
+        for guard in &self.guards {
+            let committed =
+                commit_image_landing_to_host(guard.host(), image_id, writes, still_current)?;
+            all_committed &= committed;
+        }
+        Ok(all_committed)
+    }
 }
 
 type SharedLiveTraceRecorder = Arc<Mutex<Option<LiveTraceRecorder>>>;
@@ -1255,6 +1533,45 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
         self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
     }
+
+    fn validate_gpu_page_epochs_for_range(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner
+            .validate_gpu_page_epochs_for_range(gpu_va, len, stamps)
+    }
+
+    fn resolve_gpu_physical_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        self.inner.resolve_gpu_physical_ranges(gpu_va, len, out)
+    }
+
+    fn mark_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn land_gpu_image_producer_ranges(
+        &mut self,
+        image_id: u64,
+        writes: &[(u64, &[u8])],
+        still_current: bool,
+    ) -> Result<bool, GpuExecError> {
+        self.inner
+            .land_gpu_image_producer_ranges(image_id, writes, still_current)
+    }
 }
 
 /// Maximum distinct GPU execution error detail strings tracked per run before incrementing
@@ -1292,6 +1609,12 @@ struct CliGpuExecDiagnostics {
     epoch_fast_hits: u64,
     epoch_fallback_hits: u64,
     texture_verify_mismatches: u64,
+    resident_rt_hits: u64,
+    resident_rt_misses: u64,
+    resident_rt_landings: u64,
+    resident_rt_as_tex_hits: u64,
+    resident_rt_feedback_copies: u64,
+    rt_verify_mismatches: u64,
     /// Monotonic count of NVDEC submit attempts (`NvDrvState::nvdec_submits`).
     nvdec_submits: u64,
     /// Monotonic count of failed NVDEC submits (`NvDrvState::nvdec_errors`).
@@ -1362,6 +1685,12 @@ impl CliGpuExecDiagnostics {
         self.epoch_fast_hits = sink_3d.epoch_fast_hits();
         self.epoch_fallback_hits = sink_3d.epoch_fallback_hits();
         self.texture_verify_mismatches = sink_3d.texture_verify_mismatches();
+        self.resident_rt_hits = sink_3d.resident_rt_hits();
+        self.resident_rt_misses = sink_3d.resident_rt_misses();
+        self.resident_rt_landings = sink_3d.resident_rt_landings();
+        self.resident_rt_as_tex_hits = sink_3d.resident_rt_as_tex_hits();
+        self.resident_rt_feedback_copies = sink_3d.resident_rt_feedback_copies();
+        self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -1468,12 +1797,57 @@ fn snapshot_gpu_exec_diag_with_nvdrv(
 /// [`NvGpuChannelBackend::read_guest_bytes`] or [`NvGpuChannelBackend::submit_gpfifo`] opens a
 /// short-lived `WriterId::HleService(1)` producer view on each [`CliHostMemory`] and drops it
 /// before returning, guaranteeing no concurrent `HleService(1)` producer views exist.
+struct FlushBefore2dSink<'a> {
+    inner: &'a mut VkFermi2dSink,
+    land_handle: Option<&'a VkMaxwell3dLandHandle>,
+}
+
+impl Fermi2dBlitSink for FlushBefore2dSink<'_> {
+    fn can_execute_2d_blit(&self, op: &Maxwell2dBlitOp) -> bool {
+        self.inner.can_execute_2d_blit(op)
+    }
+
+    fn blit_2d(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if let Some(handle) = self.land_handle
+            && handle.dirty_surface_count() > 0
+        {
+            let _ = handle.land_all_dirty_surfaces(bus)?;
+        }
+        self.inner.blit_2d(op, bus)
+    }
+}
+
+struct FlushBeforeComputeSink<'a> {
+    inner: &'a mut VkKeplerComputeSink,
+    land_handle: Option<&'a VkMaxwell3dLandHandle>,
+}
+
+impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
+    fn dispatch(
+        &mut self,
+        snapshot: &KeplerComputeDispatchSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if let Some(handle) = self.land_handle
+            && handle.dirty_surface_count() > 0
+        {
+            let _ = handle.land_all_dirty_surfaces(bus)?;
+        }
+        self.inner.dispatch(snapshot, bus)
+    }
+}
+
 struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     executors: BTreeMap<i32, MaxwellChannelExecutor>,
     sink_3d: VkMaxwell3dSink,
     sink_compute: VkKeplerComputeSink,
     sink_2d: VkFermi2dSink,
+    land_handle: Option<VkMaxwell3dLandHandle>,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -1657,6 +2031,14 @@ impl CliMaxwellGpuBackend {
             pipeline_cache_path: verified_cache_path,
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
+        let land_handle = (policies.gpu_residency_mode() != GpuResidencyMode::Exact)
+            .then(|| sink_3d.land_handle());
+        if let Some(ref handle) = land_handle {
+            for host in &hosts {
+                host.lander()
+                    .attach_land_handle(handle.clone(), Arc::downgrade(host));
+            }
+        }
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
             validation: vk_validation,
@@ -1675,6 +2057,7 @@ impl CliMaxwellGpuBackend {
             sink_3d,
             sink_compute,
             sink_2d,
+            land_handle,
             diag,
             live_control,
             trace_recorder,
@@ -1705,6 +2088,9 @@ impl CliMaxwellGpuBackend {
 impl Drop for CliMaxwellGpuBackend {
     fn drop(&mut self) {
         self.sink_3d.shutdown_worker();
+        for host in &self.hosts {
+            host.lander().detach();
+        }
         if let Ok(mut diag) = self.diag.lock() {
             diag.sync_sink_diag(&self.sink_3d, &self.sink_compute);
         }
@@ -1763,16 +2149,25 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                 as_space,
                 syncpoints,
                 gpu_time_ns,
+                land_handle: self.land_handle.clone(),
             },
             recorder: self.trace_recorder.as_ref(),
+        };
+        let mut sink_compute = FlushBeforeComputeSink {
+            inner: &mut self.sink_compute,
+            land_handle: self.land_handle.as_ref(),
+        };
+        let mut sink_2d = FlushBefore2dSink {
+            inner: &mut self.sink_2d,
+            land_handle: self.land_handle.as_ref(),
         };
         match executor.submit_gpfifo_with_all_sinks(
             work_seq,
             entries,
             &mut bus,
             &mut self.sink_3d,
-            &mut self.sink_compute,
-            &mut self.sink_2d,
+            &mut sink_compute,
+            &mut sink_2d,
         ) {
             Ok(stats) => {
                 if let Some(rec_arc) = &self.trace_recorder
@@ -3665,8 +4060,8 @@ fn run_verify_with_hid_sync<'h, R, C, E: std::fmt::Display>(
     mut on_progress: impl FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
 ) -> Result<VerifyOutcome, String>
 where
-    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     let mut standalone_hid = HidShmPublisher::new();
     let mut hid_sync_error: Option<String> = None;
@@ -4842,8 +5237,8 @@ impl MappingPublisher for MirroringPublisher<'_> {
 /// identically to both `hle_a` and `hle_b` under `WriterId::HleService(0)`.
 #[cfg(any(test, feature = "dynarmic"))]
 struct MirroringGuestMemory<'a, 'h> {
-    hle_a: &'a mut HostMemoryAccessGuard<'h, PublishedTranslator, NoopProducerLander>,
-    hle_b: &'a mut HostMemoryAccessGuard<'h, PublishedTranslator, NoopProducerLander>,
+    hle_a: &'a mut HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>,
+    hle_b: &'a mut HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>,
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
@@ -4894,8 +5289,8 @@ struct MirroringSvcHost<'a, 'h, R, C> {
 #[cfg(any(test, feature = "dynarmic"))]
 impl<'h, R, C> SvcHostOps for MirroringSvcHost<'_, 'h, R, C>
 where
-    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     type Error = RunnerError;
 
@@ -5106,11 +5501,11 @@ fn drain_and_compare_ram_writes(
 #[cfg(any(test, feature = "dynarmic"))]
 fn drain_core_icache<'h, C>(
     core: &mut C,
-    adapter: &mut HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>,
+    adapter: &mut HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>,
     scratch: &mut Vec<PendingIcacheOp>,
 ) -> Result<(), RunnerError>
 where
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     let full_clear = adapter.drain_icache_ops(scratch);
     match convert_icache_ops(full_clear, scratch) {
@@ -5165,10 +5560,10 @@ struct VerifySession<'h, R, C> {
     ipc: IpcRouter,
     ref_core: R,
     cand_core: C,
-    cpu_a: HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>,
-    cpu_b: HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>,
-    hle_a: HostMemoryAccessGuard<'h, PublishedTranslator, NoopProducerLander>,
-    hle_b: HostMemoryAccessGuard<'h, PublishedTranslator, NoopProducerLander>,
+    cpu_a: HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>,
+    cpu_b: HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>,
+    hle_a: HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>,
+    hle_b: HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>,
     threads: BTreeMap<KernelObjectHandle, ThreadExecState>,
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
@@ -5191,8 +5586,8 @@ enum StepResult {
 #[cfg(any(test, feature = "dynarmic"))]
 impl<'h, R, C> VerifySession<'h, R, C>
 where
-    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     fn switch_and_apply_writeback(
         &mut self,
@@ -5766,8 +6161,8 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
 ) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
 where
-    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     execute_verify_dual_cpu_on_hosts_with_options(
         host_a,
@@ -5818,8 +6213,8 @@ fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
 ) -> Result<(VerifyOutcome, CliGpuExecDiagnostics, ServiceDiagnostics), String>
 where
-    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
-    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
+    R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
+    C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, DynamicGpuProducerLander>>,
 {
     let mut publisher = MirroringPublisher::new(host_a.as_ref(), host_b.as_ref());
     let dram_bytes = host_a
@@ -6596,7 +6991,7 @@ fn append_text_gpu_exec_diag(
         Some(diag) => {
             let _ = writeln!(
                 out,
-                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} volatile_promotions={} epoch_fast_hits={} epoch_fallback_hits={} texture_verify_mismatches={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} blits_2d_cpu_fallback={} dma_ops={} i2m_uploads={} compute_dispatches={} pipelines_evicted={} pipeline_cache_loaded={} pipeline_cache_rebuilt={} pipeline_cache_saved={} pipeline_cache_save_errors={} shader_watchdog_reports={} failed_shader_dump_errors={} ssbo_probed_bytes={} ssbo_alias_rejects={} null_texture_bindings={} zero_cbuf_bindings={} oob_vertex_index_draws={} volatile_promotions={} epoch_fast_hits={} epoch_fallback_hits={} texture_verify_mismatches={} resident_rt_hits={} resident_rt_misses={} resident_rt_landings={} resident_rt_as_tex_hits={} resident_rt_feedback_copies={} rt_verify_mismatches={} nvdec_submits={} nvdec_errors={} vic_submits={} vic_errors={} exec_errors_overflow={}",
                 report.gpu_counters.vi_queued_frames,
                 report.gpu_counters.vi_displayed_frames,
                 report.gpu_counters.nvdrv_gpfifo_submits_rejected,
@@ -6626,6 +7021,12 @@ fn append_text_gpu_exec_diag(
                 diag.epoch_fast_hits,
                 diag.epoch_fallback_hits,
                 diag.texture_verify_mismatches,
+                diag.resident_rt_hits,
+                diag.resident_rt_misses,
+                diag.resident_rt_landings,
+                diag.resident_rt_as_tex_hits,
+                diag.resident_rt_feedback_copies,
+                diag.rt_verify_mismatches,
                 diag.nvdec_submits,
                 diag.nvdec_errors,
                 diag.vic_submits,
@@ -6804,7 +7205,7 @@ fn format_run_report_json(
 fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
     let _ = write!(
         out,
-        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"volatile_promotions\":{},\"epoch_fast_hits\":{},\"epoch_fallback_hits\":{},\"texture_verify_mismatches\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
+        ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"blits_2d_cpu_fallback\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"compute_dispatches\":{},\"pipelines_evicted\":{},\"pipeline_cache_loaded\":{},\"pipeline_cache_rebuilt\":{},\"pipeline_cache_saved\":{},\"pipeline_cache_save_errors\":{},\"shader_watchdog_reports\":{},\"failed_shader_dump_errors\":{},\"ssbo_probed_bytes\":{},\"ssbo_alias_rejects\":{},\"null_texture_bindings\":{},\"zero_cbuf_bindings\":{},\"oob_vertex_index_draws\":{},\"volatile_promotions\":{},\"epoch_fast_hits\":{},\"epoch_fallback_hits\":{},\"texture_verify_mismatches\":{},\"resident_rt_hits\":{},\"resident_rt_misses\":{},\"resident_rt_landings\":{},\"resident_rt_as_tex_hits\":{},\"resident_rt_feedback_copies\":{},\"rt_verify_mismatches\":{},\"nvdec_submits\":{},\"nvdec_errors\":{},\"vic_submits\":{},\"vic_errors\":{}",
         diag.vk_validation,
         diag.submits_ok,
         diag.clears_3d,
@@ -6830,6 +7231,12 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         diag.epoch_fast_hits,
         diag.epoch_fallback_hits,
         diag.texture_verify_mismatches,
+        diag.resident_rt_hits,
+        diag.resident_rt_misses,
+        diag.resident_rt_landings,
+        diag.resident_rt_as_tex_hits,
+        diag.resident_rt_feedback_copies,
+        diag.rt_verify_mismatches,
         diag.nvdec_submits,
         diag.nvdec_errors,
         diag.vic_submits,
@@ -7460,7 +7867,9 @@ fn compute_run_health_summary(
         unmapped_faults,
         oom_alloc_failures: 0,
         gpu_device_errors,
-        verify_mismatches: gpu_exec_diag.texture_verify_mismatches,
+        verify_mismatches: gpu_exec_diag
+            .texture_verify_mismatches
+            .saturating_add(gpu_exec_diag.rt_verify_mismatches),
         benchmark_valid,
         exit_marker: Some(if matches!(report.stop_reason, StopReason::QuitRequested) {
             ExitMarker::QuitRequested
@@ -7611,6 +8020,9 @@ fn read_and_decode_presented_frame_into(
         let handle = nv_guard.nvmap().get(info.buffer_handle)?;
         resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)?
     };
+    if host.lander().flush_dirty_surfaces(host).is_err() {
+        return None;
+    }
     scratch.tiled.resize(tiled_size, 0);
     let mut guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
     guard
@@ -7732,6 +8144,10 @@ fn record_vi_present_for_trace(
         record_live_trace_drop(recorder);
         return;
     };
+    if host.lander().flush_dirty_surfaces(host).is_err() {
+        record_live_trace_drop(recorder);
+        return;
+    }
     let Ok(mut guard) = host.open_producer_view(GPU_WRITER_ID) else {
         record_live_trace_drop(recorder);
         return;
@@ -9033,7 +9449,7 @@ mod tests {
     use viberden_hos::services::time::{SessionClock, TIME_SHARED_MEMORY_SIZE};
     use viberden_hos::svc_abi::GuestWordMemory;
     use viberden_hos::user_mutex::UserWordMemory;
-    use viberden_host_mem::{HostCpuMemoryAdapter, NoopProducerLander};
+    use viberden_host_mem::HostCpuMemoryAdapter;
     use viberden_hw_spec::DramLayout;
     use viberden_memory_model::GuestMemoryAccess;
     use viberden_policy::PolicySet;
@@ -9552,7 +9968,8 @@ mod tests {
         teardown_host_memory(&host).unwrap();
     }
 
-    type TestEnv<'h> = HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>;
+    type TestEnv<'h> =
+        HostCpuMemoryAdapter<'h, PublishedTranslator, super::DynamicGpuProducerLander>;
 
     struct CorruptAtSpOnStep {
         inner: InterpA64,
@@ -11358,7 +11775,7 @@ mod tests {
         assert!(json_diag.contains("\"update_title_id\":\"0x01000000000024C8\""));
         assert!(json_diag.contains("\"mods\":{\"mods_loaded\":1,\"romfs_files_overlaid\":2,\"exefs_files_replaced\":3,\"binary_patches_applied\":4}"));
         assert!(json_diag.contains(
-            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"blits_2d_cpu_fallback\":2,\"dma_ops\":7,\"i2m_uploads\":6,\"compute_dispatches\":2,\"pipelines_evicted\":4,\"pipeline_cache_loaded\":1,\"pipeline_cache_rebuilt\":2,\"pipeline_cache_saved\":3,\"pipeline_cache_save_errors\":1,\"shader_watchdog_reports\":2,\"failed_shader_dump_errors\":0,\"ssbo_probed_bytes\":512,\"ssbo_alias_rejects\":3,\"null_texture_bindings\":0,\"zero_cbuf_bindings\":0,\"oob_vertex_index_draws\":0,\"volatile_promotions\":0,\"epoch_fast_hits\":0,\"epoch_fallback_hits\":0,\"texture_verify_mismatches\":0,\"resident_rt_hits\":0,\"resident_rt_misses\":0,\"resident_rt_landings\":0,\"resident_rt_as_tex_hits\":0,\"resident_rt_feedback_copies\":0,\"rt_verify_mismatches\":0,\"nvdec_submits\":4,\"nvdec_errors\":1,\"vic_submits\":5,\"vic_errors\":2,\"last_shader_watchdog\":\"pass=lower elapsed_ms=250 ir_nodes=9000\",\"last_pipeline_cache_save_error\":\"disk full\",\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
         ));
         assert!(json_diag.contains(
             "\"romfs_diag\":{\"romfs_io_errors\":3,\"romfs_open_files\":16,\"romfs_evictions\":9,\"romfs_last_io_error\":\"read \\\"foo\\\\bar\\\" failed\"}"
@@ -11372,7 +11789,7 @@ mod tests {
             Some(&romfs_diag),
         );
         assert!(text_diag.contains(
-            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 blits_2d_cpu_fallback=2 dma_ops=7 i2m_uploads=6 compute_dispatches=2 pipelines_evicted=4 pipeline_cache_loaded=1 pipeline_cache_rebuilt=2 pipeline_cache_saved=3 pipeline_cache_save_errors=1 shader_watchdog_reports=2 failed_shader_dump_errors=0 ssbo_probed_bytes=512 ssbo_alias_rejects=3 null_texture_bindings=0 zero_cbuf_bindings=0 oob_vertex_index_draws=0 volatile_promotions=0 epoch_fast_hits=0 epoch_fallback_hits=0 texture_verify_mismatches=0 resident_rt_hits=0 resident_rt_misses=0 resident_rt_landings=0 resident_rt_as_tex_hits=0 resident_rt_feedback_copies=0 rt_verify_mismatches=0 nvdec_submits=4 nvdec_errors=1 vic_submits=5 vic_errors=2 exec_errors_overflow=0\n"
         ));
         assert!(text_diag.contains("last_pipeline_cache_save_error: disk full\n"));
         assert!(
@@ -13569,7 +13986,7 @@ mod tests {
                           hle: &mut viberden_host_mem::HostMemoryAccessGuard<
                 '_,
                 super::PublishedTranslator,
-                viberden_host_mem::NoopProducerLander,
+                super::DynamicGpuProducerLander,
             >,
                           host_ops: &mut SingleHostOps<'_, '_>,
                           tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
@@ -13602,7 +14019,7 @@ mod tests {
                             hle: &mut viberden_host_mem::HostMemoryAccessGuard<
                 '_,
                 super::PublishedTranslator,
-                viberden_host_mem::NoopProducerLander,
+                super::DynamicGpuProducerLander,
             >,
                             host_ops: &mut SingleHostOps<'_, '_>,
                             tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
@@ -13636,7 +14053,7 @@ mod tests {
                           hle: &mut viberden_host_mem::HostMemoryAccessGuard<
                 '_,
                 super::PublishedTranslator,
-                viberden_host_mem::NoopProducerLander,
+                super::DynamicGpuProducerLander,
             >,
                           host_ops: &mut SingleHostOps<'_, '_>,
                           tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
@@ -13692,7 +14109,7 @@ mod tests {
                                  hle: &mut viberden_host_mem::HostMemoryAccessGuard<
                 '_,
                 super::PublishedTranslator,
-                viberden_host_mem::NoopProducerLander,
+                super::DynamicGpuProducerLander,
             >,
                                  host_ops: &mut SingleHostOps<'_, '_>,
                                  tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
@@ -13935,7 +14352,7 @@ mod tests {
                              hle: &mut viberden_host_mem::HostMemoryAccessGuard<
                 '_,
                 super::PublishedTranslator,
-                viberden_host_mem::NoopProducerLander,
+                super::DynamicGpuProducerLander,
             >,
                              host_ops: &mut SingleHostOps<'_, '_>,
                              tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
@@ -14305,7 +14722,7 @@ mod tests {
         hle: viberden_host_mem::HostMemoryAccessGuard<
             'h,
             super::PublishedTranslator,
-            viberden_host_mem::NoopProducerLander,
+            super::DynamicGpuProducerLander,
         >,
         host_ops: SingleHostOps<'a, 'h>,
         tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator,
@@ -15185,6 +15602,7 @@ mod tests {
             as_space: &unbound_as,
             syncpoints: &mut sp,
             gpu_time_ns: 0,
+            land_handle: None,
         };
         let mut out = Vec::new();
         assert!(matches!(
@@ -15197,6 +15615,7 @@ mod tests {
             as_space: &unbound_as,
             syncpoints: &mut sp,
             gpu_time_ns: 0,
+            land_handle: None,
         };
         assert!(matches!(
             live_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 0, &mut out),
@@ -20789,6 +21208,7 @@ mod tests {
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
+                land_handle: None,
             },
             recorder: Some(&recorder),
         };
@@ -20812,6 +21232,7 @@ mod tests {
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
+                land_handle: None,
             },
             recorder: Some(&recorder),
         };
@@ -24188,5 +24609,179 @@ mod tests {
             line,
             "fastmem_diag: splits=3 cb_unmapped=11 cb_protected=7 cb_marked=5\n"
         );
+    }
+
+    #[test]
+    fn dynamic_gpu_producer_lander_fails_closed_when_detached_and_flushes_noop() {
+        use viberden_host_mem::ProducerLander;
+        use viberden_memory_model::{CoherenceFaultKind, DecisionReason};
+        use viberden_types::{GpuFenceSeq, PageIndex, WorkSeq};
+
+        let host = super::create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let lander = super::DynamicGpuProducerLander::default();
+        let req = viberden_host_mem::LandRequest {
+            page: PageIndex::new(0),
+            fence_seq: GpuFenceSeq::new(1),
+            work_seq: WorkSeq::new(1),
+            reason: DecisionReason::ActiveGpuProducer,
+        };
+        assert_eq!(
+            lander.wait_and_land(req),
+            Err(CoherenceFaultKind::ReadbackFailed)
+        );
+        assert_eq!(lander.flush_dirty_surfaces(&host), Ok(()));
+        let _ = super::teardown_host_memory(&host);
+    }
+
+    #[test]
+    fn cli_gpu_bus_range_epoch_and_image_producer_hooks() {
+        use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+        use viberden_hos::services::nvdrv::{OwnedNvGpuAsView, SyncpointTable};
+        use viberden_types::{
+            ByteLen, ContentEpoch, GpuVAddr, GuestPAddr, MappingEpoch, PageIndex, WorkSeq, WriterId,
+        };
+
+        let host = super::create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let unbound_as = OwnedNvGpuAsView::unbound();
+        let mut syncpoints = SyncpointTable::new();
+
+        {
+            let mut empty_bus = super::CliGpuMemoryBus {
+                guards: Vec::new(),
+                as_space: &unbound_as,
+                syncpoints: &mut syncpoints,
+                gpu_time_ns: 0,
+                land_handle: None,
+            };
+            assert!(!empty_bus.validate_gpu_page_epochs_for_range(
+                GpuVAddr::new(0x1000),
+                ByteLen::ZERO,
+                &[],
+            ));
+            assert!(matches!(
+                empty_bus.land_gpu_image_producer_ranges(1, &[], true),
+                Err(GpuExecError::InvalidSurface(_))
+            ));
+        }
+
+        let mut rec_bus = super::RecordingGpuBus {
+            inner: super::CliGpuMemoryBus {
+                guards: vec![host.open_producer_view(WriterId::HleService(1)).unwrap()],
+                as_space: &unbound_as,
+                syncpoints: &mut syncpoints,
+                gpu_time_ns: 0,
+                land_handle: None,
+            },
+            recorder: None,
+        };
+        // Zero-length range requires empty stamps; non-empty stamps must fail closed.
+        assert!(rec_bus.validate_gpu_page_epochs_for_range(
+            GpuVAddr::new(0x1000),
+            ByteLen::ZERO,
+            &[],
+        ));
+        assert!(!rec_bus.validate_gpu_page_epochs_for_range(
+            GpuVAddr::new(0x1000),
+            ByteLen::ZERO,
+            &[(PageIndex::new(0), ContentEpoch::new(1))],
+        ));
+        // Unmapped non-zero range fails closed even with empty stamps.
+        assert!(!rec_bus.validate_gpu_page_epochs_for_range(
+            GpuVAddr::new(0x1000),
+            ByteLen::new(4096),
+            &[],
+        ));
+        let mut phys_out = Vec::new();
+        assert!(matches!(
+            rec_bus.resolve_gpu_physical_ranges(
+                GpuVAddr::new(0x1000),
+                ByteLen::new(4096),
+                &mut phys_out,
+            ),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        // Map a 4 KiB guest VA page to paddr 0, mark + land producer bytes, then verify CPU
+        // read_bytes and write_bytes succeed and observe the landed bytes.
+        let guest_va = GuestVAddr::new(0x10_0000);
+        let batch = viberden_hos::published_table::MappingChangeBatch {
+            new_epoch: MappingEpoch::new(1),
+            va_updates: vec![viberden_hos::published_table::VaMappingUpdate::Map {
+                va_start: guest_va,
+                len: ByteLen::new(4096),
+                paddr: GuestPAddr::new(0),
+                perms: viberden_hos::memory_types::MemoryPermission::READ_WRITE,
+            }],
+            physical_stamps: vec![(GuestPAddr::new(0), ByteLen::new(4096))],
+            released_physical: Vec::new(),
+        };
+        super::publish_batch_to_host(&host, &batch).unwrap();
+
+        assert_eq!(
+            rec_bus.mark_gpu_image_producer_ranges(7, &[(0, 4096)], WorkSeq::new(1)),
+            Ok(())
+        );
+        assert_eq!(
+            rec_bus.land_gpu_image_producer_ranges(7, &[(0, &[0xAB_u8; 4096])], true),
+            Ok(true)
+        );
+        drop(rec_bus);
+
+        let mut cpu_guard = host.open_producer_view(WriterId::CpuCore(0)).unwrap();
+        let mut read_back = [0_u8; 16];
+        cpu_guard.read_bytes(guest_va, &mut read_back).unwrap();
+        assert_eq!(read_back, [0xAB_u8; 16]);
+        cpu_guard
+            .write_bytes(guest_va, WriterId::CpuCore(0), &[0xCD_u8; 16])
+            .unwrap();
+        cpu_guard.read_bytes(guest_va, &mut read_back).unwrap();
+        assert_eq!(read_back, [0xCD_u8; 16]);
+        drop(cpu_guard);
+        let _ = super::teardown_host_memory(&host);
+    }
+
+    #[test]
+    fn gpu_diag_and_health_summary_include_resident_rt_metrics() {
+        use std::collections::BTreeMap;
+        use viberden_hos::ipc::ServiceGapReport;
+        use viberden_hos::runner::{RunReport, StopReason};
+
+        let mut gpu_diag = super::CliGpuExecDiagnostics::new(false);
+        gpu_diag.texture_verify_mismatches = 2;
+        gpu_diag.resident_rt_hits = 11;
+        gpu_diag.resident_rt_misses = 3;
+        gpu_diag.resident_rt_landings = 4;
+        gpu_diag.resident_rt_as_tex_hits = 5;
+        gpu_diag.resident_rt_feedback_copies = 6;
+        gpu_diag.rt_verify_mismatches = 7;
+
+        let report = RunReport {
+            stop_reason: StopReason::QuitRequested,
+            total_steps: 100,
+            total_ticks: 100,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::default(),
+            gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+        };
+        let mut text = String::new();
+        super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
+        assert!(text.contains(
+            "resident_rt_hits=11 resident_rt_misses=3 resident_rt_landings=4 resident_rt_as_tex_hits=5 resident_rt_feedback_copies=6 rt_verify_mismatches=7"
+        ));
+
+        let mut json = String::new();
+        super::append_json_gpu_exec_diag(&mut json, &gpu_diag);
+        assert!(json.contains(
+            "\"resident_rt_hits\":11,\"resident_rt_misses\":3,\"resident_rt_landings\":4,\"resident_rt_as_tex_hits\":5,\"resident_rt_feedback_copies\":6,\"rt_verify_mismatches\":7"
+        ));
+
+        let health = super::compute_run_health_summary(
+            &report,
+            &gpu_diag,
+            viberden_policy::LogSelection::default(),
+            true,
+        );
+        assert_eq!(health.verify_mismatches, 9);
     }
 }

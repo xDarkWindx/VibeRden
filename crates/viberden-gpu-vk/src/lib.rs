@@ -17,6 +17,7 @@ pub mod maxwell_3d_sink;
 pub mod maxwell_3d_state;
 pub mod present_passes;
 pub mod recorder;
+pub(crate) mod resident_surfaces;
 pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
@@ -54,13 +55,13 @@ pub use maxwell_3d::{
 };
 pub use maxwell_3d_pool::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH};
 pub use maxwell_3d_sink::{
-    MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
-    fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d, map_maxwell_blend_factor,
-    map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face, map_maxwell_front_face,
-    map_maxwell_rt_format, map_maxwell_stencil_op, map_maxwell_topology, map_maxwell_vertex_format,
-    map_maxwell_vertex_layout, map_maxwell_viewport, read_rt_pixels_from_bus,
-    read_zeta_d32_from_bus, resolve_msaa_sample_count, write_rt_readback_to_bus,
-    write_zeta_d32_to_bus,
+    MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES, VkMaxwell3dLandHandle, VkMaxwell3dSink,
+    VkMaxwell3dSinkConfig, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
+    map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face,
+    map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_stencil_op, map_maxwell_topology,
+    map_maxwell_vertex_format, map_maxwell_vertex_layout, map_maxwell_viewport,
+    read_rt_pixels_from_bus, read_zeta_d32_from_bus, resolve_msaa_sample_count,
+    write_rt_readback_to_bus, write_zeta_d32_to_bus,
 };
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,

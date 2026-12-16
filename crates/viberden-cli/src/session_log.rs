@@ -281,6 +281,21 @@ impl SessionLogWriter {
 
     /// Records `count` occurrences of a critical error or alarm in O(1) without looping `count`
     /// times while preserving exact totals and first-8 + powers-of-two throttling.
+    /// Writes one end-of-run per-kind total (`first=<n>` is the first-seen rank), never budgeted.
+    pub(crate) fn record_error_total(
+        &mut self,
+        category: &str,
+        first_seen: usize,
+        detail: &str,
+        count: u64,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let line = format!("[Error][{category}] first={first_seen} count={count} {detail}");
+        self.push_line(&line)
+    }
+
     pub(crate) fn record_critical_error_count(
         &mut self,
         category: &str,
@@ -947,6 +962,20 @@ mod tests {
         );
         assert!(log_text.contains("[Error][gpu_exec] count=1000000 (+999999 suppressed) vk_err"));
         assert!(log_text.contains("gpu_exec_total=1000000(gpu_exec_suppressed=999999)"));
+
+        // End-of-run totals keep first-seen rank and exact per-kind counts, never budgeted.
+        let total_path = dir.0.join("totals.log");
+        let mut t = SessionLogWriter::create(sel, Some(&total_path), None).unwrap();
+        t.record_error_total("gpu_exec", 1, "zz_first_cause", 1).unwrap();
+        t.record_error_total("gpu_exec", 2, "aa_followup", 4).unwrap();
+        t.record_error_total("gpu_exec", 3, "never", 0).unwrap();
+        t.finish(&HealthSummary::default()).unwrap();
+        let totals = fs::read_to_string(&total_path).unwrap();
+        let first = totals.find("[Error][gpu_exec] first=1 count=1 zz_first_cause\n").unwrap();
+        let second = totals.find("[Error][gpu_exec] first=2 count=4 aa_followup\n").unwrap();
+        assert!(first < second);
+        assert!(!totals.contains("never"));
+        assert!(!totals.contains("gpu_exec_total="));
 
         // Multi-frame CSV with known timestamps writes exact N rows.
         let mut sat = super::CategoryBudget::new();

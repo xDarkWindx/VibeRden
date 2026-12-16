@@ -17,6 +17,7 @@ pub mod input;
 pub mod lifecycle;
 pub mod paths;
 pub mod runtime;
+pub mod settings;
 pub mod source;
 pub mod surface;
 
@@ -49,6 +50,7 @@ pub use runtime::{
     Runtime, Session, SessionConfig, SessionLogBudgets, ThreadPlacement, ThreadPriorityClass,
     ThreadRole,
 };
+pub use settings::{MAX_RUNTIME_SETTINGS_BYTES, RuntimeSettings};
 pub use source::{
     HostFs, HostFsError, MAX_LOGICAL_FILENAME_BYTES, MemoryHostFs, SessionStorageRoots,
     StorageRootKind, TitleSource, validate_logical_filename,

@@ -7,7 +7,6 @@ use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,14 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use viberden_policy::{
-    ENV_POLICY_VAR, GpuResidencyMode, MemoryLayoutMode, PresentFilterMode, read_env_policy,
-};
-use viberden_session::{
-    AspectRatioMode, ControllerStyle, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode,
-    ResolutionScale, SystemLanguage, SystemLocaleConfig, SystemRegion, UserDataDirs, UserDataEnv,
-    VSyncMode,
-};
+use viberden_policy::{ENV_POLICY_VAR, GpuResidencyMode, MemoryLayoutMode, read_env_policy};
+pub(crate) use viberden_session::RuntimeSettings;
+use viberden_session::{DockedMode, ResolutionScale, UserDataDirs, UserDataEnv};
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
 
@@ -139,234 +133,6 @@ pub(crate) struct LiveVideoFrame {
     pub(crate) height: usize,
     /// Raw `width * height * 4` `RGBA8` pixels.
     pub(crate) rgba: Vec<u8>,
-}
-
-/// Wave 26/27 runtime display, system locale, GPU selection, and storage root settings.
-///
-/// Reuses Layer 1 [`DisplayConfig`] and [`SystemLocaleConfig`] directly (zero option duplication)
-/// and persists alongside `viberden-gui.cfg` in `viberden-runtime.cfg`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct RuntimeSettings {
-    /// Declarative presentation filter, AA, FSR sharpness, `VSync`, aspect ratio, fullscreen, and speed limiter.
-    pub(crate) display: DisplayConfig,
-    /// Declarative console mode (`Docked`/`Handheld`), language, region, and time zone.
-    pub(crate) locale: SystemLocaleConfig,
-    /// Declarative Player 1 Horizon OS controller style (`--controller`).
-    pub(crate) controller: ControllerStyle,
-    /// Optional GPU device substring filter (`""` = Auto).
-    pub(crate) gpu_filter: String,
-    /// Optional host NAND directory (`--nand-dir`).
-    pub(crate) nand_dir: Option<String>,
-    /// Optional host save-data directory (`--save-dir`).
-    pub(crate) save_dir: Option<String>,
-    /// Optional host mod-load root directory (`--mod-dir`, omitted for `.nro`).
-    pub(crate) mod_dir: Option<String>,
-    /// Optional host shared-font / firmware directory (`--shared-font-dir`).
-    pub(crate) shared_font_dir: Option<String>,
-}
-
-impl RuntimeSettings {
-    /// Serializes settings into a deterministic `key=value` text format.
-    #[must_use]
-    pub(crate) fn to_kv_string(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "present_filter={}",
-            self.display.present_filter.as_str()
-        );
-        let _ = writeln!(out, "present_aa={}", self.display.present_aa.as_str());
-        let _ = writeln!(
-            out,
-            "resolution_scale={}",
-            self.display.resolution_scale.as_str()
-        );
-        let _ = writeln!(out, "fsr_sharpness={}", self.display.fsr_sharpness_percent);
-        let _ = writeln!(out, "vsync={}", self.display.vsync.as_str());
-        let _ = writeln!(out, "aspect_ratio={}", self.display.aspect_ratio.as_str());
-        let _ = writeln!(out, "fullscreen={}", self.display.fullscreen.as_str());
-        let _ = writeln!(
-            out,
-            "speed_limit_enabled={}",
-            self.display.speed_limiter.enabled
-        );
-        let _ = writeln!(
-            out,
-            "speed_limit_percent={}",
-            self.display.speed_limiter.limit_percent
-        );
-        let _ = writeln!(out, "docked_mode={}", self.locale.docked_mode.as_str());
-        let _ = writeln!(out, "language={}", self.locale.language.as_str());
-        let _ = writeln!(out, "region={}", self.locale.region.as_str());
-        let _ = writeln!(out, "time_zone={}", self.locale.time_zone);
-        let _ = writeln!(out, "controller={}", self.controller.as_str());
-        let _ = writeln!(out, "gpu_filter={}", self.gpu_filter.trim());
-        if let Some(ref d) = self.nand_dir {
-            let _ = writeln!(out, "nand_dir={d}");
-        }
-        if let Some(ref d) = self.save_dir {
-            let _ = writeln!(out, "save_dir={d}");
-        }
-        if let Some(ref d) = self.mod_dir {
-            let _ = writeln!(out, "mod_dir={d}");
-        }
-        if let Some(ref d) = self.shared_font_dir {
-            let _ = writeln!(out, "shared_font_dir={d}");
-        }
-        out
-    }
-
-    /// Validates display, locale, and string fields (rejecting control characters).
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        self.display
-            .validate()
-            .map_err(|e| format!("invalid display config: {e}"))?;
-        self.locale
-            .validate()
-            .map_err(|e| format!("invalid locale config: {e}"))?;
-        check_no_control_chars("time_zone", &self.locale.time_zone)?;
-        check_no_control_chars("gpu_filter", &self.gpu_filter)?;
-        if let Some(ref d) = self.nand_dir {
-            check_no_control_chars("nand_dir", d)?;
-        }
-        if let Some(ref d) = self.save_dir {
-            check_no_control_chars("save_dir", d)?;
-        }
-        if let Some(ref d) = self.mod_dir {
-            check_no_control_chars("mod_dir", d)?;
-        }
-        if let Some(ref d) = self.shared_font_dir {
-            check_no_control_chars("shared_font_dir", d)?;
-        }
-        Ok(())
-    }
-
-    /// Parses settings from a `key=value` string, failing closed on unknown keys, oversized input, or invalid values.
-    pub(crate) fn from_kv_str(raw: &str) -> Result<Self, String> {
-        if raw.len() > MAX_SETTINGS_BYTES {
-            return Err(format!(
-                "settings payload exceeds {MAX_SETTINGS_BYTES} bytes ({} bytes)",
-                raw.len()
-            ));
-        }
-        let mut cfg = Self::default();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let Some((key, val)) = trimmed.split_once('=') else {
-                return Err(format!("malformed line `{trimmed}`"));
-            };
-            let val = val.trim();
-            match key.trim() {
-                "present_filter" => {
-                    cfg.display.present_filter = PresentFilterMode::from_mode_name(val)
-                        .ok_or_else(|| format!("invalid present_filter `{val}`"))?;
-                }
-                "present_aa" => {
-                    cfg.display.present_aa = PresentAaMode::from_str(val)
-                        .map_err(|e| format!("invalid present_aa: {e}"))?;
-                }
-                "resolution_scale" => {
-                    cfg.display.resolution_scale = ResolutionScale::from_str(val)
-                        .map_err(|e| format!("invalid resolution_scale: {e}"))?;
-                }
-                "fsr_sharpness" => {
-                    cfg.display.fsr_sharpness_percent = val
-                        .parse::<u8>()
-                        .map_err(|_| format!("invalid fsr_sharpness `{val}`"))?;
-                }
-                "vsync" => {
-                    cfg.display.vsync =
-                        VSyncMode::from_str(val).map_err(|e| format!("invalid vsync: {e}"))?;
-                }
-                "aspect_ratio" => {
-                    cfg.display.aspect_ratio = AspectRatioMode::from_str(val)
-                        .map_err(|e| format!("invalid aspect_ratio: {e}"))?;
-                }
-                "fullscreen" => {
-                    cfg.display.fullscreen = FullscreenMode::from_str(val)
-                        .map_err(|e| format!("invalid fullscreen: {e}"))?;
-                }
-                "speed_limit_enabled" => {
-                    cfg.display.speed_limiter.enabled = val
-                        .parse::<bool>()
-                        .map_err(|_| format!("invalid speed_limit_enabled `{val}`"))?;
-                }
-                "speed_limit_percent" => {
-                    cfg.display.speed_limiter.limit_percent = val
-                        .parse::<u16>()
-                        .map_err(|_| format!("invalid speed_limit_percent `{val}`"))?;
-                }
-                "docked_mode" => {
-                    cfg.locale.docked_mode = DockedMode::from_str(val)
-                        .map_err(|e| format!("invalid docked_mode: {e}"))?;
-                }
-                "language" => {
-                    cfg.locale.language = SystemLanguage::from_str(val)
-                        .map_err(|e| format!("invalid language: {e}"))?;
-                }
-                "region" => {
-                    cfg.locale.region =
-                        SystemRegion::from_str(val).map_err(|e| format!("invalid region: {e}"))?;
-                }
-                "time_zone" => {
-                    val.clone_into(&mut cfg.locale.time_zone);
-                }
-                "controller" => {
-                    cfg.controller = ControllerStyle::from_str(val)
-                        .map_err(|e| format!("invalid controller: {e}"))?;
-                }
-                "gpu_filter" => {
-                    val.clone_into(&mut cfg.gpu_filter);
-                }
-                "nand_dir" => {
-                    cfg.nand_dir = (!val.is_empty()).then(|| val.to_owned());
-                }
-                "save_dir" => {
-                    cfg.save_dir = (!val.is_empty()).then(|| val.to_owned());
-                }
-                "mod_dir" => {
-                    cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
-                }
-                "shared_font_dir" => {
-                    cfg.shared_font_dir = (!val.is_empty()).then(|| val.to_owned());
-                }
-                other => return Err(format!("unknown key `{other}`")),
-            }
-        }
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Short human-readable console mode label for the bottom status bar.
-    #[must_use]
-    pub(crate) const fn docked_label(&self) -> &'static str {
-        match self.locale.docked_mode {
-            DockedMode::Docked => "Docked",
-            DockedMode::Handheld => "Handheld",
-        }
-    }
-
-    /// Concise filter + post-AA badge for the bottom status bar (e.g. `"FSR 1.0 (88%) + SMAA"`).
-    #[must_use]
-    pub(crate) fn format_filter_aa_badge(&self) -> String {
-        let filter_part = if self.display.present_filter == PresentFilterMode::Fsr1 {
-            format!("FSR 1.0 ({}%)", self.display.fsr_sharpness_percent)
-        } else {
-            String::from(self.display.present_filter.spec().display_name)
-        };
-        if self.display.present_aa == PresentAaMode::None {
-            filter_part
-        } else {
-            format!(
-                "{filter_part} + {}",
-                self.display.present_aa.spec().display_name
-            )
-        }
-    }
 }
 
 /// Aggregated statistics computed over a bounded [`RollingPerfWindow`].
@@ -1758,16 +1524,14 @@ pub(crate) fn save_runtime_settings_to(
     fs::write(path, body).map_err(|err| format!("Falha ao salvar `{}`: {err}", path.display()))
 }
 
-fn check_no_control_chars(field: &str, value: &str) -> Result<(), String> {
-    if value.chars().any(char::is_control) {
-        return Err(format!("{field} contains disallowed control characters"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use viberden_policy::PresentFilterMode;
+    use viberden_session::{
+        AspectRatioMode, ControllerStyle, FullscreenMode, PresentAaMode, SystemLanguage,
+        SystemRegion, VSyncMode,
+    };
     use viberden_theme::GuiCpuBackend;
 
     fn make_test_dir(tag: &str) -> PathBuf {

@@ -1,0 +1,303 @@
+//! Persisted runtime display, locale, GPU filter, and host storage settings (Layer 1).
+
+use std::fmt::Write as _;
+use std::str::FromStr;
+
+use viberden_policy::PresentFilterMode;
+
+use crate::display::{
+    AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
+    SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
+};
+use crate::input::ControllerStyle;
+
+/// Maximum serialized byte size for `viberden-runtime.cfg` (`64 KiB`).
+pub const MAX_RUNTIME_SETTINGS_BYTES: usize = 65_536;
+
+/// Runtime display, system locale, GPU selection, and storage root settings.
+///
+/// Persisted in `<user_root>/config/viberden-runtime.cfg` and shared between `viberden-gui`
+/// and `viberden-cli`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    /// Declarative presentation filter, AA, FSR sharpness, `VSync`, aspect ratio, fullscreen, and speed limiter.
+    pub display: DisplayConfig,
+    /// Declarative console mode (`Docked`/`Handheld`), language, region, and time zone.
+    pub locale: SystemLocaleConfig,
+    /// Declarative Player 1 Horizon OS controller style (`--controller`).
+    pub controller: ControllerStyle,
+    /// Optional GPU device substring filter (`""` = Auto).
+    pub gpu_filter: String,
+    /// Optional host NAND directory (`--nand-dir`).
+    pub nand_dir: Option<String>,
+    /// Optional host save-data directory (`--save-dir`).
+    pub save_dir: Option<String>,
+    /// Optional host mod-load root directory (`--mod-dir`, omitted for `.nro`).
+    pub mod_dir: Option<String>,
+    /// Optional host shared-font / firmware directory (`--shared-font-dir`).
+    pub shared_font_dir: Option<String>,
+}
+
+impl RuntimeSettings {
+    /// Serializes settings into a deterministic `key=value` text format.
+    #[must_use]
+    pub fn to_kv_string(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "present_filter={}",
+            self.display.present_filter.as_str()
+        );
+        let _ = writeln!(out, "present_aa={}", self.display.present_aa.as_str());
+        let _ = writeln!(
+            out,
+            "resolution_scale={}",
+            self.display.resolution_scale.as_str()
+        );
+        let _ = writeln!(out, "fsr_sharpness={}", self.display.fsr_sharpness_percent);
+        let _ = writeln!(out, "vsync={}", self.display.vsync.as_str());
+        let _ = writeln!(out, "aspect_ratio={}", self.display.aspect_ratio.as_str());
+        let _ = writeln!(out, "fullscreen={}", self.display.fullscreen.as_str());
+        let _ = writeln!(
+            out,
+            "speed_limit_enabled={}",
+            self.display.speed_limiter.enabled
+        );
+        let _ = writeln!(
+            out,
+            "speed_limit_percent={}",
+            self.display.speed_limiter.limit_percent
+        );
+        let _ = writeln!(out, "docked_mode={}", self.locale.docked_mode.as_str());
+        let _ = writeln!(out, "language={}", self.locale.language.as_str());
+        let _ = writeln!(out, "region={}", self.locale.region.as_str());
+        let _ = writeln!(out, "time_zone={}", self.locale.time_zone);
+        let _ = writeln!(out, "controller={}", self.controller.as_str());
+        let _ = writeln!(out, "gpu_filter={}", self.gpu_filter.trim());
+        if let Some(ref d) = self.nand_dir {
+            let _ = writeln!(out, "nand_dir={d}");
+        }
+        if let Some(ref d) = self.save_dir {
+            let _ = writeln!(out, "save_dir={d}");
+        }
+        if let Some(ref d) = self.mod_dir {
+            let _ = writeln!(out, "mod_dir={d}");
+        }
+        if let Some(ref d) = self.shared_font_dir {
+            let _ = writeln!(out, "shared_font_dir={d}");
+        }
+        out
+    }
+
+    /// Validates display, locale, and string fields (rejecting control characters).
+    pub fn validate(&self) -> Result<(), String> {
+        self.display
+            .validate()
+            .map_err(|e| format!("invalid display config: {e}"))?;
+        self.locale
+            .validate()
+            .map_err(|e| format!("invalid locale config: {e}"))?;
+        check_no_control_chars("time_zone", &self.locale.time_zone)?;
+        check_no_control_chars("gpu_filter", &self.gpu_filter)?;
+        if let Some(ref d) = self.nand_dir {
+            check_no_control_chars("nand_dir", d)?;
+        }
+        if let Some(ref d) = self.save_dir {
+            check_no_control_chars("save_dir", d)?;
+        }
+        if let Some(ref d) = self.mod_dir {
+            check_no_control_chars("mod_dir", d)?;
+        }
+        if let Some(ref d) = self.shared_font_dir {
+            check_no_control_chars("shared_font_dir", d)?;
+        }
+        Ok(())
+    }
+
+    /// Parses settings from a `key=value` string, failing closed on unknown keys, oversized input, or invalid values.
+    pub fn from_kv_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_RUNTIME_SETTINGS_BYTES {
+            return Err(format!(
+                "settings payload exceeds {MAX_RUNTIME_SETTINGS_BYTES} bytes ({} bytes)",
+                raw.len()
+            ));
+        }
+        let mut cfg = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                return Err(format!("malformed line `{trimmed}`"));
+            };
+            let val = val.trim();
+            match key.trim() {
+                "present_filter" => {
+                    cfg.display.present_filter = PresentFilterMode::from_mode_name(val)
+                        .ok_or_else(|| format!("invalid present_filter `{val}`"))?;
+                }
+                "present_aa" => {
+                    cfg.display.present_aa = PresentAaMode::from_str(val)
+                        .map_err(|e| format!("invalid present_aa: {e}"))?;
+                }
+                "resolution_scale" => {
+                    cfg.display.resolution_scale = ResolutionScale::from_str(val)
+                        .map_err(|e| format!("invalid resolution_scale: {e}"))?;
+                }
+                "fsr_sharpness" => {
+                    cfg.display.fsr_sharpness_percent = val
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid fsr_sharpness `{val}`"))?;
+                }
+                "vsync" => {
+                    cfg.display.vsync =
+                        VSyncMode::from_str(val).map_err(|e| format!("invalid vsync: {e}"))?;
+                }
+                "aspect_ratio" => {
+                    cfg.display.aspect_ratio = AspectRatioMode::from_str(val)
+                        .map_err(|e| format!("invalid aspect_ratio: {e}"))?;
+                }
+                "fullscreen" => {
+                    cfg.display.fullscreen = FullscreenMode::from_str(val)
+                        .map_err(|e| format!("invalid fullscreen: {e}"))?;
+                }
+                "speed_limit_enabled" => {
+                    cfg.display.speed_limiter.enabled = val
+                        .parse::<bool>()
+                        .map_err(|_| format!("invalid speed_limit_enabled `{val}`"))?;
+                }
+                "speed_limit_percent" => {
+                    cfg.display.speed_limiter.limit_percent = val
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid speed_limit_percent `{val}`"))?;
+                }
+                "docked_mode" => {
+                    cfg.locale.docked_mode = DockedMode::from_str(val)
+                        .map_err(|e| format!("invalid docked_mode: {e}"))?;
+                }
+                "language" => {
+                    cfg.locale.language = SystemLanguage::from_str(val)
+                        .map_err(|e| format!("invalid language: {e}"))?;
+                }
+                "region" => {
+                    cfg.locale.region =
+                        SystemRegion::from_str(val).map_err(|e| format!("invalid region: {e}"))?;
+                }
+                "time_zone" => {
+                    val.clone_into(&mut cfg.locale.time_zone);
+                }
+                "controller" => {
+                    cfg.controller = ControllerStyle::from_str(val)
+                        .map_err(|e| format!("invalid controller: {e}"))?;
+                }
+                "gpu_filter" => {
+                    val.clone_into(&mut cfg.gpu_filter);
+                }
+                "nand_dir" => {
+                    cfg.nand_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "save_dir" => {
+                    cfg.save_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "mod_dir" => {
+                    cfg.mod_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                "shared_font_dir" => {
+                    cfg.shared_font_dir = (!val.is_empty()).then(|| val.to_owned());
+                }
+                other => return Err(format!("unknown key `{other}`")),
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Short human-readable console mode label for status bars.
+    #[must_use]
+    pub const fn docked_label(&self) -> &'static str {
+        match self.locale.docked_mode {
+            DockedMode::Docked => "Docked",
+            DockedMode::Handheld => "Handheld",
+        }
+    }
+
+    /// Concise filter + post-AA badge for status bars (e.g. `"FSR 1.0 (88%) + SMAA"`).
+    #[must_use]
+    pub fn format_filter_aa_badge(&self) -> String {
+        let filter_part = if self.display.present_filter == PresentFilterMode::Fsr1 {
+            format!("FSR 1.0 ({}%)", self.display.fsr_sharpness_percent)
+        } else {
+            String::from(self.display.present_filter.spec().display_name)
+        };
+        if self.display.present_aa == PresentAaMode::None {
+            filter_part
+        } else {
+            format!(
+                "{filter_part} + {}",
+                self.display.present_aa.spec().display_name
+            )
+        }
+    }
+}
+
+fn check_no_control_chars(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} contains disallowed control characters"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_policy::PresentFilterMode;
+
+    use super::{MAX_RUNTIME_SETTINGS_BYTES, RuntimeSettings};
+    use crate::display::{
+        AspectRatioMode, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
+        SystemLanguage, SystemRegion, VSyncMode,
+    };
+    use crate::input::ControllerStyle;
+
+    #[test]
+    fn runtime_settings_roundtrip_and_guards() {
+        let mut rt = RuntimeSettings::default();
+        assert_eq!(
+            RuntimeSettings::from_kv_str("").unwrap(),
+            RuntimeSettings::default()
+        );
+        rt.display.present_filter = PresentFilterMode::Fsr1;
+        rt.display.present_aa = PresentAaMode::Smaa;
+        rt.display.resolution_scale = ResolutionScale::Double;
+        rt.display.fsr_sharpness_percent = 75;
+        rt.display.vsync = VSyncMode::Mailbox;
+        rt.display.aspect_ratio = AspectRatioMode::Force16x10;
+        rt.display.fullscreen = FullscreenMode::BorderlessWindowed;
+        rt.display.speed_limiter.enabled = false;
+        rt.display.speed_limiter.limit_percent = 200;
+        rt.locale.docked_mode = DockedMode::Handheld;
+        rt.locale.language = SystemLanguage::Japanese;
+        rt.locale.region = SystemRegion::Japan;
+        rt.locale.time_zone = String::from("Asia/Tokyo");
+        rt.controller = ControllerStyle::GameCube;
+        rt.gpu_filter = String::from("AMD");
+        rt.nand_dir = Some(String::from("C:/nand"));
+        rt.save_dir = Some(String::from("C:/saves"));
+        rt.mod_dir = Some(String::from("C:/mods"));
+        rt.shared_font_dir = Some(String::from("C:/fonts"));
+
+        let kv = rt.to_kv_string();
+        assert_eq!(RuntimeSettings::from_kv_str(&kv).unwrap(), rt);
+        assert_eq!(rt.docked_label(), "Handheld");
+        assert_eq!(rt.format_filter_aa_badge(), "FSR 1.0 (75%) + SMAA");
+
+        assert!(RuntimeSettings::from_kv_str("unknown_key=1\n").is_err());
+        let oversized = format!("gpu_filter={}", "A".repeat(MAX_RUNTIME_SETTINGS_BYTES));
+        assert!(RuntimeSettings::from_kv_str(&oversized).is_err());
+        let bad_ctrl = RuntimeSettings {
+            gpu_filter: String::from("AMD\nRX"),
+            ..RuntimeSettings::default()
+        };
+        assert!(bad_ctrl.validate().is_err());
+    }
+}

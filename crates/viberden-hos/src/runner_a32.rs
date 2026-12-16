@@ -432,20 +432,22 @@ where
         self.threads
             .keys()
             .filter(|&&h| {
-                self.kernel
-                    .objects()
-                    .get(h)
-                    .ok()
-                    .and_then(KObject::as_thread)
-                    .is_some_and(|t| {
-                        matches!(
-                            t.state,
-                            ThreadState::WaitingSync
-                                | ThreadState::WaitingMutex
-                                | ThreadState::WaitingCondVar
-                                | ThreadState::Sleeping
-                        )
-                    })
+                self.kernel.scheduler().is_paused(h)
+                    || self
+                        .kernel
+                        .objects()
+                        .get(h)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                ThreadState::WaitingSync
+                                    | ThreadState::WaitingMutex
+                                    | ThreadState::WaitingCondVar
+                                    | ThreadState::Sleeping
+                            )
+                        })
             })
             .count()
     }
@@ -639,6 +641,16 @@ where
                     self.tls_allocator.release_slot(exec.tls_va);
                 }
             }
+            SvcOutcome::GetThreadContext3 {
+                target,
+                out_context,
+            } => {
+                let rc = self.write_live_thread_context_a32(target, out_context)?;
+                ctx.r[0] = rc.raw();
+                if let Some(ts) = self.threads.get_mut(&caller) {
+                    ts.ctx.r[0] = rc.raw();
+                }
+            }
             SvcOutcome::Continue => {}
         }
 
@@ -670,6 +682,47 @@ where
         }
 
         Ok(None)
+    }
+
+    fn write_live_thread_context_a32(
+        &mut self,
+        target: KernelObjectHandle,
+        out_context: GuestVAddr,
+    ) -> Result<ResultCode, RunnerError> {
+        let mut live_ctx = if self.active_thread == Some(target) {
+            self.core.context()?
+        } else {
+            let Some(ts) = self.threads.get(&target) else {
+                return Ok(ResultCode::KERNEL_INVALID_HANDLE);
+            };
+            ts.ctx
+        };
+
+        if let Some(ts) = self.threads.get(&target)
+            && ts.pending_writeback != PendingSvcWriteback::None
+        {
+            let (wait_result, wait_index) = self
+                .kernel
+                .objects()
+                .get(target)
+                .ok()
+                .and_then(KObject::as_thread)
+                .map_or((ResultCode::SUCCESS, None), |t| {
+                    (t.wait_result, t.wait_index)
+                });
+            apply_pending_writeback_a32(&mut live_ctx, ts.pending_writeback, wait_result, wait_index);
+        }
+
+        let encoded = encode_a32_thread_context(&live_ctx);
+        if self
+            .env
+            .hle_memory()
+            .write_bytes(out_context, WriterId::HleService(0), &encoded)
+            .is_err()
+        {
+            return Ok(ResultCode::KERNEL_INVALID_POINTER);
+        }
+        Ok(ResultCode::SUCCESS)
     }
 
     fn build_report(&self, stop_reason: StopReason, total_steps: u64) -> RunReport {
@@ -1961,5 +2014,42 @@ mod tests {
         mc.init_time_shared_memory(time_paddr, &image).unwrap();
         assert_eq!(mc.time_shmem_paddr(), Some(time_paddr));
         assert_eq!(mc.publisher.writes, writes_before + 1);
+    }
+}
+
+fn encode_a32_thread_context(ctx: &CpuContextA32) -> [u8; 0x320] {
+    let mut out = [0_u8; 0x320];
+    for i in 0_usize..13 {
+        let off = i.saturating_mul(8);
+        let val = u64::from(ctx.r.get(i).copied().unwrap_or(0));
+        write_le_u64_a32(&mut out, off, val);
+    }
+    write_le_u64_a32(&mut out, 0xF0, u64::from(ctx.r.get(14).copied().unwrap_or(0)));
+    write_le_u64_a32(&mut out, 0xF8, u64::from(ctx.r.get(13).copied().unwrap_or(0)));
+    write_le_u64_a32(&mut out, 0x100, u64::from(ctx.r.get(15).copied().unwrap_or(0)));
+    write_le_u32_a32(&mut out, 0x108, ctx.cpsr.raw());
+    for i in 0_usize..16 {
+        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
+        let base = i.saturating_mul(4);
+        for w in 0_usize..4 {
+            let word = ctx.ext_regs.get(base.saturating_add(w)).copied().unwrap_or(0);
+            write_le_u32_a32(&mut out, off.saturating_add(w.saturating_mul(4)), word);
+        }
+    }
+    write_le_u32_a32(&mut out, 0x310, ctx.fpscr.raw());
+    write_le_u32_a32(&mut out, 0x314, ctx.fpscr.raw());
+    write_le_u64_a32(&mut out, 0x318, u64::from(ctx.tpidr_urw));
+    out
+}
+
+fn write_le_u64_a32(buf: &mut [u8], offset: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_le_u32_a32(buf: &mut [u8], offset: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
+        dst.copy_from_slice(&val.to_le_bytes());
     }
 }

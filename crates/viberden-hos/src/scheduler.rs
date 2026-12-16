@@ -60,6 +60,7 @@ pub struct KernelScheduler {
     timed_waiters: Vec<KernelObjectHandle>,
     mutex_waiters: Vec<KernelObjectHandle>,
     condvar_waiters: Vec<KernelObjectHandle>,
+    address_arbiter_waiters: Vec<KernelObjectHandle>,
     paused_threads: BTreeSet<KernelObjectHandle>,
     next_thread_id: u64,
 }
@@ -77,6 +78,7 @@ impl KernelScheduler {
             timed_waiters: Vec::new(),
             mutex_waiters: Vec::new(),
             condvar_waiters: Vec::new(),
+            address_arbiter_waiters: Vec::new(),
             paused_threads: BTreeSet::new(),
             next_thread_id: 1,
         }
@@ -197,7 +199,7 @@ impl KernelScheduler {
         handle: KernelObjectHandle,
     ) -> Result<(), ResultCode> {
         let state = get_thread(objects, handle)?.state;
-        if state == ThreadState::Terminated {
+        if matches!(state, ThreadState::Created | ThreadState::Terminated) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         if !self.paused_threads.insert(handle) {
@@ -220,7 +222,7 @@ impl KernelScheduler {
         handle: KernelObjectHandle,
     ) -> Result<(), ResultCode> {
         let state = get_thread(objects, handle)?.state;
-        if state == ThreadState::Terminated {
+        if matches!(state, ThreadState::Created | ThreadState::Terminated) {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         if !self.paused_threads.remove(&handle) {
@@ -366,6 +368,7 @@ impl KernelScheduler {
                         thread.waiting_mutex_addr = None;
                         thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
                         self.condvar_waiters.retain(|&h| h != handle);
+                        self.address_arbiter_waiters.retain(|&h| h != handle);
                         if !self.paused_threads.contains(&handle) {
                             self.ready_queue.push_back(handle);
                         }
@@ -782,8 +785,8 @@ impl KernelScheduler {
         self.peek_condvar_waiter(objects, condvar_addr).is_some()
     }
 
-    /// Wakes `thread` to `Runnable` with `result` and reschedules.
-    pub(crate) fn wake_thread(
+    /// Wakes `thread` to `Runnable` with `result` without calling `reschedule`.
+    pub(crate) fn wake_thread_no_reschedule(
         &mut self,
         objects: &mut KernelObjectStore,
         thread: KernelObjectHandle,
@@ -800,8 +803,99 @@ impl KernelScheduler {
         if !self.paused_threads.contains(&thread) {
             self.ready_queue.push_back(thread);
         }
+        Ok(())
+    }
+
+    /// Wakes `thread` to `Runnable` with `result` and reschedules.
+    pub(crate) fn wake_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        thread: KernelObjectHandle,
+        result: ResultCode,
+    ) -> Result<(), ResultCode> {
+        self.wake_thread_no_reschedule(objects, thread, result)?;
         self.reschedule(objects);
         Ok(())
+    }
+
+    /// Blocks `thread` on a user-space address arbiter (`svcWaitForAddress`).
+    pub(crate) fn block_on_address_arbiter(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        thread: KernelObjectHandle,
+        addr: GuestVAddr,
+        wake_tick: Option<u64>,
+    ) -> Result<(), ResultCode> {
+        self.detach_from_running_and_ready(thread);
+        let t = get_thread_mut(objects, thread)?;
+        t.state = ThreadState::WaitingCondVar;
+        t.current_core = None;
+        t.wait_index = None;
+        t.waiting_condvar_addr = Some(addr);
+        t.waiting_mutex_addr = None;
+        t.mutex_owner_handle = 0;
+        t.wake_tick = wake_tick;
+        self.address_arbiter_waiters.push(thread);
+        if wake_tick.is_some() {
+            self.timed_waiters.push(thread);
+        }
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Peeks the highest-priority waiter (FIFO tie-break) on `addr` in `address_arbiter_waiters`.
+    pub(crate) fn peek_address_arbiter_waiter(
+        &self,
+        objects: &KernelObjectStore,
+        addr: GuestVAddr,
+    ) -> Option<KernelObjectHandle> {
+        let mut best: Option<KernelObjectHandle> = None;
+        let mut best_prio: u8 = u8::MAX;
+
+        for &h in &self.address_arbiter_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && t.waiting_condvar_addr == Some(addr)
+                && t.priority < best_prio
+            {
+                best_prio = t.priority;
+                best = Some(h);
+            }
+        }
+
+        best
+    }
+
+    /// Counts waiters on `addr` in `address_arbiter_waiters`, stopping at `max_count`.
+    pub(crate) fn count_address_arbiter_waiters_up_to(
+        &self,
+        objects: &KernelObjectStore,
+        addr: GuestVAddr,
+        max_count: usize,
+    ) -> usize {
+        let mut count = 0_usize;
+        for &h in &self.address_arbiter_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && t.waiting_condvar_addr == Some(addr)
+            {
+                count = count.saturating_add(1);
+                if count >= max_count {
+                    break;
+                }
+            }
+        }
+        count
+    }
+
+    /// Removes `thread` from both `address_arbiter_waiters` and `timed_waiters`.
+    pub(crate) fn remove_address_arbiter_waiter(&mut self, thread: KernelObjectHandle) {
+        if let Some(pos) = self
+            .address_arbiter_waiters
+            .iter()
+            .position(|&h| h == thread)
+        {
+            let _ = self.address_arbiter_waiters.remove(pos);
+        }
+        self.timed_waiters.retain(|&w| w != thread);
     }
 
     /// Re-evaluates all cores deterministically: honors `ideal_core` placement and preemption
@@ -1033,6 +1127,7 @@ impl KernelScheduler {
         self.timed_waiters.retain(|&h| h != handle);
         self.mutex_waiters.retain(|&h| h != handle);
         self.condvar_waiters.retain(|&h| h != handle);
+        self.address_arbiter_waiters.retain(|&h| h != handle);
         let _ = self.paused_threads.remove(&handle);
     }
 }

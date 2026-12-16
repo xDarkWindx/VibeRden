@@ -207,6 +207,13 @@ pub enum PageTableError {
         /// Applicable upper limit.
         limit: ByteLen,
     },
+    /// Requested physical memory mapping exceeds the application memory pool limit.
+    LimitReached {
+        /// Requested unmapped size.
+        requested: ByteLen,
+        /// Remaining pool limit.
+        limit: ByteLen,
+    },
     /// Operation would exceed `max_regions` (atomic failure, state unchanged).
     CapacityExceeded {
         /// Configured region cap.
@@ -259,6 +266,7 @@ impl PageTableError {
             Self::OutOfMemory { .. } | Self::CapacityExceeded { .. } => {
                 ResultCode::KERNEL_OUT_OF_MEMORY
             }
+            Self::LimitReached { .. } => ResultCode::KERNEL_LIMIT_REACHED,
             Self::HeapOperationInFlight
             | Self::PendingZeroMismatch
             | Self::EpochExhausted
@@ -329,7 +337,7 @@ impl fmt::Display for PageTableError {
                 mask.raw(),
                 value.raw()
             ),
-            Self::OutOfMemory { requested, limit } => {
+            Self::OutOfMemory { requested, limit } | Self::LimitReached { requested, limit } => {
                 write!(f, "requested {requested} exceeds limit {limit}")
             }
             Self::CapacityExceeded { max_regions } => {
@@ -430,6 +438,21 @@ pub struct FreshMapReservation {
     pub permission: MemoryPermission,
     /// Required [`KernelZeroKind`] obligation to be fulfilled outside `KernelLock`.
     pub zero_kind: KernelZeroKind,
+}
+
+/// Linear reservation token for Step 1 -> Step 3 of `svcMapPhysicalMemory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalMemoryMapReservation {
+    /// Requested virtual base address inside `alias_region`.
+    pub addr: GuestVAddr,
+    /// Requested virtual byte length.
+    pub size: ByteLen,
+    /// Allocated contiguous physical base address for all unmapped holes.
+    pub paddr: GuestPAddr,
+    /// Total unmapped bytes across all holes (`0` is never reserved).
+    pub total_unmapped: ByteLen,
+    /// Individual unmapped `(hole_va, hole_paddr, hole_len)` segments reserved as `PendingZero`.
+    pub holes: Vec<(GuestVAddr, GuestPAddr, ByteLen)>,
 }
 
 /// Linear reservation token for Step 1 -> Step 3 of heap growth (`svcSetHeapSize`).
@@ -1724,116 +1747,235 @@ impl KPageTable {
     }
 
     /// Validates preconditions for `svcMapPhysicalMemory(addr, size)` without allocating physical
-    /// frames.
+    /// frames, returning the total unmapped hole size (`ByteLen::ZERO` if already fully mapped).
     pub fn validate_map_physical_memory(
         &self,
         addr: GuestVAddr,
         size: ByteLen,
-    ) -> Result<(), PageTableError> {
+    ) -> Result<ByteLen, PageTableError> {
         let (start, end) = self.validate_page_aligned_range(addr, size)?;
         if !self.alias_region.contains_range(addr, size) {
             return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
         }
-        if !self.is_range_completely_free(start, end) {
-            return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
-        }
+        let holes = self.collect_unmapped_holes_in_alias(start, end, addr, size)?;
+        let unmapped_bytes = holes
+            .iter()
+            .fold(0_u64, |acc, &(_, len)| acc.saturating_add(len));
         let used = self.used_memory_size().get();
         let remaining = self.application_memory_limit.get().saturating_sub(used);
-        if size.get() > remaining {
-            return Err(PageTableError::OutOfMemory {
-                requested: size,
+        if unmapped_bytes > remaining {
+            return Err(PageTableError::LimitReached {
+                requested: ByteLen::new(unmapped_bytes),
                 limit: ByteLen::new(remaining),
             });
         }
-        if self.regions.len().saturating_add(1) > self.max_regions {
+        if self.regions.len().saturating_add(holes.len()) > self.max_regions {
             return Err(PageTableError::CapacityExceeded {
                 max_regions: self.max_regions,
             });
         }
-        Ok(())
+        Ok(ByteLen::new(unmapped_bytes))
     }
 
     /// Step 1 of `svcMapPhysicalMemory`: validates `[addr, addr + size)` inside `alias_region`,
-    /// checks the application memory pool limit, allocates physical backing via `alloc_paddr`,
-    /// and reserves `PendingZero`.
+    /// checks the application memory pool limit for unmapped holes, allocates physical backing via
+    /// `alloc_paddr`, and reserves all unmapped holes as `PendingZero`.
     pub fn begin_map_physical_memory(
         &mut self,
         addr: GuestVAddr,
         size: ByteLen,
         alloc_paddr: impl FnOnce(ByteLen) -> Option<GuestPAddr>,
-    ) -> Result<FreshMapReservation, HeapGrowthError> {
-        self.validate_map_physical_memory(addr, size)
+    ) -> Result<PhysicalMemoryMapReservation, HeapGrowthError> {
+        let (start, end) = self
+            .validate_page_aligned_range(addr, size)
             .map_err(HeapGrowthError::pre_alloc)?;
-        self.check_capacity(self.regions.len().saturating_add(1))
+        if !self.alias_region.contains_range(addr, size) {
+            return Err(HeapGrowthError::pre_alloc(
+                PageTableError::InvalidMemoryRegion { addr, len: size },
+            ));
+        }
+        let holes_raw = self
+            .collect_unmapped_holes_in_alias(start, end, addr, size)
             .map_err(HeapGrowthError::pre_alloc)?;
-
+        let total_unmapped_u64 = holes_raw
+            .iter()
+            .fold(0_u64, |acc, &(_, len)| acc.saturating_add(len));
+        let total_unmapped = ByteLen::new(total_unmapped_u64);
         let remaining = self
             .application_memory_limit
             .get()
             .saturating_sub(self.used_memory_size().get());
-        let Some(paddr) = alloc_paddr(size) else {
+        if total_unmapped_u64 > remaining {
+            return Err(HeapGrowthError::pre_alloc(PageTableError::LimitReached {
+                requested: total_unmapped,
+                limit: ByteLen::new(remaining),
+            }));
+        }
+        self.check_capacity(self.regions.len().saturating_add(holes_raw.len()))
+            .map_err(HeapGrowthError::pre_alloc)?;
+
+        if holes_raw.is_empty() {
+            return Ok(PhysicalMemoryMapReservation {
+                addr,
+                size,
+                paddr: GuestPAddr::ZERO,
+                total_unmapped: ByteLen::ZERO,
+                holes: Vec::new(),
+            });
+        }
+
+        let Some(paddr) = alloc_paddr(total_unmapped) else {
             return Err(HeapGrowthError::pre_alloc(PageTableError::OutOfMemory {
-                requested: size,
+                requested: total_unmapped,
                 limit: ByteLen::new(remaining),
             }));
         };
 
-        self.reserve_fresh_pages(
+        let mut holes = Vec::with_capacity(holes_raw.len());
+        let mut paddr_offset = 0_u64;
+        for &(hole_start, hole_len_u64) in &holes_raw {
+            let hole_va = GuestVAddr::new(hole_start);
+            let hole_len = ByteLen::new(hole_len_u64);
+            let Some(hole_paddr) = paddr.checked_add(ByteLen::new(paddr_offset)) else {
+                for &(prev_va, _, _) in &holes {
+                    let _ = self.regions.remove(&prev_va.get());
+                }
+                return Err(HeapGrowthError {
+                    error: PageTableError::PhysicalOverflow {
+                        paddr,
+                        len: total_unmapped,
+                    },
+                    unmapped_paddr: Some(paddr),
+                });
+            };
+            if let Err(err) = self.reserve_fresh_pages(
+                hole_va,
+                hole_paddr,
+                hole_len,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            ) {
+                for &(prev_va, _, _) in &holes {
+                    let _ = self.regions.remove(&prev_va.get());
+                }
+                return Err(HeapGrowthError {
+                    error: err,
+                    unmapped_paddr: Some(paddr),
+                });
+            }
+            holes.push((hole_va, hole_paddr, hole_len));
+            paddr_offset = paddr_offset.saturating_add(hole_len_u64);
+        }
+
+        Ok(PhysicalMemoryMapReservation {
             addr,
-            paddr,
             size,
-            MemoryState::Normal,
-            MemoryPermission::READ_WRITE,
-            KernelZeroKind::FreshAllocationZero,
-        )
-        .map_err(|error| HeapGrowthError {
-            error,
-            unmapped_paddr: Some(paddr),
+            paddr,
+            total_unmapped,
+            holes,
         })
     }
 
-    /// Step 3 (success) of `svcMapPhysicalMemory`: commits `reservation` and updates
+    /// Step 3 (success) of `svcMapPhysicalMemory`: commits all reserved holes and updates
     /// `mapped_physical_memory_size`.
     pub fn commit_map_physical_memory(
         &mut self,
-        reservation: FreshMapReservation,
+        reservation: PhysicalMemoryMapReservation,
         receipt: ZeroedPhysicalReceipt,
-    ) -> Result<MappingChangeBatch, (FreshMapReservation, PageTableError)> {
-        let batch = self.commit_fresh_pages(reservation, receipt)?;
+    ) -> Result<MappingChangeBatch, (PhysicalMemoryMapReservation, PageTableError)> {
+        if reservation.holes.is_empty() {
+            return Ok(MappingChangeBatch {
+                new_epoch: self.epoch(),
+                va_updates: Vec::new(),
+                physical_stamps: Vec::new(),
+                released_physical: Vec::new(),
+            });
+        }
+        if receipt.paddr != reservation.paddr
+            || receipt.len != reservation.total_unmapped
+            || receipt.kind != KernelZeroKind::FreshAllocationZero
+        {
+            return Err((reservation, PageTableError::PendingZeroMismatch));
+        }
+
+        for &(hole_va, hole_paddr, hole_len) in &reservation.holes {
+            let sub = FreshMapReservation {
+                va: hole_va,
+                paddr: hole_paddr,
+                len: hole_len,
+                state: MemoryState::Normal,
+                permission: MemoryPermission::READ_WRITE,
+                zero_kind: KernelZeroKind::FreshAllocationZero,
+            };
+            if !self.matches_pending_zero(&sub) {
+                return Err((reservation, PageTableError::PendingZeroMismatch));
+            }
+        }
+
+        let epoch = match self.advance_epoch() {
+            Ok(ep) => ep,
+            Err(err) => return Err((reservation, err)),
+        };
+
+        let mut va_updates = Vec::with_capacity(reservation.holes.len());
+        let mut physical_stamps = Vec::with_capacity(reservation.holes.len());
+        for &(hole_va, hole_paddr, hole_len) in &reservation.holes {
+            if let Some(entry) = self.regions.get_mut(&hole_va.get()) {
+                entry.backing = RegionBacking::Mapped;
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: hole_va,
+                len: hole_len,
+                paddr: hole_paddr,
+                perms: MemoryPermission::READ_WRITE,
+            });
+            physical_stamps.push((hole_paddr, hole_len));
+        }
+        let start = reservation.addr.get();
+        let end = start.saturating_add(reservation.size.get());
+        self.coalesce_range(start, end);
         self.mapped_physical_memory_size = ByteLen::new(
             self.mapped_physical_memory_size
                 .get()
-                .saturating_add(reservation.len.get()),
+                .saturating_add(reservation.total_unmapped.get()),
         );
-        Ok(batch)
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
     }
 
-    /// Step 3 (failure) of `svcMapPhysicalMemory`: aborts `reservation` cleanly.
+    /// Step 3 (failure) of `svcMapPhysicalMemory`: aborts all reserved holes cleanly.
     pub fn abort_map_physical_memory(
         &mut self,
-        reservation: FreshMapReservation,
+        reservation: PhysicalMemoryMapReservation,
     ) -> Result<MappingEpoch, PageTableError> {
-        self.abort_fresh_pages(reservation)
+        let epoch = self.advance_epoch()?;
+        for &(hole_va, _, _) in &reservation.holes {
+            let _ = self.regions.remove(&hole_va.get());
+        }
+        Ok(epoch)
     }
 
-    /// Implements `svcUnmapPhysicalMemory(addr, size)` inside `alias_region`.
+    /// Implements `svcUnmapPhysicalMemory(addr, size)` inside `alias_region`, unmapping and
+    /// refunding only the mapped pages within `[addr, addr + size)` (`None` if already unmapped).
     pub fn unmap_physical_memory(
         &mut self,
         addr: GuestVAddr,
         size: ByteLen,
-    ) -> Result<MappingChangeBatch, PageTableError> {
+    ) -> Result<Option<MappingChangeBatch>, PageTableError> {
         let (start, end) = self.validate_page_aligned_range(addr, size)?;
         if !self.alias_region.contains_range(addr, size) {
             return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
         }
 
-        let runs = self.collect_mapped_runs(start, end)?;
-        for run in &runs {
-            if run.region.state != MemoryState::Normal
-                || (run.region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
-            {
-                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
-            }
+        let runs = self.collect_mapped_runs_allowing_holes(start, end, addr, size)?;
+        if runs.is_empty() {
+            return Ok(None);
         }
 
         let projected = self
@@ -1845,29 +1987,128 @@ impl KPageTable {
 
         let epoch = self.advance_epoch()?;
         self.split_boundaries(start, end);
+        let mut va_updates = Vec::with_capacity(runs.len());
         let mut physical_stamps = Vec::with_capacity(runs.len());
         let mut released_physical = Vec::with_capacity(runs.len());
+        let mut unmapped_bytes = 0_u64;
         for run in &runs {
             let _ = self.regions.remove(&run.va_start);
-            let range = (run.paddr, ByteLen::new(run.len));
+            let run_len = ByteLen::new(run.len);
+            va_updates.push(VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(run.va_start),
+                len: run_len,
+            });
+            let range = (run.paddr, run_len);
             physical_stamps.push(range);
             released_physical.push(range);
+            unmapped_bytes = unmapped_bytes.saturating_add(run.len);
         }
         self.mapped_physical_memory_size = ByteLen::new(
             self.mapped_physical_memory_size
                 .get()
-                .saturating_sub(size.get()),
+                .saturating_sub(unmapped_bytes),
         );
 
-        Ok(MappingChangeBatch {
+        Ok(Some(MappingChangeBatch {
             new_epoch: epoch,
-            va_updates: vec![VaMappingUpdate::Unmap {
-                va_start: addr,
-                len: size,
-            }],
+            va_updates,
             physical_stamps,
             released_physical,
-        })
+        }))
+    }
+
+    fn collect_unmapped_holes_in_alias(
+        &self,
+        start: u64,
+        end: u64,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<Vec<(u64, u64)>, PageTableError> {
+        let mut holes = Vec::new();
+        let mut cursor = start;
+
+        if let Some((&r_start, &region)) = self.regions.range(..start).next_back() {
+            let r_end = r_start.saturating_add(region.len);
+            if r_end > start {
+                if region.backing != RegionBacking::Mapped
+                    || region.state != MemoryState::Normal
+                    || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+                {
+                    return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+                }
+                cursor = r_end.min(end);
+            }
+        }
+
+        for (&r_start, &region) in self.regions.range(cursor..end) {
+            if region.backing != RegionBacking::Mapped
+                || region.state != MemoryState::Normal
+                || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+            if r_start > cursor {
+                holes.push((cursor, r_start.saturating_sub(cursor)));
+            }
+            cursor = r_start.saturating_add(region.len).min(end);
+        }
+
+        if cursor < end {
+            holes.push((cursor, end.saturating_sub(cursor)));
+        }
+
+        Ok(holes)
+    }
+
+    fn collect_mapped_runs_allowing_holes(
+        &self,
+        start: u64,
+        end: u64,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<Vec<SubRun>, PageTableError> {
+        let mut runs = Vec::new();
+
+        if let Some((&r_start, &region)) = self.regions.range(..start).next_back() {
+            let r_end = r_start.saturating_add(region.len);
+            if r_end > start {
+                if region.backing != RegionBacking::Mapped
+                    || region.state != MemoryState::Normal
+                    || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+                {
+                    return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+                }
+                let seg_end = r_end.min(end);
+                let seg_len = seg_end.saturating_sub(start);
+                let offset = start.saturating_sub(r_start);
+                runs.push(SubRun {
+                    va_start: start,
+                    len: seg_len,
+                    paddr: GuestPAddr::new(region.paddr.get().saturating_add(offset)),
+                    region,
+                });
+            }
+        }
+
+        for (&r_start, &region) in self.regions.range(start..end) {
+            if region.backing != RegionBacking::Mapped
+                || region.state != MemoryState::Normal
+                || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+            let r_end = r_start.saturating_add(region.len);
+            let seg_end = r_end.min(end);
+            let seg_len = seg_end.saturating_sub(r_start);
+            runs.push(SubRun {
+                va_start: r_start,
+                len: seg_len,
+                paddr: region.paddr,
+                region,
+            });
+        }
+
+        Ok(runs)
     }
 
     /// Maps physical runs from a `KTransferMemory` object at `[addr, addr + total_size)` with
@@ -2507,8 +2748,8 @@ mod tests {
             .unwrap();
         let receipt = ZeroedPhysicalReceipt {
             paddr: res.paddr,
-            len: res.len,
-            kind: res.zero_kind,
+            len: res.total_unmapped,
+            kind: KernelZeroKind::FreshAllocationZero,
         };
         let batch = pt.commit_fresh_pages(res, receipt).unwrap();
         assert_eq!(published.apply_batch(&batch), Ok(()));
@@ -2831,8 +3072,8 @@ mod tests {
         mock_phys_ram.fill(0);
         let receipt = ZeroedPhysicalReceipt {
             paddr: res.paddr,
-            len: res.len,
-            kind: res.zero_kind,
+            len: res.total_unmapped,
+            kind: KernelZeroKind::FreshAllocationZero,
         };
 
         // Step 3: commit under KernelLock and publish batch.
@@ -4682,44 +4923,75 @@ mod tests {
             Err(PageTableError::MisalignedAddress { .. })
         ));
 
-        // Exceeding application_memory_limit fails with OutOfMemory.
+        // Exceeding application_memory_limit fails with LimitReached (KERNEL_LIMIT_REACHED).
         let over_pool = ByteLen::new(
             pt.application_memory_limit()
                 .get()
                 .saturating_add(GUEST_PAGE_SIZE),
         );
-        assert!(matches!(
-            pt.validate_map_physical_memory(alias_va, over_pool),
-            Err(PageTableError::OutOfMemory { .. })
-        ));
+        let over_err = pt.validate_map_physical_memory(alias_va, over_pool).unwrap_err();
+        assert_eq!(over_err.to_result_code(), ResultCode::KERNEL_LIMIT_REACHED);
 
-        // Valid 3-step map_physical_memory and unmap_physical_memory.
+        // Unmap on empty range succeeds with None and leaves mapped_physical_memory_size at 0.
+        assert_eq!(pt.unmap_physical_memory(alias_va, map_size), Ok(None));
+        assert_eq!(pt.mapped_physical_memory_size(), ByteLen::ZERO);
+
+        // Valid 3-step map_physical_memory of [alias_va, alias_va + map_size).
         let res = pt
             .begin_map_physical_memory(alias_va, map_size, |_| Some(GuestPAddr::new(0x8000_0000)))
             .unwrap();
         let receipt = ZeroedPhysicalReceipt {
             paddr: res.paddr,
-            len: res.len,
-            kind: res.zero_kind,
+            len: res.total_unmapped,
+            kind: KernelZeroKind::FreshAllocationZero,
         };
         let batch = pt.commit_map_physical_memory(res, receipt).unwrap();
         published.apply_batch(&batch).unwrap();
         assert_eq!(pt.mapped_physical_memory_size(), map_size);
         assert_eq!(pt.used_memory_size(), map_size);
 
-        let unmap_batch = pt.unmap_physical_memory(alias_va, map_size).unwrap();
-        published.apply_batch(&unmap_batch).unwrap();
+        // (a) Mapping fully already-mapped range succeeds with 0 additional bytes charged.
+        assert_eq!(pt.validate_map_physical_memory(alias_va, map_size), Ok(ByteLen::ZERO));
+        assert_eq!(pt.mapped_physical_memory_size(), map_size);
+
+        // (b) Mapping partial range [alias_va, alias_va + 2 * map_size) charges only the unmapped hole.
+        let double_size = ByteLen::new(map_size.get().saturating_mul(2));
+        let partial_res = pt
+            .begin_map_physical_memory(alias_va, double_size, |needed| {
+                assert_eq!(needed, map_size);
+                Some(GuestPAddr::new(0x8100_0000))
+            })
+            .unwrap();
+        let partial_receipt = ZeroedPhysicalReceipt {
+            paddr: partial_res.paddr,
+            len: partial_res.total_unmapped,
+            kind: KernelZeroKind::FreshAllocationZero,
+        };
+        let partial_batch = pt
+            .commit_map_physical_memory(partial_res, partial_receipt)
+            .unwrap();
+        published.apply_batch(&partial_batch).unwrap();
+        assert_eq!(pt.mapped_physical_memory_size(), double_size);
+
+        // Unmap first half, then (d) unmap across [alias_va, alias_va + 2 * map_size) refunds only
+        // the remaining mapped half.
+        let half_unmap = pt.unmap_physical_memory(alias_va, map_size).unwrap().unwrap();
+        published.apply_batch(&half_unmap).unwrap();
+        assert_eq!(pt.mapped_physical_memory_size(), map_size);
+
+        let hole_unmap = pt.unmap_physical_memory(alias_va, double_size).unwrap().unwrap();
+        published.apply_batch(&hole_unmap).unwrap();
         assert_eq!(pt.mapped_physical_memory_size(), ByteLen::ZERO);
 
-        // TransferMemory map & unmap in ASLR region.
-        let tmem_va = GuestVAddr::new(pt.aslr_region().start.get().saturating_add(0x100_0000));
+        // TransferMemory map & unmap in ASLR region (after kernel_map_region, outside alias_region).
+        let tmem_va = pt.kernel_map_region().end().unwrap();
         let tmem_runs = [VaTranslation {
             paddr: GuestPAddr::new(0x9000_0000),
             len: ByteLen::new(0x2000),
             permission: MemoryPermission::READ_WRITE,
             epoch: pt.epoch(),
         }];
-        let t_batch = pt
+        let map_batch = pt
             .map_transfer_memory(
                 tmem_va,
                 &tmem_runs,
@@ -4727,15 +4999,15 @@ mod tests {
                 MemoryPermission::READ_WRITE,
             )
             .unwrap();
-        published.apply_batch(&t_batch).unwrap();
+        published.apply_batch(&map_batch).unwrap();
         let (info, _) = pt.query_memory(tmem_va);
         assert_eq!(info.state(), Some(MemoryState::SharedTransferred));
         assert_eq!(info.permission, MemoryPermission::READ_WRITE);
 
-        let tu_batch = pt
+        let unmap_batch = pt
             .unmap_transfer_memory(tmem_va, ByteLen::new(0x2000), MemoryState::SharedTransferred)
             .unwrap();
-        published.apply_batch(&tu_batch).unwrap();
+        published.apply_batch(&unmap_batch).unwrap();
         let (free_info, _) = pt.query_memory(tmem_va);
         assert_eq!(free_info.state(), Some(MemoryState::Free));
     }

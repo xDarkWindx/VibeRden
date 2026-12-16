@@ -283,8 +283,8 @@ pub enum InfoType {
     FreeThreadCount = 24,
     /// Thread CPU tick count (`25`).
     ThreadTickCount = 25,
-    /// Alias region extra size (`26`).
-    AliasRegionExtraSize = 26,
+    /// Alias region extra size (`28`).
+    AliasRegionExtraSize = 28,
 }
 
 impl InfoType {
@@ -318,7 +318,7 @@ impl InfoType {
             23 => Some(Self::IsApplication),
             24 => Some(Self::FreeThreadCount),
             25 => Some(Self::ThreadTickCount),
-            26 => Some(Self::AliasRegionExtraSize),
+            28 => Some(Self::AliasRegionExtraSize),
             _ => None,
         }
     }
@@ -783,7 +783,7 @@ impl SvcRequest {
 }
 
 /// Output register payload returned alongside [`ResultCode`] from an SVC.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SvcPayload {
     /// No additional output values.
     None,
@@ -814,8 +814,6 @@ pub enum SvcPayload {
         /// Page info flags.
         page_info: PageInfo,
     },
-    /// `0x320`-byte `Svc::ThreadContext` returned by `svcGetThreadContext3` (written outside lock).
-    ThreadContext(Box<[u8; 0x320]>),
 }
 
 /// Lock-free post-SVC side effect to execute outside `KernelLock` (`[B2]`).
@@ -836,6 +834,14 @@ pub enum SvcEffect {
         addr: GuestVAddr,
         /// Byte length to allocate and zero.
         size: ByteLen,
+    },
+    /// Runner must read live registers of `thread` and write `0x320`-byte `Svc::ThreadContext`
+    /// to `out_context`.
+    ReadThreadContext {
+        /// Target paused `KThread` kernel object handle.
+        thread: KernelObjectHandle,
+        /// Destination guest virtual address.
+        out_context: GuestVAddr,
     },
     /// Caller must route an IPC `SendSyncRequest` using the guest TLS outside `KernelLock`.
     IpcSendSyncRequest {
@@ -883,7 +889,7 @@ pub struct SvcResponse {
 }
 
 impl SvcResponse {
-    fn ok(payload: SvcPayload) -> Self {
+    const fn ok(payload: SvcPayload) -> Self {
         Self {
             result: ResultCode::SUCCESS,
             payload,
@@ -892,7 +898,7 @@ impl SvcResponse {
         }
     }
 
-    fn ok_with_batch(payload: SvcPayload, batch: MappingChangeBatch) -> Self {
+    const fn ok_with_batch(payload: SvcPayload, batch: MappingChangeBatch) -> Self {
         Self {
             result: ResultCode::SUCCESS,
             payload,
@@ -928,6 +934,7 @@ pub struct KernelState {
     process_id: u64,
     process_exited: bool,
     system_tick: u64,
+    system_resource_size: u64,
     max_threads: u32,
     active_thread_count: u32,
     svc_counts: [u64; 256],
@@ -965,6 +972,7 @@ impl KernelState {
             process_id: config.process_id,
             process_exited: false,
             system_tick: 0,
+            system_resource_size: 0,
             max_threads: config.max_threads,
             active_thread_count: 0,
             svc_counts: [0; 256],
@@ -977,6 +985,17 @@ impl KernelState {
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
         })
+    }
+
+    /// Returns the configured system resource size (`InfoType::SystemResourceSizeTotal`).
+    #[must_use]
+    pub const fn system_resource_size(&self) -> u64 {
+        self.system_resource_size
+    }
+
+    /// Sets the process system resource size from NPDM metadata (`0` disables `MapPhysicalMemory`).
+    pub fn set_system_resource_size(&mut self, size: u64) {
+        self.system_resource_size = size;
     }
 
     /// Returns the immutable [`PlatformFacts`] for this kernel instance.
@@ -1527,11 +1546,15 @@ impl KernelState {
                 self.handle_map_physical_memory(addr, size)
             }
             SvcRequest::UnmapPhysicalMemory { addr, size } => {
+                if self.system_resource_size == 0 {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                }
                 match self.page_table.unmap_physical_memory(addr, size) {
-                    Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                    Ok(Some(batch)) => match self.published_page_table.apply_batch(&batch) {
                         Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                         Err(e) => SvcResponse::err(e.to_result_code()),
                     },
+                    Ok(None) => SvcResponse::ok(SvcPayload::None),
                     Err(e) => SvcResponse::err(e.to_result_code()),
                 }
             }
@@ -1554,8 +1577,12 @@ impl KernelState {
     }
 
     fn handle_map_physical_memory(&self, addr: GuestVAddr, size: ByteLen) -> SvcResponse {
+        if self.system_resource_size == 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
         match self.page_table.validate_map_physical_memory(addr, size) {
-            Ok(()) => SvcResponse {
+            Ok(unmapped) if unmapped.is_zero() => SvcResponse::ok(SvcPayload::None),
+            Ok(_) => SvcResponse {
                 result: ResultCode::SUCCESS,
                 payload: SvcPayload::None,
                 effect: SvcEffect::PhysicalMemoryMapRequired { addr, size },
@@ -1926,8 +1953,8 @@ impl KernelState {
             SvcRequest::SetThreadActivity { handle, activity } => {
                 self.handle_set_thread_activity(caller, handle, activity)
             }
-            SvcRequest::GetThreadContext3 { handle, .. } => {
-                self.handle_get_thread_context3(caller, handle)
+            SvcRequest::GetThreadContext3 { out_context, handle } => {
+                self.handle_get_thread_context3(caller, out_context, handle)
             }
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
@@ -1968,7 +1995,12 @@ impl KernelState {
         }
     }
 
-    fn handle_get_thread_context3(&self, caller: KernelObjectHandle, handle: u32) -> SvcResponse {
+    fn handle_get_thread_context3(
+        &self,
+        caller: KernelObjectHandle,
+        out_context: GuestVAddr,
+        handle: u32,
+    ) -> SvcResponse {
         let obj_h = match self.handle_table.resolve(handle) {
             Ok(ResolvedHandle::CurrentThread) => return SvcResponse::err(ResultCode::KERNEL_BUSY),
             Ok(ResolvedHandle::Object(h)) if h == caller => {
@@ -1985,11 +2017,15 @@ impl KernelState {
         if thread.state == ThreadState::Terminated || !self.scheduler.is_paused(obj_h) {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         }
-        let mut ctx = Box::new([0_u8; 0x320]);
-        write_ctx_u64(ctx.as_mut_slice(), 0x00, thread.arg);
-        write_ctx_u64(ctx.as_mut_slice(), 0xF8, thread.stack_top.get());
-        write_ctx_u64(ctx.as_mut_slice(), 0x100, thread.entry.get());
-        SvcResponse::ok(SvcPayload::ThreadContext(ctx))
+        SvcResponse {
+            result: ResultCode::KERNEL_NOT_IMPLEMENTED,
+            payload: SvcPayload::None,
+            effect: SvcEffect::ReadThreadContext {
+                thread: obj_h,
+                out_context,
+            },
+            mapping_batch: None,
+        }
     }
 
     fn handle_create_thread(&mut self, params: ThreadCreateParams) -> SvcResponse {
@@ -2740,11 +2776,11 @@ impl KernelState {
             InfoType::UsedMemorySize | InfoType::UsedNonSystemMemorySize => {
                 self.page_table.used_memory_size().get()
             }
+            InfoType::SystemResourceSizeTotal => self.system_resource_size,
             InfoType::DebuggerAttached
             | InfoType::RandomEntropy
             | InfoType::ResourceLimit
             | InfoType::IdleTickCount
-            | InfoType::SystemResourceSizeTotal
             | InfoType::SystemResourceSizeUsed
             | InfoType::InitialProcessIdRange
             | InfoType::UserExceptionContextAddress
@@ -2776,13 +2812,7 @@ impl KernelState {
     }
 }
 
-fn write_ctx_u64(buf: &mut [u8], offset: usize, val: u64) {
-    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
-
-fn result_to_empty_response(res: Result<(), ResultCode>) -> SvcResponse {
+const fn result_to_empty_response(res: Result<(), ResultCode>) -> SvcResponse {
     match res {
         Ok(()) => SvcResponse::ok(SvcPayload::None),
         Err(rc) => SvcResponse::err(rc),
@@ -5813,6 +5843,24 @@ mod tests {
             .payload,
             SvcPayload::U64(777)
         );
+        k.set_system_resource_size(0x20_0000);
+        assert_eq!(
+            get_info(
+                &mut k,
+                main_t,
+                InfoType::SystemResourceSizeTotal as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0,
+            )
+            .payload,
+            SvcPayload::U64(0x20_0000)
+        );
+        assert_eq!(InfoType::from_raw(28), Some(InfoType::AliasRegionExtraSize));
+        assert_eq!(InfoType::from_raw(26), None);
+        assert_eq!(
+            get_info(&mut k, main_t, 26, PSEUDO_HANDLE_CURRENT_PROCESS, 0).result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
         for ty in [
             InfoType::SystemResourceSizeTotal,
             InfoType::SystemResourceSizeUsed,
@@ -5903,6 +5951,32 @@ mod tests {
             .result,
             ResultCode::KERNEL_INVALID_STATE
         );
+        // Direct KernelState dispatch without runner: Created thread fails with
+        // KERNEL_INVALID_STATE on pause, Started thread can be paused and returns
+        // KERNEL_NOT_IMPLEMENTED for GetThreadContext3 (live registers require runner).
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadActivity {
+                    handle: t2_gh.raw(),
+                    activity: ThreadActivity::Paused as u32,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::StartThread {
+                    handle: t2_gh.raw(),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
         assert_eq!(
             k.dispatch_svc(
                 main_t,
@@ -5923,8 +5997,8 @@ mod tests {
             },
             None,
         );
-        assert_eq!(ctx_resp.result, ResultCode::SUCCESS);
-        assert!(matches!(ctx_resp.payload, SvcPayload::ThreadContext(_)));
+        assert_eq!(ctx_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        assert!(matches!(ctx_resp.effect, SvcEffect::ReadThreadContext { .. }));
 
         // MapTransferMemory & UnmapTransferMemory.
         let src_va = GuestVAddr::new(HOS_ASLR_START_39);
@@ -5966,13 +6040,7 @@ mod tests {
         else {
             panic!("expected tmem handle");
         };
-        let dst_va = GuestVAddr::new(
-            k.page_table()
-                .aslr_region()
-                .start
-                .get()
-                .saturating_add(0x100_0000),
-        );
+        let dst_va = k.page_table().kernel_map_region().end().unwrap();
         assert_eq!(
             k.dispatch_svc(
                 main_t,

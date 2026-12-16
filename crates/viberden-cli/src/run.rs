@@ -2843,6 +2843,7 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
     };
     let mut kernel = KernelState::new(kernel_cfg, MappingEpochClock::new())
         .map_err(|rc| format!("KernelState::new failed: {rc}"))?;
+    kernel.set_system_resource_size(u64::from(plan.npdm.header.system_resource_size));
 
     let (stack_base_va, stack_top_va, tls_va) =
         select_exefs_stack_and_tls(kernel.page_table(), main_stack_bytes)?;

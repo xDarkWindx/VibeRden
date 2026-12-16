@@ -713,20 +713,22 @@ where
         self.threads
             .keys()
             .filter(|&&handle| {
-                self.kernel
-                    .objects()
-                    .get(handle)
-                    .ok()
-                    .and_then(KObject::as_thread)
-                    .is_some_and(|t| {
-                        matches!(
-                            t.state,
-                            ThreadState::WaitingSync
-                                | ThreadState::WaitingMutex
-                                | ThreadState::WaitingCondVar
-                                | ThreadState::Sleeping
-                        )
-                    })
+                self.kernel.scheduler().is_paused(handle)
+                    || self
+                        .kernel
+                        .objects()
+                        .get(handle)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                ThreadState::WaitingSync
+                                    | ThreadState::WaitingMutex
+                                    | ThreadState::WaitingCondVar
+                                    | ThreadState::Sleeping
+                            )
+                        })
             })
             .count()
     }
@@ -951,6 +953,16 @@ where
                     self.tls_allocator.release_slot(exec.tls_va);
                 }
             }
+            SvcOutcome::GetThreadContext3 {
+                target,
+                out_context,
+            } => {
+                let rc = self.write_live_thread_context_a64(target, out_context)?;
+                let _ = ctx.set_gpr(0, u64::from(rc.raw()));
+                if let Some(ts) = self.threads.get_mut(&caller) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                }
+            }
             SvcOutcome::Continue => {}
         }
 
@@ -982,6 +994,61 @@ where
         }
 
         Ok(None)
+    }
+
+    fn write_live_thread_context_a64(
+        &mut self,
+        target: KernelObjectHandle,
+        out_context: GuestVAddr,
+    ) -> Result<ResultCode, RunnerError> {
+        let mut live_ctx = if self.active_thread == Some(target) {
+            self.core.context()?
+        } else {
+            let Some(ts) = self.threads.get(&target) else {
+                return Ok(ResultCode::KERNEL_INVALID_HANDLE);
+            };
+            ts.ctx.clone()
+        };
+
+        if let Some(ts) = self.threads.get(&target) {
+            match ts.pending_writeback {
+                PendingSvcWriteback::None => {}
+                PendingSvcWriteback::WaitSync => {
+                    let (wait_result, wait_index) = self
+                        .kernel
+                        .objects()
+                        .get(target)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .map_or((ResultCode::SUCCESS, None), |t| {
+                            (t.wait_result, t.wait_index)
+                        });
+                    let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
+                    let _ = live_ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
+                }
+                PendingSvcWriteback::ResultOnly => {
+                    let wait_result = self
+                        .kernel
+                        .objects()
+                        .get(target)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .map_or(ResultCode::SUCCESS, |t| t.wait_result);
+                    let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
+                }
+            }
+        }
+
+        let encoded = encode_a64_thread_context(&live_ctx);
+        if self
+            .env
+            .hle_memory()
+            .write_bytes(out_context, WriterId::HleService(0), &encoded)
+            .is_err()
+        {
+            return Ok(ResultCode::KERNEL_INVALID_POINTER);
+        }
+        Ok(ResultCode::SUCCESS)
     }
 
     fn build_report(&self, stop_reason: StopReason, total_steps: u64) -> RunReport {
@@ -3360,5 +3427,125 @@ mod tests {
         assert_eq!(observed_after.len(), 1);
         assert_eq!(observed_after[0].svc_breaks, 1);
         assert_eq!(observed_after[0].total_ticks, 4);
+    }
+
+    #[test]
+    fn get_thread_context3_reads_live_modified_registers_from_paused_thread() {
+        let entry = GuestVAddr::new(0x0800_1000);
+        let (mut m, main_h) = build_machine(entry, MockRunnerEnv::new(), RunnerConfig::default());
+
+        // Create and start a second thread, then modify its live registers in ThreadExecState.
+        let stack_top = GuestVAddr::new(0x0900_0000);
+        let create = m.kernel_mut().dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry,
+                arg: 0x1111,
+                stack_top,
+                tls_addr: GuestVAddr::new(0x0901_0000),
+                priority: 44,
+                ideal_core: 1,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(t2_gh) = create.payload else {
+            panic!("expected thread handle");
+        };
+        let t2_obj = m
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(t2_gh.raw())
+            .unwrap();
+        let mut t2_ctx = CpuContext::default();
+        assert!(t2_ctx.set_gpr(0, 0xCAFE_BABE_1234_5678));
+        assert!(t2_ctx.set_gpr(5, 0xDEAD_BEEF));
+        t2_ctx.sp = 0x08FF_F800;
+        t2_ctx.pc = GuestVAddr::new(0x0800_1234);
+        t2_ctx.tpidr_el0 = 0x0902_0000;
+        m.register_thread(t2_obj, t2_ctx, GuestVAddr::new(0x0901_0000));
+        assert_eq!(
+            m.kernel_mut()
+                .dispatch_svc(
+                    main_h,
+                    SvcRequest::StartThread {
+                        handle: t2_gh.raw()
+                    },
+                    None,
+                )
+                .result,
+            ResultCode::SUCCESS
+        );
+
+        // Pause t2 via SetThreadActivity(Paused) and read its live context via GetThreadContext3.
+        let mut caller_ctx = CpuContext::default();
+        assert!(caller_ctx.set_gpr(0, u64::from(t2_gh.raw())));
+        assert!(caller_ctx.set_gpr(1, 1)); // ThreadActivity::Paused
+        m.core.set_context(&caller_ctx).unwrap();
+        assert_eq!(
+            m.dispatch_halt(HaltReason::Svc { imm: 0x32 }, main_h)
+                .unwrap(),
+            None
+        );
+        assert_eq!(m.core.context().unwrap().gpr(0).unwrap(), 0);
+        assert_eq!(m.count_blocked_threads(), 1);
+
+        let out_va = GuestVAddr::new(0x2000_0000);
+        m.env.map_ram(out_va, &[0_u8; 0x320]);
+        assert!(caller_ctx.set_gpr(0, out_va.get()));
+        assert!(caller_ctx.set_gpr(1, u64::from(t2_gh.raw())));
+        m.core.set_context(&caller_ctx).unwrap();
+        assert_eq!(
+            m.dispatch_halt(HaltReason::Svc { imm: 0x33 }, main_h)
+                .unwrap(),
+            None
+        );
+        assert_eq!(m.core.context().unwrap().gpr(0).unwrap(), 0);
+
+        let mut raw = [0_u8; 0x320];
+        m.env.hle_memory().read_bytes(out_va, &mut raw).unwrap();
+        let read_u64 = |off: usize| -> u64 {
+            let slice = raw.get(off..off.saturating_add(8)).unwrap();
+            u64::from_le_bytes(slice.try_into().unwrap())
+        };
+        assert_eq!(read_u64(0x00), 0xCAFE_BABE_1234_5678);
+        assert_eq!(read_u64(0x28), 0xDEAD_BEEF);
+        assert_eq!(read_u64(0xF8), 0x08FF_F800);
+        assert_eq!(read_u64(0x100), 0x0800_1234);
+        assert_eq!(read_u64(0x318), 0x0902_0000);
+    }
+}
+
+fn encode_a64_thread_context(ctx: &CpuContext) -> [u8; 0x320] {
+    let mut out = [0_u8; 0x320];
+    for i in 0_usize..31 {
+        let off = i.saturating_mul(8);
+        write_le_u64(&mut out, off, ctx.x.get(i).copied().unwrap_or(0));
+    }
+    write_le_u64(&mut out, 0xF8, ctx.sp);
+    write_le_u64(&mut out, 0x100, ctx.pc.get());
+    write_le_u32(&mut out, 0x108, ctx.pstate.raw());
+    for i in 0_usize..32 {
+        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
+        let val = ctx.v.get(i).copied().unwrap_or(0);
+        if let Some(dst) = out.get_mut(off..off.saturating_add(16)) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    write_le_u32(&mut out, 0x310, ctx.fpcr.raw());
+    write_le_u32(&mut out, 0x314, ctx.fpsr.raw());
+    write_le_u64(&mut out, 0x318, ctx.tpidr_el0);
+    out
+}
+
+fn write_le_u64(buf: &mut [u8], offset: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_le_u32(buf: &mut [u8], offset: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
+        dst.copy_from_slice(&val.to_le_bytes());
     }
 }

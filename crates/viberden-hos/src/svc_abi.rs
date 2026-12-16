@@ -111,6 +111,14 @@ pub enum SvcOutcome {
     },
     /// `svcExitProcess` terminated the guest process cleanly.
     ProcessExited,
+    /// `svcGetThreadContext3` requires the runner to read live registers of `target` and write
+    /// the `0x320`-byte `Svc::ThreadContext` to `out_context`.
+    GetThreadContext3 {
+        /// Target paused `KThread` kernel object handle.
+        target: KernelObjectHandle,
+        /// Destination guest virtual address.
+        out_context: GuestVAddr,
+    },
     /// `svcBreak` halted guest execution.
     GuestBreak(BreakEvent),
     /// Unknown/unimplemented SVC halted execution because `halt_on_unimplemented_svc` was set.
@@ -436,33 +444,10 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         SvcId::UnmapTransferMemory => {
             handle_unmap_transfer_memory(spec, &ins, caller, ctx, kernel, host)
         }
-        SvcId::FlushEntireDataCache => {
-            let _ = kernel.dispatch_svc(caller, SvcRequest::FlushEntireDataCache, None);
-            Ok(SvcOutcome::Continue)
-        }
-        SvcId::FlushDataCache => {
-            let resp = kernel.dispatch_svc(
-                caller,
-                SvcRequest::FlushDataCache {
-                    addr: GuestVAddr::new(ins[0]),
-                    size: ByteLen::new(ins[1]),
-                },
-                None,
-            );
-            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
-            Ok(SvcOutcome::Continue)
-        }
-        SvcId::FlushProcessDataCache => {
-            let resp = kernel.dispatch_svc(
-                caller,
-                SvcRequest::FlushProcessDataCache {
-                    handle: as_u32(ins[0]),
-                    addr: GuestVAddr::new(ins[1]),
-                    size: ByteLen::new(ins[2]),
-                },
-                None,
-            );
-            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+        SvcId::FlushEntireDataCache
+        | SvcId::FlushDataCache
+        | SvcId::FlushProcessDataCache => {
+            dispatch_cache_abi(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
         }
         SvcId::CreateTransferMemory => {
@@ -500,8 +485,7 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             Ok(SvcOutcome::Continue)
         }
         SvcId::GetThreadContext3 => {
-            handle_get_thread_context3(spec, &ins, caller, ctx, kernel, hle_mem);
-            Ok(SvcOutcome::Continue)
+            Ok(handle_get_thread_context3(spec, &ins, caller, ctx, kernel))
         }
         SvcId::SignalEvent
         | SvcId::ClearEvent
@@ -1408,8 +1392,8 @@ fn handle_map_physical_memory<R: SvcRegFile, H: SvcHostOps>(
 
         let receipt = match host.zero_physical(
             reservation.paddr,
-            reservation.len,
-            reservation.zero_kind,
+            reservation.total_unmapped,
+            KernelZeroKind::FreshAllocationZero,
         ) {
             Ok(r) => r,
             Err(host_err) => {
@@ -1513,14 +1497,51 @@ fn handle_unmap_transfer_memory<R: SvcRegFile, H: SvcHostOps>(
     Ok(SvcOutcome::Continue)
 }
 
+fn dispatch_cache_abi<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+) {
+    match spec.id {
+        SvcId::FlushEntireDataCache => {
+            let _ = kernel.dispatch_svc(caller, SvcRequest::FlushEntireDataCache, None);
+        }
+        SvcId::FlushDataCache => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::FlushDataCache {
+                    addr: GuestVAddr::new(ins[0]),
+                    size: ByteLen::new(ins[1]),
+                },
+                None,
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+        }
+        SvcId::FlushProcessDataCache => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::FlushProcessDataCache {
+                    handle: as_u32(ins[0]),
+                    addr: GuestVAddr::new(ins[1]),
+                    size: ByteLen::new(ins[2]),
+                },
+                None,
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+        }
+        _ => {}
+    }
+}
+
 fn handle_get_thread_context3<R: SvcRegFile>(
     spec: &SvcAbiSpec,
     ins: &[u64; 6],
     caller: KernelObjectHandle,
     ctx: &mut R,
     kernel: &mut KernelState,
-    hle_mem: &mut dyn GuestMemoryAccess,
-) {
+) -> SvcOutcome {
     let out_context = GuestVAddr::new(ins[0]);
     let handle = as_u32(ins[1]);
     let resp = kernel.dispatch_svc(
@@ -1531,18 +1552,23 @@ fn handle_get_thread_context3<R: SvcRegFile>(
         },
         None,
     );
-    if let SvcPayload::ThreadContext(raw_ctx) = resp.payload {
-        if hle_mem
-            .write_bytes(out_context, WriterId::HleService(0), raw_ctx.as_slice())
-            .is_err()
-        {
-            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
-            return;
-        }
-        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
-    } else {
-        ctx.set_result_code(resp.result);
+    if let SvcEffect::ReadThreadContext {
+        thread,
+        out_context,
+    } = resp.effect
+    {
+        write_svc_outputs(
+            spec,
+            ctx,
+            &[u64::from(ResultCode::KERNEL_NOT_IMPLEMENTED.raw())],
+        );
+        return SvcOutcome::GetThreadContext3 {
+            target: thread,
+            out_context,
+        };
     }
+    ctx.set_result_code(resp.result);
+    SvcOutcome::Continue
 }
 
 fn handle_query_memory<R: SvcRegFile>(
@@ -4661,10 +4687,11 @@ mod tests {
         let mut tls_alloc = TlsSlotAllocator::new();
 
         // A64 MapPhysicalMemory + UnmapPhysicalMemory.
+        kernel.set_system_resource_size(0x20_0000);
         let alias_va = kernel.page_table().alias_region().start;
         let mut ctx = CpuContext::default();
-        ctx.set_gpr(0, alias_va.get()).unwrap();
-        ctx.set_gpr(1, 0x20_0000).unwrap();
+        assert!(ctx.set_gpr(0, alias_va.get()));
+        assert!(ctx.set_gpr(1, 0x20_0000));
         handle_svc(
             u16::from(SvcId::MapPhysicalMemory.as_u8()),
             main_h,
@@ -4684,8 +4711,8 @@ mod tests {
             0x20_0000
         );
 
-        ctx.set_gpr(0, alias_va.get()).unwrap();
-        ctx.set_gpr(1, 0x20_0000).unwrap();
+        assert!(ctx.set_gpr(0, alias_va.get()));
+        assert!(ctx.set_gpr(1, 0x20_0000));
         handle_svc(
             u16::from(SvcId::UnmapPhysicalMemory.as_u8()),
             main_h,
@@ -4703,7 +4730,7 @@ mod tests {
         assert_eq!(kernel.page_table().mapped_physical_memory_size().get(), 0);
 
         // A64 SynchronizePreemptionState & FlushEntireDataCache preserve X0.
-        ctx.set_gpr(0, 0x1234_5678).unwrap();
+        assert!(ctx.set_gpr(0, 0x1234_5678));
         handle_svc(
             u16::from(SvcId::SynchronizePreemptionState.as_u8()),
             main_h,

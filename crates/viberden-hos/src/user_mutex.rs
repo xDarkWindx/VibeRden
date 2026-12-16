@@ -479,14 +479,7 @@ pub fn wait_for_address(
         )?),
     };
 
-    scheduler.block_on_condvar(
-        objects,
-        params.current_thread,
-        params.addr,
-        GuestVAddr::ZERO,
-        0,
-        wake_tick,
-    )
+    scheduler.block_on_address_arbiter(objects, params.current_thread, params.addr, wake_tick)
 }
 
 /// Implements Horizon `svcSignalToAddress`.
@@ -531,12 +524,15 @@ pub fn signal_to_address(
     };
     let mut signaled = 0usize;
     while signaled < limit {
-        let Some(waiter) = scheduler.peek_condvar_waiter(objects, addr) else {
+        let Some(waiter) = scheduler.peek_address_arbiter_waiter(objects, addr) else {
             break;
         };
-        scheduler.remove_condvar_waiter(waiter);
-        scheduler.wake_thread(objects, waiter, ResultCode::SUCCESS)?;
+        scheduler.remove_address_arbiter_waiter(waiter);
+        scheduler.wake_thread_no_reschedule(objects, waiter, ResultCode::SUCCESS)?;
         signaled = signaled.saturating_add(1);
+    }
+    if signaled > 0 {
+        scheduler.reschedule(objects);
     }
 
     Ok(signaled)
@@ -567,30 +563,24 @@ fn compute_modify_by_waiting_count(
     value: i32,
     count: i32,
 ) -> i32 {
-    let mut waiter_count = 0usize;
-    let _ = objects.try_for_each(|_, obj| {
-        if obj
-            .as_thread()
-            .is_some_and(|t| t.waiting_condvar_addr == Some(addr))
-        {
-            waiter_count = waiter_count.saturating_add(1);
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    let _ = scheduler;
-
     if count <= 0 {
-        if waiter_count > 0 {
+        let has_waiter = scheduler.count_address_arbiter_waiters_up_to(objects, addr, 1) > 0;
+        if has_waiter {
             value.wrapping_sub(2)
         } else {
             value.wrapping_add(1)
         }
-    } else if waiter_count == 0 {
-        value.wrapping_add(1)
-    } else if waiter_count <= usize::try_from(count).unwrap_or(usize::MAX) {
-        value.wrapping_sub(1)
     } else {
-        value
+        let limit = usize::try_from(count).unwrap_or(usize::MAX);
+        let cap = limit.saturating_add(1);
+        let waiter_count = scheduler.count_address_arbiter_waiters_up_to(objects, addr, cap);
+        if waiter_count == 0 {
+            value.wrapping_add(1)
+        } else if waiter_count <= limit {
+            value.wrapping_sub(1)
+        } else {
+            value
+        }
     }
 }
 

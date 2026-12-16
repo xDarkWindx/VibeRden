@@ -2549,6 +2549,26 @@ mod tests {
                 .resolve_without_pseudo(tmem_gh)
                 .is_ok()
         );
+        assert_eq!(host.published_batches.len(), 8);
+
+        // Close TransferMemory handle so SetHeapSize shrink is no longer blocked by LOCKED.
+        let mut close_ctx = CpuContext::default();
+        close_ctx.x[0] = u64::from(tmem_gh);
+        handle_svc(
+            u16::from(SvcId::CloseHandle.as_u8()),
+            main_h,
+            tls_va,
+            &mut close_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(close_ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        assert_eq!(host.published_batches.len(), 9);
 
         // 0x01 SetHeapSize shrink to 0 -> publishes unmap batch + invalidates icache
         let mut ctx = CpuContext::default();
@@ -2568,7 +2588,7 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(ctx.x[1], heap_base.get());
-        assert_eq!(host.published_batches.len(), 8);
+        assert_eq!(host.published_batches.len(), 10);
         assert_eq!(
             host.icache_invalidations.last().copied(),
             Some((heap_base, ByteLen::new(HOS_REGION_ALIGNMENT)))

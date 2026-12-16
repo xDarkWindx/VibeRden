@@ -194,7 +194,7 @@ pub fn collect_resources(
                     inputs.insert(attr);
                 }
                 Inst::LoadAttrIndexed { .. } => {
-                    for slot in 0..16 {
+                    for slot in 0..32 {
                         for comp in 0..4 {
                             inputs.insert(AttrId::Generic(slot, comp));
                         }

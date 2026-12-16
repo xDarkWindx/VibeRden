@@ -1167,6 +1167,16 @@ impl LowerCtx<'_> {
         }
         let mut val = if is_indexed {
             let byte_offset = self.read_u32(index_reg);
+            for slot in 0..32u8 {
+                let modes = self.header.ps_generic_imap(slot);
+                if let Some(mode) = modes.iter().copied().find(|&m| m != PixelImap::Unused) {
+                    self.program
+                        .resources
+                        .input_generic_imap
+                        .entry(slot)
+                        .or_insert(mode);
+                }
+            }
             let mut v = self.emit(
                 Some(IrType::F32),
                 Inst::LoadAttrIndexed {

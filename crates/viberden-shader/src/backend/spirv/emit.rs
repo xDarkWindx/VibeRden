@@ -1555,7 +1555,7 @@ fn emit_load_attr_indexed_inst(
     let c4 = b.const_u32(4);
     let c2 = b.const_u32(2);
     let c3 = b.const_u32(3);
-    let c15 = b.const_u32(15);
+    let c31 = b.const_u32(31);
     let raw_slot = b.alloc_id();
     push_op(
         &mut b.body,
@@ -1566,7 +1566,7 @@ fn emit_load_attr_indexed_inst(
     push_op(
         &mut b.body,
         OP_EXT_INST,
-        &[b.ty_u32, slot, b.glsl_ext_id, GLSL_UMIN, raw_slot, c15],
+        &[b.ty_u32, slot, b.glsl_ext_id, GLSL_UMIN, raw_slot, c31],
     );
     let word_off = b.alloc_id();
     push_op(
@@ -1647,7 +1647,7 @@ fn emit_load_attr_indexed_inst(
         OP_VECTOR_EXTRACT_DYNAMIC,
         &[b.ty_f32, acc, first_vec, comp],
     );
-    for s in 1u8..16u8 {
+    for s in 1u8..32u8 {
         let s_vec = load_slot_vec4(b, s)?;
         let s_comp = b.alloc_id();
         push_op(
@@ -4498,5 +4498,72 @@ mod tests {
         cfg_vs.vertex_input_types[0] = VertexInputType::Uint;
         let spv_vs = emit_spirv_with_config(&vs, &DeviceCaps::default(), &cfg_vs).unwrap();
         validate_spirv_structure(&spv_vs).unwrap();
+    }
+
+    #[test]
+    fn emit_spirv_load_attr_indexed_supports_32_slots_and_sph_interp() {
+        use crate::frontend::maxwell::pack_bundles;
+        use crate::header::MaxwellHeader;
+        use crate::translate_maxwell_to_spirv;
+
+        let hdr_bytes = MaxwellHeader::synthetic_fragment(
+            &[
+                (20, [PixelImap::Constant; 4]),
+                (21, [PixelImap::ScreenLinear; 4]),
+            ],
+            0xF,
+            false,
+        );
+        let pt = 7u64 << 16;
+        let mov_r4 = (0x0100u64 << 48) | (0x1C0u64 << 20) | pt | (0x0Fu64 << 12) | 4;
+        let ipa_idx = (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | pt | (4u64 << 8);
+        let exit = (0xE300u64 << 48) | pt | 0x0F;
+        let mut stream = hdr_bytes.to_vec();
+        stream.extend_from_slice(&pack_bundles(&[mov_r4, ipa_idx, exit]));
+
+        let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+        validate_spirv_structure(&res.spirv).unwrap();
+        // All 32 generic attribute slots (0..32) are declared as inputs.
+        assert_eq!(
+            res.resources.input_generic_imap.get(&20),
+            Some(&PixelImap::Constant)
+        );
+        assert_eq!(
+            res.resources.input_generic_imap.get(&21),
+            Some(&PixelImap::ScreenLinear)
+        );
+        let insts = spv_insts(&res.spirv);
+        let loc_20 = insts
+            .iter()
+            .find_map(|&(op, ref w)| {
+                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&20))
+                    .then(|| w[0])
+            })
+            .expect("Location 20 must be declared");
+        let loc_21 = insts
+            .iter()
+            .find_map(|&(op, ref w)| {
+                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&21))
+                    .then(|| w[0])
+            })
+            .expect("Location 21 must be declared");
+        let loc_31 = insts
+            .iter()
+            .find_map(|&(op, ref w)| {
+                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&31))
+                    .then(|| w[0])
+            })
+            .expect("Location 31 must be declared");
+        assert_ne!(loc_31, 0);
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ref w)| op == OP_DECORATE && w == &[loc_20, DEC_FLAT])
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ref w)| op == OP_DECORATE && w == &[loc_21, DEC_NO_PERSPECTIVE])
+        );
     }
 }

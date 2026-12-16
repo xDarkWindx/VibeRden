@@ -3655,6 +3655,7 @@ mod tests {
             mip_regions: Vec::new(),
             guest_footprint: 16,
             pixels: Arc::from(vec![0u8; 16]),
+            content_id: 0,
         };
         let base_decoded = make_decoded();
         assert!(validate_compute_tic_view(&base_tic, &base_decoded).is_ok());

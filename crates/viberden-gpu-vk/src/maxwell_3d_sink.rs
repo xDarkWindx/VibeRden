@@ -45,14 +45,14 @@ use crate::kepler_compute_sink::{
     validate_storage_image_format_compat, write_storage_image_readback_to_bus,
 };
 use crate::maxwell_3d::{
-    MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType,
-    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
-    Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
-    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
-    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
-    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk, map_tic_format_to_vk,
-    map_zeta_format_to_host_depth, save_pipeline_cache_to_disk, tic_format_aspect,
-    translate_config_for_rts, validate_texture_view_geometry,
+    DrawKind, FusedDrawRequest, MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc,
+    Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
+    Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
+    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
+    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
+    PipelineCacheIdentity, is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk,
+    map_tic_format_to_vk, map_zeta_format_to_host_depth, save_pipeline_cache_to_disk,
+    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -131,6 +131,7 @@ pub struct DecodedTexture2d {
     pub mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pub normalized_coords: bool,
     pub guest_range: Option<viberden_gpu_core::GpuVAddrRange>,
+    pub content_id: u64,
     pub pixels: Arc<[u8]>,
     pub sampler: Maxwell3dSamplerConfig,
 }
@@ -1251,6 +1252,7 @@ pub(crate) struct TicDecodedData {
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pub(crate) guest_footprint: u64,
+    pub(crate) content_id: u64,
     pub(crate) pixels: Arc<[u8]>,
 }
 
@@ -1671,6 +1673,7 @@ fn read_tic_texture_data_with_reader(
         swizzle,
         mip_regions,
         guest_footprint,
+        content_id: 0,
         pixels: Arc::from(pixels),
     })
 }
@@ -1785,7 +1788,7 @@ struct TextureDecodeCacheKey {
 struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
-    content_hash: u64,
+    content_hash: (u64, u64),
     decoded: TicDecodedData,
 }
 
@@ -1794,6 +1797,7 @@ struct TextureDecodeCache {
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     total_bytes: usize,
     seq: u64,
+    next_content_id: u64,
     hits: u64,
     misses: u64,
 }
@@ -1802,19 +1806,36 @@ const fn is_cacheable_texture_footprint(len: usize) -> bool {
     len > 0 && len <= MAX_TEXTURE_DECODE_CACHE_BYTES
 }
 
+fn fnv1a_64_fast_alt(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0x517c_c1b7_2722_0a95;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        hash ^= u64::from_le_bytes(chunk).rotate_left(17);
+        hash = hash.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    }
+    for &b in rem {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    }
+    hash
+}
+
 impl TextureDecodeCache {
     fn read_and_hash_guest_bytes(
         address: GpuVAddr,
         footprint: u64,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Option<(Vec<u8>, u64)> {
+    ) -> Option<(Vec<u8>, (u64, u64))> {
         let len = usize::try_from(footprint).ok()?;
         if !is_cacheable_texture_footprint(len) {
             return None;
         }
         let mut raw = vec![0u8; len];
         bus.read_gpu(address, &mut raw).ok()?;
-        let hash = crate::maxwell_3d::fnv1a_64(&raw);
+        let hash = (
+            crate::maxwell_3d::fnv1a_64_fast(&raw),
+            fnv1a_64_fast_alt(&raw),
+        );
         Some((raw, hash))
     }
 
@@ -1823,8 +1844,8 @@ impl TextureDecodeCache {
         key: TextureDecodeCacheKey,
         seq: u64,
         footprint: u64,
-        content_hash: u64,
-        decoded: TicDecodedData,
+        content_hash: (u64, u64),
+        decoded: &mut TicDecodedData,
     ) {
         let entry_bytes = decoded.pixels.len();
         if !is_cacheable_texture_footprint(entry_bytes) {
@@ -1847,6 +1868,11 @@ impl TextureDecodeCache {
                     .saturating_sub(removed.decoded.pixels.len());
             }
         }
+        self.next_content_id = self.next_content_id.wrapping_add(1);
+        if self.next_content_id == 0 {
+            self.next_content_id = 1;
+        }
+        decoded.content_id = self.next_content_id;
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             key,
@@ -1854,7 +1880,7 @@ impl TextureDecodeCache {
                 last_used: seq,
                 footprint,
                 content_hash,
-                decoded,
+                decoded: decoded.clone(),
             },
         );
     }
@@ -1888,11 +1914,11 @@ impl TextureDecodeCache {
                 return Ok(entry.decoded.clone());
             }
             let base = tic.address.get();
-            let decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
+            let mut decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
                 read_from_snapshot(base, &raw_guest, va, dst)
             })?;
             self.misses = self.misses.saturating_add(1);
-            self.insert_entry(key, seq, footprint, content_hash, decoded.clone());
+            self.insert_entry(key, seq, footprint, content_hash, &mut decoded);
             return Ok(decoded);
         }
         let decoded = read_tic_texture_data(tic, bus)?;
@@ -1972,6 +1998,7 @@ fn make_null_decoded_texture_2d(
         mip_regions,
         normalized_coords: true,
         guest_range: None,
+        content_id: 0,
         pixels: Arc::from(pixels),
         sampler,
     }
@@ -2128,6 +2155,7 @@ fn fetch_maxwell_textures_2d_with_cache(
             mip_regions: decoded.mip_regions,
             normalized_coords: tic.normalized_coords,
             guest_range,
+            content_id: decoded.content_id,
             pixels: decoded.pixels,
             sampler,
         });
@@ -2167,6 +2195,18 @@ fn rt_pixel_width_and_format(
 pub fn write_rt_readback_to_bus(
     rt: &Maxwell3dRenderTarget,
     native_pixels: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    write_rt_readback_with_swizzled(rt, native_pixels, None, bus)
+}
+
+/// Writes native target-format readback bytes from Vulkan back into guest GPU RAM for `rt`,
+/// reusing `pre_read_swizzled` when its length matches the block-linear footprint to avoid
+/// re-reading guest RAM.
+pub fn write_rt_readback_with_swizzled(
+    rt: &Maxwell3dRenderTarget,
+    native_pixels: &[u8],
+    pre_read_swizzled: Option<Vec<u8>>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
@@ -2224,8 +2264,14 @@ pub fn write_rt_readback_to_bus(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut swizzled = vec![0u8; foot_usize];
-            bus.read_gpu(rt.address, &mut swizzled)?;
+            let mut swizzled = match pre_read_swizzled {
+                Some(buf) if buf.len() == foot_usize => buf,
+                _ => {
+                    let mut buf = vec![0u8; foot_usize];
+                    bus.read_gpu(rt.address, &mut buf)?;
+                    buf
+                }
+            };
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -2255,6 +2301,15 @@ pub fn read_rt_pixels_from_bus(
     rt: &Maxwell3dRenderTarget,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
+    read_rt_pixels_with_swizzled(rt, bus).map(|(linear, _)| linear)
+}
+
+/// Reads tightly-packed native target-format pixels from guest GPU RAM for `rt`, also returning
+/// the raw block-linear buffer when `rt.layout` is `BlockLinear` so writeback can avoid re-reading.
+pub fn read_rt_pixels_with_swizzled(
+    rt: &Maxwell3dRenderTarget,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), GpuExecError> {
     let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
     let row_bytes = pixel_width
         .checked_mul(format.bytes_per_pixel())
@@ -2291,7 +2346,7 @@ pub fn read_rt_pixels_from_bus(
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
                 bus.read_gpu(GpuVAddr::new(src_va), dst_row)?;
             }
-            Ok(linear)
+            Ok((linear, None))
         }
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
@@ -2327,7 +2382,7 @@ pub fn read_rt_pixels_from_bus(
                 reverse_linear_rows: false,
             };
             unswizzle_subrect(&mut linear, &tiled, rect)?;
-            Ok(linear)
+            Ok((linear, Some(tiled)))
         }
     }
 }
@@ -2370,12 +2425,21 @@ fn read_zeta_raw_from_bus(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(MaxwellZetaFormat, Vec<u8>), GpuExecError> {
+    read_zeta_raw_with_swizzled(zeta, bus).map(|(fmt, raw, _)| (fmt, raw))
+}
+
+type ZetaRawWithSwizzled = (MaxwellZetaFormat, Vec<u8>, Option<Vec<u8>>);
+
+fn read_zeta_raw_with_swizzled(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<ZetaRawWithSwizzled, GpuExecError> {
     let (fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
-    let linear = match zeta.layout {
+    match zeta.layout {
         Maxwell3dSurfaceLayout::Linear => {
             let mut buf = vec![0u8; total_usize];
             bus.read_gpu(zeta.address, &mut buf)?;
-            buf
+            Ok((fmt, buf, None))
         }
         Maxwell3dSurfaceLayout::BlockLinear {
             block_height_log2,
@@ -2411,15 +2475,23 @@ fn read_zeta_raw_from_bus(
                 reverse_linear_rows: false,
             };
             unswizzle_subrect(&mut linear, &tiled, rect)?;
-            linear
+            Ok((fmt, linear, Some(tiled)))
         }
-    };
-    Ok((fmt, linear))
+    }
 }
 
 fn write_zeta_raw_to_bus(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     bytes: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    write_zeta_raw_with_swizzled(zeta, bytes, None, bus)
+}
+
+fn write_zeta_raw_with_swizzled(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    bytes: &[u8],
+    pre_read_swizzled: Option<Vec<u8>>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let (_fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
@@ -2442,8 +2514,14 @@ fn write_zeta_raw_to_bus(
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
-            let mut swizzled = vec![0u8; foot_usize];
-            bus.read_gpu(zeta.address, &mut swizzled)?;
+            let mut swizzled = match pre_read_swizzled {
+                Some(buf) if buf.len() == foot_usize => buf,
+                _ => {
+                    let mut buf = vec![0u8; foot_usize];
+                    bus.read_gpu(zeta.address, &mut buf)?;
+                    buf
+                }
+            };
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -2762,53 +2840,32 @@ fn worker_tess_stages<'a>(
     }
 }
 
-fn dispatch_worker_draw_call(
-    session: &mut Maxwell3dVkSession,
-    desc: &Maxwell3dDrawDesc<'_>,
-    extra_blends: &[BlendState],
-    ssbo_refs: &[(ShaderStage, u32, &[u8])],
-    shared_ssbo_refs: &[Maxwell3dSharedSsboGroup<'_>],
-    si_refs: &[Maxwell3dStorageImageInput<'_>],
-    req: &WorkerDrawReq,
-) -> Result<crate::maxwell_3d::Maxwell3dResourceReadbacks, VkBackendError> {
-    let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
+fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
     match &req.kind {
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
-        } => session.draw_arrays_instanced_mrt_with_shared_and_tess(
-            desc,
-            tess,
-            extra_blends,
-            ssbo_refs,
-            shared_ssbo_refs,
-            si_refs,
-            *vertex_count,
-            req.instance_count,
-            *first_vertex,
-            req.first_instance,
-        ),
+        } => DrawKind::Arrays {
+            vertex_count: *vertex_count,
+            instance_count: req.instance_count,
+            first_vertex: *first_vertex,
+            first_instance: req.first_instance,
+        },
         WorkerDrawKind::Indexed {
             indices,
             index_type,
             index_count,
             first_index,
             vertex_offset,
-        } => session.draw_indexed_instanced_mrt_with_shared_and_tess(
-            desc,
-            tess,
-            extra_blends,
-            ssbo_refs,
-            shared_ssbo_refs,
-            si_refs,
+        } => DrawKind::Indexed {
             indices,
-            *index_type,
-            *index_count,
-            req.instance_count,
-            *first_index,
-            *vertex_offset,
-            req.first_instance,
-        ),
+            index_type: *index_type,
+            index_count: *index_count,
+            instance_count: req.instance_count,
+            first_index: *first_index,
+            vertex_offset: *vertex_offset,
+            first_instance: req.first_instance,
+        },
     }
 }
 
@@ -3072,45 +3129,36 @@ impl WorkerState {
 
     fn handle_draw(&mut self, req: &WorkerDrawReq) -> WorkerDrawReply {
         let session = self.ensure_session(&req.target)?;
-        for (idx, pixels) in req.initial_rt_pixels.iter().enumerate() {
-            session.upload_color_target_raw_at(idx, pixels)?;
-        }
-        session.invalidate_depth_target();
         let draw_depth_format = req
             .target
             .depth_format
             .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
-        if let Some(depth_bytes) = req.initial_depth_d32.as_deref() {
-            match draw_depth_format {
-                MaxwellDepthFormat::D32SfloatS8Uint => {
-                    session.upload_depth_target_f32(depth_bytes)?;
-                }
-                MaxwellDepthFormat::D24UnormS8Uint => {
-                    session.upload_depth_target_u24(depth_bytes)?;
-                }
-            }
-        }
-        if let Some(s8) = req.initial_stencil_u8.as_deref() {
-            session.upload_stencil_target_u8(s8)?;
-        }
-        for tex in &req.textures_2d {
-            let upload = Maxwell3dTextureUpload {
-                vk_format: tex.vk_format,
-                is_bc: tex.is_bc,
-                aspect: tex.aspect,
-                target: tex.target,
-                width: tex.width,
-                height: tex.height,
-                depth: tex.depth,
-                array_layers: tex.array_layers,
-                mip_levels: tex.mip_levels,
-                swizzle: tex.swizzle,
-                mip_regions: tex.mip_regions.clone(),
-                data: &tex.pixels,
-                sampler: tex.sampler,
-            };
-            session.upload_texture(tex.stage, tex.slot, &upload)?;
-        }
+        let textures: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)> = req
+            .textures_2d
+            .iter()
+            .map(|tex| {
+                (
+                    tex.stage,
+                    tex.slot,
+                    Maxwell3dTextureUpload {
+                        vk_format: tex.vk_format,
+                        is_bc: tex.is_bc,
+                        aspect: tex.aspect,
+                        target: tex.target,
+                        width: tex.width,
+                        height: tex.height,
+                        depth: tex.depth,
+                        array_layers: tex.array_layers,
+                        mip_levels: tex.mip_levels,
+                        swizzle: tex.swizzle,
+                        mip_regions: tex.mip_regions.clone(),
+                        data: &tex.pixels,
+                        sampler: tex.sampler,
+                    },
+                    tex.content_id,
+                )
+            })
+            .collect();
         let cbuf_refs: Vec<(ShaderStage, u32, &[u8])> = req
             .cbufs
             .iter()
@@ -3145,41 +3193,33 @@ impl WorkerState {
             .collect();
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
+        let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
+        let kind = worker_draw_kind_to_draw_kind(req);
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
-        let (ssbo_readbacks, storage_image_readbacks) =
-            crate::maxwell_3d::with_pretranslated_draw_stages(
-                req.vs_pretranslated.clone(),
-                req.fs_pretranslated.clone(),
-                || {
-                    dispatch_worker_draw_call(
-                        session,
-                        &desc,
-                        extra_blends,
-                        &ssbo_refs,
-                        &shared_ssbo_refs,
-                        &si_refs,
-                        req,
-                    )
-                },
-            )?;
-        let mut color_raw = Vec::with_capacity(req.target.formats.len());
-        for idx in 0..req.target.formats.len() {
-            color_raw.push(session.readback_color_raw_at(idx)?);
-        }
-        let depth = if req.readback_depth {
-            Some(match draw_depth_format {
-                MaxwellDepthFormat::D32SfloatS8Uint => session.readback_depth_f32()?,
-                MaxwellDepthFormat::D24UnormS8Uint => session.readback_depth_u24()?,
-            })
-        } else {
-            None
-        };
-        let stencil = if req.readback_stencil {
-            Some(session.readback_stencil_u8()?)
-        } else {
-            None
-        };
+        let out = crate::maxwell_3d::with_pretranslated_draw_stages(
+            req.vs_pretranslated.clone(),
+            req.fs_pretranslated.clone(),
+            || {
+                session.execute_draw_fused(FusedDrawRequest {
+                    initial_rt_pixels: &req.initial_rt_pixels,
+                    depth_format: draw_depth_format,
+                    initial_depth: req.initial_depth_d32.as_deref(),
+                    initial_stencil: req.initial_stencil_u8.as_deref(),
+                    textures: &textures,
+                    desc: &desc,
+                    tessellation: tess,
+                    extra_blend_states: extra_blends,
+                    ssbos: &ssbo_refs,
+                    shared_ssbos: &shared_ssbo_refs,
+                    storage_images: &si_refs,
+                    kind,
+                    readback_color_count: req.target.formats.len(),
+                    readback_depth: req.readback_depth,
+                    readback_stencil: req.readback_stencil,
+                })
+            },
+        )?;
         let evicted = session.pipelines_evicted();
         let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         let oob_draws = session.oob_vertex_index_draws();
@@ -3198,11 +3238,11 @@ impl WorkerState {
             merge_depth_fallback_logs(&mut logs, &session_logs);
         }
         Ok((
-            color_raw,
-            depth,
-            stencil,
-            ssbo_readbacks,
-            storage_image_readbacks,
+            out.color_raw,
+            out.depth,
+            out.stencil,
+            out.ssbo_readbacks,
+            out.storage_image_readbacks,
         ))
     }
 
@@ -5414,6 +5454,7 @@ type InitialZetaState = (
         viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
         MaxwellZetaFormat,
         Vec<u8>,
+        Option<Vec<u8>>,
     )>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
@@ -5489,7 +5530,7 @@ fn fetch_initial_zeta_for_draw(
         let zeta = cmd
             .zeta
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-        let (zeta_fmt, raw_zeta) = read_zeta_raw_from_bus(&zeta, bus)?;
+        let (zeta_fmt, raw_zeta, swizzled_zeta) = read_zeta_raw_with_swizzled(&zeta, bus)?;
         let (d32, s8) = unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, need_depth, stencil_enable)?;
         let cropped_d32 = d32.map(|v| {
             if zeta.width == fb_w && zeta.height == fb_h {
@@ -5505,13 +5546,17 @@ fn fetch_initial_zeta_for_draw(
                 crop_linear_rect(&v, zeta.width, fb_w, fb_h, 1)
             }
         });
-        (Some((zeta, zeta_fmt, raw_zeta)), cropped_d32, cropped_s8)
+        (
+            Some((zeta, zeta_fmt, raw_zeta, swizzled_zeta)),
+            cropped_d32,
+            cropped_s8,
+        )
     } else {
         (None, None, None)
     };
     let depth_format = zeta_state
         .as_ref()
-        .map_or(Ok(MaxwellDepthFormat::D32SfloatS8Uint), |(_, fmt, _)| {
+        .map_or(Ok(MaxwellDepthFormat::D32SfloatS8Uint), |(_, fmt, _, _)| {
             map_zeta_host_depth(*fmt)
         })?;
     Ok((
@@ -5772,7 +5817,11 @@ fn map_draw_blend_states(
     Ok(blend_states)
 }
 
-type RtPixelReadback = (Vec<Option<Vec<u8>>>, Vec<Vec<u8>>);
+type RtPixelReadback = (
+    Vec<Option<Vec<u8>>>,
+    Vec<Vec<u8>>,
+    Vec<Option<Vec<u8>>>,
+);
 
 fn read_all_rt_pixels(
     rts: &[Maxwell3dRenderTarget],
@@ -5782,8 +5831,10 @@ fn read_all_rt_pixels(
 ) -> Result<RtPixelReadback, GpuExecError> {
     let mut full_rt_pixels = Vec::with_capacity(rts.len());
     let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
+    let mut swizzled_rt_pixels = Vec::with_capacity(rts.len());
     for rt in rts {
-        let full = read_rt_pixels_from_bus(rt, bus)?;
+        let (full, swizzled) = read_rt_pixels_with_swizzled(rt, bus)?;
+        swizzled_rt_pixels.push(swizzled);
         let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
         if rt_w == fb_w && rt.height == fb_h {
             full_rt_pixels.push(None);
@@ -5795,7 +5846,7 @@ fn read_all_rt_pixels(
             cropped_rt_pixels.push(cropped);
         }
     }
-    Ok((full_rt_pixels, cropped_rt_pixels))
+    Ok((full_rt_pixels, cropped_rt_pixels, swizzled_rt_pixels))
 }
 
 const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
@@ -6030,7 +6081,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut self.texture_cache,
             &self.null_texture_bindings,
         )?;
-        let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
+        let (mut zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(
                 cmd,
                 depth_state,
@@ -6044,7 +6095,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &fetched_ssbos.ranges,
             &textures_2d,
             &ctx.rts,
-            zeta_state.as_ref().map(|(z, _, _)| *z),
+            zeta_state.as_ref().map(|(z, _, _, _)| *z),
             bus,
             &mut self.ssbo_alias_rejects,
         )?;
@@ -6061,7 +6112,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 op: "maxwell3d_sink_msaa_draw",
             });
         }
-        let (mut full_rt_pixels, initial_rt_pixels) =
+        let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) =
             read_all_rt_pixels(&ctx.rts, ctx.pixel_width, ctx.height, bus)?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
@@ -6128,9 +6179,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         }
         let (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks, storage_img_readbacks) =
             self.finish_worker_reply(reply_rx.recv())?;
+        if !ssbo_writebacks.is_empty() || !storage_img_writebacks.is_empty() {
+            swizzled_rt_pixels.fill(None);
+            if let Some((_, _, _, swizzled_zeta)) = zeta_state.as_mut() {
+                *swizzled_zeta = None;
+            }
+        }
         write_draw_readbacks_to_bus(
             &ctx.rts,
             &mut full_rt_pixels,
+            &mut swizzled_rt_pixels,
             ctx.pixel_width,
             ctx.height,
             zeta_state,
@@ -6165,6 +6223,13 @@ type DrawReplyPayload = (
     Vec<(u32, Vec<u8>)>,
 );
 
+type ZetaWritebackState = (
+    viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
+    MaxwellZetaFormat,
+    Vec<u8>,
+    Option<Vec<u8>>,
+);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "writes back color, depth/stencil, and SSBO readbacks with min-extent subrect merging"
@@ -6172,13 +6237,10 @@ type DrawReplyPayload = (
 fn write_draw_readbacks_to_bus(
     rts: &[Maxwell3dRenderTarget],
     full_rt_pixels: &mut [Option<Vec<u8>>],
+    swizzled_rt_pixels: &mut [Option<Vec<u8>>],
     fb_w: u32,
     fb_h: u32,
-    zeta_state: Option<(
-        viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
-        MaxwellZetaFormat,
-        Vec<u8>,
-    )>,
+    zeta_state: Option<ZetaWritebackState>,
     ssbo_writebacks: &[SsboWritebackEntry],
     (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks): DrawReplyPayload,
     bus: &mut dyn GpuMemoryBus,
@@ -6201,23 +6263,25 @@ fn write_draw_readbacks_to_bus(
             })?;
         }
     }
-    for ((rt, raw), full) in rts
+    for (idx, ((rt, raw), full)) in rts
         .iter()
         .zip(rt_pixels_out.iter())
         .zip(full_rt_pixels.iter_mut())
+        .enumerate()
     {
+        let pre_swizzled = swizzled_rt_pixels.get_mut(idx).and_then(Option::take);
         let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
         if rt_w == fb_w && rt.height == fb_h {
-            write_rt_readback_to_bus(rt, raw, bus)?;
+            write_rt_readback_with_swizzled(rt, raw, pre_swizzled, bus)?;
         } else if let Some(full) = full.as_mut() {
             let bpp = usize::try_from(fmt.bytes_per_pixel()).unwrap_or(4);
             merge_linear_rect(full, rt_w, raw, fb_w, fb_h, bpp);
-            write_rt_readback_to_bus(rt, full, bus)?;
+            write_rt_readback_with_swizzled(rt, full, pre_swizzled, bus)?;
         } else {
-            write_rt_readback_to_bus(rt, raw, bus)?;
+            write_rt_readback_with_swizzled(rt, raw, pre_swizzled, bus)?;
         }
     }
-    if let Some((zeta, zeta_fmt, mut raw_zeta)) = zeta_state
+    if let Some((zeta, zeta_fmt, mut raw_zeta, swizzled_zeta)) = zeta_state
         && (depth_out.is_some() || stencil_out.is_some())
     {
         if zeta.width == fb_w && zeta.height == fb_h {
@@ -6247,7 +6311,7 @@ fn write_draw_readbacks_to_bus(
                 full_s.as_deref(),
             )?;
         }
-        write_zeta_raw_to_bus(&zeta, &raw_zeta, bus)?;
+        write_zeta_raw_with_swizzled(&zeta, &raw_zeta, swizzled_zeta, bus)?;
     }
     Ok(())
 }
@@ -17538,6 +17602,7 @@ mod tests {
         write_draw_readbacks_to_bus(
             &[],
             &mut [],
+            &mut [],
             0,
             0,
             None,
@@ -18003,6 +18068,7 @@ mod tests {
         write_draw_readbacks_to_bus(
             &[],
             &mut [],
+            &mut [],
             0,
             0,
             None,
@@ -18031,6 +18097,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-step SSBO alias and streaming writeback test"
+    )]
     fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
         use super::{record_ssbo_alias_reject, write_draw_readbacks_to_bus};
         use viberden_shader::SsboBinding;
@@ -18167,6 +18237,7 @@ mod tests {
         rb1[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
         write_draw_readbacks_to_bus(
             &[],
+            &mut [],
             &mut [],
             0,
             0,
@@ -19118,6 +19189,7 @@ mod tests {
             mip_regions: Vec::new(),
             pixels: std::sync::Arc::from([]),
             guest_range: None,
+            content_id: 0,
             normalized_coords,
         };
         let (vs_m, fs_m) = super::compute_unnormalized_tex_masks(&[
@@ -20532,5 +20604,69 @@ mod tests {
         assert_eq!((zero_desc[0].width, zero_desc[0].height), (1, 1));
         assert_eq!(zero_desc[0].pixels.as_ref(), &[0u8, 0, 0, 0]);
         assert_eq!(zero_desc[0].sampler, Maxwell3dSamplerConfig::default());
+    }
+
+    #[test]
+    fn pre_swizzled_rt_and_zeta_writeback_preserves_padding_without_reread() {
+        struct ReadCountingBus<'a> {
+            inner: &'a mut SparseBus,
+            reads: u64,
+        }
+        impl GpuMemoryBus for ReadCountingBus<'_> {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.reads = self.reads.saturating_add(1);
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+        }
+
+        let mut bus = SparseBus::default();
+        let rt_va = 0x0080_0000u64;
+        // 2x2 RGBA8 block-linear (1 GOB = 512 bytes) with 0xAA sentinel padding.
+        bus.write_bytes(rt_va, &[0xAAu8; 512]);
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: MaxwellRtFormat::A8B8G8R8Unorm as u32,
+            layout: Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(512)).unwrap(),
+        };
+        let (initial_linear, swizzled_rt) =
+            super::read_rt_pixels_with_swizzled(&rt, &mut bus).unwrap();
+        assert_eq!(initial_linear.len(), 16);
+        let swizzled_rt = swizzled_rt.expect("BlockLinear RT must return swizzled buffer");
+        assert_eq!(swizzled_rt.len(), 512);
+
+        let new_pixels: Vec<u8> = (0..16u8).map(|i| i.wrapping_add(1)).collect();
+        let mut counting = ReadCountingBus {
+            inner: &mut bus,
+            reads: 0,
+        };
+        super::write_rt_readback_with_swizzled(&rt, &new_pixels, Some(swizzled_rt), &mut counting)
+            .unwrap();
+        assert_eq!(
+            counting.reads, 0,
+            "pre-swizzled RT writeback must not re-read guest RAM"
+        );
+
+        let read_back = super::read_rt_pixels_from_bus(&rt, &mut bus).unwrap();
+        assert_eq!(read_back, new_pixels);
+        // Verify block-linear padding bytes at the end of the GOB remained 0xAA.
+        let gob_tail = bus.read_bytes(rt_va + 496, 16);
+        assert_eq!(gob_tail, vec![0xAAu8; 16]);
     }
 }

@@ -5,6 +5,7 @@
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{
@@ -76,6 +77,9 @@ pub(crate) struct ResidentSurfaceKey {
     pub(crate) sample_count: Maxwell3dSampleCount,
     pub(crate) is_depth_stencil: bool,
     pub(crate) canonical_format: vk::Format,
+    /// Raw Maxwell guest ZETA format code (`None` for Color RTs), distinguishing e.g.
+    /// `Z24UnormS8Uint` (`0x11`) from `S8Z24Unorm` (`0x14`) when mapped to the same host `VkFormat` (`#383 [D2]`).
+    pub(crate) zeta_guest_format: Option<u32>,
 }
 
 /// Packing metadata required to read back and swizzle a resident surface to guest RAM on landing.
@@ -157,7 +161,7 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) producer_gen: u64,
     pub(crate) image_id: u64,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
@@ -456,6 +460,7 @@ mod tests {
             } else {
                 vk::Format::R8G8B8A8_UNORM
             },
+            zeta_guest_format: is_depth_stencil.then_some(0x0A),
         }
     }
 
@@ -482,7 +487,7 @@ mod tests {
             producer_gen: 1,
             image_id,
             region_write_epoch: None,
-            page_stamps: Vec::new(),
+            page_stamps: Arc::from([]),
             packing_meta: ResidentSurfacePackingMeta::Color {
                 rt: Maxwell3dRenderTarget {
                     slot: 0,
@@ -632,5 +637,28 @@ mod tests {
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].image_id, 10);
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn resident_zeta_z24s8_vs_s8z24_distinct_keys() {
+        let mut z24s8 = dummy_key(0x5000, 0x1000, true);
+        z24s8.canonical_format = vk::Format::D24_UNORM_S8_UINT;
+        z24s8.zeta_guest_format = Some(0x11);
+        let mut s8z24 = z24s8.clone();
+        s8z24.zeta_guest_format = Some(0x14);
+        assert_ne!(z24s8, s8z24);
+
+        let mut table = ResidentSurfaceTable::default();
+        let mut e1 = dummy_entry(0x5000, 0x1000, 0x1000, false, 1, true);
+        e1.key = z24s8.clone();
+        assert!(table.insert_or_replace(e1, &[]).is_empty());
+
+        let mut e2 = dummy_entry(0x5000, 0x1000, 0x1000, false, 2, true);
+        e2.key = s8z24.clone();
+        assert!(table.insert_or_replace(e2, &[]).is_empty());
+
+        assert!(table.get(&z24s8).is_some());
+        assert!(table.get(&s8z24).is_some());
+        assert_eq!(table.len(), 2);
     }
 }

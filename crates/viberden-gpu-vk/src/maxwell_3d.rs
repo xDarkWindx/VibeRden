@@ -5437,7 +5437,7 @@ pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) base_format: vk::Format,
     pub(crate) dirty_on_gpu: bool,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     pub(crate) footprint_bytes: usize,
     pub(crate) last_used_seq: u64,
 }
@@ -5452,7 +5452,7 @@ pub(crate) struct ResidentClearColorReq<'a> {
     pub(crate) clear_rect: Option<Maxwell3dScissor>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
 /// Depth/stencil ZETA clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
@@ -5466,7 +5466,7 @@ pub(crate) struct ResidentClearZetaReq<'a> {
     pub(crate) clear_rect: Option<Maxwell3dScissor>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
 /// `(color_id_and_gen, zeta_id_and_gen, dirty_surface_count)` returned by resident clear.
@@ -5490,7 +5490,7 @@ pub(crate) struct ResidentRtAttachmentReq {
     pub(crate) initial_pixels: Option<Vec<u8>>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
 /// Depth/stencil ZETA attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
@@ -5501,7 +5501,7 @@ pub(crate) struct ResidentZetaAttachmentReq {
     pub(crate) initial_stencil: Option<Vec<u8>>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
-    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
 /// Draw request for [`Maxwell3dVkSession::execute_resident_draw`].
@@ -9948,11 +9948,17 @@ impl Maxwell3dVkSession {
         &mut self,
         image_id: u64,
         expected_producer_gen: u64,
+        fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+        fresh_region_write_epoch: Option<u64>,
     ) -> bool {
         if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id)
             && entry.producer_gen == expected_producer_gen
         {
             entry.dirty_on_gpu = false;
+            if !fresh_page_stamps.is_empty() {
+                entry.page_stamps = fresh_page_stamps;
+                entry.region_write_epoch = fresh_region_write_epoch;
+            }
             return true;
         }
         false
@@ -9983,7 +9989,7 @@ impl Maxwell3dVkSession {
             entry.packing_meta = packing_meta;
             if clear_coherence {
                 entry.region_write_epoch = None;
-                entry.page_stamps.clear();
+                entry.page_stamps = Arc::from([]);
             }
             self.resident_surfaces.touch(key);
             return Ok(());
@@ -10032,7 +10038,7 @@ impl Maxwell3dVkSession {
             producer_gen: 0,
             image_id,
             region_write_epoch: None,
-            page_stamps: Vec::new(),
+            page_stamps: Arc::from([]),
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
@@ -10062,7 +10068,7 @@ impl Maxwell3dVkSession {
             entry.packing_meta = packing_meta;
             if clear_coherence {
                 entry.region_write_epoch = None;
-                entry.page_stamps.clear();
+                entry.page_stamps = Arc::from([]);
             }
             self.resident_surfaces.touch(key);
             return Ok(());
@@ -10115,7 +10121,7 @@ impl Maxwell3dVkSession {
             producer_gen: 0,
             image_id,
             region_write_epoch: None,
-            page_stamps: Vec::new(),
+            page_stamps: Arc::from([]),
             packing_meta,
             footprint_bytes,
             last_used_seq: 0,
@@ -10549,7 +10555,7 @@ impl Maxwell3dVkSession {
                     entry.region_write_epoch = c.region_write_epoch;
                 }
                 if !c.page_stamps.is_empty() {
-                    entry.page_stamps.clone_from(&c.page_stamps);
+                    entry.page_stamps = Arc::clone(&c.page_stamps);
                 }
             }
             entry.dirty_on_gpu = true;
@@ -10568,7 +10574,7 @@ impl Maxwell3dVkSession {
                     entry.region_write_epoch = z.region_write_epoch;
                 }
                 if !z.page_stamps.is_empty() {
-                    entry.page_stamps.clone_from(&z.page_stamps);
+                    entry.page_stamps = Arc::clone(&z.page_stamps);
                 }
             }
             entry.dirty_on_gpu = true;
@@ -11326,7 +11332,7 @@ impl Maxwell3dVkSession {
                     entry.region_write_epoch = rt.region_write_epoch;
                 }
                 if !rt.page_stamps.is_empty() {
-                    entry.page_stamps.clone_from(&rt.page_stamps);
+                    entry.page_stamps = Arc::clone(&rt.page_stamps);
                 }
             }
         }
@@ -11341,7 +11347,7 @@ impl Maxwell3dVkSession {
                 entry.region_write_epoch = z.region_write_epoch;
             }
             if !z.page_stamps.is_empty() {
-                entry.page_stamps.clone_from(&z.page_stamps);
+                entry.page_stamps = Arc::clone(&z.page_stamps);
             }
         }
 

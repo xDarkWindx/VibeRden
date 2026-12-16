@@ -1,312 +1,210 @@
 #!/usr/bin/env python3
-"""VibeRden RenderDoc CLI helper for first-divergence visual triage (stdlib-only).
+# SPDX-FileCopyrightText: Copyright 2026 Vibeden contributors
+# SPDX-FileCopyrightText: Copyright 2026 VibeRden Emulator Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Capture and inspect a RenderDoc capture of the emulator from the command line (docs/tools.md).
 
-Supports `capture`, `actions`, `draw`, `history`, and `pixel` subcommands with
-clean error reporting when `renderdoccmd` is absent.
+Launch the emulator with the RenderDoc layer first:
+  tools\\windows\\viberden.ps1 run -Profile renderdoc -Game <path>
+
+  python -I tools/renderdoc/rdc.py capture [--frames N] [--timeout S]
+      triggers a capture in the running emulator; prints the .rdc path(s)
+  python -I tools/renderdoc/rdc.py actions CAPTURE [--save-last PNG]
+      every draw, dispatch, clear, copy, resolve and present with its outputs, and the textures (size, format)
+  python -I tools/renderdoc/rdc.py draw CAPTURE EID [--save-textures DIR] [--disasm DIR]
+      what the fragment stage of EID reads and writes, its viewport and shaders; textures as PNG, fragment disassembly
+  python -I tools/renderdoc/rdc.py history CAPTURE RESOURCE X,Y [X,Y ...]
+      pixel history of each point of a texture (RESOURCE: 120337 or ResourceId::120337)
+  python -I tools/renderdoc/rdc.py walk CAPTURE RESOURCE X,Y [X,Y ...] [--steps N]
+      follows a point back through the draws that wrote it while each samples one texture (the first divergence)
+  python -I tools/renderdoc/rdc.py script CAPTURE FILE [--arg KEY=VALUE ...]
+      runs FILE inside the replay with ctl, rd, replay, job (job["args"]) and result; it fills result
+
+The result is JSON on stdout (--out FILE writes it there). Each command starts qrenderdoc.exe --python on
+tools/renderdoc/rdc_replay.py, which gets the job through the VIBERDEN_RDC_JOB variable; qrenderdoc: --qrenderdoc, else
+RENDERDOC_QRENDERDOC, else C:\\Program Files\\RenderDoc\\qrenderdoc.exe. Exit 0 with a result; 2 when the replay
+reported an error, wrote nothing or never started the script (the error is printed); 1 on a usage error.
+
+Start it from python.exe itself, not from the "python" alias of the Python install manager
+(%LOCALAPPDATA%\\Microsoft\\WindowsApps): the alias runs python.exe under its packaged launcher, and a qrenderdoc
+started below it never runs the script. rdc.py then stops after --start-wait seconds and names the python.exe to call.
 """
-
-from __future__ import annotations
-
 import argparse
 import json
-import re
-import shutil
+import os
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPLAY_SCRIPT = HERE / "rdc_replay.py"
+DEFAULT_QRENDERDOC = r"C:\Program Files\RenderDoc\qrenderdoc.exe"
 
 
-class RenderDocUnavailableError(RuntimeError):
-    """Raised when `renderdoccmd` cannot be found on PATH or at the given path."""
+def resource(text):
+    """120337 or ResourceId::120337 -> ResourceId::120337 (how the replay names resources)."""
+    text = text.strip()
+    number = text.split("::")[-1]
+    if not number.isdigit():
+        raise argparse.ArgumentTypeError(f"not a resource id: {text!r}")
+    return f"ResourceId::{int(number)}"
 
 
-def resolve_renderdoccmd(explicit: str | None = None) -> str:
-    if explicit:
-        path = Path(explicit)
-        if not path.is_file():
-            raise RenderDocUnavailableError(
-                f"renderdoccmd binary not found at {explicit!r}"
-            )
-        return str(path)
-    found = shutil.which("renderdoccmd")
-    if not found:
-        raise RenderDocUnavailableError(
-            "renderdoccmd was not found on PATH; install RenderDoc or pass --renderdoccmd <path>"
-        )
-    return found
-
-
-def build_capture_cmd(
-    rdcmd: str,
-    exe: str,
-    out_dir: str | None = None,
-    exe_args: list[str] | None = None,
-) -> list[str]:
-    cmd = [rdcmd, "capture"]
-    if out_dir:
-        cmd.extend(["--capture-file", str(Path(out_dir) / "viberden")])
-    cmd.append(exe)
-    if exe_args:
-        cmd.extend(exe_args)
-    return cmd
-
-
-def build_inspect_cmd(
-    rdcmd: str,
-    mode: str,
-    capture_path: str,
-    eid: int | None = None,
-    x: int | None = None,
-    y: int | None = None,
-    filter_text: str | None = None,
-) -> list[str]:
-    if mode not in ("actions", "draw", "history", "pixel"):
-        raise ValueError(f"unsupported inspect mode {mode!r}")
-    cmd = [rdcmd, "replay", "--mode", mode, capture_path]
-    if eid is not None:
-        cmd.extend(["--eid", str(eid)])
-    if x is not None and y is not None:
-        cmd.extend(["--pixel", f"{x},{y}"])
-    if filter_text:
-        cmd.extend(["--filter", filter_text])
-    return cmd
-
-
-ACTION_LINE_RE = re.compile(
-    r"^\s*EID\s+(?P<eid>\d+)\s*:\s*(?P<name>[^(\r\n]+?)(?:\s*\((?P<detail>[^)]*)\))?\s*$"
-)
-PIXEL_HISTORY_RE = re.compile(
-    r"^\s*EID\s+(?P<eid>\d+)\s+rgba=\((?P<r>-?\d+(?:\.\d+)?),(?P<g>-?\d+(?:\.\d+)?),(?P<b>-?\d+(?:\.\d+)?),(?P<a>-?\d+(?:\.\d+)?)\)(?:\s+passed=(?P<passed>true|false))?\s*$"
-)
-
-
-def parse_actions_output(text: str, filter_text: str | None = None) -> list[dict[str, Any]]:
-    actions: list[dict[str, Any]] = []
-    needle = filter_text.lower() if filter_text else None
-    for line in text.splitlines():
-        m = ACTION_LINE_RE.match(line)
-        if not m:
-            continue
-        name = m.group("name").strip()
-        if needle and needle not in name.lower():
-            continue
-        actions.append(
-            {
-                "eid": int(m.group("eid")),
-                "name": name,
-                "detail": (m.group("detail") or "").strip(),
-            }
-        )
-    return actions
-
-
-def parse_pixel_history_output(text: str) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        m = PIXEL_HISTORY_RE.match(line)
-        if not m:
-            continue
-        events.append(
-            {
-                "eid": int(m.group("eid")),
-                "rgba": [
-                    float(m.group("r")),
-                    float(m.group("g")),
-                    float(m.group("b")),
-                    float(m.group("a")),
-                ],
-                "passed": m.group("passed") != "false",
-            }
-        )
-    return events
-
-
-def find_first_divergence(
-    reference_events: list[dict[str, Any]],
-    candidate_events: list[dict[str, Any]],
-    tolerance: float = 1e-4,
-) -> dict[str, Any] | None:
-    """Return the first EID where pixel history diverges between reference and candidate."""
-    limit = min(len(reference_events), len(candidate_events))
-    for idx in range(limit):
-        ref = reference_events[idx]
-        cand = candidate_events[idx]
-        if ref["eid"] != cand["eid"] or ref["passed"] != cand["passed"]:
-            return {"index": idx, "reference": ref, "candidate": cand}
-        if any(abs(a - b) > tolerance for a, b in zip(ref["rgba"], cand["rgba"])):
-            return {"index": idx, "reference": ref, "candidate": cand}
-    if len(reference_events) != len(candidate_events):
-        return {
-            "index": limit,
-            "reference": reference_events[limit] if limit < len(reference_events) else None,
-            "candidate": candidate_events[limit] if limit < len(candidate_events) else None,
-        }
-    return None
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="rdc.py",
-        description="VibeRden RenderDoc CLI helper for first visual divergence triage",
-    )
-    parser.add_argument(
-        "--renderdoccmd",
-        help="Explicit path to renderdoccmd binary (defaults to PATH lookup)",
-    )
-    parser.add_argument(
-        "--self-test",
-        action="store_true",
-        help="Run built-in self-test verifying command builders and parsers",
-    )
-
-    sub = parser.add_subparsers(dest="cmd")
-
-    p_cap = sub.add_parser("capture", help="Launch target under renderdoccmd capture")
-    p_cap.add_argument("--exe", required=True, help="Target executable to capture")
-    p_cap.add_argument("--out", help="Output directory for .rdc capture")
-    p_cap.add_argument("exe_args", nargs="*", help="Arguments passed to target executable")
-
-    p_act = sub.add_parser("actions", help="List draw/dispatch actions in a capture")
-    p_act.add_argument("capture", help="Path to .rdc file")
-    p_act.add_argument("--filter", dest="filter_text", help="Substring filter on action name")
-
-    p_draw = sub.add_parser("draw", help="Inspect a specific draw event ID")
-    p_draw.add_argument("capture", help="Path to .rdc file")
-    p_draw.add_argument("--eid", type=int, required=True, help="Event ID")
-
-    p_hist = sub.add_parser("history", help="Inspect pixel history at (x, y)")
-    p_hist.add_argument("capture", help="Path to .rdc file")
-    p_hist.add_argument("--x", type=int, required=True)
-    p_hist.add_argument("--y", type=int, required=True)
-    p_hist.add_argument("--eid", type=int)
-
-    p_pix = sub.add_parser("pixel", help="Read final pixel RGBA value at (x, y)")
-    p_pix.add_argument("capture", help="Path to .rdc file")
-    p_pix.add_argument("--x", type=int, required=True)
-    p_pix.add_argument("--y", type=int, required=True)
-    p_pix.add_argument("--eid", type=int)
-
-    return parser
-
-
-def run_cli(argv: list[str]) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.self_test:
-        return run_self_test()
-    if not args.cmd:
-        parser.print_help()
-        return 2
+def point(text):
     try:
-        rdcmd = resolve_renderdoccmd(args.renderdoccmd)
-        if args.cmd == "capture":
-            cmd = build_capture_cmd(rdcmd, args.exe, args.out, args.exe_args)
-        elif args.cmd == "actions":
-            cmd = build_inspect_cmd(
-                rdcmd, "actions", args.capture, filter_text=args.filter_text
-            )
-        elif args.cmd == "draw":
-            cmd = build_inspect_cmd(rdcmd, "draw", args.capture, eid=args.eid)
-        elif args.cmd == "history":
-            cmd = build_inspect_cmd(
-                rdcmd, "history", args.capture, eid=args.eid, x=args.x, y=args.y
-            )
-        elif args.cmd == "pixel":
-            cmd = build_inspect_cmd(
-                rdcmd, "pixel", args.capture, eid=args.eid, x=args.x, y=args.y
-            )
-        else:
-            return 2
+        x, y = (int(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a point X,Y: {text!r}") from None
+    if x < 0 or y < 0:
+        raise argparse.ArgumentTypeError(f"negative coordinate: {text!r}")
+    return [x, y]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "cmd": cmd,
-                        "returncode": proc.returncode,
-                        "stderr": proc.stderr.strip(),
-                    },
-                    sort_keys=True,
-                ),
-                file=sys.stderr,
-            )
-            return proc.returncode
-        if args.cmd == "actions":
-            print(json.dumps(parse_actions_output(proc.stdout, args.filter_text), sort_keys=True))
-        elif args.cmd in ("history", "pixel"):
-            print(json.dumps(parse_pixel_history_output(proc.stdout), sort_keys=True))
-        else:
-            print(proc.stdout, end="")
-        return 0
-    except RenderDocUnavailableError as exc:
-        print(
-            json.dumps({"ok": False, "error": "renderdoc_unavailable", "message": str(exc)}),
-            file=sys.stderr,
-        )
+
+def key_value(text):
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError(f"not KEY=VALUE: {text!r}")
+    return key, value
+
+
+def existing_file(text):
+    path = Path(text).resolve()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"no such file: {text}")
+    return str(path)
+
+
+def output_dir(text):
+    path = Path(text).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--qrenderdoc", help="path of qrenderdoc.exe")
+    common.add_argument("--timeout", type=float, default=600, help="seconds the replay may take (default 600)")
+    common.add_argument("--start-wait", type=float, default=30,
+                        help="seconds qrenderdoc may take to start the script (default 30)")
+    common.add_argument("--out", help="write the JSON result to this file instead of stdout")
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add(name, help_text):
+        return sub.add_parser(name, help=help_text, parents=[common])
+
+    c = add("capture", "capture the running emulator")
+    c.add_argument("--frames", type=int, default=1)
+    c.add_argument("--wait", type=float, default=120, help="seconds to wait for the capture (default 120)")
+    a = add("actions", "list the actions and textures of a capture")
+    a.add_argument("capture", type=existing_file)
+    a.add_argument("--save-last", help="PNG of the last draw's first colour target")
+    d = add("draw", "resources, targets and shaders of one draw")
+    d.add_argument("capture", type=existing_file)
+    d.add_argument("eid", type=int)
+    d.add_argument("--save-textures", type=output_dir, help="directory for the PNG of each texture read and target")
+    d.add_argument("--disasm", type=output_dir, help="directory for the fragment shader disassembly")
+    h = add("history", "pixel history of points of a texture")
+    h.add_argument("capture", type=existing_file)
+    h.add_argument("resource", type=resource)
+    h.add_argument("points", type=point, nargs="+")
+    w = add("walk", "follow points back through single-texture draws")
+    w.add_argument("capture", type=existing_file)
+    w.add_argument("resource", type=resource)
+    w.add_argument("points", type=point, nargs="+")
+    w.add_argument("--steps", type=int, default=12)
+    s = add("script", "run a file inside the replay")
+    s.add_argument("capture", type=existing_file)
+    s.add_argument("script", type=existing_file)
+    s.add_argument("--arg", type=key_value, action="append", default=[], dest="args")
+    return p
+
+
+def job_from_args(args, result_path):
+    """The JSON job rdc_replay.py reads: the command's own fields, plus where to write the result."""
+    job = {"command": args.command, "result": str(result_path), "started": str(result_path) + ".started"}
+    if args.command == "capture":
+        job.update(frames=args.frames, timeout=args.wait)
+    else:
+        job["capture"] = args.capture
+    if args.command == "actions" and args.save_last:
+        job["save_last"] = str(Path(args.save_last).resolve())
+    elif args.command == "draw":
+        job.update(eid=args.eid, save_textures=args.save_textures, disasm=args.disasm)
+    elif args.command in ("history", "walk"):
+        job.update(resource=args.resource, points=args.points)
+        if args.command == "walk":
+            job["steps"] = args.steps
+    elif args.command == "script":
+        job.update(script=args.script, args=dict(args.args))
+    return job
+
+
+def find_qrenderdoc(explicit):
+    for candidate in (explicit, os.environ.get("RENDERDOC_QRENDERDOC"), DEFAULT_QRENDERDOC):
+        if candidate:
+            if Path(candidate).is_file():
+                return candidate
+            if candidate is explicit:
+                break
+    raise FileNotFoundError("qrenderdoc.exe not found: pass --qrenderdoc or set RENDERDOC_QRENDERDOC")
+
+
+def run_job(qrenderdoc, job, timeout, start_wait):
+    """Runs the replay on the job; returns its result, or raises when it never started the script or wrote nothing."""
+    with tempfile.TemporaryDirectory(prefix="viberden-rdc-") as tmp:
+        job_path = Path(tmp) / "job.json"
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+        env = dict(os.environ, VIBERDEN_RDC_JOB=str(job_path))
+        proc = subprocess.Popen([qrenderdoc, "--python", str(REPLAY_SCRIPT)], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started = Path(job["started"])
+        begin = time.monotonic()
+        try:
+            while proc.poll() is None:
+                elapsed = time.monotonic() - begin
+                if not started.is_file() and elapsed > start_wait:
+                    raise RuntimeError(f"qrenderdoc did not start the script within {start_wait:g} s (started from "
+                                       f"the WindowsApps python alias? run {sys.executable} directly)")
+                if elapsed > timeout:
+                    raise RuntimeError(f"the replay took more than {timeout:g} s")
+                time.sleep(0.1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        result_path = Path(job["result"])
+        if not result_path.is_file():
+            raise RuntimeError(f"qrenderdoc exited {proc.returncode} without a result")
+        return json.loads(result_path.read_text(encoding="utf-8"))
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        qrenderdoc = find_qrenderdoc(args.qrenderdoc)
+    except FileNotFoundError as e:
+        print(f"rdc: {e}", file=sys.stderr)
         return 1
-
-
-def run_self_test() -> int:
-    # 1. Verify command builders.
-    cap_cmd = build_capture_cmd("renderdoccmd", "viberden-cli.exe", "out_rdc", ["replay"])
-    assert cap_cmd[:2] == ["renderdoccmd", "capture"]
-    assert cap_cmd[-2:] == ["viberden-cli.exe", "replay"]
-
-    act_cmd = build_inspect_cmd("renderdoccmd", "actions", "frame.rdc", filter_text="Draw")
-    assert act_cmd == [
-        "renderdoccmd",
-        "replay",
-        "--mode",
-        "actions",
-        "frame.rdc",
-        "--filter",
-        "Draw",
-    ]
-    draw_cmd = build_inspect_cmd("renderdoccmd", "draw", "frame.rdc", eid=42)
-    assert "--eid" in draw_cmd and "42" in draw_cmd
-    hist_cmd = build_inspect_cmd("renderdoccmd", "history", "frame.rdc", x=640, y=360)
-    assert "--pixel" in hist_cmd and "640,360" in hist_cmd
-    pix_cmd = build_inspect_cmd("renderdoccmd", "pixel", "frame.rdc", eid=42, x=10, y=20)
-    assert "--mode" in pix_cmd and "pixel" in pix_cmd
-
-    # 2. Verify action & pixel history parsers and first-divergence detection.
-    sample_actions = (
-        "EID 10: vkCmdBeginRenderPass (color=1)\n"
-        "EID 12: vkCmdDrawIndexed (360 indices)\n"
-        "EID 18: vkCmdDispatch (16x16x1)\n"
-    )
-    all_actions = parse_actions_output(sample_actions)
-    assert len(all_actions) == 3
-    assert all_actions[1] == {
-        "eid": 12,
-        "name": "vkCmdDrawIndexed",
-        "detail": "360 indices",
-    }
-    filtered = parse_actions_output(sample_actions, filter_text="draw")
-    assert len(filtered) == 1 and filtered[0]["eid"] == 12
-
-    ref_hist = parse_pixel_history_output(
-        "EID 10 rgba=(0.0,0.0,0.0,1.0) passed=true\n"
-        "EID 12 rgba=(0.25,0.5,0.75,1.0) passed=true\n"
-    )
-    cand_hist = parse_pixel_history_output(
-        "EID 10 rgba=(0.0,0.0,0.0,1.0) passed=true\n"
-        "EID 12 rgba=(0.25,0.0,0.75,1.0) passed=true\n"
-    )
-    div = find_first_divergence(ref_hist, cand_hist)
-    assert div is not None and div["index"] == 1 and div["candidate"]["eid"] == 12
-    assert find_first_divergence(ref_hist, ref_hist) is None
-
-    # 3. Verify clean error reporting when renderdoccmd is absent.
-    rc = run_cli(["--renderdoccmd", "__nonexistent_renderdoccmd_bin__", "actions", "a.rdc"])
-    assert rc == 1, f"expected rc=1 for missing renderdoccmd, got {rc}"
-
-    print("rdc.py self-test: OK")
+    with tempfile.TemporaryDirectory(prefix="viberden-rdc-out-") as tmp:
+        job = job_from_args(args, Path(tmp) / "result.json")
+        try:
+            result = run_job(qrenderdoc, job, args.timeout, args.start_wait)
+        except RuntimeError as e:
+            print(f"rdc: {e}", file=sys.stderr)
+            return 2
+    text = json.dumps(result, indent=1)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        print(text)
+    if result.get("error"):
+        print(f"rdc: the replay failed:\n{result['error']}", file=sys.stderr)
+        return 2
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(sys.argv[1:]))
+    sys.exit(main())

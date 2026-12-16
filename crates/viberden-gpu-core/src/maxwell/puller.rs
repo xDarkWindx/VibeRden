@@ -2,7 +2,7 @@
 
 use viberden_hw_spec::maxwell::{
     FenceAction, FenceOp, GpfifoEntry, MaxwellEngineClass, MethodHeader, SemaphoreReleaseSize,
-    SemaphoreTriggerOp, SubmissionMode, puller_method,
+    SemaphoreTriggerOp, SubDeviceMaskOp, SubmissionMode, puller_method,
 };
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
@@ -112,8 +112,14 @@ pub struct Puller {
     syncpoint_payload: u32,
     i2m: MaxwellI2mState,
     dma: MaxwellDmaState,
+    /// Current and stored sub-device masks; the Switch has one GPU, sub-device 0 (bit 0).
+    subdevice_mask: u16,
+    stored_subdevice_mask: u16,
     faulted: bool,
 }
+
+/// Power-on sub-device mask: every sub-device enabled.
+const ALL_SUBDEVICES: u16 = 0x0FFF;
 
 impl Puller {
     /// Creates a clean puller instance with validated resource limits.
@@ -132,6 +138,8 @@ impl Puller {
             syncpoint_payload: 0,
             i2m: MaxwellI2mState::default(),
             dma: MaxwellDmaState::default(),
+            subdevice_mask: ALL_SUBDEVICES,
+            stored_subdevice_mask: ALL_SUBDEVICES,
             faulted: false,
         })
     }
@@ -157,6 +165,8 @@ impl Puller {
         self.syncpoint_payload = 0;
         self.i2m = MaxwellI2mState::default();
         self.dma = MaxwellDmaState::default();
+        self.subdevice_mask = ALL_SUBDEVICES;
+        self.stored_subdevice_mask = ALL_SUBDEVICES;
         self.faulted = false;
     }
 
@@ -352,6 +362,15 @@ impl Puller {
             return Ok(());
         }
 
+        if let Some(op) = SubDeviceMaskOp::decode(word) {
+            match op {
+                SubDeviceMaskOp::Set(mask) => self.subdevice_mask = mask,
+                SubDeviceMaskOp::Store(mask) => self.stored_subdevice_mask = mask,
+                SubDeviceMaskOp::Use => self.subdevice_mask = self.stored_subdevice_mask,
+            }
+            self.counters.subdevice_mask_ops = self.counters.subdevice_mask_ops.saturating_add(1);
+            return Ok(());
+        }
         let header = MethodHeader::decode(word)?;
         if header.mode == SubmissionMode::Inline {
             return self.dispatch_method(
@@ -399,6 +418,11 @@ impl Puller {
         start_len: usize,
         out: &mut Vec<MaxwellOp>,
     ) -> Result<(), MaxwellFrontError> {
+        if self.subdevice_mask & 1 == 0 {
+            // Masked off for sub-device 0 (the only Switch GPU): consumed, not executed.
+            self.counters.methods_masked = self.counters.methods_masked.saturating_add(1);
+            return Ok(());
+        }
         self.counters.methods_dispatched = self.counters.methods_dispatched.saturating_add(1);
         if method < puller_method::NON_PULLER_METHODS {
             return self.dispatch_puller_method(
@@ -834,7 +858,7 @@ fn advance_pending_method(pending: &mut PendingMethod) -> Result<(), MaxwellFron
 mod tests {
     use viberden_hw_spec::maxwell::{
         FenceAction, FenceOp, GpfifoEntry, MaxwellEngineClass, MaxwellSpecError, MethodHeader,
-        SubmissionMode, dma_reg, i2m_reg, puller_method,
+        SubDeviceMaskOp, SubmissionMode, dma_reg, i2m_reg, puller_method,
     };
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
@@ -1328,6 +1352,38 @@ mod tests {
             puller.push_words(ch, seq, &wrap_40, &mut ops),
             Err(MaxwellFrontError::InvalidAddressRange { .. })
         ));
+    }
+
+    #[test]
+    fn subdevice_mask_commands_take_no_data_and_gate_methods() {
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(4);
+        let seq = WorkSeq::new(1);
+        let mut ops = Vec::new();
+        let mut words = Vec::new();
+        // SET_SUB_DEVICE_MASK(0xFFF) as games emit it (0x0001_FFF0): one word, no data word.
+        words.push(0x0001_FFF0);
+        push_inc(&mut words, 0, puller_method::WAIT_FOR_IDLE, &[0]);
+        // SET(0x002) masks sub-device 0 off: the WFI is consumed but not executed.
+        words.push(0x0001_0020);
+        push_inc(&mut words, 0, puller_method::WAIT_FOR_IDLE, &[0]);
+        // STORE(0x001) + USE re-enables sub-device 0.
+        words.push(0x0002_0010);
+        words.push(0x0003_0000);
+        push_inc(&mut words, 0, puller_method::WAIT_FOR_IDLE, &[0]);
+        puller.push_words(ch, seq, &words, &mut ops).unwrap();
+        puller.finish_submit().unwrap();
+        let c = puller.counters();
+        assert_eq!(c.subdevice_mask_ops, 4);
+        assert_eq!(c.wfi_ops, 2);
+        assert_eq!(c.methods_masked, 1);
+        assert_eq!(c.errors_rejected, 0);
+        assert_eq!(
+            SubDeviceMaskOp::decode(0x0001_FFF0),
+            Some(SubDeviceMaskOp::Set(0x0FFF))
+        );
+        assert_eq!(SubDeviceMaskOp::decode(0x2001_FFF0), None);
+        assert_eq!(SubDeviceMaskOp::decode(0x0000_FFF0), None);
     }
 
     #[test]

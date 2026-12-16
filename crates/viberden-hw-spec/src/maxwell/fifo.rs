@@ -144,6 +144,36 @@ impl SubmissionMode {
     }
 }
 
+/// Single-word sub-device mask command: `SEC_OP = 0` (`GRP0_USE_TERT`) with a non-zero `TERT_OP`
+/// (`clc36f.h`: `NVC36F_DMA_TERT_OP 17:16`, `NVC36F_DMA_SUBDEVICE_MASK 15:4`). It carries no data
+/// words and selects which GPUs execute the methods that follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubDeviceMaskOp {
+    /// `SET_SUB_DEVICE_MASK` (`TERT_OP = 1`): the current mask becomes the operand.
+    Set(u16),
+    /// `STORE_SUB_DEVICE_MASK` (`TERT_OP = 2`): remembers the operand for a later `Use`.
+    Store(u16),
+    /// `USE_SUB_DEVICE_MASK` (`TERT_OP = 3`): the current mask becomes the stored one.
+    Use,
+}
+
+impl SubDeviceMaskOp {
+    /// Decodes a sub-device mask command, or `None` for any method packet header.
+    #[must_use]
+    pub const fn decode(word: u32) -> Option<Self> {
+        if bits_u32::<29, 3>(word) != 0 {
+            return None;
+        }
+        let mask = u32_to_u16_masked(bits_u32::<4, 12>(word));
+        match bits_u32::<16, 2>(word) {
+            1 => Some(Self::Set(mask)),
+            2 => Some(Self::Store(mask)),
+            3 => Some(Self::Use),
+            _ => None,
+        }
+    }
+}
+
 /// Decoded 32-bit pushbuffer command header (`dma_pusher.h:93-103`, `rnndb/fifo/dma-pusher`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MethodHeader {
@@ -159,12 +189,34 @@ pub struct MethodHeader {
 
 impl MethodHeader {
     /// Decodes a 32-bit pushbuffer method header word.
+    ///
+    /// The legacy `GRP0`/`GRP2` modes (`0`, `2`) keep the NV04 layout: byte method address in
+    /// bits `[2..13)` and count in bits `[18..29)`, with `TERT_OP` (bits `[16..18)`) zero. A
+    /// non-zero `TERT_OP` there is a sub-device mask command ([`SubDeviceMaskOp`]) or reserved.
     pub const fn decode(word: u32) -> Result<Self, MaxwellSpecError> {
         let mode_raw = u32_to_u8_masked(bits_u32::<29, 3>(word));
         let mode = match SubmissionMode::try_from_u8(mode_raw) {
             Ok(mode) => mode,
             Err(err) => return Err(err),
         };
+        if matches!(
+            mode,
+            SubmissionMode::IncreasingOld | SubmissionMode::NonIncreasingOld
+        ) {
+            let tert = bits_u32::<16, 2>(word);
+            if tert != 0 {
+                return Err(MaxwellSpecError::InvalidEnumField {
+                    field: "pushbuffer_tert_op",
+                    raw: tert,
+                });
+            }
+            return Ok(Self {
+                method: u32_to_u16_masked(bits_u32::<2, 11>(word)),
+                subchannel: u32_to_u8_masked(bits_u32::<13, 3>(word)),
+                arg_or_count: u32_to_u16_masked(bits_u32::<18, 11>(word)),
+                mode,
+            });
+        }
         Ok(Self {
             method: u32_to_u16_masked(bits_u32::<0, 13>(word)),
             subchannel: u32_to_u8_masked(bits_u32::<13, 3>(word)),
@@ -179,6 +231,24 @@ impl MethodHeader {
     pub const fn encode(self) -> Option<u32> {
         if self.method > 0x1FFF || self.subchannel > 7 || self.arg_or_count > 0x1FFF {
             return None;
+        }
+        if matches!(
+            self.mode,
+            SubmissionMode::IncreasingOld | SubmissionMode::NonIncreasingOld
+        ) {
+            if self.method > 0x7FF || self.arg_or_count > 0x7FF {
+                return None;
+            }
+            let method = (self.method as u32) << 2;
+            let subchannel = (self.subchannel as u32) << 13;
+            let count = (self.arg_or_count as u32) << 18;
+            let mode = (self.mode as u32) << 29;
+            return Some(
+                method
+                    .wrapping_add(subchannel)
+                    .wrapping_add(count)
+                    .wrapping_add(mode),
+            );
         }
         let method = self.method as u32;
         let subchannel = (self.subchannel as u32) << 13;
@@ -390,10 +460,38 @@ mod tests {
 
     #[test]
     fn method_header_all_modes_and_reserved_rejected() {
-        let modes = [
-            (0_u8, SubmissionMode::IncreasingOld),
-            (1, SubmissionMode::Increasing),
+        // Legacy GRP0/GRP2 methods: byte address [2..13), count [18..29), TERT_OP zero.
+        for (raw_mode, mode) in [
+            (0_u32, SubmissionMode::IncreasingOld),
             (2, SubmissionMode::NonIncreasingOld),
+        ] {
+            let hdr = MethodHeader {
+                method: 0x05A5,
+                subchannel: 5,
+                arg_or_count: 0x04F1,
+                mode,
+            };
+            let word = (0x05A5_u32 << 2) | (5 << 13) | (0x04F1 << 18) | (raw_mode << 29);
+            assert_eq!(hdr.encode(), Some(word));
+            assert_eq!(MethodHeader::decode(word), Ok(hdr));
+            assert_eq!(
+                MethodHeader {
+                    method: 0x800,
+                    ..hdr
+                }
+                .encode(),
+                None
+            );
+            assert_eq!(
+                MethodHeader::decode(word | (1 << 16)),
+                Err(MaxwellSpecError::InvalidEnumField {
+                    field: "pushbuffer_tert_op",
+                    raw: 1
+                })
+            );
+        }
+        let modes = [
+            (1_u8, SubmissionMode::Increasing),
             (3, SubmissionMode::NonIncreasing),
             (4, SubmissionMode::Inline),
             (5, SubmissionMode::IncreasingOnce),

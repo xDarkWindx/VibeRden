@@ -320,6 +320,10 @@ pub struct PullerCounters {
     pub dma_flushes: u64,
     /// Malformed commands or invalid states rejected.
     pub errors_rejected: u64,
+    /// `SET/STORE/USE_SUB_DEVICE_MASK` commands consumed.
+    pub subdevice_mask_ops: u64,
+    /// Method words skipped because the sub-device mask excluded sub-device 0.
+    pub methods_masked: u64,
 }
 
 /// Value-boundary operation kind emitted by [`Puller`].

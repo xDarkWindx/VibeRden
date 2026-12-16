@@ -93,8 +93,12 @@ pub(crate) enum ResidentSurfacePackingMeta {
 }
 
 /// View cache key for a resident surface `VkImageView`.
-pub(crate) type ResidentSurfaceViewKey =
-    (vk::Format, vk::ImageAspectFlags, [vk::ComponentSwizzle; 4]);
+pub(crate) type ResidentSurfaceViewKey = (
+    vk::Format,
+    vk::ImageAspectFlags,
+    [vk::ComponentSwizzle; 4],
+    vk::ImageViewType,
+);
 
 /// Identity component swizzle for attachment and unswizzled texture views.
 pub(crate) const IDENTITY_SWIZZLE: [vk::ComponentSwizzle; 4] = [
@@ -185,13 +189,16 @@ impl DirtySurfaceIndex {
             return false;
         }
         let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
-        ranges.iter().filter(|&&(_, len)| len > 0).any(|&(start, len)| {
-            // First dirty interval that ends after `start`.
-            let idx = guard.partition_point(|&(s, l)| s.saturating_add(l) <= start);
-            guard
-                .get(idx)
-                .is_some_and(|&(s, _)| s < start.saturating_add(len))
-        })
+        ranges
+            .iter()
+            .filter(|&&(_, len)| len > 0)
+            .any(|&(start, len)| {
+                // First dirty interval that ends after `start`.
+                let idx = guard.partition_point(|&(s, l)| s.saturating_add(l) <= start);
+                guard
+                    .get(idx)
+                    .is_some_and(|&(s, _)| s < start.saturating_add(len))
+            })
     }
 }
 
@@ -214,7 +221,7 @@ pub(crate) struct ResidentSurfaceEntry {
 }
 
 impl ResidentSurfaceEntry {
-    /// Returns a cached `VkImageView` for `(vk_format, aspect, swizzle)`, creating it on demand.
+    /// Returns a cached `VkImageView` for `(vk_format, aspect, swizzle, view_type)`, creating it on demand.
     pub(crate) fn get_or_create_view(
         &mut self,
         dev: &ash::Device,
@@ -223,10 +230,10 @@ impl ResidentSurfaceEntry {
         if let Some(&view) = self.views.get(&view_key) {
             return Ok(view);
         }
-        let (vk_format, aspect, swizzle) = view_key;
+        let (vk_format, aspect, swizzle, view_type) = view_key;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(self.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(view_type)
             .format(vk_format)
             .components(vk::ComponentMapping {
                 r: swizzle[0],

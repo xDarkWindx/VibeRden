@@ -12,8 +12,8 @@ use crate::frontend::maxwell::bundle::DecodedWord;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::frontend::maxwell::jump_table::{IndirectBranch, indirect_branches};
 use crate::frontend::maxwell::lower::{LowerCtx, MaxwellLowerOutput, check_flow_test};
-use crate::header::MaxwellHeader;
 use crate::frontend::maxwell::reg_origin::{self, BlockFlow, EntryOrigins};
+use crate::header::MaxwellHeader;
 use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
 
 const MAX_CONV_STACK_DEPTH: usize = 32;
@@ -322,7 +322,12 @@ impl CfgDiscoverer<'_> {
         branch
             .targets
             .iter()
-            .map(|&(entry, idx)| Ok((entry, self.intern_block((idx, stack.to_vec()), word.offset)?)))
+            .map(|&(entry, idx)| {
+                Ok((
+                    entry,
+                    self.intern_block((idx, stack.to_vec()), word.offset)?,
+                ))
+            })
             .collect()
     }
 

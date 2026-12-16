@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta,
-    ServiceCmdStatus, ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
 };
 use crate::result::ResultCode;
 use crate::services::romfs::VirtualStorage;

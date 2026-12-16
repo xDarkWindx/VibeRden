@@ -20,8 +20,8 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
 use viberden_policy::PolicySet;
-use viberden_shader::ir::{handle_word_offsets, read_handle};
 use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageFormat};
+use viberden_shader::ir::{handle_word_offsets, read_handle};
 use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
     MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget,

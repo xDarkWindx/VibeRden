@@ -70,8 +70,7 @@ fn find_writer(
         .rev()
         .find(|(_, word)| {
             field(word.raw, 0, 8) == register
-                && decode_instruction(word.offset, word.raw)
-                    .is_ok_and(|insn| insn.opcode == wanted)
+                && decode_instruction(word.offset, word.raw).is_ok_and(|insn| insn.opcode == wanted)
         })
         .map(|(idx, word)| (idx, word.raw))
 }

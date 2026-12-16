@@ -94,6 +94,14 @@ pub fn translate_maxwell_parts(
         watchdog_alerts.push(report);
     }
 
+    if header.stage == ShaderStage::Vertex {
+        // Slots no stream feeds were replaced by a constant: the host does not have to bind them.
+        lowered.program.resources.input_attrs.retain(|attr| {
+            !matches!(attr, ir::AttrId::Generic(slot, _)
+                if config.vertex_input_types.get(usize::from(*slot)) == Some(&VertexInputType::Constant))
+        });
+    }
+
     Ok(TranslateResult {
         cache_key,
         stage: header.stage,

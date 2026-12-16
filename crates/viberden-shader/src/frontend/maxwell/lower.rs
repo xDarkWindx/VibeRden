@@ -7,15 +7,15 @@ use std::collections::BTreeMap;
 use crate::contract::{
     DeviceCaps, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
 };
-use crate::ir::pack_handle_pair;
-use crate::frontend::maxwell::jump_table::split_jump_tables;
-use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
 use crate::frontend::maxwell::decode::{
     FLOW_TEST_T, MaxwellOpcode, MaxwellPredicate, decode_instruction,
 };
+use crate::frontend::maxwell::jump_table::split_jump_tables;
+use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::header::MaxwellHeader;
+use crate::ir::pack_handle_pair;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{BlockId, CbufBinding, CmpOp, Inst, IrProgram, IrType, LocalId, ValueId};
 
@@ -750,7 +750,7 @@ impl<'a> LowerCtx<'a> {
             0x13 => {
                 let not_c = self.flag_not(c);
                 self.flag_or(z, not_c)
-            },
+            }
             0x14 => self.flag_and(c, not_z),
             0x15 => s,
             0x16 => c,
@@ -1469,13 +1469,8 @@ pub fn lower_maxwell(
     let (code, jump_tables) = split_jump_tables(code);
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words, config.demote_to_helper_invocation) {
-        let mut out = cfg::lower_maxwell_general_cfg(
-            header,
-            &words,
-            &jump_tables,
-            config,
-            geometry_info,
-        )?;
+        let mut out =
+            cfg::lower_maxwell_general_cfg(header, &words, &jump_tables, config, geometry_info)?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
         out.program.compute_local_size = config.compute_local_size;

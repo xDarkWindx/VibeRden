@@ -447,11 +447,7 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
-    fn lower_iscadd32i(
-        &mut self,
-        raw: u64,
-        guard: Option<ValueId>,
-    ) {
+    fn lower_iscadd32i(&mut self, raw: u64, guard: Option<ValueId>) {
         let cc = ((raw >> 52) & 1) != 0;
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));

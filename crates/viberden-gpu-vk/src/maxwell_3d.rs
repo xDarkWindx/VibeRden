@@ -251,7 +251,9 @@ impl Maxwell3dVertexFormat {
     #[must_use]
     pub const fn byte_size(self) -> u32 {
         match self {
-            Self::Unorm8x1 | Self::Uint8x1 | Self::Sint8x1
+            Self::Unorm8x1
+            | Self::Uint8x1
+            | Self::Sint8x1
             | Self::Snorm8x1
             | Self::Uscaled8x1
             | Self::Sscaled8x1 => 1,
@@ -1248,17 +1250,15 @@ pub const fn map_zeta_format_to_host_depth(
     format: MaxwellZetaFormat,
 ) -> Result<MaxwellDepthFormat, UnsupportedHostFormatReason> {
     match format {
-        MaxwellZetaFormat::Z24UnormS8Uint | MaxwellZetaFormat::S8Z24Unorm => {
-            Ok(MaxwellDepthFormat::D24UnormS8Uint)
-        }
+        MaxwellZetaFormat::Z24UnormS8Uint
+        | MaxwellZetaFormat::S8Z24Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => Ok(MaxwellDepthFormat::D24UnormS8Uint),
+        // `f32` holds every 16-bit depth value, so one host format serves both.
         MaxwellZetaFormat::Z32Float
+        | MaxwellZetaFormat::Z16Unorm
         | MaxwellZetaFormat::S8Uint
         | MaxwellZetaFormat::Z32FloatX24S8Uint => Ok(MaxwellDepthFormat::D32SfloatS8Uint),
-        MaxwellZetaFormat::Z16Unorm
-        | MaxwellZetaFormat::X8Z24Unorm
-        | MaxwellZetaFormat::V8Z24Unorm => {
-            Err(UnsupportedHostFormatReason::ZetaFormatNotImplemented)
-        }
     }
 }
 
@@ -1376,20 +1376,10 @@ pub const fn map_tic_format_to_vk(
             Ok(vk::Format::D32_SFLOAT)
         }
         // Depth with stencil: only the depth half is sampled, converted to float on upload.
-        0x29 if !srgb
-            && matches!(
-                (c0, c1),
-                (ComponentType::Uint, ComponentType::Unorm)
-            ) =>
-        {
+        0x29 if !srgb && matches!((c0, c1), (ComponentType::Uint, ComponentType::Unorm)) => {
             Ok(vk::Format::D32_SFLOAT)
         }
-        0x2B if !srgb
-            && matches!(
-                (c0, c1),
-                (ComponentType::Unorm, ComponentType::Uint)
-            ) =>
-        {
+        0x2B if !srgb && matches!((c0, c1), (ComponentType::Unorm, ComponentType::Uint)) => {
             Ok(vk::Format::D32_SFLOAT)
         }
         0x3A if !srgb
@@ -3005,7 +2995,7 @@ pub(crate) fn blend_state_uses_dual_source(b: BlendState) -> bool {
 pub(crate) fn build_vertex_input_types_from_layout(
     layout: &Maxwell3dVertexLayout,
 ) -> [viberden_shader::VertexInputType; 32] {
-    let mut out = [viberden_shader::VertexInputType::Float; 32];
+    let mut out = [viberden_shader::VertexInputType::Constant; 32];
     for attr in &layout.attributes {
         if let Ok(loc) = usize::try_from(attr.location)
             && let Some(slot) = out.get_mut(loc)
@@ -4161,7 +4151,10 @@ fn find_vertex_buffer_bytes<'a>(
 
 const DUMMY_ZERO_VERTEX_INDEX_BYTES: [u8; 16] = [0u8; 16];
 
-pub(crate) fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> Option<u64> {
+pub(crate) fn stream_max_attr_end(
+    vertex_layout: &Maxwell3dVertexLayout,
+    binding: u32,
+) -> Option<u64> {
     let mut max_end = 0_u64;
     for attr in &vertex_layout.attributes {
         if attr.binding == binding {
@@ -5560,6 +5553,8 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) slot: u32,
     pub(crate) sampler: Maxwell3dSamplerConfig,
     pub(crate) source: ResidentTexSource,
+    /// `TYPE_2D`, or `TYPE_2D_ARRAY` when the shader samples the surface as an array.
+    pub(crate) view_type: vk::ImageViewType,
 }
 
 /// Lightweight snapshot of a resident surface entry for sink-side RT-as-texture & hit checks.
@@ -10393,7 +10388,12 @@ impl Maxwell3dVkSession {
                     .ok_or_else(finished_err)?;
                 let view = entry.get_or_create_view(
                     dev,
-                    (vk_fmt, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                    (
+                        vk_fmt,
+                        vk::ImageAspectFlags::COLOR,
+                        IDENTITY_SWIZZLE,
+                        vk::ImageViewType::TYPE_2D,
+                    ),
                 )?;
                 if let Some(buf) = staging_buf {
                     cmd_resident_surface_barrier(
@@ -10478,8 +10478,15 @@ impl Maxwell3dVkSession {
                 } else {
                     vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
                 };
-                let view =
-                    entry.get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                let view = entry.get_or_create_view(
+                    dev,
+                    (
+                        entry.base_format,
+                        aspect,
+                        IDENTITY_SWIZZLE,
+                        vk::ImageViewType::TYPE_2D,
+                    ),
+                )?;
                 if d_buf.is_some() || s_buf.is_some() {
                     cmd_resident_surface_barrier(
                         dev,
@@ -10901,7 +10908,8 @@ impl Maxwell3dVkSession {
                         .resident_surfaces
                         .get_mut(surface_key)
                         .ok_or_else(finished_err)?;
-                    let view = entry.get_or_create_view(dev, (*vk_format, *aspect, *swizzle))?;
+                    let view = entry
+                        .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
                     let image = entry.image;
                     let tex_layout = if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -10970,7 +10978,7 @@ impl Maxwell3dVkSession {
                     let (_, dev) = dev_handles(ctx)?;
                     let view_info = vk::ImageViewCreateInfo::default()
                         .image(fb_img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(rtex.view_type)
                         .format(*vk_format)
                         .components(vk::ComponentMapping {
                             r: swizzle[0],
@@ -11283,7 +11291,12 @@ impl Maxwell3dVkSession {
                         .ok_or_else(finished_err)?;
                     let view = entry.get_or_create_view(
                         dev,
-                        (rt.vk_format, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                        (
+                            rt.vk_format,
+                            vk::ImageAspectFlags::COLOR,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
                     )?;
                     cmd_resident_surface_barrier(
                         dev,
@@ -11330,8 +11343,15 @@ impl Maxwell3dVkSession {
                     } else {
                         vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
                     };
-                    let view = entry
-                        .get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                    let view = entry.get_or_create_view(
+                        dev,
+                        (
+                            entry.base_format,
+                            aspect,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
+                    )?;
                     cmd_resident_surface_barrier(
                         dev,
                         cb,

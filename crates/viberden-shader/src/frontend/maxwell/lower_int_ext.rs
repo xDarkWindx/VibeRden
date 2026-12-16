@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, check_flow_test, PRED_PT, SrcForm, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, check_flow_test, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {

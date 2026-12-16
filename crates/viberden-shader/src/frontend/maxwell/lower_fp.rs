@@ -153,8 +153,7 @@ impl LowerCtx<'_> {
         let scale = (raw >> 41) & 7;
         let fmz = (raw >> 44) & 3;
         let sat = ((raw >> 50) & 1) != 0;
-        let result =
-            self.lower_fmul_core(dest, (op_a, op_b), (fmz, scale, sat), guard, offset)?;
+        let result = self.lower_fmul_core(dest, (op_a, op_b), (fmz, scale, sat), guard, offset)?;
         if ((raw >> 47) & 1) != 0 {
             self.write_fp_flags(result, guard);
         }

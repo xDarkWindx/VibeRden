@@ -1292,9 +1292,9 @@ impl KernelState {
     pub(crate) fn apply_reply_delay(&mut self, caller: KernelObjectHandle) {
         if let Some(tick) = self.pending_reply_tick.take()
             && tick > self.system_tick
-            && let Err(rc) =
-                self.scheduler
-                    .sleep_thread_until(&mut self.objects, caller, tick)
+            && let Err(rc) = self
+                .scheduler
+                .sleep_thread_until(&mut self.objects, caller, tick)
         {
             self.debug_log
                 .push(format!("delayed IPC reply dropped: {rc:?}"));

@@ -761,6 +761,8 @@ pub enum VertexInputType {
     Float,
     Uint,
     Sint,
+    /// No vertex stream feeds the slot: the shader reads `(0, 0, 0, 1)`.
+    Constant,
 }
 
 impl VertexInputType {
@@ -770,6 +772,7 @@ impl VertexInputType {
             Self::Float => 0,
             Self::Uint => 1,
             Self::Sint => 2,
+            Self::Constant => 3,
         }
     }
 }

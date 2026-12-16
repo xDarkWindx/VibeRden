@@ -27,13 +27,14 @@ use crate::backend::spirv::ops::{
     EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
     EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
     EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
-    OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE,
-    OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST,
-    OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD,
-    OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_SELECT, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
-    OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR,
-    OP_TYPE_VOID, OP_VARIABLE, OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT,
-    STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
+    OP_COMPOSITE_CONSTRUCT, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE,
+    OP_CONSTANT_TRUE, OP_DECORATE, OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT,
+    OP_EXECUTION_MODE, OP_EXT_INST, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION,
+    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_SELECT,
+    OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT,
+    OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_VARIABLE,
+    OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
+    STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
@@ -1093,7 +1094,9 @@ impl<'a> SpirvBuilder<'a> {
                 .copied()
                 .unwrap_or_default()
             {
-                VertexInputType::Float => self.ty_ptr_in_per_vertex_or_vec4()?,
+                VertexInputType::Float | VertexInputType::Constant => {
+                    self.ty_ptr_in_per_vertex_or_vec4()?
+                }
                 VertexInputType::Uint => self.ty_ptr_in_vec4_u32(),
                 VertexInputType::Sint => self.ty_ptr_in_vec4_i32(),
             }
@@ -1382,6 +1385,11 @@ impl<'a> SpirvBuilder<'a> {
     }
 }
 
+/// Component `comp` of a vertex attribute no stream feeds (`Vibeden` `emit_spirv_context_get_set.cpp`).
+const fn constant_attribute_bits(comp: u32) -> u32 {
+    if comp == 3 { 1.0_f32.to_bits() } else { 0 }
+}
+
 fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, ShaderError> {
     let (key, comp) = input_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
         word_offset: 0,
@@ -1413,6 +1421,9 @@ fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, Sh
             .unwrap_or_default()
         {
             VertexInputType::Float => {}
+            VertexInputType::Constant => {
+                return Ok(b.const_f32(constant_attribute_bits(comp)));
+            }
             VertexInputType::Uint => {
                 let ptr_ty = b.ty_ptr_in_u32();
                 let loaded = b.alloc_id();
@@ -1624,6 +1635,15 @@ fn emit_load_attr_indexed_inst(
             VertexInputType::Float
         };
         match vi_ty {
+            VertexInputType::Constant => {
+                let [x, y, z, w] = [0, 1, 2, 3].map(|c| b.const_f32(constant_attribute_bits(c)));
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[b.ty_vec4_f32, v_id, x, y, z, w],
+                );
+                Ok(v_id)
+            }
             VertexInputType::Float => {
                 push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, v_id, var_id]);
                 Ok(v_id)

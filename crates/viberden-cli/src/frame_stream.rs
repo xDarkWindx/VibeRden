@@ -562,14 +562,13 @@ impl FrameStreamClient {
             ));
         }
         let header_bytes = encode_vrfr_header(hdr);
-        let res =
-            write_frame_nonblocking(
-                &mut self.stream,
-                &mut self.tx_tail,
-                &header_bytes,
-                rgba,
-                FRAME_WRITE_BUDGET,
-            );
+        let res = write_frame_nonblocking(
+            &mut self.stream,
+            &mut self.tx_tail,
+            &header_bytes,
+            rgba,
+            FRAME_WRITE_BUDGET,
+        );
         self.record_send_result(res)
     }
 
@@ -1387,14 +1386,8 @@ mod tests {
             written: Vec::new(),
         };
         assert_eq!(
-            write_frame_nonblocking(
-                &mut w_ok,
-                &mut tail,
-                &hdr,
-                &rgba,
-                Duration::from_millis(50)
-            )
-            .unwrap(),
+            write_frame_nonblocking(&mut w_ok, &mut tail, &hdr, &rgba, Duration::from_millis(50))
+                .unwrap(),
             FrameSendOutcome::Sent
         );
         assert_eq!(w_ok.written.len(), VRFR_HEADER_SIZE + 4);

@@ -278,14 +278,16 @@ mod tests {
         // between the two ways into block 1, R4 is an index that also lives in a constant buffer.
         let blocks = [
             block(
-                &[(1, Word(LO)), (2, Word(LO)), (3, Word(LO)), (4, Word(INDEX))],
+                &[
+                    (1, Word(LO)),
+                    (2, Word(LO)),
+                    (3, Word(LO)),
+                    (4, Word(INDEX)),
+                ],
                 &[1],
             ),
             block(&[(5, sum(Register(4), Register(2)))], &[2, 3]),
-            block(
-                &[(1, sum(Register(1), Unrelated)), (3, Word(INDEX))],
-                &[1],
-            ),
+            block(&[(1, sum(Register(1), Unrelated)), (3, Word(INDEX))], &[1]),
             block(&[], &[]),
         ];
         let entry = solve(&blocks);

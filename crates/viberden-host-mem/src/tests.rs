@@ -6130,3 +6130,69 @@ fn w30_fastmem_callback_cause_counters_and_split_count() {
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+#[test]
+fn w30_shared_fastmem_direct_write_is_marked_dirty_on_map_and_zeroed_by_kernel_zero() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    host.register_writer(hle).unwrap();
+
+    let va = GuestVAddr::new(gran);
+    let pa = GuestPAddr::new(0);
+    host.apply_va_backing_change(
+        &[(pa, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: ByteLen::new(gran),
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, GuestPagePerms::READ_WRITE),
+        |_tr, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    // Direct fastmem write bypasses `DeviceMemory::write_physical`; mapping must have marked `pa` dirty.
+    arena.write_committed(va.get(), &[0xCD; 64]).unwrap();
+    let mut check = [0_u8; 64];
+    host.read_physical_bytes(pa, &mut check).unwrap();
+    assert_eq!(check, [0xCD; 64]);
+
+    // Subsequent `kernel_zero_physical_range` (`zero_physical`) must zero the fastmem-written pages.
+    host.kernel_zero_physical_range(
+        pa,
+        ByteLen::new(gran),
+        hle,
+        KernelZeroKind::HeapGrowthZero,
+    )
+    .unwrap();
+    host.read_physical_bytes(pa, &mut check).unwrap();
+    assert_eq!(check, [0_u8; 64]);
+
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(hle).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}

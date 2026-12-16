@@ -1468,6 +1468,13 @@ impl<T, L> HostMemory<T, L> {
         prevalidate_va_backing_updates(va_updates, arena_size, self.device_memory.len())?;
         let prepared = prepare_translator(&self.translator)?;
         if let Some(binding) = &self.fastmem {
+            // Fastmem JIT writes directly to `SharedMemorySection`, bypassing `write_physical`;
+            // mark mapped physical ranges dirty before exposing the fastmem view.
+            for update in va_updates {
+                if let Some((paddr, _perms)) = update.mapping {
+                    self.device_memory.mark_physical_dirty(paddr, update.len);
+                }
+            }
             let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
             apply_shared_fastmem_backing_updates(
                 binding,

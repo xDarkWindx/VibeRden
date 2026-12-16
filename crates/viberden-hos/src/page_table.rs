@@ -2030,10 +2030,7 @@ impl KPageTable {
         if let Some((&r_start, &region)) = self.regions.range(..start).next_back() {
             let r_end = r_start.saturating_add(region.len);
             if r_end > start {
-                if region.backing != RegionBacking::Mapped
-                    || region.state != MemoryState::Normal
-                    || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
-                {
+                if region.backing != RegionBacking::Mapped {
                     return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
                 }
                 cursor = r_end.min(end);
@@ -2041,10 +2038,7 @@ impl KPageTable {
         }
 
         for (&r_start, &region) in self.regions.range(cursor..end) {
-            if region.backing != RegionBacking::Mapped
-                || region.state != MemoryState::Normal
-                || (region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
-            {
+            if region.backing != RegionBacking::Mapped {
                 return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
             }
             if r_start > cursor {
@@ -5260,5 +5254,51 @@ mod tests {
             Err(PageTableError::PhysicalOverflow { .. })
         ));
         assert_eq!(pt.epoch(), epoch_before);
+    }
+
+    #[test]
+    fn map_physical_memory_skips_locked_mapped_entries_and_rejects_pending_zero() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let alias_va = pt.alias_region().start;
+        let page = ByteLen::new(GUEST_PAGE_SIZE);
+
+        // Map page 0 in alias_region, then lock it (e.g. via TransferMemory).
+        let resv = pt
+            .begin_map_physical_memory(alias_va, page, |_| Some(GuestPAddr::new(0x8000_0000)))
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: resv.paddr,
+            len: resv.total_unmapped,
+            kind: KernelZeroKind::FreshAllocationZero,
+        };
+        let batch = pt.commit_map_physical_memory(resv, receipt).unwrap();
+        published.apply_batch(&batch).unwrap();
+        let lock_batch = pt
+            .lock_transfer_memory_source(alias_va, page, MemoryPermission::READ)
+            .unwrap();
+        published.apply_batch(&lock_batch).unwrap();
+
+        // MapPhysicalMemory over [alias_va, alias_va + 2*page) must skip the LOCKED page 0
+        // and only report page 1 (GUEST_PAGE_SIZE) as unmapped.
+        let two_pages = ByteLen::new(GUEST_PAGE_SIZE * 2);
+        assert_eq!(
+            pt.validate_map_physical_memory(alias_va, two_pages).unwrap(),
+            page
+        );
+
+        // PendingZero reservation in the range must still be rejected.
+        let page2_va = GuestVAddr::new(alias_va.get() + GUEST_PAGE_SIZE * 2);
+        let _pending = pt
+            .begin_map_physical_memory(page2_va, page, |_| Some(GuestPAddr::new(0x8000_2000)))
+            .unwrap();
+        assert!(matches!(
+            pt.validate_map_physical_memory(alias_va, ByteLen::new(GUEST_PAGE_SIZE * 3)),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
     }
 }

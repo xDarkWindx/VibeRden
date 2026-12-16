@@ -1577,6 +1577,16 @@ impl KernelState {
     }
 
     fn handle_map_physical_memory(&self, addr: GuestVAddr, size: ByteLen) -> SvcResponse {
+        // Match Vibeden svc_physical_memory.cpp:68-94 validation order.
+        if (addr.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if size.is_zero() || (size.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        if addr.get().checked_add(size.get()).is_none() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_MEMORY_REGION);
+        }
         if self.system_resource_size == 0 {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         }
@@ -6252,6 +6262,66 @@ mod tests {
             )
             .result,
             ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn map_physical_memory_validates_align_size_overflow_before_system_resource_check() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        assert_eq!(k.system_resource_size(), 0);
+        let alias_va = k.page_table().alias_region().start;
+
+        // Unaligned addr -> KERNEL_INVALID_ADDRESS even when system_resource_size == 0.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapPhysicalMemory {
+                    addr: GuestVAddr::new(alias_va.get() + 4),
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        // Zero / unaligned size -> KERNEL_INVALID_SIZE even when system_resource_size == 0.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapPhysicalMemory {
+                    addr: alias_va,
+                    size: ByteLen::ZERO,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        // Overflow -> KERNEL_INVALID_MEMORY_REGION even when system_resource_size == 0.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapPhysicalMemory {
+                    addr: GuestVAddr::new(u64::MAX - 0xFFF),
+                    size: ByteLen::new(0x2000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_MEMORY_REGION
+        );
+        // Valid align/size/range with system_resource_size == 0 -> KERNEL_INVALID_STATE.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapPhysicalMemory {
+                    addr: alias_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_STATE
         );
     }
 }

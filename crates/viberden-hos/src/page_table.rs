@@ -2189,10 +2189,10 @@ impl KPageTable {
             if let Some(entry) = self.regions.get_mut(&run.va_start)
                 && entry.attribute.contains(MemoryAttribute::LOCKED)
             {
-                let restored = if entry.original_permission != MemoryPermission::NONE {
-                    entry.original_permission
-                } else {
+                let restored = if entry.original_permission == MemoryPermission::NONE {
                     MemoryPermission::READ_WRITE
+                } else {
+                    entry.original_permission
                 };
                 entry.attribute = entry.attribute.without(MemoryAttribute::LOCKED);
                 entry.permission = restored;
@@ -5287,7 +5287,8 @@ mod tests {
         // and only report page 1 (GUEST_PAGE_SIZE) as unmapped.
         let two_pages = ByteLen::new(GUEST_PAGE_SIZE * 2);
         assert_eq!(
-            pt.validate_map_physical_memory(alias_va, two_pages).unwrap(),
+            pt.validate_map_physical_memory(alias_va, two_pages)
+                .unwrap(),
             page
         );
 

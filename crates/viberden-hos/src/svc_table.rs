@@ -516,6 +516,10 @@ pub const SVC_ABI_TABLE: &[SvcAbiSpec] = &[
     },
 ];
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const LUT initialization bounded by SVC_ABI_TABLE.len() and u8 index in 0..256"
+)]
 const SVC_ABI_LUT: [Option<usize>; 256] = {
     let mut lut = [None; 256];
     let mut i = 0;
@@ -529,7 +533,11 @@ const SVC_ABI_LUT: [Option<usize>; 256] = {
 /// Looks up the declarative [`SvcAbiSpec`] for `id` in [`SVC_ABI_TABLE`] in O(1) time.
 #[must_use]
 pub fn svc_abi_spec(id: SvcId) -> Option<&'static SvcAbiSpec> {
-    SVC_ABI_LUT[usize::from(id.as_u8())].map(|idx| &SVC_ABI_TABLE[idx])
+    SVC_ABI_LUT
+        .get(usize::from(id.as_u8()))
+        .copied()
+        .flatten()
+        .and_then(|idx| SVC_ABI_TABLE.get(idx))
 }
 
 /// Zero-cost register-file abstraction shared by [`CpuContext`] (A64) and [`CpuContextA32`] (A32).

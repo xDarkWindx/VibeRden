@@ -23753,7 +23753,11 @@ mod tests {
             assert_eq!(
                 session
                     .kernel
-                    .dispatch_svc(main_handle, SvcRequest::StartThread { handle: gh2.raw() }, None)
+                    .dispatch_svc(
+                        main_handle,
+                        SvcRequest::StartThread { handle: gh2.raw() },
+                        None
+                    )
                     .result,
                 super::ResultCode::SUCCESS
             );
@@ -23792,7 +23796,10 @@ mod tests {
             let super::VerifyOutcome::Matched(report) = session.run_until_stop(10).unwrap() else {
                 panic!("expected Matched");
             };
-            assert_eq!(report.stop_reason, StopReason::Deadlock { blocked_threads: 1 });
+            assert_eq!(
+                report.stop_reason,
+                StopReason::Deadlock { blocked_threads: 1 }
+            );
         }
         let _ = teardown_host_memory(&host_a);
         let _ = teardown_host_memory(&host_b);

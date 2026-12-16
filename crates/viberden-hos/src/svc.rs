@@ -3095,7 +3095,10 @@ mod tests {
             len: resv.inner.len,
             kind: viberden_memory_model::KernelZeroKind::HeapGrowthZero,
         };
-        let (_, batch) = k.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+        let (_, batch) = k
+            .page_table_mut()
+            .commit_heap_growth(resv, receipt)
+            .unwrap();
         k.published_page_table_mut().apply_batch(&batch).unwrap();
 
         let tmem = k.dispatch_svc(
@@ -6161,7 +6164,10 @@ mod tests {
             len: resv.inner.len,
             kind: KernelZeroKind::HeapGrowthZero,
         };
-        let (_, commit_batch) = k.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+        let (_, commit_batch) = k
+            .page_table_mut()
+            .commit_heap_growth(resv, receipt)
+            .unwrap();
         k.published_page_table_mut()
             .apply_batch(&commit_batch)
             .unwrap();

@@ -1233,7 +1233,9 @@ pub fn build_cmif_response(
     let vec = build_cmif_response_with_max_bytes(spec, IPC_BUFFER_SIZE)?;
     let mut out = [0u8; IPC_BUFFER_SIZE];
     let copy_len = vec.len().min(IPC_BUFFER_SIZE);
-    out[..copy_len].copy_from_slice(&vec[..copy_len]);
+    if let (Some(dst), Some(src)) = (out.get_mut(..copy_len), vec.get(..copy_len)) {
+        dst.copy_from_slice(src);
+    }
     Ok(out)
 }
 
@@ -1296,7 +1298,11 @@ pub fn build_cmif_response_with_max_bytes(
     let mut out = vec![0u8; out_bytes];
     if has_handles {
         let hdr_bytes = word.checked_mul(4).ok_or(WireError::ResponseTooLarge)?;
-        out[..hdr_bytes].copy_from_slice(&header_buf[..hdr_bytes]);
+        if let (Some(dst), Some(src)) = (out.get_mut(..hdr_bytes), header_buf.get(..hdr_bytes)) {
+            dst.copy_from_slice(src);
+        } else {
+            return Err(WireError::ResponseTooLarge);
+        }
     }
 
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
@@ -1373,7 +1379,9 @@ pub fn build_tipc_response(
     let vec = build_tipc_response_with_max_bytes(spec, IPC_BUFFER_SIZE)?;
     let mut out = [0u8; IPC_BUFFER_SIZE];
     let copy_len = vec.len().min(IPC_BUFFER_SIZE);
-    out[..copy_len].copy_from_slice(&vec[..copy_len]);
+    if let (Some(dst), Some(src)) = (out.get_mut(..copy_len), vec.get(..copy_len)) {
+        dst.copy_from_slice(src);
+    }
     Ok(out)
 }
 
@@ -1416,7 +1424,11 @@ pub fn build_tipc_response_with_max_bytes(
     let mut out = vec![0u8; out_bytes];
     if has_handles {
         let hdr_bytes = word.checked_mul(4).ok_or(WireError::ResponseTooLarge)?;
-        out[..hdr_bytes].copy_from_slice(&header_buf[..hdr_bytes]);
+        if let (Some(dst), Some(src)) = (out.get_mut(..hdr_bytes), header_buf.get(..hdr_bytes)) {
+            dst.copy_from_slice(src);
+        } else {
+            return Err(WireError::ResponseTooLarge);
+        }
     }
 
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
@@ -1506,11 +1518,7 @@ fn write_word(out: &mut [u8], word_idx: usize, val: u32) -> Result<(), WireError
     write_slice_at(out, byte_off, &val.to_le_bytes())
 }
 
-fn write_slice_at(
-    out: &mut [u8],
-    byte_off: usize,
-    src: &[u8],
-) -> Result<(), WireError> {
+fn write_slice_at(out: &mut [u8], byte_off: usize, src: &[u8]) -> Result<(), WireError> {
     let end = byte_off
         .checked_add(src.len())
         .ok_or(WireError::ResponseTooLarge)?;

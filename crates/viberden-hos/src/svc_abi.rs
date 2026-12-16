@@ -521,9 +521,9 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         | SvcId::GetInfo
         | SvcId::GetResourceLimitLimitValue
         | SvcId::GetResourceLimitCurrentValue
-        | SvcId::SynchronizePreemptionState => dispatch_misc_abi(
-            spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
-        ),
+        | SvcId::SynchronizePreemptionState => {
+            dispatch_misc_abi(spec, &ins, caller, ctx, kernel, hle_mem, host, ipc)
+        }
     }
 }
 
@@ -952,6 +952,10 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards host batch publisher for CloseHandle alongside IPC/memory access"
+)]
 fn dispatch_misc_abi<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     spec: &SvcAbiSpec,
     ins: &[u64; 6],
@@ -4840,6 +4844,10 @@ mod tests {
         assert_eq!(a32.r[2], 0);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SVC 0x22 user-buffer state/attribute validation and >256B round-trip"
+    )]
     #[test]
     fn send_sync_request_with_user_buffer_validates_state_attr_and_large_payload() {
         use crate::ipc::{

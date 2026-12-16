@@ -1075,8 +1075,7 @@ impl IpcRouter {
         address_limit: u64,
     ) -> Result<PrecopiedIpcRequest, ResultCode> {
         if buffer_size > MAX_USER_IPC_BUFFER_SIZE {
-            self.buffer_copy_limit_rejections =
-                self.buffer_copy_limit_rejections.saturating_add(1);
+            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
             return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
         if buffer_size < 8 {
@@ -2280,8 +2279,7 @@ impl IpcBridge for IpcRouter {
         phys_writer: &mut dyn PhysicalMemoryWriter,
     ) -> ResultCode {
         let Ok(buf_len) = usize::try_from(buffer_size.get()) else {
-            self.buffer_copy_limit_rejections =
-                self.buffer_copy_limit_rejections.saturating_add(1);
+            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
             return ResultCode::KERNEL_OUT_OF_MEMORY;
         };
         let address_limit = kernel.page_table().address_limit();
@@ -5886,6 +5884,18 @@ mod tests {
 
     #[test]
     fn user_buffer_large_request_and_response_round_trip() {
+        struct NoopPhys;
+        impl PhysicalMemoryWriter for NoopPhys {
+            fn write_physical(
+                &mut self,
+                _paddr: GuestPAddr,
+                _src: &[u8],
+                _writer: WriterId,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+        }
+
         struct EchoLargeHandler;
         impl ServiceHandler for EchoLargeHandler {
             fn service_name(&self) -> &'static str {
@@ -5945,17 +5955,6 @@ mod tests {
         req_frame[sfci_off + 16..sfci_off + 16 + large_in.len()].copy_from_slice(&large_in);
         mem.write_raw(buf_va.get(), &req_frame);
 
-        struct NoopPhys;
-        impl PhysicalMemoryWriter for NoopPhys {
-            fn write_physical(
-                &mut self,
-                _paddr: GuestPAddr,
-                _src: &[u8],
-                _writer: WriterId,
-            ) -> Result<(), ResultCode> {
-                Ok(())
-            }
-        }
         let mut phys = NoopPhys;
 
         // SVC #0x21 (fixed 0x100 TLS buffer) rejects >256 B message.

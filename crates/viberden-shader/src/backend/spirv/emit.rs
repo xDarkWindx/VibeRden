@@ -1533,6 +1533,10 @@ fn emit_load_attr_vertex_inst(
     Ok(res_id)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "indexed attribute SPIR-V switch handles scalar/vector/constant vertex inputs uniformly"
+)]
 fn emit_load_attr_indexed_inst(
     b: &mut SpirvBuilder<'_>,
     byte_offset: ValueId,
@@ -1636,11 +1640,12 @@ fn emit_load_attr_indexed_inst(
         };
         match vi_ty {
             VertexInputType::Constant => {
-                let [x, y, z, w] = [0, 1, 2, 3].map(|c| b.const_f32(constant_attribute_bits(c)));
+                let [c0, c1, c2, c3] =
+                    [0, 1, 2, 3].map(|c| b.const_f32(constant_attribute_bits(c)));
                 push_op(
                     &mut b.body,
                     OP_COMPOSITE_CONSTRUCT,
-                    &[b.ty_vec4_f32, v_id, x, y, z, w],
+                    &[b.ty_vec4_f32, v_id, c0, c1, c2, c3],
                 );
                 Ok(v_id)
             }

@@ -741,7 +741,7 @@ pub(super) fn lower_maxwell_general_cfg(
         Ok((out, _)) => return Ok(out),
         Err((err, false)) => return Err(err),
         Err((_, true)) => {}
-    };
+    }
     // Some pointer or handle comes from another block: learn where registers come from, then retry.
     let flows = match lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Probe) {
         Ok((_, flows)) => flows,

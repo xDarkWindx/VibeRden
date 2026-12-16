@@ -1321,6 +1321,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises nonblocking frame_stream cases end-to-end in one fixture"
+    )]
     fn nonblocking_io_helpers_cover_interrupted_wouldblock_budget_and_errors() {
         use std::collections::VecDeque;
 
@@ -1434,7 +1438,7 @@ mod tests {
         assert_eq!(send(&mut w_partial, &[0x11; 4]), FrameSendOutcome::Sent);
         let expected = [&hdr[..], &rgba, &hdr, &[0x11; 4]].concat();
         assert_eq!(w_partial.written, expected);
-        assert!(tail.is_empty());
+        assert_eq!(tail, [] as [u8; 0]);
 
         // 4. Transport error fails immediately without waiting for budget.
         let mut w_err = ScriptedWriter {

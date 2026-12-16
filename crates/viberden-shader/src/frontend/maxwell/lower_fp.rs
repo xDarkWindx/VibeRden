@@ -33,13 +33,7 @@ impl LowerCtx<'_> {
 
     // `FADD`, `FMUL` and `FFMA` carry a rounding mode SPIR-V cannot express per instruction; the
     // result is rounded to nearest, at most one ULP away, as the reference translator does.
-    fn lower_fadd(
-        &mut self,
-        raw: u64,
-        src_b: ValueId,
-        guard: Option<ValueId>,
-        _offset: u32,
-    ) -> Result<(), ShaderError> {
+    fn lower_fadd(&mut self, raw: u64, src_b: ValueId, guard: Option<ValueId>, _offset: u32) {
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 46, 48));
@@ -50,7 +44,6 @@ impl LowerCtx<'_> {
         if ((raw >> 47) & 1) != 0 {
             self.write_fp_flags(result, guard);
         }
-        Ok(())
     }
 
     pub(super) fn lower_fmul_core(
@@ -370,7 +363,7 @@ impl LowerCtx<'_> {
                     _ => SrcForm::Imm20,
                 };
                 let b = self.read_src_f32(form, raw, off)?;
-                self.lower_fadd(raw, b, guard, off)?;
+                self.lower_fadd(raw, b, guard, off);
             }
             MaxwellOpcode::Fswzadd => self.lower_fswzadd(raw, guard, off)?,
             MaxwellOpcode::FmulReg | MaxwellOpcode::FmulCbuf | MaxwellOpcode::FmulImm => {

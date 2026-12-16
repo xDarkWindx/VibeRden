@@ -495,63 +495,53 @@ pub const fn map_maxwell_vertex_format(
         (7, 0x0F, false) => Ok(Maxwell3dVertexFormat::Half2),
         (7, 0x03, false) => Ok(Maxwell3dVertexFormat::Half4),
         // UNorm (type = 2)
-        (2, 0x1D, false) => Ok(Maxwell3dVertexFormat::Unorm8x1),
-        (2, 0x18, false) => Ok(Maxwell3dVertexFormat::Unorm8x2),
-        (2, 0x0A, false) => Ok(Maxwell3dVertexFormat::Unorm8x4),
+        (2, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Unorm8x1),
+        (2, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Unorm8x2),
+        (2, 0x13, false) => Ok(Maxwell3dVertexFormat::Unorm8x3),
+        (2, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Unorm8x4),
         (2, 0x0A, true) => Ok(Maxwell3dVertexFormat::Bgra8Unorm),
         (2, 0x1B, false) => Ok(Maxwell3dVertexFormat::Unorm16x1),
         (2, 0x0F, false) => Ok(Maxwell3dVertexFormat::Unorm16x2),
+        (2, 0x05, false) => Ok(Maxwell3dVertexFormat::Unorm16x3),
         (2, 0x03, false) => Ok(Maxwell3dVertexFormat::Unorm16x4),
+        (2, 0x30, false) => Ok(Maxwell3dVertexFormat::Unorm1010102),
         // SNorm (type = 1)
-        (1, 0x0A, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
+        (1, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Snorm8x1),
+        (1, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Snorm8x2),
+        (1, 0x13, false) => Ok(Maxwell3dVertexFormat::Snorm8x3),
+        (1, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
+        (1, 0x1B, false) => Ok(Maxwell3dVertexFormat::Snorm16x1),
         (1, 0x0F, false) => Ok(Maxwell3dVertexFormat::Snorm16x2),
+        (1, 0x05, false) => Ok(Maxwell3dVertexFormat::Snorm16x3),
         (1, 0x03, false) => Ok(Maxwell3dVertexFormat::Snorm16x4),
+        (1, 0x30, false) => Ok(Maxwell3dVertexFormat::Snorm1010102),
         // UInt (type = 4)
-        (4, 0x1D, false) => Ok(Maxwell3dVertexFormat::Uint8x1),
-        (4, 0x18, false) => Ok(Maxwell3dVertexFormat::Uint8x2),
-        (4, 0x0A, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
+        (4, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Uint8x1),
+        (4, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Uint8x2),
+        (4, 0x13, false) => Ok(Maxwell3dVertexFormat::Uint8x3),
+        (4, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
         (4, 0x1B, false) => Ok(Maxwell3dVertexFormat::Uint16x1),
         (4, 0x0F, false) => Ok(Maxwell3dVertexFormat::Uint16x2),
+        (4, 0x05, false) => Ok(Maxwell3dVertexFormat::Uint16x3),
         (4, 0x03, false) => Ok(Maxwell3dVertexFormat::Uint16x4),
         (4, 0x12, false) => Ok(Maxwell3dVertexFormat::Uint32x1),
         (4, 0x04, false) => Ok(Maxwell3dVertexFormat::Uint32x2),
         (4, 0x02, false) => Ok(Maxwell3dVertexFormat::Uint32x3),
         (4, 0x01, false) => Ok(Maxwell3dVertexFormat::Uint32x4),
+        (4, 0x30, false) => Ok(Maxwell3dVertexFormat::Uint1010102),
         // SInt (type = 3)
-        (3, 0x1D, false) => Ok(Maxwell3dVertexFormat::Sint8x1),
-        (3, 0x18, false) => Ok(Maxwell3dVertexFormat::Sint8x2),
-        (3, 0x0A, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
+        (3, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Sint8x1),
+        (3, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Sint8x2),
+        (3, 0x13, false) => Ok(Maxwell3dVertexFormat::Sint8x3),
+        (3, 0x0A | 0x33, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
         (3, 0x1B, false) => Ok(Maxwell3dVertexFormat::Sint16x1),
         (3, 0x0F, false) => Ok(Maxwell3dVertexFormat::Sint16x2),
+        (3, 0x05, false) => Ok(Maxwell3dVertexFormat::Sint16x3),
         (3, 0x03, false) => Ok(Maxwell3dVertexFormat::Sint16x4),
         (3, 0x12, false) => Ok(Maxwell3dVertexFormat::Sint32x1),
         (3, 0x04, false) => Ok(Maxwell3dVertexFormat::Sint32x2),
         (3, 0x02, false) => Ok(Maxwell3dVertexFormat::Sint32x3),
         (3, 0x01, false) => Ok(Maxwell3dVertexFormat::Sint32x4),
-        (2, 0x34, false) => Ok(Maxwell3dVertexFormat::Unorm8x1),
-        (2, 0x32, false) => Ok(Maxwell3dVertexFormat::Unorm8x2),
-        (2, 0x13, false) => Ok(Maxwell3dVertexFormat::Unorm8x3),
-        (2, 0x33, false) => Ok(Maxwell3dVertexFormat::Unorm8x4),
-        (2, 0x05, false) => Ok(Maxwell3dVertexFormat::Unorm16x3),
-        (2, 0x30, false) => Ok(Maxwell3dVertexFormat::Unorm1010102),
-        (1, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Snorm8x1),
-        (1, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Snorm8x2),
-        (1, 0x13, false) => Ok(Maxwell3dVertexFormat::Snorm8x3),
-        (1, 0x33, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
-        (1, 0x1B, false) => Ok(Maxwell3dVertexFormat::Snorm16x1),
-        (1, 0x05, false) => Ok(Maxwell3dVertexFormat::Snorm16x3),
-        (1, 0x30, false) => Ok(Maxwell3dVertexFormat::Snorm1010102),
-        (4, 0x34, false) => Ok(Maxwell3dVertexFormat::Uint8x1),
-        (4, 0x32, false) => Ok(Maxwell3dVertexFormat::Uint8x2),
-        (4, 0x13, false) => Ok(Maxwell3dVertexFormat::Uint8x3),
-        (4, 0x33, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
-        (4, 0x05, false) => Ok(Maxwell3dVertexFormat::Uint16x3),
-        (4, 0x30, false) => Ok(Maxwell3dVertexFormat::Uint1010102),
-        (3, 0x34, false) => Ok(Maxwell3dVertexFormat::Sint8x1),
-        (3, 0x32, false) => Ok(Maxwell3dVertexFormat::Sint8x2),
-        (3, 0x13, false) => Ok(Maxwell3dVertexFormat::Sint8x3),
-        (3, 0x33, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
-        (3, 0x05, false) => Ok(Maxwell3dVertexFormat::Sint16x3),
         (3, 0x30, false) => Ok(Maxwell3dVertexFormat::Sint1010102),
         (5, 0x1D | 0x34, false) => Ok(Maxwell3dVertexFormat::Uscaled8x1),
         (5, 0x18 | 0x32, false) => Ok(Maxwell3dVertexFormat::Uscaled8x2),
@@ -7463,19 +7453,16 @@ fn apply_zeta_clear_rect_ds(
     if x1 > width {
         return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"));
     }
-    let depth_word = match clear_depth {
-        Some(d) => Some(match fmt {
-            MaxwellZetaFormat::Z24UnormS8Uint
-            | MaxwellZetaFormat::S8Z24Unorm
-            | MaxwellZetaFormat::X8Z24Unorm
-            | MaxwellZetaFormat::V8Z24Unorm => f32_to_z24(d).to_le_bytes(),
-            MaxwellZetaFormat::Z32Float
-            | MaxwellZetaFormat::Z16Unorm
-            | MaxwellZetaFormat::S8Uint
-            | MaxwellZetaFormat::Z32FloatX24S8Uint => d.to_le_bytes(),
-        }),
-        None => None,
-    };
+    let depth_word = clear_depth.map(|d| match fmt {
+        MaxwellZetaFormat::Z24UnormS8Uint
+        | MaxwellZetaFormat::S8Z24Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => f32_to_z24(d).to_le_bytes(),
+        MaxwellZetaFormat::Z32Float
+        | MaxwellZetaFormat::Z16Unorm
+        | MaxwellZetaFormat::S8Uint
+        | MaxwellZetaFormat::Z32FloatX24S8Uint => d.to_le_bytes(),
+    });
     for y in y0..y1 {
         let row_px = usize::try_from(y)
             .ok()

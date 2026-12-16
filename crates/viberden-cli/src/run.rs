@@ -8690,10 +8690,10 @@ fn install_vi_present_hook(
                     .ok()
                     .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
                 if let Ok(mut writer) = log_arc.lock() {
-                    if let Some(reason) = undecodable {
-                        if let Err(err) = writer.record_critical_error("frame_stream", &reason) {
-                            writer.record_deferred_error(err);
-                        }
+                    if let Some(reason) = undecodable
+                        && let Err(err) = writer.record_critical_error("frame_stream", &reason)
+                    {
+                        writer.record_deferred_error(err);
                     }
                     if let Some(reason) = disconnect_warning
                         && let Err(err) = writer.emit_stats_line(

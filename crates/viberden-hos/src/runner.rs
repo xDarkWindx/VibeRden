@@ -155,8 +155,11 @@ impl RunnerConfig {
     /// would expire before the guest could do the work due in them.
     #[must_use]
     pub const fn with_platform_clock(mut self, platform: PlatformFacts) -> Self {
-        let steps = platform.nominal_cpu_hz() / platform.cntfrq_hz;
-        self.steps_per_tick = if steps == 0 { 1 } else { steps as u64 };
+        let steps = match platform.nominal_cpu_hz().checked_div(platform.cntfrq_hz) {
+            Some(v) if v > 0 => v as u64,
+            _ => 1,
+        };
+        self.steps_per_tick = steps;
         self
     }
 }
@@ -172,8 +175,11 @@ impl StepClock {
     pub fn ticks_for(&mut self, steps: u64, config: &RunnerConfig) -> u64 {
         let total = self.pending_steps.saturating_add(steps);
         let per_tick = config.steps_per_tick.max(1);
-        self.pending_steps = total % per_tick;
-        (total / per_tick).saturating_mul(config.ticks_per_step)
+        self.pending_steps = total.checked_rem(per_tick).unwrap_or(0);
+        total
+            .checked_div(per_tick)
+            .unwrap_or(0)
+            .saturating_mul(config.ticks_per_step)
     }
 }
 

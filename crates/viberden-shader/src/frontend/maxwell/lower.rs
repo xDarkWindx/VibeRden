@@ -2438,12 +2438,13 @@ mod tests {
 
         // 5b. Non-T flow_test EXIT is conditional, so the following BRA is reachable (general CFG).
         let non_t_exit_then_bra = pack_bundles(&[exit_non_t, bra_self, exit_pt()]);
-        assert!(
-            !lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg)
+        assert_ne!(
+            lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg)
                 .unwrap()
                 .program
                 .locals
-                .is_empty()
+                .len(),
+            0
         );
     }
 

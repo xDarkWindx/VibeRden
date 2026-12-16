@@ -40,6 +40,10 @@ fn check_align2(reg: u8, offset: u32, detail: &'static str) -> Result<(), Shader
 }
 
 impl LowerCtx<'_> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-level dispatch over Maxwell special registers (SR_*)"
+    )]
     pub(super) fn lower_s2r(
         &mut self,
         raw: u64,

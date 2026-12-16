@@ -1630,6 +1630,7 @@ pub struct AudioRenderer {
     voice_drop_param: f32,
     update_count: u64,
     render_count: u64,
+    memory_pool_states: Vec<u32>,
     system_event: Option<KernelObjectHandle>,
 }
 
@@ -1643,6 +1644,7 @@ impl AudioRenderer {
             voice_drop_param: 1.0,
             update_count: 0,
             render_count: 0,
+            memory_pool_states: Vec::new(),
             system_event: None,
         }
     }
@@ -1662,9 +1664,15 @@ impl AudioRenderer {
         let Ok(in_rev) = read_u32_le(in_buf, 0) else {
             return IpcResponse::err(AUDIO_RESULT_INVALID_UPDATE_INFO);
         };
-        if decode_audio_revision(in_rev).is_none() {
+        let Some(rev) = decode_audio_revision(in_rev) else {
             return IpcResponse::err(AUDIO_RESULT_INVALID_REVISION);
-        }
+        };
+        let in_behaviour_size = usize::try_from(read_u32_le(in_buf, 0x04).unwrap_or(0)).unwrap_or(0);
+        let in_pool_size = usize::try_from(read_u32_le(in_buf, 0x08).unwrap_or(0)).unwrap_or(0);
+        let in_voices_size = usize::try_from(read_u32_le(in_buf, 0x0C).unwrap_or(0)).unwrap_or(0);
+        let in_effects_size = usize::try_from(read_u32_le(in_buf, 0x14).unwrap_or(0)).unwrap_or(0);
+        let in_sinks_size = usize::try_from(read_u32_le(in_buf, 0x1C).unwrap_or(0)).unwrap_or(0);
+        let in_perf_size = usize::try_from(read_u32_le(in_buf, 0x20).unwrap_or(0)).unwrap_or(0);
 
         let Some(out_slot) = select_out_buffer(req, 0, auto) else {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
@@ -1689,17 +1697,124 @@ impl AudioRenderer {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
 
-        // Write a valid 64-byte UpdateDataHeader so guest audio update loops advance cleanly.
+        const BEHAVIOR_OUT_STATUS_SIZE: usize = 0xB0;
+        const MEMORY_POOL_IN_PARAM_SIZE: usize = 0x20;
+        const MEMORY_POOL_OUT_STATUS_SIZE: usize = 0x10;
+        const VOICE_OUT_STATUS_SIZE: usize = 0x10;
+        const SINK_OUT_STATUS_SIZE: usize = 0x20;
+        const PERF_OUT_STATUS_SIZE: usize = 0x10;
+        const RENDER_INFO_OUT_SIZE: usize = 0x10;
+        const POOL_STATE_REQUEST_DETACH: u32 = 2;
+        const POOL_STATE_DETACHED: u32 = 3;
+        const POOL_STATE_REQUEST_ATTACH: u32 = 4;
+        const POOL_STATE_ATTACHED: u32 = 5;
+
+        let pool_count = in_pool_size / MEMORY_POOL_IN_PARAM_SIZE;
+        let out_pool_size = pool_count.saturating_mul(MEMORY_POOL_OUT_STATUS_SIZE);
+        let out_voices_size = if in_voices_size > 0 {
+            usize::try_from(self.params.voices)
+                .unwrap_or(0)
+                .saturating_mul(VOICE_OUT_STATUS_SIZE)
+        } else {
+            0
+        };
+        let effect_out_stride = if rev >= 9 { 0x90 } else { 0x10 };
+        let out_effects_size = if in_effects_size > 0 {
+            usize::try_from(self.params.effects)
+                .unwrap_or(0)
+                .saturating_mul(effect_out_stride)
+        } else {
+            0
+        };
+        let out_sinks_size = if in_sinks_size > 0 {
+            usize::try_from(self.params.sinks)
+                .unwrap_or(0)
+                .saturating_mul(SINK_OUT_STATUS_SIZE)
+        } else {
+            0
+        };
+        let out_perf_size = if in_perf_size > 0 {
+            PERF_OUT_STATUS_SIZE
+        } else {
+            0
+        };
+        let out_behaviour_size = if in_behaviour_size > 0 {
+            BEHAVIOR_OUT_STATUS_SIZE
+        } else {
+            0
+        };
+        let out_render_info_size = if in_behaviour_size > 0 && rev >= 5 {
+            RENDER_INFO_OUT_SIZE
+        } else {
+            0
+        };
+
+        let total_out_size = AUDIO_UPDATE_DATA_HEADER_SIZE
+            .saturating_add(out_pool_size)
+            .saturating_add(out_voices_size)
+            .saturating_add(out_effects_size)
+            .saturating_add(out_sinks_size)
+            .saturating_add(out_perf_size)
+            .saturating_add(out_behaviour_size)
+            .saturating_add(out_render_info_size);
+        if total_out_size > out_cap {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        }
+
+        // Write the 64-byte UpdateDataHeader and section statuses so nn::audio validation succeeds.
         let mut out_payload = vec![0u8; out_cap];
-        let header_size_u32 = u32::try_from(AUDIO_UPDATE_DATA_HEADER_SIZE).unwrap_or(0x40);
+        let write_hdr_u32 = |buf: &mut [u8], off: usize, val: usize| {
+            let v = u32::try_from(val).unwrap_or(u32::MAX);
+            if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+        };
         if let Some(rev_dst) = out_payload.get_mut(0x00..0x04) {
             rev_dst.copy_from_slice(&in_rev.to_le_bytes());
         }
-        if let Some(sz_dst) = out_payload.get_mut(0x3C..0x40) {
-            sz_dst.copy_from_slice(&header_size_u32.to_le_bytes());
+        write_hdr_u32(&mut out_payload, 0x04, out_behaviour_size);
+        write_hdr_u32(&mut out_payload, 0x08, out_pool_size);
+        write_hdr_u32(&mut out_payload, 0x0C, out_voices_size);
+        write_hdr_u32(&mut out_payload, 0x14, out_effects_size);
+        write_hdr_u32(&mut out_payload, 0x1C, out_sinks_size);
+        write_hdr_u32(&mut out_payload, 0x20, out_perf_size);
+        write_hdr_u32(&mut out_payload, 0x28, out_render_info_size);
+        write_hdr_u32(&mut out_payload, 0x3C, total_out_size);
+
+        if self.memory_pool_states.len() < pool_count {
+            self.memory_pool_states.resize(pool_count, 0);
+        }
+        let in_pools_base = AUDIO_UPDATE_DATA_HEADER_SIZE.saturating_add(in_behaviour_size);
+        let out_pools_base = AUDIO_UPDATE_DATA_HEADER_SIZE;
+        for i in 0..pool_count {
+            let in_off = in_pools_base.saturating_add(i.saturating_mul(MEMORY_POOL_IN_PARAM_SIZE));
+            let in_state = read_u32_le(in_buf, in_off.saturating_add(0x10)).unwrap_or(0);
+            let new_state = match in_state {
+                POOL_STATE_REQUEST_ATTACH => POOL_STATE_ATTACHED,
+                POOL_STATE_REQUEST_DETACH => POOL_STATE_DETACHED,
+                _ => self.memory_pool_states.get(i).copied().unwrap_or(0),
+            };
+            if let Some(slot) = self.memory_pool_states.get_mut(i) {
+                *slot = new_state;
+            }
+            let out_off =
+                out_pools_base.saturating_add(i.saturating_mul(MEMORY_POOL_OUT_STATUS_SIZE));
+            if let Some(dst) = out_payload.get_mut(out_off..out_off.saturating_add(4)) {
+                dst.copy_from_slice(&new_state.to_le_bytes());
+            }
+        }
+
+        if out_render_info_size > 0 {
+            let render_info_off = total_out_size.saturating_sub(out_render_info_size);
+            if let Some(dst) =
+                out_payload.get_mut(render_info_off..render_info_off.saturating_add(8))
+            {
+                dst.copy_from_slice(&self.render_count.to_le_bytes());
+            }
         }
 
         self.update_count = self.update_count.saturating_add(1);
+        self.render_count = self.render_count.saturating_add(1);
         if let Some(ev) = self.system_event {
             let _ = ctx.signal_event(ev);
         }

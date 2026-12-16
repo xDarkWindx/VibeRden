@@ -1906,6 +1906,21 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
     }
 }
 
+fn fermi2d_surface_phys_ranges(
+    surf: &viberden_gpu_core::Fermi2dSurface,
+    bus: &dyn GpuMemoryBus,
+    out: &mut Vec<(u64, u64)>,
+) -> bool {
+    let Ok(footprint) = viberden_gpu_vk::fermi_2d_sink::fermi2d_surface_footprint_bytes(surf)
+    else {
+        return false;
+    };
+    footprint > 0
+        && bus
+            .resolve_gpu_physical_ranges(surf.address, viberden_types::ByteLen::new(footprint), out)
+            .is_ok()
+}
+
 struct UnifiedFermi2dSink<'a> {
     sink_3d: &'a RefCell<&'a mut VkMaxwell3dSink>,
     sink_2d: &'a mut VkFermi2dSink,
@@ -1936,7 +1951,15 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
         if let Some(handle) = self.land_handle
             && handle.dirty_surface_count() > 0
         {
-            let _ = handle.land_all_dirty_surfaces(bus)?;
+            let mut ranges = Vec::new();
+            let resolved = fermi2d_surface_phys_ranges(&op.src, bus, &mut ranges)
+                && fermi2d_surface_phys_ranges(&op.dst, bus, &mut ranges)
+                && !ranges.is_empty();
+            if resolved {
+                let _ = handle.land_overlapping_phys_ranges(&ranges, bus)?;
+            } else {
+                let _ = handle.land_all_dirty_surfaces(bus)?;
+            }
         }
         self.sink_2d.blit_2d(op, bus)
     }

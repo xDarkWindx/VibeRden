@@ -127,6 +127,32 @@ pub(crate) fn map_fermi2d_format_to_vk(raw_format: u32) -> Result<(vk::Format, u
     Ok((vk_fmt, rt_fmt.bytes_per_pixel()))
 }
 
+/// Computes the linear or block-linear byte footprint of a [`Fermi2dSurface`] in guest memory.
+pub fn fermi2d_surface_footprint_bytes(surf: &Fermi2dSurface) -> Result<u64, GpuExecError> {
+    let (_, bpp) = map_fermi2d_format_to_vk(surf.format)?;
+    let row_bytes = surf
+        .width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+    match surf.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => u64::from(pitch)
+            .checked_mul(u64::from(surf.height))
+            .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow")),
+        Fermi2dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => viberden_gpu_core::maxwell::block_linear_footprint_bytes(
+            row_bytes,
+            surf.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )
+        .map(viberden_types::ByteLen::get)
+        .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow")),
+    }
+}
+
 fn intersect_rects(a: Fermi2dRect, b: Fermi2dRect) -> Option<Fermi2dRect> {
     let x0 = a.x0.max(b.x0);
     let y0 = a.y0.max(b.y0);

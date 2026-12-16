@@ -2390,7 +2390,7 @@ fn try_resolve_resident_tex_binding(
         return Ok(false);
     }
     for snap in ctx.snapshots {
-        if snap.key.phys_ranges.as_slice() != phys_ranges.as_ref() {
+        if snap.key.phys_ranges.as_ref() != phys_ranges.as_ref() {
             continue;
         }
         if snap.key.width != tic.width || snap.key.height != tic.height {
@@ -3793,7 +3793,7 @@ enum WorkerMsg {
     },
     RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
     QueryResidentSurfaces {
-        reply: SyncSender<Result<Vec<ResidentSurfaceSnapshot>, VkBackendError>>,
+        reply: SyncSender<Result<Arc<[ResidentSurfaceSnapshot]>, VkBackendError>>,
     },
     ResidentClear {
         target: ActiveSessionKey,
@@ -3809,7 +3809,7 @@ enum WorkerMsg {
     },
     ResidentBlit2d {
         req: Box<WorkerResidentBlit2dReq>,
-        reply: SyncSender<Result<ResidentBlit2dResult, VkBackendError>>,
+        reply: SyncSender<Result<Option<ResidentBlit2dResult>, VkBackendError>>,
     },
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
@@ -3882,6 +3882,7 @@ struct WorkerState {
     oob_vertex_index_draws: Arc<AtomicU64>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     dirty_surface_count: Arc<AtomicU64>,
+    resident_batch_flushes: Arc<AtomicU64>,
     mirror_epoch: Arc<AtomicU64>,
 }
 
@@ -4351,34 +4352,73 @@ impl WorkerState {
     fn handle_resident_blit_2d(
         &mut self,
         req: WorkerResidentBlit2dReq,
-    ) -> Result<ResidentBlit2dResult, VkBackendError> {
-        let res = self.ensure_session(&req.target).and_then(|session| {
-            session.resident_blit_2d(
-                &ResidentBlit2dReq {
-                    src_key: req.src_key,
-                    src_vk_format: req.src_vk_format,
-                    initial_src: req.initial_src.as_deref(),
-                    src_packing_meta: req.src_packing_meta,
-                    src_region_write_epoch: req.src_region_write_epoch,
-                    src_page_stamps: req.src_page_stamps,
-                    dst_key: req.dst_key,
-                    dst_vk_format: req.dst_vk_format,
-                    initial_dst: req.initial_dst.as_deref(),
-                    dst_packing_meta: req.dst_packing_meta,
-                    dst_region_write_epoch: req.dst_region_write_epoch,
-                    dst_page_stamps: req.dst_page_stamps,
-                    src_offsets: req.src_offsets,
-                    dst_offsets: req.dst_offsets,
-                    filter: req.filter,
-                },
-                req.force_flush,
-            )
-        });
-        if let Ok(out) = &res {
+    ) -> Result<Option<ResidentBlit2dResult>, VkBackendError> {
+        // Reuse the active session without reconfiguring render targets so alternating 3D draws
+        // and 2D blits share the same command-buffer batch instead of flushing on every transition.
+        let session = if let Some(ref mut s) = self.session {
+            s
+        } else {
+            self.ensure_session(&req.target)?
+        };
+        let res = session.resident_blit_2d(
+            &ResidentBlit2dReq {
+                src_key: req.src_key,
+                src_vk_format: req.src_vk_format,
+                initial_src: req.initial_src.as_deref(),
+                src_packing_meta: req.src_packing_meta,
+                src_region_write_epoch: req.src_region_write_epoch,
+                src_page_stamps: req.src_page_stamps,
+                dst_key: req.dst_key,
+                dst_vk_format: req.dst_vk_format,
+                initial_dst: req.initial_dst.as_deref(),
+                dst_packing_meta: req.dst_packing_meta,
+                dst_region_write_epoch: req.dst_region_write_epoch,
+                dst_page_stamps: req.dst_page_stamps,
+                src_offsets: req.src_offsets,
+                dst_offsets: req.dst_offsets,
+                filter: req.filter,
+            },
+            req.force_flush,
+        );
+        self.sync_resident_batch_flushes();
+        if let Ok(Some(out)) = &res {
             self.dirty_surface_count.store(out.3, Ordering::Release);
+            self.mirror_epoch.fetch_add(1, Ordering::Release);
         }
-        self.mirror_epoch.fetch_add(1, Ordering::Release);
         res
+    }
+
+    fn sync_resident_batch_flushes(&self) {
+        if let Some(ref s) = self.session {
+            self.resident_batch_flushes
+                .store(s.resident_batch_flushes(), Ordering::Relaxed);
+        }
+    }
+
+    fn handle_mark_surface_clean(
+        &mut self,
+        image_id: u64,
+        expected_producer_gen: u64,
+        fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+        fresh_region_write_epoch: Option<u64>,
+    ) -> u64 {
+        let dirty_count = if let Some(s) = self.session.as_mut() {
+            // Single-thread submit/guest invariant: on StillDirtyMismatch the surface
+            // stays `dirty_on_gpu` so subsequent reads/lands observe the newer gen.
+            let _ = s.mark_resident_surface_clean(
+                image_id,
+                expected_producer_gen,
+                fresh_page_stamps,
+                fresh_region_write_epoch,
+            );
+            s.resident_dirty_surface_count()
+        } else {
+            0
+        };
+        self.dirty_surface_count
+            .store(dirty_count, Ordering::Release);
+        self.mirror_epoch.fetch_add(1, Ordering::Release);
+        dirty_count
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -4411,10 +4451,10 @@ impl WorkerState {
                 }
                 WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
                 WorkerMsg::QueryResidentSurfaces { reply } => {
-                    let res = Ok(self
-                        .session
-                        .as_ref()
-                        .map_or_else(Vec::new, Maxwell3dVkSession::resident_surface_snapshots));
+                    let res = Ok(self.session.as_ref().map_or_else(
+                        || Arc::from([]),
+                        Maxwell3dVkSession::resident_surface_snapshots,
+                    ));
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ResidentClear {
@@ -4430,6 +4470,7 @@ impl WorkerState {
                         zeta.as_deref(),
                         force_flush,
                     );
+                    self.sync_resident_batch_flushes();
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
                     let _ = reply.send(res);
                 }
@@ -4439,6 +4480,7 @@ impl WorkerState {
                     reply,
                 } => {
                     let res = self.handle_resident_draw(&mut req, force_flush);
+                    self.sync_resident_batch_flushes();
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
                     let _ = reply.send(res);
                 }
@@ -4451,6 +4493,7 @@ impl WorkerState {
                         Some(s) => s.flush_pending_batch(),
                         None => Ok(()),
                     };
+                    self.sync_resident_batch_flushes();
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
@@ -4460,6 +4503,7 @@ impl WorkerState {
                         }),
                         None => Ok(Vec::new()),
                     };
+                    self.sync_resident_batch_flushes();
                     let _ = reply.send(res);
                 }
                 WorkerMsg::CheckProducerGen { image_id, reply } => {
@@ -4476,20 +4520,12 @@ impl WorkerState {
                     fresh_region_write_epoch,
                     reply,
                 } => {
-                    let dirty_count = if let Some(s) = self.session.as_mut() {
-                        let _ = s.mark_resident_surface_clean(
-                            image_id,
-                            expected_producer_gen,
-                            fresh_page_stamps,
-                            fresh_region_write_epoch,
-                        );
-                        s.resident_dirty_surface_count()
-                    } else {
-                        0
-                    };
-                    self.dirty_surface_count
-                        .store(dirty_count, Ordering::Release);
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
+                    let dirty_count = self.handle_mark_surface_clean(
+                        image_id,
+                        expected_producer_gen,
+                        fresh_page_stamps,
+                        fresh_region_write_epoch,
+                    );
                     let _ = reply.send(dirty_count);
                 }
                 WorkerMsg::ReadbackResidentSurface { key, reply } => {
@@ -4598,9 +4634,11 @@ pub struct VkMaxwell3dSink {
     rt_verify_mismatches: Arc<AtomicU64>,
     rt_verify_skipped: Arc<AtomicU64>,
     resident_2d_blits: Arc<AtomicU64>,
+    resident_batch_flushes: Arc<AtomicU64>,
+    verify_blit_sink: Option<Box<crate::fermi_2d_sink::VkFermi2dSink>>,
     phys_range_cache: PhysRangeCache,
     mirror_epoch: Arc<AtomicU64>,
-    cached_snapshots: Vec<ResidentSurfaceSnapshot>,
+    cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_mirror_epoch: u64,
 }
 
@@ -4653,7 +4691,6 @@ pub struct VkMaxwell3dLandHandle {
     worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     dirty_surface_count: Arc<AtomicU64>,
     resident_rt_landings: Arc<AtomicU64>,
-    mirror_epoch: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for VkMaxwell3dLandHandle {
@@ -4785,7 +4822,7 @@ impl VkMaxwell3dLandHandle {
             let guest_bytes = pack_dirty_surface_for_guest(&rb)?;
             let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(rb.key.phys_ranges.len());
             let mut offset = 0usize;
-            for &(phys_start, range_len) in &rb.key.phys_ranges {
+            for &(phys_start, range_len) in rb.key.phys_ranges.iter() {
                 if offset >= guest_bytes.len() {
                     break;
                 }
@@ -4834,7 +4871,9 @@ impl VkMaxwell3dLandHandle {
                 {
                     let _ = clean_rx.recv();
                 }
-                let _ = self.mirror_epoch.load(Ordering::Acquire);
+                // Single-thread submit/guest invariant: guest memory writes happen on the same
+                // emulation thread that submits GPU work, so `producer_gen` cannot advance between
+                // `CheckProducerGen` above and `MarkSurfaceClean` here.
                 self.resident_rt_landings.fetch_add(1, Ordering::Relaxed);
                 landed = landed.saturating_add(1);
             }
@@ -5122,9 +5161,11 @@ impl VkMaxwell3dSink {
             rt_verify_mismatches: Arc::new(AtomicU64::new(0)),
             rt_verify_skipped: Arc::new(AtomicU64::new(0)),
             resident_2d_blits: Arc::new(AtomicU64::new(0)),
+            resident_batch_flushes: Arc::new(AtomicU64::new(0)),
+            verify_blit_sink: None,
             phys_range_cache: PhysRangeCache::default(),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
-            cached_snapshots: Vec::new(),
+            cached_snapshots: Arc::from([]),
             cached_mirror_epoch: 0,
         }
     }
@@ -5133,6 +5174,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub fn resident_2d_blits(&self) -> u64 {
         self.resident_2d_blits.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative resident command-buffer batch flushes submitted by the GPU worker.
+    #[must_use]
+    pub fn resident_batch_flushes(&self) -> u64 {
+        self.resident_batch_flushes.load(Ordering::Relaxed)
     }
 
     /// Flushes any deferred resident command-buffer batch on the Vulkan worker thread.
@@ -5213,6 +5260,27 @@ impl VkMaxwell3dSink {
             sample_count: Maxwell3dSampleCount::S1,
         };
         let mut snapshots = self.query_resident_surfaces(&target)?;
+        let distinct_overlap =
+            src_key != dst_key && ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges);
+        let format_mismatch = snapshots.iter().any(|s| {
+            (s.key == src_key && s.base_format != src_vk_format)
+                || (s.key == dst_key && s.base_format != dst_vk_format)
+        });
+        if distinct_overlap || format_mismatch {
+            let mut overlap_phys = Vec::with_capacity(
+                src_key
+                    .phys_ranges
+                    .len()
+                    .saturating_add(dst_key.phys_ranges.len()),
+            );
+            overlap_phys.extend_from_slice(&src_key.phys_ranges);
+            overlap_phys.extend_from_slice(&dst_key.phys_ranges);
+            normalize_phys_ranges(&mut overlap_phys);
+            let _ = self
+                .land_handle()
+                .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+            return Ok(false);
+        }
         let target_keys = [&src_key, &dst_key];
         self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
 
@@ -5307,7 +5375,8 @@ impl VkMaxwell3dSink {
             None
         };
 
-        let dst_phys = dst_key.phys_ranges.clone();
+        let src_phys = Arc::clone(&src_key.phys_ranges);
+        let dst_phys = Arc::clone(&dst_key.phys_ranges);
         let dst_key_verify = dst_key.clone();
         let req = Box::new(WorkerResidentBlit2dReq {
             target,
@@ -5343,8 +5412,19 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let (dst_img_id, _dst_gen, newly_dirty, dirty_count) =
-            self.finish_worker_reply(reply_rx.recv())?;
+        let Some((dst_img_id, _dst_gen, newly_dirty, dirty_count)) =
+            self.finish_worker_reply(reply_rx.recv())?
+        else {
+            let mut overlap_phys =
+                Vec::with_capacity(src_phys.len().saturating_add(dst_phys.len()));
+            overlap_phys.extend_from_slice(&src_phys);
+            overlap_phys.extend_from_slice(&dst_phys);
+            normalize_phys_ranges(&mut overlap_phys);
+            let _ = self
+                .land_handle()
+                .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+            return Ok(false);
+        };
         self.dirty_surface_count
             .store(dirty_count, Ordering::Release);
         self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
@@ -5356,7 +5436,7 @@ impl VkMaxwell3dSink {
         if let Some((pre_src, pre_dst)) = verify_pre {
             // Compare resident GPU blit result against exact standalone Fermi 2D GPU blit.
             struct VerifyBlitBus {
-                mem: BTreeMap<u64, u8>,
+                spans: Vec<(u64, Vec<u8>)>,
             }
             impl GpuMemoryBus for VerifyBlitBus {
                 fn read_gpu(
@@ -5364,16 +5444,41 @@ impl VkMaxwell3dSink {
                     gpu_va: GpuVAddr,
                     dst: &mut [u8],
                 ) -> Result<(), GpuExecError> {
-                    for (i, b) in dst.iter_mut().enumerate() {
-                        let va = gpu_va.get().wrapping_add(u64::try_from(i).unwrap_or(0));
-                        *b = self.mem.get(&va).copied().unwrap_or(0);
+                    let dst_start = gpu_va.get();
+                    dst.fill(0);
+                    for (span_start, span_bytes) in &self.spans {
+                        let span_end = span_start
+                            .saturating_add(u64::try_from(span_bytes.len()).unwrap_or(u64::MAX));
+                        let dst_end =
+                            dst_start.saturating_add(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+                        let ov_start = dst_start.max(*span_start);
+                        let ov_end = dst_end.min(span_end);
+                        if ov_start < ov_end {
+                            let src_off =
+                                usize::try_from(ov_start.saturating_sub(*span_start)).unwrap_or(0);
+                            let dst_off =
+                                usize::try_from(ov_start.saturating_sub(dst_start)).unwrap_or(0);
+                            let len = usize::try_from(ov_end.saturating_sub(ov_start)).unwrap_or(0);
+                            if let (Some(dst_slice), Some(src_slice)) = (
+                                dst.get_mut(dst_off..dst_off.saturating_add(len)),
+                                span_bytes.get(src_off..src_off.saturating_add(len)),
+                            ) {
+                                dst_slice.copy_from_slice(src_slice);
+                            }
+                        }
                     }
                     Ok(())
                 }
                 fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
-                    for (i, &b) in src.iter().enumerate() {
-                        let va = gpu_va.get().wrapping_add(u64::try_from(i).unwrap_or(0));
-                        self.mem.insert(va, b);
+                    let start = gpu_va.get();
+                    if let Some((_, existing)) = self
+                        .spans
+                        .iter_mut()
+                        .find(|(s, b)| *s == start && b.len() == src.len())
+                    {
+                        existing.copy_from_slice(src);
+                    } else {
+                        self.spans.push((start, src.to_vec()));
                     }
                     Ok(())
                 }
@@ -5384,17 +5489,18 @@ impl VkMaxwell3dSink {
                     0
                 }
             }
-            let mut vbus = VerifyBlitBus {
-                mem: BTreeMap::new(),
-            };
+            let mut vbus = VerifyBlitBus { spans: Vec::new() };
             write_fermi2d_surface_layer(&op.src, src_bpp, &pre_src, &mut vbus)?;
             write_fermi2d_surface_layer(&op.dst, dst_bpp, &pre_dst, &mut vbus)?;
-            let mut exact_sink = crate::fermi_2d_sink::VkFermi2dSink::new(
-                crate::fermi_2d_sink::VkFermi2dSinkConfig {
-                    validation: self.config.validation,
-                    ..crate::fermi_2d_sink::VkFermi2dSinkConfig::default()
-                },
-            );
+            let validation = self.config.validation;
+            let exact_sink = self.verify_blit_sink.get_or_insert_with(|| {
+                Box::new(crate::fermi_2d_sink::VkFermi2dSink::new(
+                    crate::fermi_2d_sink::VkFermi2dSinkConfig {
+                        validation,
+                        ..crate::fermi_2d_sink::VkFermi2dSinkConfig::default()
+                    },
+                ))
+            });
             if exact_sink.blit_2d(op, &mut vbus).is_ok() {
                 let exact_dst = read_fermi2d_surface_layer(&op.dst, dst_bpp, &mut vbus)?;
                 if let Some((res_dst, _)) =
@@ -5403,8 +5509,9 @@ impl VkMaxwell3dSink {
                 {
                     self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
                 }
+            } else {
+                self.rt_verify_skipped.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = exact_sink.finish();
         }
         Ok(true)
     }
@@ -5416,7 +5523,6 @@ impl VkMaxwell3dSink {
             worker_tx: Arc::clone(&self.worker_tx_shared),
             dirty_surface_count: Arc::clone(&self.dirty_surface_count),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
-            mirror_epoch: Arc::clone(&self.mirror_epoch),
         }
     }
 
@@ -5541,7 +5647,10 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.dirty_surface_count.store(0, Ordering::Release);
         self.cached_mirror_epoch = 0;
-        self.cached_snapshots.clear();
+        self.cached_snapshots = Arc::from([]);
+        if let Some(mut verify_sink) = self.verify_blit_sink.take() {
+            let _ = verify_sink.finish();
+        }
         if let Some(mut worker) = self.worker.take() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             if worker
@@ -5907,6 +6016,7 @@ impl VkMaxwell3dSink {
             let worker_oob_draws = Arc::clone(&self.oob_vertex_index_draws);
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
             let worker_dirty_count = Arc::clone(&self.dirty_surface_count);
+            let worker_resident_batch_flushes = Arc::clone(&self.resident_batch_flushes);
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
@@ -5933,6 +6043,7 @@ impl VkMaxwell3dSink {
                         oob_vertex_index_draws: worker_oob_draws,
                         synced_device_caps: worker_synced_caps,
                         dirty_surface_count: worker_dirty_count,
+                        resident_batch_flushes: worker_resident_batch_flushes,
                         mirror_epoch: worker_mirror_epoch,
                     };
                     state.run(&rx);
@@ -6111,7 +6222,10 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.dirty_surface_count.store(0, Ordering::Release);
         self.cached_mirror_epoch = 0;
-        self.cached_snapshots.clear();
+        self.cached_snapshots = Arc::from([]);
+        if let Some(mut verify_sink) = self.verify_blit_sink.take() {
+            let _ = verify_sink.finish();
+        }
         let Some(mut worker) = self.worker.take() else {
             return Ok(ValidationReport::default());
         };
@@ -8021,7 +8135,7 @@ impl VkMaxwell3dSink {
     fn pre_land_for_resident_keys(
         &mut self,
         target_keys: &[&ResidentSurfaceKey],
-        snapshots: &mut Vec<ResidentSurfaceSnapshot>,
+        snapshots: &mut Arc<[ResidentSurfaceSnapshot]>,
         target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
@@ -8098,10 +8212,10 @@ impl VkMaxwell3dSink {
     fn query_resident_surfaces(
         &mut self,
         target: &ActiveSessionKey,
-    ) -> Result<Vec<ResidentSurfaceSnapshot>, GpuExecError> {
+    ) -> Result<Arc<[ResidentSurfaceSnapshot]>, GpuExecError> {
         let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
         if self.cached_mirror_epoch == cur_epoch && self.cached_snapshots.len() < 120 {
-            return Ok(self.cached_snapshots.clone());
+            return Ok(Arc::clone(&self.cached_snapshots));
         }
         // Ensure worker is alive before querying.
         let _ = self.sync_device_caps(target);
@@ -8115,7 +8229,7 @@ impl VkMaxwell3dSink {
         }
         let snaps = self.finish_worker_reply(reply_rx.recv())?;
         if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
-            self.cached_snapshots.clone_from(&snaps);
+            self.cached_snapshots = Arc::clone(&snaps);
             self.cached_mirror_epoch = cur_epoch;
         }
         Ok(snaps)
@@ -9127,7 +9241,7 @@ fn build_rt_resident_key(
     let vk_format = map_rt_format_to_vk(format);
     Ok((
         ResidentSurfaceKey {
-            phys_ranges: phys_ranges.to_vec(),
+            phys_ranges,
             width: pixel_width,
             height: rt.height,
             bpp_bytes: bpp,
@@ -9167,7 +9281,7 @@ fn build_zeta_resident_key(
     let phys_ranges = phys_cache.resolve(zeta.address, ByteLen::new(footprint), bus)?;
     Ok((
         ResidentSurfaceKey {
-            phys_ranges: phys_ranges.to_vec(),
+            phys_ranges,
             width: zeta.width,
             height: zeta.height,
             bpp_bytes: bpp,
@@ -9211,7 +9325,7 @@ fn build_fermi2d_resident_key(
     let phys_ranges = phys_cache.resolve(surf.address, ByteLen::new(footprint), bus)?;
     Ok((
         ResidentSurfaceKey {
-            phys_ranges: phys_ranges.to_vec(),
+            phys_ranges,
             width: surf.width,
             height: surf.height,
             bpp_bytes: bpp,
@@ -26674,6 +26788,353 @@ mod tests {
         bus.read_gpu(GpuVAddr::new(rt_va), &mut rt_out).unwrap();
         bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_out).unwrap();
         assert_eq!(dst_out, rt_out);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_batching_combines_multiple_ops_into_single_submit() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+            Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (w, h) = (16u32, 16u32);
+        let (rt_va, dst_va) = (0x0044_0000u64, 0x0045_0000u64);
+        let bytes = (w * h * 4) as usize;
+
+        let mut bus = ResidentTestBus::new(0xA_0000_0000);
+        bus.inner.map_zero(rt_va, bytes);
+        bus.inner.map_zero(dst_va, bytes);
+
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let make_clear = |clear_color: [f32; 4]| Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color,
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        let make_surf = |va: u64| Fermi2dSurface {
+            address: GpuVAddr::new(va),
+            width: w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: 0xD5,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let blit_op = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: make_surf(rt_va),
+            dst: make_surf(dst_va),
+            src_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            dst_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        // Queue 3 clears + 1 resident 2D blit (4 ops) without any intermediate flush.
+        sink.clear(&make_clear([0.1, 0.2, 0.3, 1.0]), &mut bus)
+            .unwrap();
+        sink.clear(&make_clear([0.2, 0.3, 0.4, 1.0]), &mut bus)
+            .unwrap();
+        sink.clear(&make_clear([1.0, 0.5, 0.25, 1.0]), &mut bus)
+            .unwrap();
+        assert!(sink.try_resident_blit_2d(&blit_op, &mut bus).unwrap());
+        assert_eq!(sink.resident_batch_flushes(), 0);
+
+        let landed = sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(landed, 2);
+        assert_eq!(sink.resident_batch_flushes(), 1);
+
+        let mut rt_out = vec![0u8; bytes];
+        let mut dst_out = vec![0u8; bytes];
+        bus.read_gpu(GpuVAddr::new(rt_va), &mut rt_out).unwrap();
+        bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_out).unwrap();
+        assert_eq!(dst_out, rt_out);
+        assert_eq!(&dst_out[..4], &[255, 128, 64, 255]);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_blit_2d_srgb_unorm_format_mismatch_preserves_exact_bytes() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+            Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (w, h) = (16u32, 16u32);
+        let bytes = (w * h * 4) as usize;
+        let rt_srgb_va = 0x0044_0000u64;
+        let rt_unorm_va = 0x0045_0000u64;
+        let dst_srgb_va = 0x0046_0000u64;
+        let dst_unorm_va = 0x0047_0000u64;
+
+        let mut bus = ResidentTestBus::new(0xB_0000_0000);
+        for va in [rt_srgb_va, rt_unorm_va, dst_srgb_va, dst_unorm_va] {
+            bus.inner.map_zero(va, bytes);
+        }
+
+        let make_clear = |va: u64, fmt: u32, framebuffer_srgb: bool| Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(Maxwell3dRenderTarget {
+                slot: 0,
+                address: GpuVAddr::new(va),
+                width: w * 4,
+                height: h,
+                depth: 1,
+                format: fmt,
+                layout: Maxwell3dSurfaceLayout::Linear,
+                range: GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(bytes as u64)).unwrap(),
+            }),
+            zeta: None,
+            clear_color: [0.5, 0.25, 0.125, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb,
+        };
+        let make_surf = |va: u64, fmt: u32| Fermi2dSurface {
+            address: GpuVAddr::new(va),
+            width: w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: fmt,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let rect = Fermi2dRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        // Direction 1: sRGB RT (0xD6) -> UNORM 2D blit (0xD5) must fall back so vkCmdBlitImage does
+        // not apply sRGB->linear conversion.
+        sink.clear(&make_clear(rt_srgb_va, 0xD6, true), &mut bus)
+            .unwrap();
+        let blit_srgb_to_unorm = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: make_surf(rt_srgb_va, 0xD5),
+            dst: make_surf(dst_unorm_va, 0xD5),
+            src_rect: rect,
+            dst_rect: rect,
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+        assert!(
+            !sink
+                .try_resident_blit_2d(&blit_srgb_to_unorm, &mut bus)
+                .unwrap()
+        );
+
+        // Direction 2: UNORM RT (0xD5) -> sRGB 2D blit (0xD6) must also fall back.
+        sink.clear(&make_clear(rt_unorm_va, 0xD5, false), &mut bus)
+            .unwrap();
+        let blit_unorm_to_srgb = Maxwell2dBlitOp {
+            src: make_surf(rt_unorm_va, 0xD6),
+            dst: make_surf(dst_srgb_va, 0xD6),
+            ..blit_srgb_to_unorm
+        };
+        assert!(
+            !sink
+                .try_resident_blit_2d(&blit_unorm_to_srgb, &mut bus)
+                .unwrap()
+        );
+        assert_eq!(sink.resident_2d_blits(), 0);
+        let mut srgb_landed = [0u8; 4];
+        let mut unorm_landed = [0u8; 4];
+        bus.read_gpu(GpuVAddr::new(rt_srgb_va), &mut srgb_landed)
+            .unwrap();
+        bus.read_gpu(GpuVAddr::new(rt_unorm_va), &mut unorm_landed)
+            .unwrap();
+        assert!(srgb_landed[0] > 170);
+        assert_eq!(unorm_landed[0], 128);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_blit_2d_overlapping_distinct_keys_falls_back_cleanly() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+            Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (src_w, src_h, dst_h) = (16u32, 16u32, 8u32);
+        let pitch = src_w * 4;
+        let src_bytes = (pitch * src_h) as usize;
+        let shared_va = 0x0044_0000u64;
+
+        let mut bus = ResidentTestBus::new(0xC_0000_0000);
+        bus.inner.map_zero(shared_va, src_bytes);
+
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(Maxwell3dRenderTarget {
+                slot: 0,
+                address: GpuVAddr::new(shared_va),
+                width: pitch,
+                height: src_h,
+                depth: 1,
+                format: 0xD5,
+                layout: Maxwell3dSurfaceLayout::Linear,
+                range: GpuVAddrRange::new(GpuVAddr::new(shared_va), ByteLen::new(src_bytes as u64))
+                    .unwrap(),
+            }),
+            zeta: None,
+            clear_color: [0.0, 1.0, 0.0, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        let make_surf = |h: u32| Fermi2dSurface {
+            address: GpuVAddr::new(shared_va),
+            width: src_w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: 0xD5,
+            layout: Fermi2dSurfaceLayout::Linear { pitch },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let blit_op = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: make_surf(src_h),
+            dst: make_surf(dst_h),
+            src_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: src_w,
+                y1: dst_h,
+            },
+            dst_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: src_w,
+                y1: dst_h,
+            },
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        sink.clear(&clear_cmd, &mut bus).unwrap();
+        assert!(!sink.try_resident_blit_2d(&blit_op, &mut bus).unwrap());
+        assert_eq!(sink.resident_2d_blits(), 0);
+        // Overlapping dirty src surface must have been landed before returning Ok(false).
+        let mut landed_bytes = [0u8; 4];
+        bus.read_gpu(GpuVAddr::new(shared_va), &mut landed_bytes)
+            .unwrap();
+        assert_eq!(landed_bytes, [0, 255, 0, 255]);
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

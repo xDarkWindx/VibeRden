@@ -636,6 +636,7 @@ fn apply_shared_fastmem_backing_updates(
 
 fn sync_shared_fastmem_for_physical_pages(
     binding: &FastmemBinding,
+    device_memory: &DeviceMemory,
     ledger: &PageLedger,
     reserved_pages: &[PageIndex],
     pages: &[PageIndex],
@@ -678,6 +679,13 @@ fn sync_shared_fastmem_for_physical_pages(
                     .is_ok()
                 {
                     protection_updates.fetch_add(1, Ordering::Relaxed);
+                    if tr.new_protect == VmProtect::ReadWrite {
+                        let pa_aligned = GuestPAddr::new(
+                            mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
+                        );
+                        device_memory
+                            .mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
+                    }
                 } else {
                     binding.faulted.store(true, Ordering::Release);
                     vm_failures.fetch_add(1, Ordering::Relaxed);
@@ -689,8 +697,13 @@ fn sync_shared_fastmem_for_physical_pages(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fastmem sync helper takes backing, ledger, and counter refs"
+)]
 fn sync_shared_fastmem_for_physical_range(
     binding: &FastmemBinding,
+    device_memory: &DeviceMemory,
     ledger: &PageLedger,
     reserved_pages: &[PageIndex],
     paddr: GuestPAddr,
@@ -707,12 +720,49 @@ fn sync_shared_fastmem_for_physical_range(
     let pages: Vec<PageIndex> = (start_pa_page..end_pa_page).map(PageIndex::new).collect();
     let _ = sync_shared_fastmem_for_physical_pages(
         binding,
+        device_memory,
         ledger,
         reserved_pages,
         &pages,
         vm_failures,
         protection_updates,
     );
+}
+
+fn remark_shared_fastmem_rw_dirty(
+    binding: &FastmemBinding,
+    device_memory: &DeviceMemory,
+    paddr: GuestPAddr,
+    len: ByteLen,
+) {
+    if !binding.arena.shares_physical_backing() {
+        return;
+    }
+    let Some((start_pa_page, end_pa_page)) = page_span_for_range(paddr, len) else {
+        return;
+    };
+    let Ok(mirror) = binding.mirror.lock() else {
+        return;
+    };
+    for pa_page_idx in start_pa_page..end_pa_page {
+        let pa_page = PageIndex::new(pa_page_idx);
+        let Some(vas) = mirror.pa_to_vas.get(&pa_page) else {
+            continue;
+        };
+        let mut has_rw = false;
+        let mut tmp = Vec::new();
+        vas.extend_into(&mut tmp);
+        for vpage in tmp {
+            if mirror.prot_table.subpage_protection(vpage) == Some(VmProtect::ReadWrite) {
+                has_rw = true;
+                break;
+            }
+        }
+        if has_rw {
+            let pa_aligned = GuestPAddr::new(pa_page_idx.saturating_mul(GUEST_PAGE_SIZE));
+            device_memory.mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
+        }
+    }
 }
 
 fn prevalidate_va_updates(
@@ -1227,6 +1277,7 @@ impl<T, L> HostMemory<T, L> {
             let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
             let _ = sync_shared_fastmem_for_physical_pages(
                 binding,
+                &self.device_memory,
                 ledger,
                 &reserved_pages,
                 cleared_pages,
@@ -1676,6 +1727,9 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             // Phase 2: indivisible commit under SessionCoherenceGate.
             self.device_memory.zero_physical(paddr, len)?;
+            if let Some(binding) = &self.fastmem {
+                remark_shared_fastmem_rw_dirty(binding, &self.device_memory, paddr, len);
+            }
             let cleared_pages = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(paddr, len);
@@ -1970,6 +2024,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     };
                     if sync_shared_fastmem_for_physical_pages(
                         binding,
+                        &self.device_memory,
                         &state.ledger,
                         &reserved_pages,
                         sync_slice,
@@ -2152,6 +2207,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                     self.device_memory
                         .zero_physical(seg.paddr, seg.len)
                         .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                    if let Some(binding) = &self.fastmem {
+                        remark_shared_fastmem_rw_dirty(
+                            binding,
+                            &self.device_memory,
+                            seg.paddr,
+                            seg.len,
+                        );
+                    }
                 }
             }
             let cleared_pages = self
@@ -2175,6 +2238,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
+                    &self.device_memory,
                     &state.ledger,
                     &reserved_pages,
                     seg.paddr,
@@ -2275,6 +2339,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
+                    &self.device_memory,
                     &state.ledger,
                     &reserved_pages,
                     seg.paddr,

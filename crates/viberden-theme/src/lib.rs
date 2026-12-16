@@ -37,10 +37,10 @@ pub use resolve::{
 };
 pub use settings::{
     DEFAULT_DEBUG_SERVER_PIPE, DEFAULT_GAMEPAD_DEADZONE_PCT, DEFAULT_LOG_WINDOW_SECS,
-    DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG, DIAG_VERIFY, GamepadLayout,
-    GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction, LOG_GROUP_CPU, LOG_GROUP_FS,
-    LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode,
-    MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MAX_SETTINGS_BYTES, MIN_GAMEPAD_DEADZONE_PCT,
-    MIN_LOG_WINDOW_SECS, SettingsError, default_key_bindings, is_memory_layout_compatible,
-    is_memory_layout_compatible_choice,
+    DIAG_DUMP_SHADERS, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG, DIAG_VERIFY,
+    GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction, LOG_GROUP_CPU,
+    LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS,
+    LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MAX_SETTINGS_BYTES,
+    MIN_GAMEPAD_DEADZONE_PCT, MIN_LOG_WINDOW_SECS, SettingsError, default_key_bindings,
+    is_memory_layout_compatible, is_memory_layout_compatible_choice,
 };

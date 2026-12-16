@@ -2212,7 +2212,7 @@ impl CliMaxwellGpuBackend {
         gpu_adapter: Option<String>,
         resolution_scale: viberden_session::ResolutionScale,
         pipeline_cache_path: Option<PathBuf>,
-        failed_shader_dump_dir: Option<PathBuf>,
+        shader_dump: Option<viberden_gpu_vk::ShaderDumpTarget>,
         live_control: Option<Arc<LiveControlMetrics>>,
         trace_recorder: Option<SharedLiveTraceRecorder>,
     ) -> Result<Self, String> {
@@ -2233,7 +2233,7 @@ impl CliMaxwellGpuBackend {
             resolution_scale,
             pipeline_cache_path: verified_cache_path,
         });
-        sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
+        sink_3d.set_shader_dump(shader_dump);
         sink_3d.set_rdc_capture(
             live_control
                 .as_ref()
@@ -2450,7 +2450,7 @@ fn attach_maxwell_gpu_backend_with_options(
     gpu_adapter: Option<String>,
     resolution_scale: viberden_session::ResolutionScale,
     pipeline_cache_path: Option<PathBuf>,
-    failed_shader_dump_dir: Option<PathBuf>,
+    failed_shader_dump_dir: Option<viberden_gpu_vk::ShaderDumpTarget>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
 ) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
@@ -4879,7 +4879,7 @@ struct SingleCpuRuntimeOptions<'a> {
     gpu_adapter: Option<String>,
     resolution_scale: viberden_session::ResolutionScale,
     pipeline_cache_path: Option<PathBuf>,
-    failed_shader_dump_dir: Option<PathBuf>,
+    failed_shader_dump_dir: Option<viberden_gpu_vk::ShaderDumpTarget>,
     control: Option<(&'a Arc<LiveControlMetrics>, &'a Arc<AtomicBool>)>,
     session_log: Option<Arc<Mutex<SessionLogWriter>>>,
     selection: viberden_policy::LogSelection,
@@ -6893,6 +6893,19 @@ pub(crate) fn resolve_run_config(
 }
 
 /// Guest DRAM layout for `platform` under the `memory_layout` policy.
+/// `--dump-shaders` dumps every translated shader (and failures) into its dir; otherwise
+/// `--dump-failed-shaders` dumps failures only.
+fn shader_dump_target(log: &crate::args::RunLogArgs) -> Option<viberden_gpu_vk::ShaderDumpTarget> {
+    log.dump_shaders
+        .clone()
+        .map(|dir| viberden_gpu_vk::ShaderDumpTarget { dir, all: true })
+        .or_else(|| {
+            log.dump_failed_shaders
+                .clone()
+                .map(|dir| viberden_gpu_vk::ShaderDumpTarget { dir, all: false })
+        })
+}
+
 fn dram_layout_for_platform(
     platform: Platform,
     policies: &PolicySet,
@@ -9842,7 +9855,7 @@ fn run_guest_image_with_meta(
                     args.log.save_dir.as_deref(),
                     args.log.nand_dir.as_deref(),
                 ),
-                failed_shader_dump_dir: args.log.dump_failed_shaders.clone(),
+                failed_shader_dump_dir: shader_dump_target(&args.log),
                 control: control_ref,
                 session_log: session_log.clone(),
                 selection,

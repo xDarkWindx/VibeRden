@@ -4784,7 +4784,7 @@ pub struct VkMaxwell3dSink {
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
     last_shader_watchdog: Option<String>,
-    failed_shader_dump_dir: Option<std::path::PathBuf>,
+    shader_dump: Option<ShaderDumpTarget>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
     work_seq: WorkSeq,
@@ -5311,7 +5311,7 @@ impl VkMaxwell3dSink {
             last_vk_error: None,
             shader_watchdog_reports: 0,
             last_shader_watchdog: None,
-            failed_shader_dump_dir: None,
+            shader_dump: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
             work_seq: WorkSeq::new(0),
@@ -5942,7 +5942,13 @@ impl VkMaxwell3dSink {
 
     /// Configures (or clears) the host directory where failed shader binaries are dumped.
     pub fn set_failed_shader_dump_dir(&mut self, dir: Option<std::path::PathBuf>) {
-        self.failed_shader_dump_dir = dir;
+        self.shader_dump = dir.map(|dir| ShaderDumpTarget { dir, all: false });
+    }
+
+    /// Configures (or clears) where guest shaders are dumped: failed translations always, every
+    /// freshly translated shader too when [`ShaderDumpTarget::all`] is set.
+    pub fn set_shader_dump(&mut self, target: Option<ShaderDumpTarget>) {
+        self.shader_dump = target;
     }
 
     /// Returns the cumulative count of host I/O errors while dumping failed shaders.
@@ -5963,16 +5969,11 @@ impl VkMaxwell3dSink {
         err_tag: &'static str,
         err_msg: &str,
     ) -> Result<(), String> {
-        let Some(dir) = &self.failed_shader_dump_dir else {
+        let Some(dir) = self.shader_dump.as_ref().map(|t| &t.dir) else {
             return Ok(());
         };
         let stage = if err_tag.contains("vs") { "vs" } else { "fs" };
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytecode {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let stem = format!("{stage}_{hash:016x}");
+        let stem = format!("{stage}_{:016x}", fnv1a64(bytecode));
         std::fs::create_dir_all(dir).map_err(|err| {
             format!(
                 "failed to create failed-shader dump dir `{}`: {err}",
@@ -5998,6 +5999,40 @@ impl VkMaxwell3dSink {
             )
         })?;
         Ok(())
+    }
+
+    /// Writes the guest bytecode (`.bin`) and its SPIR-V (`.spv`) once per distinct shader.
+    fn dump_translated_shader(&self, bytecode: &[u8], res: &TranslateResult) -> Result<(), String> {
+        let Some(target) = self.shader_dump.as_ref().filter(|t| t.all) else {
+            return Ok(());
+        };
+        let stage = match res.stage {
+            ShaderStage::Vertex => "vs",
+            ShaderStage::TessControl => "tcs",
+            ShaderStage::TessEval => "tes",
+            ShaderStage::Geometry => "gs",
+            ShaderStage::Fragment => "fs",
+            ShaderStage::Compute => "cs",
+            ShaderStage::Task => "ts",
+            ShaderStage::Mesh => "ms",
+        };
+        let stem = format!("{stage}_{:016x}", fnv1a64(bytecode));
+        let spv_path = target.dir.join(format!("{stem}.spv"));
+        if spv_path.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&target.dir).map_err(|err| {
+            format!(
+                "failed to create shader dump dir `{}`: {err}",
+                target.dir.display()
+            )
+        })?;
+        let bin_path = target.dir.join(format!("{stem}.bin"));
+        std::fs::write(&bin_path, bytecode)
+            .map_err(|err| format!("failed to write `{}`: {err}", bin_path.display()))?;
+        let spv: Vec<u8> = res.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&spv_path, spv)
+            .map_err(|err| format!("failed to write `{}`: {err}", spv_path.display()))
     }
 
     fn translate_stage_shader(
@@ -6055,6 +6090,10 @@ impl VkMaxwell3dSink {
                 h[6],
                 h[7],
             ));
+        }
+        if let Err(dump_err) = self.dump_translated_shader(bytecode, &res) {
+            self.failed_shader_dump_errors = self.failed_shader_dump_errors.saturating_add(1);
+            self.last_failed_shader_dump_error = Some(dump_err);
         }
         let arc_res = Arc::new(res);
         let arc_bytecode: Arc<[u8]> = Arc::from(bytecode);
@@ -10170,6 +10209,25 @@ fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128)
         }
     }
     (vs_mask, fs_mask)
+}
+
+/// Host destination for guest shader dumps (`--dump-failed-shaders` / `--dump-shaders`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderDumpTarget {
+    /// Directory receiving `<stage>_<fnv64>.{bin,spv,err.txt}` files.
+    pub dir: std::path::PathBuf,
+    /// Dump every freshly translated shader, not only failed translations.
+    pub all: bool,
+}
+
+/// FNV-1a 64 of the guest bytecode: stable file names across runs.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]

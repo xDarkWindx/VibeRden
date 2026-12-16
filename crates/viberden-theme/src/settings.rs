@@ -452,6 +452,8 @@ pub const DIAG_GPU_TIMESTAMPS: u8 = 1 << 1;
 pub const DIAG_FLUSH_PER_LINE: u8 = 1 << 2;
 /// Differential CPU verify diagnostic bitflag (invalidates benchmark).
 pub const DIAG_VERIFY: u8 = 1 << 3;
+/// Dump every translated guest shader (`--dump-shaders`) diagnostic bitflag.
+pub const DIAG_DUMP_SHADERS: u8 = 1 << 4;
 
 /// Minimal, real-options-only GUI settings persisted as UTF-8 `key=value`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -759,6 +761,11 @@ impl GuiSettings {
             self.has_diag(DIAG_FLUSH_PER_LINE)
         );
         let _ = writeln!(out, "diag_verify={}", self.has_diag(DIAG_VERIFY));
+        let _ = writeln!(
+            out,
+            "diag_dump_shaders={}",
+            self.has_diag(DIAG_DUMP_SHADERS)
+        );
         let _ = writeln!(out, "debug_server_enabled={}", self.debug_server_enabled);
         let _ = writeln!(out, "debug_server_pipe={}", self.debug_server_pipe);
         if let Some(ref keys) = self.prod_keys_path {
@@ -878,6 +885,7 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
         "diag_gpu_timestamps" => cfg.set_diag(DIAG_GPU_TIMESTAMPS, parse_bool(val, key, line)?),
         "diag_flush_per_line" => cfg.set_diag(DIAG_FLUSH_PER_LINE, parse_bool(val, key, line)?),
         "diag_verify" => cfg.set_diag(DIAG_VERIFY, parse_bool(val, key, line)?),
+        "diag_dump_shaders" => cfg.set_diag(DIAG_DUMP_SHADERS, parse_bool(val, key, line)?),
         "debug_server_enabled" => cfg.debug_server_enabled = parse_bool(val, key, line)?,
         "debug_server_pipe" => cfg.debug_server_pipe = require_nonempty(val, key, line)?,
         "prod_keys_path" => cfg.prod_keys_path = opt_nonempty(val),

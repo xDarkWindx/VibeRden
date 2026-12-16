@@ -142,6 +142,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) frametimes_csv: Option<PathBuf>,
     pub(crate) service_gaps: Option<PathBuf>,
     pub(crate) dump_failed_shaders: Option<PathBuf>,
+    /// Dump every freshly translated guest shader (`.bin` + `.spv`) into this directory.
+    pub(crate) dump_shaders: Option<PathBuf>,
     pub(crate) control_pipe: Option<PathBuf>,
     pub(crate) allow_read_mem: bool,
     pub(crate) gamepad: Option<GamepadSelection>,
@@ -238,7 +240,7 @@ pub(crate) const fn usage() -> &'static str {
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
-     [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
+     [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] [--dump-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
      [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
      [--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube] [--frame-tcp <ip:port>] \\\n    \
@@ -458,6 +460,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             | "--frametimes-csv"
             | "--service-gaps"
             | "--dump-failed-shaders"
+            | "--dump-shaders"
             | "--control-pipe"
             | "--update"
             | "--dlc"
@@ -547,6 +550,7 @@ fn parse_run_log_path_flag(
         "--frametimes-csv" => &mut log.frametimes_csv,
         "--service-gaps" => &mut log.service_gaps,
         "--dump-failed-shaders" => &mut log.dump_failed_shaders,
+        "--dump-shaders" => &mut log.dump_shaders,
         "--control-pipe" => &mut log.control_pipe,
         "--update" => &mut log.update,
         "--dlc" => &mut log.dlc,

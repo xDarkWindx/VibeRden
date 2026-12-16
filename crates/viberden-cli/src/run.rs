@@ -14734,7 +14734,8 @@ mod tests {
                 NvResult::InvalidAddress.as_u32()
             );
 
-            // 2. Unsupported 3D draw op -> NotImplemented.
+            // 2. Unsupported 3D draw op is skipped cleanly per-op (`skip_failed`), returning Success
+            //    while keeping the channel healthy for subsequent submits.
             let mut words_3d = Vec::new();
             push_maxwell_one(
                 &mut words_3d,
@@ -14760,7 +14761,7 @@ mod tests {
                     gpu_fd,
                     &[draw_entry],
                 ),
-                NvResult::NotImplemented.as_u32()
+                NvResult::Success.as_u32()
             );
 
             // 3. Out-of-range syncpoint ID (200 >= 192) -> BadValue.
@@ -15597,7 +15598,7 @@ mod tests {
             );
         };
         // Wave 13: base_instance != 0 succeeds; invalid GL_CULL_FACE, partial SRGB clear,
-        // and invalid RT height=0 fail closed.
+        // and invalid RT height=0 are skipped cleanly per-op (`skip_failed`) without crashing submit.
         run_pb(
             &[
                 (maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 1),
@@ -15615,14 +15616,14 @@ mod tests {
                 (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
                 (maxwell3d_reg::DRAW_END, 0),
             ],
-            NvResult::NotImplemented,
+            NvResult::Success,
         );
         run_pb(
             &[
                 (maxwell3d_reg::RT_BASE + 4, 0xD6),
                 (maxwell3d_reg::CLEAR_SURFACE, 0x04),
             ],
-            NvResult::NotImplemented,
+            NvResult::Success,
         );
         run_pb(
             &[
@@ -15639,7 +15640,7 @@ mod tests {
     ) {
         let snap = super::snapshot_gpu_exec_diag(gpu_diag);
         assert_eq!(snap.vk_validation, cfg!(debug_assertions));
-        assert_eq!(snap.submits_ok, 2);
+        assert_eq!(snap.submits_ok, 4);
         assert_eq!(snap.clears_3d, 1);
         assert_eq!(snap.draws_3d, 2);
         assert_eq!(snap.exec_errors_overflow, 0);
@@ -15948,11 +15949,11 @@ mod tests {
                 .unwrap();
 
             // 1) Aliased distinct GPU VAs (RT at va_a, ZETA at va_b, both backing offset 0) ->
-            //    rejected fail-closed with ZERO mutation to guest RAM!
+            //    skipped per-op with ZERO mutation to guest RAM!
             let pb_alias = build_combined_rt_zeta_clear_pb(va_a, va_b);
             assert_eq!(
                 client.submit_words(gpu_fd, pb_guest_va, va_a + 0x3000, &pb_alias),
-                NvResult::BadValue.as_u32()
+                NvResult::Success.as_u32()
             );
             let mut after_alias = [0u8; 128];
             client
@@ -15960,17 +15961,8 @@ mod tests {
                 .read_bytes(GuestVAddr::new(gpu_mem_guest_va), &mut after_alias)
                 .unwrap();
             assert_eq!(after_alias, sentinel);
-            assert_eq!(
-                client
-                    .booted
-                    .nvdrv_state
-                    .lock()
-                    .unwrap()
-                    .gpfifo_submits_rejected(),
-                1
-            );
             let diag_after_alias = super::snapshot_gpu_exec_diag(&gpu_diag);
-            assert_eq!(diag_after_alias.submits_ok, 0);
+            assert_eq!(diag_after_alias.submits_ok, 1);
             assert!(
                 diag_after_alias
                     .exec_errors
@@ -16027,7 +16019,7 @@ mod tests {
                 NvResult::Success.as_u32()
             );
             let diag_after_ok = super::snapshot_gpu_exec_diag(&gpu_diag);
-            assert_eq!(diag_after_ok.submits_ok, 2);
+            assert_eq!(diag_after_ok.submits_ok, 3);
             assert_eq!(diag_after_ok.clears_3d, 2);
 
             assert_cli_bus_resolve_backing_edges(&host, va_a);
@@ -19797,7 +19789,7 @@ mod tests {
             let snap = booted.service_set.diagnostics_snapshot();
             assert_eq!(
                 super::format_service_diag_summary_line(&snap),
-                "service_diag: offline_net_rejects=12 bsd_offline=1 nifm_offline=2 friend_offline=3 sfdnsres_offline=1 nsd_offline=2 ssl_offline=3 bsd_inf_timeout_returns=5 audout_instant_releases=4\n"
+                "service_diag: offline_net_rejects=12 bsd_offline=1 nifm_offline=2 friend_offline=3 sfdnsres_offline=1 nsd_offline=2 ssl_offline=3 bsd_inf_timeout_returns=5 audout_instant_releases=0\n"
             );
             Ok(())
         })
@@ -22214,7 +22206,11 @@ mod tests {
         // Exact PL_SHARED_MEMORY_SIZE boundary succeeds; 1 byte over fails closed.
         let exact_dir = tmp.0.join("exact_fonts");
         fs::create_dir_all(&exact_dir).unwrap();
-        let exact_payload = PL_SHARED_MEMORY_SIZE - 5 * 0x1000 - 8;
+        let tail_bytes = (super::BUILTIN_TEXT_FONT.len() + 8).next_multiple_of(0x1000)
+            + super::BUILTIN_EXTENSION_FONT.len()
+            + 8;
+        let slot0_aligned = (PL_SHARED_MEMORY_SIZE - tail_bytes) & !0xFFF;
+        let exact_payload = slot0_aligned - 8;
         fs::write(
             exact_dir.join("FontStandard.bfttf"),
             vec![0x55_u8; exact_payload],
@@ -22347,7 +22343,11 @@ mod tests {
             .unwrap();
         };
 
-        verify_pl_boot(None, 0x0FF8, &[0_u8; 16]);
+        verify_pl_boot(
+            None,
+            u32::try_from(super::BUILTIN_TEXT_FONT.len()).unwrap(),
+            &super::BUILTIN_TEXT_FONT[..16],
+        );
         verify_pl_boot(Some(&host_font_dir), 16, b"HOSTFONT_W23C!!!");
 
         let nro_path = tmp.0.join("pl_test.nro");
@@ -22367,7 +22367,7 @@ mod tests {
             Ok(None),
         )
         .unwrap();
-        assert!(out_syn.text.contains("pl_shared_font=synthetic"));
+        assert!(out_syn.text.contains("pl_shared_font=builtin"));
 
         let out_host = run_nro(
             &RunArgs {
@@ -22629,7 +22629,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
         for needle in [
-            "\"pl_shared_font\":\"synthetic\"",
+            "\"pl_shared_font\":\"builtin\"",
             "\"update_title_id\":\"0x0100000000000099\"",
             "\"ssbo_probed_bytes\":0",
             "\"ssbo_alias_rejects\":0",
@@ -22638,7 +22638,7 @@ mod tests {
         }
         let log_text = fs::read_to_string(&log_path).unwrap();
         for needle in [
-            "[Log] pl_shared_font=synthetic",
+            "[Log] pl_shared_font=builtin",
             "[Log] update_title_id=0x0100000000000099",
             "ssbo_probed_bytes=0 ssbo_alias_rejects=0",
         ] {

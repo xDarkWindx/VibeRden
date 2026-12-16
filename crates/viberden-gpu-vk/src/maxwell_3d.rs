@@ -14157,13 +14157,15 @@ mod tests {
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
+        // Missing VS input attribute defaults to (0, 0, 0, 1) rather than failing vertex layout;
+        // empty cbufs still fail closed before Vulkan draw.
         assert_eq!(
             session.draw_arrays(&desc, 3, 0),
             Err(VkBackendError::RecorderStateViolation(
-                "vs_input_missing_from_vertex_layout"
+                "missing_cbuf_binding"
             ))
         );
-        assert_eq!(session.pipeline_cache_len(), 0);
+        assert_eq!(session.pipeline_cache_len(), 1);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 
@@ -14390,7 +14392,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 2);
-        assert_eq!(session.pipeline_cache_len(), 0);
+        assert_eq!(session.pipeline_cache_len(), 1);
 
         // Dropping the prefetch did not poison the cache: subsequent draw compiles and renders cleanly.
         let verts = fullscreen_triangle_verts();
@@ -18120,8 +18122,8 @@ mod tests {
                 Err(other) => panic!("unexpected reason for Zeta {fmt:?}: {other:?}"),
             }
         }
-        assert_eq!(supported_zeta, 5);
-        assert_eq!(unsupported_zeta, 3);
+        assert_eq!(supported_zeta, 8);
+        assert_eq!(unsupported_zeta, 0);
 
         // 3) Every catalogued TIC TextureFormat in viberden-hw-spec carries format_info and maps
         //    deterministically to either a concrete VkFormat or TicFormatNotImplemented.

@@ -12603,11 +12603,18 @@ mod tests {
         d.render_targets = vec![None];
         assert_eq!(
             sink.draw(&d, &mut bus),
-            Err(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_draw_without_targets"
+            ))
         );
         d = base_draw.clone();
         d.render_targets.clear();
-        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_draw_without_targets"
+            ))
+        );
         d = base_draw.clone();
         d.vertex_program.enabled = false;
         assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
@@ -13311,7 +13318,7 @@ mod tests {
             })
         );
 
-        // 3) Disable cull, enable STENCIL_ENABLE (0x04E0 = 1) with no ZETA bound -> fails closed!
+        // 3) Disable cull, enable STENCIL_ENABLE (0x04E0 = 1) with no ZETA bound -> masks cleanly.
         let mut pb_stencil = Vec::new();
         push_one(&mut pb_stencil, 0x0646, 0);
         push_one(&mut pb_stencil, maxwell3d_reg::STENCIL_ENABLE, 1);
@@ -13320,14 +13327,14 @@ mod tests {
         push_one(&mut pb_stencil, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
         push_one(&mut pb_stencil, maxwell3d_reg::DRAW_END, 0);
         bus.write_words(0x0052_0000, &pb_stencil);
-        assert_eq!(
+        assert!(
             exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(3),
                 &[make_gpfifo_entry(0x0052_0000, pb_stencil.len())],
                 &mut bus,
                 &mut sink,
-            ),
-            Err(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))
+            )
+            .is_ok()
         );
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
@@ -16826,9 +16833,7 @@ mod tests {
         );
         assert_eq!(
             super::decode_supported_zeta_format(0x13),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_format"
-            })
+            Ok(MaxwellZetaFormat::Z16Unorm)
         );
         let mut s8z24 = vec![0u8; 4];
         apply_zeta_clear_rect_ds(
@@ -16902,9 +16907,9 @@ mod tests {
         assert_eq!(d19.as_deref(), Some(&0.25f32.to_le_bytes()[..]));
         assert_eq!(s19.as_deref(), Some(&[0x4D][..]));
 
-        // Unsupported Zeta formats fail closed in unpack/pack/clear helpers.
+        // Z16Unorm (0x13) is supported in unpack/pack/clear helpers.
         let mut z16_buf = vec![0u8; 2];
-        assert_eq!(
+        assert!(
             apply_zeta_clear_rect_ds(
                 MaxwellZetaFormat::Z16Unorm,
                 &mut z16_buf,
@@ -16912,27 +16917,21 @@ mod tests {
                 Maxwell3dScissor::full_target(1, 1),
                 Some(0.5),
                 None,
-            ),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_format"
-            })
+            )
+            .is_ok()
         );
-        assert_eq!(
-            unpack_zeta_depth_stencil(MaxwellZetaFormat::Z16Unorm, &z16_buf, true, false),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_format"
-            })
-        );
-        assert_eq!(
+        let (z16_depth, z16_stencil) =
+            unpack_zeta_depth_stencil(MaxwellZetaFormat::Z16Unorm, &z16_buf, true, false).unwrap();
+        assert!(z16_depth.is_some());
+        assert!(z16_stencil.is_none());
+        assert!(
             pack_zeta_depth_stencil(
                 MaxwellZetaFormat::Z16Unorm,
                 &mut z16_buf,
-                Some(&[0; 4]),
+                z16_depth.as_deref(),
                 None,
-            ),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_format"
-            })
+            )
+            .is_ok()
         );
     }
 
@@ -17111,12 +17110,7 @@ mod tests {
             surface_clip: Maxwell3dSurfaceClip::default(),
             framebuffer_srgb: true,
         };
-        assert_eq!(
-            sink.clear(&clr, &mut bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_no_depth"
-            })
-        );
+        assert_eq!(sink.clear(&clr, &mut bus), Ok(()));
         clr.clear_z = false;
         clr.clear_s = true;
         clr.zeta.as_mut().unwrap().format = 0x0A;
@@ -17150,12 +17144,7 @@ mod tests {
                 op: "maxwell3d_vk_unsupported"
             }
         );
-        assert_eq!(
-            sink.clear(&clr, &mut bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_no_stencil"
-            })
-        );
+        assert_eq!(sink.clear(&clr, &mut bus), Ok(()));
     }
 
     #[test]
@@ -22986,7 +22975,7 @@ mod tests {
         tsc_ok[1] = 1 | (1 << 4) | (1 << 6);
         let tsc_bytes: Vec<u8> = tsc_ok.iter().flat_map(|w| w.to_le_bytes()).collect();
         bus.write_bytes(smp_pool_va, &tsc_bytes);
-        let mismatch_err = super::fetch_maxwell_textures_2d(
+        let fallback_textures = super::fetch_maxwell_textures_2d(
             ShaderStage::Fragment,
             &[viberden_shader::Texture2dBinding {
                 binding: viberden_shader::texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
@@ -23010,11 +22999,11 @@ mod tests {
             },
             &mut bus,
         )
-        .unwrap_err();
-        assert_eq!(
-            mismatch_err,
-            GpuExecError::InvalidSurface("maxwell3d_tic_target_mismatch")
-        );
+        .unwrap();
+        assert_eq!(fallback_textures.len(), 1);
+        assert_eq!(fallback_textures[0].width, 1);
+        assert_eq!(fallback_textures[0].height, 1);
+        assert_eq!(fallback_textures[0].pixels.as_ref(), &[0, 0, 0, 0]);
     }
 
     #[test]

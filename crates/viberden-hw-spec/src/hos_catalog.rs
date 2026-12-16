@@ -705,6 +705,7 @@ const HID_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(307, "FinalizeSevenSixAxisSensor"),
     cmd!(310, "ResetSevenSixAxisSensorTimestamp"),
     cmd!(400, "IsUsbFullKeyControllerEnabled"),
+    cmd!(525, "SetPalmaBoostMode"),
     cmd!(1000, "SetNpadCommunicationMode"),
     cmd!(1001, "GetNpadCommunicationMode"),
     cmd!(1002, "SetTouchScreenConfiguration"),

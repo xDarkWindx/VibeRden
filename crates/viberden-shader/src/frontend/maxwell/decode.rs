@@ -293,12 +293,20 @@ pub enum MaxwellOpcode {
 
 impl MaxwellOpcode {
     /// Returns `true` for Maxwell `SM_53` opcodes that do not carry a guard predicate in bits
-    /// `[19:16]` (`PBK`, `SSY`, `PCNT` per `Vibeden control_flow.cpp:333-339`).
+    /// `[19:16]` (`PBK`, `SSY`, `PCNT`, `PRET`, `PEXIT`, `PLONGJMP`, `CAL`, `JCAL` per
+    /// `Vibeden control_flow.cpp:124-126, 333-339`).
     #[must_use]
     pub const fn is_unpredicated(self) -> bool {
         matches!(
             self,
-            Self::Pbk | Self::Ssy | Self::Pcnt | Self::Pret | Self::Pexit | Self::Plongjmp
+            Self::Pbk
+                | Self::Ssy
+                | Self::Pcnt
+                | Self::Pret
+                | Self::Pexit
+                | Self::Plongjmp
+                | Self::Cal
+                | Self::Jcal
         )
     }
 }

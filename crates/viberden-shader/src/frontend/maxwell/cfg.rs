@@ -500,9 +500,6 @@ impl CfgDiscoverer<'_> {
     ) -> Result<Option<CfgTerm>, ShaderError> {
         let next_idx = idx.saturating_add(1);
         *control_insns = control_insns.saturating_add(1);
-        if !check_flow_test(word.raw, word.offset, "CAL non-T/F flow_test not supported")? {
-            return Ok(None);
-        }
         let target_idx = if opcode == MaxwellOpcode::Jcal {
             compute_abs_branch_target(word, self.offset_to_idx)?
         } else {
@@ -1343,5 +1340,39 @@ mod tests {
             })
             .count();
         assert_eq!(ce_color_stores, 8);
+    }
+
+    #[test]
+    fn cal_unpredicated_zero_flow_test_jumps_and_returns_via_ret() {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+        // CAL with bits[19:16]==0 and bits[4:0]==0: must NOT become a NOP.
+        // 0x08: CAL +24 -> 0x28 (schedule word at 0x20)
+        // 0x10: EXIT (return target)
+        // 0x18: NOP
+        // 0x28: MOV32I R0, 0x3F800000
+        // 0x30: RET
+        let cal_insn = (0xE260u64 << 48) | (24u64 << 20);
+        let mov32i_r0 = (0x0100u64 << 48) | (0x3F80_0000u64 << 20) | PT | (0x0Fu64 << 12);
+        let ret_insn = (0xE320u64 << 48) | PT | 0x0F;
+        let code = pack_bundles(&[
+            cal_insn,           // 0x08 -> 0x28
+            enc_exit(7, false), // 0x10 (return target)
+            enc_nop(),          // 0x18
+            mov32i_r0,          // 0x28 (subroutine sets R0 = 1.0f)
+            ret_insn,           // 0x30 (returns to 0x10)
+        ]);
+        let out = lower_maxwell(&hdr, &code, &cfg).unwrap();
+        let has_one_f32 = out
+            .program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|n| matches!(n.inst, Inst::ConstU32(0x3F80_0000)));
+        assert!(
+            has_one_f32,
+            "CAL with bits[19:16]==0 and bits[4:0]==0 must jump to target and return via RET"
+        );
     }
 }

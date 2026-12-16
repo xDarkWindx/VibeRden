@@ -132,6 +132,8 @@ impl ResultCode {
     pub const FS_PATH_ALREADY_EXISTS: Self = Self::new_module(ErrorModule::Fs, 2);
     /// FS: target locked (`module = 2, desc = 7`, `2002-0007`).
     pub const FS_TARGET_LOCKED: Self = Self::new_module(ErrorModule::Fs, 7);
+    /// FS: target not found (`module = 2, desc = 1002`, `2002-1002`).
+    pub const FS_TARGET_NOT_FOUND: Self = Self::new_module(ErrorModule::Fs, 1002);
     /// FS: not implemented (`module = 2, desc = 3001`).
     pub const FS_NOT_IMPLEMENTED: Self = Self::new_module(ErrorModule::Fs, 3001);
     /// FS: out of range (`module = 2, desc = 3005`).
@@ -400,6 +402,7 @@ mod tests {
             (ResultCode::FS_PATH_NOT_FOUND, ErrorModule::Fs, 1),
             (ResultCode::FS_PATH_ALREADY_EXISTS, ErrorModule::Fs, 2),
             (ResultCode::FS_TARGET_LOCKED, ErrorModule::Fs, 7),
+            (ResultCode::FS_TARGET_NOT_FOUND, ErrorModule::Fs, 1002),
             (ResultCode::FS_NOT_IMPLEMENTED, ErrorModule::Fs, 3001),
             (ResultCode::FS_OUT_OF_RANGE, ErrorModule::Fs, 3005),
             (ResultCode::FS_INVALID_ARGUMENT, ErrorModule::Fs, 6001),
@@ -465,6 +468,7 @@ mod tests {
         ];
 
         assert_eq!(ResultCode::FS_TARGET_LOCKED.raw(), 0x0000_0E02);
+        assert_eq!(ResultCode::FS_TARGET_NOT_FOUND.raw(), 0x0007_D402);
         for &(code, module, desc) in expected {
             assert_eq!(code.module(), module.as_u16());
             assert_eq!(code.description(), desc);

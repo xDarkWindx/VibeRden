@@ -755,7 +755,7 @@ impl FileSystemProxy {
                     always_move_handles: false,
                 }
             }
-            203 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            203 => IpcResponse::err(ResultCode::FS_TARGET_NOT_FOUND),
             205 => {
                 let Some(&program_index) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -805,7 +805,8 @@ impl ServiceHandler for FileSystemProxy {
                     IpcResponse::err(rc)
                 }
             }
-            2 | 67 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            2 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            67 => IpcResponse::err(ResultCode::FS_TARGET_NOT_FOUND),
             7 => {
                 if req.raw_in.len() < 16 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -4208,18 +4209,17 @@ mod tests {
             .raw_out[0],
             1
         );
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                fsp,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 67, &[]),
-            )
-            .result,
-            ResultCode::FS_PATH_NOT_FOUND
-        );
+        let cmd_67_rc = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 67, &[]),
+        )
+        .result;
+        assert_eq!(cmd_67_rc, ResultCode::FS_TARGET_NOT_FOUND);
+        assert_eq!(cmd_67_rc.raw(), 0x0007_D402);
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -4274,18 +4274,17 @@ mod tests {
             .result,
             ResultCode::FS_PATH_NOT_FOUND
         );
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                fsp,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 203, &[0u8; 16]),
-            )
-            .result,
-            ResultCode::FS_PATH_NOT_FOUND
-        );
+        let cmd_203_rc = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 203, &[0u8; 16]),
+        )
+        .result;
+        assert_eq!(cmd_203_rc, ResultCode::FS_TARGET_NOT_FOUND);
+        assert_eq!(cmd_203_rc.raw(), 0x0007_D402);
         assert_eq!(
             send_cmif(
                 &mut router,

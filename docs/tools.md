@@ -51,30 +51,37 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 
 **Pré-requisitos de ambiente:**
 - **Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`, de `viberden-cli` e o
-  estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
+  estágio `[6/7] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
   no sistema (em Ubuntu/Debian:
   `sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
 - **Windows (GPUs físicas NVIDIA/AMD):** driver Vulkan 1.3+, LunarG Vulkan SDK (para
   `VK_LAYER_KHRONOS_validation`) e targets `rustup target add x86_64-pc-windows-msvc aarch64-linux-android`.
   O script [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) oferece menu interativo e
-  subcomandos (`doctor`, `update`, `check`, `build`, `replay`, `gate`, `runs`) com seleção de GPU
+  subcomandos (`doctor`, `update`, `check`, `build`, `replay`, `gate`, `gui`, `runs`) com seleção de GPU
   (`-Gpu default|nvidia|amd|both` via `VK_LOADER_DRIVERS_SELECT`), gravando todos os logs, binários
   controlados e relatórios (`report.txt`) fora do repositório git (`%LOCALAPPDATA%\VibeRden\runs`
-  ou `-OutDir`).
+  ou `-OutDir`). Para atualizar, compilar e abrir a GUI na `dev`: `.\tools\windows\viberden.ps1 gui -Update`.
 
-### 1.1 Mutação rápida e incremental (`cargo-mutants`)
+### 1.1 Worktree quente e mutação rápida (`cargo-mutants`)
 
+- **Reaproveite uma worktree quente no Windows:** abrir worktree nova com `target/` vazio força
+  recompilação a frio do `dynarmic` (C++20) + `viberden-cli` + `viberden-gui` (~12 min). Mantenha
+  uma worktree reutilizável fora do repo (ex.: `E:\Temp\wt-fix-log-stop-reason` ou `E:\Temp\wt-work`),
+  reapontando com `git checkout -B work/<lote> origin/dev` (nunca compartilhe `CARGO_TARGET_DIR`
+  entre checkouts concorrentes).
 - **Regras no Windows (PowerShell 5.1):** nunca passe `-- --test-threads=4` ao `cargo mutants`
   (quebra a invocação interna do `cargo test`). Configure sempre por ambiente, com diretórios de
-  saída e temporários fora do repositório git (ex.: `E:\Temp`) e um `target/` próprio por worktree
-  (nunca compartilhe `CARGO_TARGET_DIR`):
+  saída e temporários fora do repositório git (ex.: `E:\Temp`):
   ```powershell
   $env:TMP = 'E:\Temp\tmp'; $env:TEMP = 'E:\Temp\tmp'
+  $env:MSBUILDDISABLENODEREUSE = '1'
   $env:RUST_TEST_THREADS = '4'; $env:CARGO_INCREMENTAL = '1'
   ```
-- **Paralelismo e modo incremental:** use `--jobs 6..8` (conforme o número de threads da CPU),
-  `--iterate` (pula mutantes já gravados em `mutants.out\caught.txt` em rodadas anteriores) e
-  `--in-diff <patch>` quando quiser mutar apenas o diff do lote.
+- **Paralelismo, modo incremental e filtro por módulo:** use `--jobs 6..8`, `--iterate` (pula
+  mutantes já gravados em `mutants.out\caught.txt`) e `--in-diff <patch>` para mutar apenas o diff
+  do lote. Quando o diff em `viberden-cli` **não** tocar `dynarmic` (ex.: `session_log.rs`, `args.rs`,
+  `main.rs`), acrescente `--no-default-features` e filtre os testes do módulo (`-- <modulo>::`) para
+  evitar linkar C++20 e rodar a suíte inteira em cada mutante.
 - **Receita em 2 passos para `viberden-gpu-vk`** (evita abrir Vulkan/`rtx_*` para mutantes de
   funções puras de CPU):
   ```powershell
@@ -171,7 +178,8 @@ viberden-cli replay --synthetic-clear-quad --out <dir> [--frames N] [--width W] 
 # e materializa/executa pacotes apenas até o N-ésimo present, sob os tetos totais de `ReplayLimits`
 # (262.144 pacotes e 64 MiB materializados por padrão). Falta de ICD Vulkan ou Validation Layers
 # falha fechado com diagnóstico explícito de ambiente.
-# Filtro espacial na Fase 0: VIBERDEN_POLICY=present_filter=bilinear|nearest (lanczos/fsr1 falham fechado).
+# Filtros de apresentação ativos no `--frame-tcp` / `PresentPassExecutor`:
+# `--present-filter nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e `--present-aa none|fxaa|smaa`.
 # O relatório declara `present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)`.
 
 # Verificação obrigatória de integridade (round-trip):
@@ -235,10 +243,18 @@ buffer, descritor ou shader.
 
 A lista canônica e sempre atualizada de subcomandos e flags é impressa por `viberden-cli --help`
 (fonte única em `crates/viberden-cli/src/args.rs`). Principais flags de `viberden-cli run`:
-`--cpu interp|dynarmic|verify-base`, `--sd-dir <dir>`, `--argv <str>`, `--max-steps <N>` (padrão
-`50_000_000`), `--platform switch1|switch2`, `--json`, `--stats <spec>`, `--log-file <path>`,
-`--service-gaps <path>`, `--dump-failed-shaders <dir>`, `--control-pipe <path>`,
-`--gamepad off|auto|0..3`, `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
+`--keys <prod.keys>`, `--update <arquivo>`, `--mod-dir <dir>`, `--cpu interp|dynarmic|verify-base`,
+`--sd-dir <dir>`, `--save-dir <dir>`, `--shared-font-dir <dir>`, `--argv <str>`, `--max-steps <N>`
+(padrão `50_000_000`), `--platform switch1|switch2`, `--gpu <substring>`, `--resolution-scale 0.5x..4x`,
+`--present-filter ...`, `--present-aa ...`, `--fsr-sharpness 0..100`, `--vsync ...`, `--aspect-ratio ...`,
+`--docked`/`--handheld`, `--json`, `--stats <spec>`, `--log-file <path>`, `--service-gaps <path>`,
+`--dump-failed-shaders <dir>`, `--control-pipe <path>`, `--gamepad off|auto|0..3`,
+`--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
+
+**Diretórios de usuário unificados (GUI ↔ CLI):** resolvidos por `viberden-session::paths::UserDataDirs`
+na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) → `%APPDATA%\VibeRden`
+(Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). A CLI headless mantém
+`MemorySdFs` em memória quando `--sd-dir` é omitido, garantindo testes herméticos.
 
 ### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
 
@@ -294,8 +310,8 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
 - [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) +
   [`tools/windows/viberden.profiles.psd1`](../tools/windows/viberden.profiles.psd1): fluxo Windows
   (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ...`, `gate -Gpu amd|nvidia|both`,
-  `runs`) com perfis componíveis (`play`, `base`, `medio`, `full`, `verify`, `renderdoc`,
-  `guestdbg`, `vkval`).
+  `gui [-Update] [-DebugBuild]`, `runs`) com perfis componíveis (`play`, `base`, `medio`, `full`,
+  `verify`, `renderdoc`, `guestdbg`, `vkval`).
 - [`tools/debug-server/ctl.py`](../tools/debug-server/ctl.py),
   [`debug_mcp.py`](../tools/debug-server/debug_mcp.py) e
   [`run_route.py`](../tools/debug-server/run_route.py): cliente local (Named Pipe / `AF_UNIX`,
@@ -306,3 +322,50 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   `actions`, `draw`, `history`, `pixel`).
 - [`tools/logs-prune/logs_prune.py`](../tools/logs-prune/logs_prune.py): limpeza segura de pastas
   de runs (só remove diretórios com marcador `VibeRden` e sem `.active`).
+
+---
+
+## 9. Operação no Windows headless (ParsecVDD) e Coordenação via Agent Mail (`mail_watch`)
+
+### 9.1 Monitor virtual ParsecVDD (quando o monitor físico está desligado)
+
+- **Quando usar:** testes Vulkan live que abrem `VK_KHR_win32_surface` / `swapchain` ou o estágio
+  `[6/7] replay` do `cargo xtask check` em PC Windows cujo monitor físico está desligado ou em
+  *Power Save* (sem HPD / saída de vídeo ativa).
+- **Como funciona:** o helper local `parsec_vdd_keepalive.ps1` (fora do git, na pasta de scratch da
+  sessão) abre o adaptador Parsec Virtual Display (`GUID 00b41627-04c4-429e-a26e-0265cf50c8fa`),
+  envia `IOCTL_ADD` (`0x0022e004`), mantém o heartbeat `IOCTL_UPDATE` (`0x0022a008`) a cada
+  `100 ms` durante `-DurationSeconds`, e envia `IOCTL_REMOVE` (`0x0022e008`) no bloco `finally` ao
+  encerrar.
+- **Execução (PowerShell 5.1, como processo daemon em background):**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "<caminho>\parsec_vdd_keepalive.ps1" -DurationSeconds 14400
+  ```
+- **Boas práticas:** verifique na saída inicial `ParsecVDD display added: index=0` antes de disparar
+  os testes Vulkan, e encerre o daemon quando finalizar a rodada de testes.
+
+### 9.2 Coordenação multiagente via Agent Mail (`mail_client.mjs`, `ack_mail.mjs`, `mail_watch.mjs`)
+
+- **Segurança (zero segredos no git):** nunca grave tokens ou URLs privados em docs ou commits. Os
+  scripts Node (`.mjs`) mantidos localmente na pasta de scratch leem `serverUrl` e `Authorization`
+  de `~/.gemini/config/mcp_config.json` (`mcpServers["mcp-agent-mail"]`) e o `sender_token` de
+  `~/.config/mcp-agent-mail/<agent_name>.token`.
+- **Watcher reativo em background (nunca use timer fixo em loop):**
+  ```powershell
+  node "<caminho>\mail_watch.mjs" --after-id <ultimo_id> --interval-sec 15 --timeout-sec 7200
+  ```
+  Ao detectar qualquer mensagem nova com `id > after-id` (filtrando mensagens enviadas pelo próprio
+  agente), o watcher grava o JSON em `E:\Temp\mail-watch-latest.json`, imprime o corpo no stdout e
+  sai com código `0` acordando a sessão imediatamente.
+- **Protocolo ao receber mensagem:**
+  1. Confirme o recebimento na hora: `node "<caminho>\ack_mail.mjs" <message_id>`.
+  2. Rearme o watcher com o novo último ID: `--after-id <novo_id>`.
+- **Consulta manual e envio:**
+  ```powershell
+  node "<caminho>\mail_client.mjs" inbox
+  node "<caminho>\mail_client.mjs" tool send_message '<json_payload>'
+  ```
+- **Higiene ao integrar patches recebidos pelo Agent Mail:** aplique em worktree quente via
+  `git am --keep-cr`, confira `git diff --check`, remova qualquer `Co-Authored-By:` com ID de modelo
+  (`AGENTS.md` §3), adicione trailers `Surface:`/`Design:` contíguos sem BOM, feche mutantes
+  `--in-diff` e passe revisão + gate único antes de subir na `dev`.

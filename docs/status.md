@@ -4,31 +4,33 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-15 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–26 + Delta-1/Delta-2 + Wave A32-1/A32-2 + `gpu-vk-deixas` aprovadas por unanimidade em AMD + NVIDIA; **Wave 27 (27A+27B+27C+27E+27F)** integrada na `dev` + **Wave 27D** GUI em `feat/gui-minimal-themed`)
+Atualizado: 2026-12-15 · branch `dev` (`origin/dev` em `e835a65`; `main` em `d5f069c`; Waves 1–27 + Delta-1/2 + GUI aprovadas por unanimidade em AMD + NVIDIA; bring-up comercial Switch 1 + diagnósticos/caminhos unificados na `dev`; Wave 28A1 pronta na `dev` local)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–26 + Delta-1/Delta-2 (`bb8bc2f`, `#319`/`#320` unânime em AMD RX 9070 XT + NVIDIA RTX 5060 Ti `610.88`, `367/367` `gpu-vk` PASS, `0 [B]`) aprovadas por unanimidade em AMD + NVIDIA; Wave 27 (`d808717..7139b68`, 5 frentes na `dev` + 27D GUI em `feat/gui-minimal-themed`) aprovada internamente (`0 [B]`, `0 missed` mutantes) e integrada na `dev`:**
-- **Wave 27 (`d808717..7139b68`, aprovada internamente `0 [B]` com `0 missed` mutantes em todas as frentes):**
-  - **27A (`20ec05a..c76662b`):** `ResolutionScale` declarativo (`0.5x..4x`) em `viberden-session`, seleção real de adaptador `--gpu <substring>` (`device_name_filter`), `VSyncMode` no `swapchain.rs`, e alvos escalados + readback `LINEAR` nativo em `Maxwell3dVkSession` (com validação de formato/features/rollback atômico e `clear_color_rect` escalado).
-  - **27B (`d808717..6229468`):** contratos Camada 1 `NvdecVideoSink` / `VicVideoSink` (fail-closed por padrão), motor puro VIC `execute_vic_compose` (NV12/YUV420 → RGBA8/BGRA8 BT.601/BT.709), registro de `/dev/nvhost-nvdec`, `/dev/nvhost-nvdec1` e `/dev/nvhost-vic` em `nvdrv.rs` com decodificador Host1x THI, checagem de `current_class`, `mm_map_buffer` atômico em 2 fases e `NVDEC_NOMINAL_CLK_RATE_HZ`.
-  - **27C (`e463369..7812222`):** `--resolution-scale` e `--gpu` real conectados em `run` e `replay` (fail-closed antecipado em `!= 1x` até transfer raw escalado), consumidor live `FrameStreamPresentPipeline` (`PresentPassExecutor` em thread Vulkan dedicada `"viberden-present-pass"` no `--frame-tcp`, liberando filtros/AA/FSR sharpness/aspect somente com `--frame-tcp` ativo) e telemetria `nvdec_*`/`vic_*` em `gpu_diag`.
-  - **27E (`13e2392..f86d203`):** `#312 [D7]` (`PRESENT_AA_SPEC_SMAA.pass_count = 1` alinhado ao shader `SmaaLuma`) e `#312 [D5]` (shared-backing SSBO aliasing no `VkKeplerComputeSink` com chaves canônicas ordenadas).
-  - **27F (`47704b0..7139b68`):** `#310 [D]`/`#312 [D3]/[D4]`/`#316 [D3]` (`TextureDecodeCache` com leitura única + hash FNV-1a antes do decode + `Arc<[u8]>` zero-clone em hit), `#312 [D6]` (`PipelineCacheIdentity::from_context` + `VkPipelineCache` em disco `<sd-dir>/.viberden-cache/maxwell3d.vkcache` com flush determinístico antes do `gpu_diag` e contador de erros de gravação) e `#319 [D]` (`blits_2d_cpu_fallback` exposto em `gpu_diag:` texto e JSON).
-  - **27D (`feat/gui-minimal-themed`, `504b402`):** Settings em abas (`Graphics`/`System`/`Filesystem`) consumindo tabelas declarativas de `viberden-policy`/`viberden-session`, Overlay Monitor ao vivo com sparkline 60 amostras e barra de status.
-- **Wave 26 + Delta-1/Delta-2 (`d0d2af8..bb8bc2f`, `#319`/`#320` unânime em AMD RX 9070 XT + NVIDIA RTX 5060 Ti `610.88`, `367/367` `gpu-vk` PASS, `0 [B]`):** `VkFermi2dSink` (Linear + BlockLinear + fallback exato CPU contado em `blits_2d_cpu_fallback`), 9 shaders SPIR-V de present/AA + `PresentPassExecutor` (`destroy -> Result<(), (Self, VkBackendError)>`), BKTR `AesCtrEx`, IPS/IPS32/PCHTXT (`@nsobid` ≤ 64 hex direcional), `--mod-dir`, `TCS`/`TES` + `ISBERD` (`TRANSLATOR_REVISION 21`) e `DisplayConfig`/`SystemLocaleConfig`.
-- **Wave 25A–25D + Delta-1 (`e937f93..34a4512`, `#306`/`#307`/`#308` unânime em AMD RX 9070 XT + NVIDIA RTX 5060 Ti `610.88`, `337/337` `gpu-vk` PASS):** MSAA `2x`/`4x`/`8x` + resolve, 2D Storage Images + GS no pipeline 3D, `USER_CLIP_ENABLE/OP` + `shaderClipDistance` real E2E, `TCS`/`TES`, `VkKeplerComputeSink` no CLI e `HostSdFs::rename_dir` atômico.
-- **Wave 24A–24D + Delta-1 (`389a97b..7af3068`, `#300`/`#301` unânime em AMD RX 9070 XT + NVIDIA RTX 5060 Ti `610.88`, `324/324` `gpu-vk` PASS):** `VkKeplerComputeSink`, subgroups/warp ops + `ShaderStage::Geometry`, XCI/HFS0 + `--update`, `GS`/`TCS`/`TES` regs + `DrawIndirect`. *(Deixas `#300 [D]`/`#301 [D1]` `minSubgroupSize >= 32` e `#298 [D1]`–`[D7]` na fila da Wave 26.)*
-- **Wave 23A–23D + Delta-1 (`368ef8c..266a407`, `#294`/`#295` unânime em AMD + NVIDIA):** ASTC 2D LDR puro em Rust (`14` footprints, `118–198 MPix/s`), Storage Images (`SULD`/`SUST`/`SUATOM`), `ClipDistance`/`Layer`/`ViewportIndex` com gates `DeviceCaps` fail-closed, SaveData persistente isolado por chave inteira + `Temporary` efêmero, `pl:u` shared font, `KeplerCompute` QMD v0.6/v2.2 e `Fermi2D`. **Validação física 2 fabricantes:** **AMD RX 9070 XT** (`amberlith-1.31.0.nro`: `1.052/1.052` PASS, `lod 14/14` 100% PASS) e **NVIDIA RTX 5060 Ti (`610.88`, `#295`)**: `304/304` `viberden-gpu-vk --lib -- --include-ignored` PASS + 8 draws recusados com `0` erros VL.
-- **Waves 1–22C + A32-1/A32-2 + `gpu-vk-deixas` (`bc92bf3`, `#268`/`#273`/`#277`/`#282`/`#283`/`#288`/`#291` unânime):** texturas Maxwell completas, FP16 bitwise RN, `DepthD24EarlyZ`, SSBO alias/streaming writeback e plataforma Switch 1 A32 (32-bit) completa. *(Pendências registradas: `D-A32W1-1` `qemu-arm` VFP/NEON32; fila de sonda 2 GPUs `D-W22A-1` `IADD` `neg_b` + `.CC`/`.X` e nota `#273` FTZ `[0x387F_F000, 0x3880_0000)`.)*
+**Marco atual (`origin/dev@e835a65`, `cargo xtask check` GREEN: `2299` testes em 42 suítes, `382/382` `viberden-gpu-vk` PASS na RX 9070 XT e `380/380` na RTX 5060 Ti `610.88`):**
+- **Base Switch 1 madura (Waves 1–27 + Delta-1/2 + A32 + GUI, unanimidade AMD + NVIDIA em `f57597f`, `#325`/`#327`/`#329`/`#330`, `0 [B]`):**
+  - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 21`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
+- **Bring-up comercial Switch 1 + diagnósticos e caminhos (`03e2ba5..e835a65`):**
+  - DRAM comercial 4–12 GiB via `DramLayout` para `Nsp`/`Xci`/`Exefs` (`6568ce3`).
+  - Cabeçalho `[Host]` (OS, CPU, núcleos, RAM, GPU/driver/API/VRAM, caminhos de exe/ROM/update/RomFS) + `[Stop]` gravado e descarregado **antes** do teardown de GPU/memória + `[Crash]`/`[Process]`/`[Panic]` garantidos no `.log` único (`03e2ba5`, `84f750a`, `d7f62a6`, `bb4a045..007e6c3`).
+  - Teardown `fastmem` em `HostMemory::drain_and_close` sem custo quadrático (range-scan em `BTreeMap` + desmapeamento por faixa contígua: saída do *Broforce* caiu de `>400 s` para `0,9 s`).
+  - HOS desbloqueado no bring-up inicial: 17 comandos `ICommonStateGetter` (incl. `cmd 900` / `0x384`, `9e4ec78`) e 10 serviços de telemetria (`ectx:aw/w/r`, `erpt:c/r`, `prepo:a/a2/u/m/s`, `8731789`).
+  - Fonte única de diretórios GUI ↔ CLI em `viberden-session::paths` (`VIBERDEN_USER_DIR` → `<exe>/user` portátil → `%APPDATA%\VibeRden`, migração retrocompatível de `.cfg`, caminhos resolvidos reais no lugar de `(padrão)` e `.set_directory(...)` nos pickers, `e715c2a..e835a65`).
+- **Em andamento / fila imediata:**
+  - **Bring-up comercial Switch 1 ao vivo:**
+    - *Capcom Arcade 2nd Stadium*: passou de `DRAM pool`, `appletOE cmd=0x384` e `ectx:aw` (`101,5 M` passos); aguarda próximo `.log` pós-`e835a65`.
+    - *Broforce* (`010060A00B53C000`): sai em `0,9 s` no `quit` com `[Stop]`/`[Health]`/`[Exit]`; executa `~239 M` passos com `submits_ok=1`, `draws_3d=0`, `vi_queued=0`, `0` faults e `0` `svc_break` — causa de não apresentar o 1º quadro em investigação (alinhar posse com `claudao-viberden`).
+  - **Wave 28A (Joy-Cons / 8 jogadores / TouchScreen / SixAxis):** `28A1` (`viberden-session::input` + `viberden-hos`, `APROVADO 0 [B]`, `224/224` mutantes) pronta na `dev` local (3 commits rebased sobre `origin/dev`); falta **Wave 28A2** (`--controller` na CLI + aba Controles na GUI).
+  - **Deixas não bloqueantes acumuladas (para lote dedicado):** `#330 [D1]` (hang intermitente ~1/18 em `headless::tests` swapchain paralelo na NVIDIA), `#325 [D1]`/`[D2]`, `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1` (`qemu-arm` VFP/NEON32).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro` → 1C catálogo Switch 1 + A32)** | **Waves 1–26 + Delta-1/2 aprovadas por unanimidade (`bb8bc2f`); Wave 27 (`7139b68`) integrada na `dev`; Wave 28A1 (HID Joy-Cons + SixAxis + TouchScreen) aprovada internamente em `work/w28a-joycons`** | Submeter **Wave 27** à revisão externa, sincronizar GUI (`feat/gui-minimal-themed`) com ajustes de boot, integrar **Wave 28A1** e iniciar bring-up ao vivo de jogos comerciais Switch 1 |
-| **2** | **Validação física dois fabricantes (AMD + NVIDIA, Windows)** | **PASS em ambos os fabricantes (`dev@7ef204d`):** **AMD RX 9070 XT (`26.11.2 LLPC`)** (`fixed 36/36`, `depth 31/31`, `viberden.ps1 gate -Gpu amd` GREEN) e **NVIDIA RTX 5060 Ti (`610.88`, `VK_LOADER_DRIVERS_SELECT='*nv-vk*'`, `#206`)** (`210/210` GPU suites PASS, `fixed 36/36`, `depth 31/31`, `rtx_ 78/78` incluindo `allow_d24=false`) → **`[D4]` fechado** | Manter porta AMD + NVIDIA verde nos marcos antes de promover `dev` → `main` |
-| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
+| **1** | **Bring-up comercial Switch 1 + Wave 28A2 (Joy-Cons CLI/GUI)** | **Ativo em `origin/dev@e835a65`** (`28A1` pronta na `dev` local; primeiros jogos comerciais executando 100M–240M passos) | Analisar próximos logs de *Capcom Arcade 2nd Stadium* e causa de `draws_3d=0` no *Broforce* (alinhado com `claudao-viberden`), e conectar `--controller` + aba Controles (`28A2`) |
+| **2** | **Porta física AMD + NVIDIA e promoção `dev` → `main`** | **PASS nos dois fabricantes (`f57597f`, `380/380` NVIDIA RTX 5060 Ti `610.88` + `382/382` AMD RX 9070 XT `26.11.2`)** | Fechar lote de deixas (`#330 [D1]` etc.) e manter porta AMD + NVIDIA verde antes de promover `dev` → `main` |
+| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86`, `77d67f89`, `eab623bb`, `5531e8c5`.* |
 
 **Decisões em aberto:**
 
@@ -36,6 +38,7 @@ Atualizado: 2026-12-15 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves
 | --- | --- | --- | --- |
 | **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
 | **D5** | Lastro de buffer do guest na GPU (§8.5) | **Aberta (não bloqueia Fase 1)** | Manter a cópia no consumo como referência. Medir custo por draw no primeiro trace pesado. Só testar espelho ou importação se houver ganho plausível e prova de estabilidade até a última leitura (§8.5 e §9). |
+| **D6** | Ritmo de iteração no bring-up de jogos | **Aberta** | Alinhar com o usuário: continuar direto na `dev` (otimizado com worktree quente + `cargo-mutants` filtrado) ou iterar bring-up rápido numa branch `exp/bringup` (`AGENTS.md` §4) promovendo em lotes revisados para a `dev`. |
 
 ---
 
@@ -47,16 +50,15 @@ rodar um catálogo amplo de jogos Switch 1 antes de iniciar a Fase 2 (Switch 2 /
 mesma base compartilhada.
 
 - [x] `GGLinnk/nxdiag` (`nxdiag export`) gerando `report.json` limpo (33.951 B, 7/7 categorias em
-      `dynarmic`: `Storage` 14/14 good, `GPU` 9/10 good, `System Info` 19 good; `verify-base`
-      17.233 instruções sem divergência até `InterpA64::UnsupportedInstruction(0x6ebea7de)`, agora
-      decodificada/implementada na Wave 21B).
+      `dynarmic`: `Storage` 14/14 good, `GPU` 9/10 good, `System Info` 19 good; `verify-base` sem
+      divergência).
 - [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
       `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
-      (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B / `dynarmic-base`): `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume), `bb3f4cc8` (TCS/PRET/tess/ClipDistance), `e7749e51` (NEON `SQRSHL/UQRSHL/SQDMLAL/SQDMLSL/SQDMULL/SQRSHRN`), `4853bb58` (`SDIV32/0`, SM4 ptr, `SQSHLU`, `FRINT`/`FRSQRTE` IXC, `MRS CNTVCT/DAIF`), `02886061` (`VK_FORMAT_R64_UINT`/`R64_SINT`).*
+      (`verify-base`). *(AMD RX 9070 XT já passou `1.052/1.052`, `lod 14/14` em `graphics`; revalidar suíte completa após Waves 25–27.)*
 - [ ] Blocos coerentes completos de Maxwell/GPU/HOS + suporte **A32** rodando catálogo amplo de
       jogos Switch 1 com imagem certa em modo `exact` (Windows + Vulkan).
 - [x] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
-      (replay × replay validado: `replay --record --record-from N` com hashes `XXH3-128` idênticos e 0 erros de Validation Layers na RX 9070 XT, Wave 22-VrTrace `e6f4d53..6c52632`; captura ao vivo com contador `trace_capture_drops` na Wave 22C).
+      (`replay --record --record-from N` com hashes `XXH3-128` idênticos e 0 erros de Validation Layers na RX 9070 XT; captura ao vivo com `trace_capture_drops`).
 
 Fechando os itens acima → **Fase 2 (Switch 2 / NX2)** sobre a base madura compartilhada: famílias
 não-gráficas de `amberlith-ounce` (NPDM `0x300` + 12 GB + serviços NX2) → Pokopia → Ocarina → FE →
@@ -87,3 +89,5 @@ A escolha de alocador, pool e estratégia de coleta fica aberta até os traces r
 | Ideia tentada | Por que não serviu |
 | --- | --- |
 | `sokdak/NX-MemTest` como suíte da Fase 1 | Só repete ~6 instruções triviais (NEON load/store + XOR/shift/mul 64-bit), pula `svcGetInfo`, sem GPU/DMA e sem CLI; `nxdiag` + `amberlith` + `viberden-cpu-oracle` cobrem muito mais |
+| Botões extras na UI (`"Copiar Log"`) ou `.console.log` separado para contornar log incompleto | Mascara sintoma e polui a UI; a causa raiz foi corrigida no único `.log` (`[Host]` + `[Stop]` pré-teardown + `[Crash]` + `[Process]` + `[Panic]`) |
+| Criar worktree fria do zero por micro-lote + `cargo-mutants` sem filtro em `viberden-cli` | Paga ~12 min de recompilação C++20 do `dynarmic` + ~10 min rodando todos os 194 testes por mutante; reaproveitar worktree quente e filtrar testes (`--no-default-features` quando `dynarmic` não muda) |

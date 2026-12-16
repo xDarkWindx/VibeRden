@@ -743,6 +743,16 @@ pub fn preparse_descriptors_with_address_limit(
     address_limit: u64,
     counters: &mut WireCounters,
 ) -> Result<PreparsedDescriptors, WireError> {
+    preparse_descriptors_slice(buf, address_limit, counters)
+}
+
+/// Pre-parses command header, handle descriptor, and `X`/`A`/`B`/`C` buffer descriptors from an
+/// arbitrarily sized guest IPC buffer slice, validating descriptor ranges against `address_limit`.
+pub fn preparse_descriptors_slice(
+    buf: &[u8],
+    address_limit: u64,
+    counters: &mut WireCounters,
+) -> Result<PreparsedDescriptors, WireError> {
     let w0 = read_u32_le(buf, 0)?;
     let w1 = read_u32_le(buf, 4)?;
     let header = match CommandHeader::decode(w0, w1) {
@@ -813,11 +823,12 @@ pub fn preparse_descriptors_with_address_limit(
 }
 
 fn preparse_body(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     header: CommandHeader,
     c_count: usize,
     address_limit: u64,
 ) -> Result<PreparsedDescriptors, WireError> {
+    let max_words = buf.len() / 4;
     let mut word = 2usize;
 
     let handle_descriptor = if header.enable_handle_descriptor {
@@ -839,7 +850,7 @@ fn preparse_body(
     let buffer_c_offset_word = raw_section_unaligned_word
         .checked_add(usize::from(header.data_words))
         .ok_or(WireError::RawDataOutOfBounds)?;
-    if buffer_c_offset_word > IPC_BUFFER_WORDS {
+    if buffer_c_offset_word > max_words {
         return Err(WireError::RawDataOutOfBounds);
     }
 
@@ -849,7 +860,7 @@ fn preparse_body(
     let c_end_word = buffer_c_offset_word
         .checked_add(c_words)
         .ok_or(WireError::DescriptorOutOfBounds)?;
-    if c_end_word > IPC_BUFFER_WORDS {
+    if c_end_word > max_words {
         return Err(WireError::DescriptorOutOfBounds);
     }
 
@@ -899,7 +910,7 @@ fn preparse_body(
 }
 
 fn parse_handle_descriptor(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     start_word: usize,
 ) -> Result<(HandleDescriptor, usize), WireError> {
     let hw = read_word(buf, start_word)?;
@@ -954,7 +965,7 @@ fn parse_handle_descriptor(
 }
 
 fn parse_x_descriptors(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     start_word: usize,
     count: usize,
     address_limit: u64,
@@ -980,7 +991,7 @@ fn parse_x_descriptors(
 }
 
 fn parse_abw_descriptors(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     start_word: usize,
     count: usize,
     address_limit: u64,
@@ -1038,7 +1049,19 @@ pub fn parse_request_with_address_limit(
     address_limit: u64,
     counters: &mut WireCounters,
 ) -> Result<ParsedIpcMessage, WireError> {
-    let mut descriptors = preparse_descriptors_with_address_limit(buf, address_limit, counters)?;
+    parse_request_slice(buf, is_domain, caller_pid_override, address_limit, counters)
+}
+
+/// Parses a complete incoming HIPC / CMIF / TIPC message from an arbitrarily sized guest IPC
+/// buffer slice against `address_limit`.
+pub fn parse_request_slice(
+    buf: &[u8],
+    is_domain: bool,
+    caller_pid_override: Option<u64>,
+    address_limit: u64,
+    counters: &mut WireCounters,
+) -> Result<ParsedIpcMessage, WireError> {
+    let mut descriptors = preparse_descriptors_slice(buf, address_limit, counters)?;
     if let Some(ref mut hd) = descriptors.handle_descriptor
         && hd.send_pid
         && let Some(real_pid) = caller_pid_override
@@ -1061,7 +1084,7 @@ pub fn parse_request_with_address_limit(
 }
 
 fn parse_payload(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     descriptors: &PreparsedDescriptors,
     is_domain: bool,
 ) -> Result<ParsedPayload, WireError> {
@@ -1100,7 +1123,7 @@ fn parse_payload(
 }
 
 fn parse_plain_cmif_section(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     descriptors: &PreparsedDescriptors,
 ) -> Result<(CmifInHeader, Vec<u8>), WireError> {
     let start = descriptors
@@ -1120,7 +1143,7 @@ fn parse_plain_cmif_section(
 }
 
 fn parse_domain_cmif_section(
-    buf: &[u8; IPC_BUFFER_SIZE],
+    buf: &[u8],
     descriptors: &PreparsedDescriptors,
 ) -> Result<ParsedPayload, WireError> {
     let start = descriptors
@@ -1207,13 +1230,28 @@ pub struct CmifResponseSpec<'a> {
 pub fn build_cmif_response(
     spec: &CmifResponseSpec<'_>,
 ) -> Result<[u8; IPC_BUFFER_SIZE], WireError> {
+    let vec = build_cmif_response_with_max_bytes(spec, IPC_BUFFER_SIZE)?;
     let mut out = [0u8; IPC_BUFFER_SIZE];
+    let copy_len = vec.len().min(IPC_BUFFER_SIZE);
+    out[..copy_len].copy_from_slice(&vec[..copy_len]);
+    Ok(out)
+}
+
+/// Builds a CMIF (plain or domain) response frame bounded by `max_bytes`.
+///
+/// Includes the mandatory 4-word (16-byte) CMIF padding budget in `data_words`.
+pub fn build_cmif_response_with_max_bytes(
+    spec: &CmifResponseSpec<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
+    let max_words = max_bytes / 4;
     let has_handles = !spec.copy_handles.is_empty() || !spec.move_handles.is_empty();
+    let mut header_buf = [0u8; IPC_BUFFER_SIZE];
     let mut word = 2usize;
 
     if has_handles {
         word = write_handle_descriptor(
-            &mut out,
+            &mut header_buf,
             word,
             false,
             None,
@@ -1247,8 +1285,18 @@ pub fn build_cmif_response(
     let total_words = raw_unaligned_word
         .checked_add(data_words_usize)
         .ok_or(WireError::ResponseTooLarge)?;
-    if total_words > IPC_BUFFER_WORDS {
+    if total_words > max_words {
         return Err(WireError::ResponseTooLarge);
+    }
+
+    let out_words = total_words.max(IPC_BUFFER_WORDS.min(max_words));
+    let out_bytes = out_words
+        .checked_mul(4)
+        .ok_or(WireError::ResponseTooLarge)?;
+    let mut out = vec![0u8; out_bytes];
+    if has_handles {
+        let hdr_bytes = word.checked_mul(4).ok_or(WireError::ResponseTooLarge)?;
+        out[..hdr_bytes].copy_from_slice(&header_buf[..hdr_bytes]);
     }
 
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
@@ -1322,13 +1370,26 @@ pub struct TipcResponseSpec<'a> {
 pub fn build_tipc_response(
     spec: &TipcResponseSpec<'_>,
 ) -> Result<[u8; IPC_BUFFER_SIZE], WireError> {
+    let vec = build_tipc_response_with_max_bytes(spec, IPC_BUFFER_SIZE)?;
     let mut out = [0u8; IPC_BUFFER_SIZE];
+    let copy_len = vec.len().min(IPC_BUFFER_SIZE);
+    out[..copy_len].copy_from_slice(&vec[..copy_len]);
+    Ok(out)
+}
+
+/// Builds a TIPC response frame bounded by `max_bytes` (no 16-byte padding, no `SFCO`, `result` in word 0).
+pub fn build_tipc_response_with_max_bytes(
+    spec: &TipcResponseSpec<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
+    let max_words = max_bytes / 4;
     let has_handles = !spec.copy_handles.is_empty() || !spec.move_handles.is_empty();
+    let mut header_buf = [0u8; IPC_BUFFER_SIZE];
     let mut word = 2usize;
 
     if has_handles {
         word = write_handle_descriptor(
-            &mut out,
+            &mut header_buf,
             word,
             false,
             None,
@@ -1344,8 +1405,18 @@ pub fn build_tipc_response(
     let total_words = word
         .checked_add(data_words_usize)
         .ok_or(WireError::ResponseTooLarge)?;
-    if total_words > IPC_BUFFER_WORDS {
+    if total_words > max_words {
         return Err(WireError::ResponseTooLarge);
+    }
+
+    let out_words = total_words.max(IPC_BUFFER_WORDS.min(max_words));
+    let out_bytes = out_words
+        .checked_mul(4)
+        .ok_or(WireError::ResponseTooLarge)?;
+    let mut out = vec![0u8; out_bytes];
+    if has_handles {
+        let hdr_bytes = word.checked_mul(4).ok_or(WireError::ResponseTooLarge)?;
+        out[..hdr_bytes].copy_from_slice(&header_buf[..hdr_bytes]);
     }
 
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
@@ -1374,7 +1445,7 @@ pub fn build_tipc_response(
 }
 
 fn write_handle_descriptor(
-    out: &mut [u8; IPC_BUFFER_SIZE],
+    out: &mut [u8],
     start_word: usize,
     send_pid: bool,
     pid: Option<u64>,
@@ -1410,7 +1481,7 @@ fn write_handle_descriptor(
     Ok(cur)
 }
 
-fn read_word(buf: &[u8; IPC_BUFFER_SIZE], word_idx: usize) -> Result<u32, WireError> {
+fn read_word(buf: &[u8], word_idx: usize) -> Result<u32, WireError> {
     let byte_off = word_idx
         .checked_mul(4)
         .ok_or(WireError::DescriptorOutOfBounds)?;
@@ -1430,13 +1501,13 @@ fn read_u32_le(slice: &[u8], byte_off: usize) -> Result<u32, WireError> {
     Ok(u32::from_le_bytes(arr))
 }
 
-fn write_word(out: &mut [u8; IPC_BUFFER_SIZE], word_idx: usize, val: u32) -> Result<(), WireError> {
+fn write_word(out: &mut [u8], word_idx: usize, val: u32) -> Result<(), WireError> {
     let byte_off = word_idx.checked_mul(4).ok_or(WireError::ResponseTooLarge)?;
     write_slice_at(out, byte_off, &val.to_le_bytes())
 }
 
 fn write_slice_at(
-    out: &mut [u8; IPC_BUFFER_SIZE],
+    out: &mut [u8],
     byte_off: usize,
     src: &[u8],
 ) -> Result<(), WireError> {

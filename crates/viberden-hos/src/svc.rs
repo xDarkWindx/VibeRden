@@ -2569,21 +2569,10 @@ impl KernelState {
         if message_buffer_size.is_zero() || (message_buffer_size.get() & GUEST_PAGE_MASK) != 0 {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         }
-        let Some(end) = message_buffer.get().checked_add(message_buffer_size.get()) else {
-            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
-        };
-        if end > self.page_table.address_limit() {
-            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
-        }
-        let Ok(runs) = self
+        if self
             .page_table
-            .translate_va(message_buffer, message_buffer_size)
-        else {
-            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
-        };
-        if runs
-            .iter()
-            .any(|seg| !seg.permission.contains(MemoryPermission::READ_WRITE))
+            .validate_ipc_user_buffer(message_buffer, message_buffer_size)
+            .is_err()
         {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
         }

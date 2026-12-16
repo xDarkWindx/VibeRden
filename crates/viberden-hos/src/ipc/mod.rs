@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::GuestMemoryAccess;
 use viberden_types::{
-    GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, TitleId, WriterId,
+    ByteLen, GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, TitleId, WriterId,
 };
 
 use crate::handle_table::{GuestHandle, ResolvedHandle};
@@ -59,6 +59,8 @@ pub const MAX_IPC_DOMAINS: u32 = 256;
 pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
 /// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
 pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
+/// Maximum user IPC message buffer size accepted by `svcSendSyncRequestWithUserBuffer` (`1 MiB`).
+pub const MAX_USER_IPC_BUFFER_SIZE: usize = 1024 * 1024;
 /// Default CMIF pointer buffer size returned by `Control::QueryPointerBufferSize` (`0x500`).
 pub const DEFAULT_POINTER_BUFFER_SIZE: u16 = 0x500;
 
@@ -714,8 +716,8 @@ fn capture_wire_summary(req: &IpcRequest<'_>) -> IpcWireSummary {
 /// Output of Step 1 ([`IpcRouter::step1_precopy`]) executed outside `KernelLock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecopiedIpcRequest {
-    /// Raw 256-byte guest TLS IPC buffer snapshot.
-    pub tls_in: [u8; IPC_BUFFER_SIZE],
+    /// Raw guest IPC buffer snapshot (`0x100` bytes for TLS, `message_buffer_size` for user buffer).
+    pub tls_in: Vec<u8>,
     /// Preparsed command header, handle descriptor, and `X`/`A`/`B`/`C` descriptors.
     pub descriptors: PreparsedDescriptors,
     /// Pre-copied `X` input buffers.
@@ -729,8 +731,8 @@ pub struct PrecopiedIpcRequest {
 /// Consumed by Step 3 ([`IpcRouter::step3_writeback_or_rollback`]) outside `KernelLock`.
 #[derive(Debug, Clone)]
 pub struct PreparedIpcWriteback {
-    /// Response TLS frame to write back (`None` for bodyless `Close`/`TipcClose` or kernel errors).
-    pub tls_out: Option<[u8; IPC_BUFFER_SIZE]>,
+    /// Response frame to write back (`None` for bodyless `Close`/`TipcClose` or kernel errors).
+    pub tls_out: Option<Vec<u8>>,
     /// Guest `B` output buffer writes `(addr, bytes)`.
     pub out_buffers_b: Vec<(GuestVAddr, Vec<u8>)>,
     /// Guest `C` output buffer writes `(addr, bytes)`.
@@ -799,6 +801,31 @@ pub trait IpcBridge {
         _phys_writer: &mut dyn PhysicalMemoryWriter,
     ) -> ResultCode {
         self.execute_sync_request(kernel, caller, tls_va, session, hle_mem)
+    }
+
+    /// Executes `svcSendSyncRequestWithUserBuffer` over `[message_buffer, message_buffer + buffer_size)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors execute_sync_request_with_phys plus explicit user buffer byte size"
+    )]
+    fn execute_sync_request_with_user_buffer(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        message_buffer: GuestVAddr,
+        _buffer_size: ByteLen,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: &mut dyn PhysicalMemoryWriter,
+    ) -> ResultCode {
+        self.execute_sync_request_with_phys(
+            kernel,
+            caller,
+            message_buffer,
+            session,
+            hle_mem,
+            phys_writer,
+        )
     }
 
     /// Attaches a newly connected named-port `KClientSession` (`SvcEffect::SessionConnected`).
@@ -1034,17 +1061,35 @@ impl IpcRouter {
         hle_mem: &mut dyn GuestMemoryAccess,
         address_limit: u64,
     ) -> Result<PrecopiedIpcRequest, ResultCode> {
-        let mut tls_in = [0u8; IPC_BUFFER_SIZE];
+        self.step1_precopy_with_buffer_size(tls_va, IPC_BUFFER_SIZE, hle_mem, address_limit)
+    }
+
+    /// **Step 1 (outside `KernelLock`):** Reads `buffer_size` bytes from `msg_va`, validates
+    /// descriptor bounds against `address_limit` and copy/user-buffer caps before allocating, and
+    /// pre-copies `X` and `A` buffers.
+    pub fn step1_precopy_with_buffer_size(
+        &mut self,
+        msg_va: GuestVAddr,
+        buffer_size: usize,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        address_limit: u64,
+    ) -> Result<PrecopiedIpcRequest, ResultCode> {
+        if buffer_size > MAX_USER_IPC_BUFFER_SIZE {
+            self.buffer_copy_limit_rejections =
+                self.buffer_copy_limit_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
+        if buffer_size < 8 {
+            return Err(ResultCode::HIPC_INVALID_MESSAGE);
+        }
+        let mut tls_in = vec![0u8; buffer_size];
         hle_mem
-            .read_bytes(tls_va, &mut tls_in)
+            .read_bytes(msg_va, &mut tls_in)
             .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
 
-        let descriptors = wire::preparse_descriptors_with_address_limit(
-            &tls_in,
-            address_limit,
-            &mut self.wire_counters,
-        )
-        .map_err(WireError::to_result_code)?;
+        let descriptors =
+            wire::preparse_descriptors_slice(&tls_in, address_limit, &mut self.wire_counters)
+                .map_err(WireError::to_result_code)?;
 
         // Bodyless fast-path for Close (2) and TipcClose (15) — zero buffer copies.
         if descriptors.header.command_type.is_close() {
@@ -1141,7 +1186,7 @@ impl IpcRouter {
         }
 
         let is_domain = matches!(session_mode, SessionMode::Domain(_));
-        let parsed = match wire::parse_request_with_address_limit(
+        let parsed = match wire::parse_request_slice(
             &precopied.tls_in,
             is_domain,
             Some(kernel.process_id()),
@@ -1302,7 +1347,7 @@ impl IpcRouter {
         phys_writer: Option<&mut dyn PhysicalMemoryWriter>,
         writeback: &PreparedIpcWriteback,
     ) -> ResultCode {
-        let Some(mut tls_out) = writeback.tls_out else {
+        let Some(mut tls_out) = writeback.tls_out.clone() else {
             return writeback.svc_result;
         };
 
@@ -1311,13 +1356,16 @@ impl IpcRouter {
         if let Some(submit) = &writeback.pending_gpu_submit {
             let (nv_res, out_header) = submit.execute();
             let raw_out = nv_res.to_le_bytes();
-            let Ok(reencoded) = wire::build_cmif_response(&CmifResponseSpec {
-                result: ResultCode::SUCCESS,
-                raw_out: &raw_out,
-                copy_handles: &[],
-                move_handles: &[],
-                domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
-            }) else {
+            let Ok(reencoded) = wire::build_cmif_response_with_max_bytes(
+                &CmifResponseSpec {
+                    result: ResultCode::SUCCESS,
+                    raw_out: &raw_out,
+                    copy_handles: &[],
+                    move_handles: &[],
+                    domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
+                },
+                tls_out.len().max(IPC_BUFFER_SIZE),
+            ) else {
                 self.rollback_writeback(
                     kernel,
                     &writeback.created_guest_handles,
@@ -1794,6 +1842,7 @@ impl IpcRouter {
             invoked.response.result,
             &invoked.response.raw_out,
             &materialized,
+            precopied.tls_in.len(),
         ) {
             Ok(tls_out) => PreparedIpcWriteback {
                 tls_out: Some(tls_out),
@@ -2220,6 +2269,41 @@ impl IpcBridge for IpcRouter {
         )
     }
 
+    fn execute_sync_request_with_user_buffer(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        message_buffer: GuestVAddr,
+        buffer_size: ByteLen,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: &mut dyn PhysicalMemoryWriter,
+    ) -> ResultCode {
+        let Ok(buf_len) = usize::try_from(buffer_size.get()) else {
+            self.buffer_copy_limit_rejections =
+                self.buffer_copy_limit_rejections.saturating_add(1);
+            return ResultCode::KERNEL_OUT_OF_MEMORY;
+        };
+        let address_limit = kernel.page_table().address_limit();
+        let precopied = match self.step1_precopy_with_buffer_size(
+            message_buffer,
+            buf_len,
+            hle_mem,
+            address_limit,
+        ) {
+            Ok(p) => p,
+            Err(rc) => return rc,
+        };
+        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        self.step3_writeback_or_rollback_with_phys(
+            kernel,
+            message_buffer,
+            hle_mem,
+            Some(phys_writer),
+            &writeback,
+        )
+    }
+
     fn attach_port_session(
         &mut self,
         session: KernelObjectHandle,
@@ -2327,13 +2411,16 @@ fn build_cmif_raw_writeback(
     created_guest_handles: Vec<GuestHandle>,
     created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>,
 ) -> PreparedIpcWriteback {
-    match wire::build_cmif_response(&CmifResponseSpec {
-        result,
-        raw_out,
-        copy_handles,
-        move_handles,
-        domain_out_objects,
-    }) {
+    match wire::build_cmif_response_with_max_bytes(
+        &CmifResponseSpec {
+            result,
+            raw_out,
+            copy_handles,
+            move_handles,
+            domain_out_objects,
+        },
+        IPC_BUFFER_SIZE,
+    ) {
         Ok(tls_out) => PreparedIpcWriteback {
             tls_out: Some(tls_out),
             out_buffers_b: Vec::new(),
@@ -2352,12 +2439,15 @@ fn build_cmif_raw_writeback(
 }
 
 fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
-    match wire::build_tipc_response(&TipcResponseSpec {
-        result,
-        raw_out: &[],
-        copy_handles: &[],
-        move_handles: &[],
-    }) {
+    match wire::build_tipc_response_with_max_bytes(
+        &TipcResponseSpec {
+            result,
+            raw_out: &[],
+            copy_handles: &[],
+            move_handles: &[],
+        },
+        IPC_BUFFER_SIZE,
+    ) {
         Ok(tls_out) => PreparedIpcWriteback {
             tls_out: Some(tls_out),
             out_buffers_b: Vec::new(),
@@ -2432,26 +2522,33 @@ fn encode_service_response(
     result: ResultCode,
     raw_out: &[u8],
     materialized: &MaterializedOutObjects,
-) -> Result<[u8; IPC_BUFFER_SIZE], WireError> {
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
     if is_tipc {
-        wire::build_tipc_response(&TipcResponseSpec {
-            result,
-            raw_out,
-            copy_handles: &materialized.copy_handles_out,
-            move_handles: &materialized.move_handles_out,
-        })
-    } else {
-        wire::build_cmif_response(&CmifResponseSpec {
-            result,
-            raw_out,
-            copy_handles: &materialized.copy_handles_out,
-            move_handles: &materialized.move_handles_out,
-            domain_out_objects: if is_domain {
-                Some(&materialized.domain_out_objects)
-            } else {
-                None
+        wire::build_tipc_response_with_max_bytes(
+            &TipcResponseSpec {
+                result,
+                raw_out,
+                copy_handles: &materialized.copy_handles_out,
+                move_handles: &materialized.move_handles_out,
             },
-        })
+            max_response_bytes,
+        )
+    } else {
+        wire::build_cmif_response_with_max_bytes(
+            &CmifResponseSpec {
+                result,
+                raw_out,
+                copy_handles: &materialized.copy_handles_out,
+                move_handles: &materialized.move_handles_out,
+                domain_out_objects: if is_domain {
+                    Some(&materialized.domain_out_objects)
+                } else {
+                    None
+                },
+            },
+            max_response_bytes,
+        )
     }
 }
 
@@ -5784,6 +5881,121 @@ mod tests {
         assert_eq!(
             decode_cmif_resp(&self_buf, true).0,
             ResultCode::CMIF_INVALID_IN_OBJECT
+        );
+    }
+
+    #[test]
+    fn user_buffer_large_request_and_response_round_trip() {
+        struct EchoLargeHandler;
+        impl ServiceHandler for EchoLargeHandler {
+            fn service_name(&self) -> &'static str {
+                "echo:lg"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "echo::ILarge"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                _ctx: &mut IpcContext<'_>,
+                req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                IpcResponse::ok_raw(req.raw_in.to_vec())
+            }
+        }
+
+        let mut registry = ServiceRegistry::new();
+        registry
+            .register("echo:lg", || Box::new(EchoLargeHandler))
+            .unwrap();
+        let mut router =
+            IpcRouter::with_registry_and_sd(registry, Box::new(MemorySdFs::new())).unwrap();
+        let (mut kernel, caller) = make_kernel();
+        let mut mem = MockGuestMem::new();
+        let buf_va = GuestVAddr::new(0x1000_0000);
+        let (sess_obj, _gh) = kernel.create_and_insert_ipc_session("echo:lg").unwrap();
+        router.attach_port_session(sess_obj, "echo:lg").unwrap();
+
+        let large_in: Vec<u8> = (0..512_usize)
+            .map(|i| u8::try_from(i & 0xFF).unwrap())
+            .collect();
+        let data_words_usize = 4 + 4 + (large_in.len() / 4);
+        let mut req_frame = vec![0u8; 0x1000];
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: u16::try_from(data_words_usize).unwrap(),
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        req_frame[0..4].copy_from_slice(&hdr[0].to_le_bytes());
+        req_frame[4..8].copy_from_slice(&hdr[1].to_le_bytes());
+        let sfci_off = 4 * 4;
+        req_frame[sfci_off..sfci_off + 4].copy_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        req_frame[sfci_off + 8..sfci_off + 12].copy_from_slice(&42_u32.to_le_bytes());
+        req_frame[sfci_off + 16..sfci_off + 16 + large_in.len()].copy_from_slice(&large_in);
+        mem.write_raw(buf_va.get(), &req_frame);
+
+        struct NoopPhys;
+        impl PhysicalMemoryWriter for NoopPhys {
+            fn write_physical(
+                &mut self,
+                _paddr: GuestPAddr,
+                _src: &[u8],
+                _writer: WriterId,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+        }
+        let mut phys = NoopPhys;
+
+        // SVC #0x21 (fixed 0x100 TLS buffer) rejects >256 B message.
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, buf_va, sess_obj, &mut mem),
+            ResultCode::HIPC_INVALID_MESSAGE
+        );
+
+        // SVC #0x22 with 0x1000-byte user buffer echoes the full 512-byte payload.
+        assert_eq!(
+            router.execute_sync_request_with_user_buffer(
+                &mut kernel,
+                caller,
+                buf_va,
+                ByteLen::new(0x1000),
+                sess_obj,
+                &mut mem,
+                &mut phys,
+            ),
+            ResultCode::SUCCESS
+        );
+        let resp_bytes = mem.read_raw(buf_va.get(), 0x400);
+        let (rc, raw_out, _, _) = decode_cmif_resp(&resp_bytes, false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert!(raw_out.len() >= large_in.len());
+        assert_eq!(&raw_out[..large_in.len()], &large_in[..]);
+
+        // Oversized user buffer (> MAX_USER_IPC_BUFFER_SIZE) is rejected fail-closed.
+        let oversized = u64::try_from(MAX_USER_IPC_BUFFER_SIZE).unwrap() + 0x1000;
+        assert_eq!(
+            router.execute_sync_request_with_user_buffer(
+                &mut kernel,
+                caller,
+                buf_va,
+                ByteLen::new(oversized),
+                sess_obj,
+                &mut mem,
+                &mut phys,
+            ),
+            ResultCode::KERNEL_OUT_OF_MEMORY
         );
     }
 }

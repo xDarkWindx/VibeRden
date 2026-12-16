@@ -930,10 +930,11 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
             }
         }
         let mut phys = HostPhysicalWriter(host);
-        ipc.execute_sync_request_with_phys(
+        ipc.execute_sync_request_with_user_buffer(
             kernel,
             caller,
             message_buffer,
+            message_buffer_size,
             session,
             hle_mem,
             &mut phys,
@@ -4808,5 +4809,192 @@ mod tests {
         assert_eq!(a32.r[0], 0);
         assert_eq!(a32.r[1], 32);
         assert_eq!(a32.r[2], 0);
+    }
+
+    #[test]
+    fn send_sync_request_with_user_buffer_validates_state_attr_and_large_payload() {
+        use crate::ipc::{
+            CMIF_IN_MAGIC, CMIF_OUT_MAGIC, CommandHeader, CommandType, IpcContext, IpcRequest,
+            IpcResponse, IpcRouter, ServiceCmdMeta, ServiceHandler, ServiceRegistry,
+        };
+        use crate::memory_types::MemoryAttribute;
+        use crate::services::sd_fs::MemorySdFs;
+
+        struct EchoHandler;
+        impl ServiceHandler for EchoHandler {
+            fn service_name(&self) -> &'static str {
+                "echo:ub"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "echo::IUserBuffer"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                _ctx: &mut IpcContext<'_>,
+                req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                IpcResponse::ok_raw(req.raw_in.to_vec())
+            }
+        }
+
+        let (mut kernel, main_t, tls) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut tls_alloc = TlsSlotAllocator::new();
+
+        let mut registry = ServiceRegistry::new();
+        registry
+            .register("echo:ub", || Box::new(EchoHandler))
+            .unwrap();
+        let mut ipc =
+            IpcRouter::with_registry_and_sd(registry, Box::new(MemorySdFs::new())).unwrap();
+
+        let (sess_obj, gh) = kernel.create_and_insert_ipc_session("echo:ub").unwrap();
+        ipc.attach_port_session(sess_obj, "echo:ub").unwrap();
+        let mut ctx = CpuContext::default();
+        let sess_handle = u64::from(gh.raw());
+
+        // Map a Normal RW heap region at heap_start for the user buffer via SetHeapSize SVC.
+        let heap_va = kernel.page_table().heap_region().start;
+        assert!(ctx.set_gpr(1, crate::page_table::HOS_REGION_ALIGNMENT));
+        handle_svc(
+            u16::from(SvcId::SetHeapSize.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0);
+
+        let large_payload: Vec<u8> = (0..320_usize)
+            .map(|i| u8::try_from((i * 3) & 0xFF).unwrap())
+            .collect();
+        let data_words = u16::try_from(4 + 4 + (large_payload.len() / 4)).unwrap();
+        let mut frame = vec![0u8; 0x1000];
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: crate::ipc::BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        frame[0..4].copy_from_slice(&hdr[0].to_le_bytes());
+        frame[4..8].copy_from_slice(&hdr[1].to_le_bytes());
+        frame[16..20].copy_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        frame[24..28].copy_from_slice(&7_u32.to_le_bytes());
+        frame[32..32 + large_payload.len()].copy_from_slice(&large_payload);
+        mem.write_raw(heap_va, &frame);
+
+        // Non-NONE attribute (Uncached) on Normal page must be rejected.
+        let attr_set_rc = kernel
+            .dispatch_svc(
+                main_t,
+                SvcRequest::SetMemoryAttribute {
+                    addr: heap_va,
+                    size: ByteLen::new(0x1000),
+                    mask: MemoryAttribute::UNCACHED,
+                    value: MemoryAttribute::UNCACHED,
+                },
+                None,
+            )
+            .result;
+        assert_eq!(attr_set_rc, ResultCode::SUCCESS);
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, 0x1000));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_CURRENT_MEMORY.raw())
+        );
+
+        // Clear Uncached attribute -> succeeds and echoes >256 B request & response.
+        let attr_clr_rc = kernel
+            .dispatch_svc(
+                main_t,
+                SvcRequest::SetMemoryAttribute {
+                    addr: heap_va,
+                    size: ByteLen::new(0x1000),
+                    mask: MemoryAttribute::UNCACHED,
+                    value: MemoryAttribute::NONE,
+                },
+                None,
+            )
+            .result;
+        assert_eq!(attr_clr_rc, ResultCode::SUCCESS);
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, 0x1000));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0);
+        let mut resp = vec![0u8; 0x200];
+        mem.read_bytes(heap_va, &mut resp).unwrap();
+        let magic = u32::from_le_bytes(resp[16..20].try_into().unwrap());
+        let rc = u32::from_le_bytes(resp[24..28].try_into().unwrap());
+        assert_eq!(magic, CMIF_OUT_MAGIC);
+        assert_eq!(rc, 0);
+        assert_eq!(&resp[32..32 + large_payload.len()], &large_payload[..]);
+
+        // Ineligible memory state (ThreadLocal TLS page) must be rejected.
+        assert!(ctx.set_gpr(0, tls.get()));
+        assert!(ctx.set_gpr(1, 0x1000));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_CURRENT_MEMORY.raw())
+        );
     }
 }

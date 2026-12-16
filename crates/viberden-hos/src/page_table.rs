@@ -2239,6 +2239,35 @@ impl KPageTable {
         })
     }
 
+    /// Validates `[addr, addr + size)` for `svcSendSyncRequestWithUserBuffer`
+    /// (`Normal`/`CodeData`/`AliasCodeData`, `READ_WRITE`, `attribute == NONE`).
+    pub fn validate_ipc_user_buffer(
+        &self,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<(), PageTableError> {
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return Err(PageTableError::AddressOverflow { addr, len: size });
+        };
+        if end > self.address_limit() {
+            return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+        }
+        let runs = self.collect_mapped_runs(addr.get(), end)?;
+        for run in runs {
+            let eligible_state = matches!(
+                run.region.state,
+                MemoryState::Normal | MemoryState::CodeData | MemoryState::AliasCodeData
+            );
+            if !eligible_state
+                || !run.region.permission.contains(MemoryPermission::READ_WRITE)
+                || run.region.attribute != MemoryAttribute::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+        Ok(())
+    }
+
     /// Translates `[addr, addr + len)` directly against live `Mapped` regions.
     /// Any `PendingZero` entry is treated as `Unmapped`.
     pub fn translate_va(

@@ -847,8 +847,6 @@ pub enum SvcEffect {
     IpcSendSyncRequest {
         /// Validated kernel session object handle.
         session: KernelObjectHandle,
-        /// Target named port.
-        port_name: String,
     },
     /// A new client session was connected via `svcConnectToNamedPort` and must be attached to the
     /// IPC router.
@@ -2599,10 +2597,7 @@ impl KernelState {
             Ok(KObject::ClientSession(sess)) if !sess.closed => SvcResponse {
                 result: ResultCode::SUCCESS,
                 payload: SvcPayload::None,
-                effect: SvcEffect::IpcSendSyncRequest {
-                    session: obj_h,
-                    port_name: sess.port_name.clone(),
-                },
+                effect: SvcEffect::IpcSendSyncRequest { session: obj_h },
                 mapping_batch: None,
             },
             Ok(KObject::ClientSession(_)) => SvcResponse::err(ResultCode::KERNEL_SESSION_CLOSED),
@@ -3088,10 +3083,25 @@ mod tests {
             }
         );
 
+        let heap_va = k.page_table().heap_region().start;
+        let resv = k
+            .page_table_mut()
+            .begin_heap_growth(ByteLen::new(0x20_0000), |_| {
+                Some(viberden_types::GuestPAddr::new(0x8000_0000))
+            })
+            .unwrap();
+        let receipt = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: resv.inner.paddr,
+            len: resv.inner.len,
+            kind: viberden_memory_model::KernelZeroKind::HeapGrowthZero,
+        };
+        let (_, batch) = k.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+        k.published_page_table_mut().apply_batch(&batch).unwrap();
+
         let tmem = k.dispatch_svc(
             main_t,
             SvcRequest::CreateTransferMemory {
-                addr: GuestVAddr::new(0x2000_0000),
+                addr: heap_va,
                 size: ByteLen::new(0x1000),
                 permission: MemoryPermission::READ_WRITE,
             },
@@ -3193,9 +3203,12 @@ mod tests {
             None,
         );
         assert_eq!(ipc.result, ResultCode::SUCCESS);
+        let SvcEffect::IpcSendSyncRequest { session } = ipc.effect else {
+            panic!("expected IpcSendSyncRequest, got {:?}", ipc.effect);
+        };
         assert!(matches!(
-            ipc.effect,
-            SvcEffect::IpcSendSyncRequest { ref port_name, .. } if port_name == "sm:"
+            k.objects().get(session),
+            Ok(crate::kernel_objects::KObject::ClientSession(s)) if s.port_name == "sm:"
         ));
 
         assert!(!k.is_process_exited());

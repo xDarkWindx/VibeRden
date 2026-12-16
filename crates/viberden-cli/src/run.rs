@@ -5333,12 +5333,7 @@ where
             hle_a: &mut self.hle_a,
             hle_b: &mut self.hle_b,
         };
-        if mirror_mem
-            .write_bytes(out_context, WriterId::HleService(0), &encoded)
-            .is_err()
-        {
-            return Ok(ResultCode::KERNEL_INVALID_POINTER);
-        }
+        let write_res = mirror_mem.write_bytes(out_context, WriterId::HleService(0), &encoded);
         let _ = self
             .host_a
             .drain_write_log(|_| ControlFlow::Continue(()))
@@ -5351,6 +5346,9 @@ where
             .map_err(|err| {
                 format!("failed to drain host_b write log after GetThreadContext3: {err}")
             })?;
+        if write_res.is_err() {
+            return Ok(ResultCode::KERNEL_INVALID_POINTER);
+        }
         Ok(ResultCode::SUCCESS)
     }
 
@@ -5808,20 +5806,21 @@ fn count_blocked_threads(
     threads
         .keys()
         .filter(|&&handle| {
-            kernel
-                .objects()
-                .get(handle)
-                .ok()
-                .and_then(KObject::as_thread)
-                .is_some_and(|t| {
-                    matches!(
-                        t.state,
-                        ThreadState::WaitingSync
-                            | ThreadState::WaitingMutex
-                            | ThreadState::WaitingCondVar
-                            | ThreadState::Sleeping
-                    )
-                })
+            kernel.scheduler().is_paused(handle)
+                || kernel
+                    .objects()
+                    .get(handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .is_some_and(|t| {
+                        matches!(
+                            t.state,
+                            ThreadState::WaitingSync
+                                | ThreadState::WaitingMutex
+                                | ThreadState::WaitingCondVar
+                                | ThreadState::Sleeping
+                        )
+                    })
         })
         .count()
 }
@@ -23704,6 +23703,96 @@ mod tests {
             session.hle_b.read_bytes(tls_va, &mut buf_b).unwrap();
             assert_eq!(buf_a, expected);
             assert_eq!(buf_b, expected);
+        }
+        let _ = teardown_host_memory(&host_a);
+        let _ = teardown_host_memory(&host_b);
+    }
+
+    #[test]
+    fn verify_session_paused_thread_reports_deadlock() {
+        use viberden_hos::kernel_objects::ThreadActivity;
+        use viberden_hos::runner::{
+            DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, StopReason, ThreadExecState,
+        };
+        use viberden_hos::scheduler::ThreadCreateParams;
+        use viberden_hos::svc::{SvcPayload, SvcRequest};
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+            let entry_va = session.threads[&main_handle].ctx.pc;
+            let sp_va = GuestVAddr::new(session.threads[&main_handle].ctx.sp);
+            let tls_va = session.threads[&main_handle].tls_va;
+            let c_resp = session.kernel.dispatch_svc(
+                main_handle,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: entry_va,
+                    arg: 0,
+                    stack_top: sp_va,
+                    tls_addr: tls_va,
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                }),
+                None,
+            );
+            let SvcPayload::Handle(gh2) = c_resp.payload else {
+                panic!("expected thread handle");
+            };
+            let t2_handle = session
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(gh2.raw())
+                .unwrap();
+            assert_eq!(
+                session
+                    .kernel
+                    .dispatch_svc(main_handle, SvcRequest::StartThread { handle: gh2.raw() }, None)
+                    .result,
+                super::ResultCode::SUCCESS
+            );
+            session.threads.insert(
+                t2_handle,
+                ThreadExecState {
+                    ctx: CpuContext::default(),
+                    tls_va,
+                    pending_writeback: PendingSvcWriteback::None,
+                    remaining_quantum: DEFAULT_QUANTUM_TICKS,
+                },
+            );
+
+            // Pause t2 and exit main_handle so only the paused thread remains.
+            let resp = session.kernel.dispatch_svc(
+                main_handle,
+                SvcRequest::SetThreadActivity {
+                    handle: gh2.raw(),
+                    activity: ThreadActivity::Paused as u32,
+                },
+                None,
+            );
+            assert_eq!(resp.result, super::ResultCode::SUCCESS);
+            assert_eq!(
+                session
+                    .kernel
+                    .dispatch_svc(main_handle, SvcRequest::ExitThread, None)
+                    .result,
+                super::ResultCode::SUCCESS
+            );
+            session.threads.remove(&main_handle);
+            assert_eq!(
+                super::count_blocked_threads(&session.kernel, &session.threads),
+                1
+            );
+            let super::VerifyOutcome::Matched(report) = session.run_until_stop(10).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(report.stop_reason, StopReason::Deadlock { blocked_threads: 1 });
         }
         let _ = teardown_host_memory(&host_a);
         let _ = teardown_host_memory(&host_b);

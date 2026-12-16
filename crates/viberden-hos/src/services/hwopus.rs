@@ -5,6 +5,7 @@
 //! Provides pure-Rust validated work-buffer sizing, big-endian `OpusPacketHeader` framing
 //! validation, and clean zero-PCM silence fallback with a diagnostic counter.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
@@ -49,20 +50,16 @@ pub struct HwOpusState {
     /// Number of decoder sessions opened.
     pub decoders_opened: u64,
     /// Number of packets decoded (silence fallback).
-    pub packets_decoded: u64,
+    pub packets_decoded: Arc<AtomicU64>,
     /// Number of silence PCM frames emitted.
-    pub silence_frames_emitted: u64,
+    pub silence_frames_emitted: Arc<AtomicU64>,
 }
 
 impl HwOpusState {
     /// Creates a zeroed [`HwOpusState`].
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            decoders_opened: 0,
-            packets_decoded: 0,
-            silence_frames_emitted: 0,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -316,6 +313,9 @@ impl HardwareOpusDecoderManager {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
         guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        let packets_decoded = Arc::clone(&guard.packets_decoded);
+        let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
+        drop(guard);
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -324,7 +324,8 @@ impl HardwareOpusDecoderManager {
             out_objects: vec![OutObject::Interface(Box::new(HardwareOpusDecoder::new(
                 sample_rate,
                 channel_count,
-                Arc::clone(&self.state),
+                packets_decoded,
+                silence_frames_emitted,
             )))],
             always_move_handles: false,
         }
@@ -368,6 +369,9 @@ impl HardwareOpusDecoderManager {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
         guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        let packets_decoded = Arc::clone(&guard.packets_decoded);
+        let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
+        drop(guard);
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -376,7 +380,8 @@ impl HardwareOpusDecoderManager {
             out_objects: vec![OutObject::Interface(Box::new(HardwareOpusDecoder::new(
                 sample_rate,
                 channel_count,
-                Arc::clone(&self.state),
+                packets_decoded,
+                silence_frames_emitted,
             )))],
             always_move_handles: false,
         }
@@ -483,17 +488,24 @@ impl ServiceHandler for HardwareOpusDecoderManager {
 pub struct HardwareOpusDecoder {
     sample_rate: u32,
     channel_count: u32,
-    state: Arc<Mutex<HwOpusState>>,
+    packets_decoded: Arc<AtomicU64>,
+    silence_frames_emitted: Arc<AtomicU64>,
 }
 
 impl HardwareOpusDecoder {
     /// Creates a new `IHardwareOpusDecoder`.
     #[must_use]
-    pub const fn new(sample_rate: u32, channel_count: u32, state: Arc<Mutex<HwOpusState>>) -> Self {
+    pub const fn new(
+        sample_rate: u32,
+        channel_count: u32,
+        packets_decoded: Arc<AtomicU64>,
+        silence_frames_emitted: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             sample_rate,
             channel_count,
-            state,
+            packets_decoded,
+            silence_frames_emitted,
         }
     }
 
@@ -606,14 +618,10 @@ impl HardwareOpusDecoder {
         }
         let read_u32 = u32::try_from(total_read).unwrap_or(u32::MAX);
 
-        let Ok(mut guard) = self.state.lock() else {
-            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-        };
-        guard.packets_decoded = guard.packets_decoded.saturating_add(1);
-        guard.silence_frames_emitted = guard
-            .silence_frames_emitted
-            .saturating_add(u64::from(total_samples));
-        drop(guard);
+        // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
+        self.packets_decoded.fetch_add(1, Ordering::Relaxed);
+        self.silence_frames_emitted
+            .fetch_add(u64::from(total_samples), Ordering::Relaxed);
 
         ctx.record_stub_ok(self.interface_name(), req.cmd_id);
 
@@ -807,9 +815,20 @@ mod tests {
         let samples = u32::from_le_bytes(dec.raw_out.get(4..8).unwrap().try_into().unwrap());
         assert_eq!(bytes_read, u32::try_from(pkt.len()).unwrap());
         assert_eq!(samples, OPUS_DEFAULT_FRAME_SAMPLES_48KHZ);
-        assert_eq!(state.lock().unwrap().packets_decoded, 1);
         assert_eq!(
-            state.lock().unwrap().silence_frames_emitted,
+            state
+                .lock()
+                .unwrap()
+                .packets_decoded
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .silence_frames_emitted
+                .load(Ordering::Relaxed),
             u64::from(OPUS_DEFAULT_FRAME_SAMPLES_48KHZ)
         );
     }

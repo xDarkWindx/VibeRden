@@ -597,6 +597,7 @@ impl CliRunner {
             control_pipe,
             update_path: update_path.map(Path::to_path_buf),
             dlc_path: dlc_path.map(Path::to_path_buf),
+            shader_dump_dir: shader_dump_dir(title, settings, &user_dirs),
         };
 
         let cli_bin = locate_cli_binary();
@@ -943,6 +944,22 @@ fn read_le_u64(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(arr))
 }
 
+/// Per-title `--dump-shaders` folder under the user root, when the diagnostic toggle is on.
+fn shader_dump_dir(
+    title: &str,
+    settings: &GuiSettings,
+    user_dirs: &UserDataDirs,
+) -> Option<PathBuf> {
+    settings
+        .has_diag(viberden_theme::DIAG_DUMP_SHADERS)
+        .then(|| {
+            user_dirs
+                .root()
+                .join("shader-dump")
+                .join(sanitize_log_slug(title))
+        })
+}
+
 fn ensure_default_sd_dir(settings: &GuiSettings, user_dirs: &UserDataDirs) -> Option<PathBuf> {
     if settings
         .sd_dir
@@ -967,6 +984,8 @@ pub(crate) struct CliLaunchExtras {
     pub(crate) control_pipe: Option<String>,
     pub(crate) update_path: Option<PathBuf>,
     pub(crate) dlc_path: Option<PathBuf>,
+    /// `--dump-shaders` destination when the diagnostic toggle is on.
+    pub(crate) shader_dump_dir: Option<PathBuf>,
 }
 
 /// Formats a unique Windows Debug Server named pipe path per GUI launch.
@@ -1232,6 +1251,10 @@ pub(crate) fn build_cli_run_args(
     if let Some(ref pipe) = extras.control_pipe {
         args.push(OsString::from("--control-pipe"));
         args.push(OsString::from(pipe));
+    }
+    if let Some(ref dir) = extras.shader_dump_dir {
+        args.push(OsString::from("--dump-shaders"));
+        args.push(dir.as_os_str().to_os_string());
     }
     args
 }

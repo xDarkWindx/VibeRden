@@ -12,11 +12,12 @@ use viberden_session::{
     SystemRegion, UserDataDirs, VSyncMode, resolve_effective_save_dir,
 };
 use viberden_theme::{
-    DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
-    DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel, GuiSettings, KeyAction,
-    LOG_GROUP_CPU, LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS,
-    LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT,
-    MIN_LOG_WINDOW_SECS, ThemeCatalog, default_key_bindings, is_memory_layout_compatible_choice,
+    DEFAULT_DEBUG_SERVER_PIPE, DIAG_DUMP_SHADERS, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS,
+    DIAG_GUEST_DEBUG, DIAG_VERIFY, GamepadLayout, GamepadSlot, GuiCpuBackend, GuiLogLevel,
+    GuiSettings, KeyAction, LOG_GROUP_CPU, LOG_GROUP_FS, LOG_GROUP_GPU, LOG_GROUP_HOS,
+    LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode, MAX_GAMEPAD_DEADZONE_PCT,
+    MAX_LOG_WINDOW_SECS, MIN_GAMEPAD_DEADZONE_PCT, MIN_LOG_WINDOW_SECS, ThemeCatalog,
+    default_key_bindings, is_memory_layout_compatible_choice,
 };
 use viberden_types::Platform;
 
@@ -1527,6 +1528,14 @@ fn render_logs_diagnostics_section(
         actions,
     );
     diag_checkbox(ui, settings, DIAG_VERIFY, "Verify", true, actions);
+    diag_checkbox(
+        ui,
+        settings,
+        DIAG_DUMP_SHADERS,
+        "Dumpar shaders (.bin + .spv em <usuário>/shader-dump/<jogo>)",
+        true,
+        actions,
+    );
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {

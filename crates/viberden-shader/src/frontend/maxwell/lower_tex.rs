@@ -100,6 +100,8 @@ impl LowerCtx<'_> {
                     Some(IrType::U32),
                     Inst::LoadSysVal(SysVal::LocalInvocationId(2)),
                 );
+                // Intentional divergence from Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/move_special_register.cpp:125:
+                // SR_TID.y uses a 10-bit width (bits [25:16]) instead of 8-bit so `ty >= 256` is preserved.
                 let c16 = self.const_u32(16);
                 let c10 = self.const_u32(10);
                 let c26 = self.const_u32(26);

@@ -193,10 +193,14 @@ pub fn collect_resources(
                 Inst::LoadAttr { attr } | Inst::LoadAttrVertex { attr, .. } => {
                     inputs.insert(attr);
                 }
-                Inst::LoadAttrIndexed { .. } => {
-                    for slot in 0..32 {
-                        for comp in 0..4 {
-                            inputs.insert(AttrId::Generic(slot, comp));
+                Inst::LoadAttrIndexed {
+                    active_slot_mask, ..
+                } => {
+                    for slot in 0..32u8 {
+                        if (active_slot_mask & (1u32 << slot)) != 0 {
+                            for comp in 0..4 {
+                                inputs.insert(AttrId::Generic(slot, comp));
+                            }
                         }
                     }
                 }
@@ -1021,6 +1025,7 @@ mod tests {
             Inst::LoadAttrIndexed {
                 byte_offset: off,
                 vertex: None,
+                active_slot_mask: u32::MAX,
             },
         );
         let _ = prog.emit(blk, None, Inst::Return);
@@ -1028,6 +1033,31 @@ mod tests {
         collect_resources(&mut prog, &mut budget).unwrap();
         assert_eq!(prog.resources.input_attrs.len(), 128);
         assert!(prog.resources.input_attrs.contains(&AttrId::Generic(31, 3)));
+    }
+
+    #[test]
+    fn collect_resources_load_attr_indexed_respects_active_slot_mask() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let off = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let _ = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttrIndexed {
+                byte_offset: off,
+                vertex: None,
+                active_slot_mask: (1u32 << 0) | (1u32 << 3),
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        assert_eq!(prog.resources.input_attrs.len(), 8);
+        for comp in 0..4 {
+            assert!(prog.resources.input_attrs.contains(&AttrId::Generic(0, comp)));
+            assert!(prog.resources.input_attrs.contains(&AttrId::Generic(3, comp)));
+        }
+        assert!(!prog.resources.input_attrs.contains(&AttrId::Generic(1, 0)));
     }
 
     #[test]

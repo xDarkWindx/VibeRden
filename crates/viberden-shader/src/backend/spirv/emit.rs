@@ -1526,6 +1526,7 @@ fn emit_load_attr_indexed_inst(
     b: &mut SpirvBuilder<'_>,
     byte_offset: ValueId,
     vertex: Option<ValueId>,
+    active_slot_mask: u32,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
     if matches!(
@@ -1545,6 +1546,9 @@ fn emit_load_attr_indexed_inst(
         });
     }
     let off_id = lookup_val(byte_offset, val_map)?;
+    if active_slot_mask == 0 {
+        return Ok(b.const_f32(0));
+    }
     let c80 = b.const_u32(0x80);
     let rel = b.alloc_id();
     push_op(
@@ -1640,14 +1644,11 @@ fn emit_load_attr_indexed_inst(
         }
     };
 
-    let first_vec = load_slot_vec4(b, 0)?;
-    let mut acc = b.alloc_id();
-    push_op(
-        &mut b.body,
-        OP_VECTOR_EXTRACT_DYNAMIC,
-        &[b.ty_f32, acc, first_vec, comp],
-    );
-    for s in 1u8..32u8 {
+    let mut acc = b.const_f32(0);
+    for s in 0u8..32u8 {
+        if (active_slot_mask & (1u32 << s)) == 0 {
+            continue;
+        }
         let s_vec = load_slot_vec4(b, s)?;
         let s_comp = b.alloc_id();
         push_op(
@@ -1744,10 +1745,12 @@ fn emit_block_inst(
         &Inst::LoadAttrIndexed {
             byte_offset,
             vertex,
+            active_slot_mask,
         } => Ok(Some(emit_load_attr_indexed_inst(
             b,
             byte_offset,
             vertex,
+            active_slot_mask,
             val_map,
         )?)),
         &Inst::StoreAttr { attr, value } => {
@@ -4532,6 +4535,7 @@ mod tests {
             &[
                 (20, [PixelImap::Constant; 4]),
                 (21, [PixelImap::ScreenLinear; 4]),
+                (31, [PixelImap::Perspective; 4]),
             ],
             0xF,
             false,
@@ -4587,5 +4591,91 @@ mod tests {
                 .iter()
                 .any(|&(op, w)| op == OP_DECORATE && w == [loc_21, DEC_NO_PERSPECTIVE])
         );
+    }
+
+    #[test]
+    fn emit_spirv_load_attr_indexed_only_declares_active_sph_slots() {
+        use crate::frontend::maxwell::pack_bundles;
+        use crate::header::MaxwellHeader;
+        use crate::ir::AttrId;
+        use crate::translate_maxwell_to_spirv;
+
+        let hdr_bytes = MaxwellHeader::synthetic_fragment(
+            &[
+                (0, [PixelImap::Perspective; 4]),
+                (3, [PixelImap::Constant; 4]),
+            ],
+            0xF,
+            false,
+        );
+        let pt = 7u64 << 16;
+        let mov_r4 = (0x0100u64 << 48) | (0x1C0u64 << 20) | pt | (0x0Fu64 << 12) | 4;
+        let ipa_idx = (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | pt | (4u64 << 8);
+        let exit = (0xE300u64 << 48) | pt | 0x0F;
+        let mut stream = hdr_bytes.to_vec();
+        stream.extend_from_slice(&pack_bundles(&[mov_r4, ipa_idx, exit]));
+
+        let res = translate_maxwell_to_spirv(&stream, &TranslateConfig::default()).unwrap();
+        validate_spirv_structure(&res.spirv).unwrap();
+
+        let generic_inputs: Vec<(u8, u8)> = res
+            .resources
+            .input_attrs
+            .iter()
+            .filter_map(|a| match *a {
+                AttrId::Generic(slot, comp) => Some((slot, comp)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            generic_inputs,
+            vec![
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (3, 0),
+                (3, 1),
+                (3, 2),
+                (3, 3),
+            ]
+        );
+
+        let insts = spv_insts(&res.spirv);
+        let mut declared_locs: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, w)| {
+                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION)).then(|| w[2])
+            })
+            .collect();
+        declared_locs.sort_unstable();
+        assert_eq!(declared_locs, vec![0, 3]);
+        // Inactive slots fall back to 0.0_f32 via OpSelect over active slots.
+        assert!(insts.iter().any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0)));
+        assert!(insts.iter().any(|&(op, _)| op == OP_SELECT));
+
+        // Zero active generic slots in SPH -> zero generic input declarations, yields 0.0_f32.
+        let empty_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let mut empty_stream = empty_hdr.to_vec();
+        empty_stream.extend_from_slice(&pack_bundles(&[mov_r4, ipa_idx, exit]));
+        let empty_res =
+            translate_maxwell_to_spirv(&empty_stream, &TranslateConfig::default()).unwrap();
+        validate_spirv_structure(&empty_res.spirv).unwrap();
+        assert!(!empty_res
+            .resources
+            .input_attrs
+            .iter()
+            .any(|a| matches!(a, AttrId::Generic(_, _))));
+        let empty_insts = spv_insts(&empty_res.spirv);
+        let empty_generic_locs: Vec<u32> = empty_insts
+            .iter()
+            .filter_map(|&(op, w)| {
+                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION)).then(|| w[2])
+            })
+            .collect();
+        assert!(empty_generic_locs.is_empty());
+        assert!(empty_insts
+            .iter()
+            .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0)));
     }
 }

@@ -298,6 +298,32 @@ impl MaxwellHeader {
         ]
     }
 
+    /// Returns a 32-bit mask of active input generic attribute slots (`0..32`)
+    /// declared in the SPH (`vtg_imap_generic` for VTG, `ps_imap_generic` for PS).
+    #[must_use]
+    pub fn active_generic_inputs_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for slot in 0..32u8 {
+            let active = match self.sph_type {
+                MaxwellSphType::Vtg => {
+                    self.vtg_imap_generic
+                        .get(usize::from(slot))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0
+                }
+                MaxwellSphType::Ps => self
+                    .ps_generic_imap(slot)
+                    .iter()
+                    .any(|&m| m != PixelImap::Unused),
+            };
+            if active {
+                mask |= 1u32 << slot;
+            }
+        }
+        mask
+    }
+
     /// Constructs a valid synthetic 80-byte VTG Vertex header for testing and golden fixtures.
     #[must_use]
     pub fn synthetic_vertex(

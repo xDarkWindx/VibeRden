@@ -805,6 +805,7 @@ impl LowerCtx<'_> {
                     Inst::LoadAttrIndexed {
                         byte_offset,
                         vertex,
+                        active_slot_mask: self.header.active_generic_inputs_mask(),
                     },
                 );
                 self.write_f32(
@@ -1186,6 +1187,7 @@ impl LowerCtx<'_> {
                 Inst::LoadAttrIndexed {
                     byte_offset,
                     vertex: None,
+                    active_slot_mask: self.header.active_generic_inputs_mask(),
                 },
             );
             let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);

@@ -321,6 +321,8 @@ pub enum Inst {
     LoadAttrIndexed {
         byte_offset: ValueId,
         vertex: Option<ValueId>,
+        /// Bitmask of active generic slots (`0..32`) declared in the Maxwell SPH.
+        active_slot_mask: u32,
     },
     StoreAttr {
         attr: AttrId,

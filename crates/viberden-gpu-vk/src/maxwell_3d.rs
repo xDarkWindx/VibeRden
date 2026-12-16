@@ -28,7 +28,7 @@ use viberden_shader::{
     SsboBinding, TranslateConfig, TranslateResult, build_binding_plan, resolve_descriptor_binding,
     translate_maxwell_to_spirv, validate_spirv_structure,
 };
-use viberden_types::GpuFenceSeq;
+use viberden_types::{ContentEpoch, GpuFenceSeq, PageIndex};
 
 use crate::cmd_ops::{
     WaitOutcome, classify_wait_result, cmd_image_barrier, normalize_present_readback_rgba8,
@@ -52,9 +52,14 @@ use crate::maxwell_3d_state::{
     validate_clear_depth, validate_texture_2d_upload, verify_msaa_image_format_sample_count,
     z24_to_f32,
 };
+use crate::resident_surfaces::{
+    IDENTITY_SWIZZLE, ResidentSurfaceEntry, ResidentSurfaceKey, ResidentSurfacePackingMeta,
+    ResidentSurfaceTable,
+};
 use crate::resources::{
-    VkBufferEntry, VkTransferImage, VkUploadStreamRing, create_2d_image_and_mem,
-    create_2d_image_and_mem_with_samples, dev_handles,
+    VkBufferEntry, VkTransferImage, VkUploadStreamRing, compatible_formats_for,
+    create_2d_image_and_mem, create_2d_image_and_mem_with_samples,
+    create_2d_image_mutable_with_formats, dev_handles,
 };
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -2358,6 +2363,7 @@ struct DrawTransient {
     retired_textures: Vec<ResidentTextureImage>,
     pending_textures: Vec<(ResidentTextureKey, ResidentTextureImage)>,
     transient_textures: Vec<ResidentTextureImage>,
+    feedback_images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     desc_pool: vk::DescriptorPool,
 }
 
@@ -2373,6 +2379,7 @@ impl DrawTransient {
             retired_textures: Vec::new(),
             pending_textures: Vec::new(),
             transient_textures: Vec::new(),
+            feedback_images: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
         }
     }
@@ -2391,6 +2398,20 @@ impl DrawTransient {
             }
             for tex in self.transient_textures {
                 tex.destroy(dev);
+            }
+            for (img, mem, view) in self.feedback_images {
+                if view != vk::ImageView::null() {
+                    // SAFETY: GPU work referencing `view` has completed.
+                    unsafe { dev.destroy_image_view(view, None) };
+                }
+                if img != vk::Image::null() {
+                    // SAFETY: GPU work referencing `img` has completed.
+                    unsafe { dev.destroy_image(img, None) };
+                }
+                if mem != vk::DeviceMemory::null() {
+                    // SAFETY: `mem` is no longer bound to any live image.
+                    unsafe { dev.free_memory(mem, None) };
+                }
             }
         }
         for staging in self.tex_stagings {
@@ -5268,6 +5289,70 @@ fn cmd_ssbo_write_barrier_if_needed(
     unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
 }
 
+fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    match layout {
+        Lay::UNDEFINED => (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE),
+        Lay::COLOR_ATTACHMENT_OPTIMAL => (
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        ),
+        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ),
+        Lay::SHADER_READ_ONLY_OPTIMAL | Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        ),
+        Lay::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ,
+        ),
+        Lay::TRANSFER_DST_OPTIMAL => (
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        ),
+        _ => (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        ),
+    }
+}
+
+fn cmd_resident_surface_barrier(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    aspect_mask: vk::ImageAspectFlags,
+    old_layout: Lay,
+    new_layout: Lay,
+) {
+    let (src_stage, src_access) = resident_layout_sync(old_layout);
+    let (dst_stage, dst_access) = resident_layout_sync(new_layout);
+    let img_barrier = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })];
+    let dep_info = vk::DependencyInfo::default().image_memory_barriers(&img_barrier);
+    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
+    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DrawKind<'a> {
     Arrays {
@@ -5315,6 +5400,139 @@ pub(crate) struct FusedDrawOutput {
     pub stencil: Option<Vec<u8>>,
     pub ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub storage_image_readbacks: Vec<(u32, Vec<u8>)>,
+}
+
+/// Source for a resident RT/ZETA sampled as a 2D texture in a draw (`Lote 3C-1`).
+#[derive(Debug, Clone)]
+pub(crate) enum ResidentTexSource {
+    /// Sample directly from the resident `VkImage` (not an active write target of this draw).
+    Direct {
+        surface_key: ResidentSurfaceKey,
+        vk_format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        swizzle: [vk::ComponentSwizzle; 4],
+    },
+    /// Bound as an active write target of this draw: copy GPU-to-GPU via `vkCmdCopyImage` first.
+    FeedbackCopy {
+        surface_key: ResidentSurfaceKey,
+        vk_format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        swizzle: [vk::ComponentSwizzle; 4],
+    },
+}
+
+/// Resident RT/ZETA bound as a texture slot in a draw (`Lote 3C-1`).
+#[derive(Debug, Clone)]
+pub(crate) struct ResidentTexBinding {
+    pub(crate) stage: ShaderStage,
+    pub(crate) slot: u32,
+    pub(crate) sampler: Maxwell3dSamplerConfig,
+    pub(crate) source: ResidentTexSource,
+}
+
+/// Lightweight snapshot of a resident surface entry for sink-side RT-as-texture & hit checks.
+#[derive(Debug, Clone)]
+pub(crate) struct ResidentSurfaceSnapshot {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) base_format: vk::Format,
+    pub(crate) dirty_on_gpu: bool,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+/// Color RT clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
+pub(crate) struct ResidentClearColorReq<'a> {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) rt_format: MaxwellRtFormat,
+    pub(crate) clear_color: Maxwell3dClearColor,
+    pub(crate) initial_pixels: Option<&'a [u8]>,
+    pub(crate) clear_rect: Option<Maxwell3dScissor>,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+/// Depth/stencil ZETA clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
+pub(crate) struct ResidentClearZetaReq<'a> {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) depth_format: MaxwellDepthFormat,
+    pub(crate) clear_depth: Option<f32>,
+    pub(crate) clear_stencil: Option<u8>,
+    pub(crate) initial_depth: Option<&'a [u8]>,
+    pub(crate) initial_stencil: Option<&'a [u8]>,
+    pub(crate) clear_rect: Option<Maxwell3dScissor>,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+/// `(color_id_and_gen, zeta_id_and_gen, dirty_surface_count)` returned by resident clear.
+pub(crate) type ResidentClearResult = (Option<(u64, u64)>, Option<(u64, u64)>, u64);
+
+/// `(primary_color_or_depth_bytes, optional_stencil_bytes)` returned by resident surface readback.
+pub(crate) type ResidentSurfaceReadbackBytes = (Vec<u8>, Option<Vec<u8>>);
+
+type ZetaUploadBufs = (
+    ResidentSurfaceKey,
+    Option<vk::Buffer>,
+    Option<vk::Buffer>,
+    u32,
+    u32,
+);
+
+/// Per-RT attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
+pub(crate) struct ResidentRtAttachmentReq {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) initial_pixels: Option<Vec<u8>>,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+/// Depth/stencil ZETA attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
+pub(crate) struct ResidentZetaAttachmentReq {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) depth_format: MaxwellDepthFormat,
+    pub(crate) initial_depth: Option<Vec<u8>>,
+    pub(crate) initial_stencil: Option<Vec<u8>>,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+/// Draw request for [`Maxwell3dVkSession::execute_resident_draw`].
+pub(crate) struct ResidentDrawRequest<'a> {
+    pub(crate) rts: Vec<ResidentRtAttachmentReq>,
+    pub(crate) zeta: Option<ResidentZetaAttachmentReq>,
+    pub(crate) resident_textures: Vec<ResidentTexBinding>,
+    pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
+    pub(crate) tessellation: Option<Maxwell3dTessellationStages<'a>>,
+    pub(crate) extra_blend_states: &'a [BlendState],
+    pub(crate) ssbos: &'a [(ShaderStage, u32, &'a [u8])],
+    pub(crate) shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
+    pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
+    pub(crate) kind: DrawKind<'a>,
+}
+
+/// Result of [`Maxwell3dVkSession::execute_resident_draw`].
+pub(crate) struct ResidentDrawOutput {
+    pub(crate) rt_ids: Vec<(u64, u64)>,
+    pub(crate) zeta_id: Option<(u64, u64)>,
+    pub(crate) ssbo_readbacks: Vec<(u32, Vec<u8>)>,
+    pub(crate) storage_image_readbacks: Vec<(u32, Vec<u8>)>,
+    pub(crate) dirty_surface_count: u64,
+}
+
+/// Readback payload for a dirty resident surface being landed to guest RAM.
+pub(crate) struct DirtySurfaceReadback {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) image_id: u64,
+    pub(crate) producer_gen: u64,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) color_or_depth_bytes: Vec<u8>,
+    pub(crate) stencil_bytes: Option<Vec<u8>>,
 }
 
 const MAX_RESIDENT_TEXTURE_ENTRIES: usize = 256;
@@ -5486,6 +5704,7 @@ pub struct Maxwell3dVkSession {
     resident_textures: HashMap<ResidentTextureKey, ResidentTextureEntry>,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
+    resident_surfaces: ResidentSurfaceTable,
     unkeyed_texture_seq: u64,
     sampler_cache: HashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
     sampler_seq: u64,
@@ -5717,6 +5936,7 @@ impl Maxwell3dVkSession {
             resident_textures: HashMap::new(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
+            resident_surfaces: ResidentSurfaceTable::default(),
             unkeyed_texture_seq: 0,
             sampler_cache: HashMap::new(),
             sampler_seq: 0,
@@ -9690,6 +9910,1615 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)
     }
 
+    pub(crate) fn resident_surface_snapshots(&self) -> Vec<ResidentSurfaceSnapshot> {
+        self.resident_surfaces
+            .values()
+            .map(|e| ResidentSurfaceSnapshot {
+                key: e.key.clone(),
+                base_format: e.base_format,
+                dirty_on_gpu: e.dirty_on_gpu,
+                page_stamps: e.page_stamps.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn resident_dirty_surface_count(&self) -> u64 {
+        self.resident_surfaces.dirty_count()
+    }
+
+    pub(crate) fn resident_producer_gen(&self, image_id: u64) -> Option<u64> {
+        self.resident_surfaces
+            .find_by_image_id(image_id)
+            .map(|e| e.producer_gen)
+    }
+
+    pub(crate) fn mark_resident_surface_clean(
+        &mut self,
+        image_id: u64,
+        expected_producer_gen: u64,
+    ) -> bool {
+        if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id)
+            && entry.producer_gen == expected_producer_gen
+        {
+            entry.dirty_on_gpu = false;
+            return true;
+        }
+        false
+    }
+
+    fn ensure_resident_color_entry(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        vk_format: vk::Format,
+        packing_meta: ResidentSurfacePackingMeta,
+        region_write_epoch: Option<u64>,
+        page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    ) -> Res<()> {
+        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+            entry.packing_meta = packing_meta;
+            if region_write_epoch.is_some() {
+                entry.region_write_epoch = region_write_epoch;
+            }
+            if !page_stamps.is_empty() {
+                entry.page_stamps = page_stamps;
+            }
+            self.resident_surfaces.touch(key);
+            return Ok(());
+        }
+        let footprint_bytes = usize::try_from(
+            u64::from(key.width)
+                .saturating_mul(u64::from(key.height))
+                .saturating_mul(u64::from(key.bpp_bytes)),
+        )
+        .unwrap_or(usize::MAX);
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+            .bitor(vk::ImageUsageFlags::SAMPLED);
+        let compat = compatible_formats_for(vk_format);
+        let (image, memory) = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            create_2d_image_mutable_with_formats(
+                ctx,
+                key.width,
+                key.height,
+                vk_format,
+                compat,
+                key.sample_count.to_vk(),
+                usage,
+            )?
+        };
+        let image_id = self.resident_surfaces.allocate_image_id();
+        let entry = ResidentSurfaceEntry {
+            key: key.clone(),
+            image,
+            memory,
+            base_format: vk_format,
+            current_layout: Lay::UNDEFINED,
+            views: HashMap::new(),
+            dirty_on_gpu: false,
+            producer_gen: 0,
+            image_id,
+            region_write_epoch,
+            page_stamps,
+            packing_meta,
+            footprint_bytes,
+            last_used_seq: 0,
+        };
+        let retired = self.resident_surfaces.insert_or_replace(entry);
+        if let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            for r in retired {
+                r.destroy(dev);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_resident_zeta_entry(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        depth_format: MaxwellDepthFormat,
+        packing_meta: ResidentSurfacePackingMeta,
+        region_write_epoch: Option<u64>,
+        page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    ) -> Res<()> {
+        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+            entry.packing_meta = packing_meta;
+            if region_write_epoch.is_some() {
+                entry.region_write_epoch = region_write_epoch;
+            }
+            if !page_stamps.is_empty() {
+                entry.page_stamps = page_stamps;
+            }
+            self.resident_surfaces.touch(key);
+            return Ok(());
+        }
+        let (vk_format, _) = resolve_host_depth_vk_format(
+            depth_format,
+            self.device_limits.d24_unorm_s8_supported,
+            self.device_limits.d32_sfloat_s8_supported,
+        )?;
+        let footprint_bytes = usize::try_from(
+            u64::from(key.width)
+                .saturating_mul(u64::from(key.height))
+                .saturating_mul(u64::from(key.bpp_bytes)),
+        )
+        .unwrap_or(usize::MAX);
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+            .bitor(vk::ImageUsageFlags::SAMPLED);
+        let (image, memory) = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            create_2d_image_mutable_with_formats(
+                ctx,
+                key.width,
+                key.height,
+                vk_format,
+                &[],
+                key.sample_count.to_vk(),
+                usage,
+            )?
+        };
+        let image_id = self.resident_surfaces.allocate_image_id();
+        let entry = ResidentSurfaceEntry {
+            key: key.clone(),
+            image,
+            memory,
+            base_format: vk_format,
+            current_layout: Lay::UNDEFINED,
+            views: HashMap::new(),
+            dirty_on_gpu: false,
+            producer_gen: 0,
+            image_id,
+            region_write_epoch,
+            page_stamps,
+            packing_meta,
+            footprint_bytes,
+            last_used_seq: 0,
+        };
+        let retired = self.resident_surfaces.insert_or_replace(entry);
+        if let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            for r in retired {
+                r.destroy(dev);
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "records single-CB resident color and/or ZETA clear with optional initial upload"
+    )]
+    pub(crate) fn resident_clear_surface(
+        &mut self,
+        color_req: Option<&ResidentClearColorReq<'_>>,
+        zeta_req: Option<&ResidentClearZetaReq<'_>>,
+    ) -> Res<ResidentClearResult> {
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let mut stagings = Vec::new();
+
+        let color_info = if let Some(c) = color_req {
+            self.ensure_resident_color_entry(
+                &c.key,
+                c.vk_format,
+                c.packing_meta.clone(),
+                c.region_write_epoch,
+                c.page_stamps.clone(),
+            )?;
+            let vk_cc = clear_color_to_vk(c.clear_color, c.rt_format)?;
+            let staging = if let Some(pixels) = c.initial_pixels {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(pixels.len())
+                    .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, pixels)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let staging_buf = staging.as_ref().map(|b| b.buffer);
+            if let Some(b) = staging {
+                stagings.push(b);
+            }
+            Some((c.key.clone(), c.vk_format, vk_cc, staging_buf, c.clear_rect))
+        } else {
+            None
+        };
+
+        let zeta_info = if let Some(z) = zeta_req {
+            if let Some(d) = z.clear_depth {
+                let _ = validate_clear_depth(d)?;
+            }
+            self.ensure_resident_zeta_entry(
+                &z.key,
+                z.depth_format,
+                z.packing_meta.clone(),
+                z.region_write_epoch,
+                z.page_stamps.clone(),
+            )?;
+            let d_staging = if let Some(bytes) = z.initial_depth {
+                let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
+                    && !self.device_limits.d24_unorm_s8_supported;
+                let host_bytes: std::borrow::Cow<'_, [u8]> = if emulated_d24 {
+                    std::borrow::Cow::Owned(encode_u24_le_to_f32_le(bytes))
+                } else {
+                    std::borrow::Cow::Borrowed(bytes)
+                };
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(host_bytes.len())
+                    .map_err(|_| E::RecorderStateViolation("depth_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, &host_bytes)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let s_staging = if let Some(bytes) = z.initial_stencil {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(bytes.len())
+                    .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, bytes)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let d_buf = d_staging.as_ref().map(|b| b.buffer);
+            let s_buf = s_staging.as_ref().map(|b| b.buffer);
+            if let Some(b) = d_staging {
+                stagings.push(b);
+            }
+            if let Some(b) = s_staging {
+                stagings.push(b);
+            }
+            Some((
+                z.key.clone(),
+                z.clear_depth,
+                z.clear_stencil,
+                d_buf,
+                s_buf,
+                z.clear_rect,
+            ))
+        } else {
+            None
+        };
+
+        let cb = self.begin_command_buffer()?;
+        let rec_res = (|| -> Res<()> {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+
+            let mut render_w = 0u32;
+            let mut render_h = 0u32;
+            let mut color_att_storage = None;
+            let mut color_partial_clear = None;
+
+            if let Some((ref key, vk_fmt, vk_cc, staging_buf, rect)) = color_info {
+                render_w = key.width;
+                render_h = key.height;
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                let view = entry.get_or_create_view(
+                    dev,
+                    (vk_fmt, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                )?;
+                if let Some(buf) = staging_buf {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.current_layout,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                    );
+                    let copy = [vk::BufferImageCopy::default()
+                        .image_subresource(COLOR_LAYERS)
+                        .image_extent(vk::Extent3D {
+                            width: key.width,
+                            height: key.height,
+                            depth: 1,
+                        })];
+                    // SAFETY: `buf` holds full image bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                    unsafe {
+                        dev.cmd_copy_buffer_to_image(
+                            cb,
+                            buf,
+                            entry.image,
+                            Lay::TRANSFER_DST_OPTIMAL,
+                            &copy,
+                        );
+                    }
+                    entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+                }
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    vk::ImageAspectFlags::COLOR,
+                    entry.current_layout,
+                    Lay::COLOR_ATTACHMENT_OPTIMAL,
+                );
+                entry.current_layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                if let Some(sc) = rect {
+                    let vk_rect = vk::Rect2D {
+                        offset: vk::Offset2D { x: sc.x, y: sc.y },
+                        extent: vk::Extent2D {
+                            width: sc.width,
+                            height: sc.height,
+                        },
+                    };
+                    color_att_storage = Some(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(view)
+                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE),
+                    );
+                    color_partial_clear = Some((vk_cc, vk_rect));
+                } else {
+                    color_att_storage = Some(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(view)
+                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::CLEAR)
+                            .store_op(vk::AttachmentStoreOp::STORE)
+                            .clear_value(vk::ClearValue { color: vk_cc }),
+                    );
+                }
+            }
+
+            let mut depth_att_storage = None;
+            let mut stencil_att_storage = None;
+            let mut ds_partial_clear = None;
+
+            if let Some((ref key, clear_d, clear_s, d_buf, s_buf, rect)) = zeta_info {
+                if render_w == 0 {
+                    render_w = key.width;
+                    render_h = key.height;
+                }
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                };
+                let view =
+                    entry.get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                if d_buf.is_some() || s_buf.is_some() {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        aspect,
+                        entry.current_layout,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                    );
+                    if let Some(buf) = d_buf {
+                        let copy = [vk::BufferImageCopy::default()
+                            .image_subresource(DEPTH_LAYERS)
+                            .image_extent(vk::Extent3D {
+                                width: key.width,
+                                height: key.height,
+                                depth: 1,
+                            })];
+                        // SAFETY: `buf` holds depth bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                        unsafe {
+                            dev.cmd_copy_buffer_to_image(
+                                cb,
+                                buf,
+                                entry.image,
+                                Lay::TRANSFER_DST_OPTIMAL,
+                                &copy,
+                            );
+                        }
+                    }
+                    if let Some(buf) = s_buf
+                        && aspect.contains(vk::ImageAspectFlags::STENCIL)
+                    {
+                        let copy = [vk::BufferImageCopy::default()
+                            .image_subresource(STENCIL_LAYERS)
+                            .image_extent(vk::Extent3D {
+                                width: key.width,
+                                height: key.height,
+                                depth: 1,
+                            })];
+                        // SAFETY: `buf` holds stencil bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                        unsafe {
+                            dev.cmd_copy_buffer_to_image(
+                                cb,
+                                buf,
+                                entry.image,
+                                Lay::TRANSFER_DST_OPTIMAL,
+                                &copy,
+                            );
+                        }
+                    }
+                    entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+                }
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    aspect,
+                    entry.current_layout,
+                    Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                );
+                entry.current_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+                let d_val = clear_d.unwrap_or(1.0);
+                let s_val = u32::from(clear_s.unwrap_or(0));
+                let clear_val = vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: d_val,
+                        stencil: s_val,
+                    },
+                };
+                if let Some(sc) = rect {
+                    let vk_rect = vk::Rect2D {
+                        offset: vk::Offset2D { x: sc.x, y: sc.y },
+                        extent: vk::Extent2D {
+                            width: sc.width,
+                            height: sc.height,
+                        },
+                    };
+                    if clear_d.is_some() {
+                        depth_att_storage = Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE),
+                        );
+                    }
+                    if clear_s.is_some() && aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                        stencil_att_storage = Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE),
+                        );
+                    }
+                    ds_partial_clear = Some((clear_d, clear_s, vk_rect));
+                } else {
+                    if clear_d.is_some() {
+                        depth_att_storage = Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(clear_val),
+                        );
+                    }
+                    if clear_s.is_some() && aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                        stencil_att_storage = Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(clear_val),
+                        );
+                    }
+                }
+            }
+
+            let area = vk::Rect2D::default().extent(vk::Extent2D {
+                width: render_w,
+                height: render_h,
+            });
+            let color_slice = color_att_storage.as_slice();
+            let mut info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(color_slice);
+            if let Some(ref d_att) = depth_att_storage {
+                info = info.depth_attachment(d_att);
+            }
+            if let Some(ref s_att) = stencil_att_storage {
+                info = info.stencil_attachment(s_att);
+            }
+            // SAFETY: `dev` has `dynamicRendering` enabled and all attached views are in attachment-optimal layout.
+            unsafe { dev.cmd_begin_rendering(cb, &info) };
+            if let Some((vk_cc, vk_rect)) = color_partial_clear {
+                let att = [vk::ClearAttachment {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    color_attachment: 0,
+                    clear_value: vk::ClearValue { color: vk_cc },
+                }];
+                let crect = [vk::ClearRect {
+                    rect: vk_rect,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }];
+                // SAFETY: Dynamic rendering pass is active and attachment 0 is bound.
+                unsafe { dev.cmd_clear_attachments(cb, &att, &crect) };
+            }
+            if let Some((cd, cs, vk_rect)) = ds_partial_clear {
+                let mut ds_aspect = vk::ImageAspectFlags::empty();
+                if cd.is_some() {
+                    ds_aspect = ds_aspect.bitor(vk::ImageAspectFlags::DEPTH);
+                }
+                if cs.is_some() {
+                    ds_aspect = ds_aspect.bitor(vk::ImageAspectFlags::STENCIL);
+                }
+                if !ds_aspect.is_empty() {
+                    let att = [vk::ClearAttachment {
+                        aspect_mask: ds_aspect,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue {
+                            depth_stencil: vk::ClearDepthStencilValue {
+                                depth: cd.unwrap_or(1.0),
+                                stencil: u32::from(cs.unwrap_or(0)),
+                            },
+                        },
+                    }];
+                    let crect = [vk::ClearRect {
+                        rect: vk_rect,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }];
+                    // SAFETY: Dynamic rendering pass is active with depth/stencil attachment.
+                    unsafe { dev.cmd_clear_attachments(cb, &att, &crect) };
+                }
+            }
+            // SAFETY: Dynamic rendering pass was opened immediately above.
+            unsafe { dev.cmd_end_rendering(cb) };
+            Ok(())
+        })();
+
+        let submit_res = match rec_res {
+            Ok(()) => self.submit_and_wait(cb),
+            Err(e) => Err(e),
+        };
+        if let Some(ctx) = self.context.as_ref() {
+            for b in stagings {
+                b.destroy(ctx);
+            }
+        }
+        submit_res?;
+
+        let color_id = if let Some((ref key, _, _, _, _)) = color_info {
+            let entry = self
+                .resident_surfaces
+                .get_mut(key)
+                .ok_or_else(finished_err)?;
+            entry.dirty_on_gpu = true;
+            entry.producer_gen = entry.producer_gen.saturating_add(1);
+            Some((entry.image_id, entry.producer_gen))
+        } else {
+            None
+        };
+        let zeta_id = if let Some((ref key, _, _, _, _, _)) = zeta_info {
+            let entry = self
+                .resident_surfaces
+                .get_mut(key)
+                .ok_or_else(finished_err)?;
+            entry.dirty_on_gpu = true;
+            entry.producer_gen = entry.producer_gen.saturating_add(1);
+            Some((entry.image_id, entry.producer_gen))
+        } else {
+            None
+        };
+        let dirty_count = self.resident_surfaces.dirty_count();
+        Ok((color_id, zeta_id, dirty_count))
+    }
+
+    pub(crate) fn execute_resident_draw(
+        &mut self,
+        req: &ResidentDrawRequest<'_>,
+    ) -> Res<ResidentDrawOutput> {
+        let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
+            req.desc.viewport,
+            req.desc.scissor,
+            self.resolution_scale,
+            &self.device_limits,
+        )?;
+        let depth_bias = validate_depth_bias_params(
+            req.desc.rasterizer_state.depth_bias_mode,
+            self.depth_bias,
+            &self.device_limits,
+        )?;
+        req.desc
+            .vertex_layout
+            .validate_against(&self.device_limits)?;
+        let (prepared_ib, zero_draw) = self.validate_fused_draw_kind(req.desc, req.kind)?;
+
+        let mut transient = DrawTransient::empty();
+        let res = self.execute_resident_draw_inner(
+            req,
+            prepared_ib.as_deref(),
+            zero_draw,
+            vk_vp,
+            vk_sc,
+            depth_bias,
+            &mut transient,
+        );
+        let had_feedback = !transient.feedback_images.is_empty();
+        let had_transient_textures = !transient.transient_textures.is_empty();
+        if let Some(ctx) = self.context.as_ref() {
+            transient.destroy(ctx);
+        }
+        if res.is_err() || had_transient_textures || had_feedback {
+            self.bound_textures.retain(|_, b| {
+                self.resident_textures
+                    .values()
+                    .any(|r| r.image.image == b.image)
+                    || self.resident_surfaces.values().any(|s| s.image == b.image)
+            });
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "orchestrates resident RT/ZETA draw with RT-as-texture and feedback copy"
+    )]
+    fn execute_resident_draw_inner(
+        &mut self,
+        req: &ResidentDrawRequest<'_>,
+        prepared_ib: Option<&[u8]>,
+        zero_draw: bool,
+        vk_vp: vk::Viewport,
+        vk_sc: vk::Rect2D,
+        depth_bias: (f32, f32, f32),
+        transient: &mut DrawTransient,
+    ) -> Res<ResidentDrawOutput> {
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let tex_uploads = self.prepare_fused_texture_uploads(req.normal_textures, transient)?;
+
+        // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
+        let mut rt_upload_bufs: Vec<Option<(ResidentSurfaceKey, vk::Buffer, u32, u32)>> =
+            Vec::with_capacity(req.rts.len());
+        for rt in &req.rts {
+            self.ensure_resident_color_entry(
+                &rt.key,
+                rt.vk_format,
+                rt.packing_meta.clone(),
+                rt.region_write_epoch,
+                rt.page_stamps.clone(),
+            )?;
+            if let Some(ref pixels) = rt.initial_pixels {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(pixels.len())
+                    .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, pixels)?;
+                let vk_buf = buf.buffer;
+                transient.owned_buffers.push(buf);
+                rt_upload_bufs.push(Some((rt.key.clone(), vk_buf, rt.key.width, rt.key.height)));
+            } else {
+                rt_upload_bufs.push(None);
+            }
+        }
+
+        let mut zeta_upload_bufs: Option<ZetaUploadBufs> = None;
+        if let Some(ref z) = req.zeta {
+            self.ensure_resident_zeta_entry(
+                &z.key,
+                z.depth_format,
+                z.packing_meta.clone(),
+                z.region_write_epoch,
+                z.page_stamps.clone(),
+            )?;
+            let d_buf = if let Some(ref bytes) = z.initial_depth {
+                let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
+                    && !self.device_limits.d24_unorm_s8_supported;
+                let host_bytes: std::borrow::Cow<'_, [u8]> = if emulated_d24 {
+                    std::borrow::Cow::Owned(encode_u24_le_to_f32_le(bytes))
+                } else {
+                    std::borrow::Cow::Borrowed(bytes.as_slice())
+                };
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(host_bytes.len())
+                    .map_err(|_| E::RecorderStateViolation("depth_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, &host_bytes)?;
+                let vk_buf = buf.buffer;
+                transient.owned_buffers.push(buf);
+                Some(vk_buf)
+            } else {
+                None
+            };
+            let s_buf = if let Some(ref bytes) = z.initial_stencil {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let len = u64::try_from(bytes.len())
+                    .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+                let buf = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+                buf.write_host(ctx, bytes)?;
+                let vk_buf = buf.buffer;
+                transient.owned_buffers.push(buf);
+                Some(vk_buf)
+            } else {
+                None
+            };
+            if d_buf.is_some() || s_buf.is_some() {
+                zeta_upload_bufs = Some((z.key.clone(), d_buf, s_buf, z.key.width, z.key.height));
+            }
+        }
+
+        // Prepare resident RT-as-texture and feedback-copy bindings before descriptor creation.
+        let mut feedback_copies: Vec<(
+            ResidentSurfaceKey,
+            vk::Image,
+            vk::ImageAspectFlags,
+            u32,
+            u32,
+        )> = Vec::new();
+        let mut direct_tex_transitions: Vec<(ResidentSurfaceKey, vk::ImageAspectFlags)> =
+            Vec::new();
+
+        for rtex in &req.resident_textures {
+            let sampler = self.get_or_create_sampler(rtex.sampler)?;
+            let map_key = (rtex.stage.as_u8(), rtex.slot);
+            match &rtex.source {
+                ResidentTexSource::Direct {
+                    surface_key,
+                    vk_format,
+                    aspect,
+                    swizzle,
+                } => {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    let entry = self
+                        .resident_surfaces
+                        .get_mut(surface_key)
+                        .ok_or_else(finished_err)?;
+                    let view = entry.get_or_create_view(dev, (*vk_format, *aspect, *swizzle))?;
+                    let image = entry.image;
+                    self.bound_textures.insert(
+                        map_key,
+                        BoundTextureSlot {
+                            image,
+                            view,
+                            sampler,
+                        },
+                    );
+                    let aspect_all = if entry.key.is_depth_stencil {
+                        if entry.base_format == vk::Format::D32_SFLOAT {
+                            vk::ImageAspectFlags::DEPTH
+                        } else {
+                            vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                        }
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    };
+                    direct_tex_transitions.push((surface_key.clone(), aspect_all));
+                }
+                ResidentTexSource::FeedbackCopy {
+                    surface_key,
+                    vk_format,
+                    aspect,
+                    swizzle,
+                } => {
+                    let (src_w, src_h, base_format, sample_count, aspect_all) = {
+                        let entry = self
+                            .resident_surfaces
+                            .get(surface_key)
+                            .ok_or_else(finished_err)?;
+                        let a = if entry.key.is_depth_stencil {
+                            if entry.base_format == vk::Format::D32_SFLOAT {
+                                vk::ImageAspectFlags::DEPTH
+                            } else {
+                                vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                            }
+                        } else {
+                            vk::ImageAspectFlags::COLOR
+                        };
+                        (
+                            entry.key.width,
+                            entry.key.height,
+                            entry.base_format,
+                            entry.key.sample_count.to_vk(),
+                            a,
+                        )
+                    };
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let compat = compatible_formats_for(base_format);
+                    let (fb_img, fb_mem) = create_2d_image_mutable_with_formats(
+                        ctx,
+                        src_w,
+                        src_h,
+                        base_format,
+                        compat,
+                        sample_count,
+                        vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED),
+                    )?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    let view_info = vk::ImageViewCreateInfo::default()
+                        .image(fb_img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(*vk_format)
+                        .components(vk::ComponentMapping {
+                            r: swizzle[0],
+                            g: swizzle[1],
+                            b: swizzle[2],
+                            a: swizzle[3],
+                        })
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: *aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        });
+                    // SAFETY: `dev` and `fb_img` are live; `vk_format` is in `compat`.
+                    let fb_view = unsafe { dev.create_image_view(&view_info, None) }
+                        .map_err(|e| vk_err("vkCreateImageView", e))?;
+                    transient.feedback_images.push((fb_img, fb_mem, fb_view));
+                    self.bound_textures.insert(
+                        map_key,
+                        BoundTextureSlot {
+                            image: fb_img,
+                            view: fb_view,
+                            sampler,
+                        },
+                    );
+                    feedback_copies.push((surface_key.clone(), fb_img, aspect_all, src_w, src_h));
+                }
+            }
+        }
+
+        let pipe = if zero_draw {
+            None
+        } else {
+            let mut blend_states =
+                Vec::with_capacity(req.extra_blend_states.len().saturating_add(1));
+            blend_states.push(req.desc.blend_state);
+            blend_states.extend_from_slice(req.extra_blend_states);
+            Some(self.get_or_compile_pipeline(
+                req.desc.vs_bytecode,
+                req.tessellation,
+                req.desc.gs_bytecode,
+                req.desc.fs_bytecode,
+                req.desc.topology,
+                req.desc.vertex_layout,
+                req.desc.depth_state,
+                req.desc.stencil_state,
+                &blend_states,
+                req.desc.rasterizer_state,
+            )?)
+        };
+        let emulated_d24 = self
+            .depth_target
+            .as_ref()
+            .is_some_and(|d| d.emulated_d24_via_d32);
+        let eff_vp = effective_vk_viewport_for_depth_clamp(
+            vk_vp,
+            emulated_d24,
+            req.desc.rasterizer_state.depth_clamp_enable,
+        );
+
+        let desc_set = if let Some(ref p) = pipe {
+            let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+            let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
+            let reusable_pool = self.reusable_desc_pool;
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+            upload_transient_vertex_buffers(
+                ctx,
+                req.desc.vertex_layout,
+                req.desc.vertex_buffers,
+                host_flags,
+                ring,
+                transient,
+            )?;
+            if let Some(ib_bytes) = prepared_ib {
+                let (buf, offset) = alloc_transient_buffer(
+                    ctx,
+                    ring,
+                    ib_bytes,
+                    VERTEX_INDEX_RING_ALIGN,
+                    BufUse::INDEX_BUFFER,
+                    host_flags,
+                    transient,
+                )?;
+                transient.ib = Some((buf, offset));
+            }
+            prepare_descriptors(
+                ctx,
+                dev,
+                p,
+                req.desc.cbufs,
+                req.ssbos,
+                req.shared_ssbos,
+                req.storage_images,
+                &self.bound_textures,
+                max_ubo_range,
+                min_ssbo_align,
+                ring,
+                reusable_pool,
+                transient,
+            )?
+        } else {
+            None
+        };
+
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+
+            // 1. Upload initial RT & ZETA pixels for misses.
+            for (key, buf, w, h) in rt_upload_bufs.iter().flatten() {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    vk::ImageAspectFlags::COLOR,
+                    entry.current_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(COLOR_LAYERS)
+                    .image_extent(vk::Extent3D {
+                        width: *w,
+                        height: *h,
+                        depth: 1,
+                    })];
+                // SAFETY: `buf` holds full image bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        *buf,
+                        entry.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &copy,
+                    );
+                }
+                entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+            }
+            if let Some((ref key, d_buf, s_buf, w, h)) = zeta_upload_bufs {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                };
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    aspect,
+                    entry.current_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                if let Some(buf) = d_buf {
+                    let copy = [vk::BufferImageCopy::default()
+                        .image_subresource(DEPTH_LAYERS)
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        })];
+                    // SAFETY: `buf` holds depth bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                    unsafe {
+                        dev.cmd_copy_buffer_to_image(
+                            cb,
+                            buf,
+                            entry.image,
+                            Lay::TRANSFER_DST_OPTIMAL,
+                            &copy,
+                        );
+                    }
+                }
+                if let Some(buf) = s_buf
+                    && aspect.contains(vk::ImageAspectFlags::STENCIL)
+                {
+                    let copy = [vk::BufferImageCopy::default()
+                        .image_subresource(STENCIL_LAYERS)
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        })];
+                    // SAFETY: `buf` holds stencil bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
+                    unsafe {
+                        dev.cmd_copy_buffer_to_image(
+                            cb,
+                            buf,
+                            entry.image,
+                            Lay::TRANSFER_DST_OPTIMAL,
+                            &copy,
+                        );
+                    }
+                }
+                entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+            }
+
+            // 2. Upload normal textures.
+            Self::record_fused_tex_uploads(dev, cb, &tex_uploads, transient)?;
+
+            // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
+            for (key, fb_img, aspect_all, w, h) in &feedback_copies {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    *aspect_all,
+                    entry.current_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    *fb_img,
+                    *aspect_all,
+                    Lay::UNDEFINED,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                let sub = vk::ImageSubresourceLayers {
+                    aspect_mask: *aspect_all,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(sub)
+                    .dst_subresource(sub)
+                    .extent(vk::Extent3D {
+                        width: *w,
+                        height: *h,
+                        depth: 1,
+                    })];
+                // SAFETY: `entry.image` is `TRANSFER_SRC_OPTIMAL`, `fb_img` is `TRANSFER_DST_OPTIMAL`, matching format/extent.
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        entry.image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        *fb_img,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    *fb_img,
+                    *aspect_all,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    Lay::SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
+            for (key, aspect_all) in &direct_tex_transitions {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(key)
+                    .ok_or_else(finished_err)?;
+                let target_layout = if entry.key.is_depth_stencil {
+                    Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                } else {
+                    Lay::SHADER_READ_ONLY_OPTIMAL
+                };
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    *aspect_all,
+                    entry.current_layout,
+                    target_layout,
+                );
+                entry.current_layout = target_layout;
+            }
+
+            // 4. Transition active RT & ZETA attachments and execute draw pass.
+            if let Some(ref p) = pipe {
+                let mut color_atts = Vec::with_capacity(req.rts.len());
+                let mut render_w = u32::MAX;
+                let mut render_h = u32::MAX;
+                for rt in &req.rts {
+                    render_w = render_w.min(rt.key.width);
+                    render_h = render_h.min(rt.key.height);
+                    let entry = self
+                        .resident_surfaces
+                        .get_mut(&rt.key)
+                        .ok_or_else(finished_err)?;
+                    let view = entry.get_or_create_view(
+                        dev,
+                        (rt.vk_format, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                    )?;
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.current_layout,
+                        Lay::COLOR_ATTACHMENT_OPTIMAL,
+                    );
+                    entry.current_layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                    color_atts.push(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(view)
+                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE),
+                    );
+                }
+
+                let (depth_att_storage, stencil_att_storage) = if let Some(ref z) = req.zeta {
+                    render_w = render_w.min(z.key.width);
+                    render_h = render_h.min(z.key.height);
+                    let entry = self
+                        .resident_surfaces
+                        .get_mut(&z.key)
+                        .ok_or_else(finished_err)?;
+                    let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
+                        vk::ImageAspectFlags::DEPTH
+                    } else {
+                        vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                    };
+                    let view = entry
+                        .get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        aspect,
+                        entry.current_layout,
+                        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    );
+                    entry.current_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    let d_att = Some(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(view)
+                            .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE),
+                    );
+                    let s_att = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                        Some(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(view)
+                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE),
+                        )
+                    } else {
+                        None
+                    };
+                    (d_att, s_att)
+                } else {
+                    let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+                    if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                        cmd_depth_barrier_to_attachment(dev, cb, d.image, d.layout);
+                    }
+                    let d_att = Some(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(d.view)
+                            .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE),
+                    );
+                    let s_att = Some(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(d.view)
+                            .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE),
+                    );
+                    (d_att, s_att)
+                };
+
+                if render_w == u32::MAX || render_h == u32::MAX {
+                    return Err(E::RecorderStateViolation("resident_draw_empty_render_area"));
+                }
+                record_storage_images_upload(dev, cb, &transient.storage_images)?;
+                let area = vk::Rect2D::default().extent(vk::Extent2D {
+                    width: render_w,
+                    height: render_h,
+                });
+                let mut info = if req.desc.rasterizer_state.rasterizer_discard_enable {
+                    vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                } else {
+                    let mut ri = vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&color_atts);
+                    if let Some(ref d_att) = depth_att_storage {
+                        ri = ri.depth_attachment(d_att);
+                    }
+                    if let Some(ref s_att) = stencil_att_storage {
+                        ri = ri.stencil_attachment(s_att);
+                    }
+                    ri
+                };
+                let _ = &mut info;
+                // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
+                unsafe { dev.cmd_begin_rendering(cb, &info) };
+                // SAFETY: `cb` is inside dynamic rendering and `p.pipeline` belongs to `dev`.
+                unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline) };
+                // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
+                unsafe { dev.cmd_set_viewport(cb, 0, &[eff_vp]) };
+                // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
+                unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
+                // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
+                unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
+                // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+                unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+                if let Some(set) = desc_set {
+                    // SAFETY: `set` was allocated from `transient.desc_pool` matching `p.pipeline_layout`.
+                    unsafe {
+                        dev.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            p.pipeline_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                    }
+                }
+                for &(binding, buf, offset, size_bytes) in &transient.vbs {
+                    // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
+                    unsafe {
+                        dev.cmd_bind_vertex_buffers2(
+                            cb,
+                            binding,
+                            &[buf],
+                            &[offset],
+                            Some(&[size_bytes]),
+                            None,
+                        );
+                    }
+                }
+                record_draw_invocation(dev, cb, req.kind, transient)?;
+                // SAFETY: Dynamic rendering pass was opened immediately above.
+                unsafe { dev.cmd_end_rendering(cb) };
+                cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
+                record_storage_images_readback(dev, cb, &transient.storage_images);
+            }
+        }
+        self.submit_and_wait(cb)?;
+
+        let pending_textures = std::mem::take(&mut transient.pending_textures);
+        for (key, img) in pending_textures {
+            self.insert_resident_texture(key, img, &mut transient.retired_textures);
+        }
+        self.reset_transient_draw_pools();
+        if req.zeta.is_none()
+            && pipe.is_some()
+            && let Some(d) = self.depth_target.as_mut()
+        {
+            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+
+        let mut rt_ids = Vec::with_capacity(req.rts.len());
+        if !zero_draw && !req.desc.rasterizer_state.rasterizer_discard_enable {
+            for rt in &req.rts {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(&rt.key)
+                    .ok_or_else(finished_err)?;
+                entry.dirty_on_gpu = true;
+                entry.producer_gen = entry.producer_gen.saturating_add(1);
+                rt_ids.push((entry.image_id, entry.producer_gen));
+            }
+        }
+
+        let zeta_id = if let Some(ref z) = req.zeta
+            && !zero_draw
+            && !req.desc.rasterizer_state.rasterizer_discard_enable
+            && (req.desc.depth_state.write_enable || req.desc.stencil_state.enable)
+        {
+            let entry = self
+                .resident_surfaces
+                .get_mut(&z.key)
+                .ok_or_else(finished_err)?;
+            entry.dirty_on_gpu = true;
+            entry.producer_gen = entry.producer_gen.saturating_add(1);
+            Some((entry.image_id, entry.producer_gen))
+        } else {
+            None
+        };
+
+        let (ssbo_readbacks, storage_image_readbacks) = if zero_draw {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                self.readback_writable_ssbos(&transient.ssbos)?,
+                self.readback_writable_storage_images(&transient.storage_images)?,
+            )
+        };
+
+        Ok(ResidentDrawOutput {
+            rt_ids,
+            zeta_id,
+            ssbo_readbacks,
+            storage_image_readbacks,
+            dirty_surface_count: self.resident_surfaces.dirty_count(),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reads back color or depth+stencil resident surface via HOST_CACHED staging"
+    )]
+    pub(crate) fn readback_resident_surface_by_key(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Res<Option<ResidentSurfaceReadbackBytes>> {
+        let Some((image, old_layout, base_format, packing_meta, width, height, bpp)) =
+            self.resident_surfaces.get(key).map(|e| {
+                (
+                    e.image,
+                    e.current_layout,
+                    e.base_format,
+                    e.packing_meta.clone(),
+                    e.key.width,
+                    e.key.height,
+                    e.key.bpp_bytes,
+                )
+            })
+        else {
+            return Ok(None);
+        };
+
+        let (primary, stencil) = if key.is_depth_stencil {
+            let has_stencil = base_format != vk::Format::D32_SFLOAT;
+            let aspect = if has_stencil {
+                vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            };
+            let d_u64 = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| E::ReadbackError(String::from("depth_readback_size_overflow")))?;
+            let d_usize = usize::try_from(d_u64)
+                .map_err(|_| E::ReadbackError(String::from("depth_readback_size_overflow")))?;
+            let d_staging = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                VkBufferEntry::create_readback(ctx, d_u64, BufUse::TRANSFER_DST)?
+            };
+            let s_u64 = u64::from(width).saturating_mul(u64::from(height));
+            let s_usize = usize::try_from(s_u64).unwrap_or(0);
+            let s_staging = if has_stencil {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                Some(VkBufferEntry::create_readback(
+                    ctx,
+                    s_u64,
+                    BufUse::TRANSFER_DST,
+                )?)
+            } else {
+                None
+            };
+            let cb = self.begin_command_buffer()?;
+            let copy_res = (|| -> Res<()> {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    image,
+                    aspect,
+                    old_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                let d_copy = [vk::BufferImageCopy::default()
+                    .image_subresource(DEPTH_LAYERS)
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })];
+                // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `d_staging` fits `d_u64`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        d_staging.buffer,
+                        &d_copy,
+                    );
+                }
+                let mut post_bars = vec![make_readback_host_barrier(d_staging.buffer, d_u64)];
+                if let Some(ref ss) = s_staging {
+                    let s_copy = [vk::BufferImageCopy::default()
+                        .image_subresource(STENCIL_LAYERS)
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        })];
+                    // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `ss` fits `s_u64`.
+                    unsafe {
+                        dev.cmd_copy_image_to_buffer(
+                            cb,
+                            image,
+                            Lay::TRANSFER_SRC_OPTIMAL,
+                            ss.buffer,
+                            &s_copy,
+                        );
+                    }
+                    post_bars.push(make_readback_host_barrier(ss.buffer, s_u64));
+                }
+                // SAFETY: Makes transfer writes visible to host read.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::TRANSFER,
+                        Stg::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &post_bars,
+                        &[],
+                    );
+                }
+                Ok(())
+            })();
+            let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
+                Ok(()) => {
+                    if let Some(entry) = self.resident_surfaces.get_mut(key) {
+                        entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let mut depth_bytes = d_staging.read_host(ctx, d_usize)?;
+                    if let ResidentSurfacePackingMeta::DepthStencil { zeta } = packing_meta
+                        && let Some(zfmt) = MaxwellZetaFormat::from_raw(zeta.format)
+                        && matches!(
+                            zfmt,
+                            MaxwellZetaFormat::Z24UnormS8Uint
+                                | MaxwellZetaFormat::S8Z24Unorm
+                                | MaxwellZetaFormat::X8Z24Unorm
+                                | MaxwellZetaFormat::V8Z24Unorm
+                        )
+                    {
+                        if base_format == vk::Format::D32_SFLOAT_S8_UINT {
+                            decode_f32_le_to_u24_le(&mut depth_bytes);
+                        } else {
+                            for chunk in depth_bytes.as_chunks_mut::<4>().0 {
+                                if let Some(alpha) = chunk.get_mut(3) {
+                                    *alpha = 0;
+                                }
+                            }
+                        }
+                    }
+                    let stencil_bytes = match s_staging {
+                        Some(ref ss) => Some(ss.read_host(ctx, s_usize)?),
+                        None => None,
+                    };
+                    Ok((depth_bytes, stencil_bytes))
+                }
+                Err(e) => Err(e),
+            };
+            if let Some(ctx) = self.context.as_ref() {
+                d_staging.destroy(ctx);
+                if let Some(ss) = s_staging {
+                    ss.destroy(ctx);
+                }
+            }
+            read_res?
+        } else {
+            let rb_u64 = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(u64::from(bpp)))
+                .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
+            let rb_usize = usize::try_from(rb_u64)
+                .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+            let staging = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?
+            };
+            let cb = self.begin_command_buffer()?;
+            let copy_res = (|| -> Res<()> {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    image,
+                    vk::ImageAspectFlags::COLOR,
+                    old_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                let copy = [vk::BufferImageCopy::default()
+                    .image_subresource(COLOR_LAYERS)
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })];
+                // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging` fits `rb_u64`.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        &copy,
+                    );
+                }
+                let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
+                // SAFETY: Makes transfer write visible to host read.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::TRANSFER,
+                        Stg::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &post_bar,
+                        &[],
+                    );
+                }
+                Ok(())
+            })();
+            let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
+                Ok(()) => {
+                    if let Some(entry) = self.resident_surfaces.get_mut(key) {
+                        entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    staging.read_host(ctx, rb_usize)
+                }
+                Err(e) => Err(e),
+            };
+            if let Some(ctx) = self.context.as_ref() {
+                staging.destroy(ctx);
+            }
+            (read_res?, None)
+        };
+        Ok(Some((primary, stencil)))
+    }
+
+    pub(crate) fn readback_dirty_resident_surfaces(
+        &mut self,
+        phys_ranges: Option<&[(u64, u64)]>,
+    ) -> Res<Vec<DirtySurfaceReadback>> {
+        let keys = self.resident_surfaces.find_dirty_keys(phys_ranges);
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some((image_id, producer_gen, packing_meta)) = self
+                .resident_surfaces
+                .get(&key)
+                .map(|e| (e.image_id, e.producer_gen, e.packing_meta.clone()))
+            else {
+                continue;
+            };
+            if let Some((color_or_depth_bytes, stencil_bytes)) =
+                self.readback_resident_surface_by_key(&key)?
+            {
+                out.push(DirtySurfaceReadback {
+                    key,
+                    image_id,
+                    producer_gen,
+                    packing_meta,
+                    color_or_depth_bytes,
+                    stencil_bytes,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     fn destroy_child_handles(&mut self) -> WaitOutcome {
         // Strictly join all background compile workers BEFORE touching any Vulkan handles.
         self.pool.shutdown_workers();
@@ -9724,6 +11553,7 @@ impl Maxwell3dVkSession {
             entry.image.destroy(dev);
         }
         self.resident_texture_bytes = 0;
+        self.resident_surfaces.destroy(dev);
         for (_, entry) in std::mem::take(&mut self.sampler_cache) {
             // SAFETY: Device is idle and all command buffers referencing `sampler` have completed.
             unsafe { dev.destroy_sampler(entry.sampler, None) };

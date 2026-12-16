@@ -1,0 +1,494 @@
+//! Resident GPU render target (Color RT and Depth/Stencil ZETA) surface table (`Lote 3C-1`).
+//!
+//! Keeps eligible render targets and ZETA surfaces resident in `DEVICE_LOCAL` Vulkan images across
+//! clears, draws, and RT-as-texture reads, keyed by canonical physical backing ranges so aliased
+//! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
+
+use std::collections::HashMap;
+
+use ash::vk;
+use viberden_gpu_core::maxwell::{
+    Maxwell3dRenderTarget, Maxwell3dSurfaceLayout, Maxwell3dZetaTarget,
+};
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
+use viberden_types::{ContentEpoch, PageIndex};
+
+use crate::VkBackendError as E;
+use crate::context_probe::vk_err;
+use crate::maxwell_3d_state::Maxwell3dSampleCount;
+
+type Res<T> = Result<T, E>;
+
+/// Maximum resident surface memory budget (256 MiB).
+pub(crate) const RESIDENT_SURFACE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of resident surfaces tracked simultaneously.
+pub(crate) const RESIDENT_SURFACE_MAX_ENTRIES: usize = 128;
+
+/// Guest memory layout metadata for a resident surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ResidentSurfaceLayout {
+    Linear {
+        pitch_bytes: u32,
+    },
+    BlockLinear {
+        block_height_log2: u8,
+        block_depth_log2: u8,
+    },
+}
+
+impl ResidentSurfaceLayout {
+    pub(crate) const fn from_guest(layout: Maxwell3dSurfaceLayout, pitch_bytes: u32) -> Self {
+        match layout {
+            Maxwell3dSurfaceLayout::Linear => Self::Linear { pitch_bytes },
+            Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            } => Self::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            },
+        }
+    }
+}
+
+/// Canonical key for a resident Color RT or Depth/Stencil ZETA surface.
+///
+/// Intentionally omits sRGB vs UNORM distinction so alias views share one `VkImage`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ResidentSurfaceKey {
+    pub(crate) phys_ranges: Vec<(u64, u64)>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bpp_bytes: u32,
+    pub(crate) layout: ResidentSurfaceLayout,
+    pub(crate) sample_count: Maxwell3dSampleCount,
+    pub(crate) is_depth_stencil: bool,
+}
+
+/// Packing metadata required to read back and swizzle a resident surface to guest RAM on landing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResidentSurfacePackingMeta {
+    Color {
+        rt: Maxwell3dRenderTarget,
+        effective_format: MaxwellRtFormat,
+    },
+    DepthStencil {
+        zeta: Maxwell3dZetaTarget,
+    },
+}
+
+/// View cache key for a resident surface `VkImageView`.
+pub(crate) type ResidentSurfaceViewKey =
+    (vk::Format, vk::ImageAspectFlags, [vk::ComponentSwizzle; 4]);
+
+/// Identity component swizzle for attachment and unswizzled texture views.
+pub(crate) const IDENTITY_SWIZZLE: [vk::ComponentSwizzle; 4] = [
+    vk::ComponentSwizzle::IDENTITY,
+    vk::ComponentSwizzle::IDENTITY,
+    vk::ComponentSwizzle::IDENTITY,
+    vk::ComponentSwizzle::IDENTITY,
+];
+
+/// Sorts and coalesces non-empty physical `(start, len)` intervals into canonical order.
+pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(_, len)| len > 0);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, len)| (start, len));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(cur_start, cur_len) in ranges.iter() {
+        if let Some((prev_start, prev_len)) = merged.last_mut() {
+            let prev_end = prev_start.saturating_add(*prev_len);
+            if cur_start <= prev_end {
+                let cur_end = cur_start.saturating_add(cur_len);
+                let merged_end = prev_end.max(cur_end);
+                *prev_len = merged_end.saturating_sub(*prev_start);
+                continue;
+            }
+        }
+        merged.push((cur_start, cur_len));
+    }
+    *ranges = merged;
+}
+
+/// Returns `true` if any non-empty interval in `a` overlaps any non-empty interval in `b`.
+pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    for &(a_start, a_len) in a {
+        if a_len == 0 {
+            continue;
+        }
+        let a_end = a_start.saturating_add(a_len);
+        for &(b_start, b_len) in b {
+            if b_len == 0 {
+                continue;
+            }
+            let b_end = b_start.saturating_add(b_len);
+            if a_start < b_end && b_start < a_end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Single resident Color RT or Depth/Stencil ZETA image with cached alias views and coherence metadata.
+pub(crate) struct ResidentSurfaceEntry {
+    pub(crate) key: ResidentSurfaceKey,
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) base_format: vk::Format,
+    pub(crate) current_layout: vk::ImageLayout,
+    pub(crate) views: HashMap<ResidentSurfaceViewKey, vk::ImageView>,
+    pub(crate) dirty_on_gpu: bool,
+    pub(crate) producer_gen: u64,
+    pub(crate) image_id: u64,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    pub(crate) packing_meta: ResidentSurfacePackingMeta,
+    pub(crate) footprint_bytes: usize,
+    pub(crate) last_used_seq: u64,
+}
+
+impl ResidentSurfaceEntry {
+    /// Returns a cached `VkImageView` for `(vk_format, aspect, swizzle)`, creating it on demand.
+    pub(crate) fn get_or_create_view(
+        &mut self,
+        dev: &ash::Device,
+        view_key: ResidentSurfaceViewKey,
+    ) -> Res<vk::ImageView> {
+        if let Some(&view) = self.views.get(&view_key) {
+            return Ok(view);
+        }
+        let (vk_format, aspect, swizzle) = view_key;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk_format)
+            .components(vk::ComponentMapping {
+                r: swizzle[0],
+                g: swizzle[1],
+                b: swizzle[2],
+                a: swizzle[3],
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `dev` and `self.image` are live, and `vk_format`/`aspect` match image creation.
+        let view = unsafe { dev.create_image_view(&view_info, None) }
+            .map_err(|e| vk_err("vkCreateImageView", e))?;
+        self.views.insert(view_key, view);
+        Ok(view)
+    }
+
+    /// Destroys all cached `VkImageView`s, the `VkImage`, and frees its `VkDeviceMemory`.
+    pub(crate) fn destroy(self, dev: &ash::Device) {
+        for (_, view) in self.views {
+            // SAFETY: Device is idle / no GPU work references `view`.
+            unsafe { dev.destroy_image_view(view, None) };
+        }
+        if self.image != vk::Image::null() {
+            // SAFETY: Device is idle / no GPU work references `self.image`.
+            unsafe { dev.destroy_image(self.image, None) };
+        }
+        if self.memory != vk::DeviceMemory::null() {
+            // SAFETY: `self.memory` is no longer bound to any live image.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+    }
+}
+
+/// LRU-bounded table of resident Color RT and Depth/Stencil ZETA surfaces.
+pub(crate) struct ResidentSurfaceTable {
+    entries: HashMap<ResidentSurfaceKey, ResidentSurfaceEntry>,
+    total_bytes: usize,
+    seq: u64,
+    next_image_id: u64,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl Default for ResidentSurfaceTable {
+    fn default() -> Self {
+        Self::with_limits(RESIDENT_SURFACE_MAX_BYTES, RESIDENT_SURFACE_MAX_ENTRIES)
+    }
+}
+
+impl ResidentSurfaceTable {
+    #[must_use]
+    pub(crate) fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            seq: 0,
+            next_image_id: 1,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[must_use]
+    pub(crate) fn dirty_count(&self) -> u64 {
+        let count = self.entries.values().filter(|e| e.dirty_on_gpu).count();
+        u64::try_from(count).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn allocate_image_id(&mut self) -> u64 {
+        let id = self.next_image_id;
+        self.next_image_id = self.next_image_id.saturating_add(1);
+        if self.next_image_id == 0 {
+            self.next_image_id = 1;
+        }
+        id
+    }
+
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, key: &ResidentSurfaceKey) -> Option<&ResidentSurfaceEntry> {
+        self.entries.get(key)
+    }
+
+    pub(crate) fn get_mut(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Option<&mut ResidentSurfaceEntry> {
+        self.entries.get_mut(key)
+    }
+
+    pub(crate) fn touch(&mut self, key: &ResidentSurfaceKey) {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used_seq = seq;
+        }
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &ResidentSurfaceEntry> {
+        self.entries.values()
+    }
+
+    #[must_use]
+    pub(crate) fn find_by_image_id(&self, image_id: u64) -> Option<&ResidentSurfaceEntry> {
+        self.entries.values().find(|e| e.image_id == image_id)
+    }
+
+    pub(crate) fn find_by_image_id_mut(
+        &mut self,
+        image_id: u64,
+    ) -> Option<&mut ResidentSurfaceEntry> {
+        self.entries.values_mut().find(|e| e.image_id == image_id)
+    }
+
+    /// Returns all keys whose physical ranges overlap `phys_ranges`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn find_overlapping_phys_ranges(
+        &self,
+        phys_ranges: &[(u64, u64)],
+    ) -> Vec<ResidentSurfaceKey> {
+        self.entries
+            .keys()
+            .filter(|k| ranges_overlap(&k.phys_ranges, phys_ranges))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns keys of all dirty surfaces, optionally filtered to those overlapping `phys_ranges`.
+    #[must_use]
+    pub(crate) fn find_dirty_keys(
+        &self,
+        phys_ranges: Option<&[(u64, u64)]>,
+    ) -> Vec<ResidentSurfaceKey> {
+        self.entries
+            .iter()
+            .filter(|(k, e)| {
+                e.dirty_on_gpu && phys_ranges.is_none_or(|r| ranges_overlap(&k.phys_ranges, r))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Evicts clean LRU entries until `incoming_bytes` and one new entry fit within budget,
+    /// returning evicted entries so the caller can tear down their Vulkan handles.
+    /// Dirty entries (`dirty_on_gpu == true`) are never evicted without landing first (`[D1]`).
+    pub(crate) fn evict_for(&mut self, incoming_bytes: usize) -> Vec<ResidentSurfaceEntry> {
+        let mut evicted = Vec::new();
+        while (self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| !e.dirty_on_gpu)
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone())
+        {
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
+                evicted.push(removed);
+            }
+        }
+        evicted
+    }
+
+    /// Inserts `entry`, replacing any existing entry with the same key and evicting LRU entries if needed.
+    /// Returns any replaced or evicted entries for Vulkan handle teardown.
+    pub(crate) fn insert_or_replace(
+        &mut self,
+        mut entry: ResidentSurfaceEntry,
+    ) -> Vec<ResidentSurfaceEntry> {
+        let mut retired = Vec::new();
+        if let Some(prev) = self.entries.remove(&entry.key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.footprint_bytes);
+            retired.push(prev);
+        }
+        retired.extend(self.evict_for(entry.footprint_bytes));
+        entry.last_used_seq = self.next_seq();
+        self.total_bytes = self.total_bytes.saturating_add(entry.footprint_bytes);
+        self.entries.insert(entry.key.clone(), entry);
+        retired
+    }
+
+    /// Destroys all resident surface views, images, and memory allocations.
+    pub(crate) fn destroy(&mut self, dev: &ash::Device) {
+        for (_, entry) in self.entries.drain() {
+            entry.destroy(dev);
+        }
+        self.total_bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viberden_gpu_core::GpuVAddrRange;
+    use viberden_gpu_core::maxwell::Maxwell3dSurfaceLayout;
+    use viberden_types::{ByteLen, GpuVAddr};
+
+    fn dummy_key(phys_start: u64, len: u64, is_depth_stencil: bool) -> ResidentSurfaceKey {
+        ResidentSurfaceKey {
+            phys_ranges: vec![(phys_start, len)],
+            width: 64,
+            height: 64,
+            bpp_bytes: 4,
+            layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil,
+        }
+    }
+
+    fn dummy_entry(
+        phys_start: u64,
+        len: u64,
+        footprint_bytes: usize,
+        dirty_on_gpu: bool,
+        image_id: u64,
+        is_depth_stencil: bool,
+    ) -> ResidentSurfaceEntry {
+        ResidentSurfaceEntry {
+            key: dummy_key(phys_start, len, is_depth_stencil),
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            base_format: if is_depth_stencil {
+                vk::Format::D32_SFLOAT
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            },
+            current_layout: vk::ImageLayout::UNDEFINED,
+            views: HashMap::new(),
+            dirty_on_gpu,
+            producer_gen: 1,
+            image_id,
+            region_write_epoch: None,
+            page_stamps: Vec::new(),
+            packing_meta: ResidentSurfacePackingMeta::Color {
+                rt: Maxwell3dRenderTarget {
+                    slot: 0,
+                    address: GpuVAddr::new(0x1000_0000),
+                    width: 256,
+                    height: 64,
+                    depth: 1,
+                    format: 0xD5,
+                    layout: Maxwell3dSurfaceLayout::Linear,
+                    range: GpuVAddrRange::new(GpuVAddr::new(0x1000_0000), ByteLen::new(256 * 64))
+                        .unwrap(),
+                },
+                effective_format: MaxwellRtFormat::A8B8G8R8Unorm,
+            },
+            footprint_bytes,
+            last_used_seq: 0,
+        }
+    }
+
+    #[test]
+    fn normalize_and_overlap_phys_ranges() {
+        let mut ranges = vec![
+            (0x3000, 0x1000),
+            (0x1000, 0x1000),
+            (0x2000, 0x1000),
+            (0x9000, 0),
+        ];
+        normalize_phys_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(0x1000, 0x3000)]);
+        assert!(ranges_overlap(&ranges, &[(0x3800, 0x100)]));
+        assert!(!ranges_overlap(&ranges, &[(0x4000, 0x1000)]));
+        assert!(!ranges_overlap(&ranges, &[(0x1000, 0)]));
+    }
+
+    #[test]
+    fn lru_eviction_prefers_clean_and_respects_budget() {
+        let mut table = ResidentSurfaceTable::with_limits(1024, 3);
+        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 400, true, 1, false));
+        assert!(r0.is_empty());
+        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 400, false, 2, false));
+        assert!(r1.is_empty());
+        // Adding 400 bytes exceeds 1024 -> should evict clean entry (image_id=2) over dirty (image_id=1).
+        let r2 = table.insert_or_replace(dummy_entry(0x3000, 256, 400, false, 3, true));
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].image_id, 2);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.total_bytes(), 800);
+        assert_eq!(table.dirty_count(), 1);
+
+        let overlap = table.find_overlapping_phys_ranges(&[(0x3080, 64)]);
+        assert_eq!(overlap.len(), 1);
+        assert!(overlap[0].is_depth_stencil);
+
+        let dirty = table.find_dirty_keys(None);
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].phys_ranges, vec![(0x1000, 256)]);
+    }
+
+    #[test]
+    fn evict_for_never_evicts_dirty_entries() {
+        let mut table = ResidentSurfaceTable::with_limits(512, 2);
+        let r0 = table.insert_or_replace(dummy_entry(0x1000, 256, 300, true, 1, false));
+        assert!(r0.is_empty());
+        let r1 = table.insert_or_replace(dummy_entry(0x2000, 256, 300, true, 2, false));
+        assert!(
+            r1.is_empty(),
+            "dirty entries must never be evicted by evict_for without landing"
+        );
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.dirty_count(), 2);
+    }
+}

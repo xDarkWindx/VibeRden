@@ -445,11 +445,39 @@ pub(crate) fn create_2d_image_and_mem_with_samples(
     usage: vk::ImageUsageFlags,
     samples: vk::SampleCountFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    create_2d_image_mutable_with_formats(ctx, width, height, vk_format, &[], samples, usage)
+}
+
+/// Returns the compatible view format list for sRGB/UNORM aliasing on a single `VkImage`.
+pub(crate) const fn compatible_formats_for(format: vk::Format) -> &'static [vk::Format] {
+    match format {
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+            &[vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]
+        }
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+            &[vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]
+        }
+        _ => &[],
+    }
+}
+
+/// Creates a 2D `DEVICE_LOCAL` image with optional `MUTABLE_FORMAT` + `VkImageFormatListCreateInfo`
+/// when `compatible_formats.len() > 1` so sRGB/UNORM alias views can share one `VkImage`.
+pub(crate) fn create_2d_image_mutable_with_formats(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    vk_format: vk::Format,
+    compatible_formats: &[vk::Format],
+    sample_count: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
     let (h, dev) = dev_handles(ctx)?;
-    let img_info = vk::ImageCreateInfo::default()
+    let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
+    let mut img_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(vk_format)
         .extent(vk::Extent3D {
@@ -459,11 +487,16 @@ pub(crate) fn create_2d_image_and_mem_with_samples(
         })
         .mip_levels(1)
         .array_layers(1)
-        .samples(samples)
+        .samples(sample_count)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    if compatible_formats.len() > 1 {
+        img_info = img_info
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut format_list);
+    }
     // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
     let image =
         unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;

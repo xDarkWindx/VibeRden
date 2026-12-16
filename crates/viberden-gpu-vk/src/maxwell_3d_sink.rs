@@ -38,19 +38,22 @@ use viberden_shader::{
     MaxwellHeader, ShaderCacheKey, ShaderStage, SsboBinding, TexTarget, Texture2dBinding,
     TranslateConfig, TranslateResult, texture_2d_descriptor_binding, translate_maxwell_to_spirv,
 };
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
+use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use crate::kepler_compute_sink::{
     StorageImageWriteback, compute_tic_guest_footprint, validate_compute_tic_view,
     validate_storage_image_format_compat, write_storage_image_readback_to_bus,
 };
 use crate::maxwell_3d::{
-    DrawKind, FusedDrawRequest, MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor, Maxwell3dDrawDesc,
-    Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup,
-    Maxwell3dStorageImageInput, Maxwell3dTessellationStages, Maxwell3dTopology,
-    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor,
+    Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig,
+    Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
+    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    PipelineCacheIdentity, is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk,
+    PipelineCacheIdentity, ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq,
+    ResidentDrawOutput, ResidentDrawRequest, ResidentRtAttachmentReq, ResidentSurfaceReadbackBytes,
+    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq,
+    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk, map_rt_format_to_vk,
     map_tic_format_to_vk, map_zeta_format_to_host_depth, save_pipeline_cache_to_disk,
     tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
 };
@@ -64,6 +67,10 @@ use crate::maxwell_3d_state::{
 };
 use crate::rdc_capture::{RdcCapture, RdcCaptureStep};
 use crate::renderdoc_api::RenderDocApi;
+use crate::resident_surfaces::{
+    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta, normalize_phys_ranges,
+    ranges_overlap,
+};
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
 /// Maximum Maxwell SASS code bytes fetched after the 80-byte SPH header (`64 KiB`).
@@ -2087,7 +2094,11 @@ impl TextureDecodeCache {
                         return Ok(entry.decoded.clone());
                     }
                     if !entry.page_stamps.is_empty()
-                        && bus.validate_gpu_page_epochs(&entry.page_stamps)
+                        && bus.validate_gpu_page_epochs_for_range(
+                            tic.address,
+                            ByteLen::new(footprint),
+                            &entry.page_stamps,
+                        )
                     {
                         entry.write_epoch = Some(cur_epoch);
                         entry.last_used = seq;
@@ -2311,6 +2322,122 @@ fn make_null_decoded_texture_2d(
     }
 }
 
+struct ResidentTexLookupCtx<'a> {
+    snapshots: &'a [ResidentSurfaceSnapshot],
+    active_write_ranges: &'a [(u64, u64)],
+    out_bindings: Vec<(ResidentTexBinding, bool)>,
+    as_tex_hits: &'a AtomicU64,
+    feedback_copies: &'a AtomicU64,
+}
+
+fn vk_formats_alias_compatible(a: vk::Format, b: vk::Format) -> bool {
+    if a == b {
+        return true;
+    }
+    let compat = crate::resources::compatible_formats_for(a);
+    !compat.is_empty() && compat.contains(&b)
+}
+
+fn try_resolve_resident_tex_binding(
+    tic: &TicDescriptor,
+    stage: ShaderStage,
+    slot: u32,
+    sampler: Maxwell3dSamplerConfig,
+    ctx: &mut ResidentTexLookupCtx<'_>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<bool, GpuExecError> {
+    if tic.texture_type != TextureType::Texture2D || tic.msaa_mode != MsaaMode::Msaa1x1 {
+        return Ok(false);
+    }
+    let Some(footprint) = compute_tic_cache_footprint(tic) else {
+        return Ok(false);
+    };
+    let Ok(vk_format) = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb) else {
+        return Ok(false);
+    };
+    let mut phys_ranges = Vec::new();
+    bus.resolve_gpu_physical_ranges(tic.address, ByteLen::new(footprint), &mut phys_ranges)?;
+    normalize_phys_ranges(&mut phys_ranges);
+    if phys_ranges.is_empty() {
+        return Ok(false);
+    }
+    for snap in ctx.snapshots {
+        if !ranges_overlap(&snap.key.phys_ranges, &phys_ranges) {
+            continue;
+        }
+        if snap.key.width != tic.width || snap.key.height != tic.height {
+            continue;
+        }
+        if snap.key.is_depth_stencil {
+            let depth_compatible = tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH
+                || matches!(
+                    vk_format,
+                    vk::Format::D32_SFLOAT
+                        | vk::Format::D24_UNORM_S8_UINT
+                        | vk::Format::D32_SFLOAT_S8_UINT
+                        | vk::Format::R32_SFLOAT
+                        | vk::Format::R32_UINT
+                        | vk::Format::X8_D24_UNORM_PACK32
+                );
+            if !depth_compatible {
+                continue;
+            }
+        } else if !vk_formats_alias_compatible(snap.base_format, vk_format) {
+            continue;
+        }
+        if !snap.dirty_on_gpu
+            && (snap.page_stamps.is_empty()
+                || !bus.validate_gpu_page_epochs_for_range(
+                    tic.address,
+                    ByteLen::new(footprint),
+                    &snap.page_stamps,
+                ))
+        {
+            continue;
+        }
+        let aspect = if snap.key.is_depth_stencil {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            tic_format_aspect(tic.format)
+        };
+        let eff_vk_format = if snap.key.is_depth_stencil {
+            snap.base_format
+        } else {
+            vk_format
+        };
+        let swizzle = tic.swizzle.map(map_tic_swizzle);
+        let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
+        let source = if is_feedback {
+            ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
+            ResidentTexSource::FeedbackCopy {
+                surface_key: snap.key.clone(),
+                vk_format: eff_vk_format,
+                aspect,
+                swizzle,
+            }
+        } else {
+            ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
+            ResidentTexSource::Direct {
+                surface_key: snap.key.clone(),
+                vk_format: eff_vk_format,
+                aspect,
+                swizzle,
+            }
+        };
+        ctx.out_bindings.push((
+            ResidentTexBinding {
+                stage,
+                slot,
+                sampler,
+                source,
+            },
+            tic.normalized_coords,
+        ));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "resolves guest bindless TIC/TSC descriptors with optional content-validated LRU cache"
@@ -2324,9 +2451,43 @@ fn fetch_maxwell_textures_2d_with_cache(
     header_pool: Maxwell3dDescriptorPool,
     sampler_pool: Maxwell3dDescriptorPool,
     bus: &mut dyn GpuMemoryBus,
+    cache: Option<&mut TextureDecodeCache>,
+    null_tex_counter: Option<&AtomicU64>,
+    scratch: Option<&mut DrawScratchBuffers>,
+) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    fetch_maxwell_textures_2d_inner(
+        stage,
+        bindings,
+        stage_cbufs,
+        tex_cb_index,
+        via_header_index,
+        header_pool,
+        sampler_pool,
+        bus,
+        cache,
+        null_tex_counter,
+        scratch,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared TIC/TSC descriptor resolver supporting both Exact and Resident RT-as-texture paths"
+)]
+fn fetch_maxwell_textures_2d_inner(
+    stage: ShaderStage,
+    bindings: &[Texture2dBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    tex_cb_index: u32,
+    via_header_index: bool,
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    bus: &mut dyn GpuMemoryBus,
     mut cache: Option<&mut TextureDecodeCache>,
     null_tex_counter: Option<&AtomicU64>,
     mut scratch: Option<&mut DrawScratchBuffers>,
+    mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     if bindings.is_empty() {
         return Ok(Vec::new());
@@ -2428,6 +2589,11 @@ fn fetch_maxwell_textures_2d_with_cache(
             out.push(make_null_decoded_texture_2d(
                 stage, slot, tex.target, sampler,
             ));
+            continue;
+        }
+        if let Some(res_ctx) = resident_ctx.as_deref_mut()
+            && try_resolve_resident_tex_binding(&tic, stage, slot, sampler, res_ctx, bus)?
+        {
             continue;
         }
 
@@ -3280,6 +3446,7 @@ struct ActiveSessionKey {
     sample_count: Maxwell3dSampleCount,
 }
 
+#[derive(Clone)]
 enum WorkerDrawKind {
     Arrays {
         vertex_count: u32,
@@ -3294,7 +3461,7 @@ enum WorkerDrawKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WorkerStorageImage {
     stage: ShaderStage,
     binding: u32,
@@ -3338,16 +3505,16 @@ fn worker_tess_stages<'a>(
     }
 }
 
-fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
-    match &req.kind {
+fn make_draw_kind(kind: &WorkerDrawKind, instance_count: u32, first_instance: u32) -> DrawKind<'_> {
+    match kind {
         WorkerDrawKind::Arrays {
             vertex_count,
             first_vertex,
         } => DrawKind::Arrays {
             vertex_count: *vertex_count,
-            instance_count: req.instance_count,
+            instance_count,
             first_vertex: *first_vertex,
-            first_instance: req.first_instance,
+            first_instance,
         },
         WorkerDrawKind::Indexed {
             indices,
@@ -3359,12 +3526,16 @@ fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
             indices,
             index_type: *index_type,
             index_count: *index_count,
-            instance_count: req.instance_count,
+            instance_count,
             first_index: *first_index,
             vertex_offset: *vertex_offset,
-            first_instance: req.first_instance,
+            first_instance,
         },
     }
+}
+
+fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
+    make_draw_kind(&req.kind, req.instance_count, req.first_instance)
 }
 
 struct WorkerDrawReq {
@@ -3392,6 +3563,61 @@ struct WorkerDrawReq {
     shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
     storage_images: Vec<WorkerStorageImage>,
     textures_2d: Vec<DecodedTexture2d>,
+    viewport: Maxwell3dViewport,
+    scissor: Maxwell3dScissor,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: Vec<BlendState>,
+    blend_constants: [f32; 4],
+    depth_bias: DepthBiasParams,
+    rasterizer_state: RasterizerState,
+    instance_count: u32,
+    first_instance: u32,
+    kind: WorkerDrawKind,
+}
+
+struct WorkerResidentClearColorReq {
+    key: ResidentSurfaceKey,
+    vk_format: vk::Format,
+    rt_format: MaxwellRtFormat,
+    clear_color: Maxwell3dClearColor,
+    initial_pixels: Option<Vec<u8>>,
+    clear_rect: Option<Maxwell3dScissor>,
+    packing_meta: ResidentSurfacePackingMeta,
+    region_write_epoch: Option<u64>,
+    page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+struct WorkerResidentClearZetaReq {
+    key: ResidentSurfaceKey,
+    depth_format: MaxwellDepthFormat,
+    clear_depth: Option<f32>,
+    clear_stencil: Option<u8>,
+    initial_depth: Option<Vec<u8>>,
+    initial_stencil: Option<Vec<u8>>,
+    clear_rect: Option<Maxwell3dScissor>,
+    packing_meta: ResidentSurfacePackingMeta,
+    region_write_epoch: Option<u64>,
+    page_stamps: Vec<(PageIndex, ContentEpoch)>,
+}
+
+struct WorkerResidentDrawReq {
+    target: ActiveSessionKey,
+    rts: Vec<ResidentRtAttachmentReq>,
+    zeta: Option<ResidentZetaAttachmentReq>,
+    resident_textures: Vec<ResidentTexBinding>,
+    normal_textures: Vec<DecodedTexture2d>,
+    vs_bytecode: Arc<[u8]>,
+    fs_bytecode: Arc<[u8]>,
+    vs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    fs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
+    topology: Maxwell3dTopology,
+    vertex_layout: Maxwell3dVertexLayout,
+    vertex_buffers: Vec<(u32, Vec<u8>)>,
+    cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
+    ssbos: Vec<(ShaderStage, u32, Vec<u8>)>,
+    shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
+    storage_images: Vec<WorkerStorageImage>,
     viewport: Maxwell3dViewport,
     scissor: Maxwell3dScissor,
     depth_state: DepthState,
@@ -3433,6 +3659,36 @@ enum WorkerMsg {
         reply: SyncSender<WorkerDrawReply>,
     },
     RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
+    QueryResidentSurfaces {
+        reply: SyncSender<Result<Vec<ResidentSurfaceSnapshot>, VkBackendError>>,
+    },
+    ResidentClear {
+        target: ActiveSessionKey,
+        color: Option<Box<WorkerResidentClearColorReq>>,
+        zeta: Option<Box<WorkerResidentClearZetaReq>>,
+        reply: SyncSender<Result<ResidentClearResult, VkBackendError>>,
+    },
+    ResidentDraw {
+        req: Box<WorkerResidentDrawReq>,
+        reply: SyncSender<Result<ResidentDrawOutput, VkBackendError>>,
+    },
+    ReadbackDirtySurfaces {
+        phys_ranges: Option<Vec<(u64, u64)>>,
+        reply: SyncSender<Result<Vec<DirtySurfaceReadback>, VkBackendError>>,
+    },
+    CheckProducerGen {
+        image_id: u64,
+        reply: SyncSender<Option<u64>>,
+    },
+    MarkSurfaceClean {
+        image_id: u64,
+        expected_producer_gen: u64,
+        reply: SyncSender<u64>,
+    },
+    ReadbackResidentSurface {
+        key: ResidentSurfaceKey,
+        reply: SyncSender<Result<Option<ResidentSurfaceReadbackBytes>, VkBackendError>>,
+    },
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
@@ -3477,6 +3733,7 @@ struct WorkerState {
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     oob_vertex_index_draws: Arc<AtomicU64>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
+    dirty_surface_count: Arc<AtomicU64>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -3758,6 +4015,7 @@ impl WorkerState {
         ))
     }
 
+<<<<<<< HEAD
     fn handle_rdc_capture(&mut self, capture: &Arc<RdcCapture>, step: RdcCaptureStep) {
         // Without a session there is no device to capture yet: the step stays due.
         let Some(instance) = self
@@ -3791,6 +4049,148 @@ impl WorkerState {
         }
     }
 
+    fn handle_resident_clear(
+        &mut self,
+        target: &ActiveSessionKey,
+        color: Option<&WorkerResidentClearColorReq>,
+        zeta: Option<&WorkerResidentClearZetaReq>,
+    ) -> Result<ResidentClearResult, VkBackendError> {
+        let session = self.ensure_session(target)?;
+        let c_arg = color.map(|c| ResidentClearColorReq {
+            key: c.key.clone(),
+            vk_format: c.vk_format,
+            rt_format: c.rt_format,
+            clear_color: c.clear_color,
+            initial_pixels: c.initial_pixels.as_deref(),
+            clear_rect: c.clear_rect,
+            packing_meta: c.packing_meta.clone(),
+            region_write_epoch: c.region_write_epoch,
+            page_stamps: c.page_stamps.clone(),
+        });
+        let z_arg = zeta.map(|z| ResidentClearZetaReq {
+            key: z.key.clone(),
+            depth_format: z.depth_format,
+            clear_depth: z.clear_depth,
+            clear_stencil: z.clear_stencil,
+            initial_depth: z.initial_depth.as_deref(),
+            initial_stencil: z.initial_stencil.as_deref(),
+            clear_rect: z.clear_rect,
+            packing_meta: z.packing_meta.clone(),
+            region_write_epoch: z.region_write_epoch,
+            page_stamps: z.page_stamps.clone(),
+        });
+        let (cid, zid, dirty_count) =
+            session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref())?;
+        self.dirty_surface_count
+            .store(dirty_count, Ordering::Release);
+        Ok((cid, zid, dirty_count))
+    }
+
+    fn handle_resident_draw(
+        &mut self,
+        req: &mut WorkerResidentDrawReq,
+    ) -> Result<ResidentDrawOutput, VkBackendError> {
+        let session = self.ensure_session(&req.target)?;
+        let textures: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)> = req
+            .normal_textures
+            .iter()
+            .map(|tex| {
+                (
+                    tex.stage,
+                    tex.slot,
+                    Maxwell3dTextureUpload {
+                        vk_format: tex.vk_format,
+                        is_bc: tex.is_bc,
+                        aspect: tex.aspect,
+                        target: tex.target,
+                        width: tex.width,
+                        height: tex.height,
+                        depth: tex.depth,
+                        array_layers: tex.array_layers,
+                        mip_levels: tex.mip_levels,
+                        swizzle: tex.swizzle,
+                        mip_regions: tex.mip_regions.clone(),
+                        data: &tex.pixels,
+                        sampler: tex.sampler,
+                    },
+                    tex.content_id,
+                )
+            })
+            .collect();
+        let cbuf_refs: Vec<(ShaderStage, u32, &[u8])> = req
+            .cbufs
+            .iter()
+            .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
+            .collect();
+        let vb_refs: Vec<(u32, &[u8])> = req
+            .vertex_buffers
+            .iter()
+            .map(|(binding, bytes)| (*binding, bytes.as_slice()))
+            .collect();
+        let blend0 = req.blend_states.first().copied().unwrap_or_default();
+        let extra_blends = req.blend_states.get(1..).unwrap_or(&[]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &req.vs_bytecode,
+            gs_bytecode: None,
+            fs_bytecode: &req.fs_bytecode,
+            topology: req.topology,
+            vertex_layout: &req.vertex_layout,
+            vertex_buffers: &vb_refs,
+            cbufs: &cbuf_refs,
+            viewport: req.viewport,
+            scissor: req.scissor,
+            depth_state: req.depth_state,
+            stencil_state: req.stencil_state,
+            blend_state: blend0,
+            rasterizer_state: req.rasterizer_state,
+        };
+        let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = req
+            .ssbos
+            .iter()
+            .map(|(stage, binding, bytes)| (*stage, *binding, bytes.as_slice()))
+            .collect();
+        let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
+        let si_refs = map_worker_storage_images(&req.storage_images);
+        let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
+        let rts = std::mem::take(&mut req.rts);
+        let zeta = req.zeta.take();
+        let resident_textures = std::mem::take(&mut req.resident_textures);
+        session.set_blend_constants(req.blend_constants);
+        session.set_depth_bias(req.depth_bias);
+        let out = crate::maxwell_3d::with_pretranslated_draw_stages(
+            req.vs_pretranslated.clone(),
+            req.fs_pretranslated.clone(),
+            || {
+                session.execute_resident_draw(&ResidentDrawRequest {
+                    rts,
+                    zeta,
+                    resident_textures,
+                    normal_textures: &textures,
+                    desc: &desc,
+                    tessellation: None,
+                    extra_blend_states: extra_blends,
+                    ssbos: &ssbo_refs,
+                    shared_ssbos: &shared_ssbo_refs,
+                    storage_images: &si_refs,
+                    kind,
+                })
+            },
+        )?;
+        let dirty_surface_count = out.dirty_surface_count;
+        let pipelines_evicted = session.pipelines_evicted();
+        let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
+        let oob_draws = session.oob_vertex_index_draws();
+        self.dirty_surface_count
+            .store(dirty_surface_count, Ordering::Release);
+        self.pipelines_evicted
+            .store(pipelines_evicted, Ordering::Relaxed);
+        self.ssbo_conservative_dirty_bytes
+            .store(ssbo_dirty, Ordering::Relaxed);
+        self.oob_vertex_index_draws
+            .store(oob_draws, Ordering::Relaxed);
+        Ok(out)
+    }
+
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -3820,6 +4220,63 @@ impl WorkerState {
                     let _ = reply.send(res);
                 }
                 WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
+                WorkerMsg::QueryResidentSurfaces { reply } => {
+                    let res = Ok(self
+                        .session
+                        .as_ref()
+                        .map_or_else(Vec::new, Maxwell3dVkSession::resident_surface_snapshots));
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::ResidentClear {
+                    target,
+                    color,
+                    zeta,
+                    reply,
+                } => {
+                    let res =
+                        self.handle_resident_clear(&target, color.as_deref(), zeta.as_deref());
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::ResidentDraw { mut req, reply } => {
+                    let res = self.handle_resident_draw(&mut req);
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
+                    let res = match self.session.as_mut() {
+                        Some(s) => s.readback_dirty_resident_surfaces(phys_ranges.as_deref()),
+                        None => Ok(Vec::new()),
+                    };
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::CheckProducerGen { image_id, reply } => {
+                    let gen_opt = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.resident_producer_gen(image_id));
+                    let _ = reply.send(gen_opt);
+                }
+                WorkerMsg::MarkSurfaceClean {
+                    image_id,
+                    expected_producer_gen,
+                    reply,
+                } => {
+                    let dirty_count = if let Some(s) = self.session.as_mut() {
+                        let _ = s.mark_resident_surface_clean(image_id, expected_producer_gen);
+                        s.resident_dirty_surface_count()
+                    } else {
+                        0
+                    };
+                    self.dirty_surface_count
+                        .store(dirty_count, Ordering::Release);
+                    let _ = reply.send(dirty_count);
+                }
+                WorkerMsg::ReadbackResidentSurface { key, reply } => {
+                    let res = match self.session.as_mut() {
+                        Some(s) => s.readback_resident_surface_by_key(&key),
+                        None => Ok(None),
+                    };
+                    let _ = reply.send(res);
+                }
                 WorkerMsg::Shutdown { reply } => {
                     self.close_rdc_capture();
                     self.save_pipeline_cache_if_configured();
@@ -3894,6 +4351,288 @@ pub struct VkMaxwell3dSink {
     failed_shader_dump_dir: Option<std::path::PathBuf>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
+    work_seq: WorkSeq,
+    worker_tx_shared: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    dirty_surface_count: Arc<AtomicU64>,
+    resident_rt_hits: Arc<AtomicU64>,
+    resident_rt_misses: Arc<AtomicU64>,
+    resident_rt_landings: Arc<AtomicU64>,
+    resident_rt_as_tex_hits: Arc<AtomicU64>,
+    resident_rt_feedback_copies: Arc<AtomicU64>,
+    rt_verify_mismatches: Arc<AtomicU64>,
+}
+
+/// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
+#[derive(Clone)]
+pub struct VkMaxwell3dLandHandle {
+    worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    dirty_surface_count: Arc<AtomicU64>,
+    resident_rt_landings: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for VkMaxwell3dLandHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkMaxwell3dLandHandle")
+            .field("dirty_surface_count", &self.dirty_surface_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Callback type for committing landed dirty surface bytes `(image_id, phys_writes, still_current)`.
+pub type ResidentLandCommitFn<'a> =
+    dyn FnMut(u64, &[(u64, &[u8])], bool) -> Result<bool, GpuExecError> + 'a;
+
+impl VkMaxwell3dLandHandle {
+    /// Returns the current number of dirty resident surfaces on the GPU (lock-free atomic).
+    #[must_use]
+    pub fn dirty_surface_count(&self) -> u64 {
+        self.dirty_surface_count.load(Ordering::Acquire)
+    }
+
+    /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
+    /// committing guest writes via `commit(image_id, writes, still_current)`.
+    pub fn land_overlapping_phys_ranges_with(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        commit: &mut ResidentLandCommitFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if phys_ranges.is_empty() || self.dirty_surface_count() == 0 {
+            return Ok(0);
+        }
+        self.land_filtered_with(Some(phys_ranges.to_vec()), commit)
+    }
+
+    /// Lands all dirty resident surfaces to guest RAM via `commit(image_id, writes, still_current)`.
+    pub fn land_all_dirty_surfaces_with(
+        &self,
+        commit: &mut ResidentLandCommitFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        if self.dirty_surface_count() == 0 {
+            return Ok(0);
+        }
+        self.land_filtered_with(None, commit)
+    }
+
+    /// Lands all dirty resident surfaces whose physical backing overlaps `ranges`.
+    pub fn land_overlapping_phys_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<u64, GpuExecError> {
+        self.land_overlapping_phys_ranges_with(ranges, &mut |id, writes, still_current| {
+            bus.land_gpu_image_producer_ranges(id, writes, still_current)
+        })
+    }
+
+    /// Lands all dirty resident surfaces to guest RAM.
+    pub fn land_all_dirty_surfaces(&self, bus: &mut dyn GpuMemoryBus) -> Result<u64, GpuExecError> {
+        self.land_all_dirty_surfaces_with(&mut |id, writes, still_current| {
+            bus.land_gpu_image_producer_ranges(id, writes, still_current)
+        })
+    }
+
+    fn land_filtered_with(
+        &self,
+        phys_ranges: Option<Vec<(u64, u64)>>,
+        commit: &mut ResidentLandCommitFn<'_>,
+    ) -> Result<u64, GpuExecError> {
+        let tx = {
+            let guard = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(0);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(WorkerMsg::ReadbackDirtySurfaces {
+                phys_ranges,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(0);
+        }
+        let readbacks = reply_rx
+            .recv()
+            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
+            .map_err(|e| vk_err_to_exec_err(&e))?;
+
+        let mut landed = 0u64;
+        for rb in readbacks {
+            let guest_bytes = pack_dirty_surface_for_guest(&rb)?;
+            let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(rb.key.phys_ranges.len());
+            let mut offset = 0usize;
+            for &(phys_start, range_len) in &rb.key.phys_ranges {
+                if offset >= guest_bytes.len() {
+                    break;
+                }
+                let take = usize::try_from(range_len)
+                    .unwrap_or(usize::MAX)
+                    .min(guest_bytes.len().saturating_sub(offset));
+                if take > 0
+                    && let Some(end) = offset.checked_add(take)
+                    && let Some(slice) = guest_bytes.get(offset..end)
+                {
+                    writes.push((phys_start, slice));
+                    offset = end;
+                }
+            }
+            let (gen_tx, gen_rx) = mpsc::sync_channel(1);
+            let still_current = if tx
+                .send(WorkerMsg::CheckProducerGen {
+                    image_id: rb.image_id,
+                    reply: gen_tx,
+                })
+                .is_ok()
+            {
+                gen_rx.recv().ok().flatten() == Some(rb.producer_gen)
+            } else {
+                false
+            };
+            let committed = commit(rb.image_id, &writes, still_current)?;
+            if committed && still_current {
+                let (clean_tx, clean_rx) = mpsc::sync_channel(1);
+                if tx
+                    .send(WorkerMsg::MarkSurfaceClean {
+                        image_id: rb.image_id,
+                        expected_producer_gen: rb.producer_gen,
+                        reply: clean_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = clean_rx.recv();
+                }
+                self.resident_rt_landings.fetch_add(1, Ordering::Relaxed);
+                landed = landed.saturating_add(1);
+            }
+        }
+        Ok(landed)
+    }
+}
+
+fn pack_dirty_surface_for_guest(rb: &DirtySurfaceReadback) -> Result<Vec<u8>, GpuExecError> {
+    match &rb.packing_meta {
+        ResidentSurfacePackingMeta::Color { rt, .. } => {
+            let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
+            let row_bytes = pixel_width
+                .checked_mul(format.bytes_per_pixel())
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            match rt.layout {
+                Maxwell3dSurfaceLayout::Linear => {
+                    let pitch_usize = usize::try_from(rt.width)
+                        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                    let row_usize = usize::try_from(row_bytes)
+                        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                    if pitch_usize == row_usize {
+                        Ok(rb.color_or_depth_bytes.clone())
+                    } else {
+                        let total = pitch_usize
+                            .checked_mul(usize::try_from(rt.height).unwrap_or(0))
+                            .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                        let mut out = vec![0u8; total];
+                        for y in 0..usize::try_from(rt.height).unwrap_or(0) {
+                            let src_off = y.saturating_mul(row_usize);
+                            let dst_off = y.saturating_mul(pitch_usize);
+                            if let (Some(src_end), Some(dst_end)) = (
+                                src_off.checked_add(row_usize),
+                                dst_off.checked_add(row_usize),
+                            ) && let (Some(src), Some(dst)) = (
+                                rb.color_or_depth_bytes.get(src_off..src_end),
+                                out.get_mut(dst_off..dst_end),
+                            ) {
+                                dst.copy_from_slice(src);
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+                Maxwell3dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                } => {
+                    let footprint = block_linear_footprint_bytes(
+                        row_bytes,
+                        rt.height,
+                        1,
+                        block_height_log2,
+                        block_depth_log2,
+                    )?;
+                    let foot_usize = usize::try_from(footprint.get())
+                        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                    let mut swizzled = vec![0u8; foot_usize];
+                    let rect = BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes: row_bytes,
+                            height: rt.height,
+                            depth: 1,
+                            block_height_log2,
+                            block_depth_log2,
+                        },
+                        origin_x_bytes: 0,
+                        origin_y: 0,
+                        origin_z: 0,
+                        extent_x_bytes: row_bytes,
+                        num_lines: rt.height,
+                        pitch_linear: row_bytes,
+                        reverse_linear_rows: false,
+                    };
+                    swizzle_subrect(&mut swizzled, &rb.color_or_depth_bytes, rect)?;
+                    Ok(swizzled)
+                }
+            }
+        }
+        ResidentSurfacePackingMeta::DepthStencil { zeta } => {
+            let (zeta_fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
+            let mut raw_zeta = vec![0u8; total_usize];
+            pack_zeta_depth_stencil(
+                zeta_fmt,
+                &mut raw_zeta,
+                Some(rb.color_or_depth_bytes.as_slice()),
+                rb.stencil_bytes.as_deref(),
+            )?;
+            match zeta.layout {
+                Maxwell3dSurfaceLayout::Linear => Ok(raw_zeta),
+                Maxwell3dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                } => {
+                    let footprint = block_linear_footprint_bytes(
+                        row_bytes,
+                        zeta.height,
+                        1,
+                        block_height_log2,
+                        block_depth_log2,
+                    )?;
+                    let foot_usize = usize::try_from(footprint.get()).map_err(|_| {
+                        GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow")
+                    })?;
+                    let mut swizzled = vec![0u8; foot_usize];
+                    let rect = BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes: row_bytes,
+                            height: zeta.height,
+                            depth: 1,
+                            block_height_log2,
+                            block_depth_log2,
+                        },
+                        origin_x_bytes: 0,
+                        origin_y: 0,
+                        origin_z: 0,
+                        extent_x_bytes: row_bytes,
+                        num_lines: zeta.height,
+                        pitch_linear: row_bytes,
+                        reverse_linear_rows: false,
+                    };
+                    swizzle_subrect(&mut swizzled, &raw_zeta, rect)?;
+                    Ok(swizzled)
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -3967,7 +4706,62 @@ impl VkMaxwell3dSink {
             failed_shader_dump_dir: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
+            work_seq: WorkSeq::new(0),
+            worker_tx_shared: Arc::new(Mutex::new(None)),
+            dirty_surface_count: Arc::new(AtomicU64::new(0)),
+            resident_rt_hits: Arc::new(AtomicU64::new(0)),
+            resident_rt_misses: Arc::new(AtomicU64::new(0)),
+            resident_rt_landings: Arc::new(AtomicU64::new(0)),
+            resident_rt_as_tex_hits: Arc::new(AtomicU64::new(0)),
+            resident_rt_feedback_copies: Arc::new(AtomicU64::new(0)),
+            rt_verify_mismatches: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns a cloneable [`VkMaxwell3dLandHandle`] for on-demand landing of dirty resident surfaces.
+    #[must_use]
+    pub fn land_handle(&self) -> VkMaxwell3dLandHandle {
+        VkMaxwell3dLandHandle {
+            worker_tx: Arc::clone(&self.worker_tx_shared),
+            dirty_surface_count: Arc::clone(&self.dirty_surface_count),
+            resident_rt_landings: Arc::clone(&self.resident_rt_landings),
+        }
+    }
+
+    /// Returns cumulative resident RT/ZETA hits.
+    #[must_use]
+    pub fn resident_rt_hits(&self) -> u64 {
+        self.resident_rt_hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative resident RT/ZETA misses.
+    #[must_use]
+    pub fn resident_rt_misses(&self) -> u64 {
+        self.resident_rt_misses.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative resident RT/ZETA landings to guest RAM.
+    #[must_use]
+    pub fn resident_rt_landings(&self) -> u64 {
+        self.resident_rt_landings.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative resident RT-as-texture direct binding hits.
+    #[must_use]
+    pub fn resident_rt_as_tex_hits(&self) -> u64 {
+        self.resident_rt_as_tex_hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative resident RT feedback-loop GPU-to-GPU copies.
+    #[must_use]
+    pub fn resident_rt_feedback_copies(&self) -> u64 {
+        self.resident_rt_feedback_copies.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative `GpuResidencyMode::Verify` RT/ZETA mismatches.
+    #[must_use]
+    pub fn rt_verify_mismatches(&self) -> u64 {
+        self.rt_verify_mismatches.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -4043,6 +4837,11 @@ impl VkMaxwell3dSink {
     /// Shuts down the dedicated Vulkan worker thread cleanly, flushing any persisted
     /// `VkPipelineCache` to disk so teardown counters are immediately observable.
     pub fn shutdown_worker(&mut self) {
+        *self
+            .worker_tx_shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.dirty_surface_count.store(0, Ordering::Release);
         if let Some(mut worker) = self.worker.take() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             if worker
@@ -4407,6 +5206,7 @@ impl VkMaxwell3dSink {
             let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
             let worker_oob_draws = Arc::clone(&self.oob_vertex_index_draws);
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
+            let worker_dirty_count = Arc::clone(&self.dirty_surface_count);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -4431,11 +5231,16 @@ impl VkMaxwell3dSink {
                         ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
                         oob_vertex_index_draws: worker_oob_draws,
                         synced_device_caps: worker_synced_caps,
+                        dirty_surface_count: worker_dirty_count,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
                 })
                 .map_err(|_| GpuExecError::InvalidSurface("vk_worker_spawn_failed"))?;
+            *self
+                .worker_tx_shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(tx.clone());
             self.worker = Some(WorkerHandle {
                 tx,
                 alive,
@@ -4599,6 +5404,11 @@ impl VkMaxwell3dSink {
     /// Explicitly shuts down the dedicated Vulkan owner thread (if spawned) and returns its final
     /// [`ValidationReport`].
     pub fn finish(mut self) -> Result<ValidationReport, VkBackendError> {
+        *self
+            .worker_tx_shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.dirty_surface_count.store(0, Ordering::Release);
         let Some(mut worker) = self.worker.take() else {
             return Ok(ValidationReport::default());
         };
@@ -6469,17 +7279,360 @@ const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
     mask
 }
 
-impl Maxwell3dDrawSink for VkMaxwell3dSink {
-    fn clear(
+impl VkMaxwell3dSink {
+    fn next_work_seq(&mut self) -> WorkSeq {
+        let next = self.work_seq.get().wrapping_add(1).max(1);
+        self.work_seq = WorkSeq::new(next);
+        self.work_seq
+    }
+
+    fn pre_land_for_resident_keys(
+        &mut self,
+        target_keys: &[&ResidentSurfaceKey],
+        snapshots: &mut Vec<ResidentSurfaceSnapshot>,
+        target: &ActiveSessionKey,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let mut landed_any = false;
+        let land_handle = self.land_handle();
+        for key in target_keys {
+            let has_dirty_alias = snapshots.iter().any(|snap| {
+                snap.dirty_on_gpu
+                    && snap.key != **key
+                    && ranges_overlap(&snap.key.phys_ranges, &key.phys_ranges)
+            });
+            if has_dirty_alias
+                && land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0
+            {
+                landed_any = true;
+            }
+        }
+        let total_bytes: u64 = snapshots
+            .iter()
+            .map(|s| {
+                u64::from(s.key.width)
+                    .saturating_mul(u64::from(s.key.height))
+                    .saturating_mul(u64::from(s.key.bpp_bytes))
+            })
+            .sum();
+        let near_budget = snapshots.len() >= 120 || total_bytes >= 240 * 1024 * 1024;
+        if near_budget
+            && snapshots.iter().any(|s| s.dirty_on_gpu)
+            && land_handle.land_all_dirty_surfaces(bus)? > 0
+        {
+            landed_any = true;
+        }
+        if landed_any {
+            *snapshots = self.query_resident_surfaces(target)?;
+        }
+        Ok(())
+    }
+
+    fn query_resident_surfaces(
+        &mut self,
+        target: &ActiveSessionKey,
+    ) -> Result<Vec<ResidentSurfaceSnapshot>, GpuExecError> {
+        // Ensure worker is alive before querying.
+        let _ = self.sync_device_caps(target);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker()?
+            .send(WorkerMsg::QueryResidentSurfaces { reply: reply_tx });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        self.finish_worker_reply(reply_rx.recv())
+    }
+
+    fn readback_resident_surface_for_verify(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Result<Option<ResidentSurfaceReadbackBytes>, GpuExecError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker()?
+            .send(WorkerMsg::ReadbackResidentSurface {
+                key: key.clone(),
+                reply: reply_tx,
+            });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        self.finish_worker_reply(reply_rx.recv())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resident clear path handles color RT and/or ZETA with optional Verify oracle check"
+    )]
+    fn resident_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS || cmd.layer != 0 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_clear_unsupported_mode",
-            });
+        let req_mask = clear_color_mask(cmd);
+        let any_color = req_mask != 0;
+        let any_ds = cmd.clear_z || cmd.clear_s;
+        if !any_color && !any_ds {
+            return Ok(());
         }
+        let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
+        let clear_stencil = cmd.clear_s.then_some(cmd.clear_stencil.to_le_bytes()[0]);
+
+        let (rt_opt, pixel_width, height, format_opt) = if any_color {
+            let rt = cmd
+                .rt
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
+            let (pw, raw_fmt) = rt_pixel_width_and_format(&rt)?;
+            let fmt = raw_fmt.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
+            if any_ds {
+                validate_zeta_matches(
+                    cmd.zeta,
+                    pw,
+                    rt.height,
+                    rt.range,
+                    cmd.clear_z,
+                    cmd.clear_s,
+                    bus,
+                )?;
+            }
+            (Some(rt), pw, rt.height, Some(fmt))
+        } else {
+            let zeta = cmd
+                .zeta
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+            validate_zeta_capabilities(zeta.format, cmd.clear_z, cmd.clear_s)?;
+            (None, zeta.width, zeta.height, None)
+        };
+        if cmd.clear_z && !(0.0..=1.0).contains(&cmd.clear_depth) {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_clear_depth",
+            ));
+        }
+        let Some(rect) = resolve_clear_rect(
+            cmd.scissor,
+            cmd.window_origin,
+            cmd.surface_clip,
+            pixel_width,
+            height,
+        ) else {
+            return Ok(());
+        };
+        let is_full_rect = is_full_target_rect(rect, pixel_width, height);
+
+        let session_fmt = format_opt.unwrap_or(MaxwellRtFormat::A8B8G8R8Unorm);
+        let depth_fmt = cmd
+            .zeta
+            .map(|z| decode_supported_zeta_format(z.format).and_then(map_zeta_host_depth))
+            .transpose()?;
+        let target = ActiveSessionKey {
+            width: pixel_width,
+            height,
+            formats: vec![session_fmt],
+            depth_format: depth_fmt,
+            sample_count: Maxwell3dSampleCount::S1,
+        };
+        let mut snapshots = self.query_resident_surfaces(&target)?;
+
+        let pre_color_key = if let (Some(rt), Some(fmt)) = (rt_opt, format_opt) {
+            let physical_mask = fmt.physical_channel_mask();
+            let effective_mask = req_mask & physical_mask;
+            if effective_mask != 0 {
+                if effective_mask != physical_mask {
+                    return self.exact_clear(cmd, bus);
+                }
+                Some(build_rt_resident_key(&rt, fmt, bus)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pre_zeta_key = if any_ds {
+            let zeta = cmd
+                .zeta
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+            Some(build_zeta_resident_key(&zeta, bus)?)
+        } else {
+            None
+        };
+        {
+            let mut target_keys = Vec::new();
+            if let Some((ref k, _)) = pre_color_key {
+                target_keys.push(k);
+            }
+            if let Some((ref k, _)) = pre_zeta_key {
+                target_keys.push(k);
+            }
+            self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+        }
+
+        let mut color_req: Option<Box<WorkerResidentClearColorReq>> = None;
+        let mut color_key_for_verify: Option<(ResidentSurfaceKey, Maxwell3dClearColor)> = None;
+
+        if let (Some(rt), Some(fmt), Some((key, footprint))) = (rt_opt, format_opt, pre_color_key) {
+            {
+                let clear_color = match fmt.numeric() {
+                    RenderTargetNumericClass::Uint => {
+                        Maxwell3dClearColor::Uint(cmd.clear_color_bits)
+                    }
+                    RenderTargetNumericClass::Sint => {
+                        Maxwell3dClearColor::Sint(cmd.clear_color_bits.map(u32::cast_signed))
+                    }
+                    RenderTargetNumericClass::Float
+                    | RenderTargetNumericClass::Unorm
+                    | RenderTargetNumericClass::Snorm
+                    | RenderTargetNumericClass::Srgb => Maxwell3dClearColor::Float(cmd.clear_color),
+                };
+                let snap = snapshots.iter().find(|s| s.key == key);
+                let is_hit = snap.is_some_and(|s| {
+                    s.dirty_on_gpu
+                        || (!s.page_stamps.is_empty()
+                            && bus.validate_gpu_page_epochs_for_range(
+                                rt.address,
+                                ByteLen::new(footprint),
+                                &s.page_stamps,
+                            ))
+                });
+                let mut page_stamps = Vec::new();
+                let initial_pixels = if is_hit {
+                    self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(Some(stamps)) =
+                        bus.arm_ro_gpu_range(rt.address, ByteLen::new(footprint))
+                    {
+                        page_stamps = stamps;
+                    }
+                    if is_full_rect {
+                        None
+                    } else {
+                        Some(read_rt_pixels_from_bus(&rt, bus)?)
+                    }
+                };
+                let vk_format = map_rt_format_to_vk(fmt);
+                let region_write_epoch =
+                    bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(footprint));
+                if self.config.residency_mode == GpuResidencyMode::Verify && is_full_rect {
+                    color_key_for_verify = Some((key.clone(), clear_color));
+                }
+                color_req = Some(Box::new(WorkerResidentClearColorReq {
+                    key,
+                    vk_format,
+                    rt_format: fmt,
+                    clear_color,
+                    initial_pixels,
+                    clear_rect: (!is_full_rect).then_some(rect),
+                    packing_meta: ResidentSurfacePackingMeta::Color {
+                        rt,
+                        effective_format: fmt,
+                    },
+                    region_write_epoch,
+                    page_stamps,
+                }));
+            }
+        }
+
+        let mut zeta_req: Option<Box<WorkerResidentClearZetaReq>> = None;
+        if let Some((key, footprint)) = pre_zeta_key {
+            let zeta = cmd
+                .zeta
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+            let zfmt = decode_supported_zeta_format(zeta.format)?;
+            let host_depth_fmt = map_zeta_host_depth(zfmt)?;
+            let snap = snapshots.iter().find(|s| s.key == key);
+            let is_hit = snap.is_some_and(|s| {
+                s.dirty_on_gpu
+                    || (!s.page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(
+                            zeta.address,
+                            ByteLen::new(footprint),
+                            &s.page_stamps,
+                        ))
+            });
+            let mut page_stamps = Vec::new();
+            let (initial_depth, initial_stencil) = if is_hit {
+                self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+                (None, None)
+            } else {
+                self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                if let Ok(Some(stamps)) =
+                    bus.arm_ro_gpu_range(zeta.address, ByteLen::new(footprint))
+                {
+                    page_stamps = stamps;
+                }
+                if is_full_rect && cmd.clear_z && (cmd.clear_s || !zfmt.has_stencil()) {
+                    (None, None)
+                } else {
+                    let (zeta_fmt, raw_zeta, _) =
+                        read_zeta_raw_with_swizzled(&zeta, bus, Some(&mut self.scratch_buffers))?;
+                    let (d, s) =
+                        unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, true, zfmt.has_stencil())?;
+                    self.scratch_buffers.return_zeta_linear(raw_zeta);
+                    (d, s)
+                }
+            };
+            let region_write_epoch =
+                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint));
+            zeta_req = Some(Box::new(WorkerResidentClearZetaReq {
+                key,
+                depth_format: host_depth_fmt,
+                clear_depth,
+                clear_stencil,
+                initial_depth,
+                initial_stencil,
+                clear_rect: (!is_full_rect).then_some(rect),
+                packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta },
+                region_write_epoch,
+                page_stamps,
+            }));
+        }
+
+        let color_phys = color_req.as_ref().map(|c| c.key.phys_ranges.clone());
+        let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClear {
+            target: target.clone(),
+            color: color_req,
+            zeta: zeta_req,
+            reply: reply_tx,
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let (color_id, zeta_id, dirty_count) = self.finish_worker_reply(reply_rx.recv())?;
+        self.dirty_surface_count
+            .store(dirty_count, Ordering::Release);
+
+        let work_seq = self.next_work_seq();
+        if let (Some((img_id, _)), Some(phys)) = (color_id, color_phys) {
+            bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
+        }
+        if let (Some((img_id, _)), Some(phys)) = (zeta_id, zeta_phys) {
+            bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
+        }
+
+        if let Some((verify_key, verify_cc)) = color_key_for_verify {
+            let exact_pixels = self.send_clear(target, verify_cc, None, None)?;
+            if let Some((res_pixels, _)) = self.readback_resident_surface_for_verify(&verify_key)?
+                && exact_pixels != res_pixels
+            {
+                self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn exact_clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
         let req_mask = clear_color_mask(cmd);
         let any_color = req_mask != 0;
         let any_ds = cmd.clear_z || cmd.clear_s;
@@ -6601,6 +7754,513 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
     }
 
     #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "resident draw path orchestrates RT/ZETA residency, RT-as-texture, feedback copy, and Verify oracle"
+    )]
+    fn resident_draw(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        ctx: &ValidatedDrawContext,
+        topology: Maxwell3dTopology,
+        viewport: Maxwell3dViewport,
+        scissor: Maxwell3dScissor,
+        depth_state: DepthState,
+        blend_states: Vec<BlendState>,
+        (vs_key, vs_tr, vs_bytecode): CachedStageTranslation,
+        (fs_key, fs_tr, fs_bytecode): CachedStageTranslation,
+        vertex_layout: Maxwell3dVertexLayout,
+        lower_left_frag_coord_height_bits: Option<u32>,
+        fixed_point_size_bits: Option<u32>,
+        invert_point_coord_y: bool,
+        alpha_test: Option<viberden_shader::AlphaTestConfig>,
+        cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
+        fetched_ssbos: FetchedDrawSsbos,
+        (storage_images, storage_img_writebacks, storage_img_ranges): (
+            Vec<WorkerStorageImage>,
+            Vec<StorageImageWriteback>,
+            Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+        ),
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let need_depth =
+            depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
+        let need_ds = need_depth || ctx.stencil_state.enable;
+        let depth_format = if need_ds {
+            let z = cmd
+                .zeta
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+            let zfmt = decode_supported_zeta_format(z.format)?;
+            map_zeta_host_depth(zfmt)?
+        } else {
+            MaxwellDepthFormat::D32SfloatS8Uint
+        };
+
+        let target = ActiveSessionKey {
+            width: ctx.pixel_width,
+            height: ctx.height,
+            formats: ctx.formats.clone(),
+            depth_format: Some(depth_format),
+            sample_count: Maxwell3dSampleCount::S1,
+        };
+        let mut snapshots = self.query_resident_surfaces(&target)?;
+
+        let mut rt_keys = Vec::with_capacity(ctx.rts.len());
+        let mut active_write_ranges = Vec::new();
+        for (rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
+            let (key, footprint) = build_rt_resident_key(rt, fmt, bus)?;
+            active_write_ranges.extend_from_slice(&key.phys_ranges);
+            rt_keys.push((key, footprint, *rt, fmt));
+        }
+
+        let zeta_key_info = if need_ds {
+            let zeta = cmd
+                .zeta
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+            let (key, footprint) = build_zeta_resident_key(&zeta, bus)?;
+            // Any ZETA bound as DEPTH_STENCIL_ATTACHMENT_OPTIMAL (even read-only) requires
+            // FeedbackCopy when sampled by the shader to avoid layout/feedback hazard (`[B2]`).
+            active_write_ranges.extend_from_slice(&key.phys_ranges);
+            Some((key, footprint, zeta))
+        } else {
+            None
+        };
+        {
+            let mut target_keys: Vec<&ResidentSurfaceKey> =
+                rt_keys.iter().map(|(k, _, _, _)| k).collect();
+            if let Some((ref zk, _, _)) = zeta_key_info {
+                target_keys.push(zk);
+            }
+            self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+        }
+
+        let mut res_tex_ctx = ResidentTexLookupCtx {
+            snapshots: &snapshots,
+            active_write_ranges: &active_write_ranges,
+            out_bindings: Vec::new(),
+            as_tex_hits: &self.resident_rt_as_tex_hits,
+            feedback_copies: &self.resident_rt_feedback_copies,
+        };
+        let mut normal_textures = fetch_maxwell_textures_2d_inner(
+            ShaderStage::Vertex,
+            &vs_tr.resources.textures_2d,
+            &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
+            cmd.bindless_texture_cb_slot,
+            ctx.via_header_index,
+            cmd.tic_pool,
+            cmd.tsc_pool,
+            bus,
+            Some(&mut self.texture_cache),
+            Some(&self.null_texture_bindings),
+            Some(&mut self.scratch_buffers),
+            Some(&mut res_tex_ctx),
+        )?;
+        let mut fs_normal_textures = fetch_maxwell_textures_2d_inner(
+            ShaderStage::Fragment,
+            &fs_tr.resources.textures_2d,
+            &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
+            cmd.bindless_texture_cb_slot,
+            ctx.via_header_index,
+            cmd.tic_pool,
+            cmd.tsc_pool,
+            bus,
+            Some(&mut self.texture_cache),
+            Some(&self.null_texture_bindings),
+            Some(&mut self.scratch_buffers),
+            Some(&mut res_tex_ctx),
+        )?;
+        normal_textures.append(&mut fs_normal_textures);
+        let resident_tex_with_norm = res_tex_ctx.out_bindings;
+
+        check_cross_class_storage_image_aliases(
+            &storage_img_ranges,
+            &fetched_ssbos.ranges,
+            &normal_textures,
+            &ctx.rts,
+            zeta_key_info.as_ref().map(|(_, _, z)| *z),
+            bus,
+            &mut self.ssbo_alias_rejects,
+        )?;
+
+        let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
+        let kind = resolve_worker_draw_kind(cmd, bus)?;
+
+        let (mut rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
+            cmd,
+            topology,
+            ctx.rasterizer_state,
+            fixed_point_size_bits,
+            invert_point_coord_y,
+            alpha_test,
+            lower_left_frag_coord_height_bits,
+        )?;
+        let (mut vs_unnorm, mut fs_unnorm) = compute_unnormalized_tex_masks(&normal_textures);
+        for (binding, normalized_coords) in &resident_tex_with_norm {
+            if !*normalized_coords && binding.slot < 32 {
+                let bit = 1u128 << binding.slot;
+                match binding.stage {
+                    ShaderStage::Vertex => vs_unnorm |= bit,
+                    ShaderStage::Fragment => fs_unnorm |= bit,
+                    _ => {}
+                }
+            }
+        }
+        rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
+        rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
+
+        let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
+        let mut verify_pre_rt_pixels: Vec<Vec<u8>> = Vec::new();
+        let mut resident_rts = Vec::with_capacity(rt_keys.len());
+
+        for (key, footprint, rt, fmt) in &rt_keys {
+            let snap = snapshots.iter().find(|s| s.key == *key);
+            let is_hit = snap.is_some_and(|s| {
+                s.dirty_on_gpu
+                    || (!s.page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(
+                            rt.address,
+                            ByteLen::new(*footprint),
+                            &s.page_stamps,
+                        ))
+            });
+            let mut page_stamps = Vec::new();
+            let initial_pixels = if is_hit {
+                self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+                if is_verify {
+                    let rb = self
+                        .readback_resident_surface_for_verify(key)?
+                        .map_or_else(Vec::new, |(c, _)| c);
+                    verify_pre_rt_pixels.push(rb);
+                }
+                None
+            } else {
+                self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                if let Ok(Some(stamps)) = bus.arm_ro_gpu_range(rt.address, ByteLen::new(*footprint))
+                {
+                    page_stamps = stamps;
+                }
+                let px = read_rt_pixels_from_bus(rt, bus)?;
+                if is_verify {
+                    verify_pre_rt_pixels.push(px.clone());
+                }
+                Some(px)
+            };
+            let vk_format = map_rt_format_to_vk(*fmt);
+            let region_write_epoch =
+                bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint));
+            resident_rts.push(ResidentRtAttachmentReq {
+                key: key.clone(),
+                vk_format,
+                initial_pixels,
+                packing_meta: ResidentSurfacePackingMeta::Color {
+                    rt: *rt,
+                    effective_format: *fmt,
+                },
+                region_write_epoch,
+                page_stamps,
+            });
+        }
+
+        let mut verify_pre_depth: Option<Vec<u8>> = None;
+        let mut verify_pre_stencil: Option<Vec<u8>> = None;
+        let resident_zeta = if let Some((ref key, footprint, zeta)) = zeta_key_info {
+            let snap = snapshots.iter().find(|s| s.key == *key);
+            let is_hit = snap.is_some_and(|s| {
+                s.dirty_on_gpu
+                    || (!s.page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(
+                            zeta.address,
+                            ByteLen::new(footprint),
+                            &s.page_stamps,
+                        ))
+            });
+            let mut page_stamps = Vec::new();
+            let (initial_depth, initial_stencil) = if is_hit {
+                self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+                if is_verify && let Some((d, s)) = self.readback_resident_surface_for_verify(key)? {
+                    verify_pre_depth = Some(d);
+                    verify_pre_stencil = s;
+                }
+                (None, None)
+            } else {
+                self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+                if let Ok(Some(stamps)) =
+                    bus.arm_ro_gpu_range(zeta.address, ByteLen::new(footprint))
+                {
+                    page_stamps = stamps;
+                }
+                let (zeta_fmt, raw_zeta, _) =
+                    read_zeta_raw_with_swizzled(&zeta, bus, Some(&mut self.scratch_buffers))?;
+                let (d, s) =
+                    unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, true, zeta_fmt.has_stencil())?;
+                self.scratch_buffers.return_zeta_linear(raw_zeta);
+                if is_verify {
+                    verify_pre_depth.clone_from(&d);
+                    verify_pre_stencil.clone_from(&s);
+                }
+                (d, s)
+            };
+            let region_write_epoch =
+                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint));
+            Some(ResidentZetaAttachmentReq {
+                key: key.clone(),
+                depth_format,
+                initial_depth,
+                initial_stencil,
+                packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta },
+                region_write_epoch,
+                page_stamps,
+            })
+        } else {
+            None
+        };
+
+        let resident_textures: Vec<ResidentTexBinding> =
+            resident_tex_with_norm.into_iter().map(|(b, _)| b).collect();
+
+        let verify_req = if is_verify && resident_textures.is_empty() {
+            Some(Box::new(WorkerDrawReq {
+                target: target.clone(),
+                initial_rt_pixels: verify_pre_rt_pixels,
+                initial_depth_d32: verify_pre_depth,
+                initial_stencil_u8: verify_pre_stencil,
+                readback_depth: false,
+                readback_stencil: false,
+                readback_rt_bufs: (0..target.formats.len()).map(|_| Vec::new()).collect(),
+                readback_depth_buf: None,
+                readback_stencil_buf: None,
+                vs_bytecode: Arc::clone(&vs_bytecode),
+                vs_pretranslated: vs_key.map(|k| (k, Arc::clone(&vs_tr))),
+                tcs_bytecode: None,
+                tes_bytecode: None,
+                gs_bytecode: None,
+                fs_bytecode: Arc::clone(&fs_bytecode),
+                fs_pretranslated: fs_key.map(|k| (k, Arc::clone(&fs_tr))),
+                topology,
+                vertex_layout: vertex_layout.clone(),
+                vertex_buffers: vertex_buffers.clone(),
+                cbufs: cbufs.clone(),
+                ssbos: fetched_ssbos.slices.clone(),
+                shared_ssbo_groups: fetched_ssbos.shared_groups.clone(),
+                storage_images: storage_images.clone(),
+                textures_2d: normal_textures.clone(),
+                viewport,
+                scissor,
+                depth_state,
+                stencil_state: ctx.stencil_state,
+                blend_states: blend_states.clone(),
+                blend_constants: cmd.blend_color_bits.map(f32::from_bits),
+                depth_bias,
+                rasterizer_state,
+                instance_count: cmd.instance_count,
+                first_instance: cmd.base_instance,
+                kind: kind.clone(),
+            }))
+        } else {
+            None
+        };
+
+        let req = Box::new(WorkerResidentDrawReq {
+            target,
+            rts: resident_rts,
+            zeta: resident_zeta,
+            resident_textures,
+            normal_textures,
+            vs_bytecode,
+            fs_bytecode,
+            vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
+            fs_pretranslated: fs_key.map(|k| (k, fs_tr)),
+            topology,
+            vertex_layout,
+            vertex_buffers,
+            cbufs,
+            ssbos: fetched_ssbos.slices,
+            shared_ssbo_groups: fetched_ssbos.shared_groups,
+            storage_images,
+            viewport,
+            scissor,
+            depth_state,
+            stencil_state: ctx.stencil_state,
+            blend_states,
+            blend_constants: cmd.blend_color_bits.map(f32::from_bits),
+            depth_bias,
+            rasterizer_state,
+            instance_count: cmd.instance_count,
+            first_instance: cmd.base_instance,
+            kind,
+        });
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
+            req,
+            reply: reply_tx,
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let out = self.finish_worker_reply(reply_rx.recv())?;
+        self.dirty_surface_count
+            .store(out.dirty_surface_count, Ordering::Release);
+
+        let work_seq = self.next_work_seq();
+        for ((img_id, _), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
+            bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
+        }
+        if let (Some((img_id, _)), Some((ref z_key, _, _))) = (out.zeta_id, zeta_key_info)
+            && (depth_state.write_enable || ctx.stencil_state.enable)
+        {
+            bus.mark_gpu_image_producer_ranges(img_id, &z_key.phys_ranges, work_seq)?;
+        }
+
+        for (binding, bytes) in out.ssbo_readbacks {
+            if let Some(entry) = fetched_ssbos
+                .writebacks
+                .iter()
+                .find(|e| e.binding == binding)
+            {
+                let logical = bytes
+                    .get(entry.sub_offset..)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
+                for_each_changed_byte_span(&entry.upload_logical, logical, |span| {
+                    let range = span_to_gpu_range(entry.guest_va, &span)?;
+                    let slice = logical
+                        .get(span)
+                        .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"))?;
+                    bus.write_gpu(range.gpu_va(), slice)
+                })?;
+            }
+        }
+        write_storage_image_readbacks_to_bus(
+            &storage_img_writebacks,
+            &out.storage_image_readbacks,
+            bus,
+        )?;
+
+        if let Some(v_req) = verify_req {
+            let (v_tx, v_rx) = mpsc::sync_channel(1);
+            if self
+                .ensure_worker()?
+                .send(WorkerMsg::Draw {
+                    req: v_req,
+                    reply: v_tx,
+                })
+                .is_ok()
+            {
+                let (exact_rts, _, _, _, _) = self.finish_worker_reply(v_rx.recv())?;
+                for ((key, _, _, _), exact_px) in rt_keys.iter().zip(exact_rts.iter()) {
+                    if let Some((res_px, _)) = self.readback_resident_surface_for_verify(key)?
+                        && res_px != *exact_px
+                    {
+                        self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn build_rt_resident_key(
+    rt: &Maxwell3dRenderTarget,
+    format: MaxwellRtFormat,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let (pixel_width, _) = rt_pixel_width_and_format(rt)?;
+    let bpp = format.bytes_per_pixel();
+    let row_bytes = pixel_width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let footprint = match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::from(rt.width)
+            .checked_mul(u64::from(rt.height))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            rt.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let mut phys_ranges = Vec::new();
+    bus.resolve_gpu_physical_ranges(rt.address, ByteLen::new(footprint), &mut phys_ranges)?;
+    normalize_phys_ranges(&mut phys_ranges);
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges,
+            width: pixel_width,
+            height: rt.height,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_guest(rt.layout, rt.width),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+        },
+        footprint,
+    ))
+}
+
+fn build_zeta_resident_key(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let (zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
+    let bpp = zfmt.bytes_per_pixel();
+    let footprint = match zeta.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::try_from(total_usize)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            zeta.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let mut phys_ranges = Vec::new();
+    bus.resolve_gpu_physical_ranges(zeta.address, ByteLen::new(footprint), &mut phys_ranges)?;
+    normalize_phys_ranges(&mut phys_ranges);
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges,
+            width: zeta.width,
+            height: zeta.height,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_guest(zeta.layout, row_bytes),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: true,
+        },
+        footprint,
+    ))
+}
+
+impl Maxwell3dDrawSink for VkMaxwell3dSink {
+    fn clear(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS || cmd.layer != 0 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_clear_unsupported_mode",
+            });
+        }
+        if self.config.residency_mode != GpuResidencyMode::Exact {
+            return self.resident_clear(cmd, bus);
+        }
+        self.exact_clear(cmd, bus)
+    }
+
+    #[expect(
         clippy::too_many_lines,
         reason = "orchestrates full Maxwell 3D draw validation, shader cache, resource fetch, and worker submit"
     )]
@@ -6675,6 +8335,33 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 cmd,
                 bus,
             )?;
+        if cmd.msaa_mode != viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_sink_msaa_draw",
+            });
+        }
+        if self.config.residency_mode != GpuResidencyMode::Exact {
+            return self.resident_draw(
+                cmd,
+                &ctx,
+                topology,
+                viewport,
+                scissor,
+                depth_state,
+                blend_states,
+                (vs_key, vs_tr, vs_bytecode),
+                (fs_key, fs_tr, fs_bytecode),
+                vertex_layout,
+                lower_left_frag_coord_height_bits,
+                fixed_point_size_bits,
+                invert_point_coord_y,
+                alpha_test,
+                cbufs,
+                fetched_ssbos,
+                (storage_images, storage_img_writebacks, storage_img_ranges),
+                bus,
+            );
+        }
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
             &fs_tr.resources.textures_2d,
@@ -6712,11 +8399,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
         let kind = resolve_worker_draw_kind(cmd, bus)?;
-        if cmd.msaa_mode != viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_sink_msaa_draw",
-            });
-        }
         let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) = read_all_rt_pixels(
             &ctx.rts,
             ctx.pixel_width,
@@ -21571,6 +23253,14 @@ mod tests {
                     .iter()
                     .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
             }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                self.validate_gpu_page_epochs(stamps)
+            }
         }
 
         let tex_va = 0x0040_0000u64;
@@ -21710,6 +23400,14 @@ mod tests {
                 stamps
                     .iter()
                     .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
+            }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                self.validate_gpu_page_epochs(stamps)
             }
         }
 
@@ -21881,6 +23579,14 @@ mod tests {
                 _stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
             ) -> bool {
                 false
+            }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                self.validate_gpu_page_epochs(stamps)
             }
         }
 
@@ -22074,6 +23780,14 @@ mod tests {
                     .iter()
                     .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
             }
+            fn validate_gpu_page_epochs_for_range(
+                &self,
+                _gpu_va: GpuVAddr,
+                _len: ByteLen,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                self.validate_gpu_page_epochs(stamps)
+            }
         }
 
         let tex_va = 0x0080_0000u64;
@@ -22147,5 +23861,651 @@ mod tests {
             arms_before_rearm + 1,
             "exiting Volatile must re-arm RO pages on next draw"
         );
+    }
+
+    struct ResidentTestBus {
+        inner: SparseBus,
+        phys_offset: u64,
+        producer_ranges: std::collections::HashMap<u64, (Vec<(u64, u64)>, u64)>,
+        mark_calls: u64,
+        land_calls: u64,
+        rejected_land_calls: u64,
+        write_epoch: u64,
+        page_epoch: u64,
+    }
+
+    impl ResidentTestBus {
+        fn new(phys_offset: u64) -> Self {
+            Self {
+                inner: SparseBus::default(),
+                phys_offset,
+                producer_ranges: std::collections::HashMap::new(),
+                mark_calls: 0,
+                land_calls: 0,
+                rejected_land_calls: 0,
+                write_epoch: 1,
+                page_epoch: 1,
+            }
+        }
+    }
+
+    impl GpuMemoryBus for ResidentTestBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            self.inner.read_gpu(gpu_va, dst)
+        }
+
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            self.inner.write_gpu(gpu_va, src)
+        }
+
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            self.inner.increment_syncpoint(id)
+        }
+
+        fn timestamp_ns(&self) -> u64 {
+            self.inner.timestamp_ns()
+        }
+
+        fn resolve_gpu_physical_ranges(
+            &self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+            out: &mut Vec<(u64, u64)>,
+        ) -> Result<(), GpuExecError> {
+            if len.get() == 0 {
+                return Ok(());
+            }
+            out.push((gpu_va.get().saturating_add(self.phys_offset), len.get()));
+            Ok(())
+        }
+
+        fn mark_gpu_image_producer_ranges(
+            &mut self,
+            image_id: u64,
+            phys_ranges: &[(u64, u64)],
+            work_seq: super::WorkSeq,
+        ) -> Result<(), GpuExecError> {
+            self.mark_calls = self.mark_calls.saturating_add(1);
+            self.producer_ranges
+                .insert(image_id, (phys_ranges.to_vec(), work_seq.get()));
+            Ok(())
+        }
+
+        fn land_gpu_image_producer_ranges(
+            &mut self,
+            image_id: u64,
+            writes: &[(u64, &[u8])],
+            still_current: bool,
+        ) -> Result<bool, GpuExecError> {
+            if !still_current {
+                self.rejected_land_calls = self.rejected_land_calls.saturating_add(1);
+                return Ok(false);
+            }
+            self.land_calls = self.land_calls.saturating_add(1);
+            for &(phys_addr, bytes) in writes {
+                let va = phys_addr.saturating_sub(self.phys_offset);
+                self.inner.write_bytes(va, bytes);
+            }
+            let _ = self.producer_ranges.remove(&image_id);
+            Ok(true)
+        }
+
+        fn global_write_epoch(&self) -> Option<u64> {
+            Some(self.write_epoch)
+        }
+
+        fn gmmu_mapping_generation(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn region_write_epoch_for_gpu_range(
+            &self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+        ) -> Option<u64> {
+            Some(self.write_epoch)
+        }
+
+        fn arm_ro_gpu_range(
+            &mut self,
+            gpu_va: GpuVAddr,
+            len: ByteLen,
+        ) -> Result<
+            Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>,
+            GpuExecError,
+        > {
+            let _ = len;
+            Ok(Some(vec![(
+                viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                viberden_types::ContentEpoch::new(self.page_epoch),
+            )]))
+        }
+
+        fn validate_gpu_page_epochs_for_range(
+            &self,
+            _gpu_va: GpuVAddr,
+            _len: ByteLen,
+            stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+        ) -> bool {
+            stamps
+                .iter()
+                .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
+        }
+    }
+
+    #[test]
+    fn resident_clear_and_multi_draw_reuse_matches_exact_with_single_landing() {
+        let (w, h) = (16u32, 16u32);
+        let rt_va = 0x0030_0000u64;
+        let rt_bytes = (w * h * 4) as usize;
+
+        let make_rt = |va: u64| Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(rt_bytes as u64)).unwrap(),
+        };
+
+        let mut exact_bus = ResidentTestBus::new(0x1_0000_0000);
+        let _ = setup_texs_depth_blend_bus(&mut exact_bus.inner, w, h);
+        exact_bus.inner.map_zero(rt_va, rt_bytes);
+        let mut exact_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Exact,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        let rt = make_rt(rt_va);
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: [0.25, 0.5, 0.75, 1.0],
+            clear_color_bits: [
+                0.25f32.to_bits(),
+                0.5f32.to_bits(),
+                0.75f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        exact_sink.clear(&clear_cmd, &mut exact_bus).unwrap();
+        let mut exact_pixels = vec![0u8; rt_bytes];
+        exact_bus
+            .read_gpu(GpuVAddr::new(rt_va), &mut exact_pixels)
+            .unwrap();
+        assert_eq!(exact_sink.finish().unwrap().error_count, 0);
+
+        let mut res_bus = ResidentTestBus::new(0x1_0000_0000);
+        let _ = setup_texs_depth_blend_bus(&mut res_bus.inner, w, h);
+        res_bus.inner.map_zero(rt_va, rt_bytes);
+        let mut res_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let land_handle = res_sink.land_handle();
+
+        // Clear + partial-rect clear reuse: 0 RAM landings until explicit land_all_dirty_surfaces.
+        res_sink.clear(&clear_cmd, &mut res_bus).unwrap();
+        let mut partial_clear = clear_cmd.clone();
+        partial_clear.scissor = Some(CoreScissor {
+            enabled: true,
+            min_x: 0,
+            max_x: 8,
+            min_y: 0,
+            max_y: 8,
+        });
+        res_sink.clear(&partial_clear, &mut res_bus).unwrap();
+        assert!(res_sink.resident_rt_hits() > 0);
+        assert_eq!(land_handle.dirty_surface_count(), 1);
+        assert_eq!(res_bus.land_calls, 0);
+
+        let landed = land_handle.land_all_dirty_surfaces(&mut res_bus).unwrap();
+        assert_eq!(landed, 1);
+        assert_eq!(res_sink.resident_rt_landings(), 1);
+        assert_eq!(land_handle.dirty_surface_count(), 0);
+
+        let mut res_pixels = vec![0u8; rt_bytes];
+        res_bus
+            .read_gpu(GpuVAddr::new(rt_va), &mut res_pixels)
+            .unwrap();
+        assert_eq!(res_pixels, exact_pixels);
+        assert_eq!(res_sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_srgb_unorm_alias_views_share_single_vk_image() {
+        let (w, h) = (8u32, 8u32);
+        let rt_va = 0x0030_0000u64;
+        let rt_bytes = (w * h * 4) as usize;
+        let mut bus = ResidentTestBus::new(0x2_0000_0000);
+        bus.inner.map_zero(rt_va, rt_bytes);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(rt_bytes as u64)).unwrap(),
+        };
+        let mut cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: [0.5, 0.25, 0.125, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        sink.clear(&cmd, &mut bus).unwrap();
+        cmd.framebuffer_srgb = true;
+        sink.clear(&cmd, &mut bus).unwrap();
+
+        assert_eq!(sink.land_handle().dirty_surface_count(), 1);
+        assert_eq!(sink.resident_rt_misses(), 1);
+        assert_eq!(sink.resident_rt_hits(), 1);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_color_and_zeta_stay_resident_together_across_clears() {
+        let (w, h) = (8u32, 8u32);
+        let rt_va = 0x0030_0000u64;
+        let zeta_va = 0x0031_0000u64;
+        let bytes = (w * h * 4) as usize;
+        let mut bus = ResidentTestBus::new(0x3_0000_0000);
+        bus.inner.map_zero(rt_va, bytes);
+        bus.inner.map_zero(zeta_va, bytes);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let zeta = Maxwell3dZetaTarget {
+            address: GpuVAddr::new(zeta_va),
+            width: w,
+            height: h,
+            depth: 1,
+            format: 0x0A,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(zeta_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: Some(zeta),
+            clear_color: [0.0, 1.0, 0.0, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 0.5,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: true,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        sink.clear(&cmd, &mut bus).unwrap();
+        sink.clear(&cmd, &mut bus).unwrap();
+        assert_eq!(sink.land_handle().dirty_surface_count(), 2);
+        assert_eq!(sink.resident_rt_misses(), 2);
+        assert_eq!(sink.resident_rt_hits(), 2);
+
+        let landed = sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(landed, 2);
+        assert_eq!(sink.land_handle().dirty_surface_count(), 0);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_rt_as_texture_and_feedback_loop_copy_zero_ram_bounce() {
+        let mut bus = ResidentTestBus::new(0x4_0000_0000);
+        let (w, h) = (16u32, 16u32);
+        let (vb_len, ib_len) = setup_texs_depth_blend_bus(&mut bus.inner, w, h);
+        let (rt0_va, rt1_va, zeta_va) = (0x0030_0000u64, 0x0032_0000u64, 0x0031_0000u64);
+        let (ib_va, cb_va, header_va, sampler_va) = (
+            0x0021_0000u64,
+            0x0022_0000u64,
+            0x0023_0000u64,
+            0x0024_0000u64,
+        );
+        let rt_bytes = (w * h * 4) as usize;
+        bus.inner.map_zero(rt0_va, rt_bytes);
+        bus.inner.map_zero(rt1_va, rt_bytes);
+        bus.inner.map_zero(zeta_va, rt_bytes);
+
+        // Point TIC 0 at `rt0_va` (16x16 A8B8G8R8_UNORM).
+        let tic_rt0 = make_tic_a8b8g8r8(rt0_va, w, h, false, w * 4, 1);
+        let tic_bytes: Vec<u8> = tic_rt0.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.inner.write_bytes(header_va, &tic_bytes);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let rt0 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt0_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt0_va), ByteLen::new(rt_bytes as u64))
+                .unwrap(),
+        };
+        let rt1 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt1_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt1_va), ByteLen::new(rt_bytes as u64))
+                .unwrap(),
+        };
+
+        // 1. Clear RT0 and RT1 on GPU (resident).
+        let clear_rt0 = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt0),
+            zeta: None,
+            clear_color: [1.0, 0.0, 0.0, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        sink.clear(&clear_rt0, &mut bus).unwrap();
+        let mut clear_rt1 = clear_rt0.clone();
+        clear_rt1.rt = Some(rt1);
+        sink.clear(&clear_rt1, &mut bus).unwrap();
+
+        // 2. Draw into RT1 sampling RT0 -> resident_rt_as_tex_hits > 0.
+        let mut draw_rt1 = sample_draw_snapshot(rt1);
+        draw_rt1.viewport.clip.width = u16::try_from(w).unwrap();
+        draw_rt1.viewport.clip.height = u16::try_from(h).unwrap();
+        draw_rt1.scissor.max_x = u16::try_from(w).unwrap();
+        draw_rt1.scissor.max_y = u16::try_from(h).unwrap();
+        draw_rt1.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 4,
+        };
+        draw_rt1.tsc_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_va),
+            limit: 4,
+        };
+        let _ = (vb_len, ib_len, ib_va, cb_va);
+        // Verify RT-as-texture lookup directly via `try_resolve_resident_tex_binding` and feedback guard.
+        let snapshots = sink
+            .query_resident_surfaces(&super::ActiveSessionKey {
+                width: w,
+                height: h,
+                formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
+                depth_format: None,
+                sample_count: super::Maxwell3dSampleCount::S1,
+            })
+            .unwrap();
+        let tic = super::TicDescriptor::decode(tic_rt0).unwrap();
+        let rt1_write_ranges = vec![(rt1_va + 0x4_0000_0000, rt_bytes as u64)];
+        let mut lookup_direct = super::ResidentTexLookupCtx {
+            snapshots: &snapshots,
+            active_write_ranges: &rt1_write_ranges,
+            out_bindings: Vec::new(),
+            as_tex_hits: &sink.resident_rt_as_tex_hits,
+            feedback_copies: &sink.resident_rt_feedback_copies,
+        };
+        assert!(
+            super::try_resolve_resident_tex_binding(
+                &tic,
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dSamplerConfig::default(),
+                &mut lookup_direct,
+                &mut bus,
+            )
+            .unwrap()
+        );
+        assert_eq!(sink.resident_rt_as_tex_hits(), 1);
+        assert_eq!(sink.resident_rt_feedback_copies(), 0);
+
+        let rt0_write_ranges = vec![(rt0_va + 0x4_0000_0000, rt_bytes as u64)];
+        let mut lookup_feedback = super::ResidentTexLookupCtx {
+            snapshots: &snapshots,
+            active_write_ranges: &rt0_write_ranges,
+            out_bindings: Vec::new(),
+            as_tex_hits: &sink.resident_rt_as_tex_hits,
+            feedback_copies: &sink.resident_rt_feedback_copies,
+        };
+        assert!(
+            super::try_resolve_resident_tex_binding(
+                &tic,
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dSamplerConfig::default(),
+                &mut lookup_feedback,
+                &mut bus,
+            )
+            .unwrap()
+        );
+        assert_eq!(sink.resident_rt_feedback_copies(), 1);
+        assert_eq!(bus.land_calls, 0);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_stale_producer_gen_landing_rejected_cleanly() {
+        let mut bus = ResidentTestBus::new(0x5_0000_0000);
+        let payload = [0xABu8; 64];
+        bus.inner.write_bytes(0x1000, &[0x11u8; 64]);
+        let committed = bus
+            .land_gpu_image_producer_ranges(42, &[(0x5_0000_1000, &payload)], false)
+            .unwrap();
+        assert!(!committed);
+        assert_eq!(bus.rejected_land_calls, 1);
+        let mut check = [0u8; 64];
+        bus.read_gpu(GpuVAddr::new(0x1000), &mut check).unwrap();
+        assert_eq!(check, [0x11u8; 64]);
+    }
+
+    #[test]
+    fn resident_readonly_zeta_feedback_copy_passes_vl() {
+        let mut bus = ResidentTestBus::new(0x6_0000_0000);
+        let (w, h) = (16u32, 16u32);
+        let (vb_len, _ib_len) = setup_texs_depth_blend_bus(&mut bus.inner, w, h);
+        let (rt_va, zeta_va) = (0x0030_0000u64, 0x0031_0000u64);
+        let (header_va, sampler_va) = (0x0023_0000u64, 0x0024_0000u64);
+        let bytes = (w * h * 4) as usize;
+        bus.inner.map_zero(rt_va, bytes);
+        bus.inner.map_zero(zeta_va, bytes);
+
+        // Point TIC 0 at `zeta_va` with Z32_FLOAT depth format (`0x2F`) and Float component types.
+        let mut tic_zeta = make_tic_a8b8g8r8(zeta_va, w, h, false, w * 4, 1);
+        let float_ct = viberden_hw_spec::maxwell::ComponentType::Float as u32;
+        tic_zeta[0] = (tic_zeta[0] & !0x0007_FFFF)
+            | 0x2F
+            | (float_ct << 7)
+            | (float_ct << 10)
+            | (float_ct << 13)
+            | (float_ct << 16);
+        let tic_bytes: Vec<u8> = tic_zeta.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.inner.write_bytes(header_va, &tic_bytes);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let zeta = Maxwell3dZetaTarget {
+            address: GpuVAddr::new(zeta_va),
+            width: w,
+            height: h,
+            depth: 1,
+            format: 0x0A,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(zeta_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: Some(zeta),
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 0.5,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: true,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        sink.clear(&clear_cmd, &mut bus).unwrap();
+
+        let mut draw_cmd = sample_draw_snapshot(rt);
+        draw_cmd.zeta = Some(zeta);
+        draw_cmd.depth_state.test_enable = true;
+        draw_cmd.depth_state.write_enable = false;
+        draw_cmd.stencil_enable = false;
+        draw_cmd.vertex_program.gpu_va = GpuVAddr::new(0x0010_0000);
+        draw_cmd.fragment_program.gpu_va = GpuVAddr::new(0x0010_0400);
+        draw_cmd.const_buffers[super::BIND_GROUP_STAGE_FRAGMENT][0] =
+            Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(0x0022_0000),
+                size: 16,
+            });
+        let vb_u64 = u64::try_from(vb_len).unwrap();
+        draw_cmd.vertex_streams = vec![Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: GpuVAddr::new(0x0020_0000),
+            limit: GpuVAddr::new(0x0020_0000 + vb_u64 - 1),
+            stride: 0x18,
+            divisor: 0,
+            instanced: false,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x0020_0000), ByteLen::new(vb_u64)).unwrap(),
+        }];
+        draw_cmd.vertex_attribs = vec![
+            Maxwell3dVertexAttrib {
+                location: 0,
+                stream: 0,
+                offset: 0,
+                format: 7,
+                size: 0x01,
+                bgra: false,
+                constant: false,
+            },
+            Maxwell3dVertexAttrib {
+                location: 1,
+                stream: 0,
+                offset: 16,
+                format: 7,
+                size: 0x12,
+                bgra: false,
+                constant: false,
+            },
+        ];
+        draw_cmd.viewport.clip.width = u16::try_from(w).unwrap();
+        draw_cmd.viewport.clip.height = u16::try_from(h).unwrap();
+        draw_cmd.scissor.max_x = u16::try_from(w).unwrap();
+        draw_cmd.scissor.max_y = u16::try_from(h).unwrap();
+        draw_cmd.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 4,
+        };
+        draw_cmd.tsc_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_va),
+            limit: 4,
+        };
+        sink.draw(&draw_cmd, &mut bus).unwrap();
+
+        assert!(
+            sink.resident_rt_feedback_copies() > 0,
+            "read-only ZETA sampled as texture during depth-tested draw must use FeedbackCopy"
+        );
+        assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

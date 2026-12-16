@@ -215,10 +215,52 @@ pub trait GpuMemoryBus {
         None
     }
 
-    /// Returns the maximum write-epoch across all physical guest pages backing `[gpu_va, gpu_va + len)`,
-    /// or `None` when not backed by a coherent host-memory session.
+    /// Returns a 64-bit digest mixing the touched 2 MiB physical region indices and their
+    /// per-region write-epochs for `[gpu_va, gpu_va + len)`, or `None` when not backed by a
+    /// coherent host-memory session (`#378 [D3]`).
     fn region_write_epoch_for_gpu_range(&self, _gpu_va: GpuVAddr, _len: ByteLen) -> Option<u64> {
         None
+    }
+
+    /// Validates whether `stamps` still matches both the exact physical `PageIndex` set currently
+    /// backing `[gpu_va, gpu_va + len)` and every page's host-memory ledger epoch (`#378 [D1/D2]`).
+    fn validate_gpu_page_epochs_for_range(
+        &self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.validate_gpu_page_epochs(stamps)
+    }
+
+    /// Resolves `[gpu_va, gpu_va + len)` into ordered non-empty physical `(paddr, len)` intervals.
+    fn resolve_gpu_physical_ranges(
+        &self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+        _out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Marks `phys_ranges` in host memory as produced by `image_id` at `work_seq`.
+    fn mark_gpu_image_producer_ranges(
+        &mut self,
+        _image_id: u64,
+        _phys_ranges: &[(u64, u64)],
+        _work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
+    /// Commits landed producer bytes for `image_id` back to host memory when `still_current` holds.
+    fn land_gpu_image_producer_ranges(
+        &mut self,
+        _image_id: u64,
+        _writes: &[(u64, &[u8])],
+        _still_current: bool,
+    ) -> Result<bool, GpuExecError> {
+        Ok(true)
     }
 }
 
@@ -7187,5 +7229,60 @@ mod tests {
             unswizzle_subrect(&mut vec![0_u8; full_linear_len], &full_tiled, bad_depth),
             Err(GpuExecError::InvalidSurface(_))
         ));
+    }
+
+    #[test]
+    fn gpu_memory_bus_default_residency_and_epoch_methods() {
+        use viberden_types::{ContentEpoch, PageIndex};
+
+        struct MinimalBus {
+            epoch_valid: bool,
+        }
+        impl GpuMemoryBus for MinimalBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn validate_gpu_page_epochs(&self, _stamps: &[(PageIndex, ContentEpoch)]) -> bool {
+                self.epoch_valid
+            }
+        }
+
+        let stamps = [(PageIndex::new(1), ContentEpoch::new(2))];
+        let mut bus_ok = MinimalBus { epoch_valid: true };
+        assert!(bus_ok.validate_gpu_page_epochs_for_range(
+            GpuVAddr::new(0x1000),
+            ByteLen::new(4096),
+            &stamps
+        ));
+        let bus_stale = MinimalBus { epoch_valid: false };
+        assert!(!bus_stale.validate_gpu_page_epochs_for_range(
+            GpuVAddr::new(0x1000),
+            ByteLen::new(4096),
+            &stamps
+        ));
+
+        let mut out = Vec::new();
+        assert_eq!(
+            bus_ok.resolve_gpu_physical_ranges(GpuVAddr::new(0x1000), ByteLen::new(4096), &mut out),
+            Ok(())
+        );
+        assert_eq!(out, [] as [(u64, u64); 0]);
+        assert_eq!(
+            bus_ok.mark_gpu_image_producer_ranges(1, &[(0x1000, 4096)], WorkSeq::new(5)),
+            Ok(())
+        );
+        assert_eq!(
+            bus_ok.land_gpu_image_producer_ranges(1, &[(0x1000, &[0xAA_u8; 4])], true),
+            Ok(true)
+        );
     }
 }

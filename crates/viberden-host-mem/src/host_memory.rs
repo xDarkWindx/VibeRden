@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
-    CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DrainStats, EmulatorWriteKind,
-    GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind, PageLedger,
-    PageLedgerError, PageProtectionState, ReadTrapMode, ReadbackError, ReadbackLandingResult,
-    ReadbackTicket, ResourceOwner, WriteLogEntry, WriteLogError, complete_readback_landing_with,
-    decide_cpu_read, decide_cpu_write,
+    CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome, DrainStats,
+    EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind,
+    PageLedger, PageLedgerError, PageProtectionState, ProducerArmToken, ProducerOwner,
+    ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, ResourceOwner,
+    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
+    decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, WriterId,
+    GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, WorkSeq, WriterId,
 };
 
 use crate::admission::{AdmissionGate, AdmissionState};
@@ -1266,7 +1267,8 @@ impl<T, L> HostMemory<T, L> {
     }
 
     /// Returns a deterministic digest mixing the `Acquire`-loaded write epoch of each distinct
-    /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`).
+    /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`) together with the coalesced
+    /// `(paddr, len)` physical range identity (`#378 [D1/D2]`).
     ///
     /// Empty, zero-length, or out-of-bounds ranges are ignored without panicking; returns `0` when
     /// no in-bounds region is touched.
@@ -1277,29 +1279,42 @@ impl<T, L> HostMemory<T, L> {
         }
         let max_idx = self.region_write_epochs.len().saturating_sub(1);
         let mut regions: Vec<usize> = Vec::new();
+        let mut intervals: Vec<(u64, u64)> = Vec::new();
         for &(paddr, len) in ranges {
             if len.get() == 0 {
                 continue;
             }
             let start = paddr.get();
-            let end = start.saturating_add(len.get()).saturating_sub(1);
+            let end_inclusive = start.saturating_add(len.get()).saturating_sub(1);
             let start_region =
                 usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
             if start_region > max_idx {
                 continue;
             }
-            let end_region = usize::try_from(end >> REGION_WRITE_EPOCH_SHIFT)
+            let end_region = usize::try_from(end_inclusive >> REGION_WRITE_EPOCH_SHIFT)
                 .unwrap_or(max_idx)
                 .min(max_idx);
             for idx in start_region..=end_region {
                 regions.push(idx);
             }
+            intervals.push((start, start.saturating_add(len.get())));
         }
         if regions.is_empty() {
             return 0;
         }
         regions.sort_unstable();
         regions.dedup();
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
 
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for region_idx in regions {
@@ -1310,6 +1325,14 @@ impl<T, L> HostMemory<T, L> {
             hash ^= (region_idx as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
             hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
             hash ^= epoch;
+            hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+            hash ^= hash >> 31;
+        }
+        for (start, end) in merged {
+            let range_len = end.saturating_sub(start);
+            hash ^= start.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash ^= range_len;
             hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
             hash ^= hash >> 31;
         }
@@ -1757,6 +1780,220 @@ impl<T, L> HostMemory<T, L> {
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(result)
+    }
+
+    /// Registers `image_handle` as a GPU producer over `ranges` at `(work_seq, fence_seq)`
+    /// and synchronizes any attached shared fastmem backing to `VmProtect::NoAccess` so CPU
+    /// fastmem accesses trap into `land-first`.
+    pub fn mark_image_producer_physical_ranges(
+        &self,
+        image_handle: ImageHandle,
+        ranges: &[(GuestPAddr, ByteLen)],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if work_seq == WorkSeq::ZERO {
+            return Err(PageLedgerError::InvalidWritePos.into());
+        }
+        let mut intervals: Vec<(u64, u64)> = Vec::new();
+        let mut unique_pages: Vec<PageIndex> = Vec::new();
+        for &(paddr, len) in ranges {
+            if len.is_zero() {
+                continue;
+            }
+            let _ = self.device_memory.validate_physical_range(paddr, len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, len)
+                .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+            let start = paddr.get();
+            let end = start.saturating_add(len.get());
+            intervals.push((start, end));
+            for page_idx in start_page..end_page {
+                unique_pages.push(PageIndex::new(page_idx));
+            }
+        }
+        if intervals.is_empty() {
+            return Ok(());
+        }
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        unique_pages.sort_unstable();
+        unique_pages.dedup();
+
+        let mut state = self.lock_gate()?;
+        let owner = ProducerOwner::Image(image_handle);
+        for (start, end) in merged {
+            let _ = state.ledger.mark_gpu_producer(
+                owner,
+                GuestPAddr::new(start),
+                ByteLen::new(end.saturating_sub(start)),
+                work_seq,
+                fence_seq,
+            )?;
+        }
+        if let Some(binding) = &self.fastmem {
+            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &unique_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically lands GPU-produced `ranges_and_bytes` for `image_handle` into guest DRAM if
+    /// `expected_still_current()` holds under `SessionCoherenceGate`.
+    ///
+    /// Returns `Ok(false)` without modifying DRAM or clearing `Producer` state when
+    /// `expected_still_current()` returns `false` (stale producer generation guard).
+    /// Otherwise writes landed bytes to `DeviceMemory` (bumping `write_epoch`,
+    /// `region_write_epochs`, and `dirty_pages`), settles matching `PageLedger` producer extents
+    /// up to `fence_seq`, and synchronizes shared fastmem protections, returning `Ok(true)`.
+    pub fn commit_image_producer_landing_bytes(
+        &self,
+        image_handle: ImageHandle,
+        ranges_and_bytes: &[(GuestPAddr, &[u8])],
+        fence_seq: GpuFenceSeq,
+        expected_still_current: impl FnOnce() -> bool,
+    ) -> Result<bool, HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter_landing() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        if !expected_still_current() {
+            return Ok(false);
+        }
+
+        let mut validated: Vec<(GuestPAddr, ByteLen, &[u8])> =
+            Vec::with_capacity(ranges_and_bytes.len());
+        let mut affected_pages: Vec<PageIndex> = Vec::new();
+        for &(paddr, bytes) in ranges_and_bytes {
+            let raw_len =
+                u64::try_from(bytes.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(u64::MAX),
+                })?;
+            let byte_len = ByteLen::new(raw_len);
+            if byte_len.is_zero() {
+                continue;
+            }
+            let _ = self
+                .device_memory
+                .validate_physical_range(paddr, byte_len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: byte_len,
+                },
+            )?;
+            for page_idx in start_page..end_page {
+                affected_pages.push(PageIndex::new(page_idx));
+            }
+            validated.push((paddr, byte_len, bytes));
+        }
+        if validated.is_empty() {
+            return Ok(true);
+        }
+
+        let non_empty_u64 = u64::try_from(validated.len()).unwrap_or(u64::MAX);
+        if !has_content_epoch_headroom(state.ledger.current_content_epoch(), non_empty_u64) {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
+        }
+
+        let frame_id = state.current_frame_id;
+        let owner = ProducerOwner::Image(image_handle);
+        let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        let mut cleared_pages: Vec<PageIndex> = Vec::new();
+
+        for (paddr, byte_len, bytes) in validated {
+            self.device_memory.write_physical(paddr, bytes)?;
+            self.bump_region_write_epochs(paddr, byte_len);
+            let invalidated = self
+                .exclusive_monitor
+                .invalidate_physical_range_returning_cleared(paddr, byte_len);
+            for page in invalidated {
+                if !cleared_pages.contains(&page) {
+                    cleared_pages.push(page);
+                }
+            }
+            let _ = state.ledger.record_guest_ram_write(
+                paddr,
+                byte_len,
+                EmulatorWriteKind::ReadbackLanding,
+                frame_id,
+            )?;
+            let extents =
+                state
+                    .ledger
+                    .owner_extents_in_range_at(owner, paddr, byte_len, max_write_pos)?;
+            for ext in extents {
+                state
+                    .ledger
+                    .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
+                if let Some((start_page, end_page)) = page_span_for_range(ext.paddr, ext.len) {
+                    for page_idx in start_page..end_page {
+                        let token = ProducerArmToken {
+                            page: PageIndex::new(page_idx),
+                            owner,
+                            arm_gen: ext.arm_gen,
+                            write_pos: ext.write_pos,
+                            fence_seq: ext.fence_seq,
+                        };
+                        if matches!(
+                            state.ledger.disarm_gpu_producer_ranges_at(
+                                token,
+                                &[(ext.paddr, ext.len)],
+                                ext.write_pos,
+                                fence_seq,
+                            )?,
+                            DisarmOutcome::StaleSuperseded { .. }
+                        ) {
+                            return Err(HostMemoryError::CoherenceFault(
+                                CoherenceFaultKind::LedgerError,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        affected_pages.extend(cleared_pages);
+        affected_pages.sort_unstable();
+        affected_pages.dedup();
+        if let Some(binding) = &self.fastmem {
+            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &affected_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        Ok(true)
     }
 
     /// Reads exact raw bytes from physical guest DRAM `[paddr, paddr + dst.len())`.

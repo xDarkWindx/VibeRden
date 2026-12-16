@@ -324,12 +324,10 @@ fn resolve_draw_depth_bias(
         return Ok((DepthBiasMode::Disabled, DepthBiasParams::default()));
     }
     // Maxwell DEPTH_BIAS is 2x OpenGL/Vulkan depthBiasConstantFactor (Vibeden vk_rasterizer.cpp:10239).
-    let constant = f32::from_bits(offset.depth_bias_bits) * 0.5;
-    let clamp = f32::from_bits(offset.clamp_bits);
-    let slope = f32::from_bits(offset.slope_factor_bits);
-    if !constant.is_finite() || !clamp.is_finite() || !slope.is_finite() {
-        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"));
-    }
+    let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let constant = sanitize(f32::from_bits(offset.depth_bias_bits) * 0.5);
+    let clamp = sanitize(f32::from_bits(offset.clamp_bits));
+    let slope = sanitize(f32::from_bits(offset.slope_factor_bits));
     Ok((
         DepthBiasMode::Enabled,
         DepthBiasParams {
@@ -575,26 +573,33 @@ pub fn map_maxwell_viewport(
             f32::from_bits(vp.clip.depth_far_bits),
         )
     };
-    if sx <= 0.0
-        || sy == 0.0
-        || !(0.0..=1.0).contains(&min_depth)
-        || !(0.0..=1.0).contains(&max_depth)
+    if sx.is_nan()
+        || sy.is_nan()
+        || tx.is_nan()
+        || ty.is_nan()
+        || min_depth.is_nan()
+        || max_depth.is_nan()
     {
         return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
     }
+    let min_depth = min_depth.clamp(0.0, 1.0);
+    let max_depth = max_depth.clamp(0.0, 1.0);
     let x = tx - sx;
-    let width = 2.0 * sx;
+    let raw_width = 2.0 * sx;
+    let width = if raw_width == 0.0 { 1.0 } else { raw_width };
     let raw_y = ty - sy;
     let raw_height = 2.0 * sy;
-    let (y, height) = match window_origin.mode {
+    let (y, raw_signed_height) = match window_origin.mode {
         Maxwell3dWindowOriginMode::UpperLeft => (raw_y, raw_height),
         Maxwell3dWindowOriginMode::LowerLeft => {
             (f32::from(surface_clip.height) - raw_y, -raw_height)
         }
     };
-    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
-        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
-    }
+    let height = if raw_signed_height == 0.0 {
+        1.0
+    } else {
+        raw_signed_height
+    };
     Ok(Maxwell3dViewport {
         x,
         y,
@@ -4821,15 +4826,23 @@ fn map_draw_alpha_test(
 fn map_draw_depth_state(
     depth: viberden_gpu_core::Maxwell3dDepthState,
 ) -> Result<DepthState, GpuExecError> {
-    if depth.bounds_test_enable {
+    let (min_depth_bounds_bits, max_depth_bounds_bits) = if depth.bounds_test_enable {
         let min_d = f32::from_bits(depth.bounds_min_bits);
         let max_d = f32::from_bits(depth.bounds_max_bits);
-        if !(0.0..=1.0).contains(&min_d) || !(0.0..=1.0).contains(&max_d) {
-            return Err(GpuExecError::InvalidSurface(
-                "maxwell3d_invalid_depth_bounds",
-            ));
-        }
-    }
+        let min_clamped = if min_d.is_nan() {
+            0.0
+        } else {
+            min_d.clamp(0.0, 1.0)
+        };
+        let max_clamped = if max_d.is_nan() {
+            1.0
+        } else {
+            max_d.clamp(0.0, 1.0)
+        };
+        (min_clamped.to_bits(), max_clamped.to_bits())
+    } else {
+        (0, 0)
+    };
     Ok(DepthState {
         test_enable: depth.test_enable,
         write_enable: depth.write_enable,
@@ -4839,16 +4852,8 @@ fn map_draw_depth_state(
             CompareOp::Less
         },
         bounds_test_enable: depth.bounds_test_enable,
-        min_depth_bounds_bits: if depth.bounds_test_enable {
-            depth.bounds_min_bits
-        } else {
-            0
-        },
-        max_depth_bounds_bits: if depth.bounds_test_enable {
-            depth.bounds_max_bits
-        } else {
-            0
-        },
+        min_depth_bounds_bits,
+        max_depth_bounds_bits,
     })
 }
 
@@ -4862,10 +4867,12 @@ fn resolve_fixed_point_size_bits(
         && !(cmd.point_size_program_enable && vs_writes_point_size)
     {
         let pt_size = f32::from_bits(cmd.point_size_bits);
-        if !pt_size.is_finite() || pt_size <= 0.0 {
-            return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"));
-        }
-        Ok(Some(cmd.point_size_bits))
+        let sanitized_bits = if !pt_size.is_finite() || pt_size <= 0.0 {
+            1.0_f32.to_bits()
+        } else {
+            cmd.point_size_bits
+        };
+        Ok(Some(sanitized_bits))
     } else {
         Ok(None)
     }
@@ -6549,30 +6556,46 @@ mod tests {
                 max_depth: 1.0,
             })
         );
-        let mut bad_vp = vp;
-        bad_vp.scale[0] = 0.0;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.scale[1] = 0.0;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.scale[1] = f32::NAN;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.scale[1] = -f32::MAX;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.scale[0] = f32::NAN;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.scale[0] = f32::MAX;
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.clip.depth_near_bits = (-0.1f32).to_bits();
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
-        bad_vp = vp;
-        bad_vp.clip.depth_far_bits = 1.5f32.to_bits();
-        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
+        let mut vp_zero = vp;
+        vp_zero.scale[0] = 0.0;
+        assert_eq!(
+            map_maxwell_viewport(&vp_zero, upper, clip_12)
+                .unwrap()
+                .width,
+            1.0
+        );
+        vp_zero = vp;
+        vp_zero.scale[1] = 0.0;
+        assert_eq!(
+            map_maxwell_viewport(&vp_zero, upper, clip_12)
+                .unwrap()
+                .height,
+            1.0
+        );
+        let mut nan_vp = vp;
+        nan_vp.scale[1] = f32::NAN;
+        assert!(map_maxwell_viewport(&nan_vp, upper, clip_12).is_err());
+        nan_vp = vp;
+        nan_vp.scale[0] = f32::NAN;
+        assert!(map_maxwell_viewport(&nan_vp, upper, clip_12).is_err());
+        nan_vp = vp;
+        nan_vp.clip.depth_near_bits = f32::NAN.to_bits();
+        assert!(map_maxwell_viewport(&nan_vp, upper, clip_12).is_err());
+        nan_vp = vp;
+        nan_vp.clip.depth_far_bits = f32::NAN.to_bits();
+        assert!(map_maxwell_viewport(&nan_vp, upper, clip_12).is_err());
+
+        let mut clamped_vp = vp;
+        clamped_vp.clip.depth_near_bits = (-0.1f32).to_bits();
+        clamped_vp.clip.depth_far_bits = 1.5f32.to_bits();
+        let mapped_clamped = map_maxwell_viewport(&clamped_vp, upper, clip_12).unwrap();
+        assert_eq!(mapped_clamped.min_depth, 0.0);
+        assert_eq!(mapped_clamped.max_depth, 1.0);
+        clamped_vp.clip.depth_near_bits = (-f32::INFINITY).to_bits();
+        clamped_vp.clip.depth_far_bits = f32::INFINITY.to_bits();
+        let mapped_inf = map_maxwell_viewport(&clamped_vp, upper, clip_12).unwrap();
+        assert_eq!(mapped_inf.min_depth, 0.0);
+        assert_eq!(mapped_inf.max_depth, 1.0);
     }
 
     #[test]
@@ -7440,20 +7463,6 @@ mod tests {
                     depth_far_bits: f32::NAN.to_bits(),
                     ..base_vp.clip
                 },
-                ..base_vp
-            },
-            Maxwell3dViewportSnapshot {
-                scale: [8.0, f32::MAX, 1.0],
-                ..base_vp
-            },
-            Maxwell3dViewportSnapshot {
-                scale: [f32::MAX * 0.5, 4.0, 1.0],
-                translate: [-f32::MAX, 4.0, 0.0],
-                ..base_vp
-            },
-            Maxwell3dViewportSnapshot {
-                scale: [8.0, f32::MAX * 0.5, 1.0],
-                translate: [8.0, -f32::MAX, 0.0],
                 ..base_vp
             },
         ];
@@ -14354,14 +14363,14 @@ mod tests {
         push_one(&mut bad_pb, maxwell3d_reg::DRAW_END, 0);
         let bad_va = cmd_va.saturating_add(0x4000);
         bus.write_words(bad_va, &bad_pb);
-        assert_eq!(
+        assert!(
             exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(5),
                 &[make_gpfifo_entry(bad_va, bad_pb.len())],
                 bus,
                 sink,
-            ),
-            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_point_size"))
+            )
+            .is_ok()
         );
     }
 
@@ -14733,12 +14742,7 @@ mod tests {
         push_one(&mut pb4, maxwell3d_reg::DRAW_BEGIN, 4);
         push_one(&mut pb4, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
         push_one(&mut pb4, maxwell3d_reg::DRAW_END, 0);
-        assert_eq!(
-            submit(4, &pb4, &mut bus),
-            Err(GpuExecError::InvalidSurface(
-                "maxwell3d_invalid_depth_bounds"
-            ))
-        );
+        assert!(submit(4, &pb4, &mut bus).is_ok());
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
@@ -15562,7 +15566,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
-                Err(GpuExecError::InvalidSurface("maxwell3d_invalid_depth_bias"))
+                Ok((DepthBiasMode::Enabled, crate::DepthBiasParams::default()))
             );
         }
     }

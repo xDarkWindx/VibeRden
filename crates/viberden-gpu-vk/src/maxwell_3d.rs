@@ -1745,23 +1745,28 @@ fn resolve_scaled_clear_rect(
     native_extent: (u32, u32),
     render_extent: (u32, u32),
     scale: ResolutionScale,
-) -> Res<vk::Rect2D> {
-    let native_vk = rect.to_vk()?;
-    let x_u32 =
-        u32::try_from(rect.x).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
-    let y_u32 =
-        u32::try_from(rect.y).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
-    let x_end = u64::from(x_u32)
-        .checked_add(u64::from(rect.width))
-        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
-    let y_end = u64::from(y_u32)
-        .checked_add(u64::from(rect.height))
-        .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
-    if x_end > u64::from(native_extent.0) || y_end > u64::from(native_extent.1) {
-        return Err(E::RecorderStateViolation("invalid_clear_rect"));
+) -> Res<Option<vk::Rect2D>> {
+    let x0_i = i64::from(rect.x).max(0);
+    let y0_i = i64::from(rect.y).max(0);
+    let x1_i = (i64::from(rect.x) + i64::from(rect.width)).min(i64::from(native_extent.0));
+    let y1_i = (i64::from(rect.y) + i64::from(rect.height)).min(i64::from(native_extent.1));
+    if x1_i <= x0_i || y1_i <= y0_i {
+        return Ok(None);
     }
+    let x_u32 = u32::try_from(x0_i).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+    let y_u32 = u32::try_from(y0_i).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+    let x_end = u64::try_from(x1_i).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+    let y_end = u64::try_from(y1_i).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
     if scale == ResolutionScale::Native {
-        return Ok(native_vk);
+        let clamped = Maxwell3dScissor {
+            x: i32::try_from(x_u32).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+            y: i32::try_from(y_u32).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+            width: u32::try_from(x_end.saturating_sub(u64::from(x_u32)))
+                .map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+            height: u32::try_from(y_end.saturating_sub(u64::from(y_u32)))
+                .map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
+        };
+        return clamped.to_vk().map(Some);
     }
     let spec = scale.spec();
     let num = u64::from(spec.numerator);
@@ -1782,6 +1787,9 @@ fn resolve_scaled_clear_rect(
         .checked_mul(num)
         .map(|v| v.div_ceil(den).min(u64::from(render_extent.1)))
         .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return Ok(None);
+    }
     let scaled = Maxwell3dScissor {
         x: i32::try_from(sx0).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
         y: i32::try_from(sy0).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
@@ -1790,7 +1798,7 @@ fn resolve_scaled_clear_rect(
         height: u32::try_from(sy1.saturating_sub(sy0))
             .map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?,
     };
-    scaled.to_vk()
+    scaled.to_vk().map(Some)
 }
 
 /// Returns `(color_changed, depth_changed)` for `reconfigure_targets`.
@@ -6399,12 +6407,15 @@ impl Maxwell3dVkSession {
             return Err(E::RecorderStateViolation("clear_rect_uninitialized_target"));
         }
         let vk_color = clear_color_to_vk(clear_color, rt_format)?;
-        let vk_rect = resolve_scaled_clear_rect(
+        let Some(vk_rect) = resolve_scaled_clear_rect(
             rect,
             (self.native_width, self.native_height),
             (width, height),
             self.resolution_scale,
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
 
         let cb = self.begin_command_buffer()?;
         {
@@ -10312,29 +10323,30 @@ mod tests {
             ))
         );
         session.clear_color([1.0, 0.0, 0.0, 1.0]).unwrap();
+        // Disjoint clear rects are no-ops rather than invalid_clear_rect aborts.
         assert_eq!(
             session.clear_color_rect(
                 [0.0, 1.0, 0.0, 1.0],
                 Maxwell3dScissor {
-                    x: 1,
+                    x: 4,
                     y: 0,
                     width: 4,
                     height: 2,
                 }
             ),
-            Err(VkBackendError::RecorderStateViolation("invalid_clear_rect"))
+            Ok(())
         );
         assert_eq!(
             session.clear_color_rect(
                 [0.0, 1.0, 0.0, 1.0],
                 Maxwell3dScissor {
                     x: 0,
-                    y: 1,
+                    y: 4,
                     width: 2,
                     height: 4,
                 }
             ),
-            Err(VkBackendError::RecorderStateViolation("invalid_clear_rect"))
+            Ok(())
         );
         // Exact boundary subrect (2..4, 2..4) succeeds and preserves pixels outside.
         session
@@ -18374,34 +18386,36 @@ mod tests {
             assert!(resolve_draw_viewport_and_scissor(ok_vp, oob_x, scale, &lim).is_err());
         }
 
-        // [B6]/[D4] resolve_scaled_clear_rect validates native bounds and scales endpoints cleanly.
-        assert!(
+        // [B6]/[D4] resolve_scaled_clear_rect clamps to native bounds and returns None on empty intersection.
+        let clamped_x = resolve_scaled_clear_rect(
+            Maxwell3dScissor {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 4,
+            },
+            (4, 4),
+            (8, 8),
+            ResolutionScale::Double,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(clamped_x.extent.width, 8);
+        assert_eq!(clamped_x.extent.height, 8);
+        assert_eq!(
             resolve_scaled_clear_rect(
                 Maxwell3dScissor {
-                    x: 0,
+                    x: 4,
                     y: 0,
-                    width: 5,
-                    height: 4
+                    width: 2,
+                    height: 4,
                 },
                 (4, 4),
                 (8, 8),
-                ResolutionScale::Double
+                ResolutionScale::Double,
             )
-            .is_err()
-        );
-        assert!(
-            resolve_scaled_clear_rect(
-                Maxwell3dScissor {
-                    x: 0,
-                    y: 0,
-                    width: 4,
-                    height: 5
-                },
-                (4, 4),
-                (8, 8),
-                ResolutionScale::Double
-            )
-            .is_err()
+            .unwrap(),
+            None
         );
         // Odd edge under 0.5x: native [1..3] of 3x3 (render 2x2) scales to [0..2] (full right edge!).
         let odd = resolve_scaled_clear_rect(
@@ -18415,6 +18429,7 @@ mod tests {
             (2, 2),
             ResolutionScale::Half,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(odd.offset.x, 0);
         assert_eq!(odd.offset.y, 0);

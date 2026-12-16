@@ -59,17 +59,17 @@ pub(crate) fn run_cli_with_config(
             run_replay(&replay_args, env_policy).map(|s| (s, ExitCode::SUCCESS))
         }
         Ok(CliCommand::Run(mut run_args)) => {
-            if !run_args.no_config {
-                for warning in &persisted.warnings {
-                    let _ = writeln!(err, "viberden-cli: warning: {warning}");
-                }
-            }
             let effective_policy = user_config::apply_persisted_config_to_run(
                 &mut run_args,
                 env_policy,
                 persisted,
                 has_env_stats,
             );
+            if !run_args.no_config {
+                for note in &run_args.log.config_notes {
+                    let _ = writeln!(err, "viberden-cli: warning: {note}");
+                }
+            }
             let log_file = run_args.log.log_file.as_deref();
             let prior = log_file.map(session_log::PriorLog::capture);
             let res = run::run_nro(&run_args, effective_policy).map(|o| (o.text, o.exit_code));

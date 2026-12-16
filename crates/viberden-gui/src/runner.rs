@@ -1115,7 +1115,7 @@ pub(crate) fn build_cli_run_args(
     runtime: &RuntimeSettings,
     extras: &CliLaunchExtras,
 ) -> Vec<OsString> {
-    let mut args = vec![OsString::from("run")];
+    let mut args = vec![OsString::from("run"), OsString::from("--no-config")];
     let is_nsp = !target.is_dir()
         && target
             .extension()
@@ -1565,6 +1565,7 @@ mod tests {
             args,
             vec![
                 OsString::from("run"),
+                OsString::from("--no-config"),
                 nro.into_os_string(),
                 OsString::from("--cpu"),
                 OsString::from("interp"),
@@ -1619,6 +1620,7 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
+            OsString::from("--no-config"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
             OsString::from("--cpu"),
@@ -1646,6 +1648,7 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
+            OsString::from("--no-config"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
             OsString::from("--romfs-dir"),
@@ -1675,6 +1678,7 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
+            OsString::from("--no-config"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
             OsString::from("--romfs-dir"),
@@ -1707,6 +1711,7 @@ mod tests {
             ..CliLaunchExtras::default()
         };
         let args = build_cli_run_args(&nsp, &settings, &RuntimeSettings::default(), &extras);
+        assert!(args.contains(&OsString::from("--no-config")));
         assert!(args.contains(&OsString::from("--keys")));
         assert!(args.contains(&OsString::from(r"E:\keys\prod.keys")));
         assert!(args.contains(&OsString::from("--log-file")));

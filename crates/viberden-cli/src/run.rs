@@ -8743,6 +8743,20 @@ fn open_run_session_log(
         &args.log.display,
         resolved.policies.present_filter_mode(),
     ))?;
+    if !args.log.config_sources.is_empty() || !args.log.config_notes.is_empty() {
+        let srcs: Vec<String> = args
+            .log
+            .config_sources
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect();
+        let mut line = format!("user_config=[{}]", srcs.join(", "));
+        if !args.log.config_notes.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(line, " warnings={}", args.log.config_notes.join(" | "));
+        }
+        writer.write_config_line(&line)?;
+    }
     writer.write_config_line(&format_locale_config_log(&args.log.locale))?;
     writer.write_config_line(&format!(
         "[Log] controller={}",

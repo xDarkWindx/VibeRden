@@ -25,6 +25,8 @@ pub(crate) struct PersistedUserConfig {
     pub(crate) runtime: Option<RuntimeSettings>,
     /// Managed `<user_root>/sdmc` directory when it already exists on disk.
     pub(crate) default_sd_dir: Option<PathBuf>,
+    /// Canonical or legacy config file paths actually loaded from disk.
+    pub(crate) loaded_files: Vec<PathBuf>,
     /// Non-silent diagnostics for existing config files that failed to read or parse.
     pub(crate) warnings: Vec<String>,
 }
@@ -84,7 +86,10 @@ pub(crate) fn load_persisted_config_from_dirs(
         match read_bounded_utf8(&path, MAX_SETTINGS_BYTES)
             .and_then(|raw| GuiSettings::from_kv_str(&raw).map_err(|e| e.to_string()))
         {
-            Ok(cfg) => out.gui = Some(cfg),
+            Ok(cfg) => {
+                out.loaded_files.push(path);
+                out.gui = Some(cfg);
+            }
             Err(err) => out.warnings.push(format!(
                 "invalid config `{}` ({err}); ignoring",
                 path.display()
@@ -98,7 +103,10 @@ pub(crate) fn load_persisted_config_from_dirs(
         match read_bounded_utf8(&path, MAX_RUNTIME_SETTINGS_BYTES)
             .and_then(|raw| RuntimeSettings::from_kv_str(&raw))
         {
-            Ok(cfg) => out.runtime = Some(cfg),
+            Ok(cfg) => {
+                out.loaded_files.push(path);
+                out.runtime = Some(cfg);
+            }
             Err(err) => out.warnings.push(format!(
                 "invalid config `{}` ({err}); ignoring",
                 path.display()
@@ -194,72 +202,21 @@ pub(crate) fn apply_persisted_config_to_run(
         return env_policy;
     }
 
+    args.log
+        .config_sources
+        .extend(persisted.loaded_files.iter().cloned());
+    args.log
+        .config_notes
+        .extend(persisted.warnings.iter().cloned());
+
     if let Some(ref gui) = persisted.gui {
-        let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
-        if args.cpu.is_none() && !policy_has_key(env_raw, "cpu_backend") {
-            args.cpu = Some(match gui.cpu_backend {
-                GuiCpuBackend::Interp => CpuBackend::Interp,
-                GuiCpuBackend::Dynarmic => CpuBackend::Dynarmic,
-                GuiCpuBackend::VerifyBase => CpuBackend::VerifyBase,
-            });
-        }
-        if args.platform.is_none() {
-            args.platform = Some(gui.platform);
-        }
-        if args.sd_dir.is_none() {
-            if let Some(ref sd) = gui.sd_dir
-                && !sd.trim().is_empty()
-            {
-                args.sd_dir = Some(PathBuf::from(sd.trim()));
-            } else if let Some(ref def_sd) = persisted.default_sd_dir {
-                args.sd_dir = Some(def_sd.clone());
-            }
-        }
-        if let Some(ref keys) = gui.prod_keys_path
-            && !keys.trim().is_empty()
-        {
-            match &mut args.target {
-                RunTarget::Nsp { keys_path, .. } | RunTarget::Xci { keys_path, .. }
-                    if keys_path.is_none() =>
-                {
-                    *keys_path = Some(PathBuf::from(keys.trim()));
-                }
-                _ => {}
-            }
-        }
-        if args.log.stats.is_none() && !has_env_stats {
-            args.log.stats = gui.format_viberden_stats_env();
-        }
-        if args.log.stats_window.is_none()
-            && !has_env_stats
-            && gui.has_active_stats()
-            && args.log.log_file.is_some()
-        {
-            args.log.stats_window = Some(u32::from(gui.log_window_secs));
-        }
-        if args.log.control_pipe.is_none()
-            && gui.debug_server_enabled
-            && !gui.debug_server_pipe.trim().is_empty()
-        {
-            args.log.control_pipe = Some(PathBuf::from(gui.debug_server_pipe.trim()));
-        }
-        if args.log.gamepad.is_none() {
-            args.log.gamepad = Some(match gui.gamepad_slot {
-                GamepadSlot::Auto => GamepadSelection::Auto,
-                GamepadSlot::Disabled => GamepadSelection::Off,
-                GamepadSlot::Slot1 => GamepadSelection::Slot(0),
-                GamepadSlot::Slot2 => GamepadSelection::Slot(1),
-                GamepadSlot::Slot3 => GamepadSelection::Slot(2),
-                GamepadSlot::Slot4 => GamepadSelection::Slot(3),
-            });
-        }
-        if !args.log.explicit.gamepad_layout {
-            args.log.gamepad_layout = match gui.gamepad_layout {
-                ThemeGamepadLayout::Switch => GamepadLayout::Nintendo,
-                ThemeGamepadLayout::Xbox => GamepadLayout::Xbox,
-            };
-        }
-        env_policy = merge_policy_defaults(env_policy, gui);
+        env_policy = apply_gui_settings_to_run(
+            args,
+            env_policy,
+            gui,
+            persisted.default_sd_dir.as_ref(),
+            has_env_stats,
+        );
     } else if args.sd_dir.is_none()
         && let Some(ref def_sd) = persisted.default_sd_dir
     {
@@ -267,63 +224,167 @@ pub(crate) fn apply_persisted_config_to_run(
     }
 
     if let Some(ref rt) = persisted.runtime {
-        if args.log.gpu.is_none() && !rt.gpu_filter.trim().is_empty() {
-            args.log.gpu = Some(rt.gpu_filter.trim().to_owned());
-        }
-        if args.log.save_dir.is_none()
-            && let Some(ref d) = rt.save_dir
-            && !d.trim().is_empty()
-        {
-            args.log.save_dir = Some(PathBuf::from(d.trim()));
-        }
-        if args.log.shared_font_dir.is_none()
-            && let Some(ref d) = rt.shared_font_dir
-            && !d.trim().is_empty()
-        {
-            args.log.shared_font_dir = Some(PathBuf::from(d.trim()));
-        }
-        if args.log.mod_dir.is_none()
-            && matches!(
-                args.target,
-                RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. }
-            )
-            && let Some(ref d) = rt.mod_dir
-            && !d.trim().is_empty()
-        {
-            args.log.mod_dir = Some(PathBuf::from(d.trim()));
-        }
-        if !args.log.explicit.docked_mode {
-            args.log.locale.docked_mode = rt.locale.docked_mode;
-        }
-        if !args.log.explicit.language {
-            args.log.locale.language = rt.locale.language;
-        }
-        if !args.log.explicit.region {
-            args.log.locale.region = rt.locale.region;
-        }
-        if !args.log.explicit.controller {
-            args.log.controller = rt.controller;
-        }
-        // Presentation-stream options are only wired when `--frame-tcp` is active; omit them in
-        // headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
-        if args.log.frame_tcp.is_some() {
-            let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
-            if !args.log.explicit.present_filter && !policy_has_key(env_raw, "present_filter") {
-                args.log.display.present_filter = rt.display.present_filter;
-            }
-            if !args.log.explicit.present_aa {
-                args.log.display.present_aa = rt.display.present_aa;
-            }
-            if !args.log.explicit.fsr_sharpness {
-                args.log.display.fsr_sharpness_percent = rt.display.fsr_sharpness_percent;
-            }
-            if !args.log.explicit.aspect_ratio {
-                args.log.display.aspect_ratio = rt.display.aspect_ratio;
-            }
-        }
+        apply_runtime_settings_to_run(args, &env_policy, rt);
     }
 
     env_policy
+}
+
+fn apply_gui_settings_to_run(
+    args: &mut RunArgs,
+    env_policy: Result<Option<String>, PolicyProblem>,
+    gui: &GuiSettings,
+    default_sd_dir: Option<&PathBuf>,
+    has_env_stats: bool,
+) -> Result<Option<String>, PolicyProblem> {
+    let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
+    if args.cpu.is_none() && !policy_has_key(env_raw, "cpu_backend") {
+        args.cpu = Some(match gui.cpu_backend {
+            GuiCpuBackend::Interp => CpuBackend::Interp,
+            GuiCpuBackend::Dynarmic => CpuBackend::Dynarmic,
+            GuiCpuBackend::VerifyBase => CpuBackend::VerifyBase,
+        });
+    }
+    if args.platform.is_none() {
+        args.platform = Some(gui.platform);
+    }
+    if args.sd_dir.is_none() {
+        if let Some(ref sd) = gui.sd_dir
+            && !sd.trim().is_empty()
+        {
+            args.sd_dir = Some(PathBuf::from(sd.trim()));
+        } else if let Some(def_sd) = default_sd_dir {
+            args.sd_dir = Some(def_sd.clone());
+        }
+    }
+    if let Some(ref keys) = gui.prod_keys_path
+        && !keys.trim().is_empty()
+    {
+        match &mut args.target {
+            RunTarget::Nsp { keys_path, .. } | RunTarget::Xci { keys_path, .. }
+                if keys_path.is_none() =>
+            {
+                *keys_path = Some(PathBuf::from(keys.trim()));
+            }
+            _ => {}
+        }
+    }
+    if args.log.stats.is_none() && !has_env_stats {
+        args.log.stats = gui.format_viberden_stats_env();
+    }
+    if args.log.stats_window.is_none()
+        && !has_env_stats
+        && gui.has_active_stats()
+        && args.log.log_file.is_some()
+    {
+        args.log.stats_window = Some(u32::from(gui.log_window_secs));
+    }
+    if args.log.control_pipe.is_none()
+        && gui.debug_server_enabled
+        && !gui.debug_server_pipe.trim().is_empty()
+    {
+        args.log.control_pipe = Some(PathBuf::from(gui.debug_server_pipe.trim()));
+    }
+    if args.log.gamepad.is_none() {
+        args.log.gamepad = Some(match gui.gamepad_slot {
+            GamepadSlot::Auto => GamepadSelection::Auto,
+            GamepadSlot::Disabled => GamepadSelection::Off,
+            GamepadSlot::Slot1 => GamepadSelection::Slot(0),
+            GamepadSlot::Slot2 => GamepadSelection::Slot(1),
+            GamepadSlot::Slot3 => GamepadSelection::Slot(2),
+            GamepadSlot::Slot4 => GamepadSelection::Slot(3),
+        });
+    }
+    if !args.log.explicit.gamepad_layout {
+        args.log.gamepad_layout = match gui.gamepad_layout {
+            ThemeGamepadLayout::Switch => GamepadLayout::Nintendo,
+            ThemeGamepadLayout::Xbox => GamepadLayout::Xbox,
+        };
+    }
+    merge_policy_defaults(env_policy, gui)
+}
+
+fn apply_runtime_settings_to_run(
+    args: &mut RunArgs,
+    env_policy: &Result<Option<String>, PolicyProblem>,
+    rt: &RuntimeSettings,
+) {
+    if args.log.gpu.is_none() && !rt.gpu_filter.trim().is_empty() {
+        args.log.gpu = Some(rt.gpu_filter.trim().to_owned());
+    }
+    if args.log.save_dir.is_none()
+        && let Some(ref d) = rt.save_dir
+        && !d.trim().is_empty()
+    {
+        args.log.save_dir = Some(PathBuf::from(d.trim()));
+    }
+    if args.log.shared_font_dir.is_none()
+        && let Some(ref d) = rt.shared_font_dir
+        && !d.trim().is_empty()
+    {
+        args.log.shared_font_dir = Some(PathBuf::from(d.trim()));
+    }
+    if args.log.mod_dir.is_none()
+        && matches!(
+            args.target,
+            RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. }
+        )
+        && let Some(ref d) = rt.mod_dir
+        && !d.trim().is_empty()
+    {
+        args.log.mod_dir = Some(PathBuf::from(d.trim()));
+    }
+    if !args.log.explicit.docked_mode {
+        args.log.locale.docked_mode = rt.locale.docked_mode;
+    }
+    if !args.log.explicit.language {
+        args.log.locale.language = rt.locale.language;
+    }
+    if !args.log.explicit.region {
+        args.log.locale.region = rt.locale.region;
+    }
+    if !args.log.explicit.controller {
+        args.log.controller = rt.controller;
+    }
+    // Presentation-stream options are only wired when `--frame-tcp` is active; omit them in
+    // headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
+    if args.log.frame_tcp.is_some() {
+        let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
+        if !args.log.explicit.present_filter && !policy_has_key(env_raw, "present_filter") {
+            args.log.display.present_filter = rt.display.present_filter;
+        }
+        if !args.log.explicit.present_aa {
+            args.log.display.present_aa = rt.display.present_aa;
+        }
+        if !args.log.explicit.fsr_sharpness {
+            args.log.display.fsr_sharpness_percent = rt.display.fsr_sharpness_percent;
+        }
+        if !args.log.explicit.aspect_ratio {
+            args.log.display.aspect_ratio = rt.display.aspect_ratio;
+        }
+    }
+    let mut ignored_unwired = Vec::new();
+    if rt.nand_dir.is_some() {
+        ignored_unwired.push("nand_dir");
+    }
+    if rt.display.resolution_scale != viberden_session::ResolutionScale::Native {
+        ignored_unwired.push("resolution_scale");
+    }
+    if rt.display.vsync != viberden_session::VSyncMode::Fifo {
+        ignored_unwired.push("vsync");
+    }
+    if rt.display.speed_limiter.limit_percent != 100 {
+        ignored_unwired.push("speed_limit");
+    }
+    if rt.locale.time_zone != "Auto" {
+        ignored_unwired.push("time_zone");
+    }
+    if !ignored_unwired.is_empty() {
+        args.log.config_notes.push(format!(
+            "saved viberden-runtime.cfg options not wired in CLI and skipped: {}",
+            ignored_unwired.join(",")
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +537,14 @@ mod tests {
         assert_eq!(
             run_nsp.log.display.present_filter,
             PresentFilterMode::Bilinear
+        );
+        assert_eq!(run_nsp.log.config_sources.len(), 2);
+        assert!(
+            run_nsp
+                .log
+                .config_notes
+                .iter()
+                .any(|n| n.contains("nand_dir") && n.contains("vsync") && n.contains("time_zone"))
         );
 
         // 2. Explicit CLI flags + `VIBERDEN_POLICY` override config without duplicate policy keys.

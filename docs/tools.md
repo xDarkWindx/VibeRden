@@ -245,16 +245,19 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 (fonte única em `crates/viberden-cli/src/args.rs`). Principais flags de `viberden-cli run`:
 `--keys <prod.keys>`, `--update <arquivo>`, `--mod-dir <dir>`, `--cpu interp|dynarmic|verify-base`,
 `--sd-dir <dir>`, `--save-dir <dir>`, `--shared-font-dir <dir>`, `--argv <str>`, `--max-steps <N>`
-(padrão `50_000_000`), `--platform switch1|switch2`, `--gpu <substring>`, `--resolution-scale 0.5x..4x`,
+(opcional; sem limite quando omitido), `--platform switch1|switch2`, `--no-config`, `--gpu <substring>`, `--resolution-scale 0.5x..4x`,
 `--present-filter ...`, `--present-aa ...`, `--fsr-sharpness 0..100`, `--vsync ...`, `--aspect-ratio ...`,
 `--docked`/`--handheld`, `--json`, `--stats <spec>`, `--log-file <path>`, `--service-gaps <path>`,
 `--dump-failed-shaders <dir>`, `--control-pipe <path>`, `--gamepad off|auto|0..3`,
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
 
-**Diretórios de usuário unificados (GUI ↔ CLI):** resolvidos por `viberden-session::paths::UserDataDirs`
+**Diretórios de usuário e configuração unificados (GUI ↔ CLI):** resolvidos por `viberden-session::paths::UserDataDirs`
 na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) → `%APPDATA%\VibeRden`
-(Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). A CLI headless mantém
-`MemorySdFs` em memória quando `--sd-dir` é omitido, garantindo testes herméticos.
+(Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). `viberden-cli run` lê
+`viberden-gui.cfg` e `viberden-runtime.cfg` (além de `<user_root>/sdmc`, se existir) com precedência
+estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → defaults; `--no-config`
+desabilita a leitura de arquivos (usado pela GUI filha e por testes herméticos). Sem config nem `--sd-dir`,
+a CLI headless usa `MemorySdFs` em memória.
 
 ### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
 
@@ -268,9 +271,8 @@ na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) �
   1. Passar nomes de suíte individual (`fixed`, `depth`, `blend`, `raster`) no arquivo `mode` gera
      `unknown words ignored` e cai nas famílias padrão. Use a família `graphics` e, para pular
      suítes específicas, use `skip=<suite>` (ex.: `skip=selfcheck`, `skip=tex8k`).
-  2. O `--max-steps` padrão (`50_000_000`) ou binário `debug` estoura o limite antes de terminar
-     `graphics`. Compile em release (`cargo xtask build-cli --release --out-dir <dir_fora_do_git>`)
-     e passe `--max-steps 10000000000` (ou `2000000000`).
+  2. Binário `debug` fica lento em suítes pesadas; compile em release (`cargo xtask build-cli --release --out-dir <dir_fora_do_git>`)
+     e passe `--no-config` para testes isolados (ou `--max-steps <N>` se quiser um teto explícito).
   3. Grave `<sd_dir>` e `--log-file` sempre **fora do repositório git** (ex.: `E:\Temp\vr-runs\`).
   4. Para selecionar fabricante Vulkan no Windows, defina `$env:VK_LOADER_DRIVERS_SELECT = '*amd*'`
      ou `'*nv-vk*'` (no Windows o manifesto ICD da NVIDIA chama-se `nv-vk64.json`; `*nvidia*`

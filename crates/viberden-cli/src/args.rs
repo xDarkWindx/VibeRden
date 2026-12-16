@@ -119,13 +119,9 @@ pub(crate) struct RunCliExplicit {
     pub(crate) present_aa: bool,
     pub(crate) fsr_sharpness: bool,
     pub(crate) aspect_ratio: bool,
-    pub(crate) resolution_scale: bool,
-    pub(crate) vsync: bool,
-    pub(crate) speed_limit: bool,
     pub(crate) docked_mode: bool,
     pub(crate) language: bool,
     pub(crate) region: bool,
-    pub(crate) time_zone: bool,
     pub(crate) controller: bool,
     pub(crate) gamepad_layout: bool,
 }
@@ -160,6 +156,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) fsr_sharpness_explicit: bool,
     pub(crate) speed_limit_explicit: bool,
     pub(crate) explicit: RunCliExplicit,
+    pub(crate) config_sources: Vec<PathBuf>,
+    pub(crate) config_notes: Vec<String>,
     pub(crate) display: DisplayConfig,
     pub(crate) locale: SystemLocaleConfig,
     pub(crate) controller: ControllerStyle,
@@ -660,7 +658,6 @@ fn finalize_display_locale(
     log.gpu = scratch.gpu;
     if let Some(rs) = scratch.resolution_scale {
         log.display.resolution_scale = rs;
-        log.explicit.resolution_scale = true;
     }
     if let Some(f) = scratch.present_filter {
         log.display.present_filter = f;
@@ -678,7 +675,6 @@ fn finalize_display_locale(
     }
     if let Some(v) = scratch.vsync {
         log.display.vsync = v;
-        log.explicit.vsync = true;
     }
     if let Some(ar) = scratch.aspect_ratio {
         log.display.aspect_ratio = ar;
@@ -687,7 +683,6 @@ fn finalize_display_locale(
     if let Some(sl) = scratch.speed_limit {
         log.display.speed_limiter.limit_percent = sl;
         log.speed_limit_explicit = true;
-        log.explicit.speed_limit = true;
     }
     log.display
         .validate()
@@ -710,7 +705,6 @@ fn finalize_display_locale(
     }
     if let Some(tz) = scratch.timezone {
         log.locale.time_zone = tz;
-        log.explicit.time_zone = true;
     }
     if let Some(ctrl) = scratch.controller {
         log.controller = ctrl;

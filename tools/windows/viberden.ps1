@@ -101,6 +101,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:FramesExplicit = $PSBoundParameters.ContainsKey('Frames')
 $script:RecordFromExplicit = $PSBoundParameters.ContainsKey('RecordFrom')
+$script:ResidencyExplicit = $PSBoundParameters.ContainsKey('Residency')
 
 # ---------------------------------------------------------------------------------------------- paths & helpers
 
@@ -738,7 +739,8 @@ function Test-GuiBinaryUpToDate {
 function Merge-PolicySpec {
     param(
         [string]$BasePolicy = '',
-        [string]$ResidencyMode = 'exact'
+        [string]$ResidencyMode = 'exact',
+        [switch]$ForceResidency
     )
     $tokens = New-Object System.Collections.Generic.List[string]
     $keys = New-Object System.Collections.Generic.List[string]
@@ -757,7 +759,7 @@ function Merge-PolicySpec {
             }
         }
     }
-    if ($ResidencyMode -and ($ResidencyMode -ne 'exact')) {
+    if ($ResidencyMode -and ($ForceResidency -or ($ResidencyMode -ne 'exact'))) {
         $resTok = "gpu_residency=$ResidencyMode"
         $idx = $keys.IndexOf('gpu_residency')
         if ($idx -ge 0) {
@@ -1180,7 +1182,7 @@ function Invoke-Run {
     if (-not $script:ResolvedGame) {
         throw "Action 'run' requires -Game <path>."
     }
-    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency
+    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit
     $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
@@ -1402,7 +1404,7 @@ function Invoke-Perf {
         }
         $attached = $running[0]
     }
-    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency
+    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit
     $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
@@ -1718,14 +1720,14 @@ function Show-Menu {
                         }
                     }
                 }
-                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
-                'p' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
-                'P' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
-                'r' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident') }
-                'R' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident') }
-                'v' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify') }
-                'V' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify') }
-                '10' { Invoke-CheckoutBuild -RepoRoot $RepoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+                'p' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+                'P' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+                'r' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident' -ForceResidency) }
+                'R' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident' -ForceResidency) }
+                'v' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify' -ForceResidency) }
+                'V' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify' -ForceResidency) }
+                '10' { Invoke-CheckoutBuild -RepoRoot $RepoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
                 '0' { return }
                 default { Write-Warn 'Unknown choice.' }
             }
@@ -1766,9 +1768,9 @@ try {
             $runDir = New-RunDir -Prefix 'build' -RepoRoot $repoRoot
             [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
         }
-        'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
-        'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
-        'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+        'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+        'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
+        'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency -ForceResidency:$script:ResidencyExplicit) }
         'replay' {
             $runDir = New-RunDir -Prefix 'replay' -RepoRoot $repoRoot
             $exe = Resolve-CliExeForReplay -RepoRoot $repoRoot -RunDir $runDir

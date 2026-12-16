@@ -2195,6 +2195,19 @@ fn validate_stage_metadata(
             });
         }
     }
+    if b.config.demote_to_helper_invocation && !b.device_caps.supports_demote_to_helper_invocation
+    {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "demote_to_helper_invocation requires DeviceCaps::supports_demote_to_helper_invocation",
+        });
+    }
+    if b.config.dual_source_blend && !b.device_caps.supports_dual_src_blend {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "dual_source_blend requires DeviceCaps::supports_dual_src_blend",
+        });
+    }
     Ok(())
 }
 
@@ -4435,6 +4448,7 @@ mod tests {
             },
         );
         frag.emit(b_disc, None, Inst::Discard);
+        frag.emit(b_disc, None, Inst::Branch(b_out));
         let one = frag.emit(b_out, Some(IrType::F32), Inst::ConstF32(1.0f32.to_bits()));
         frag.emit(
             b_out,
@@ -4460,7 +4474,16 @@ mod tests {
             dual_source_blend: true,
             ..TranslateConfig::default()
         };
-        let spv_frag = emit_spirv_with_config(&frag, &DeviceCaps::default(), &cfg_frag).unwrap();
+        assert!(matches!(
+            emit_spirv_with_config(&frag, &DeviceCaps::default(), &cfg_frag),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        let demote_caps = DeviceCaps {
+            supports_demote_to_helper_invocation: true,
+            supports_dual_src_blend: true,
+            ..DeviceCaps::default()
+        };
+        let spv_frag = emit_spirv_with_config(&frag, &demote_caps, &cfg_frag).unwrap();
         validate_spirv_structure(&spv_frag).unwrap();
         assert!(
             spv_insts(&spv_frag)

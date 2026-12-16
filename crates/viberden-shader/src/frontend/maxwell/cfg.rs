@@ -58,7 +58,10 @@ struct CfgBlock {
 
 /// Returns `true` when `words` requires the general CFG lowering path rather than the
 /// straight-line / simple non-overlapping forward-`BRA` fast path.
-pub(super) fn needs_general_cfg(words: &[DecodedWord]) -> bool {
+pub(super) fn needs_general_cfg(
+    words: &[DecodedWord],
+    demote_to_helper_invocation: bool,
+) -> bool {
     let mut branch_targets: BTreeSet<u32> = BTreeSet::new();
     let mut open_ends: Vec<u32> = Vec::new();
     let mut reachable = true;
@@ -119,8 +122,15 @@ pub(super) fn needs_general_cfg(words: &[DecodedWord]) -> bool {
                         reachable = false;
                     }
                 }
-                MaxwellOpcode::Exit | MaxwellOpcode::Kil
+                MaxwellOpcode::Exit
                     if decoded.pred.is_always_true() && (word.raw & 0x1F) == 0x0F =>
+                {
+                    reachable = false;
+                }
+                MaxwellOpcode::Kil
+                    if !demote_to_helper_invocation
+                        && decoded.pred.is_always_true()
+                        && (word.raw & 0x1F) == 0x0F =>
                 {
                     reachable = false;
                 }
@@ -253,6 +263,7 @@ type BlockKey = (usize, Vec<ConvToken>);
 
 struct CfgDiscoverer<'a> {
     stage: ShaderStage,
+    demote_to_helper_invocation: bool,
     words: &'a [DecodedWord],
     offset_to_idx: &'a BTreeMap<u32, usize>,
     leaders: &'a BTreeSet<usize>,
@@ -474,7 +485,7 @@ impl CfgDiscoverer<'_> {
                     *control_insns = control_insns.saturating_add(1);
                     return Ok(None);
                 }
-                if pred.is_always_true() {
+                if pred.is_always_true() && !self.demote_to_helper_invocation {
                     *control_insns = control_insns.saturating_add(1);
                     Ok(Some(CfgTerm::Kill))
                 } else {
@@ -649,6 +660,7 @@ pub(super) fn lower_maxwell_general_cfg(
     let leaders = collect_leaders(words, &offset_to_idx);
     let discoverer = CfgDiscoverer {
         stage: header.stage,
+        demote_to_helper_invocation: config.demote_to_helper_invocation,
         words,
         offset_to_idx: &offset_to_idx,
         leaders: &leaders,
@@ -663,6 +675,7 @@ pub(super) fn lower_maxwell_general_cfg(
     let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.y_negate = config.y_negate;
+    ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
     ctx.program.geometry = geometry_info;
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);

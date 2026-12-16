@@ -15,7 +15,8 @@ use crate::backend::spirv::ops::{
     OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
     OP_IMAGE_QUERY_LOD, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_KILL, OP_LABEL, OP_LOAD,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IS_HELPER_INVOCATION_EXT,
+    OP_KILL, OP_LABEL, OP_LOAD,
     OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE,
     OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL,
     OP_ULESS_THAN, push_op,
@@ -343,7 +344,6 @@ pub(super) fn emit_terminator_inst(
                 b.capabilities
                     .enable(SpvCapabilities::DEMOTE_TO_HELPER_INVOCATION);
                 push_op(&mut b.body, OP_DEMOTE_TO_HELPER_INVOCATION, &[]);
-                push_op(&mut b.body, OP_RETURN, &[]);
             } else {
                 push_op(&mut b.body, OP_KILL, &[]);
             }
@@ -695,14 +695,24 @@ pub(super) fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, 
                     reason: "FrontFacing/HelperInvocation only valid in fragment stage",
                 });
             }
-            let key = if sv == SysVal::FrontFacing {
-                VarKey::InputFrontFacing
+            let bool_id = if sv == SysVal::HelperInvocation && b.config.demote_to_helper_invocation
+            {
+                b.capabilities
+                    .enable(SpvCapabilities::DEMOTE_TO_HELPER_INVOCATION);
+                let id = b.alloc_id();
+                push_op(&mut b.body, OP_IS_HELPER_INVOCATION_EXT, &[b.ty_bool, id]);
+                id
             } else {
-                VarKey::InputHelperInvocation
+                let key = if sv == SysVal::FrontFacing {
+                    VarKey::InputFrontFacing
+                } else {
+                    VarKey::InputHelperInvocation
+                };
+                let var_id = b.declare_io_var(key)?;
+                let id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[b.ty_bool, id, var_id]);
+                id
             };
-            let var_id = b.declare_io_var(key)?;
-            let bool_id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_bool, bool_id, var_id]);
             let true_id = b.const_u32(0xFFFF_FFFF);
             let false_id = b.const_u32(0);
             let id = b.alloc_id();

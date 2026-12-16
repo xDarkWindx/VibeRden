@@ -175,6 +175,7 @@ pub(super) const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
 pub(super) const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 pub(super) const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 pub(super) const CAP_ATOMIC_FLOAT32_ADD_EXT: u32 = 6033;
+pub(super) const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 pub(super) const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 pub(super) const SCOPE_DEVICE: u32 = 1;
 pub(super) const SCOPE_WORKGROUP: u32 = 2;

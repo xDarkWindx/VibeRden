@@ -227,6 +227,10 @@ impl LowerCtx<'_> {
                 },
             );
             self.program.emit(kill_blk, None, Inst::Discard);
+            if self.demote_to_helper_invocation {
+                // OpDemoteToHelperInvocation does not terminate the block; continue into cont_blk.
+                self.program.emit(kill_blk, None, Inst::Branch(cont_blk));
+            }
             self.cur_block = cont_blk;
         } else {
             self.emit(None, Inst::Discard);

@@ -96,6 +96,7 @@ const OP_ARRAY_LENGTH: u16 = 68;
 const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
 const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_ATOMIC_LOAD: u16 = 227;
+const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 
 fn result_id_offset(opcode: u16) -> Option<usize> {
     match opcode {
@@ -172,6 +173,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
         | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
         | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+        | OP_IS_HELPER_INVOCATION_EXT
         | OP_ATOMIC_FADD_EXT => Some(2),
         _ => None,
     }

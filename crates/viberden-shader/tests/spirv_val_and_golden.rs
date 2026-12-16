@@ -5309,3 +5309,53 @@ fn spirv_val_validates_tmml_sr_invocation_info_indexed_ald_ipa_and_tld4_ptp() {
         Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
     ));
 }
+
+#[test]
+fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let p0 = 0u64 << 16;
+    // Conditional KIL (@P0 KIL.T), followed by S2R R0, SR_THREAD_KILL (sysreg 19), then EXIT.
+    let cond_kil = (0xE330u64 << 48) | p0 | 0x0F;
+    let uncond_kil = (0xE330u64 << 48) | PRED_PT | 0x0F;
+    let s2r_thread_kill = (0xF0C8u64 << 48) | (19u64 << 20) | PRED_PT;
+
+    let cond_stream = build_stream(fs_hdr, &[cond_kil, s2r_thread_kill, enc_exit()]);
+    let uncond_stream = build_stream(fs_hdr, &[uncond_kil, s2r_thread_kill, enc_exit()]);
+
+    // 1) demote=false: OpKill (252) + BuiltIn HelperInvocation, validates with spirv-val.
+    let cfg_kill = TranslateConfig::default();
+    let res_cond_kill = translate_maxwell_to_spirv(&cond_stream, &cfg_kill).unwrap();
+    assert_spirv_val_ok("fs_cond_kil_op_kill", &res_cond_kill.spirv);
+    assert!(count_spirv_op(&res_cond_kill.spirv, 252) >= 1);
+    assert_eq!(count_spirv_op(&res_cond_kill.spirv, 5380), 0);
+
+    let res_uncond_kill = translate_maxwell_to_spirv(&uncond_stream, &cfg_kill).unwrap();
+    assert_spirv_val_ok("fs_uncond_kil_op_kill", &res_uncond_kill.spirv);
+    assert!(count_spirv_op(&res_uncond_kill.spirv, 252) >= 1);
+
+    // 2) demote=true without DeviceCaps::supports_demote_to_helper_invocation fails closed.
+    let mut cfg_demote_no_cap = TranslateConfig::default();
+    cfg_demote_no_cap.demote_to_helper_invocation = true;
+    assert!(matches!(
+        translate_maxwell_to_spirv(&cond_stream, &cfg_demote_no_cap),
+        Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // 3) demote=true with DeviceCaps: OpDemoteToHelperInvocation (5380) + OpIsHelperInvocationEXT (5381),
+    //    no OpKill (252), continues into post-KIL SR_THREAD_KILL, validates with spirv-val.
+    let mut cfg_demote = TranslateConfig::default();
+    cfg_demote.demote_to_helper_invocation = true;
+    cfg_demote.device_caps.supports_demote_to_helper_invocation = true;
+
+    let res_cond_demote = translate_maxwell_to_spirv(&cond_stream, &cfg_demote).unwrap();
+    assert_spirv_val_ok("fs_cond_kil_demote_and_helper_ext", &res_cond_demote.spirv);
+    assert_eq!(count_spirv_op(&res_cond_demote.spirv, 252), 0);
+    assert!(count_spirv_op(&res_cond_demote.spirv, 5380) >= 1);
+    assert!(count_spirv_op(&res_cond_demote.spirv, 5381) >= 1);
+
+    let res_uncond_demote = translate_maxwell_to_spirv(&uncond_stream, &cfg_demote).unwrap();
+    assert_spirv_val_ok("fs_uncond_kil_demote_and_helper_ext", &res_uncond_demote.spirv);
+    assert_eq!(count_spirv_op(&res_uncond_demote.spirv, 252), 0);
+    assert!(count_spirv_op(&res_uncond_demote.spirv, 5380) >= 1);
+    assert!(count_spirv_op(&res_uncond_demote.spirv, 5381) >= 1);
+}

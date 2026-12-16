@@ -110,6 +110,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) device_caps: DeviceCaps,
     pub(super) user_clip_enable: u8,
     pub(super) y_negate: bool,
+    pub(super) demote_to_helper_invocation: bool,
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     zero_u32: ValueId,
@@ -143,6 +144,7 @@ impl<'a> LowerCtx<'a> {
             device_caps,
             user_clip_enable: 0,
             y_negate: false,
+            demote_to_helper_invocation: false,
             program,
             cur_block: entry,
             zero_u32,
@@ -178,6 +180,7 @@ impl<'a> LowerCtx<'a> {
             device_caps,
             user_clip_enable: 0,
             y_negate: false,
+            demote_to_helper_invocation: false,
             program,
             cur_block: entry,
             zero_u32: ValueId(0),
@@ -1168,6 +1171,20 @@ fn extract_stage_metadata(
     Ok((tess_control_info, tess_eval_info, geometry_info))
 }
 
+fn is_block_effectively_terminated(
+    program: &IrProgram,
+    bid: BlockId,
+    demote_to_helper_invocation: bool,
+) -> bool {
+    let Some(blk) = program.blocks.iter().find(|b| b.id == bid) else {
+        return false;
+    };
+    blk.insts.last().is_some_and(|n| {
+        n.inst.is_terminator()
+            && !(demote_to_helper_invocation && matches!(n.inst, Inst::Discard))
+    })
+}
+
 pub fn lower_maxwell(
     header: &MaxwellHeader,
     code: &[u8],
@@ -1194,7 +1211,7 @@ pub fn lower_maxwell(
     }
 
     let words = decode_bundles(code)?;
-    if cfg::needs_general_cfg(&words) {
+    if cfg::needs_general_cfg(&words, config.demote_to_helper_invocation) {
         let mut out = cfg::lower_maxwell_general_cfg(header, &words, config, geometry_info)?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
@@ -1205,6 +1222,7 @@ pub fn lower_maxwell(
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.y_negate = config.y_negate;
+    ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
     ctx.program.geometry = geometry_info;
     ctx.program.tess_control = tess_control_info;
     ctx.program.tess_eval = tess_eval_info;
@@ -1244,7 +1262,8 @@ pub fn lower_maxwell(
                 if decoded.pred.is_always_true() {
                     reachable = false;
                 }
-            } else if matches!(decoded.opcode, MaxwellOpcode::Exit | MaxwellOpcode::Kil)
+            } else if (decoded.opcode == MaxwellOpcode::Exit
+                || (decoded.opcode == MaxwellOpcode::Kil && !config.demote_to_helper_invocation))
                 && decoded.pred.is_always_true()
                 && (word.raw & 0x1F) == 0x0F
             {
@@ -1262,7 +1281,11 @@ pub fn lower_maxwell(
             ctx.enter_merge_block(word.offset, target_blk);
             placed_targets.insert(word.offset, true);
         }
-        if ctx.program.is_block_terminated(ctx.cur_block) {
+        if is_block_effectively_terminated(
+            &ctx.program,
+            ctx.cur_block,
+            config.demote_to_helper_invocation,
+        ) {
             continue;
         }
 
@@ -1302,7 +1325,7 @@ pub fn lower_maxwell(
     // Ensure every block ends with a valid terminator.
     let block_ids: Vec<BlockId> = ctx.program.blocks.iter().map(|b| b.id).collect();
     for bid in block_ids {
-        if !ctx.program.is_block_terminated(bid) {
+        if !is_block_effectively_terminated(&ctx.program, bid, config.demote_to_helper_invocation) {
             ctx.program.emit(bid, None, Inst::Return);
         }
     }

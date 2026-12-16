@@ -315,6 +315,10 @@ pub struct DeviceCaps {
     pub supports_multi_viewport: bool,
     /// `VkPhysicalDeviceFeatures::tessellationShader` (gates `OpCapability Tessellation` for `TCS`/`TES`).
     pub supports_tessellation_shader: bool,
+    /// `VK_EXT_shader_demote_to_helper_invocation` (gates `OpDemoteToHelperInvocation` / `OpIsHelperInvocationEXT`).
+    pub supports_demote_to_helper_invocation: bool,
+    /// `VkPhysicalDeviceFeatures::dualSrcBlend` (gates dual-source blend `Index` decorations).
+    pub supports_dual_src_blend: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -342,6 +346,8 @@ impl Default for DeviceCaps {
             supports_geometry_shader: false,
             supports_multi_viewport: false,
             supports_tessellation_shader: false,
+            supports_demote_to_helper_invocation: false,
+            supports_dual_src_blend: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -416,6 +422,12 @@ impl DeviceCaps {
         // Bits 16..=24 hold `align_bits` (`16..=256 << 16`); pack tessellation at bit 25.
         if self.supports_tessellation_shader {
             bits = bits.wrapping_add(1 << 25);
+        }
+        if self.supports_demote_to_helper_invocation {
+            bits = bits.wrapping_add(1 << 26);
+        }
+        if self.supports_dual_src_blend {
+            bits = bits.wrapping_add(1 << 27);
         }
         bits
     }
@@ -819,7 +831,8 @@ pub struct TranslateConfig {
     /// Default `[1, 1, 1]`.
     pub compute_local_size: [u32; 3],
     /// When `true` on a Fragment shader, `Inst::Discard` emits `OpDemoteToHelperInvocation`
-    /// (`SPV_EXT_demote_to_helper_invocation`) + `OpReturn` instead of `OpKill`. Default `false`.
+    /// (`SPV_EXT_demote_to_helper_invocation`) without terminating the block, and
+    /// `SysVal::HelperInvocation` emits `OpIsHelperInvocationEXT`. Default `false`.
     pub demote_to_helper_invocation: bool,
     /// When `true` on a Fragment shader, `ColorTarget(0, _)` and `ColorTarget(1, _)` both emit
     /// `Location 0` with `Index 0` and `Index 1` respectively for dual-source blending. Default `false`.
@@ -1368,6 +1381,14 @@ mod tests {
                 ..caps
             },
             DeviceCaps {
+                supports_demote_to_helper_invocation: true,
+                ..caps
+            },
+            DeviceCaps {
+                supports_dual_src_blend: true,
+                ..caps
+            },
+            DeviceCaps {
                 subgroup_size: 64,
                 ..caps
             },
@@ -1434,12 +1455,14 @@ mod tests {
             supports_geometry_shader: true,
             supports_multi_viewport: true,
             supports_tessellation_shader: true,
+            supports_demote_to_helper_invocation: true,
+            supports_dual_src_blend: true,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
         assert_eq!(
             custom_caps.caps_bits(),
-            (64u64 << 32) | (1u64 << 25) | (64u64 << 16) | 0xFFFF
+            (64u64 << 32) | (1u64 << 27) | (1u64 << 26) | (1u64 << 25) | (64u64 << 16) | 0xFFFF
         );
         assert_eq!(MAX_SSBO_BIND_RANGE, 16_777_216);
         for (raw_align, expected) in [

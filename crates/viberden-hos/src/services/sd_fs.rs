@@ -78,10 +78,9 @@ impl NormalizedSdPath {
 
         let rest = text.get(1..).ok_or(ResultCode::FS_INVALID_PATH_FORMAT)?;
         let mut canonical = String::with_capacity(text.len());
-        for seg in rest.split('/') {
-            if seg.is_empty() {
-                return Err(ResultCode::FS_INVALID_PATH_FORMAT);
-            }
+        // Horizon's PathNormalizer collapses repeated separators and drops a trailing one
+        // (titles such as Hades ask for "//Data Records"), so empty segments are skipped.
+        for seg in rest.split('/').filter(|seg| !seg.is_empty()) {
             if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
                 return Err(ResultCode::FS_INVALID_PATH);
             }
@@ -90,6 +89,9 @@ impl NormalizedSdPath {
             }
             canonical.push('/');
             canonical.push_str(seg);
+        }
+        if canonical.is_empty() {
+            return Ok(Self::root());
         }
         Ok(Self(canonical))
     }
@@ -1062,8 +1064,23 @@ mod tests {
             Err(ResultCode::FS_INVALID_CHARACTER)
         );
 
-        // Format errors (missing leading '/', '//', trailing '/')
-        for bad_fmt in ["", "nxdiag/a", "//nxdiag", "/a//b", "/a/"] {
+        // Repeated and trailing separators normalize like Horizon's PathNormalizer.
+        for (raw, want) in [
+            ("//nxdiag", "/nxdiag"),
+            ("//Data Records", "/Data Records"),
+            ("/a//b", "/a/b"),
+            ("/a/", "/a"),
+            ("//", "/"),
+        ] {
+            assert_eq!(
+                NormalizedSdPath::parse(&nul_bytes(raw)).map(|p| p.as_str().to_owned()),
+                Ok(String::from(want)),
+                "normalizing {raw:?}"
+            );
+        }
+
+        // Format errors (missing leading '/')
+        for bad_fmt in ["", "nxdiag/a"] {
             assert_eq!(
                 NormalizedSdPath::parse(&nul_bytes(bad_fmt)),
                 Err(ResultCode::FS_INVALID_PATH_FORMAT),

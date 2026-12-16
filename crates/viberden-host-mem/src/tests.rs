@@ -6307,3 +6307,142 @@ fn apply_va_mapping_change_rejects_shared_physical_fastmem() {
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+#[test]
+fn lote3b_arm_ro_and_snapshot_arms_fastmem_readonly_and_records_epochs() {
+    let hp = probe_host_page_size().unwrap();
+    let alloc_gran = probe_allocation_granularity().unwrap().max(GUEST_PAGE_SIZE);
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+
+    let va = GuestVAddr::new(arena.view_granularity());
+    let pa = GuestPAddr::new(arena.view_granularity());
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    host.apply_va_backing_change(
+        &[(pa, page_len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: page_len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Marked
+    );
+
+    let stamps = host
+        .arm_ro_and_snapshot_physical_pages(&[(pa, page_len)])
+        .unwrap();
+    let expected_page = PageIndex::new(pa.get() / GUEST_PAGE_SIZE);
+    assert_eq!(stamps.len(), 1);
+    assert_eq!(stamps[0].0, expected_page);
+    assert_eq!(
+        arena.classify_access(va.get(), 4, true),
+        crate::fastmem::FastmemAccessCause::Protected
+    );
+    let ledger_state = host
+        .with_ledger_mut(|l| l.page_snapshot(expected_page).unwrap().protection_state)
+        .unwrap();
+    assert_eq!(ledger_state, PageProtectionState::Armed);
+    assert!(host.validate_physical_page_epochs(&stamps));
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn lote3b_validate_physical_page_epochs_detects_cpu_write_and_rearms() {
+    let hp = probe_host_page_size().unwrap();
+    let alloc_gran = probe_allocation_granularity().unwrap().max(GUEST_PAGE_SIZE);
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    let va = GuestVAddr::new(arena.view_granularity());
+    let pa = GuestPAddr::new(arena.view_granularity());
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    host.apply_va_backing_change(
+        &[(pa, page_len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: page_len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    let stamps = host
+        .arm_ro_and_snapshot_physical_pages(&[(pa, page_len)])
+        .unwrap();
+    let epoch0 = host.global_write_epoch();
+    assert!(host.validate_physical_page_epochs(&stamps));
+
+    {
+        let mut guard = host.open_producer_view(writer).unwrap();
+        guard.write_bytes(va, writer, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+    }
+    assert!(host.global_write_epoch() > epoch0);
+    assert!(!host.validate_physical_page_epochs(&stamps));
+
+    let expected_page = PageIndex::new(pa.get() / GUEST_PAGE_SIZE);
+    let ledger_state = host
+        .with_ledger_mut(|l| l.page_snapshot(expected_page).unwrap().protection_state)
+        .unwrap();
+    assert_eq!(ledger_state, PageProtectionState::Quiet);
+
+    let stamps2 = host
+        .arm_ro_and_snapshot_physical_pages(&[(pa, page_len)])
+        .unwrap();
+    assert_ne!(stamps2[0].1, stamps[0].1);
+    assert!(host.validate_physical_page_epochs(&stamps2));
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}

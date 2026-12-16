@@ -38,7 +38,7 @@ use viberden_shader::{
     MaxwellHeader, ShaderCacheKey, ShaderStage, SsboBinding, TexTarget, Texture2dBinding,
     TranslateConfig, TranslateResult, texture_2d_descriptor_binding, translate_maxwell_to_spirv,
 };
-use viberden_types::{ByteLen, GpuVAddr};
+use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex};
 
 use crate::kepler_compute_sink::{
     StorageImageWriteback, compute_tic_guest_footprint, validate_compute_tic_view,
@@ -1785,11 +1785,17 @@ struct TextureDecodeCacheKey {
     raw_header: [u32; 8],
 }
 
+const TEXTURE_VOLATILE_PROMOTION_THRESHOLD: u32 = 4;
+
 struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
     content_hash: (u64, u64),
     decoded: TicDecodedData,
+    global_write_epoch: Option<u64>,
+    page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    cpu_invalidation_count: u32,
+    volatile: bool,
 }
 
 const DRAW_SCRATCH_BUFFER_CAP_BYTES: usize = 16_777_216;
@@ -1917,6 +1923,9 @@ struct TextureDecodeCache {
     next_content_id: u64,
     hits: u64,
     misses: u64,
+    epoch_fast_hits: u64,
+    epoch_fallback_hits: u64,
+    volatile_promotions: u64,
 }
 
 const fn is_cacheable_texture_footprint(len: usize) -> bool {
@@ -1939,6 +1948,10 @@ impl TextureDecodeCache {
         Some(crate::maxwell_3d::fnv1a_128_fast(raw))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal cache insertion helper preserves RO epoch stamps and volatile state"
+    )]
     fn insert_entry(
         &mut self,
         key: TextureDecodeCacheKey,
@@ -1946,6 +1959,10 @@ impl TextureDecodeCache {
         footprint: u64,
         content_hash: (u64, u64),
         decoded: &mut TicDecodedData,
+        global_write_epoch: Option<u64>,
+        page_stamps: Vec<(PageIndex, ContentEpoch)>,
+        cpu_invalidation_count: u32,
+        volatile: bool,
     ) {
         let entry_bytes = decoded.pixels.len();
         if !is_cacheable_texture_footprint(entry_bytes) {
@@ -1981,6 +1998,10 @@ impl TextureDecodeCache {
                 footprint,
                 content_hash,
                 decoded: decoded.clone(),
+                global_write_epoch,
+                page_stamps,
+                cpu_invalidation_count,
+                volatile,
             },
         );
     }
@@ -1998,30 +2019,94 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        // Read and hash the raw guest texture bytes ONCE before decoding so:
-        // 1) Cache hits avoid re-decoding and return an O(1) `Arc<[u8]>` clone (`#310 [D]`, `#312 [D3]/[D4]`);
-        // 2) Cache misses decode from the exact same buffer that was hashed, eliminating both
-        //    redundant guest RAM reads and stale-pixel TOCTOU races (`#316 [D3]`).
+        // 1) Fast-path & page-epoch fallback for resident RO textures (`Lote 3B`):
+        //    when `global_write_epoch` matches (O(1)) or `validate_gpu_page_epochs` confirms no
+        //    write touched this surface's physical pages, return cached `TicDecodedData` with
+        //    zero guest RAM reads and zero hashing.
         if let Some(footprint) = compute_tic_cache_footprint(tic)
-            && let Some(content_hash) =
-                Self::read_and_hash_guest_bytes(tic.address, footprint, bus, scratch)
+            && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
         {
             if let Some(entry) = self.entries.get_mut(&key)
                 && entry.footprint == footprint
-                && entry.content_hash == content_hash
+                && !entry.volatile
+                && let Some(cur_epoch) = bus.global_write_epoch()
+                && let Some(cached_epoch) = entry.global_write_epoch
             {
-                entry.last_used = seq;
-                self.hits = self.hits.saturating_add(1);
-                return Ok(entry.decoded.clone());
+                if cur_epoch == cached_epoch {
+                    entry.last_used = seq;
+                    self.hits = self.hits.saturating_add(1);
+                    self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                    return Ok(entry.decoded.clone());
+                }
+                if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps)
+                {
+                    entry.global_write_epoch = Some(cur_epoch);
+                    entry.last_used = seq;
+                    self.hits = self.hits.saturating_add(1);
+                    self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
+                    return Ok(entry.decoded.clone());
+                }
+                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
+                entry.global_write_epoch = None;
+                entry.page_stamps.clear();
+                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+                    entry.volatile = true;
+                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                }
             }
-            let base = tic.address.get();
-            let raw_guest = scratch.tex_raw_scratch.as_slice();
-            let mut decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
-                read_from_snapshot(base, raw_guest, va, dst)
-            })?;
-            self.misses = self.misses.saturating_add(1);
-            self.insert_entry(key, seq, footprint, content_hash, &mut decoded);
-            return Ok(decoded);
+
+            let (prev_invalidation_count, is_volatile) = self
+                .entries
+                .get(&key)
+                .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
+            let (armed_stamps, armed_epoch) = if is_volatile {
+                (None, None)
+            } else {
+                let stamps = bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint))?;
+                let epoch = if stamps.is_some() {
+                    bus.global_write_epoch()
+                } else {
+                    None
+                };
+                (stamps, epoch)
+            };
+
+            if let Some(content_hash) =
+                Self::read_and_hash_guest_bytes(tic.address, footprint, bus, scratch)
+            {
+                if let Some(entry) = self.entries.get_mut(&key)
+                    && entry.footprint == footprint
+                    && entry.content_hash == content_hash
+                {
+                    entry.last_used = seq;
+                    if !entry.volatile
+                        && let (Some(stamps), Some(epoch)) = (armed_stamps, armed_epoch)
+                    {
+                        entry.page_stamps = stamps;
+                        entry.global_write_epoch = Some(epoch);
+                    }
+                    self.hits = self.hits.saturating_add(1);
+                    return Ok(entry.decoded.clone());
+                }
+                let base = tic.address.get();
+                let raw_guest = scratch.tex_raw_scratch.as_slice();
+                let mut decoded = read_tic_texture_data_with_reader(tic, &mut |va, dst| {
+                    read_from_snapshot(base, raw_guest, va, dst)
+                })?;
+                self.misses = self.misses.saturating_add(1);
+                self.insert_entry(
+                    key,
+                    seq,
+                    footprint,
+                    content_hash,
+                    &mut decoded,
+                    armed_epoch,
+                    armed_stamps.unwrap_or_default(),
+                    prev_invalidation_count,
+                    is_volatile,
+                );
+                return Ok(decoded);
+            }
         }
         let decoded = read_tic_texture_data(tic, bus)?;
         self.misses = self.misses.saturating_add(1);
@@ -3851,6 +3936,12 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub const fn texture_cache_misses(&self) -> u64 {
         self.texture_cache.misses
+    }
+
+    /// Cumulative count of resident RO textures promoted to `Volatile` after repeated CPU writes (`Lote 3B`).
+    #[must_use]
+    pub const fn volatile_promotions(&self) -> u64 {
+        self.texture_cache.volatile_promotions
     }
 
     /// Cumulative count of draw calls rejected due to overlapping writable SSBO aliases (`D-W22P1-6`).
@@ -21227,5 +21318,146 @@ mod tests {
         // Verify block-linear padding bytes at the end of the GOB remained 0xAA.
         let gob_tail = bus.read_bytes(rt_va + 496, 16);
         assert_eq!(gob_tail, vec![0xAAu8; 16]);
+    }
+
+    #[test]
+    fn lote3b_resident_ro_texture_epoch_fast_hit_fallback_invalidation_volatile_and_verify() {
+        struct EpochMockBus {
+            inner: SparseBus,
+            write_epoch: u64,
+            page_epoch: u64,
+            read_calls: u64,
+            arm_calls: u64,
+            validate_calls: u64,
+        }
+        impl EpochMockBus {
+            fn bump_unrelated_write(&mut self) {
+                self.write_epoch = self.write_epoch.saturating_add(1);
+            }
+            fn write_texture_bytes(&mut self, va: u64, data: &[u8]) {
+                self.inner.write_bytes(va, data);
+                self.write_epoch = self.write_epoch.saturating_add(1);
+                self.page_epoch = self.page_epoch.saturating_add(1);
+            }
+        }
+        impl GpuMemoryBus for EpochMockBus {
+            fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                self.read_calls = self.read_calls.saturating_add(1);
+                self.inner.read_gpu(gpu_va, dst)
+            }
+            fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                self.inner.write_gpu(gpu_va, src)
+            }
+            fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+                self.inner.increment_syncpoint(id)
+            }
+            fn timestamp_ns(&self) -> u64 {
+                self.inner.timestamp_ns()
+            }
+            fn global_write_epoch(&self) -> Option<u64> {
+                Some(self.write_epoch)
+            }
+            fn arm_ro_gpu_range(
+                &mut self,
+                gpu_va: GpuVAddr,
+                _len: ByteLen,
+            ) -> Result<Option<Vec<(viberden_types::PageIndex, viberden_types::ContentEpoch)>>, GpuExecError>
+            {
+                self.arm_calls = self.arm_calls.saturating_add(1);
+                Ok(Some(vec![(
+                    viberden_types::PageIndex::new(gpu_va.get() / 4096),
+                    viberden_types::ContentEpoch::new(self.page_epoch),
+                )]))
+            }
+            fn validate_gpu_page_epochs(
+                &self,
+                stamps: &[(viberden_types::PageIndex, viberden_types::ContentEpoch)],
+            ) -> bool {
+                let _ = self.validate_calls;
+                stamps
+                    .iter()
+                    .all(|&(_, e)| e == viberden_types::ContentEpoch::new(self.page_epoch))
+            }
+        }
+
+        let tex_va = 0x0040_0000u64;
+        let mut raw_pixels = vec![0u8; 64];
+        raw_pixels[0..4].copy_from_slice(&[11, 22, 33, 255]);
+        let mut bus = EpochMockBus {
+            inner: SparseBus::default(),
+            write_epoch: 1,
+            page_epoch: 1,
+            read_calls: 0,
+            arm_calls: 0,
+            validate_calls: 0,
+        };
+        bus.inner.write_bytes(tex_va, &raw_pixels);
+        let header_words = make_tic_a8b8g8r8(tex_va, 4, 2, false, 32, 1);
+        let tic = super::TicDescriptor::decode(header_words).unwrap();
+        let mut cache = super::TextureDecodeCache::default();
+        let mut scratch = super::DrawScratchBuffers::default();
+
+        // 1) Miss: arm_ro_gpu_range -> read_gpu -> decode -> store epoch & stamps.
+        let d0 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(bus.arm_calls, 1);
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.misses, 1);
+        let exact0 = super::read_tic_texture_data(&tic, &mut bus.inner).unwrap();
+        assert_eq!(d0.pixels, exact0.pixels);
+
+        // 2) O(1) global_write_epoch hit: zero read_gpu, zero arm_ro_gpu_range.
+        let d1 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(bus.arm_calls, 1);
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.epoch_fast_hits, 1);
+        assert_eq!(d1.content_id, d0.content_id);
+        assert_eq!(d1.pixels, exact0.pixels);
+
+        // 3) Unrelated write bumps global_write_epoch, but page_epoch matches -> fallback hit!
+        bus.bump_unrelated_write();
+        let d2 = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(bus.arm_calls, 1);
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.epoch_fallback_hits, 1);
+        assert_eq!(d2.content_id, d0.content_id);
+
+        // Next draw with same bumped global_write_epoch hits O(1) fast-path again!
+        let _d2_fast = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        assert_eq!(bus.read_calls, 1);
+        assert_eq!(cache.epoch_fast_hits, 2);
+
+        // 4) Repeated CPU writes to the texture invalidate 4 times -> promote to Volatile!
+        for step in 1..=super::TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+            raw_pixels[0] = 50_u8.wrapping_add(u8::try_from(step).unwrap());
+            bus.write_texture_bytes(tex_va, &raw_pixels);
+            let cached = cache
+                .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+                .unwrap();
+            let exact = super::read_tic_texture_data(&tic, &mut bus.inner).unwrap();
+            assert_eq!(
+                cached.pixels, exact.pixels,
+                "verify check: cached pixels must match exact uncached RAM read"
+            );
+        }
+        assert_eq!(cache.volatile_promotions, 1);
+        let arm_calls_at_promotion = bus.arm_calls;
+
+        // 5) Once Volatile, subsequent draws must NOT re-arm RO pages, while staying bit-exact.
+        raw_pixels[0] = 240;
+        bus.write_texture_bytes(tex_va, &raw_pixels);
+        let d_vol = cache
+            .get_or_decode(&tic, header_words, &mut bus, &mut scratch)
+            .unwrap();
+        let exact_vol = super::read_tic_texture_data(&tic, &mut bus.inner).unwrap();
+        assert_eq!(bus.arm_calls, arm_calls_at_promotion);
+        assert_eq!(d_vol.pixels, exact_vol.pixels);
     }
 }

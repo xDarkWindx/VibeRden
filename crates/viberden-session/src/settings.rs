@@ -72,6 +72,7 @@ impl RuntimeSettings {
         let _ = writeln!(out, "language={}", self.locale.language.as_str());
         let _ = writeln!(out, "region={}", self.locale.region.as_str());
         let _ = writeln!(out, "time_zone={}", self.locale.time_zone);
+        let _ = writeln!(out, "profile_name={}", self.locale.profile_name);
         let _ = writeln!(out, "controller={}", self.controller.as_str());
         let _ = writeln!(out, "gpu_filter={}", self.gpu_filter.trim());
         if let Some(ref d) = self.nand_dir {
@@ -186,6 +187,9 @@ impl RuntimeSettings {
                 }
                 "time_zone" => {
                     val.clone_into(&mut cfg.locale.time_zone);
+                }
+                "profile_name" => {
+                    val.clone_into(&mut cfg.locale.profile_name);
                 }
                 "controller" => {
                     cfg.controller = ControllerStyle::from_str(val)

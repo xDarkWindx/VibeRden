@@ -343,6 +343,9 @@ fn apply_runtime_settings_to_run(
     if !args.log.explicit.region {
         args.log.locale.region = rt.locale.region;
     }
+    if !args.log.explicit.profile_name {
+        args.log.locale.profile_name.clone_from(&rt.locale.profile_name);
+    }
     if !args.log.explicit.controller {
         args.log.controller = rt.controller;
     }

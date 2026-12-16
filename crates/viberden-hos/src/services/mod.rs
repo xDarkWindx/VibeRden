@@ -535,6 +535,14 @@ impl ServiceSet {
         }
     }
 
+    /// Sets the nickname of the emulated user account (truncated to the `0x20`-byte field on a
+    /// character boundary).
+    pub fn set_profile_name(&self, name: &str) {
+        if let Ok(mut account) = self.account_state.lock() {
+            account.set_username(name);
+        }
+    }
+
     /// Configures the session's docked/handheld [`OperationMode`] (and corresponding
     /// [`AppletPerformanceMode`]) on [`AppletState`].
     pub fn set_operation_mode(&self, mode: OperationMode) {

@@ -3023,6 +3023,7 @@ fn apply_session_locale_to_services(
         viberden_session::DockedMode::Handheld => viberden_hos::services::OperationMode::Handheld,
     };
     service_set.set_locale(lang_code, region_code);
+    service_set.set_profile_name(&locale.profile_name);
     service_set.set_operation_mode(op_mode);
 }
 
@@ -23158,6 +23159,7 @@ mod tests {
             time_zone: String::from("America/Sao_Paulo"),
             device_name: String::from("VibeRden"),
             docked_mode: DockedMode::Handheld,
+            profile_name: String::from("VibeRden"),
         };
         super::apply_session_locale_to_services(&mut sset, &locale_br_kr_hh);
         {

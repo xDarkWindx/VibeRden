@@ -58,6 +58,19 @@ impl LowerCtx<'_> {
                 self.write_u32(dest, val, guard);
                 return Ok(());
             }
+            30 | 31 => {
+                // SR_WSCALEFACTOR_{XY,Z}: constant without rescaling (`Vibeden`
+                // `emit_spirv_context_get_set.cpp` `EmitSR_WScaleFactorXY`).
+                let val = self.const_u32(0x00FF_0000);
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
+            28 => {
+                // SR_AFFINITY reads as zero on hardware (`Vibeden` `move_special_register.cpp`).
+                let val = self.const_u32(0);
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
             29 => {
                 let val = match self.header.stage {
                     ShaderStage::Geometry => {
@@ -173,7 +186,8 @@ impl LowerCtx<'_> {
                     _ => SysVal::WorkgroupId(2),
                 }
             }
-            _ => {
+            sr => {
+                eprintln!("DBGSR {sr} {:?}", self.header.stage);
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
                     detail: "unsupported S2R special register",

@@ -163,9 +163,12 @@ const MAX_GPU_CHANNELS: usize = 64;
 const SM_MAX_SESSIONS: u32 = 64;
 /// Main thread default priority (`44`, matching standard Horizon homebrew).
 const MAIN_THREAD_PRIORITY: u8 = 44;
-/// Default JIT code cache size for `dynarmic-base` (`32 MiB`).
+/// JIT code cache size for `dynarmic-base`.
+///
+/// A full cache drops every compiled block, so a title whose working set does not fit recompiles
+/// forever. Same size as `Vibeden` `arm_dynarmic_64.cpp:363`; pages are touched only as code grows.
 #[cfg(feature = "dynarmic")]
-const DYNARMIC_CODE_CACHE_BYTES: u32 = 32 * 1024 * 1024;
+const DYNARMIC_CODE_CACHE_BYTES: u32 = 512 * 1024 * 1024;
 /// `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` bit (`1 << 1`).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_HOOK_DC_OPS: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
@@ -967,7 +970,8 @@ fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, Str
         DynamicGpuProducerLander::default(),
         arena,
     )
-    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?;
+    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?
+    .with_single_cpu_executor();
     host.register_writer(WriterId::CpuCore(0))
         .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
     host.register_writer(WriterId::HleService(0))
@@ -4133,6 +4137,24 @@ where
     finalize_observer_hid_sync(run_res, hid_sync_error)
 }
 
+/// Wall-clock pacing of the host input devices.
+///
+/// The hub runs once per CPU quantum, tens of thousands of times per second, while each device
+/// read is a system call; probing an empty `XInput` slot is slower still.
+#[derive(Debug, Default)]
+struct DevicePoll {
+    next_remote: Option<Instant>,
+    next_xinput: Option<Instant>,
+    xinput: Option<viberden_hos::HidInputSample>,
+}
+
+impl DevicePoll {
+    /// Twice the guest's own 4 ms HID sampling rate.
+    const ACTIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+    /// How long a newly plugged controller may take to be noticed.
+    const ABSENT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 /// Returns `true` when `display` configures a post-processing filter, anti-aliasing pass,
@@ -4370,6 +4392,7 @@ struct LiveInputHub {
     active_sources: ActiveHidSources,
     control_state: Option<Arc<Mutex<ControlSessionState>>>,
     active_control_hold: Option<(viberden_hos::HidInputSample, Instant)>,
+    device_poll: DevicePoll,
     control_hold_needs_release: bool,
     frame_decode_errors: u64,
     present_pass_errors: u64,
@@ -4422,6 +4445,7 @@ impl LiveInputHub {
             active_sources: ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -4582,13 +4606,25 @@ impl LiveInputHub {
         hid_paddr: GuestPAddr,
         hid_state: Option<&viberden_hos::HidSharedState>,
     ) {
-        if let Some(client) = self.frame_client.as_mut() {
-            let _ = client.poll_inputs();
+        let now = Instant::now();
+        if self.device_poll.next_remote.is_none_or(|due| now >= due) {
+            self.device_poll.next_remote = now.checked_add(DevicePoll::ACTIVE_INTERVAL);
+            if let Some(client) = self.frame_client.as_mut() {
+                let _ = client.poll_inputs();
+            }
         }
-        let xinput_sample = self
-            .xinput
-            .as_ref()
-            .and_then(|p| p.poll(self.gamepad, self.layout));
+        if let Some(poller) = self.xinput.as_ref()
+            && self.device_poll.next_xinput.is_none_or(|due| now >= due)
+        {
+            self.device_poll.xinput = poller.poll(self.gamepad, self.layout);
+            let wait = if self.device_poll.xinput.is_some() {
+                DevicePoll::ACTIVE_INTERVAL
+            } else {
+                DevicePoll::ABSENT_INTERVAL
+            };
+            self.device_poll.next_xinput = now.checked_add(wait);
+        }
+        let xinput_sample = self.device_poll.xinput;
         let frame_remote_npad = self
             .frame_client
             .as_ref()
@@ -8196,6 +8232,26 @@ fn read_and_decode_presented_frame_into(
     )
 }
 
+/// Says why a frame the guest presented never reaches the screen.
+fn describe_undecodable_frame(info: viberden_hos::PresentedFrameInfo) -> String {
+    let cause = if crate::frame_stream::presented_frame_tiled_size(info).is_none() {
+        "unsupported descriptor"
+    } else {
+        "framebuffer memory unavailable"
+    };
+    format!(
+        "presented frame not shown: {cause} size={}x{} stride={} format={} external_format={} \
+         transform={:#x} crop={:?}",
+        info.width,
+        info.height,
+        info.stride,
+        info.format,
+        info.external_format,
+        info.transform,
+        info.crop,
+    )
+}
+
 #[cfg(test)]
 fn read_and_decode_presented_frame(
     host: &CliHostMemory,
@@ -8409,6 +8465,7 @@ fn install_vi_present_hook(
                 record_vi_present_for_trace(host_cb.as_ref(), &nvdrv_cb, info, rec_arc);
             }
             let mut disconnect_warning: Option<String> = None;
+            let mut undecodable: Option<String> = None;
             if stream_frames {
                 let maybe_scratch = input_cb.as_ref().and_then(|arc| {
                     let mut hub = arc.lock().ok()?;
@@ -8440,6 +8497,7 @@ fn install_vi_present_hook(
                             );
                         } else {
                             hub.record_frame_decode_error();
+                            undecodable = Some(describe_undecodable_frame(info));
                         }
                         hub.restore_decode_scratch(scratch);
                         disconnect_warning = hub.take_unlogged_disconnect_reason();
@@ -8453,6 +8511,11 @@ fn install_vi_present_hook(
                     .ok()
                     .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
                 if let Ok(mut writer) = log_arc.lock() {
+                    if let Some(reason) = undecodable {
+                        if let Err(err) = writer.record_critical_error("frame_stream", &reason) {
+                            writer.record_deferred_error(err);
+                        }
+                    }
                     if let Some(reason) = disconnect_warning
                         && let Err(err) = writer.emit_stats_line(
                             viberden_policy::LogGroup::Gpu,
@@ -18731,6 +18794,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -19018,6 +19082,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -19684,6 +19749,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -20057,6 +20123,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,

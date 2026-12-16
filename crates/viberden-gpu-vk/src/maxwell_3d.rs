@@ -4029,7 +4029,7 @@ fn find_vertex_buffer_bytes<'a>(
 
 const DUMMY_ZERO_VERTEX_INDEX_BYTES: [u8; 16] = [0u8; 16];
 
-fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> Option<u64> {
+pub(crate) fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> Option<u64> {
     let mut max_end = 0_u64;
     for attr in &vertex_layout.attributes {
         if attr.binding == binding {

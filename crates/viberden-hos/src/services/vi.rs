@@ -280,6 +280,9 @@ pub struct PresentedFrameInfo {
     pub crop: [i32; 4],
 }
 
+/// `NATIVE_WINDOW_TRANSFORM_INVERSE_DISPLAY` (`Vibeden` `nvnflinger/window.h:53`).
+const TRANSFORM_INVERSE_DISPLAY: u32 = 0x08;
+
 /// Single buffer history entry returned by `IGraphicBufferProducer::GetBufferHistory` (32 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferHistoryInfo {
@@ -1052,11 +1055,13 @@ fn decode_presented_frame_info(
     ];
     let queue_transform = read_u32_le(queue_input, 0x20)?;
     let sticky_transform = read_u32_le(queue_input, 0x24)?;
-    let transform = if queue_transform != 0 {
+    // `INVERSE_DISPLAY` asks the compositor to undo the panel rotation, which is always zero here.
+    let raw_transform = if queue_transform != 0 {
         queue_transform
     } else {
         sticky_transform
     };
+    let transform = raw_transform & !TRANSFORM_INVERSE_DISPLAY;
 
     Some(PresentedFrameInfo {
         frame_number,

@@ -55,7 +55,7 @@ use crate::maxwell_3d::{
     ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq,
     is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk, map_rt_format_to_vk,
     map_tic_format_to_vk, map_zeta_format_to_host_depth, save_pipeline_cache_to_disk,
-    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
+    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry, stream_max_attr_end,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -372,6 +372,7 @@ fn resolve_draw_primitive_restart(
         });
     }
     let expected = match ib.format_bytes {
+        1 => u32::from(u8::MAX),
         2 => u32::from(u16::MAX),
         4 => u32::MAX,
         _ => {
@@ -7217,20 +7218,93 @@ fn fetch_all_draw_textures_2d(
     Ok(textures_2d)
 }
 
+/// Returns one past the highest vertex index fetched by `kind`, or `0` when nothing is fetched.
+fn draw_vertex_end(kind: &WorkerDrawKind, restart: bool) -> u64 {
+    match kind {
+        WorkerDrawKind::Arrays {
+            vertex_count,
+            first_vertex,
+        } => u64::from(*first_vertex).saturating_add(u64::from(*vertex_count)),
+        WorkerDrawKind::Indexed {
+            indices,
+            index_type,
+            index_count,
+            first_index,
+            vertex_offset,
+        } => {
+            let size = index_type.byte_size();
+            let start = u64::from(*first_index).saturating_mul(size);
+            let end = start.saturating_add(u64::from(*index_count).saturating_mul(size));
+            let used = usize::try_from(start)
+                .ok()
+                .zip(usize::try_from(end).ok())
+                .and_then(|(start, end)| indices.get(start..end.min(indices.len())))
+                .unwrap_or(&[]);
+            let max = match index_type {
+                Maxwell3dIndexType::U16 => used
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .filter(|&i| !restart || i != u16::MAX)
+                    .max()
+                    .map(u32::from),
+                Maxwell3dIndexType::U32 => used
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .filter(|&i| !restart || i != u32::MAX)
+                    .max(),
+            };
+            max.map_or(0, |max| {
+                u64::try_from(
+                    i64::from(max)
+                        .saturating_add(i64::from(*vertex_offset))
+                        .saturating_add(1),
+                )
+                .unwrap_or(0)
+            })
+        }
+    }
+}
+
+/// Copies the part of each vertex stream the draw reads.
+///
+/// The stream limit register is only an upper bound: engines leave it at the end of the address
+/// space, and copying a whole shared vertex arena per draw would dominate the frame.
 fn fetch_draw_vertex_buffers(
     vertex_layout: &Maxwell3dVertexLayout,
-    vertex_streams: &[Maxwell3dVertexStream],
+    cmd: &Maxwell3dDrawSnapshot,
+    kind: &WorkerDrawKind,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<(u32, Vec<u8>)>, GpuExecError> {
+    let vertex_end = draw_vertex_end(kind, cmd.primitive_restart.enable);
+    let instance_end = u64::from(cmd.base_instance).saturating_add(u64::from(cmd.instance_count));
     let mut vertex_buffers = Vec::with_capacity(vertex_layout.streams.len());
     for stream_layout in &vertex_layout.streams {
-        let stream = vertex_streams
+        let stream = cmd
+            .vertex_streams
             .iter()
             .find(|s| u32::from(s.index) == stream_layout.binding)
             .ok_or(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vertex_stream",
             })?;
-        let data = read_bounded_gpu_buffer(stream.gpu_va, stream.range.len().get(), bus)?;
+        let attr_end = stream_max_attr_end(vertex_layout, stream_layout.binding).ok_or(
+            GpuExecError::InvalidSurface("maxwell3d_vertex_attribute_overflow"),
+        )?;
+        let elements = match stream_layout.input_rate {
+            Maxwell3dVertexInputRate::Vertex => vertex_end,
+            Maxwell3dVertexInputRate::Instance => instance_end,
+        };
+        let needed = elements
+            .saturating_sub(1)
+            .saturating_mul(u64::from(stream_layout.stride))
+            .saturating_add(attr_end)
+            // Vulkan rejects empty vertex buffers.
+            .max(1);
+        let len = needed.min(stream.range.len().get());
+        let data = read_bounded_gpu_buffer(stream.gpu_va, len, bus)?;
         vertex_buffers.push((stream_layout.binding, data));
     }
     Ok(vertex_buffers)
@@ -7242,7 +7316,7 @@ fn resolve_worker_draw_kind(
 ) -> Result<WorkerDrawKind, GpuExecError> {
     if let Some(ib) = cmd.index_buffer {
         let index_type = match ib.format_bytes {
-            2 => Maxwell3dIndexType::U16,
+            1 | 2 => Maxwell3dIndexType::U16,
             4 => Maxwell3dIndexType::U32,
             _ => {
                 return Err(GpuExecError::UnsupportedOp {
@@ -7250,7 +7324,26 @@ fn resolve_worker_draw_kind(
                 });
             }
         };
-        let indices = read_bounded_gpu_buffer(ib.gpu_va, ib.range.len().get(), bus)?;
+        let needed = u64::from(ib.first)
+            .saturating_add(u64::from(ib.count))
+            .saturating_mul(u64::from(ib.format_bytes));
+        let mut indices =
+            read_bounded_gpu_buffer(ib.gpu_va, needed.min(ib.range.len().get()), bus)?;
+        if ib.format_bytes == 1 {
+            // 8-bit indices need an optional Vulkan feature: widen, keeping the restart marker.
+            let restart = cmd.primitive_restart.enable;
+            indices = indices
+                .iter()
+                .flat_map(|&i| {
+                    if restart && i == u8::MAX {
+                        u16::MAX
+                    } else {
+                        u16::from(i)
+                    }
+                    .to_le_bytes()
+                })
+                .collect();
+        }
         Ok(WorkerDrawKind::Indexed {
             indices,
             index_type,
@@ -8089,8 +8182,8 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_alias_rejects,
         )?;
 
-        let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
         let kind = resolve_worker_draw_kind(cmd, bus)?;
+        let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;
 
         let (mut rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
             cmd,
@@ -8639,8 +8732,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             fetched_ssbos.writebacks,
         );
 
-        let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, &cmd.vertex_streams, bus)?;
         let kind = resolve_worker_draw_kind(cmd, bus)?;
+        let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;
         let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) = read_all_rt_pixels(
             &ctx.rts,
             ctx.pixel_width,

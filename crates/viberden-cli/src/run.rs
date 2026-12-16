@@ -1715,6 +1715,8 @@ struct CliGpuExecDiagnostics {
     /// Monotonic count of failed VIC submits (`NvDrvState::vic_errors`).
     vic_errors: u64,
     exec_errors: BTreeMap<String, u64>,
+    /// Distinct `exec_errors` details in first-seen order (the first one is usually the cause).
+    exec_error_order: Vec<String>,
     exec_errors_overflow: u64,
 }
 
@@ -1803,10 +1805,21 @@ impl CliGpuExecDiagnostics {
             .saturating_add(stats.compute_dispatches);
     }
 
+    /// `(detail, count)` in first-seen order.
+    fn exec_errors_in_order(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.exec_error_order.iter().map(|detail| {
+            (
+                detail.as_str(),
+                self.exec_errors.get(detail).copied().unwrap_or(0),
+            )
+        })
+    }
+
     fn record_err(&mut self, label: String) {
         if let Some(count) = self.exec_errors.get_mut(&label) {
             *count = count.saturating_add(1);
         } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
+            self.exec_error_order.push(label.clone());
             let _ = self.exec_errors.insert(label, 1);
         } else {
             self.exec_errors_overflow = self.exec_errors_overflow.saturating_add(1);
@@ -7401,7 +7414,7 @@ fn append_text_gpu_exec_diag(
             {
                 let _ = writeln!(out, "last_pipeline_cache_save_error: {last}");
             }
-            for (detail, count) in &diag.exec_errors {
+            for (detail, count) in diag.exec_errors_in_order() {
                 let _ = writeln!(out, "gpu_exec_error: count={count} detail={detail}");
             }
         }
@@ -7625,7 +7638,7 @@ fn append_json_gpu_exec_diag(out: &mut String, diag: &CliGpuExecDiagnostics) {
         ",\"exec_errors_overflow\":{},\"exec_errors\":[",
         diag.exec_errors_overflow
     );
-    for (idx, (detail, count)) in diag.exec_errors.iter().enumerate() {
+    for (idx, (detail, count)) in diag.exec_errors_in_order().enumerate() {
         if idx > 0 {
             out.push(',');
         }
@@ -9066,8 +9079,10 @@ fn finish_run_session_artifacts(
                 &format!("reason=0x{:x} addr=0x{:x}", ev.reason, ev.address),
             )?;
         }
-        for (detail, &count) in &summary.gpu_exec_diag.exec_errors {
-            writer.record_critical_error_count("gpu_exec", detail, count)?;
+        // Final per-kind totals in first-seen order, outside the live burst budget: that budget
+        // would print a running total and a false "suppressed" count across distinct kinds.
+        for (order, (detail, count)) in summary.gpu_exec_diag.exec_errors_in_order().enumerate() {
+            writer.record_error_total("gpu_exec", order.saturating_add(1), detail, count)?;
         }
         writer.record_critical_error_count(
             "shader_dump",

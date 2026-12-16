@@ -184,7 +184,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
     fn read_fixed<const N: usize>(&mut self, addr: GuestVAddr) -> Result<[u8; N], CpuMemoryFault> {
         let mut buf = [0_u8; N];
         let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
-        let cause = self.guard.host().classify_fastmem_callback(addr, false);
+        let cause = self
+            .guard
+            .host()
+            .classify_fastmem_callback(addr, size, false);
         self.guard
             .read_bytes(addr, &mut buf)
             .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Read))?;
@@ -200,7 +203,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L
         bytes: [u8; N],
     ) -> Result<(), CpuMemoryFault> {
         let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
-        let cause = self.guard.host().classify_fastmem_callback(addr, true);
+        let cause = self.guard.host().classify_fastmem_callback(addr, size, true);
         let writer = self.guard.writer();
         self.guard
             .write_bytes(addr, writer, &bytes)

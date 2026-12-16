@@ -769,47 +769,65 @@ impl FastmemArena {
     /// Classifies a CPU fallback access at `va_offset` against the current shared-physical view
     /// mapping and host-page protection state.
     #[must_use]
-    pub(crate) fn classify_access(&self, va_offset: u64, is_write: bool) -> FastmemAccessCause {
-        if va_offset >= self.arena_size {
+    pub(crate) fn classify_access(
+        &self,
+        va_offset: u64,
+        len: u64,
+        is_write: bool,
+    ) -> FastmemAccessCause {
+        let span = len.max(1);
+        let Some(end_excl) = va_offset.checked_add(span) else {
+            return FastmemAccessCause::Unmapped;
+        };
+        if end_excl > self.arena_size {
             return FastmemAccessCause::Unmapped;
         }
-        let gran_va = va_offset
+        let end_incl = end_excl.saturating_sub(1);
+        let first_gran = va_offset
+            .checked_div(self.view_granularity)
+            .unwrap_or(0)
+            .saturating_mul(self.view_granularity);
+        let last_gran = end_incl
             .checked_div(self.view_granularity)
             .unwrap_or(0)
             .saturating_mul(self.view_granularity);
         let Ok(state) = self.state.lock() else {
             return FastmemAccessCause::Unmapped;
         };
-        let is_mapped = state
-            .mapped_views
-            .range(..=gran_va)
-            .next_back()
-            .is_some_and(|(&view_va, &view)| {
-                gran_va.saturating_add(self.view_granularity) <= view_va.saturating_add(view.len)
-            });
-        if !is_mapped {
-            return FastmemAccessCause::Unmapped;
+        let mut gran_va = first_gran;
+        while gran_va <= last_gran {
+            let is_mapped = state
+                .mapped_views
+                .range(..=gran_va)
+                .next_back()
+                .is_some_and(|(&view_va, &view)| {
+                    gran_va.saturating_add(self.view_granularity)
+                        <= view_va.saturating_add(view.len)
+                });
+            if !is_mapped {
+                return FastmemAccessCause::Unmapped;
+            }
+            gran_va = gran_va.saturating_add(self.view_granularity);
         }
-        let hp_idx = HostPageIndex::new(
-            va_offset
-                .checked_div(self.host_page_size.get())
-                .unwrap_or(0),
-        );
-        let prot = state
-            .committed_pages
-            .get(&hp_idx)
-            .copied()
-            .unwrap_or(VmProtect::NoAccess);
-        let allowed = if is_write {
-            prot == VmProtect::ReadWrite
-        } else {
-            prot.is_readable()
-        };
-        if allowed {
-            FastmemAccessCause::Marked
-        } else {
-            FastmemAccessCause::Protected
+        let hp_bytes = self.host_page_size.get();
+        let first_hp = va_offset.checked_div(hp_bytes).unwrap_or(0);
+        let last_hp = end_incl.checked_div(hp_bytes).unwrap_or(0);
+        for hp in first_hp..=last_hp {
+            let prot = state
+                .committed_pages
+                .get(&HostPageIndex::new(hp))
+                .copied()
+                .unwrap_or(VmProtect::NoAccess);
+            let allowed = if is_write {
+                prot == VmProtect::ReadWrite
+            } else {
+                prot.is_readable()
+            };
+            if !allowed {
+                return FastmemAccessCause::Protected;
+            }
         }
+        FastmemAccessCause::Marked
     }
 
     /// Commits a host-page-aligned subrange `[offset, offset + len)` with `protect`

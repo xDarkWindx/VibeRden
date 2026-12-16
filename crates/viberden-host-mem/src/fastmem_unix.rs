@@ -23,7 +23,7 @@ pub(crate) fn unmap_view_unix(
     let cut_len = cut_end.saturating_sub(cut_start);
     let cut_ptr = arena.subrange_ptr(cut_start)?;
     let cut_len_usize = to_usize(cut_len)?;
-    // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is aligned to `allocation_granularity`
+    // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is aligned to `view_granularity` (`host_page_size`)
     // and lies strictly within `arena.base` under the `state` lock.
     unsafe { ops.unmap_section_view(cut_ptr, cut_len_usize) }?;
     let _ = mapped_views.remove(&view_va);

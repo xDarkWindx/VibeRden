@@ -664,7 +664,7 @@ mod tests {
         assert!(zbic_img.header.is_zbic_compressed());
         assert_eq!(
             zbic_img.decompress_segment(&zbic, NsoSegmentKind::Text),
-            Err(LoaderError::UnsupportedCompression)
+            Err(LoaderError::ZbicCorrupt)
         );
 
         assert_eq!(decompress_lz4_block(&[], 0), Ok(Vec::new()));

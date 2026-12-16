@@ -3802,6 +3802,9 @@ struct LiveInputHub {
     decode_scratch: crate::frame_stream::FrameDecodeScratch,
     publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
+    control_state: Option<Arc<Mutex<ControlSessionState>>>,
+    active_control_hold: Option<(viberden_hos::HidInputSample, Instant)>,
+    control_hold_needs_release: bool,
     frame_decode_errors: u64,
     present_pass_errors: u64,
     last_present_pass_error: Option<String>,
@@ -3851,6 +3854,9 @@ impl LiveInputHub {
             decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
             publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
+            control_state: None,
+            active_control_hold: None,
+            control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
             last_present_pass_error: None,
@@ -3968,6 +3974,43 @@ impl LiveInputHub {
         );
     }
 
+    fn attach_control(&mut self, ctrl_state: Arc<Mutex<ControlSessionState>>) {
+        self.control_state = Some(ctrl_state);
+    }
+
+    fn poll_control_input(&mut self) -> Option<viberden_hos::HidInputSample> {
+        let now = Instant::now();
+        if let Some((sample, deadline)) = self.active_control_hold {
+            if now < deadline {
+                return Some(sample);
+            }
+            self.active_control_hold = None;
+            self.control_hold_needs_release = true;
+        }
+        if let Some(ctrl_arc) = self.control_state.as_ref()
+            && let Ok(mut guard) = ctrl_arc.try_lock()
+            && let Some(cmd) = guard.pending_inputs.pop_front()
+        {
+            let sample = input_command_to_hid_sample(cmd);
+            let dur = match cmd.hold {
+                viberden_control::input::InputDuration::Frames(f) => {
+                    std::time::Duration::from_micros(u64::from(f).saturating_mul(16_667))
+                }
+                viberden_control::input::InputDuration::Milliseconds(ms) => {
+                    std::time::Duration::from_millis(u64::from(ms))
+                }
+            };
+            self.active_control_hold = Some((sample, now.checked_add(dur).unwrap_or(now)));
+            self.control_hold_needs_release = false;
+            return Some(sample);
+        }
+        if self.control_hold_needs_release {
+            self.control_hold_needs_release = false;
+            return Some(viberden_hos::HidInputSample::default());
+        }
+        None
+    }
+
     fn poll_and_apply(
         &mut self,
         host: &CliHostMemory,
@@ -3981,10 +4024,17 @@ impl LiveInputHub {
             .xinput
             .as_ref()
             .and_then(|p| p.poll(self.gamepad, self.layout));
-        let remote_npad = self
+        let frame_remote_npad = self
             .frame_client
             .as_ref()
             .and_then(crate::frame_stream::FrameStreamClient::latest_npad);
+        let control_npad = self.poll_control_input();
+        let remote_npad = match (frame_remote_npad, control_npad) {
+            (Some(a), Some(b)) => Some(crate::gamepad::merge_hid_samples(a, b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let remote_kb = self
             .frame_client
             .as_ref()
@@ -8078,6 +8128,57 @@ struct ActiveControlServer {
     server: ControlServerHandle,
     live: Arc<LiveControlMetrics>,
     quit: Arc<AtomicBool>,
+    ctrl_state: Arc<Mutex<ControlSessionState>>,
+}
+
+fn input_command_to_hid_sample(
+    cmd: viberden_control::input::InputCommand,
+) -> viberden_hos::HidInputSample {
+    use viberden_control::input::ButtonMask;
+    use viberden_hos::npad_button;
+    let map = [
+        (ButtonMask::A, npad_button::A),
+        (ButtonMask::B, npad_button::B),
+        (ButtonMask::X, npad_button::X),
+        (ButtonMask::Y, npad_button::Y),
+        (ButtonMask::L, npad_button::L),
+        (ButtonMask::R, npad_button::R),
+        (ButtonMask::ZL, npad_button::ZL),
+        (ButtonMask::ZR, npad_button::ZR),
+        (ButtonMask::PLUS, npad_button::PLUS),
+        (ButtonMask::MINUS, npad_button::MINUS),
+        (ButtonMask::UP, npad_button::UP),
+        (ButtonMask::DOWN, npad_button::DOWN),
+        (ButtonMask::LEFT, npad_button::LEFT),
+        (ButtonMask::RIGHT, npad_button::RIGHT),
+        (ButtonMask::STICK_L, npad_button::STICK_L),
+        (ButtonMask::STICK_R, npad_button::STICK_R),
+    ];
+    let mut buttons = 0_u64;
+    for (mask, bit) in map {
+        if cmd.buttons.contains(mask) {
+            buttons |= bit;
+        }
+    }
+    let scale_axis = |v: i16| -> i32 {
+        i32::from(v)
+            .saturating_mul(i32::from(i16::MAX))
+            .checked_div(1_000)
+            .unwrap_or(0)
+    };
+    let (left_x, left_y) = cmd
+        .left_stick
+        .map_or((0, 0), |s| (scale_axis(s.x.get()), scale_axis(s.y.get())));
+    let (right_x, right_y) = cmd
+        .right_stick
+        .map_or((0, 0), |s| (scale_axis(s.x.get()), scale_axis(s.y.get())));
+    viberden_hos::HidInputSample {
+        buttons,
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+    }
 }
 
 fn spawn_run_control_server(
@@ -8111,8 +8212,13 @@ fn spawn_run_control_server(
     );
     state.live_log = live_log;
     let ctrl_state = Arc::new(Mutex::new(state));
-    let server = ControlServerHandle::spawn(pipe_path, ctrl_state, Arc::clone(&quit))?;
-    Ok(Some(ActiveControlServer { server, live, quit }))
+    let server = ControlServerHandle::spawn(pipe_path, Arc::clone(&ctrl_state), Arc::clone(&quit))?;
+    Ok(Some(ActiveControlServer {
+        server,
+        live,
+        quit,
+        ctrl_state,
+    }))
 }
 
 struct GuestBackendExecParams<'a> {
@@ -8492,7 +8598,13 @@ fn run_guest_image_with_meta(
     let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
     let live_input =
         match LiveInputHub::open_with_filter(&args.log, resolved.policies.present_filter_mode()) {
-            Ok(hub) => hub.map(|h| Arc::new(Mutex::new(h))),
+            Ok(hub) => hub.map(|mut h| {
+                if let Some(ctrl) = control_ctx.as_ref() {
+                    ctrl.live.hid_attached.store(true, Ordering::Release);
+                    h.attach_control(Arc::clone(&ctrl.ctrl_state));
+                }
+                Arc::new(Mutex::new(h))
+            }),
             Err(err) => {
                 finish_session_log_on_error(session_log.as_ref(), "frame_stream", &err, 0);
                 return Err(err);

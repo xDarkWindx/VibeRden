@@ -944,6 +944,7 @@ pub struct KernelState {
     service_ref_counts: BTreeMap<KernelObjectHandle, u32>,
     resource_limit_handle: Option<KernelObjectHandle>,
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
+    pending_reclaim_batches: Vec<MappingChangeBatch>,
 }
 
 impl KernelState {
@@ -982,6 +983,7 @@ impl KernelState {
             service_ref_counts: BTreeMap::new(),
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
+            pending_reclaim_batches: Vec::new(),
         })
     }
 
@@ -1249,10 +1251,18 @@ impl KernelState {
         }
         let guest_refs = self.object_ref_counts.get(&obj_h).copied().unwrap_or(0);
         if remaining == 0 && guest_refs == 0 {
-            let _ = self.reclaim_unreferenced_object(obj_h);
+            if let (_, Some(batch)) = self.reclaim_unreferenced_object(obj_h) {
+                self.pending_reclaim_batches.push(batch);
+            }
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Drains any [`MappingChangeBatch`]es produced by [`Self::release_service_ref`] when the last
+    /// service and guest references to a `KTransferMemory` object were released.
+    pub fn take_pending_reclaim_batches(&mut self) -> Vec<MappingChangeBatch> {
+        core::mem::take(&mut self.pending_reclaim_batches)
     }
 
     /// Creates an IPC-owned [`KClientSession`] (not backed by a `KClientPort`) in the object store.

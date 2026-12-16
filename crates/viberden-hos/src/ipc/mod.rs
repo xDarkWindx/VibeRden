@@ -60,6 +60,9 @@ pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
 /// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
 pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
 /// Maximum user IPC message buffer size accepted by `svcSendSyncRequestWithUserBuffer` (`1 MiB`).
+///
+/// Explicit host-side safety limit (not a Horizon OS hardware constant; Horizon OS accepts any
+/// page-aligned user buffer mapped in the caller's address space) to bound pre-copy allocation.
 pub const MAX_USER_IPC_BUFFER_SIZE: usize = 1024 * 1024;
 /// Default CMIF pointer buffer size returned by `Control::QueryPointerBufferSize` (`0x500`).
 pub const DEFAULT_POINTER_BUFFER_SIZE: u16 = 0x500;
@@ -374,6 +377,12 @@ pub trait PhysicalMemoryWriter {
         src: &[u8],
         writer: WriterId,
     ) -> Result<(), ResultCode>;
+
+    /// Reads `dst.len()` bytes directly from physical address `paddr` (bypassing guest
+    /// `MemoryPermission::NONE` on transfer memory).
+    fn read_physical(&self, _paddr: GuestPAddr, _dst: &mut [u8]) -> Result<(), ResultCode> {
+        Err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+    }
 }
 
 /// Deferred `time` shared-memory publication + [`SessionClock`] state commit executed atomically
@@ -411,6 +420,8 @@ pub enum SessionStopRequest {
 pub struct PendingTmemRead {
     /// Guest virtual base address of the `KTransferMemory` object.
     pub address: GuestVAddr,
+    /// Pre-translated contiguous physical runs `(paddr, len)` resolved in Step 2 under `KernelLock`.
+    pub phys_runs: Vec<(GuestPAddr, usize)>,
     /// Shared destination buffer owned by `am::IStorage`.
     pub dst: Arc<Mutex<Vec<u8>>>,
     /// Byte length to read from `address`.
@@ -503,8 +514,26 @@ impl IpcContext<'_> {
 
     /// Defers a guest transfer-memory read to IPC Step 3 (outside `KernelLock`).
     pub fn defer_tmem_read(&mut self, address: GuestVAddr, dst: Arc<Mutex<Vec<u8>>>, len: usize) {
-        self.pending_tmem_reads
-            .push(PendingTmemRead { address, dst, len });
+        let phys_runs = u64::try_from(len)
+            .ok()
+            .and_then(|n| {
+                self.kernel
+                    .page_table()
+                    .translate_va(address, ByteLen::new(n))
+                    .ok()
+            })
+            .map(|segs| {
+                segs.into_iter()
+                    .filter_map(|seg| usize::try_from(seg.len.get()).ok().map(|l| (seg.paddr, l)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.pending_tmem_reads.push(PendingTmemRead {
+            address,
+            phys_runs,
+            dst,
+            len,
+        });
     }
 
     /// Records a typed session-level stop request (e.g. `fatal:u` or `ISelfController::Exit`).
@@ -713,11 +742,46 @@ fn capture_wire_summary(req: &IpcRequest<'_>) -> IpcWireSummary {
     )
 }
 
+/// Pre-copied guest IPC input frame (`0x100` B stack-backed for `0x21`, heap-backed for `0x22`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcTlsIn {
+    /// Standard `0x100`-byte TLS IPC frame (zero heap allocation).
+    Fixed([u8; IPC_BUFFER_SIZE]),
+    /// Variable-length user IPC buffer (`svcSendSyncRequestWithUserBuffer`).
+    Heap(Vec<u8>),
+}
+
+impl IpcTlsIn {
+    /// Returns the pre-copied input bytes as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Fixed(buf) => buf.as_slice(),
+            Self::Heap(buf) => buf.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Fixed(buf) => buf.as_mut_slice(),
+            Self::Heap(buf) => buf.as_mut_slice(),
+        }
+    }
+}
+
+impl core::ops::Deref for IpcTlsIn {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 /// Output of Step 1 ([`IpcRouter::step1_precopy`]) executed outside `KernelLock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecopiedIpcRequest {
     /// Raw guest IPC buffer snapshot (`0x100` bytes for TLS, `message_buffer_size` for user buffer).
-    pub tls_in: Vec<u8>,
+    pub tls_in: IpcTlsIn,
     /// Preparsed command header, handle descriptor, and `X`/`A`/`B`/`C` descriptors.
     pub descriptors: PreparsedDescriptors,
     /// Pre-copied `X` input buffers.
@@ -1081,9 +1145,13 @@ impl IpcRouter {
         if buffer_size < 8 {
             return Err(ResultCode::HIPC_INVALID_MESSAGE);
         }
-        let mut tls_in = vec![0u8; buffer_size];
+        let mut tls_in = if buffer_size == IPC_BUFFER_SIZE {
+            IpcTlsIn::Fixed([0u8; IPC_BUFFER_SIZE])
+        } else {
+            IpcTlsIn::Heap(vec![0u8; buffer_size])
+        };
         hle_mem
-            .read_bytes(msg_va, &mut tls_in)
+            .read_bytes(msg_va, tls_in.as_mut_slice())
             .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
 
         let descriptors =
@@ -1346,7 +1414,27 @@ impl IpcRouter {
         phys_writer: Option<&mut dyn PhysicalMemoryWriter>,
         writeback: &PreparedIpcWriteback,
     ) -> ResultCode {
-        let Some(mut tls_out) = writeback.tls_out.clone() else {
+        let tls_out = writeback.tls_out.clone();
+        self.step3_writeback_or_rollback_inner(
+            kernel,
+            tls_va,
+            hle_mem,
+            phys_writer,
+            tls_out,
+            writeback,
+        )
+    }
+
+    fn step3_writeback_or_rollback_inner(
+        &mut self,
+        kernel: &mut KernelState,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        mut phys_writer: Option<&mut dyn PhysicalMemoryWriter>,
+        tls_out: Option<Vec<u8>>,
+        writeback: &PreparedIpcWriteback,
+    ) -> ResultCode {
+        let Some(mut tls_out) = tls_out else {
             return writeback.svc_result;
         };
 
@@ -1398,7 +1486,7 @@ impl IpcRouter {
         }
 
         if let Some(commit) = &writeback.pending_time_commit {
-            let Some(phys) = phys_writer else {
+            let Some(phys) = phys_writer.as_deref_mut() else {
                 self.rollback_writeback(
                     kernel,
                     &writeback.created_guest_handles,
@@ -1431,7 +1519,11 @@ impl IpcRouter {
             }
         }
 
-        if let Err(rc) = Self::execute_pending_tmem_reads(hle_mem, &writeback.pending_tmem_reads) {
+        if let Err(rc) = Self::execute_pending_tmem_reads(
+            hle_mem,
+            phys_writer.as_deref(),
+            &writeback.pending_tmem_reads,
+        ) {
             self.rollback_writeback(
                 kernel,
                 &writeback.created_guest_handles,
@@ -1493,11 +1585,30 @@ impl IpcRouter {
 
     fn execute_pending_tmem_reads(
         hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: Option<&dyn PhysicalMemoryWriter>,
         reads: &[PendingTmemRead],
     ) -> Result<(), ResultCode> {
         for tmem_read in reads {
             let mut buf = vec![0u8; tmem_read.len];
-            if hle_mem.read_bytes(tmem_read.address, &mut buf).is_err() {
+            if let Some(phys) = phys_writer {
+                if tmem_read.phys_runs.is_empty() && tmem_read.len > 0 {
+                    return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+                }
+                let mut offset = 0usize;
+                for &(paddr, run_len) in &tmem_read.phys_runs {
+                    let Some(end) = offset.checked_add(run_len) else {
+                        return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+                    };
+                    let Some(dst_slice) = buf.get_mut(offset..end) else {
+                        return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+                    };
+                    phys.read_physical(paddr, dst_slice)?;
+                    offset = end;
+                }
+                if offset != tmem_read.len {
+                    return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+                }
+            } else if hle_mem.read_bytes(tmem_read.address, &mut buf).is_err() {
                 return Err(ResultCode::KERNEL_INVALID_ADDRESS);
             }
             let Ok(mut guard) = tmem_read.dst.lock() else {
@@ -2239,8 +2350,9 @@ impl IpcBridge for IpcRouter {
             Ok(p) => p,
             Err(rc) => return rc,
         };
-        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
-        self.step3_writeback_or_rollback(kernel, tls_va, hle_mem, &writeback)
+        let mut writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        let tls_out = writeback.tls_out.take();
+        self.step3_writeback_or_rollback_inner(kernel, tls_va, hle_mem, None, tls_out, &writeback)
     }
 
     fn execute_sync_request_with_phys(
@@ -2258,12 +2370,14 @@ impl IpcBridge for IpcRouter {
             Ok(p) => p,
             Err(rc) => return rc,
         };
-        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
-        self.step3_writeback_or_rollback_with_phys(
+        let mut writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        let tls_out = writeback.tls_out.take();
+        self.step3_writeback_or_rollback_inner(
             kernel,
             tls_va,
             hle_mem,
             Some(phys_writer),
+            tls_out,
             &writeback,
         )
     }
@@ -2292,12 +2406,14 @@ impl IpcBridge for IpcRouter {
             Ok(p) => p,
             Err(rc) => return rc,
         };
-        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
-        self.step3_writeback_or_rollback_with_phys(
+        let mut writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        let tls_out = writeback.tls_out.take();
+        self.step3_writeback_or_rollback_inner(
             kernel,
             message_buffer,
             hle_mem,
             Some(phys_writer),
+            tls_out,
             &writeback,
         )
     }

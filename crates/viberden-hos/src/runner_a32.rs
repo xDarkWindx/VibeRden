@@ -114,6 +114,10 @@ where
         self.publisher.write_physical(paddr, src, writer)
     }
 
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.publisher.read_physical(paddr, dst)
+    }
+
     fn invalidate_icache_range(
         &mut self,
         addr: GuestVAddr,
@@ -1236,6 +1240,10 @@ mod tests {
             _writer: WriterId,
         ) -> Result<(), RunnerError> {
             self.writes = self.writes.saturating_add(1);
+            Ok(())
+        }
+        fn read_physical(&self, _paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError> {
+            dst.fill(0);
             Ok(())
         }
     }

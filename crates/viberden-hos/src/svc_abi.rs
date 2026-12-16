@@ -73,6 +73,10 @@ pub trait SvcHostOps {
         writer: WriterId,
     ) -> Result<(), Self::Error>;
 
+    /// Privileged physical read (bypasses guest `MemoryPermission::NONE`, e.g. transfer-memory
+    /// reads for `am::IStorage`).
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error>;
+
     /// Invalidates cached JIT/instruction translations covering `[addr, addr + len)`.
     fn invalidate_icache_range(
         &mut self,
@@ -505,12 +509,12 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             dispatch_user_mutex_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::SendSyncRequest => Ok(handle_send_sync_request(
+        SvcId::SendSyncRequest => handle_send_sync_request(
             spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc,
-        )),
-        SvcId::SendSyncRequestWithUserBuffer => Ok(handle_send_sync_request_with_user_buffer(
+        ),
+        SvcId::SendSyncRequestWithUserBuffer => handle_send_sync_request_with_user_buffer(
             spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
-        )),
+        ),
         SvcId::ExitProcess
         | SvcId::CloseHandle
         | SvcId::GetSystemTick
@@ -848,6 +852,27 @@ fn dispatch_user_mutex_abi<R: SvcRegFile>(
     }
 }
 
+struct HostPhysicalWriter<'a, H>(&'a mut H);
+
+impl<H: SvcHostOps> PhysicalMemoryWriter for HostPhysicalWriter<'_, H> {
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), ResultCode> {
+        self.0
+            .write_physical(paddr, src, writer)
+            .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
+    }
+
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), ResultCode> {
+        self.0
+            .read_physical(paddr, dst)
+            .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "IPC sync request handler separates spec/inputs, caller, TLS, register file, kernel, RAM, host ops, and IPC bridge"
@@ -862,7 +887,7 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
     ipc: &mut I,
-) -> SvcOutcome {
+) -> Result<SvcOutcome, H::Error> {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SendSyncRequest {
@@ -871,27 +896,18 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         None,
     );
     let final_rc = if let SvcEffect::IpcSendSyncRequest { session, .. } = resp.effect {
-        struct HostPhysicalWriter<'a, H>(&'a mut H);
-        impl<H: SvcHostOps> PhysicalMemoryWriter for HostPhysicalWriter<'_, H> {
-            fn write_physical(
-                &mut self,
-                paddr: GuestPAddr,
-                src: &[u8],
-                writer: WriterId,
-            ) -> Result<(), ResultCode> {
-                self.0
-                    .write_physical(paddr, src, writer)
-                    .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
-            }
-        }
         let mut phys = HostPhysicalWriter(host);
         ipc.execute_sync_request_with_phys(kernel, caller, tls_va, session, hle_mem, &mut phys)
     } else {
         resp.result
     };
+    for batch in kernel.take_pending_reclaim_batches() {
+        host.publish_batch(&batch)?;
+    }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
-    ipc.take_stop_request()
-        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
+    Ok(ipc
+        .take_stop_request()
+        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))
 }
 
 #[expect(
@@ -907,7 +923,7 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
     ipc: &mut I,
-) -> SvcOutcome {
+) -> Result<SvcOutcome, H::Error> {
     let message_buffer = GuestVAddr::new(ins[0]);
     let message_buffer_size = ByteLen::new(ins[1]);
     let session_handle = as_u32(ins[2]);
@@ -921,19 +937,6 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         None,
     );
     let final_rc = if let SvcEffect::IpcSendSyncRequest { session, .. } = resp.effect {
-        struct HostPhysicalWriter<'a, H>(&'a mut H);
-        impl<H: SvcHostOps> PhysicalMemoryWriter for HostPhysicalWriter<'_, H> {
-            fn write_physical(
-                &mut self,
-                paddr: GuestPAddr,
-                src: &[u8],
-                writer: WriterId,
-            ) -> Result<(), ResultCode> {
-                self.0
-                    .write_physical(paddr, src, writer)
-                    .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
-            }
-        }
         let mut phys = HostPhysicalWriter(host);
         ipc.execute_sync_request_with_user_buffer(
             kernel,
@@ -947,9 +950,13 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
     } else {
         resp.result
     };
+    for batch in kernel.take_pending_reclaim_batches() {
+        host.publish_batch(&batch)?;
+    }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
-    ipc.take_stop_request()
-        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
+    Ok(ipc
+        .take_stop_request()
+        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))
 }
 
 #[expect(
@@ -986,6 +993,9 @@ fn dispatch_misc_abi<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             match resp.effect {
                 SvcEffect::SessionClosed { session } => {
                     ipc.reclaim_session(kernel, session);
+                    for batch in kernel.take_pending_reclaim_batches() {
+                        host.publish_batch(&batch)?;
+                    }
                     Ok(SvcOutcome::Continue)
                 }
                 SvcEffect::ThreadReclaimed { thread } => Ok(SvcOutcome::ThreadReclaimed { thread }),
@@ -2063,9 +2073,11 @@ mod tests {
         icache_invalidations: Vec<(GuestVAddr, ByteLen)>,
         zeroed_ranges: Vec<(GuestPAddr, ByteLen, KernelZeroKind)>,
         physical_writes: Vec<(GuestPAddr, Vec<u8>, WriterId)>,
+        physical_mem: BTreeMap<u64, u8>,
         fail_alloc: bool,
         fail_zero: bool,
         fail_write_physical: bool,
+        fail_read_physical: bool,
     }
 
     impl MockHost {
@@ -2076,9 +2088,11 @@ mod tests {
                 icache_invalidations: Vec::new(),
                 zeroed_ranges: Vec::new(),
                 physical_writes: Vec::new(),
+                physical_mem: BTreeMap::new(),
                 fail_alloc: false,
                 fail_zero: false,
                 fail_write_physical: false,
+                fail_read_physical: false,
             }
         }
     }
@@ -2122,7 +2136,22 @@ mod tests {
             if self.fail_write_physical {
                 return Err("write_physical failed");
             }
+            for (i, &b) in src.iter().enumerate() {
+                self.physical_mem
+                    .insert(paddr.get().saturating_add(i as u64), b);
+            }
             self.physical_writes.push((paddr, src.to_vec(), writer));
+            Ok(())
+        }
+
+        fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fail_read_physical {
+                return Err("read_physical failed");
+            }
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let pa = paddr.get().saturating_add(i as u64);
+                *slot = self.physical_mem.get(&pa).copied().unwrap_or(0);
+            }
             Ok(())
         }
 
@@ -5033,5 +5062,545 @@ mod tests {
             ctx.gpr(0).unwrap(),
             u64::from(ResultCode::KERNEL_INVALID_CURRENT_MEMORY.raw())
         );
+    }
+
+    #[test]
+    fn tmem_reclaim_after_handle_storage_close_publishes_restore_batch() {
+        use crate::ipc::IpcRouter;
+        use crate::services::applet::ApplicationProxyService;
+
+        let (mut kernel, main_t, tls) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        mem.map_zeroed(tls, 0x1000);
+        let mut host = MockHost::new();
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("appletOE", || Box::new(ApplicationProxyService::new()))
+            .unwrap();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls, 1);
+
+        // 1. SetHeapSize(0x1000) -> guest heap page.
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = 0x1000;
+        handle_svc(
+            u16::from(SvcId::SetHeapSize.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let heap_va = GuestVAddr::new(ctx.x[1]);
+        mem.map_zeroed(heap_va, 0x1000);
+
+        // 2. CreateTransferMemory(heap_va, 0x1000, NONE) -> tmem_gh.
+        ctx = CpuContext::default();
+        ctx.x[1] = heap_va.get();
+        ctx.x[2] = 0x1000;
+        ctx.x[3] = u64::from(MemoryPermission::NONE.raw());
+        handle_svc(
+            u16::from(SvcId::CreateTransferMemory.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let tmem_gh = u32::try_from(ctx.x[1]).unwrap();
+
+        // 3. ConnectToNamedPort("appletOE") -> oe_gh.
+        let port_va = heap_va.checked_add(ByteLen::new(0x800)).unwrap();
+        mem.write_raw(port_va, b"appletOE\0");
+        ctx = CpuContext::default();
+        ctx.x[1] = port_va.get();
+        handle_svc(
+            u16::from(SvcId::ConnectToNamedPort.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let oe_gh = u32::try_from(ctx.x[1]).unwrap();
+
+        let send_cmif_req = |sess_gh: u32,
+                             cmd_id: u32,
+                             send_pid: bool,
+                             copy_handles: &[u32],
+                             raw: &[u8],
+                             mem: &mut MockMemory,
+                             kernel: &mut KernelState,
+                             host: &mut MockHost,
+                             router: &mut IpcRouter,
+                             tls_alloc: &mut TlsSlotAllocator|
+         -> Vec<u8> {
+            let req = crate::services::test_harness::build_cmif_req(
+                send_pid,
+                copy_handles,
+                &[],
+                &[],
+                &[],
+                &[],
+                cmd_id,
+                raw,
+            );
+            mem.write_raw(tls, &req);
+
+            let mut c = CpuContext::default();
+            c.x[0] = u64::from(sess_gh);
+            handle_svc(
+                u16::from(SvcId::SendSyncRequest.as_u8()),
+                main_t,
+                tls,
+                &mut c,
+                kernel,
+                mem,
+                host,
+                router,
+                tls_alloc,
+                false,
+            )
+            .unwrap();
+            assert_eq!(c.x[0], 0);
+            let mut out = vec![0u8; 0x100];
+            mem.read_bytes(tls, &mut out).unwrap();
+            out
+        };
+
+        // 4. OpenApplicationProxy (cmd 0) -> proxy_gh, GetLibraryAppletCreator (cmd 11) -> lac_gh.
+        let out_proxy = send_cmif_req(
+            oe_gh,
+            0,
+            true,
+            &[0xFFFF_8001],
+            &[0u8; 8],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let proxy_gh = u32::from_le_bytes(out_proxy[12..16].try_into().unwrap());
+        let out_lac = send_cmif_req(
+            proxy_gh,
+            11,
+            false,
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let lac_gh = u32::from_le_bytes(out_lac[12..16].try_into().unwrap());
+
+        // 5. CreateHandleStorage (cmd 12) -> storage_gh (acquires service ref on tmem).
+        let out_st = send_cmif_req(
+            lac_gh,
+            12,
+            false,
+            &[tmem_gh],
+            &4096_i64.to_le_bytes(),
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let storage_gh = u32::from_le_bytes(out_st[12..16].try_into().unwrap());
+
+        // 6. CloseHandle(tmem_gh): service ref still held, so NO restore batch published yet.
+        let batches_before_close_tmem = host.published_batches.len();
+        ctx = CpuContext::default();
+        ctx.x[0] = u64::from(tmem_gh);
+        handle_svc(
+            u16::from(SvcId::CloseHandle.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        assert_eq!(host.published_batches.len(), batches_before_close_tmem);
+
+        // 7. CloseHandle(storage_gh): releases last service ref -> publishes Map(READ_WRITE) batch!
+        ctx = CpuContext::default();
+        ctx.x[0] = u64::from(storage_gh);
+        handle_svc(
+            u16::from(SvcId::CloseHandle.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        assert_eq!(host.published_batches.len(), batches_before_close_tmem + 1);
+        let restore_batch = host.published_batches.last().unwrap();
+        assert!(restore_batch.va_updates.iter().any(|u| {
+            matches!(
+                u,
+                crate::published_table::VaMappingUpdate::Map { va_start, perms, .. }
+                    if *va_start == heap_va && *perms == MemoryPermission::READ_WRITE
+            )
+        }));
+    }
+
+    #[test]
+    fn tmem_storage_privileged_physical_read_bypasses_guest_perm_none() {
+        use crate::ipc::IpcRouter;
+        use crate::services::applet::ApplicationProxyService;
+
+        struct PermNoneRejectingMem {
+            inner: MockMemory,
+            denied_va: GuestVAddr,
+            denied_len: u64,
+        }
+
+        impl GuestMemoryAccess for PermNoneRejectingMem {
+            fn read_bytes(
+                &mut self,
+                addr: GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), GuestAccessError> {
+                let end = addr.get().saturating_add(dst.len() as u64);
+                let denied_end = self.denied_va.get().saturating_add(self.denied_len);
+                if addr.get() < denied_end && end > self.denied_va.get() {
+                    return Err(GuestAccessError::PermissionDenied {
+                        addr,
+                        len: ByteLen::new(dst.len() as u64),
+                    });
+                }
+                self.inner.read_bytes(addr, dst)
+            }
+
+            fn write_bytes(
+                &mut self,
+                addr: GuestVAddr,
+                writer: WriterId,
+                src: &[u8],
+            ) -> Result<(), GuestAccessError> {
+                self.inner.write_bytes(addr, writer, src)
+            }
+
+            fn zero_range(
+                &mut self,
+                addr: GuestVAddr,
+                len: ByteLen,
+                writer: WriterId,
+            ) -> Result<(), GuestAccessError> {
+                self.inner.zero_range(addr, len, writer)
+            }
+
+            fn kernel_zero_range(
+                &mut self,
+                addr: GuestVAddr,
+                len: ByteLen,
+                writer: WriterId,
+                kind: KernelZeroKind,
+            ) -> Result<(), GuestAccessError> {
+                self.inner.kernel_zero_range(addr, len, writer, kind)
+            }
+        }
+
+        let (mut kernel, main_t, tls) = make_kernel_and_main();
+        let mut raw_mem = MockMemory::default();
+        raw_mem.map_zeroed(tls, 0x1000);
+        let mut host = MockHost::new();
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("appletOE", || Box::new(ApplicationProxyService::new()))
+            .unwrap();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls, 1);
+
+        // Allocate two 4 KiB heap pages: page 0 for TransferMemory (NONE), page 1 for IPC B/port.
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = 0x2000;
+        handle_svc(
+            u16::from(SvcId::SetHeapSize.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut raw_mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let tmem_va = GuestVAddr::new(ctx.x[1]);
+        let io_va = tmem_va.checked_add(ByteLen::new(0x1000)).unwrap();
+        raw_mem.map_zeroed(tmem_va, 0x1000);
+        raw_mem.map_zeroed(io_va, 0x1000);
+
+        // Populate physical RAM backing `tmem_va` with payload before guest loses permission.
+        let segs = kernel
+            .page_table()
+            .translate_va(tmem_va, ByteLen::new(0x1000))
+            .unwrap();
+        let tmem_paddr = segs[0].paddr;
+        for (i, &b) in b"TMEM_PHYS_OK".iter().enumerate() {
+            host.physical_mem
+                .insert(tmem_paddr.get().saturating_add(i as u64), b);
+        }
+
+        // CreateTransferMemory with MemoryPermission::NONE.
+        ctx = CpuContext::default();
+        ctx.x[1] = tmem_va.get();
+        ctx.x[2] = 0x1000;
+        ctx.x[3] = u64::from(MemoryPermission::NONE.raw());
+        handle_svc(
+            u16::from(SvcId::CreateTransferMemory.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut raw_mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let tmem_gh = u32::try_from(ctx.x[1]).unwrap();
+
+        let mut mem = PermNoneRejectingMem {
+            inner: raw_mem,
+            denied_va: tmem_va,
+            denied_len: 0x1000,
+        };
+
+        // Connect to appletOE -> OpenApplicationProxy -> GetLibraryAppletCreator.
+        mem.inner.write_raw(io_va, b"appletOE\0");
+        ctx = CpuContext::default();
+        ctx.x[1] = io_va.get();
+        handle_svc(
+            u16::from(SvcId::ConnectToNamedPort.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        let oe_gh = u32::try_from(ctx.x[1]).unwrap();
+
+        let send_cmif = |sess_gh: u32,
+                         cmd_id: u32,
+                         send_pid: bool,
+                         copy_handles: &[u32],
+                         b_descs: &[(u64, u64)],
+                         raw: &[u8],
+                         mem: &mut PermNoneRejectingMem,
+                         kernel: &mut KernelState,
+                         host: &mut MockHost,
+                         router: &mut IpcRouter,
+                         tls_alloc: &mut TlsSlotAllocator|
+         -> Vec<u8> {
+            let b_vec: Vec<crate::ipc::wire::BufferDescriptorABW> = b_descs
+                .iter()
+                .map(|&(address, size)| crate::ipc::wire::BufferDescriptorABW {
+                    address,
+                    size,
+                    flags: 0,
+                })
+                .collect();
+            let req = crate::services::test_harness::build_cmif_req(
+                send_pid,
+                copy_handles,
+                &[],
+                &[],
+                &b_vec,
+                &[],
+                cmd_id,
+                raw,
+            );
+            mem.inner.write_raw(tls, &req);
+
+            let mut c = CpuContext::default();
+            c.x[0] = u64::from(sess_gh);
+            handle_svc(
+                u16::from(SvcId::SendSyncRequest.as_u8()),
+                main_t,
+                tls,
+                &mut c,
+                kernel,
+                mem,
+                host,
+                router,
+                tls_alloc,
+                false,
+            )
+            .unwrap();
+            assert_eq!(c.x[0], 0);
+            let mut out = vec![0u8; 0x100];
+            mem.read_bytes(tls, &mut out).unwrap();
+            out
+        };
+
+        let out_proxy = send_cmif(
+            oe_gh,
+            0,
+            true,
+            &[0xFFFF_8001],
+            &[],
+            &[0u8; 8],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let proxy_gh = u32::from_le_bytes(out_proxy[12..16].try_into().unwrap());
+        let out_lac = send_cmif(
+            proxy_gh,
+            11,
+            false,
+            &[],
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let lac_gh = u32::from_le_bytes(out_lac[12..16].try_into().unwrap());
+
+        // cmd 11 (CreateTransferMemoryStorage) must succeed despite MemoryPermission::NONE!
+        let mut raw_tmem = Vec::new();
+        raw_tmem.extend_from_slice(&1_u64.to_le_bytes());
+        raw_tmem.extend_from_slice(&4096_i64.to_le_bytes());
+        let out_st11 = send_cmif(
+            lac_gh,
+            11,
+            false,
+            &[tmem_gh],
+            &[],
+            &raw_tmem,
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let st11_gh = u32::from_le_bytes(out_st11[12..16].try_into().unwrap());
+        let out_acc11 = send_cmif(
+            st11_gh,
+            0,
+            false,
+            &[],
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let acc11_gh = u32::from_le_bytes(out_acc11[12..16].try_into().unwrap());
+        let read_out_va = io_va.checked_add(ByteLen::new(0x100)).unwrap();
+        let _ = send_cmif(
+            acc11_gh,
+            11,
+            false,
+            &[],
+            &[(read_out_va.get(), 12)],
+            &0_i64.to_le_bytes(),
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let mut read_buf = [0u8; 12];
+        mem.read_bytes(read_out_va, &mut read_buf).unwrap();
+        assert_eq!(&read_buf, b"TMEM_PHYS_OK");
+
+        // cmd 12 (CreateHandleStorage) must also succeed despite MemoryPermission::NONE!
+        let out_st12 = send_cmif(
+            lac_gh,
+            12,
+            false,
+            &[tmem_gh],
+            &[],
+            &4096_i64.to_le_bytes(),
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let st12_gh = u32::from_le_bytes(out_st12[12..16].try_into().unwrap());
+        let out_acc12 = send_cmif(
+            st12_gh,
+            1,
+            false,
+            &[],
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let acc12_gh = u32::from_le_bytes(out_acc12[12..16].try_into().unwrap());
+        let read_out2_va = io_va.checked_add(ByteLen::new(0x200)).unwrap();
+        let _ = send_cmif(
+            acc12_gh,
+            11,
+            false,
+            &[],
+            &[(read_out2_va.get(), 12)],
+            &0_i64.to_le_bytes(),
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let mut read_buf2 = [0u8; 12];
+        mem.read_bytes(read_out2_va, &mut read_buf2).unwrap();
+        assert_eq!(&read_buf2, b"TMEM_PHYS_OK");
     }
 }

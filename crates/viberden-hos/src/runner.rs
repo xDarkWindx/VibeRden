@@ -60,6 +60,10 @@ pub trait MappingPublisher {
         src: &[u8],
         writer: WriterId,
     ) -> Result<(), RunnerError>;
+
+    /// Privileged physical read (bypasses guest `MemoryPermission::NONE`, e.g. transfer-memory
+    /// reads for `am::IStorage`).
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError>;
 }
 
 /// Drained guest instruction-cache invalidation work reported by [`GuestRunnerEnv`].
@@ -1112,6 +1116,10 @@ where
         self.publisher.write_physical(paddr, src, writer)
     }
 
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.publisher.read_physical(paddr, dst)
+    }
+
     fn invalidate_icache_range(
         &mut self,
         addr: GuestVAddr,
@@ -1677,6 +1685,11 @@ mod tests {
             writer: WriterId,
         ) -> Result<(), RunnerError> {
             self.physical_writes.push((paddr, src.to_vec(), writer));
+            Ok(())
+        }
+
+        fn read_physical(&self, _paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), RunnerError> {
+            dst.fill(0);
             Ok(())
         }
     }

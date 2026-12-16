@@ -593,8 +593,9 @@ fn handle_list_devices(
     is_nfc: bool,
     wrong_state: ResultCode,
 ) -> IpcResponse {
-    let (use_buffer_c, cap_bytes) = if let Some(&len) = req.buffer_c_lens.first() {
-        (true, len)
+    let c_len = req.buffer_c_lens.first().copied().unwrap_or(0);
+    let (use_buffer_c, cap_bytes) = if c_len > 0 {
+        (true, c_len)
     } else {
         (false, req.buffer_b_lens.first().copied().unwrap_or(0))
     };
@@ -1337,6 +1338,29 @@ mod tests {
             address: BUF_C0_VA,
             size: 0,
         }];
+        let devs_b_fallback = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            user_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b0, &c_zero, 2, &[]),
+        );
+        assert_eq!(devs_b_fallback.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(devs_b_fallback.raw_out.get(..4).unwrap().try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            mem.read_raw(BUF_B0_VA, 8),
+            DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes()
+        );
+
+        let b_zero = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0,
+            flags: 0,
+        }];
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -1344,7 +1368,7 @@ mod tests {
                 caller,
                 user_sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &b0, &c_zero, 2, &[]),
+                &build_cmif_req(false, &[], &[], &[], &b_zero, &c_zero, 2, &[]),
             )
             .result,
             NFP_INVALID_ARGUMENT

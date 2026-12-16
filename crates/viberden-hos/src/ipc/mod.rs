@@ -642,6 +642,11 @@ impl IpcContext<'_> {
         self.kernel.platform().cntfrq_hz
     }
 
+    /// Delivers the reply of the current request only at guest tick `tick`.
+    pub const fn delay_reply_until(&mut self, tick: u64) {
+        self.kernel.delay_reply_until(tick);
+    }
+
     /// Returns the monotonic guest system tick (`CNTPCT_EL0`).
     #[must_use]
     pub const fn system_tick(&self) -> u64 {

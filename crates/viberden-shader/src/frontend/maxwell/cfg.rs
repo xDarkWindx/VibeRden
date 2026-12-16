@@ -676,15 +676,16 @@ pub(super) fn lower_maxwell_general_cfg(
     let cfg_blocks = discoverer.discover_all()?;
 
     let first = lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Plain);
-    let err = match first {
+    match first {
         Ok((out, _)) => return Ok(out),
         Err((err, false)) => return Err(err),
-        Err((err, true)) => err,
+        Err((_, true)) => {}
     };
     // Some pointer or handle comes from another block: learn where registers come from, then retry.
-    let Ok((_, flows)) = lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Probe)
-    else {
-        return Err(err);
+    let flows = match lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Probe) {
+        Ok((_, flows)) => flows,
+        // Something else in the program is not supported either: that is what to report.
+        Err((other, _)) => return Err(other),
     };
     let origins = reg_origin::solve(&flows);
     lower_cfg_blocks(

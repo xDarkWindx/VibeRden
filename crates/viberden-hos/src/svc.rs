@@ -947,6 +947,7 @@ pub struct KernelState {
     resource_limit_handle: Option<KernelObjectHandle>,
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
     pending_reclaim_batches: Vec<MappingChangeBatch>,
+    pending_reply_tick: Option<u64>,
 }
 
 impl KernelState {
@@ -988,6 +989,7 @@ impl KernelState {
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
             pending_reclaim_batches: Vec::new(),
+            pending_reply_tick: None,
         })
     }
 
@@ -1279,6 +1281,24 @@ impl KernelState {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Makes the caller of the IPC request being handled see its reply only at `tick`.
+    pub const fn delay_reply_until(&mut self, tick: u64) {
+        self.pending_reply_tick = Some(tick);
+    }
+
+    /// Puts `caller` to sleep if the request just handled asked for a later reply.
+    pub(crate) fn apply_reply_delay(&mut self, caller: KernelObjectHandle) {
+        if let Some(tick) = self.pending_reply_tick.take()
+            && tick > self.system_tick
+            && let Err(rc) =
+                self.scheduler
+                    .sleep_thread_until(&mut self.objects, caller, tick)
+        {
+            self.debug_log
+                .push(format!("delayed IPC reply dropped: {rc:?}"));
+        }
     }
 
     /// Drains any [`MappingChangeBatch`]es produced by [`Self::release_service_ref`] when the last

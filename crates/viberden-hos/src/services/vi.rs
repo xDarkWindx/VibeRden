@@ -316,6 +316,8 @@ struct BufferSlot {
     request_buffer_called: bool,
     is_preallocated: bool,
     frame_number: u64,
+    /// Tick at which the next frame replaces this one on screen; `None` while nothing does.
+    release_tick: Option<u64>,
 }
 
 impl Default for BufferSlot {
@@ -326,6 +328,7 @@ impl Default for BufferSlot {
             request_buffer_called: false,
             is_preallocated: false,
             frame_number: 0,
+            release_tick: None,
         }
     }
 }
@@ -535,6 +538,11 @@ pub struct BinderBufferQueue {
     strong_refcount: i32,
     weak_refcount: i32,
     buffer_history: VecDeque<BufferHistoryInfo>,
+    now_tick: u64,
+    /// First tick at which the display is free for another frame.
+    next_display_tick: u64,
+    /// When the buffer handed out by the last `DequeueBuffer` leaves the screen.
+    dequeue_ready_tick: Option<u64>,
 }
 
 impl Default for BinderBufferQueue {
@@ -564,6 +572,9 @@ impl BinderBufferQueue {
             strong_refcount: 0,
             weak_refcount: 0,
             buffer_history: VecDeque::with_capacity(BUFFER_HISTORY_CAPACITY),
+            now_tick: 0,
+            next_display_tick: 0,
+            dequeue_ready_tick: None,
         }
     }
 
@@ -737,22 +748,25 @@ impl BinderBufferQueue {
         };
 
         let limit = self.max_buffer_count().min(NUM_BUFFER_SLOTS);
-        let mut chosen: Option<(usize, u64)> = None;
-        for idx in 0..limit {
-            if let Some(slot) = self.slots.get(idx)
-                && slot.state == BufferSlotState::Free
-            {
-                let replace = match chosen {
-                    None => true,
-                    Some((_, best_frame)) => slot.frame_number < best_frame,
+        // Oldest free buffer, else the one that leaves the screen first: the reply then waits for that
+        // moment, which is what holds a guest to the display rate.
+        let chosen = self
+            .slots
+            .iter()
+            .enumerate()
+            .take(limit)
+            .filter_map(|(idx, slot)| {
+                let ready = match slot.state {
+                    BufferSlotState::Free => 0,
+                    BufferSlotState::Acquired => slot.release_tick?.max(self.now_tick),
+                    _ => return None,
                 };
-                if replace {
-                    chosen = Some((idx, slot.frame_number));
-                }
-            }
-        }
+                let wait = ready.saturating_sub(self.now_tick);
+                Some((wait, slot.frame_number, idx))
+            })
+            .min();
 
-        let Some((slot_idx, _)) = chosen else {
+        let Some((wait, _, slot_idx)) = chosen else {
             out.write_i32(-1);
             out.write_flattened_object(Some(&no_fence_bytes()));
             return BinderStatus::WouldBlock;
@@ -763,6 +777,10 @@ impl BinderBufferQueue {
         };
 
         slot.state = BufferSlotState::Dequeued;
+        slot.release_tick = None;
+        if wait > 0 {
+            self.dequeue_ready_tick = Some(self.now_tick.saturating_add(wait));
+        }
 
         let needs_realloc = match slot.graphic_buffer.as_deref() {
             Some(buf) => buffer_needs_reallocation(buf, width, height, format, usage),
@@ -845,11 +863,18 @@ impl BinderBufferQueue {
             .and_then(|s| s.graphic_buffer.as_deref())
             .and_then(|buf| decode_presented_frame_info(self.frame_counter, buf, input_body));
 
-        // Headless consumer auto-recycle: release any previously acquired slot back to Free so
-        // single-threaded homebrews never stall on DequeueBuffer.
+        // The frame goes on screen at the first `VSync` after the previous one had its interval, and
+        // takes the previous one off it.
+        let interval = normalize_swap_interval(read_i32_le(input_body, 0x2C).unwrap_or(1));
+        let display_tick = self
+            .now_tick
+            .next_multiple_of(VSYNC_INTERVAL_TICKS)
+            .max(self.next_display_tick);
+        self.next_display_tick =
+            display_tick.saturating_add(interval.saturating_mul(VSYNC_INTERVAL_TICKS));
         for s in &mut self.slots {
-            if s.state == BufferSlotState::Acquired {
-                s.state = BufferSlotState::Free;
+            if s.state == BufferSlotState::Acquired && s.release_tick.is_none() {
+                s.release_tick = Some(display_tick);
             }
         }
 
@@ -862,6 +887,7 @@ impl BinderBufferQueue {
         if let Some(slot) = self.slots.get_mut(slot_idx) {
             slot.frame_number = self.frame_counter;
             slot.state = new_state;
+            slot.release_tick = None;
         }
         if self.buffer_history.len() >= BUFFER_HISTORY_CAPACITY {
             let _ = self.buffer_history.pop_front();
@@ -1011,6 +1037,15 @@ impl BinderBufferQueue {
         out.write_u32(0);
         out.write_u32(0);
     }
+}
+
+/// Display intervals a frame stays on screen. `0` and below ask for an unlocked rate and `5` and above
+/// carry a speed scale; both show one frame per interval (`Vibeden` `hardware_composer.cpp:28`).
+fn normalize_swap_interval(raw: i32) -> u64 {
+    u64::try_from(raw)
+        .ok()
+        .filter(|interval| (1..5).contains(interval))
+        .unwrap_or(1)
 }
 
 fn write_zero_queue_output(out: &mut OutputParcel) {
@@ -1426,17 +1461,34 @@ impl ViState {
         self.total_queued_frames
     }
 
-    /// Dispatches a binder parcel transaction on `binder_id`, updating `total_queued_frames`
-    /// whenever a frame is queued.
+    /// [`Self::transact_binder_at`] for a caller that does not follow the display clock.
     pub fn transact_binder(
         &mut self,
         binder_id: i32,
         code: u32,
         parcel_data: &[u8],
     ) -> Option<(Vec<u8>, BinderStatus)> {
+        self.transact_binder_at(binder_id, code, parcel_data, 0)
+            .map(|(reply, status, _)| (reply, status))
+    }
+
+    /// Dispatches a binder parcel transaction on `binder_id`, updating `total_queued_frames`
+    /// whenever a frame is queued.
+    ///
+    /// Also returns the tick before which the guest must not see the reply: the buffer it got is on
+    /// screen until then.
+    pub fn transact_binder_at(
+        &mut self,
+        binder_id: i32,
+        code: u32,
+        parcel_data: &[u8],
+        now_tick: u64,
+    ) -> Option<(Vec<u8>, BinderStatus, Option<u64>)> {
         let binder = self.binders.get_mut(&binder_id)?;
+        binder.now_tick = now_tick;
         let before = binder.queued_frames();
         let (reply, status) = binder.transact_with_status(code, parcel_data);
+        let ready_tick = binder.dequeue_ready_tick.take();
         let delta = binder.queued_frames().saturating_sub(before);
         let presented_info = binder.last_presented_frame_info();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
@@ -1451,7 +1503,7 @@ impl ViState {
                 (hook.0)(info);
             }
         }
-        Some((reply, status))
+        Some((reply, status, ready_tick))
     }
 
     /// Registers a display `VSync` event handle for periodic 60 Hz signaling, arming the first
@@ -2458,19 +2510,23 @@ impl HosBinderDriver {
             req.buffers_a.first().map_or(&[], Vec::as_slice)
         };
 
-        let (reply, status) = {
+        let now_tick = ctx.as_ref().map_or(0, |ctx| ctx.system_tick());
+        let (reply, status, ready_tick) = {
             let Ok(mut guard) = self.state.lock() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
             };
-            let Some(pair) = guard.transact_binder(binder_id, code, in_parcel) else {
+            let Some(out) = guard.transact_binder_at(binder_id, code, in_parcel, now_tick) else {
                 return IpcResponse::ok();
             };
-            pair
+            out
         };
-        if status == BinderStatus::InvalidOperation
-            && let Some(ctx) = ctx
-        {
-            ctx.record_binder_unimplemented(code, req);
+        if let Some(ctx) = ctx {
+            if status == BinderStatus::InvalidOperation {
+                ctx.record_binder_unimplemented(code, req);
+            }
+            if let Some(tick) = ready_tick {
+                ctx.delay_reply_until(tick);
+            }
         }
 
         let mut out_buffers_b = Vec::new();

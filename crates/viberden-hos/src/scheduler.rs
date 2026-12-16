@@ -313,8 +313,18 @@ impl KernelScheduler {
             return Ok(());
         }
 
-        self.detach_from_running_and_ready(handle);
         let wake_tick = compute_wake_tick(now_tick, timeout_ns, platform)?;
+        self.sleep_thread_until(objects, handle, wake_tick)
+    }
+
+    /// Puts a live thread to sleep until guest tick `wake_tick`.
+    pub fn sleep_thread_until(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+        wake_tick: u64,
+    ) -> Result<(), ResultCode> {
+        self.detach_from_running_and_ready(handle);
         let thread = get_thread_mut(objects, handle)?;
         thread.state = ThreadState::Sleeping;
         thread.current_core = None;

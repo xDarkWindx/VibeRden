@@ -915,6 +915,7 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         host.publish_batch(&batch)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    kernel.apply_reply_delay(caller);
     Ok(ipc
         .take_stop_request()
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))
@@ -964,6 +965,7 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         host.publish_batch(&batch)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    kernel.apply_reply_delay(caller);
     Ok(ipc
         .take_stop_request()
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))

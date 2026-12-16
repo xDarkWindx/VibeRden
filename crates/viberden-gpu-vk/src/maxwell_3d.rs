@@ -10082,12 +10082,14 @@ impl Maxwell3dVkSession {
 
     pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
         let retired = self.resident_surfaces.evict_by_keys(keys);
-        if !retired.is_empty()
-            && let Some(ctx) = self.context.as_ref()
-            && let Ok((_, dev)) = dev_handles(ctx)
-        {
-            for r in retired {
-                r.destroy(dev);
+        if !retired.is_empty() {
+            let _ = self.flush_pending_batch();
+            if let Some(ctx) = self.context.as_ref()
+                && let Ok((_, dev)) = dev_handles(ctx)
+            {
+                for r in retired {
+                    r.destroy(dev);
+                }
             }
         }
         self.resident_surfaces.dirty_count()
@@ -10749,8 +10751,10 @@ impl Maxwell3dVkSession {
             force_flush,
             &mut transient,
         );
-        let had_feedback = !transient.feedback_images.is_empty();
-        let had_transient_textures = !transient.transient_textures.is_empty();
+        let had_feedback = !transient.feedback_images.is_empty()
+            || !self.pending_transient.feedback_images.is_empty();
+        let had_transient_textures = !transient.transient_textures.is_empty()
+            || !self.pending_transient.transient_textures.is_empty();
         if res.is_err() {
             let _ = self.flush_pending_batch();
             if let Some(ctx) = self.context.as_ref() {

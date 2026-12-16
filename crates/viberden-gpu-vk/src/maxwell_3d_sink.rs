@@ -26171,7 +26171,7 @@ mod tests {
     fn resident_draw_without_clear_triggers_rdc_capture_start() {
         let mut bus = ResidentTestBus::new(0x9_0000_0000);
         let (w, h) = (16u32, 16u32);
-        let _ = setup_texs_depth_blend_bus(&mut bus.inner, w, h);
+        let (vb_len, _ib_len) = setup_texs_depth_blend_bus(&mut bus.inner, w, h);
         let rt_va = 0x0030_0000u64;
         let bytes = (w * h * 4) as usize;
         bus.inner.map_zero(rt_va, bytes);
@@ -26210,7 +26210,52 @@ mod tests {
             crate::rdc_capture::RdcCaptureState::Starting
         );
 
-        let draw_cmd = sample_draw_snapshot(rt);
+        let mut draw_cmd = sample_draw_snapshot(rt);
+        draw_cmd.vertex_program.gpu_va = GpuVAddr::new(0x0010_0000);
+        draw_cmd.fragment_program.gpu_va = GpuVAddr::new(0x0010_0400);
+        draw_cmd.const_buffers[super::BIND_GROUP_STAGE_FRAGMENT][0] =
+            Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(0x0022_0000),
+                size: 16,
+            });
+        draw_cmd.tic_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x0023_0000),
+            limit: 4,
+        };
+        draw_cmd.tsc_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(0x0024_0000),
+            limit: 4,
+        };
+        let vb_u64 = u64::try_from(vb_len).unwrap();
+        draw_cmd.vertex_streams = vec![Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: GpuVAddr::new(0x0020_0000),
+            limit: GpuVAddr::new(0x0020_0000 + vb_u64 - 1),
+            stride: 0x18,
+            divisor: 0,
+            instanced: false,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x0020_0000), ByteLen::new(vb_u64)).unwrap(),
+        }];
+        draw_cmd.vertex_attribs = vec![
+            Maxwell3dVertexAttrib {
+                location: 0,
+                stream: 0,
+                offset: 0,
+                format: 7,
+                size: 0x01,
+                bgra: false,
+                constant: false,
+            },
+            Maxwell3dVertexAttrib {
+                location: 1,
+                stream: 0,
+                offset: 16,
+                format: 7,
+                size: 0x12,
+                bgra: false,
+                constant: false,
+            },
+        ];
         sink.draw(&draw_cmd, &mut bus).unwrap();
         assert_ne!(
             capture.state(),
@@ -26376,7 +26421,7 @@ mod tests {
             height: h,
             depth: 1,
             layer: 0,
-            format: 0xCF,
+            format: 0xD5,
             layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
         };
         #[expect(
@@ -26571,7 +26616,7 @@ mod tests {
             height: h,
             depth: 1,
             layer: 0,
-            format: 0xCF,
+            format: 0xD5,
             layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
         };
         #[expect(

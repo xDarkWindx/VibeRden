@@ -21,7 +21,7 @@ use viberden_types::{
 };
 
 use crate::handle_table::{GuestHandle, ResolvedHandle};
-use crate::kernel_objects::{KObject, KSharedMemory};
+use crate::kernel_objects::{KObject, KSharedMemory, KTransferMemory};
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
 use crate::services::nvdrv::PendingGpuSubmit;
@@ -388,6 +388,33 @@ pub struct PendingTimeClockCommit {
     pub next_state: SystemClockState,
 }
 
+/// Typed session-level stop request raised by an HLE service (e.g. `fatal:u`, `ISelfController::Exit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionStopRequest {
+    /// Guest invoked `fatal:u` with a policy that terminates execution.
+    Fatal {
+        /// Raw 32-bit Horizon OS `ResultCode` supplied by the guest.
+        error_code: u32,
+        /// Raw `FatalPolicy` byte (`0` = `ErrorReportAndScreen`, `1` = `ErrorReport`, `2` = `ErrorScreen`).
+        policy: u8,
+        /// Program counter (`PC`) from `FatalCpuContext` if provided, or `0`.
+        pc: u64,
+    },
+    /// Guest invoked `am::ISelfController::Exit`.
+    AppletExit,
+}
+
+/// Deferred guest transfer-memory read executed in IPC Step 3 (outside `KernelLock`).
+#[derive(Debug, Clone)]
+pub struct PendingTmemRead {
+    /// Guest virtual base address of the `KTransferMemory` object.
+    pub address: GuestVAddr,
+    /// Shared destination buffer owned by `am::IStorage`.
+    pub dst: Arc<Mutex<Vec<u8>>>,
+    /// Byte length to read from `address`.
+    pub len: usize,
+}
+
 struct InputObjectLookup<'a> {
     handlers: &'a SlotMap<HandlerDomain, RefCountedHandler>,
     domains: &'a SlotMap<IpcDomainDomain, RefCountedDomain>,
@@ -408,6 +435,8 @@ pub struct IpcContext<'a> {
     gap_recorded_this_call: bool,
     pending_time_commit: Option<PendingTimeClockCommit>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
+    pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_stop_request: Option<SessionStopRequest>,
     input_lookup: Option<InputObjectLookup<'a>>,
 }
 
@@ -450,10 +479,40 @@ impl IpcContext<'_> {
         self.kernel.create_owned_shared_memory_object(shm)
     }
 
+    /// Acquires one persistent service reference on `obj_h`.
+    pub fn acquire_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<(), ResultCode> {
+        self.kernel.acquire_service_ref(obj_h)
+    }
+
     /// Releases one persistent service reference on `obj_h`, reclaiming the kernel object slot
     /// once both service and guest reference counts reach `0`.
     pub fn release_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<bool, ResultCode> {
         self.kernel.release_service_ref(obj_h)
+    }
+
+    /// Returns the [`KTransferMemory`] metadata for `obj_h` if it is a `TransferMemory` object.
+    #[must_use]
+    pub fn transfer_memory_info(&self, obj_h: KernelObjectHandle) -> Option<KTransferMemory> {
+        match self.kernel.objects().get(obj_h).ok()? {
+            KObject::TransferMemory(tm) => Some(*tm),
+            _ => None,
+        }
+    }
+
+    /// Defers a guest transfer-memory read to IPC Step 3 (outside `KernelLock`).
+    pub fn defer_tmem_read(
+        &mut self,
+        address: GuestVAddr,
+        dst: Arc<Mutex<Vec<u8>>>,
+        len: usize,
+    ) {
+        self.pending_tmem_reads
+            .push(PendingTmemRead { address, dst, len });
+    }
+
+    /// Records a typed session-level stop request (e.g. `fatal:u` or `ISelfController::Exit`).
+    pub fn request_stop(&mut self, req: SessionStopRequest) {
+        self.pending_stop_request = Some(req);
     }
 
     /// Defers a `time` shared-memory physical write + [`SessionClock`] commit to IPC Step 3
@@ -693,6 +752,10 @@ pub struct PreparedIpcWriteback {
     /// Deferred `/dev/nvhost-gpu` `SubmitGpfifo` executed in Step 3 outside `KernelLock` and
     /// `Mutex<NvDrvState>`.
     pub pending_gpu_submit: Option<PendingGpuSubmit>,
+    /// Deferred transfer-memory reads executed in Step 3 outside `KernelLock`.
+    pub pending_tmem_reads: Vec<PendingTmemRead>,
+    /// Typed session-level stop request raised during Step 2.
+    pub pending_stop_request: Option<SessionStopRequest>,
     /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
     pub svc_result: ResultCode,
 }
@@ -708,6 +771,8 @@ impl PreparedIpcWriteback {
             converted_domain: None,
             pending_time_commit: None,
             pending_gpu_submit: None,
+            pending_tmem_reads: Vec::new(),
+            pending_stop_request: None,
             svc_result,
         }
     }
@@ -773,6 +838,11 @@ pub trait IpcBridge {
     /// Advances any periodic service events due at or before `now_tick` (e.g. signaling `VSync`
     /// `KEvent`s in `kernel`).
     fn advance_periodic_events(&mut self, _now_tick: u64, _kernel: &mut KernelState) {}
+
+    /// Takes any pending [`SessionStopRequest`] raised during IPC dispatch.
+    fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
+        None
+    }
 }
 
 struct RefCountedHandler {
@@ -817,6 +887,7 @@ pub struct IpcRouter {
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     ipc_buffer_allocs: u64,
     buffer_copy_limit_rejections: u64,
+    pending_stop_request: Option<SessionStopRequest>,
 }
 
 impl fmt::Debug for IpcRouter {
@@ -865,6 +936,7 @@ impl IpcRouter {
             nvdrv_state: None,
             ipc_buffer_allocs: 0,
             buffer_copy_limit_rejections: 0,
+            pending_stop_request: None,
         })
     }
 
@@ -873,6 +945,11 @@ impl IpcRouter {
     pub fn attach_service_set(&mut self, set: &ServiceSet) {
         self.vi_state = Some(set.vi_state());
         self.nvdrv_state = Some(set.nvdrv_state());
+    }
+
+    /// Takes any pending [`SessionStopRequest`] raised during IPC dispatch.
+    pub fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
+        self.pending_stop_request.take()
     }
 
     /// Configures the guest physical address backing HID shared memory.
@@ -1312,6 +1389,16 @@ impl IpcRouter {
             }
         }
 
+        if let Err(rc) = Self::execute_pending_tmem_reads(hle_mem, &writeback.pending_tmem_reads) {
+            self.rollback_writeback(
+                kernel,
+                &writeback.created_guest_handles,
+                &writeback.created_domain_objects,
+                writeback.converted_domain,
+            );
+            return rc;
+        }
+
         let mut write_ok = true;
         let mut first_b_override = patched_out_b.as_deref().into_iter();
         for (addr, bytes) in &writeback.out_buffers_b {
@@ -1355,7 +1442,28 @@ impl IpcRouter {
             return ResultCode::KERNEL_INVALID_ADDRESS;
         }
 
+        if writeback.pending_stop_request.is_some() {
+            self.pending_stop_request = writeback.pending_stop_request;
+        }
+
         writeback.svc_result
+    }
+
+    fn execute_pending_tmem_reads(
+        hle_mem: &mut dyn GuestMemoryAccess,
+        reads: &[PendingTmemRead],
+    ) -> Result<(), ResultCode> {
+        for tmem_read in reads {
+            let mut buf = vec![0u8; tmem_read.len];
+            if hle_mem.read_bytes(tmem_read.address, &mut buf).is_err() {
+                return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+            }
+            let Ok(mut guard) = tmem_read.dst.lock() else {
+                return Err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            *guard = buf;
+        }
+        Ok(())
     }
 
     fn check_copy_budget(
@@ -1631,23 +1739,22 @@ impl IpcRouter {
             .map(|c| usize::from(c.size))
             .collect();
 
-        let (response, gap_recorded, pending_time_commit, mut pending_gpu_submit) = match self
-            .invoke_handler(
-                kernel,
-                domain_id,
-                hid,
-                is_tipc,
-                cmd_id,
-                caller_pid,
-                raw_in,
-                precopied,
-                &map_alias_b_lens,
-                &pointer_c_lens,
-                resolved_copy_handles,
-                raw_move_handles,
-                domain_in_objects,
-            ) {
-            Ok(quad) => quad,
+        let mut invoked = match self.invoke_handler(
+            kernel,
+            domain_id,
+            hid,
+            is_tipc,
+            cmd_id,
+            caller_pid,
+            raw_in,
+            precopied,
+            &map_alias_b_lens,
+            &pointer_c_lens,
+            resolved_copy_handles,
+            raw_move_handles,
+            domain_in_objects,
+        ) {
+            Ok(out) => out,
             Err(rc) => {
                 return if is_tipc {
                     build_tipc_error_writeback(rc)
@@ -1657,11 +1764,11 @@ impl IpcRouter {
             }
         };
 
-        if let Some(submit) = pending_gpu_submit.as_mut() {
+        if let Some(submit) = invoked.pending_gpu_submit.as_mut() {
             submit.is_domain = is_domain;
         }
 
-        if response.result.is_success() && !gap_recorded {
+        if invoked.response.result.is_success() && !invoked.gap_recorded {
             self.gaps.clear_last_recorded();
         }
 
@@ -1669,23 +1776,28 @@ impl IpcRouter {
             kernel,
             session,
             domain_id,
-            response.always_move_handles,
-            response.out_objects,
+            invoked.response.always_move_handles,
+            invoked.response.out_objects,
         ) {
             Ok(m) => m,
             Err(rc) => return PreparedIpcWriteback::error_only(rc),
         };
 
-        let out_buffers_b =
-            collect_out_buffers_b(&precopied.descriptors.buffers_b, response.out_buffers_b);
-        let out_buffers_c =
-            collect_out_buffers_c(&precopied.descriptors.buffers_c, response.out_buffers_c);
+        let out_buffers_b = collect_out_buffers_b(
+            &precopied.descriptors.buffers_b,
+            invoked.response.out_buffers_b,
+        );
+        let out_buffers_c = collect_out_buffers_c(
+            &precopied.descriptors.buffers_c,
+            invoked.response.out_buffers_c,
+        );
 
+        let is_success = invoked.response.result.is_success();
         match encode_service_response(
             is_tipc,
             is_domain,
-            response.result,
-            &response.raw_out,
+            invoked.response.result,
+            &invoked.response.raw_out,
             &materialized,
         ) {
             Ok(tls_out) => PreparedIpcWriteback {
@@ -1695,16 +1807,22 @@ impl IpcRouter {
                 created_guest_handles: materialized.created_guest_handles,
                 created_domain_objects: materialized.created_domain_objects,
                 converted_domain: None,
-                pending_time_commit: if response.result.is_success() {
-                    pending_time_commit
+                pending_time_commit: if is_success {
+                    invoked.pending_time_commit
                 } else {
                     None
                 },
-                pending_gpu_submit: if response.result.is_success() {
-                    pending_gpu_submit
+                pending_gpu_submit: if is_success {
+                    invoked.pending_gpu_submit
                 } else {
                     None
                 },
+                pending_tmem_reads: if is_success {
+                    invoked.pending_tmem_reads
+                } else {
+                    Vec::new()
+                },
+                pending_stop_request: invoked.pending_stop_request,
                 svc_result: ResultCode::SUCCESS,
             },
             Err(err) => {
@@ -1738,15 +1856,7 @@ impl IpcRouter {
         resolved_copy_handles: &[ResolvedHandle],
         raw_move_handles: &[u32],
         domain_in_objects: &[u32],
-    ) -> Result<
-        (
-            IpcResponse,
-            bool,
-            Option<PendingTimeClockCommit>,
-            Option<PendingGpuSubmit>,
-        ),
-        ResultCode,
-    > {
+    ) -> Result<HandlerInvokeOutput, ResultCode> {
         let Ok(rc_handler) = self.handlers.get_mut(hid) else {
             return Err(ResultCode::KERNEL_SESSION_CLOSED);
         };
@@ -1773,7 +1883,7 @@ impl IpcRouter {
         };
 
         let service_name = handler.service_name();
-        let (resp, gap_recorded, pending_time_commit, pending_gpu_submit) = {
+        let output = {
             let mut ctx = IpcContext {
                 kernel,
                 registry: &mut self.registry,
@@ -1785,6 +1895,8 @@ impl IpcRouter {
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
                 pending_gpu_submit: None,
+                pending_tmem_reads: Vec::new(),
+                pending_stop_request: None,
                 input_lookup: Some(InputObjectLookup {
                     handlers: &self.handlers,
                     domains: &self.domains,
@@ -1792,18 +1904,20 @@ impl IpcRouter {
                     domain_id,
                 }),
             };
-            let resp = handler.handle_request(&mut ctx, &req);
-            (
-                resp,
-                ctx.gap_recorded_this_call,
-                ctx.pending_time_commit,
-                ctx.pending_gpu_submit,
-            )
+            let response = handler.handle_request(&mut ctx, &req);
+            HandlerInvokeOutput {
+                response,
+                gap_recorded: ctx.gap_recorded_this_call,
+                pending_time_commit: ctx.pending_time_commit,
+                pending_gpu_submit: ctx.pending_gpu_submit,
+                pending_tmem_reads: ctx.pending_tmem_reads,
+                pending_stop_request: ctx.pending_stop_request,
+            }
         };
         if let Ok(slot) = self.handlers.get_mut(hid) {
             slot.handler = Some(handler);
         }
-        Ok((resp, gap_recorded, pending_time_commit, pending_gpu_submit))
+        Ok(output)
     }
 
     fn materialize_out_objects(
@@ -1895,6 +2009,8 @@ impl IpcRouter {
                         gap_recorded_this_call: false,
                         pending_time_commit: None,
                         pending_gpu_submit: None,
+                        pending_tmem_reads: Vec::new(),
+                        pending_stop_request: None,
                         input_lookup: None,
                     };
                     sub_handler.on_close(&mut ctx);
@@ -1927,6 +2043,8 @@ impl IpcRouter {
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
                 pending_gpu_submit: None,
+                pending_tmem_reads: Vec::new(),
+                pending_stop_request: None,
                 input_lookup: None,
             };
             sub_handler.on_close(&mut ctx);
@@ -2034,6 +2152,8 @@ impl IpcRouter {
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
                 pending_gpu_submit: None,
+                pending_tmem_reads: Vec::new(),
+                pending_stop_request: None,
                 input_lookup: None,
             };
             handler.on_close(&mut ctx);
@@ -2185,6 +2305,10 @@ impl IpcBridge for IpcRouter {
                 .signal_due_vsync_events(now_tick, kernel);
         }
     }
+
+    fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
+        self.pending_stop_request.take()
+    }
 }
 
 fn build_cmif_error_writeback(result: ResultCode, is_domain: bool) -> PreparedIpcWriteback {
@@ -2224,6 +2348,8 @@ fn build_cmif_raw_writeback(
             converted_domain: None,
             pending_time_commit: None,
             pending_gpu_submit: None,
+            pending_tmem_reads: Vec::new(),
+            pending_stop_request: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -2246,10 +2372,21 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             converted_domain: None,
             pending_time_commit: None,
             pending_gpu_submit: None,
+            pending_tmem_reads: Vec::new(),
+            pending_stop_request: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
     }
+}
+
+struct HandlerInvokeOutput {
+    response: IpcResponse,
+    gap_recorded: bool,
+    pending_time_commit: Option<PendingTimeClockCommit>,
+    pending_gpu_submit: Option<PendingGpuSubmit>,
+    pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_stop_request: Option<SessionStopRequest>,
 }
 
 #[derive(Default)]
@@ -4256,6 +4393,8 @@ mod tests {
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
                 pending_gpu_submit: None,
+                pending_tmem_reads: Vec::new(),
+                pending_stop_request: None,
                 input_lookup: None,
             };
             assert!(format!("{ctx:?}").contains("IpcContext"));

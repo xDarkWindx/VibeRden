@@ -12,7 +12,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
-use crate::ipc::IpcBridge;
+use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
 use crate::published_table::MappingChangeBatch;
@@ -618,6 +618,20 @@ where
             SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
+            SvcOutcome::SessionStopped(req) => {
+                return Ok(Some(match req {
+                    SessionStopRequest::Fatal {
+                        error_code,
+                        policy,
+                        pc,
+                    } => StopReason::GuestFatal {
+                        error_code,
+                        policy,
+                        pc,
+                    },
+                    SessionStopRequest::AppletExit => StopReason::AppletExit,
+                }));
+            }
             SvcOutcome::ThreadCreated {
                 thread_handle,
                 entry,
@@ -1209,6 +1223,7 @@ mod tests {
         stale_tick_override: Option<u64>,
         wake_event_at_tick: Option<(u64, KernelObjectHandle)>,
         advance_calls: u32,
+        pending_stop_request: Option<SessionStopRequest>,
     }
 
     impl MockIpc {
@@ -1219,6 +1234,7 @@ mod tests {
                 stale_tick_override: None,
                 wake_event_at_tick: None,
                 advance_calls: 0,
+                pending_stop_request: None,
             }
         }
     }
@@ -1268,6 +1284,9 @@ mod tests {
                 self.wake_event_at_tick = None;
                 let _ = kernel.signal_event_object(evt_obj);
             }
+        }
+        fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
+            self.pending_stop_request.take()
         }
     }
 
@@ -2053,5 +2072,39 @@ mod tests {
         mc.init_time_shared_memory(time_paddr, &image).unwrap();
         assert_eq!(mc.time_shmem_paddr(), Some(time_paddr));
         assert_eq!(mc.publisher.writes, writes_before + 1);
+    }
+
+    #[test]
+    fn a32_session_stop_request_stops_with_guest_fatal_or_applet_exit() {
+        let (mut mc, main_h) = make_machine(Vec::new(), RunnerConfig::default());
+
+        mc.ipc.pending_stop_request = None;
+        assert_eq!(
+            mc.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            None
+        );
+
+        mc.ipc.pending_stop_request = Some(SessionStopRequest::Fatal {
+            error_code: 0x0003_0607,
+            policy: 2,
+            pc: 0x0800_1234,
+        });
+        assert_eq!(
+            mc.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            Some(StopReason::GuestFatal {
+                error_code: 0x0003_0607,
+                policy: 2,
+                pc: 0x0800_1234,
+            })
+        );
+
+        mc.ipc.pending_stop_request = Some(SessionStopRequest::AppletExit);
+        assert_eq!(
+            mc.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            Some(StopReason::AppletExit)
+        );
     }
 }

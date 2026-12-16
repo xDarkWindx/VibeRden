@@ -41,7 +41,7 @@ pub const OLSC_U_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 0,
         name: "Initialize",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 13,
@@ -51,7 +51,7 @@ pub const OLSC_U_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 14,
         name: "SetSaveDataBackupSettingEnabled",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -120,7 +120,7 @@ pub const OLSC_DAEMON_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 1,
         name: "SetApplicationAutoTransferSetting",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 2,
@@ -182,6 +182,8 @@ impl ServiceHandler for OlscServiceForApplication {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.initialized = true;
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), 0);
                 IpcResponse::ok()
             }
             13 => {
@@ -198,6 +200,8 @@ impl ServiceHandler for OlscServiceForApplication {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.backup_setting = u8::from(enabled != 0);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), 14);
                 IpcResponse::ok()
             }
             _ => {
@@ -399,7 +403,10 @@ impl ServiceHandler for OlscDaemonController {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             0 | 2 | 5 => IpcResponse::ok_raw(vec![0_u8]),
-            1 => IpcResponse::ok(),
+            1 => {
+                ctx.record_stub_ok(self.interface_name(), 1);
+                IpcResponse::ok()
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)

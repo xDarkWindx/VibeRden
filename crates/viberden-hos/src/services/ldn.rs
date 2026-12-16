@@ -168,12 +168,12 @@ pub const LDN_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 102,
         name: "Scan",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 103,
         name: "ScanPrivate",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 104,
@@ -188,7 +188,7 @@ pub const LDN_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 200,
         name: "OpenAccessPoint",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 201,
@@ -198,12 +198,12 @@ pub const LDN_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 202,
         name: "CreateNetwork",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 203,
         name: "CreateNetworkPrivate",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 204,
@@ -228,7 +228,7 @@ pub const LDN_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 300,
         name: "OpenStation",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 301,
@@ -238,7 +238,7 @@ pub const LDN_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 302,
         name: "Connect",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 304,
@@ -638,7 +638,11 @@ impl ServiceHandler for UserLocalCommunicationService {
             4 => IpcResponse::ok_raw(vec![0_u8; LDN_SECURITY_PARAMETER_SIZE]),
             5 => IpcResponse::ok_raw(vec![0_u8; LDN_NETWORK_CONFIG_SIZE]),
             100 => self.handle_attach_state_change_event(ctx),
-            101 | 302 => IpcResponse::err(LDN_BAD_STATE),
+            101 => IpcResponse::err(LDN_BAD_STATE),
+            302 => {
+                ctx.record_stub_ok(self.interface_name(), 302);
+                IpcResponse::err(LDN_BAD_STATE)
+            }
             102 | 103 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -647,22 +651,33 @@ impl ServiceHandler for UserLocalCommunicationService {
                     return IpcResponse::err(LDN_BAD_STATE);
                 }
                 guard.scans_performed = guard.scans_performed.saturating_add(1);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok_raw(0_u16.to_le_bytes().to_vec())
             }
             104 | 106 | 206 | 207 | 208 => IpcResponse::ok(),
-            200 => self.transition_state(ctx, true, None, LdnCommState::AccessPointOpened, None),
+            200 => {
+                ctx.record_stub_ok(self.interface_name(), 200);
+                self.transition_state(ctx, true, None, LdnCommState::AccessPointOpened, None)
+            }
             201 | 301 | 304 => {
                 self.transition_state(ctx, false, None, LdnCommState::Initialized, None)
             }
-            202 | 203 => self.transition_state(
-                ctx,
-                false,
-                Some(LdnCommState::AccessPointOpened),
-                LdnCommState::AccessPointCreated,
-                None,
-            ),
+            202 | 203 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                self.transition_state(
+                    ctx,
+                    false,
+                    Some(LdnCommState::AccessPointOpened),
+                    LdnCommState::AccessPointCreated,
+                    None,
+                )
+            }
             204 => self.transition_state(ctx, false, None, LdnCommState::AccessPointOpened, None),
-            300 => self.transition_state(ctx, true, None, LdnCommState::StationOpened, None),
+            300 => {
+                ctx.record_stub_ok(self.interface_name(), 300);
+                self.transition_state(ctx, true, None, LdnCommState::StationOpened, None)
+            }
             400 | 402 => {
                 self.transition_state(ctx, false, None, LdnCommState::Initialized, Some(true))
             }
@@ -872,20 +887,18 @@ mod tests {
 
         let (_gh, root) = open_direct_session(&mut kernel, &mut router, "ldn:u");
         let mut mem = MockGuestMem::new();
-        let ldn_sess = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let ldn_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let ldn_sess = resolve_move_session(&kernel, ldn_mh);
 
         let st0 = send_cmif(
             &mut router,
@@ -992,20 +1005,18 @@ mod tests {
             .unwrap();
         let (_gh, root) = open_direct_session(&mut kernel, &mut router, "ldn:u");
         let mut mem = MockGuestMem::new();
-        let ldn_sess = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let ldn_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let ldn_sess = resolve_move_session(&kernel, ldn_mh);
 
         let ev_resp = send_cmif(
             &mut router,
@@ -1050,20 +1061,18 @@ mod tests {
         let mut mem = MockGuestMem::new();
 
         let (_gh_s, sys_root) = open_direct_session(&mut kernel, &mut router, "ldn:s");
-        let sys_sess = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                sys_root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let sys_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let sys_sess = resolve_move_session(&kernel, sys_mh);
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -1079,20 +1088,18 @@ mod tests {
         assert_eq!(state.lock().unwrap().state, LdnCommState::Initialized);
 
         let (_gh_m, mon_root) = open_direct_session(&mut kernel, &mut router, "ldn:m");
-        let mon_sess = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                mon_root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let mon_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mon_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let mon_sess = resolve_move_session(&kernel, mon_mh);
         let mon_st = send_cmif(
             &mut router,
             &mut kernel,

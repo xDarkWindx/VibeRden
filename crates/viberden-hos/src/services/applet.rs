@@ -21,7 +21,7 @@ use viberden_types::KernelObjectHandle;
 use crate::handle_table::ResolvedHandle;
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    ServiceHandler, SessionStopRequest,
 };
 use crate::result::ResultCode;
 use crate::services::acc::DEFAULT_USER_ID;
@@ -351,6 +351,8 @@ pub struct AppletState {
     pub vi_state: Arc<Mutex<ViState>>,
     /// Shared per-session APM state updated by `ICommonStateGetter::SetCpuBoostMode`.
     pub apm_state: Arc<Mutex<ApmState>>,
+    /// Most recent error code parsed from Error Applet (`0x1000`) input storage.
+    pub last_error_applet_code: Option<u32>,
 }
 
 impl Default for AppletState {
@@ -461,6 +463,7 @@ impl AppletState {
             },
             vi_state,
             apm_state,
+            last_error_applet_code: None,
         }
     }
 
@@ -1022,7 +1025,7 @@ pub const DISPLAY_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 8,
         name: "TakeScreenShotOfOwnLayer",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 20,
@@ -1096,12 +1099,12 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 26,
         name: "GetSaveDataSize",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 27,
         name: "CreateCacheStorage",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 28,
@@ -1111,7 +1114,7 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 29,
         name: "GetCacheStorageMax",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 30,
@@ -1289,17 +1292,17 @@ pub const LIBRARY_APPLET_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 10,
         name: "Start",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 20,
         name: "RequestExit",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 25,
         name: "Terminate",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 30,
@@ -1626,7 +1629,10 @@ impl ServiceHandler for ApplicationProxy {
             2 => Box::new(WindowController::new(self.service, Arc::clone(&self.state))),
             3 => Box::new(AudioController::new(self.service, Arc::clone(&self.state))),
             4 => Box::new(DisplayController::new(self.service, Arc::clone(&self.state))),
-            11 => Box::new(LibraryAppletCreator::new(self.service)),
+            11 => Box::new(LibraryAppletCreator::with_state(
+                self.service,
+                Arc::clone(&self.state),
+            )),
             20 => Box::new(ApplicationFunctions::new(
                 self.service,
                 Arc::clone(&self.state),
@@ -1871,6 +1877,87 @@ impl CommonStateGetter {
             always_move_handles: false,
         }
     }
+    fn handle_misc_state_cmd(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            50 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(vec![u8::from(guard.power_flags.vr_mode_enabled)])
+            }
+            51 => self.handle_bool_state_cmd(req, |s, en| s.power_flags.vr_mode_enabled = en),
+            52 => self.handle_bool_state_cmd(req, |s, en| s.lcd_backlight_off_enabled = en),
+            53 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = true),
+            54 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = false),
+            60 => self.handle_default_display_resolution(),
+            61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
+            62 => IpcResponse::ok_raw(
+                HDCP_AUTHENTICATION_STATE_AUTHENTICATED
+                    .to_le_bytes()
+                    .to_vec(),
+            ),
+            63 => Self::acquire_shared_event(
+                &self.state,
+                &mut self.hdcp_state_changed_event,
+                ctx,
+                |s| (&mut s.hdcp_state_changed_event, false),
+            ),
+            66 => self.handle_set_cpu_boost_mode(req),
+            68 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
+            80 => {
+                let Some(button_type) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if button_type == 1 && !guard.home_button_short_pressed_blocked {
+                    if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                        return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                    }
+                    guard
+                        .message_queue
+                        .push_back(APPLET_MESSAGE_SHORT_PRESS_HOME_BUTTON);
+                    guard.sync_system_event(ctx);
+                }
+                IpcResponse::ok()
+            }
+            100 => {
+                self.handle_bool_state_cmd(req, |s, en| s.home_button_short_pressed_blocked = !en)
+            }
+            120 => Self::handle_applet_launched_history(req),
+            130 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                guard
+                    .message_queue
+                    .push_back(APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED);
+                guard.sync_system_event(ctx);
+                IpcResponse::ok()
+            }
+            200 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
+            300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
+            900 => self.handle_unit_state_cmd(|s| {
+                s.request_exit_to_library_applet_at_execute_next_program_enabled = true;
+            }),
+            1000 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = true),
+            1001 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = false),
+            1002 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(vec![u8::from(guard.vr_mode_enabled_3d)])
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
 }
 
 impl ServiceHandler for CommonStateGetter {
@@ -1961,79 +2048,7 @@ impl ServiceHandler for CommonStateGetter {
                 }
                 self.make_lock_accessor()
             }
-            50 => {
-                let Ok(guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                IpcResponse::ok_raw(vec![u8::from(guard.power_flags.vr_mode_enabled)])
-            }
-            51 => self.handle_bool_state_cmd(req, |s, en| s.power_flags.vr_mode_enabled = en),
-            52 => self.handle_bool_state_cmd(req, |s, en| s.lcd_backlight_off_enabled = en),
-            53 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = true),
-            54 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = false),
-            60 => self.handle_default_display_resolution(),
-            61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
-            62 => IpcResponse::ok_raw(
-                HDCP_AUTHENTICATION_STATE_AUTHENTICATED
-                    .to_le_bytes()
-                    .to_vec(),
-            ),
-            63 => Self::acquire_shared_event(
-                &self.state,
-                &mut self.hdcp_state_changed_event,
-                ctx,
-                |s| (&mut s.hdcp_state_changed_event, false),
-            ),
-            66 => self.handle_set_cpu_boost_mode(req),
-            68 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
-            80 => {
-                let Some(button_type) = read_u32_le(req.raw_in, 0) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                if button_type == 1 && !guard.home_button_short_pressed_blocked {
-                    if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
-                        return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
-                    }
-                    guard
-                        .message_queue
-                        .push_back(APPLET_MESSAGE_SHORT_PRESS_HOME_BUTTON);
-                    guard.sync_system_event(ctx);
-                }
-                IpcResponse::ok()
-            }
-            100 => {
-                self.handle_bool_state_cmd(req, |s, en| s.home_button_short_pressed_blocked = !en)
-            }
-            120 => Self::handle_applet_launched_history(req),
-            130 => {
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
-                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
-                }
-                guard
-                    .message_queue
-                    .push_back(APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED);
-                guard.sync_system_event(ctx);
-                IpcResponse::ok()
-            }
-            200 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
-            300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
-            900 => self.handle_unit_state_cmd(|s| {
-                s.request_exit_to_library_applet_at_execute_next_program_enabled = true;
-            }),
-            1000 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = true),
-            1001 => self.handle_unit_state_cmd(|s| s.vr_mode_enabled_3d = false),
-            1002 => {
-                let Ok(guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                IpcResponse::ok_raw(vec![u8::from(guard.vr_mode_enabled_3d)])
-            }
+            50..=1002 => self.handle_misc_state_cmd(ctx, req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -2330,7 +2345,10 @@ impl SelfController {
 
     fn handle_lifecycle_cmd(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => IpcResponse::ok(),
+            0 => {
+                ctx.request_stop(SessionStopRequest::AppletExit);
+                IpcResponse::ok()
+            }
             1 | 2 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -2674,6 +2692,7 @@ impl ServiceHandler for DisplayController {
                 if req.raw_in.len() < 8 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
+                ctx.record_stub_ok(self.interface_name(), 8);
                 IpcResponse::ok()
             }
             20 => {
@@ -2772,7 +2791,11 @@ impl ApplicationFunctions {
         IpcResponse::ok()
     }
 
-    fn handle_save_and_cache_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_save_and_cache_cmd(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         match req.cmd_id {
             20 => {
                 if req.raw_in.len() < 16 {
@@ -2796,12 +2819,14 @@ impl ApplicationFunctions {
                 if req.raw_in.len() < 24 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
+                ctx.record_stub_ok(self.interface_name(), 26);
                 IpcResponse::ok_raw(vec![0u8; 16])
             }
             27 => {
                 if req.raw_in.len() < 24 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
+                ctx.record_stub_ok(self.interface_name(), 27);
                 let mut raw_out = Vec::with_capacity(16);
                 raw_out.extend_from_slice(&1_u32.to_le_bytes()); // Nand
                 raw_out.resize(16, 0);
@@ -2813,7 +2838,10 @@ impl ApplicationFunctions {
                 raw_out.extend_from_slice(&0x0FFF_FFFF_u64.to_le_bytes());
                 IpcResponse::ok_raw(raw_out)
             }
-            29 => IpcResponse::ok_raw(vec![0u8; 16]),
+            29 => {
+                ctx.record_stub_ok(self.interface_name(), 29);
+                IpcResponse::ok_raw(vec![0u8; 16])
+            }
             _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
@@ -2941,7 +2969,7 @@ impl ServiceHandler for ApplicationFunctions {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             1 => self.handle_pop_launch_parameter(req),
-            20 | 23 | 25..=29 => self.handle_save_and_cache_cmd(req),
+            20 | 23 | 25..=29 => self.handle_save_and_cache_cmd(ctx, req),
             21 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -3025,13 +3053,26 @@ impl ServiceHandler for ApplicationFunctions {
 #[derive(Debug)]
 pub struct LibraryAppletCreator {
     service: &'static str,
+    state: Option<Arc<Mutex<AppletState>>>,
 }
 
 impl LibraryAppletCreator {
     /// Creates an `am::ILibraryAppletCreator` bound to `service`.
     #[must_use]
     pub const fn new(service: &'static str) -> Self {
-        Self { service }
+        Self {
+            service,
+            state: None,
+        }
+    }
+
+    /// Creates an `am::ILibraryAppletCreator` bound to `service` and shared `state`.
+    #[must_use]
+    pub const fn with_state(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
+        Self {
+            service,
+            state: Some(state),
+        }
     }
 
     fn handle_create_library_applet(&self, req: &IpcRequest<'_>, min_raw: usize) -> IpcResponse {
@@ -3055,11 +3096,14 @@ impl LibraryAppletCreator {
             raw_out: Vec::new(),
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::Interface(Box::new(LibraryAppletAccessor::new(
-                self.service,
-                applet_id,
-                mode_raw,
-            )))],
+            out_objects: vec![OutObject::Interface(Box::new(
+                LibraryAppletAccessor::with_optional_state(
+                    self.service,
+                    applet_id,
+                    mode_raw,
+                    self.state.clone(),
+                ),
+            ))],
             always_move_handles: false,
         }
     }
@@ -3087,8 +3131,12 @@ impl LibraryAppletCreator {
         }
     }
 
-    fn handle_create_handle_storage(&self, req: &IpcRequest<'_>, size_offset: usize) -> IpcResponse {
-        let Some(size) = read_i64_le(req.raw_in, size_offset) else {
+    fn handle_create_transfer_memory_storage(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(size) = read_i64_le(req.raw_in, 8) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         let Ok(len) = usize::try_from(size) else {
@@ -3100,6 +3148,49 @@ impl LibraryAppletCreator {
         let Some(ResolvedHandle::Object(handle)) = req.copy_handles.first().copied() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
         };
+        let Some(tmem) = ctx.transfer_memory_info(handle) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if tmem.size.get() < u64::try_from(len).unwrap_or(u64::MAX) {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let data = Arc::new(Mutex::new(Vec::new()));
+        ctx.defer_tmem_read(tmem.address, Arc::clone(&data), len);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(
+                AppletStorage::from_shared_data(self.service, data),
+            ))],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_create_handle_storage(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(size) = read_i64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(len) = usize::try_from(size) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if len == 0 || len > MAX_APPLET_STORAGE_BYTES {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(ResolvedHandle::Object(handle)) = req.copy_handles.first().copied() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if ctx.transfer_memory_info(handle).is_none() {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        if let Err(rc) = ctx.acquire_service_ref(handle) {
+            return IpcResponse::err(rc);
+        }
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -3133,14 +3224,183 @@ impl ServiceHandler for LibraryAppletCreator {
             0 => self.handle_create_library_applet(req, 8),
             3 => self.handle_create_library_applet(req, 16),
             10 => self.handle_create_storage(req),
-            11 => self.handle_create_handle_storage(req, 8),
-            12 => self.handle_create_handle_storage(req, 0),
+            11 => self.handle_create_transfer_memory_storage(ctx, req),
+            12 => self.handle_create_handle_storage(ctx, req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
     }
+}
+
+const SWKBD_STRING_BUFFER_BYTES: usize = 0x7D4;
+const SWKBD_COMMON_CONFIG_MIN_BYTES: usize = 0x3D4;
+const SWKBD_NATIVE_CONFIG_BYTES: usize = 0x530;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SwkbdParsedConfig {
+    use_utf8: bool,
+    min_text_length: u32,
+    max_text_length: u32,
+    initial_string_offset: u32,
+    initial_string_length: u32,
+}
+
+fn decode_64bit_error_code(raw64: u64) -> Option<u32> {
+    let category = u32::try_from(raw64 >> 32).ok()?;
+    let number = u32::try_from(raw64 & 0xFFFF_FFFF).ok()?;
+    let module = u16::try_from(category.checked_sub(2000)?).ok()?;
+    let desc = u16::try_from(number).ok()?;
+    ResultCode::from_parts(module, desc).map(ResultCode::raw)
+}
+
+fn parse_error_applet_code(data: &[u8]) -> Option<u32> {
+    let mode = *data.first()?;
+    match mode {
+        // ShowError (0)
+        0 if data.len() >= 0x14 => {
+            if *data.get(6)? != 0 {
+                read_u64_le(data, 8).and_then(decode_64bit_error_code)
+            } else {
+                read_u32_le(data, 16)
+            }
+        }
+        // ShowSystemError (1) | ShowErrorPctl (4) | ShowErrorRecord (5)
+        1 | 4 | 5 if data.len() >= 0x10 => read_u64_le(data, 8).and_then(decode_64bit_error_code),
+        // ShowApplicationError (2)
+        2 if data.len() >= 0x0C => read_u32_le(data, 8),
+        _ => None,
+    }
+}
+
+fn parse_swkbd_config(data: &[u8]) -> SwkbdParsedConfig {
+    if data.len() == SWKBD_NATIVE_CONFIG_BYTES {
+        let use_utf8 = data.get(0x3AA).copied().unwrap_or(0) != 0;
+        let max_text_length = read_u32_le(data, 0x3AC).unwrap_or(0);
+        let min_text_length = read_u32_le(data, 0x3B0).unwrap_or(0);
+        let initial_string_offset = read_u32_le(data, 0x3BC).unwrap_or(0);
+        let initial_string_length = read_u32_le(data, 0x3C0).unwrap_or(0);
+        return SwkbdParsedConfig {
+            use_utf8,
+            min_text_length,
+            max_text_length,
+            initial_string_offset,
+            initial_string_length,
+        };
+    }
+    if data.len() >= SWKBD_COMMON_CONFIG_MIN_BYTES {
+        let max_text_length = read_u32_le(data, 0x3AC).unwrap_or(0);
+        let min_text_length = read_u32_le(data, 0x3B0).unwrap_or(0);
+        let use_utf8 = data.get(0x3BD).copied().unwrap_or(0) != 0;
+        let initial_string_offset = read_u32_le(data, 0x3C0).unwrap_or(0);
+        let initial_string_length = read_u32_le(data, 0x3C4).unwrap_or(0);
+        return SwkbdParsedConfig {
+            use_utf8,
+            min_text_length,
+            max_text_length,
+            initial_string_offset,
+            initial_string_length,
+        };
+    }
+    SwkbdParsedConfig::default()
+}
+
+fn decode_swkbd_initial_string(work_buf: &[u8], cfg: SwkbdParsedConfig) -> Option<String> {
+    if cfg.initial_string_length == 0 {
+        return None;
+    }
+    let start = usize::try_from(cfg.initial_string_offset).ok()?;
+    let unit_count = usize::try_from(cfg.initial_string_length).ok()?;
+    let byte_len = unit_count.checked_mul(2)?;
+    let end = start.checked_add(byte_len)?;
+    let slice = work_buf.get(start..end)?;
+    let mut units = Vec::with_capacity(unit_count);
+    for chunk in slice.chunks_exact(2) {
+        let unit = u16::from_le_bytes([*chunk.first()?, *chunk.get(1)?]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+fn resolve_swkbd_text(cfg: SwkbdParsedConfig, work_buf: Option<&[u8]>) -> String {
+    let mut text = work_buf
+        .and_then(|buf| decode_swkbd_initial_string(buf, cfg))
+        .unwrap_or_else(|| String::from("Player"));
+    let max_len = usize::try_from(cfg.max_text_length).unwrap_or(usize::MAX);
+    let min_len = usize::try_from(cfg.min_text_length).unwrap_or(0);
+    if max_len > 0 && text.chars().count() > max_len {
+        text = text.chars().take(max_len).collect();
+    }
+    let effective_min = if max_len > 0 {
+        min_len.min(max_len)
+    } else {
+        min_len
+    };
+    while text.chars().count() < effective_min {
+        text.push('a');
+    }
+    text
+}
+
+fn encode_swkbd_text_body(text: &str, use_utf8: bool) -> (Vec<u8>, u64) {
+    let mut body = vec![0u8; SWKBD_STRING_BUFFER_BYTES];
+    if use_utf8 {
+        let max_bytes = SWKBD_STRING_BUFFER_BYTES.saturating_sub(1);
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let ch_len = ch.len_utf8();
+            if used.saturating_add(ch_len) > max_bytes {
+                break;
+            }
+            if let Some(dst) = body.get_mut(used..used.saturating_add(ch_len)) {
+                ch.encode_utf8(dst);
+                used = used.saturating_add(ch_len);
+            }
+        }
+        let byte_len_with_nul = u64::try_from(used.saturating_add(1)).unwrap_or(1);
+        (body, byte_len_with_nul)
+    } else {
+        let max_units = SWKBD_STRING_BUFFER_BYTES
+            .saturating_div(2)
+            .saturating_sub(1);
+        let mut used_units = 0usize;
+        for unit in text.encode_utf16().take(max_units) {
+            let offset = used_units.saturating_mul(2);
+            if let Some(dst) = body.get_mut(offset..offset.saturating_add(2)) {
+                dst.copy_from_slice(&unit.to_le_bytes());
+                used_units = used_units.saturating_add(1);
+            }
+        }
+        let byte_len_with_nul =
+            u64::try_from(used_units.saturating_add(1).saturating_mul(2)).unwrap_or(2);
+        (body, byte_len_with_nul)
+    }
+}
+
+fn build_swkbd_normal_output(cfg: SwkbdParsedConfig, work_buf: Option<&[u8]>) -> Vec<u8> {
+    let text = resolve_swkbd_text(cfg, work_buf);
+    let (body, _) = encode_swkbd_text_body(&text, cfg.use_utf8);
+    let mut out = Vec::with_capacity(4_usize.saturating_add(SWKBD_STRING_BUFFER_BYTES));
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn build_swkbd_interactive_output(cfg: SwkbdParsedConfig, work_buf: Option<&[u8]>) -> Vec<u8> {
+    let text = resolve_swkbd_text(cfg, work_buf);
+    let (body, byte_len_with_nul) = encode_swkbd_text_body(&text, cfg.use_utf8);
+    let mut out = Vec::with_capacity(8_usize.saturating_add(SWKBD_STRING_BUFFER_BYTES));
+    out.extend_from_slice(&byte_len_with_nul.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Builds deterministic offline default output storage bytes for a frontend [`AppletId`].
@@ -3197,6 +3457,7 @@ pub struct LibraryAppletAccessor {
     service: &'static str,
     applet_id: AppletId,
     library_applet_mode: u32,
+    state: Option<Arc<Mutex<AppletState>>>,
     is_completed: bool,
     in_data: VecDeque<Vec<u8>>,
     out_data: VecDeque<Vec<u8>>,
@@ -3212,10 +3473,23 @@ impl LibraryAppletAccessor {
     /// Creates an `am::ILibraryAppletAccessor` for `applet_id` and `library_applet_mode`.
     #[must_use]
     pub const fn new(service: &'static str, applet_id: AppletId, library_applet_mode: u32) -> Self {
+        Self::with_optional_state(service, applet_id, library_applet_mode, None)
+    }
+
+    /// Creates an `am::ILibraryAppletAccessor` for `applet_id`, `library_applet_mode`, and
+    /// optional shared [`AppletState`].
+    #[must_use]
+    pub const fn with_optional_state(
+        service: &'static str,
+        applet_id: AppletId,
+        library_applet_mode: u32,
+        state: Option<Arc<Mutex<AppletState>>>,
+    ) -> Self {
         Self {
             service,
             applet_id,
             library_applet_mode,
+            state,
             is_completed: false,
             in_data: VecDeque::new(),
             out_data: VecDeque::new(),
@@ -3228,11 +3502,25 @@ impl LibraryAppletAccessor {
         }
     }
 
+    fn swkbd_config_and_work(&self) -> (SwkbdParsedConfig, Option<&[u8]>) {
+        let cfg = self
+            .in_data
+            .front()
+            .map_or_else(SwkbdParsedConfig::default, |b| parse_swkbd_config(b));
+        let work_buf = self.in_data.get(1).map(Vec::as_slice);
+        (cfg, work_buf)
+    }
+
     fn complete_offline(&mut self, ctx: &mut IpcContext<'_>) {
         self.is_completed = true;
         if self.out_data.is_empty() {
-            self.out_data
-                .push_back(default_offline_applet_output(self.applet_id));
+            let output = if self.applet_id.normalized() == AppletId::SoftwareKeyboard {
+                let (cfg, work_buf) = self.swkbd_config_and_work();
+                build_swkbd_normal_output(cfg, work_buf)
+            } else {
+                default_offline_applet_output(self.applet_id)
+            };
+            self.out_data.push_back(output);
         }
         if let Some(ev) = self.state_changed_event {
             let _ = ctx.signal_event(ev);
@@ -3309,11 +3597,8 @@ impl ServiceHandler for LibraryAppletAccessor {
                 self.is_completed,
             ),
             1 => IpcResponse::ok_raw(vec![u8::from(self.is_completed)]),
-            10 => {
-                self.complete_offline(ctx);
-                IpcResponse::ok()
-            }
-            20 | 25 => {
+            10 | 20 | 25 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 self.complete_offline(ctx);
                 IpcResponse::ok()
             }
@@ -3336,6 +3621,13 @@ impl ServiceHandler for LibraryAppletAccessor {
                 };
                 if self.in_data.len() >= MAX_APPLET_CHANNEL_ITEMS {
                     return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                if self.applet_id.normalized() == AppletId::Error
+                    && let Some(code) = parse_error_applet_code(&data)
+                    && let Some(state) = &self.state
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.last_error_applet_code = Some(code);
                 }
                 self.in_data.push_back(data);
                 IpcResponse::ok()
@@ -3364,8 +3656,13 @@ impl ServiceHandler for LibraryAppletAccessor {
                 }
                 self.interactive_in_data.push_back(data);
                 if self.interactive_out_data.len() < MAX_APPLET_CHANNEL_ITEMS {
-                    self.interactive_out_data
-                        .push_back(default_offline_applet_output(self.applet_id));
+                    let output = if self.applet_id.normalized() == AppletId::SoftwareKeyboard {
+                        let (cfg, work_buf) = self.swkbd_config_and_work();
+                        build_swkbd_interactive_output(cfg, work_buf)
+                    } else {
+                        default_offline_applet_output(self.applet_id)
+                    };
+                    self.interactive_out_data.push_back(output);
                 }
                 if let Some(ev) = self.pop_interactive_out_data_event {
                     let _ = ctx.signal_event(ev);
@@ -3440,6 +3737,16 @@ impl AppletStorage {
         }
     }
 
+    /// Creates an `am::IStorage` backed by a shared `data` buffer.
+    #[must_use]
+    pub const fn from_shared_data(service: &'static str, data: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self {
+            service,
+            data,
+            transfer_handle: None,
+        }
+    }
+
     /// Creates a handle-backed `am::IStorage` (`CreateTransferMemoryStorage` / `CreateHandleStorage`).
     #[must_use]
     pub fn from_handle(
@@ -3498,6 +3805,9 @@ impl ServiceHandler for AppletStorage {
                 let Some(handle) = self.transfer_handle else {
                     return IpcResponse::err(AM_INVALID_STORAGE_TYPE);
                 };
+                if let Err(rc) = ctx.acquire_service_ref(handle) {
+                    return IpcResponse::err(rc);
+                }
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
@@ -3517,6 +3827,12 @@ impl ServiceHandler for AppletStorage {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(handle) = self.transfer_handle.take() {
+            let _ = ctx.release_service_ref(handle);
         }
     }
 
@@ -3584,6 +3900,10 @@ impl ServiceHandler for TransferStorageAccessor {
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        let _ = ctx.release_service_ref(self.transfer_handle);
     }
 }
 
@@ -7337,7 +7657,10 @@ mod tests {
 
     #[test]
     fn transfer_memory_storage_and_accessor() {
-        use crate::services::test_harness::resolve_move_session;
+        use crate::kernel_objects::{KObject, KTransferMemory};
+        use crate::memory_types::MemoryPermission;
+        use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, resolve_move_session};
+        use viberden_types::ByteLen;
 
         let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
         let lac_resp = send_cmif(
@@ -7350,18 +7673,68 @@ mod tests {
         );
         let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
 
-        let tmem_obj = kernel.create_event_object(false).expect("tmem placeholder");
-        let tmem_gh = kernel.insert_ipc_handle(tmem_obj).expect("insert_ipc_handle");
+        // Passing a KEvent instead of KTransferMemory must fail for both cmd 11 and cmd 12.
+        let ev_obj = kernel.create_event_object(false).expect("event placeholder");
+        let ev_gh = kernel.insert_ipc_handle(ev_obj).expect("insert_ipc_handle");
         let mut raw_tmem = Vec::new();
         raw_tmem.extend_from_slice(&1_u64.to_le_bytes());
         raw_tmem.extend_from_slice(&4096_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lac_sess,
+                &mut mem,
+                &build_cmif_req(false, &[ev_gh.raw()], &[], &[], &[], &[], 11, &raw_tmem),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lac_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[ev_gh.raw()],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    12,
+                    &4096_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+
+        // Real KTransferMemory with initial guest bytes.
+        mem.write_raw(BUF_A0_VA, b"TMEM_INIT");
+        let tmem_obj = kernel
+            .objects_mut()
+            .insert(KObject::TransferMemory(KTransferMemory {
+                address: BUF_A0_VA,
+                size: ByteLen::new(4096),
+                permission: MemoryPermission::READ_WRITE,
+            }))
+            .expect("insert KTransferMemory");
+        let tmem_gh = kernel
+            .insert_ipc_handle(tmem_obj)
+            .expect("insert_ipc_handle");
+
+        // cmd 11 (CreateTransferMemoryStorage): reads initial bytes, accepts Open (0), rejects OpenTransferStorage (1).
         let tmem_st_resp = send_cmif(
             &mut router,
             &mut kernel,
             caller,
             lac_sess,
             &mut mem,
-            &build_cmif_req(false, &[tmem_gh], &[], &[], &[], &[], 11, &raw_tmem),
+            &build_cmif_req(false, &[tmem_gh.raw()], &[], &[], &[], &[], 11, &raw_tmem),
         );
         assert_eq!(tmem_st_resp.result, ResultCode::SUCCESS);
         let tmem_st_sess = resolve_move_session(&kernel, tmem_st_resp.move_handles[0]);
@@ -7372,6 +7745,74 @@ mod tests {
                 caller,
                 tmem_st_sess,
                 &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            AM_INVALID_STORAGE_TYPE
+        );
+        let open_acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tmem_st_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(open_acc_resp.result, ResultCode::SUCCESS);
+        let open_acc_sess = resolve_move_session(&kernel, open_acc_resp.move_handles[0]);
+        let desc_b = [crate::ipc::wire::BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 9,
+            flags: 0,
+        }];
+        let read_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            open_acc_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &desc_b,
+                &[],
+                11,
+                &0_i64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(read_resp.result, ResultCode::SUCCESS);
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 9), b"TMEM_INIT");
+
+        // cmd 12 (CreateHandleStorage): rejects Open (0), retains ref, accepts OpenTransferStorage (1).
+        let h_st_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[tmem_gh.raw()],
+                &[],
+                &[],
+                &[],
+                &[],
+                12,
+                &4096_i64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(h_st_resp.result, ResultCode::SUCCESS);
+        assert_eq!(kernel.service_ref_count(tmem_obj), 1);
+        let h_st_sess = resolve_move_session(&kernel, h_st_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                h_st_sess,
+                &mut mem,
                 &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
             )
             .result,
@@ -7381,7 +7822,7 @@ mod tests {
             &mut router,
             &mut kernel,
             caller,
-            tmem_st_sess,
+            h_st_sess,
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
         );
@@ -7598,7 +8039,7 @@ mod tests {
             (111, &[]),
             (1001, &[]),
         ] {
-            assert_eq!(
+                assert_eq!(
                 send_cmif(
                     &mut router,
                     &mut kernel,
@@ -7611,5 +8052,186 @@ mod tests {
                 ResultCode::SUCCESS
             );
         }
+    }
+
+    #[test]
+    fn self_controller_exit_requests_applet_exit_and_stubs_record_gap() {
+        use crate::ipc::{IpcBridge, ServiceGapKind};
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+
+        // ISelfController::Exit (cmd 0) raises SessionStopRequest::AppletExit.
+        let sc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        let sc = resolve_move_session(&kernel, sc_resp.move_handles[0]);
+        let exit_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(exit_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            router.take_stop_request(),
+            Some(SessionStopRequest::AppletExit)
+        );
+
+        // StubOk commands record StubOkCommand in ServiceGapReport.
+        let dc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        let dc = resolve_move_session(&kernel, dc_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 8, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            router
+                .gaps()
+                .entries()
+                .iter()
+                .any(|e| e.key.gap_kind == ServiceGapKind::StubOkCommand
+                    && e.key.cmd_id == 8
+                    && e.interface == Some("am::IDisplayController"))
+        );
+    }
+
+    #[test]
+    fn error_applet_records_code_and_swkbd_respects_config() {
+        use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, resolve_move_session};
+
+        let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let lac = resolve_move_session(
+            &kernel,
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                proxy,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
+            )
+            .move_handles[0],
+        );
+
+        // Error Applet (0x1000) with ShowError (mode 0, 32-bit error_code = 0x0011_2233).
+        let mut err_create = Vec::new();
+        err_create.extend_from_slice(&(AppletId::Error as u32).to_le_bytes());
+        err_create.extend_from_slice(&0_u32.to_le_bytes());
+        let err_acc = resolve_move_session(
+            &kernel,
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lac,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &err_create),
+            )
+            .move_handles[0],
+        );
+        let err_st_gh = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &0x14_i64.to_le_bytes()),
+        )
+        .move_handles[0];
+        let err_st = resolve_move_session(&kernel, err_st_gh);
+        let err_st_acc = resolve_move_session(
+            &kernel,
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                err_st,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .move_handles[0],
+        );
+        let mut err_arg = [0u8; 0x14];
+        err_arg[16..20].copy_from_slice(&0x0011_2233_u32.to_le_bytes());
+        mem.write_raw(BUF_A0_VA, &err_arg);
+        let desc_a_err = [crate::ipc::wire::BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: err_arg.len() as u64,
+            flags: 0,
+        }];
+        let mut write_raw = Vec::new();
+        write_raw.extend_from_slice(&0_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                err_st_acc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &desc_a_err, &[], &[], 10, &write_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let push_err = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            err_acc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[err_st_gh], &[], &[], &[], 100, &[]),
+        );
+        assert_eq!(push_err.result, ResultCode::SUCCESS);
+        assert_eq!(
+            state.lock().expect("lock").last_error_applet_code,
+            Some(0x0011_2233)
+        );
+
+        // SWKBD: use_utf8 = true, max_text_length = 4, min_text_length = 6, initial_string = "Hi".
+        let mut cfg = vec![0u8; 0x3D4];
+        cfg[0x3AC..0x3B0].copy_from_slice(&4_u32.to_le_bytes()); // max_text_length
+        cfg[0x3B0..0x3B4].copy_from_slice(&6_u32.to_le_bytes()); // min_text_length
+        cfg[0x3BD] = 1; // use_utf8
+        cfg[0x3C0..0x3C4].copy_from_slice(&0_u32.to_le_bytes()); // initial_string_offset
+        cfg[0x3C4..0x3C8].copy_from_slice(&2_u32.to_le_bytes()); // initial_string_length
+        let parsed = parse_swkbd_config(&cfg);
+        let mut work = Vec::new();
+        work.extend_from_slice(&u16::from(b'H').to_le_bytes());
+        work.extend_from_slice(&u16::from(b'i').to_le_bytes());
+        let normal = build_swkbd_normal_output(parsed, Some(&work));
+        assert_eq!(normal.len(), 0x7D8);
+        assert_eq!(normal.get(0..4), Some(&0_u32.to_le_bytes()[..]));
+        // Clamped by max_text_length=4 -> effective_min=4 -> "Hiaa\0"
+        assert_eq!(normal.get(4..9), Some(b"Hiaa\0".as_slice()));
+
+        let interactive = build_swkbd_interactive_output(parsed, Some(&work));
+        assert_eq!(interactive.len(), 0x7DC);
+        assert_eq!(interactive.get(0..8), Some(&5_u64.to_le_bytes()[..]));
+        assert_eq!(interactive.get(8..13), Some(b"Hiaa\0".as_slice()));
+
+        let _ = BUF_B0_VA;
     }
 }

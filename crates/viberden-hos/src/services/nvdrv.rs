@@ -2006,7 +2006,8 @@ impl NvDrvState {
         if delta >= mapping.size || size > mapping.size.saturating_sub(delta) {
             return NvResult::BadParameter;
         }
-        NvResult::Success
+        // Page-kind modification is not wired to GPU memory mapping yet; fail closed.
+        NvResult::NotSupported
     }
 
     fn as_bind_channel(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
@@ -4020,7 +4021,7 @@ impl NvDrvService {
                 return nv_response(NvResult::InvalidState);
             };
             ctx.defer_gpu_submit(submit);
-        } else if nv_res == NvResult::NotImplemented
+        } else if should_record_nvdrv_gap(nv_res, ioctl)
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
             ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
@@ -4077,7 +4078,7 @@ impl NvDrvService {
                 return nv_response(NvResult::InvalidState);
             };
             ctx.defer_gpu_submit(submit);
-        } else if nv_res == NvResult::NotImplemented
+        } else if should_record_nvdrv_gap(nv_res, ioctl)
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
             ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
@@ -4125,7 +4126,7 @@ impl NvDrvService {
         let (nv_res, dev_path) =
             self.lock_state()
                 .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
-        if nv_res == NvResult::NotImplemented
+        if should_record_nvdrv_gap(nv_res, ioctl)
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
             ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
@@ -4350,6 +4351,11 @@ impl ServiceHandler for NvMempService {
 // -----------------------------------------------------------------------------
 // Wire & AutoSelect helpers
 // -----------------------------------------------------------------------------
+
+const fn should_record_nvdrv_gap(nv_res: NvResult, ioctl: Ioctl) -> bool {
+    matches!(nv_res, NvResult::NotImplemented)
+        || (matches!(nv_res, NvResult::NotSupported) && ioctl.group == b'A' && ioctl.cmd == 0x0C)
+}
 
 fn open_response(fd: i32, res: NvResult) -> IpcResponse {
     let mut raw = Vec::with_capacity(8);
@@ -10036,7 +10042,7 @@ mod tests {
         put_u64_le(&mut mod_ok, 24, mapped_va);
         assert_eq!(
             env.ioctl1(as_fd, modify_ioctl, &mod_ok, 32).0,
-            NvResult::Success.as_u32()
+            NvResult::NotSupported.as_u32()
         );
 
         // Invalid: reserved != 0 -> BadParameter.

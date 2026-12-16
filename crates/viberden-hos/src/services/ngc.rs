@@ -33,12 +33,12 @@ pub const NGC_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 1,
         name: "CheckProfanityWords",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 2,
         name: "MaskProfanityWordsInText",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 3,
@@ -48,12 +48,12 @@ pub const NGC_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 4,
         name: "CheckProfanityWords2",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 5,
         name: "MaskProfanityWordsInText2",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -62,12 +62,12 @@ pub const NGCT_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 0,
         name: "Match",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 1,
         name: "Filter",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -129,8 +129,10 @@ fn copy_text_to_output_buffer(
     if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC {
         return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
     }
-    let copy_len = input.len().min(out_cap);
-    let mut out = vec![0u8; out_cap];
+    let text_len = input.iter().position(|&b| b == 0).unwrap_or(input.len());
+    let write_len = text_len.saturating_add(1).min(out_cap);
+    let copy_len = text_len.min(write_len);
+    let mut out = vec![0u8; write_len];
     if let (Some(dst), Some(src)) = (out.get_mut(..copy_len), input.get(..copy_len)) {
         dst.copy_from_slice(src);
     }
@@ -209,6 +211,8 @@ impl ServiceHandler for NgcService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.check_count = guard.check_count.saturating_add(1);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec())
             }
             // MaskProfanityWordsInText (2: 4-byte flags) / MaskProfanityWordsInText2 (5: 0x24-byte flags+option)
@@ -230,6 +234,8 @@ impl ServiceHandler for NgcService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.mask_count = guard.mask_count.saturating_add(1);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: 0_u32.to_le_bytes().to_vec(),
@@ -302,6 +308,8 @@ impl ServiceHandler for NgctService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.check_count = guard.check_count.saturating_add(1);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), 0);
                 IpcResponse::ok_raw(vec![0u8])
             }
             // Filter
@@ -315,6 +323,8 @@ impl ServiceHandler for NgctService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 guard.mask_count = guard.mask_count.saturating_add(1);
+                drop(guard);
+                ctx.record_stub_ok(self.interface_name(), 1);
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),

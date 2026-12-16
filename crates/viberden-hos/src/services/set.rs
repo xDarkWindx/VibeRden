@@ -471,7 +471,7 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 7,
         name: "GetKeyCodeMap",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 8,
@@ -481,7 +481,7 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 9,
         name: "GetKeyCodeMap2",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 11,
@@ -491,7 +491,7 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 12,
         name: "GetKeyCodeMapByPort",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -1163,13 +1163,17 @@ impl ServiceHandler for SettingsServer {
                 let count = i32::try_from(AVAILABLE_LANGUAGE_CODES.len()).unwrap_or(18);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
-            7 | 9 => Self::handle_get_key_code_map(req),
+            7 | 9 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                Self::handle_get_key_code_map(req)
+            }
             8 => IpcResponse::ok_raw(vec![0_u8]),
             11 => Self::handle_get_device_nickname(req),
             12 => {
                 if read_u32_le(req.raw_in, 0).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 Self::handle_get_key_code_map(req)
             }
             _ => {
@@ -1206,7 +1210,7 @@ fn lookup_settings_item(category: &str, name: &str) -> Option<&'static [u8]> {
     match (category, name) {
         ("hbloader", "applet_heap_size") => Some(&[0, 0, 0, 0, 0, 0, 0, 0]),
         ("hbloader", "applet_heap_reservation_size") => {
-            Some(&0x0860_0000_u64.to_le_bytes())
+            Some(&[0, 0, 0x60, 0x08, 0, 0, 0, 0])
         }
         ("time", "notify_time_to_fs_interval_seconds") => Some(&[0x58, 0x02, 0x00, 0x00]),
         ("time", "standard_network_clock_sufficient_accuracy_minutes") => {

@@ -3,8 +3,8 @@
 //! Reference: `Vibeden/src/core/hle/service/ro/ro.cpp`, `ro_results.h`, `ro_types.h`.
 //! Implements:
 //! - [`RoService`] (`IRoInterface` for `ldr:ro` and `ro:1`):
-//!   `0:LoadModule`, `1:UnloadModule`, `2:LoadNrr`, `3:UnloadNrr`, `4:Initialize`,
-//!   `10:LoadNrrEx`.
+//!   `0:LoadModule` (fail-closed unimplemented), `1:UnloadModule` (fail-closed unimplemented),
+//!   `2:LoadNrr`, `3:UnloadNrr`, `4:Initialize`, `10:LoadNrrEx`.
 //! - [`RoDebugMonitorService`] (`ro:dmnt::IDebugMonitorInterface`):
 //!   `0:GetProcessModuleInfo` (fail-closed unimplemented).
 
@@ -62,12 +62,12 @@ pub const RO_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 0,
         name: "LoadModule",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::Unimplemented,
     },
     ServiceCmdMeta {
         cmd_id: 1,
         name: "UnloadModule",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::Unimplemented,
     },
     ServiceCmdMeta {
         cmd_id: 2,
@@ -279,6 +279,7 @@ pub struct RoService {
     service_name: &'static str,
     nrr_kind: NrrKind,
     registered_pid: Option<u64>,
+    session_nrrs: Vec<u64>,
     state: Arc<Mutex<RoState>>,
 }
 
@@ -301,6 +302,7 @@ impl RoService {
             service_name,
             nrr_kind,
             registered_pid: None,
+            session_nrrs: Vec::new(),
             state,
         }
     }
@@ -330,43 +332,6 @@ impl ServiceHandler for RoService {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            // LoadModule
-            0 => {
-                if let Err(rc) = self.resolve_and_validate_pid(req) {
-                    return IpcResponse::err(rc);
-                }
-                let (Some(nro_addr), Some(nro_size), Some(bss_addr), Some(bss_size)) = (
-                    read_u64_le(req.raw_in, 8),
-                    read_u64_le(req.raw_in, 16),
-                    read_u64_le(req.raw_in, 24),
-                    read_u64_le(req.raw_in, 32),
-                ) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                match guard.load_module(nro_addr, nro_size, bss_addr, bss_size) {
-                    Ok(base_addr) => IpcResponse::ok_raw(base_addr.to_le_bytes().to_vec()),
-                    Err(rc) => IpcResponse::err(rc),
-                }
-            }
-            // UnloadModule
-            1 => {
-                if let Err(rc) = self.resolve_and_validate_pid(req) {
-                    return IpcResponse::err(rc);
-                }
-                let Some(nro_addr) = read_u64_le(req.raw_in, 8) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                match guard.unload_module(nro_addr) {
-                    Ok(()) => IpcResponse::ok(),
-                    Err(rc) => IpcResponse::err(rc),
-                }
-            }
             // LoadNrr / LoadNrrEx
             2 | 10 => {
                 if let Err(rc) = self.resolve_and_validate_pid(req) {
@@ -381,7 +346,10 @@ impl ServiceHandler for RoService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 match guard.load_nrr(nrr_addr, nrr_size, self.nrr_kind) {
-                    Ok(()) => IpcResponse::ok(),
+                    Ok(()) => {
+                        self.session_nrrs.push(nrr_addr);
+                        IpcResponse::ok()
+                    }
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
@@ -397,7 +365,10 @@ impl ServiceHandler for RoService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 match guard.unload_nrr(nrr_addr) {
-                    Ok(()) => IpcResponse::ok(),
+                    Ok(()) => {
+                        self.session_nrrs.retain(|&addr| addr != nrr_addr);
+                        IpcResponse::ok()
+                    }
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
@@ -417,9 +388,19 @@ impl ServiceHandler for RoService {
                 self.registered_pid = Some(pid);
                 IpcResponse::ok()
             }
+            // LoadModule (0) and UnloadModule (1) require RX/RO/RW+BSS process mapping;
+            // fail closed until process memory mapping is wired.
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+        if let Ok(mut guard) = self.state.lock() {
+            for addr in self.session_nrrs.drain(..) {
+                let _ = guard.unload_nrr(addr);
             }
         }
     }
@@ -577,10 +558,14 @@ mod tests {
         );
         assert_eq!(r_unrr.result, ResultCode::SUCCESS);
         assert_eq!(state.lock().expect("lock").nrr_entries.len(), 1);
+
+        // Closing the session cleans up remaining session NRR registrations.
+        router.reclaim_session(&mut kernel, sess);
+        assert!(state.lock().expect("lock").nrr_entries.is_empty());
     }
 
     #[test]
-    fn ro_load_module_and_unload_roundtrip() {
+    fn ro_load_and_unload_module_fail_closed_unimplemented() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
         let state = Arc::new(Mutex::new(RoState::new()));
@@ -617,7 +602,7 @@ mod tests {
         );
         assert_eq!(r_init.result, ResultCode::SUCCESS);
 
-        // LoadModule (cmd 0) returns base_address.
+        // LoadModule (cmd 0) fails closed as Unimplemented until RX/RO/RW+BSS mapping exists.
         let r_mod = send_cmif(
             &mut router,
             &mut kernel,
@@ -635,30 +620,9 @@ mod tests {
                 &pack_u64s(&[0, 0x10_0000, 0x4000, 0x20_0000, 0x1000]),
             ),
         );
-        assert_eq!(r_mod.result, ResultCode::SUCCESS);
-        assert_eq!(r_mod.raw_out.get(..8), Some(0x10_0000_u64.to_le_bytes().as_slice()));
+        assert_eq!(r_mod.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
 
-        // Duplicate LoadModule (cmd 0) at same address fails with RO_RESULT_ALREADY_LOADED.
-        let r_mod_dup = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            sess,
-            &mut mem,
-            &build_cmif_req(
-                true,
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                0,
-                &pack_u64s(&[0, 0x10_0000, 0x4000, 0, 0]),
-            ),
-        );
-        assert_eq!(r_mod_dup.result, RO_RESULT_ALREADY_LOADED);
-
-        // UnloadModule (cmd 1).
+        // UnloadModule (cmd 1) also fails closed as Unimplemented.
         let r_umod = send_cmif(
             &mut router,
             &mut kernel,
@@ -667,8 +631,9 @@ mod tests {
             &mut mem,
             &build_cmif_req(true, &[], &[], &[], &[], &[], 1, &pack_u64s(&[0, 0x10_0000])),
         );
-        assert_eq!(r_umod.result, ResultCode::SUCCESS);
+        assert_eq!(r_umod.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
         assert!(state.lock().expect("lock").nro_entries.is_empty());
+        assert_eq!(router.gaps().len(), 2);
     }
 
     #[test]

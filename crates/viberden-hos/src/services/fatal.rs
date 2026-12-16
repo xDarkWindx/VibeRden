@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
+    SessionStopRequest,
 };
 use crate::result::ResultCode;
 
@@ -73,6 +74,16 @@ impl FatalPolicy {
             1 => Some(Self::ErrorReport),
             2 => Some(Self::ErrorScreen),
             _ => None,
+        }
+    }
+
+    /// Returns the raw byte representation of [`FatalPolicy`].
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ErrorReportAndScreen => 0,
+            Self::ErrorReport => 1,
+            Self::ErrorScreen => 2,
         }
     }
 }
@@ -263,6 +274,11 @@ impl ServiceHandler for FatalService {
                     policy: FatalPolicy::ErrorScreen,
                     cpu_context: None,
                 });
+                ctx.request_stop(SessionStopRequest::Fatal {
+                    error_code: raw_err,
+                    policy: FatalPolicy::ErrorScreen.as_u8(),
+                    pc: 0,
+                });
                 IpcResponse::ok()
             }
             // ThrowFatalWithPolicy
@@ -284,6 +300,13 @@ impl ServiceHandler for FatalService {
                     policy,
                     cpu_context: None,
                 });
+                if policy != FatalPolicy::ErrorReport {
+                    ctx.request_stop(SessionStopRequest::Fatal {
+                        error_code: raw_err,
+                        policy: policy.as_u8(),
+                        pc: 0,
+                    });
+                }
                 IpcResponse::ok()
             }
             // ThrowFatalWithCpuContext
@@ -297,6 +320,7 @@ impl ServiceHandler for FatalService {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
                 };
                 let cpu_context = req.buffers_a.first().and_then(|b| parse_cpu_context(b));
+                let pc = cpu_context.as_ref().map_or(0, |c| c.pc);
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
@@ -306,6 +330,13 @@ impl ServiceHandler for FatalService {
                     policy,
                     cpu_context,
                 });
+                if policy != FatalPolicy::ErrorReport {
+                    ctx.request_stop(SessionStopRequest::Fatal {
+                        error_code: raw_err,
+                        policy: policy.as_u8(),
+                        pc,
+                    });
+                }
                 IpcResponse::ok()
             }
             _ => {
@@ -373,7 +404,7 @@ mod tests {
         let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "fatal:u");
         let mut mem = MockGuestMem::new();
 
-        // ThrowFatal (0)
+        // ThrowFatal (0) -> ErrorScreen stops execution.
         let r0 = send_cmif(
             &mut router,
             &mut kernel,
@@ -392,8 +423,16 @@ mod tests {
             ),
         );
         assert_eq!(r0.result, ResultCode::SUCCESS);
+        assert_eq!(
+            router.take_stop_request(),
+            Some(SessionStopRequest::Fatal {
+                error_code: 0x0001_0203,
+                policy: FatalPolicy::ErrorScreen.as_u8(),
+                pc: 0,
+            })
+        );
 
-        // ThrowFatalWithPolicy (1)
+        // ThrowFatalWithPolicy (1) with ErrorReport -> continues without stop request.
         let mut raw1 = Vec::new();
         raw1.extend_from_slice(&0x0002_0405_u32.to_le_bytes());
         raw1.extend_from_slice(&1_u32.to_le_bytes());
@@ -406,8 +445,9 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &raw1),
         );
         assert_eq!(r1.result, ResultCode::SUCCESS);
+        assert_eq!(router.take_stop_request(), None);
 
-        // ThrowFatalWithCpuContext (2)
+        // ThrowFatalWithCpuContext (2) with ErrorReportAndScreen -> stops with GuestFatal + PC.
         let mut info = vec![0u8; FATAL_INFO_SIZE];
         info[0xF8..0x100].copy_from_slice(&0x8000_1000_u64.to_le_bytes());
         info[0x100..0x108].copy_from_slice(&0x7100_0040_u64.to_le_bytes());
@@ -432,6 +472,14 @@ mod tests {
             &build_cmif_req(false, &[], &[], &desc_a, &[], &[], 2, &raw2),
         );
         assert_eq!(r2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            router.take_stop_request(),
+            Some(SessionStopRequest::Fatal {
+                error_code: 0x0003_0607,
+                policy: FatalPolicy::ErrorReportAndScreen.as_u8(),
+                pc: 0x7100_0040,
+            })
+        );
 
         let guard = state.lock().expect("lock");
         assert_eq!(guard.total_fatal_count, 3);

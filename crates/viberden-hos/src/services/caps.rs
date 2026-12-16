@@ -74,12 +74,12 @@ pub const CAPS_SU_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 203,
         name: "SaveScreenShotEx0",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 205,
         name: "SaveScreenShotEx1",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -172,12 +172,12 @@ pub const CAPS_SS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 203,
         name: "SaveScreenShotEx0",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 206,
         name: "SaveEditedScreenShotEx1",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -319,7 +319,10 @@ impl ServiceHandler for ScreenShotApplicationService {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             32 => set_shim_version(&self.state, req),
-            203 | 205 => save_screenshot_entry(&self.state),
+            203 | 205 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                save_screenshot_entry(&self.state)
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -524,7 +527,10 @@ impl ServiceHandler for ScreenShotService {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            203 | 206 => save_screenshot_entry(&self.state),
+            203 | 206 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                save_screenshot_entry(&self.state)
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)

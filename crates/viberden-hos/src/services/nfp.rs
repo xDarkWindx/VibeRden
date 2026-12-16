@@ -1266,20 +1266,18 @@ mod tests {
             .unwrap();
         let (_gh, mgr_sess) = open_direct_session(&mut kernel, &mut router, "nfp:user");
         let mut mem = MockGuestMem::new();
-        let user_sess = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                mgr_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let user_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let user_sess = resolve_move_session(&kernel, user_mh);
 
         let dev_bytes = DEFAULT_NFP_DEVICE_HANDLE.to_le_bytes();
         let ev_avail = send_cmif(

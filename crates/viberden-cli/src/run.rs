@@ -38,10 +38,9 @@ use viberden_hos::homebrew::{
     exit_trampoline_bytes, plan_homebrew_boot,
 };
 #[cfg(any(test, feature = "dynarmic"))]
-use viberden_hos::ipc::IpcBridge;
+use viberden_hos::ipc::{IpcBridge, SessionStopRequest};
 use viberden_hos::ipc::{IpcRouter, ServiceGapKind, ServiceRegistry};
 use viberden_hos::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
-#[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::kernel_objects::{KObject, ThreadState};
 use viberden_hos::loader::{
     EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsModuleInput, LoaderError, NpdmMetadata, NroImage,
@@ -5248,6 +5247,20 @@ where
             SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
+            SvcOutcome::SessionStopped(req) => {
+                return Ok(Some(match req {
+                    SessionStopRequest::Fatal {
+                        error_code,
+                        policy,
+                        pc,
+                    } => StopReason::GuestFatal {
+                        error_code,
+                        policy,
+                        pc,
+                    },
+                    SessionStopRequest::AppletExit => StopReason::AppletExit,
+                }));
+            }
             SvcOutcome::ThreadCreated {
                 thread_handle,
                 entry,
@@ -5850,9 +5863,10 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
 
 const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
     match reason {
-        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::QuitRequested => {
-            ExitCode::SUCCESS
-        }
+        StopReason::ProcessExited
+        | StopReason::AllThreadsExited
+        | StopReason::QuitRequested
+        | StopReason::AppletExit => ExitCode::SUCCESS,
         StopReason::StepLimitReached
         | StopReason::GuestBreak(_)
         | StopReason::UnimplementedSvc { .. }
@@ -5862,7 +5876,8 @@ const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
         | StopReason::UndefinedInstruction { .. }
         | StopReason::UnsupportedInstruction { .. }
         | StopReason::InternalFault(_)
-        | StopReason::Interrupted(_) => ExitCode::FAILURE,
+        | StopReason::Interrupted(_)
+        | StopReason::GuestFatal { .. } => ExitCode::FAILURE,
     }
 }
 
@@ -6170,6 +6185,15 @@ fn stop_reason_label(reason: StopReason) -> String {
         }
         StopReason::InternalFault(kind) => format!("internal_fault({kind:?})"),
         StopReason::Interrupted(active) => format!("interrupted({active:?})"),
+        StopReason::GuestFatal {
+            error_code,
+            policy,
+            pc,
+        } => format!(
+            "guest_fatal(error_code={},policy={policy},pc=0x{pc:x})",
+            format_result_code_short(error_code)
+        ),
+        StopReason::AppletExit => String::from("applet_exit"),
     }
 }
 
@@ -7188,7 +7212,7 @@ fn compute_run_health_summary(
 ) -> HealthSummary {
     let clean_exit = matches!(
         report.stop_reason,
-        StopReason::ProcessExited | StopReason::AllThreadsExited
+        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::AppletExit
     );
     let unmapped_faults = u64::from(matches!(report.stop_reason, StopReason::MemoryFault { .. }));
     let gpu_device_errors: u64 = gpu_exec_diag

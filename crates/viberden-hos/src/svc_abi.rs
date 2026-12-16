@@ -21,7 +21,9 @@ use viberden_types::{
 };
 
 use crate::homebrew::{TLS_MAIN_THREAD_HANDLE_OFFSET, TLS_SLOT_SIZE};
-use crate::ipc::{IpcBridge, PhysicalMemoryWriter, ServiceGapKey, ServiceGapKind};
+use crate::ipc::{
+    IpcBridge, PhysicalMemoryWriter, ServiceGapKey, ServiceGapKind, SessionStopRequest,
+};
 use crate::kernel_objects::{KObject, MAX_THREAD_PRIORITY, ThreadState};
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState};
 use crate::page_table::ZeroedPhysicalReceipt;
@@ -126,6 +128,8 @@ pub enum SvcOutcome {
         /// Raw 16-bit SVC immediate operand.
         imm: u16,
     },
+    /// An HLE service requested session termination (e.g. `fatal:u`, `am::ISelfController::Exit`).
+    SessionStopped(SessionStopRequest),
 }
 
 /// Pure Layer 1 [`UserWordMemory`] adapter backed by `&mut dyn GuestMemoryAccess`.
@@ -505,16 +509,12 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             dispatch_user_mutex_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::SendSyncRequest => {
-            handle_send_sync_request(spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc);
-            Ok(SvcOutcome::Continue)
-        }
-        SvcId::SendSyncRequestWithUserBuffer => {
-            handle_send_sync_request_with_user_buffer(
-                spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
-            );
-            Ok(SvcOutcome::Continue)
-        }
+        SvcId::SendSyncRequest => Ok(handle_send_sync_request(
+            spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc,
+        )),
+        SvcId::SendSyncRequestWithUserBuffer => Ok(handle_send_sync_request_with_user_buffer(
+            spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
+        )),
         SvcId::ExitProcess
         | SvcId::CloseHandle
         | SvcId::GetSystemTick
@@ -861,7 +861,7 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
     ipc: &mut I,
-) {
+) -> SvcOutcome {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SendSyncRequest {
@@ -889,6 +889,8 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         resp.result
     };
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    ipc.take_stop_request()
+        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
 }
 
 #[expect(
@@ -904,7 +906,7 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
     hle_mem: &mut dyn GuestMemoryAccess,
     host: &mut H,
     ipc: &mut I,
-) {
+) -> SvcOutcome {
     let message_buffer = GuestVAddr::new(ins[0]);
     let message_buffer_size = ByteLen::new(ins[1]);
     let session_handle = as_u32(ins[2]);
@@ -944,6 +946,8 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         resp.result
     };
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    ipc.take_stop_request()
+        .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
 }
 
 fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(

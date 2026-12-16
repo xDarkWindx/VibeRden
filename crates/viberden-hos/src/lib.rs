@@ -53,10 +53,10 @@ pub use ipc::{
     HandlerDomain, HandlerId, IPC_BUFFER_SIZE, IpcBridge, IpcContext, IpcDomainDomain, IpcRequest,
     IpcResponse, IpcRouter, IpcWireSummary, LogBudget, MAX_BUFFER_COPY_BYTES_PER_DESC,
     MAX_BUFFER_COPY_BYTES_TOTAL, MAX_DOMAIN_OBJECTS_PER_SESSION, MAX_GAP_ENTRIES, MAX_IPC_DOMAINS,
-    MAX_IPC_HANDLERS, OutObject, PrecopiedIpcRequest, PreparedIpcWriteback, ServiceCmdMeta,
-    ServiceCmdStatus, ServiceGapEntry, ServiceGapKey, ServiceGapKind, ServiceGapReport,
-    ServiceHandler, ServiceRegistry, SessionMode, SmUserInterface, WireCounters, WireError,
-    decode_service_name,
+    MAX_IPC_HANDLERS, OutObject, PendingTmemRead, PrecopiedIpcRequest, PreparedIpcWriteback,
+    ServiceCmdMeta, ServiceCmdStatus, ServiceGapEntry, ServiceGapKey, ServiceGapKind,
+    ServiceGapReport, ServiceHandler, ServiceRegistry, SessionMode, SessionStopRequest,
+    SmUserInterface, WireCounters, WireError, decode_service_name,
 };
 pub use kernel_objects::{
     DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,

@@ -21,7 +21,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
-use crate::ipc::{IpcBridge, ServiceGapReport};
+use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::MappingChangeBatch;
@@ -282,6 +282,17 @@ pub enum StopReason {
     InternalFault(InternalFaultKind),
     /// External asynchronous `STOP` or `PAUSE` interrupt halted execution.
     Interrupted(ActiveInterrupts),
+    /// Guest invoked `fatal:u` with a terminating policy (`ErrorReportAndScreen` / `ErrorScreen`).
+    GuestFatal {
+        /// Raw 32-bit Horizon OS `ResultCode` supplied by the guest.
+        error_code: u32,
+        /// Raw `FatalPolicy` byte (`0` = `ErrorReportAndScreen`, `2` = `ErrorScreen`).
+        policy: u8,
+        /// Program counter (`PC`) from `FatalCpuContext` if provided, or `0`.
+        pc: u64,
+    },
+    /// Guest invoked `am::ISelfController::Exit`.
+    AppletExit,
 }
 
 /// Headless GPU/display diagnostic counters snapshotted into [`RunReport`].
@@ -919,6 +930,20 @@ where
             SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
                 return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
             }
+            SvcOutcome::SessionStopped(req) => {
+                return Ok(Some(match req {
+                    SessionStopRequest::Fatal {
+                        error_code,
+                        policy,
+                        pc,
+                    } => StopReason::GuestFatal {
+                        error_code,
+                        policy,
+                        pc,
+                    },
+                    SessionStopRequest::AppletExit => StopReason::AppletExit,
+                }));
+            }
             SvcOutcome::ThreadCreated {
                 thread_handle,
                 entry,
@@ -1189,7 +1214,7 @@ mod tests {
         RunnerConfig, RunnerError, StopReason,
     };
     use crate::homebrew::{EXIT_TRAMPOLINE_BRK_GUARD, EXIT_TRAMPOLINE_SVC_EXIT_PROCESS};
-    use crate::ipc::{IpcBridge, ServiceGapReport};
+    use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
     use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
     use crate::memory_types::{AddressSpaceKind, RegionBounds};
     use crate::page_table::{
@@ -1670,6 +1695,7 @@ mod tests {
         periodic_advance_calls: u32,
         periodic_fires: u32,
         return_stale_tick: bool,
+        pending_stop_request: Option<SessionStopRequest>,
     }
 
     impl IpcBridge for MockIpc {
@@ -1737,6 +1763,9 @@ mod tests {
                     self.next_periodic_tick = None;
                 }
             }
+        }
+        fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
+            self.pending_stop_request.take()
         }
     }
 
@@ -3558,5 +3587,42 @@ mod tests {
         assert_eq!(read_u64(0xF8), 0x08FF_F800);
         assert_eq!(read_u64(0x100), 0x0800_1234);
         assert_eq!(read_u64(0x318), 0x0902_0000);
+    }
+
+    #[test]
+    fn session_stop_request_stops_with_guest_fatal_or_applet_exit() {
+        let (mut m, main_h) = make_machine(Vec::new(), RunnerConfig::default());
+
+        // No stop request -> continues.
+        m.ipc.pending_stop_request = None;
+        assert_eq!(
+            m.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            None
+        );
+
+        // Fatal stop request -> StopReason::GuestFatal.
+        m.ipc.pending_stop_request = Some(SessionStopRequest::Fatal {
+            error_code: 0x0003_0607,
+            policy: 2,
+            pc: 0x7100_0040,
+        });
+        assert_eq!(
+            m.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            Some(StopReason::GuestFatal {
+                error_code: 0x0003_0607,
+                policy: 2,
+                pc: 0x7100_0040,
+            })
+        );
+
+        // AppletExit stop request -> StopReason::AppletExit.
+        m.ipc.pending_stop_request = Some(SessionStopRequest::AppletExit);
+        assert_eq!(
+            m.dispatch_halt(HaltReason::Svc { imm: 0x21 }, main_h)
+                .unwrap(),
+            Some(StopReason::AppletExit)
+        );
     }
 }

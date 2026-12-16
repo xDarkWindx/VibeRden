@@ -7029,7 +7029,16 @@ mod tests {
             env.caller,
             env.hid_sess,
             &mut env.mem,
-            &build_cmif_req(false, &[gh1, gh2], &[], &[], &[], &[], 306, &raw_306),
+            &build_cmif_req(
+                false,
+                &[gh1.raw(), gh2.raw()],
+                &[],
+                &[],
+                &[],
+                &[],
+                306,
+                &raw_306,
+            ),
         );
         assert_eq!(r306.result, ResultCode::SUCCESS);
         assert_eq!(env.cmd(400, &[]).raw_out.first().copied(), Some(0));

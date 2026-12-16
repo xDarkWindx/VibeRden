@@ -366,12 +366,12 @@ pub const FSP_MULTI_COMMIT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 1,
         name: "Add",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 2,
         name: "Commit",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -1373,10 +1373,12 @@ impl ServiceHandler for MultiCommitManager {
         match req.cmd_id {
             1 => {
                 self.added_count = self.added_count.saturating_add(1);
+                ctx.record_stub_ok(self.interface_name(), 1);
                 IpcResponse::ok()
             }
             2 => {
                 self.committed = true;
+                ctx.record_stub_ok(self.interface_name(), 2);
                 IpcResponse::ok()
             }
             _ => {

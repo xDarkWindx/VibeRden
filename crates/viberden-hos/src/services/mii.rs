@@ -175,17 +175,17 @@ pub const MII_DATABASE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 23,
         name: "Convert",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 24,
         name: "ConvertCoreDataToCharInfo",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 25,
         name: "ConvertCharInfoToCoreData",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 26,
@@ -916,9 +916,18 @@ impl ServiceHandler for MiiDatabaseService {
                 guard.interface_version = ver;
                 IpcResponse::ok()
             }
-            23 => Self::handle_convert(req),
-            24 => Self::handle_convert_core_to_char(req),
-            25 => Self::handle_convert_char_to_core(req),
+            23 => {
+                ctx.record_stub_ok(self.interface_name(), 23);
+                Self::handle_convert(req)
+            }
+            24 => {
+                ctx.record_stub_ok(self.interface_name(), 24);
+                Self::handle_convert_core_to_char(req)
+            }
+            25 => {
+                ctx.record_stub_ok(self.interface_name(), 25);
+                Self::handle_convert_char_to_core(req)
+            }
             26 => self.handle_append(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -1130,20 +1139,18 @@ mod tests {
         let mut mem = MockGuestMem::new();
 
         let (_gh_u, u_root) = open_direct_session(&mut kernel, &mut router, "mii:u");
-        let u_db = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                u_root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let u_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let u_db = resolve_move_session(&kernel, u_mh);
 
         let rnd = send_cmif(
             &mut router,
@@ -1243,20 +1250,18 @@ mod tests {
         let mut mem = MockGuestMem::new();
 
         let (_gh_u, u_root) = open_direct_session(&mut kernel, &mut router, "mii:u");
-        let u_db = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                u_root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let u_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let u_db = resolve_move_session(&kernel, u_mh);
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -1271,20 +1276,18 @@ mod tests {
         );
 
         let (_gh_e, e_root) = open_direct_session(&mut kernel, &mut router, "mii:e");
-        let e_db = resolve_move_session(
-            &kernel,
-            *send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                e_root,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles
-            .first()
-            .unwrap(),
-        );
+        let e_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            e_root,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let e_db = resolve_move_session(&kernel, e_mh);
         let mut store = [0_u8; STORE_DATA_SIZE];
         store
             .get_mut(CORE_DATA_SIZE..CORE_DATA_SIZE.saturating_add(16))

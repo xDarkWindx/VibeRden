@@ -125,52 +125,52 @@ pub const HWOPUS_DECODER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 0,
         name: "DecodeInterleavedOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 1,
         name: "SetContext",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 2,
         name: "DecodeInterleavedForMultiStreamOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 3,
         name: "SetContextForMultiStream",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 4,
         name: "DecodeInterleavedWithPerfOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 5,
         name: "DecodeInterleavedForMultiStreamWithPerfOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 6,
         name: "DecodeInterleavedWithPerfAndResetOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 7,
         name: "DecodeInterleavedForMultiStreamWithPerfAndResetOld",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 8,
         name: "DecodeInterleaved",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 9,
         name: "DecodeInterleavedForMultiStream",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
 ];
 
@@ -499,7 +499,72 @@ impl HardwareOpusDecoder {
         }
     }
 
-    fn decode_silence(&self, req: &IpcRequest<'_>, with_perf: bool) -> IpcResponse {
+    /// Parses an RFC 6716 Opus packet TOC header and returns total decoded samples at `sample_rate`.
+    fn parse_packet_sample_count(&self, packet: &[u8]) -> Result<u32, ResultCode> {
+        let Some(&toc) = packet.first() else {
+            return Err(HWOPUS_INPUT_DATA_TOO_SMALL);
+        };
+        let config = toc >> 3;
+        let code = toc & 0x03;
+
+        let frame_48k: u32 = match config {
+            // SILK-only (0..=11): 10ms, 20ms, 40ms, 60ms repeating every 4.
+            0..=11 => match config & 0x03 {
+                0 => 480,
+                1 => 960,
+                2 => 1920,
+                _ => 2880,
+            },
+            // Hybrid (12..=15): 10ms, 20ms alternating.
+            12..=15 => {
+                if (config & 0x01) == 0 {
+                    480
+                } else {
+                    960
+                }
+            }
+            // CELT-only (16..=31): 2.5ms, 5ms, 10ms, 20ms repeating every 4.
+            _ => match config & 0x03 {
+                0 => 120,
+                1 => 240,
+                2 => 480,
+                _ => 960,
+            },
+        };
+
+        let frame_count: u32 = match code {
+            0 => 1,
+            1 | 2 => 2,
+            _ => {
+                let Some(&count_byte) = packet.get(1) else {
+                    return Err(HWOPUS_INPUT_DATA_TOO_SMALL);
+                };
+                let count = u32::from(count_byte & 0x3F);
+                if !(1..=48).contains(&count) {
+                    return Err(HWOPUS_INPUT_DATA_TOO_SMALL);
+                }
+                count
+            }
+        };
+
+        // RFC 6716 §3.2.5: maximum packet duration is 120 ms (5760 samples at 48 kHz).
+        if frame_48k.saturating_mul(frame_count) > 5_760 {
+            return Err(HWOPUS_INPUT_DATA_TOO_SMALL);
+        }
+
+        let frame_samples = frame_48k
+            .saturating_mul(self.sample_rate)
+            .checked_div(48_000)
+            .unwrap_or(0);
+        Ok(frame_samples.saturating_mul(frame_count))
+    }
+
+    fn decode_silence(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        with_perf: bool,
+    ) -> IpcResponse {
         let Some(input) = req.buffers_a.first() else {
             return IpcResponse::err(HWOPUS_INPUT_DATA_TOO_SMALL);
         };
@@ -522,19 +587,25 @@ impl HardwareOpusDecoder {
         let Some(total_read) = OPUS_PACKET_HEADER_SIZE.checked_add(pkt_size as usize) else {
             return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
         };
-        if total_read > input.len() {
+        let Some(packet) = input.get(OPUS_PACKET_HEADER_SIZE..total_read) else {
             return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
-        }
+        };
 
-        let div = 48_000_u32.checked_div(self.sample_rate).unwrap_or(1).max(1);
-        let default_samples = OPUS_DEFAULT_FRAME_SAMPLES_48KHZ
-            .checked_div(div)
-            .unwrap_or(OPUS_DEFAULT_FRAME_SAMPLES_48KHZ);
+        let total_samples = match self.parse_packet_sample_count(packet) {
+            Ok(samples) => samples,
+            Err(rc) => return IpcResponse::err(rc),
+        };
         let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
         let bytes_per_sample_frame = (self.channel_count as usize).saturating_mul(2);
-        let max_samples = out_cap.checked_div(bytes_per_sample_frame).unwrap_or(0);
-        let emitted_samples = (default_samples as usize).min(max_samples);
-        let emitted_u32 = u32::try_from(emitted_samples).unwrap_or(0);
+        let Some(pcm_bytes) = (total_samples as usize).checked_mul(bytes_per_sample_frame) else {
+            return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
+        };
+        if pcm_bytes > crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
+        if out_cap < pcm_bytes {
+            return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
+        }
         let read_u32 = u32::try_from(total_read).unwrap_or(u32::MAX);
 
         let Ok(mut guard) = self.state.lock() else {
@@ -543,16 +614,18 @@ impl HardwareOpusDecoder {
         guard.packets_decoded = guard.packets_decoded.saturating_add(1);
         guard.silence_frames_emitted = guard
             .silence_frames_emitted
-            .saturating_add(u64::from(emitted_u32));
+            .saturating_add(u64::from(total_samples));
+        drop(guard);
+
+        ctx.record_stub_ok(self.interface_name(), req.cmd_id);
 
         let mut raw_out = Vec::with_capacity(if with_perf { 16 } else { 8 });
         raw_out.extend_from_slice(&read_u32.to_le_bytes());
-        raw_out.extend_from_slice(&emitted_u32.to_le_bytes());
+        raw_out.extend_from_slice(&total_samples.to_le_bytes());
         if with_perf {
             raw_out.extend_from_slice(&0_u64.to_le_bytes());
         }
 
-        let pcm_bytes = emitted_samples.saturating_mul(bytes_per_sample_frame);
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out,
@@ -583,9 +656,12 @@ impl ServiceHandler for HardwareOpusDecoder {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 | 2 => self.decode_silence(req, false),
-            1 | 3 => IpcResponse::ok(),
-            4..=9 => self.decode_silence(req, true),
+            0 | 2 => self.decode_silence(ctx, req, false),
+            1 | 3 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                IpcResponse::ok()
+            }
+            4..=9 => self.decode_silence(ctx, req, true),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -707,11 +783,11 @@ mod tests {
             HWOPUS_BUFFER_TOO_SMALL
         );
 
-        // Valid big-endian OpusPacketHeader (size = 4).
+        // Valid big-endian OpusPacketHeader (size = 4, TOC = 0xF8 -> CELT 20ms = 960 samples).
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&4_u32.to_be_bytes());
         pkt.extend_from_slice(&0_u32.to_be_bytes());
-        pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        pkt.extend_from_slice(&[0xF8, 0xBB, 0xCC, 0xDD]);
         mem.write_raw(BUF_A0_VA, &pkt);
         let a0 = [BufferDescriptorABW {
             address: BUF_A0_VA,
@@ -799,5 +875,123 @@ mod tests {
         );
         assert_eq!(ms_open.result, ResultCode::SUCCESS);
         assert_eq!(state.lock().unwrap().decoders_opened, 1);
+    }
+
+    #[test]
+    fn hwopus_rfc6716_toc_sample_counts_and_buffer_too_small() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("hwopus", || Box::new(HardwareOpusDecoderManager::new()))
+            .unwrap();
+        let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "hwopus");
+        let mut mem = MockGuestMem::new();
+
+        let mut params = Vec::new();
+        params.extend_from_slice(&48_000_u32.to_le_bytes());
+        params.extend_from_slice(&2_u32.to_le_bytes());
+        let dec_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &params),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let dec_sess = resolve_move_session(&kernel, dec_mh);
+
+        let cases: &[(&[u8], u32)] = &[
+            (&[0x80], 120),       // config 16 (CELT 2.5ms), code 0
+            (&[0x88], 240),       // config 17 (CELT 5ms), code 0
+            (&[0x00], 480),       // config 0 (SILK 10ms), code 0
+            (&[0x08], 960),       // config 1 (SILK 20ms), code 0
+            (&[0x18], 2880),      // config 3 (SILK 60ms), code 0
+            (&[0x03, 0x04], 1920), // config 0 (SILK 10ms), code 3, 4 frames
+        ];
+
+        for (payload, expected_samples) in cases {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            pkt.extend_from_slice(&0_u32.to_be_bytes());
+            pkt.extend_from_slice(payload);
+            mem.write_raw(BUF_A0_VA, &pkt);
+            let a0 = [BufferDescriptorABW {
+                address: BUF_A0_VA,
+                size: u64::try_from(pkt.len()).unwrap(),
+                flags: 0,
+            }];
+            let b0 = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 16_384,
+                flags: 0,
+            }];
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dec_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &a0, &b0, &[], 8, &[0]),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let samples = u32::from_le_bytes(resp.raw_out.get(4..8).unwrap().try_into().unwrap());
+            assert_eq!(samples, *expected_samples);
+        }
+
+        // 2880 samples * 2 ch * 2 bytes = 11520 bytes; 4096-byte output buffer must fail.
+        let mut big_pkt = Vec::new();
+        big_pkt.extend_from_slice(&1_u32.to_be_bytes());
+        big_pkt.extend_from_slice(&0_u32.to_be_bytes());
+        big_pkt.push(0x18);
+        mem.write_raw(BUF_A0_VA, &big_pkt);
+        let a0 = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(big_pkt.len()).unwrap(),
+            flags: 0,
+        }];
+        let small_b0 = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 4096,
+            flags: 0,
+        }];
+        let err_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dec_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a0, &small_b0, &[], 8, &[0]),
+        );
+        assert_eq!(err_resp.result, HWOPUS_BUFFER_TOO_SMALL);
+
+        // RFC 6716 §3.2.5: >120 ms packet (config 3 = 60 ms * 3 frames = 180 ms > 5760) must fail.
+        let mut over_120ms = Vec::new();
+        over_120ms.extend_from_slice(&2_u32.to_be_bytes());
+        over_120ms.extend_from_slice(&0_u32.to_be_bytes());
+        over_120ms.extend_from_slice(&[0x1B, 0x03]);
+        mem.write_raw(BUF_A0_VA, &over_120ms);
+        let a_over = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(over_120ms.len()).unwrap(),
+            flags: 0,
+        }];
+        let b_big = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 65_536,
+            flags: 0,
+        }];
+        let over_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dec_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a_over, &b_big, &[], 8, &[0]),
+        );
+        assert_eq!(over_resp.result, HWOPUS_INPUT_DATA_TOO_SMALL);
     }
 }

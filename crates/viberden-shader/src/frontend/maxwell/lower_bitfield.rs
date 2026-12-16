@@ -680,7 +680,7 @@ impl LowerCtx<'_> {
         let b_signed = ((raw >> 49) & 1) != 0;
         let op_a = self.extract_video_operand(src_a, a_width, a_sel, a_signed);
         let op_b = self.extract_video_operand(src_b, b_width, b_sel, b_signed);
-        let cmp_raw = (raw >> 43) & 0x1F;
+        let cmp_raw = (raw >> 43) & 0x13;
         let cmp_val = match cmp_raw {
             0 => self.const_bool(false),
             1 => self.emit(
@@ -1173,5 +1173,42 @@ mod tests {
             lower_fs(&[shr_brev | (1u64 << 43), EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn vsetp_bop_and_or_xor_do_not_collide_with_cmp() {
+        // cmp_raw = 2 (Eq at bits [47,44:43]); bop = 0 (.AND), 1 (.OR), 2 (.XOR) at bits [46:45].
+        let base = (0x50F0u64 << 48)
+            | (2u64 << 43)
+            | (7u64 << 39)
+            | (2u64 << 37)
+            | (4u64 << 20)
+            | PT
+            | (1u64 << 8)
+            | 0x0F;
+        let ir_and = lower_fs(&[base, EXIT]).unwrap();
+        let ir_or = lower_fs(&[base | (1u64 << 45), EXIT]).unwrap();
+        let ir_xor = lower_fs(&[base | (2u64 << 45), EXIT]).unwrap();
+        assert!(
+            ir_and
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalAnd(_, _)))
+        );
+        assert!(
+            ir_or
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalOr(_, _)))
+        );
+        assert!(
+            ir_xor
+                .iter()
+                .any(|i| matches!(i, Inst::LogicalXor(_, _)))
+        );
+        for ir in [&ir_and, &ir_or, &ir_xor] {
+            assert!(
+                ir.iter()
+                    .any(|i| matches!(i, Inst::CmpU32 { op: CmpOp::Eq, .. }))
+            );
+        }
     }
 }

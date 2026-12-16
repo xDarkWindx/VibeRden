@@ -18,6 +18,7 @@ mod shader_cmd;
 
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use viberden_policy::{PolicyProblem, read_env_policy};
@@ -38,7 +39,16 @@ pub(crate) fn run_cli(
             run_replay(&replay_args, env_policy).map(|s| (s, ExitCode::SUCCESS))
         }
         Ok(CliCommand::Run(run_args)) => {
-            run::run_nro(&run_args, env_policy).map(|o| (o.text, o.exit_code))
+            let log_file = run_args.log.log_file.as_deref();
+            let prior = log_file.map(session_log::PriorLog::capture);
+            let res = run::run_nro(&run_args, env_policy).map(|o| (o.text, o.exit_code));
+            if let (Err(msg), Some(path), Some(prior)) = (&res, log_file, &prior)
+                && let Err(log_err) =
+                    session_log::record_run_failure(path, prior, &format_build_info_line(), msg)
+            {
+                let _ = writeln!(err, "viberden-cli: {log_err}");
+            }
+            res
         }
         Ok(CliCommand::Inspect(inspect_args)) => {
             inspect::run_inspect(&inspect_args, out).map(|()| (String::new(), ExitCode::SUCCESS))
@@ -86,7 +96,36 @@ fn main() -> ExitCode {
             }
         }
     }
+    install_panic_log_hook(&cli_args);
     run_cli(&cli_args, read_env_policy(), &mut stdout, &mut stderr)
+}
+
+/// Extracts the `--log-file <path>` or `--log-file=<path>` argument from raw CLI arguments.
+fn extract_log_file_arg(cli_args: &[String]) -> Option<PathBuf> {
+    let mut iter = cli_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--log-file" {
+            return iter.next().filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+        if let Some(val) = arg.strip_prefix("--log-file=")
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    None
+}
+
+/// Mirrors panics from any thread into `--log-file` before running the default stderr hook.
+fn install_panic_log_hook(cli_args: &[String]) {
+    let Some(path) = extract_log_file_arg(cli_args) else {
+        return;
+    };
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        session_log::append_panic_line(&path, &info.to_string());
+        default_hook(info);
+    }));
 }
 
 #[cfg(test)]
@@ -529,5 +568,67 @@ mod tests {
             assert!(!out_rec.exists());
             assert_eq!(fs::read(&input).unwrap(), orig_bytes);
         }
+    }
+
+    #[test]
+    fn extract_log_file_arg_and_run_cli_startup_failure_recording() {
+        assert_eq!(
+            super::extract_log_file_arg(&s_args(&["run", "game.nsp", "--log-file", "out.log"])),
+            Some(PathBuf::from("out.log"))
+        );
+        assert_eq!(
+            super::extract_log_file_arg(&s_args(&["run", "game.nsp", "--log-file=eq.log"])),
+            Some(PathBuf::from("eq.log"))
+        );
+        assert_eq!(
+            super::extract_log_file_arg(&s_args(&["run", "game.nsp", "--log-file="])),
+            None
+        );
+        assert_eq!(
+            super::extract_log_file_arg(&s_args(&["run", "game.nsp", "--log-file"])),
+            None
+        );
+        assert_eq!(
+            super::extract_log_file_arg(&s_args(&["run", "game.nsp"])),
+            None
+        );
+
+        let tmp = TempDir::new("startup_fail_log");
+        let log_path = tmp.0.join("early_fail.log");
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        let args = s_args(&[
+            "run",
+            &tmp.0.join("missing.nsp").to_string_lossy(),
+            "--log-file",
+            &log_path.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args, Ok(None), &mut so, &mut se),
+            ExitCode::FAILURE
+        );
+        let log_txt = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_txt.contains("[Stop] reason=failed_to_start"),
+            "log={log_txt}"
+        );
+        assert!(log_txt.contains("[Exit] status=unclean"), "log={log_txt}");
+
+        // Refusing to overwrite a non-session-log file surfaces the error on stderr without clobbering.
+        let foreign = tmp.0.join("foreign.bin");
+        fs::write(&foreign, b"PFS0keep").unwrap();
+        let (mut so2, mut se2) = (Vec::new(), Vec::new());
+        let args2 = s_args(&[
+            "run",
+            &tmp.0.join("missing.nsp").to_string_lossy(),
+            "--log-file",
+            &foreign.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args2, Ok(None), &mut so2, &mut se2),
+            ExitCode::FAILURE
+        );
+        assert_eq!(fs::read(&foreign).unwrap(), b"PFS0keep");
+        let se2_txt = String::from_utf8(se2).unwrap();
+        assert!(se2_txt.contains("not a session log"), "stderr={se2_txt}");
     }
 }

@@ -11,8 +11,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::Path;
 
 use viberden_hos::ipc::{ServiceGapEntry, ServiceGapKind, ServiceGapReport};
@@ -440,9 +440,120 @@ fn open_output_writer(path: &Path, flag: &str) -> Result<BufWriter<File>, String
             )
         })?;
     }
-    let file = File::create(path)
-        .map_err(|err| format!("failed to create `{flag}` `{}`: {err}", path.display()))?;
+    let create_err = |err| format!("failed to create `{flag}` `{}`: {err}", path.display());
+    drop(File::create(path).map_err(create_err)?);
+    // Append mode keeps `[Panic]` / `[Process]` lines added through another handle intact.
+    let file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(create_err)?;
     Ok(BufWriter::new(file))
+}
+
+/// First bytes of every session log, used to never write into a file that is not one.
+const SESSION_LOG_PREFIX: &[u8] = b"VibeRden ";
+/// Maximum bytes inspected when checking whether an in-progress session log already has `[Exit]`.
+const MAX_SESSION_LOG_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Identity of a pre-existing `--log-file`, captured before a run to tell an old log from this one.
+pub(crate) struct PriorLog(Option<(u64, Option<std::time::SystemTime>)>);
+
+impl PriorLog {
+    pub(crate) fn capture(path: &Path) -> Self {
+        Self(
+            fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok())),
+        )
+    }
+}
+
+fn is_session_log(bytes: &[u8]) -> bool {
+    bytes.is_empty() || bytes.starts_with(SESSION_LOG_PREFIX)
+}
+
+fn read_session_log_prefix(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut prefix = Vec::with_capacity(SESSION_LOG_PREFIX.len());
+    file.take(u64::try_from(SESSION_LOG_PREFIX.len()).unwrap_or(9))
+        .read_to_end(&mut prefix)?;
+    Ok(prefix)
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            '"' => '\'',
+            other => other,
+        })
+        .collect()
+}
+
+/// Records why a run failed when the session log never got its `[Exit]` marker, including
+/// failures that happen before the log is opened (bad keys, unreadable title, invalid options).
+pub(crate) fn record_run_failure(
+    path: &Path,
+    prior: &PriorLog,
+    build_info_line: &str,
+    err_msg: &str,
+) -> Result<(), String> {
+    let io_err = |err| {
+        format!(
+            "failed to record run failure in `{}`: {err}",
+            path.display()
+        )
+    };
+    let reason = sanitize_detail(err_msg);
+    let current = PriorLog::capture(path);
+    let opened_by_this_run = current.0.is_some() && current.0 != prior.0;
+    if current.0.is_some() {
+        let prefix = read_session_log_prefix(path).map_err(io_err)?;
+        if !is_session_log(&prefix) {
+            return Err(format!(
+                "refusing to overwrite `{}`: not a session log",
+                path.display()
+            ));
+        }
+        if opened_by_this_run {
+            let file = File::open(path).map_err(io_err)?;
+            let mut bounded = Vec::new();
+            file.take(MAX_SESSION_LOG_INSPECT_BYTES)
+                .read_to_end(&mut bounded)
+                .map_err(io_err)?;
+            if String::from_utf8_lossy(&bounded).contains("[Exit] status=") {
+                return Ok(());
+            }
+            let mut file = OpenOptions::new().append(true).open(path).map_err(io_err)?;
+            return writeln!(
+                file,
+                "[Stop] reason=run_error detail=\"{reason}\"\n[Exit] status=unclean"
+            )
+            .map_err(io_err);
+        }
+    }
+    let mut writer = open_output_writer(path, "--log-file")?;
+    writeln!(
+        writer,
+        "{}\n[Stop] reason=failed_to_start detail=\"{reason}\"\n[Exit] status=unclean",
+        build_info_line.trim_end()
+    )
+    .and_then(|()| writer.flush())
+    .map_err(io_err)
+}
+
+/// Appends a `[Panic]` line through an independent handle, since the panicking thread may hold
+/// the session writer lock.
+pub(crate) fn append_panic_line(path: &Path, info: &str) {
+    let Ok(prefix) = read_session_log_prefix(path) else {
+        return;
+    };
+    if !is_session_log(&prefix) {
+        return;
+    }
+    if let Ok(mut file) = OpenOptions::new().append(true).open(path) {
+        let _ = writeln!(file, "[Panic] {}", info.replace(['\r', '\n'], " "));
+    }
 }
 
 const fn gap_kind_str(kind: ServiceGapKind) -> &'static str {
@@ -894,5 +1005,65 @@ mod tests {
         let on_disk = fs::read_to_string(&log_path).unwrap();
         assert!(on_disk.contains("[Log] header_flushed=true"));
         writer.finish(&HealthSummary::default()).unwrap();
+    }
+
+    #[test]
+    fn run_failure_is_recorded_before_open_midway_and_never_over_foreign_files() {
+        use super::{PriorLog, append_panic_line, record_run_failure};
+        assert_eq!(super::MAX_SESSION_LOG_INSPECT_BYTES, 4_194_304);
+        let dir = TempDir::new("run-failure");
+        let path = dir.0.join("session.log");
+        let build = "VibeRden build=test";
+
+        // 1. Failure before the log was ever opened creates it with the reason (sanitizing quotes/newlines).
+        let prior = PriorLog::capture(&path);
+        record_run_failure(&path, &prior, build, "missing \"prod.keys\"\nnow").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "VibeRden build=test\n[Stop] reason=failed_to_start detail=\"missing 'prod.keys' now\"\n[Exit] status=unclean\n"
+        );
+
+        // 2. A stale log from a previous run is replaced, not mistaken for this run's log.
+        let prior = PriorLog::capture(&path);
+        record_run_failure(&path, &prior, build, "second").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("detail=\"second\"") && !text.contains("prod.keys"));
+
+        // 3. Opened by this run but cut before `[Exit]`: header stays and the reason is appended.
+        let cut = dir.0.join("cut.log");
+        let prior = PriorLog::capture(&cut);
+        fs::write(&cut, "VibeRden build=test\n[Host] x\n").unwrap();
+        record_run_failure(&cut, &prior, build, "boot failed").unwrap();
+        let text = fs::read_to_string(&cut).unwrap();
+        assert!(text.contains("[Host] x\n[Stop] reason=run_error detail=\"boot failed\"\n[Exit]"));
+        // Already finished by this run: nothing is duplicated.
+        record_run_failure(&cut, &prior, build, "again").unwrap();
+        assert_eq!(fs::read_to_string(&cut).unwrap(), text);
+
+        // 4. A file that is not a session log is never touched.
+        let rom = dir.0.join("game.nsp");
+        fs::write(&rom, b"PFS0data").unwrap();
+        let prior = PriorLog::capture(&rom);
+        assert!(record_run_failure(&rom, &prior, build, "x").is_err());
+        append_panic_line(&rom, "boom");
+        assert_eq!(fs::read(&rom).unwrap(), b"PFS0data");
+    }
+
+    #[test]
+    fn panic_line_survives_later_writes_from_the_session_writer() {
+        use super::append_panic_line;
+        let dir = TempDir::new("panic-line");
+        let path = dir.0.join("session.log");
+        let mut writer = SessionLogWriter::create(LogSelection::off(), Some(&path), None).unwrap();
+        writer.write_config_line("VibeRden build=test").unwrap();
+        writer.flush().unwrap();
+        append_panic_line(&path, "boom at x.rs:1\nline2");
+        writer.write_config_line("after").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "VibeRden build=test\n[Panic] boom at x.rs:1 line2\nafter\n"
+        );
     }
 }

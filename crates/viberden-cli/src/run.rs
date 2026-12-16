@@ -4265,6 +4265,11 @@ where
             },
         )?
     };
+    log_run_stop(
+        opts.session_log.as_ref(),
+        &stop_reason_label(report.stop_reason),
+        Some(&report),
+    );
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -4442,6 +4447,11 @@ where
             },
         )?
     };
+    log_run_stop(
+        opts.session_log.as_ref(),
+        &stop_reason_label(report.stop_reason),
+        Some(&report),
+    );
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -5618,6 +5628,16 @@ where
             }
         },
     )?;
+    match &outcome {
+        VerifyOutcome::Matched(report) => log_run_stop(
+            opts.session_log.as_ref(),
+            &stop_reason_label(report.stop_reason),
+            Some(report),
+        ),
+        VerifyOutcome::Diverged(_) => {
+            log_run_stop(opts.session_log.as_ref(), "verify_diverged", None);
+        }
+    }
     if let Some((live, _)) = opts.control {
         match &outcome {
             VerifyOutcome::Matched(report) => {
@@ -7548,6 +7568,41 @@ fn install_vi_present_hook(
                 }
             }
         })));
+    }
+}
+
+/// Writes and flushes why the guest stopped before any GPU or memory teardown, so the reason
+/// survives even if teardown hangs or the process is killed while shutting down.
+fn log_run_stop(
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
+    reason: &str,
+    report: Option<&RunReport>,
+) {
+    let Some(log_arc) = session_log else {
+        return;
+    };
+    let Ok(mut writer) = log_arc.lock() else {
+        return;
+    };
+    let mut line = format!("[Stop] reason={reason}");
+    if let Some(report) = report {
+        let _ = write!(
+            line,
+            " steps={} svc_breaks={} frames_queued={} frames_displayed={}",
+            report.total_steps,
+            report.break_events.len(),
+            report.gpu_counters.vi_queued_frames,
+            report.gpu_counters.vi_displayed_frames
+        );
+        if report.gpu_counters.vi_queued_frames == 0 {
+            line.push_str(" note=\"guest never presented a frame\"");
+        }
+    }
+    if let Err(err) = writer
+        .write_config_line(&line)
+        .and_then(|()| writer.flush())
+    {
+        writer.record_deferred_error(err);
     }
 }
 
@@ -23344,5 +23399,35 @@ mod tests {
             err_txt.contains("[Host] gpu=unavailable reason=\"vulkan icd unavailable\""),
             "log={err_txt}"
         );
+    }
+
+    #[test]
+    fn stop_reason_is_on_disk_before_teardown_and_flags_missing_frames() {
+        let dir = std::env::temp_dir().join(format!("viberden-stop-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.log");
+        let writer = crate::session_log::SessionLogWriter::create(
+            viberden_policy::LogSelection::off(),
+            Some(&path),
+            None,
+        )
+        .unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(writer));
+        let (mut report, _) = build_unclean_crash_fixture();
+        super::log_run_stop(Some(&log), "quit_requested", Some(&report));
+        report.gpu_counters.vi_queued_frames = 0;
+        super::log_run_stop(Some(&log), "quit_requested", Some(&report));
+        super::log_run_stop(Some(&log), "verify_diverged", None);
+        // `log` is still alive and unfinished: all 3 lines must already be readable.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("[Stop] reason=quit_requested steps=4200 "));
+        assert!(lines[0].ends_with("frames_queued=3 frames_displayed=2"));
+        assert!(lines[1].ends_with("note=\"guest never presented a frame\""));
+        assert_eq!(lines[2], "[Stop] reason=verify_diverged");
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

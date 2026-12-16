@@ -553,8 +553,12 @@ fn apply_shared_fastmem_backing_updates(
     let mut unmap_runs: Vec<(u64, u64)> = Vec::new();
     let mut map_runs: Vec<(u64, u64, u64, Vec<VmProtect>)> = Vec::new();
     let mut protect_ops: Vec<(u64, VmProtect)> = Vec::new();
+    let mut transitions = Vec::new();
+    let mut gran_prots = Vec::with_capacity(usize::try_from(host_pages_per_gran).unwrap_or(0));
 
     for g in affected_granules {
+        transitions.clear();
+        gran_prots.clear();
         let gran_va = g.saturating_mul(gran);
         let gran_start_vpage = gran_va / GUEST_PAGE_SIZE;
         let Some(target_paddr) = find_eligible_granule_paddr(
@@ -581,7 +585,6 @@ fn apply_shared_fastmem_backing_updates(
             continue;
         };
 
-        let mut transitions = Vec::new();
         for i in 0..pages_per_gran {
             let vp = PageIndex::new(gran_start_vpage.saturating_add(i));
             if let Some(&(pa, perms)) = mirror.va_mappings.get(&vp) {
@@ -593,15 +596,13 @@ fn apply_shared_fastmem_backing_updates(
         }
 
         if binding.arena.mapped_paddr_for_granule(gran_va) == Some(target_paddr) {
-            for tr in transitions {
+            for tr in &transitions {
                 if let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes) {
                     protect_ops.push((off, tr.new_protect));
                 }
             }
         } else {
             let start_hp = gran_va.checked_div(hp_bytes).unwrap_or(0);
-            let hp_count = usize::try_from(host_pages_per_gran).unwrap_or(0);
-            let mut gran_prots = Vec::with_capacity(hp_count);
             for h in 0..host_pages_per_gran {
                 gran_prots.push(
                     mirror
@@ -616,7 +617,7 @@ fn apply_shared_fastmem_backing_updates(
                 last.2 = last.2.saturating_add(gran);
                 last.3.extend_from_slice(&gran_prots);
             } else {
-                map_runs.push((gran_va, target_paddr, gran, gran_prots));
+                map_runs.push((gran_va, target_paddr, gran, gran_prots.clone()));
             }
         }
     }
@@ -1238,6 +1239,14 @@ impl<T, L> HostMemory<T, L> {
     }
 
     /// Executes a closure with mutable access to [`PageLedger`] under `SessionCoherenceGate`.
+    ///
+    /// # Shared fastmem coherence
+    ///
+    /// Because `record_va_backing_updates` skips pages whose `(paddr, perms)` pair is
+    /// unchanged, any caller that transitions pages to `Armed` or `Producer` via
+    /// `with_ledger_mut` must explicitly synchronize the shared fastmem mirror
+    /// (`sync_shared_fastmem_for_physical_pages` / `sync_shared_fastmem_for_physical_range`)
+    /// so `FastmemArena` protections stay coherent.
     pub fn with_ledger_mut<R, F>(&self, f: F) -> Result<R, HostMemoryError>
     where
         F: FnOnce(&mut PageLedger) -> R,

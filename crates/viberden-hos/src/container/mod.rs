@@ -38,8 +38,8 @@ pub use nsp::{
     ExtractedNspProgram, ExtractedRomFs, NspProgramExtractor, TicketInfo, parse_common_ticket,
 };
 pub use nup::{
-    MAX_NUP_DIR_DEPTH, MAX_NUP_TOC_BYTES, NUP_MAGIC, NupArchive, NupCodec, NupFileEntry, NupPackage,
-    NupPackageKind, NupPackageMeta, NupProgramSelection, NupTreeFile, decompress_zstd,
+    MAX_NUP_DIR_DEPTH, MAX_NUP_TOC_BYTES, NUP_MAGIC, NupArchive, NupCodec, NupFileEntry,
+    NupPackage, NupPackageKind, NupPackageMeta, NupProgramSelection, NupTreeFile, decompress_zstd,
     decompress_zstd_stream, is_nup_magic,
 };
 pub use patch::{

@@ -349,10 +349,7 @@ impl AccountState {
             end = end.saturating_sub(1);
         }
         self.username = [0u8; PROFILE_USERNAME_SIZE];
-        if let (Some(dst), Some(src)) = (
-            self.username.get_mut(..end),
-            name.as_bytes().get(..end),
-        ) {
+        if let (Some(dst), Some(src)) = (self.username.get_mut(..end), name.as_bytes().get(..end)) {
             dst.copy_from_slice(src);
         }
     }

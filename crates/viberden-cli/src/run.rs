@@ -6893,7 +6893,10 @@ pub(crate) fn resolve_run_config(
 }
 
 /// Guest DRAM layout for `platform` under the `memory_layout` policy.
-fn dram_layout_for_platform(platform: Platform, policies: &PolicySet) -> Result<DramLayout, String> {
+fn dram_layout_for_platform(
+    platform: Platform,
+    policies: &PolicySet,
+) -> Result<DramLayout, String> {
     let facts = PlatformFacts::for_platform(platform);
     let mem_mode = policies.memory_layout_mode();
     let dram_layout = match mem_mode {
@@ -6939,7 +6942,8 @@ fn apply_program_platform(
             out.dram_layout = dram_layout_for_platform(detected, &out.policies)?;
         }
     }
-    let dram = dram_override.unwrap_or_else(|| resolve_target_dram_bytes(&args.target, out.dram_layout));
+    let dram =
+        dram_override.unwrap_or_else(|| resolve_target_dram_bytes(&args.target, out.dram_layout));
     Ok((out, dram))
 }
 
@@ -7830,9 +7834,10 @@ pub(crate) fn run_nro_with_dram_override(
             let mod_report = if let Some(mod_dir) = args.log.mod_dir.as_deref() {
                 let npdm = viberden_hos::loader::NpdmMetadata::parse(&exefs.npdm_bytes)
                     .map_err(|err| format!("failed to parse main.npdm for --mod-dir: {err}"))?;
-                Some(crate::mods::apply_title_mods(
+                Some(crate::mods::apply_title_mods_with(
                     mod_dir,
                     npdm.aci.title_id,
+                    &args.log.disabled_mods,
                     &mut exefs,
                     &mut romfs_layers,
                 )?)
@@ -7993,6 +7998,7 @@ struct ContainerOverlayInput<'a> {
     update_path: Option<&'a Path>,
     dlc_path: Option<&'a Path>,
     mod_dir: Option<&'a Path>,
+    disabled_mods: &'a [String],
     dram_bytes: u64,
 }
 
@@ -8081,9 +8087,10 @@ fn apply_update_and_dlc_overlays(
         ));
     }
     let mod_report = if let Some(dir) = input.mod_dir {
-        Some(crate::mods::apply_title_mods(
+        Some(crate::mods::apply_title_mods_with(
             dir,
             input.base_title_id,
+            input.disabled_mods,
             &mut exefs,
             &mut romfs_layers,
         )?)
@@ -8141,6 +8148,7 @@ fn run_container_target(
             update_path: args.log.update.as_deref(),
             dlc_path: args.log.dlc.as_deref(),
             mod_dir: args.log.mod_dir.as_deref(),
+            disabled_mods: &args.log.disabled_mods,
             dram_bytes: 0,
         },
         extracted.exefs,
@@ -8180,9 +8188,12 @@ fn run_nup_target(
         .map_err(|err| format!("failed to open `.nup` `{}`: {err}", nup_path.display()))?;
     let archive = viberden_hos::container::NupArchive::parse(&mut file)
         .map_err(|err| format!("failed to parse `.nup` `{}`: {err}", nup_path.display()))?;
-    let selection = archive
-        .select_program()
-        .map_err(|err| format!("`.nup` `{}` has no bootable program: {err}", nup_path.display()))?;
+    let selection = archive.select_program().map_err(|err| {
+        format!(
+            "`.nup` `{}` has no bootable program: {err}",
+            nup_path.display()
+        )
+    })?;
     let mut exefs = archive
         .extract_exefs(&mut file, selection.exefs)
         .map_err(|err| format!("failed to read `.nup` ExeFS: {err}"))?;
@@ -8204,9 +8215,10 @@ fn run_nup_target(
         )?));
     }
     let mod_report = match args.log.mod_dir.as_deref() {
-        Some(dir) => Some(crate::mods::apply_title_mods(
+        Some(dir) => Some(crate::mods::apply_title_mods_with(
             dir,
             title_id,
+            &args.log.disabled_mods,
             &mut exefs,
             &mut romfs_layers,
         )?),
@@ -12349,6 +12361,7 @@ mod tests {
                     romfs_files_overlaid: 2,
                     exefs_files_replaced: 3,
                     binary_patches_applied: 4,
+                    mods_disabled: 0,
                 }),
             },
         );
@@ -22745,6 +22758,7 @@ mod tests {
             update_path: Some(&upd_path),
             dlc_path: Some(&dlc_path),
             mod_dir: None,
+            disabled_mods: &[],
             dram_bytes: TEST_DRAM_BYTES,
         };
         let dlc_err = super::apply_update_and_dlc_overlays(
@@ -22943,6 +22957,7 @@ mod tests {
                 update_path: None,
                 dlc_path: None,
                 mod_dir: None,
+                disabled_mods: &[],
                 dram_bytes: TEST_DRAM_BYTES,
             },
             empty_exefs.clone(),
@@ -22964,6 +22979,7 @@ mod tests {
                 update_path: None,
                 dlc_path: None,
                 mod_dir: None,
+                disabled_mods: &[],
                 dram_bytes: TEST_DRAM_BYTES,
             },
             empty_exefs,
@@ -23252,6 +23268,7 @@ mod tests {
                 update_path: Some(&bad_upd_nsp),
                 dlc_path: None,
                 mod_dir: None,
+                disabled_mods: &[],
                 dram_bytes: TEST_DRAM_BYTES,
             },
             base_prog.exefs,
@@ -24765,6 +24782,7 @@ mod tests {
                 update_path: None,
                 dlc_path: None,
                 mod_dir: None,
+                disabled_mods: &[],
                 dram_bytes: DramLayout::Gb4.total_bytes().get(),
             },
             base_prog.exefs,

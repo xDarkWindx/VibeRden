@@ -42,14 +42,17 @@ pub(crate) struct ModLoadReport {
     pub(crate) exefs_files_replaced: usize,
     /// Number of IPS/IPS32/PCHTXT patch chunks applied to NSO modules.
     pub(crate) binary_patches_applied: usize,
+    /// Number of mod subdirectories skipped because the user disabled them.
+    pub(crate) mods_disabled: usize,
 }
 
 impl fmt::Display for ModLoadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "mods_loaded={} romfs_files_overlaid={} exefs_files_replaced={} binary_patches_applied={}",
+            "mods_loaded={} mods_disabled={} romfs_files_overlaid={} exefs_files_replaced={} binary_patches_applied={}",
             self.mods_loaded,
+            self.mods_disabled,
             self.romfs_files_overlaid,
             self.exefs_files_replaced,
             self.binary_patches_applied
@@ -115,9 +118,21 @@ fn read_contained_file_bounded(
 /// Scans `<mod_dir>/<TITLE_ID_UPPER_HEX>/<mod_name>/` in sorted order and applies `ExeFS`
 /// replacements, IPS/IPS32/PCHTXT patches on decompressed `NSO0` images, and lazy `LayeredFS`
 /// `romfs/` overlays via [`HostDirRomFsStorage`].
+#[cfg(test)]
 pub(crate) fn apply_title_mods(
     mod_dir: &Path,
     title_id: u64,
+    exefs: &mut ExefsExtracted,
+    romfs_layers: &mut Vec<Arc<dyn VirtualStorage>>,
+) -> Result<ModLoadReport, String> {
+    apply_title_mods_with(mod_dir, title_id, &[], exefs, romfs_layers)
+}
+
+/// Same as [`apply_title_mods`], skipping the mod folders named in `disabled` (per-game toggles).
+pub(crate) fn apply_title_mods_with(
+    mod_dir: &Path,
+    title_id: u64,
+    disabled: &[String],
     exefs: &mut ExefsExtracted,
     romfs_layers: &mut Vec<Arc<dyn VirtualStorage>>,
 ) -> Result<ModLoadReport, String> {
@@ -174,7 +189,11 @@ pub(crate) fn apply_title_mods(
     mod_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut report = ModLoadReport::default();
-    for (_mod_name, mod_path) in mod_entries {
+    for (mod_name, mod_path) in mod_entries {
+        if disabled.iter().any(|d| d == &mod_name) {
+            report.mods_disabled = report.mods_disabled.saturating_add(1);
+            continue;
+        }
         report.mods_loaded = report.mods_loaded.saturating_add(1);
         let exefs_dir = mod_path.join("exefs");
         if exefs_dir.exists() {
@@ -596,6 +615,7 @@ mod tests {
                 romfs_files_overlaid: 2,
                 exefs_files_replaced: 1,
                 binary_patches_applied: 2,
+                mods_disabled: 0,
             }
         );
         // mod_b had an empty romfs/ dir and must not add an extra layer.

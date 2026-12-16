@@ -22,11 +22,12 @@ pub mod source;
 pub mod surface;
 
 pub use display::{
-    AspectRatioMode, DEFAULT_FSR_SHARPNESS_PERCENT, DEFAULT_PROFILE_NAME, DisplayConfig, DisplayConfigError, DockedMode,
-    FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_LOCALE_TEXT_BYTES, MAX_SPEED_PERCENT,
-    MIN_SPEED_PERCENT, PresentAaMode, PresentAaSpec, PresentPassChain, PresentPassStep,
-    PresentRect, ResolutionScale, ResolutionScaleSpec, SpeedLimiterConfig, SystemLanguage,
-    SystemLocaleConfig, SystemRegion, VSyncMode, plan_present_chain,
+    AspectRatioMode, DEFAULT_FSR_SHARPNESS_PERCENT, DEFAULT_PROFILE_NAME, DisplayConfig,
+    DisplayConfigError, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,
+    MAX_LOCALE_TEXT_BYTES, MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, PresentAaSpec,
+    PresentPassChain, PresentPassStep, PresentRect, ResolutionScale, ResolutionScaleSpec,
+    SpeedLimiterConfig, SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
+    plan_present_chain,
 };
 pub use health::{
     FrameLedger, FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,

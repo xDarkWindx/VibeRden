@@ -196,8 +196,9 @@ fn scan_dir_recursive(
                 if seen.insert(path.clone()) {
                     match build_nup_entry(&path, meta_root) {
                         Ok(entry) => out.push(entry),
-                        Err(err) => diagnostics
-                            .push(format!("cannot read NUP `{}`: {err}", path.display())),
+                        Err(err) => {
+                            diagnostics.push(format!("cannot read NUP `{}`: {err}", path.display()));
+                        }
                     }
                 }
             } else if ext.eq_ignore_ascii_case("nsp") || ext.eq_ignore_ascii_case("xci") {

@@ -1296,6 +1296,12 @@ fn append_runtime_cli_args(
         args.push(OsString::from("--mod-dir"));
         args.push(OsString::from(dir.trim()));
     }
+    if supports_mods {
+        for name in &runtime.disabled_mods {
+            args.push(OsString::from("--disable-mod"));
+            args.push(OsString::from(name.as_str()));
+        }
+    }
 }
 
 /// Locates sibling `viberden-cli.exe` next to `viberden-gui.exe`.

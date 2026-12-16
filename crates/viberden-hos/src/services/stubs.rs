@@ -442,6 +442,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "btm:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "caps:a",
         status: ServiceSupportStatus::Implemented,
     },

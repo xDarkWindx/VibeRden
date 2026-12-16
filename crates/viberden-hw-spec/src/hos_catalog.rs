@@ -1122,6 +1122,43 @@ const BT_USER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(9, "RegisterBleEvent"),
 ];
 
+const BTM_USER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GetCore")];
+
+const BTM_USER_CORE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "AcquireBleScanEvent"),
+    cmd!(1, "GetBleScanFilterParameter"),
+    cmd!(2, "GetBleScanFilterParameter2"),
+    cmd!(3, "StartBleScanForGeneral"),
+    cmd!(4, "StopBleScanForGeneral"),
+    cmd!(5, "GetBleScanResultsForGeneral"),
+    cmd!(6, "StartBleScanForPaired"),
+    cmd!(7, "StopBleScanForPaired"),
+    cmd!(8, "StartBleScanForSmartDevice"),
+    cmd!(9, "StopBleScanForSmartDevice"),
+    cmd!(10, "GetBleScanResultsForSmartDevice"),
+    cmd!(17, "AcquireBleConnectionEvent"),
+    cmd!(18, "BleConnect"),
+    cmd!(19, "BleDisconnect"),
+    cmd!(20, "BleGetConnectionState"),
+    cmd!(21, "AcquireBlePairingEvent"),
+    cmd!(22, "BlePairDevice"),
+    cmd!(23, "BleUnPairDevice"),
+    cmd!(24, "BleUnPairDevice2"),
+    cmd!(25, "BleGetPairedDevices"),
+    cmd!(26, "AcquireBleServiceDiscoveryEvent"),
+    cmd!(27, "GetGattServices"),
+    cmd!(28, "GetGattService"),
+    cmd!(29, "GetGattIncludedServices"),
+    cmd!(30, "GetBelongingGattService"),
+    cmd!(31, "GetGattCharacteristics"),
+    cmd!(32, "GetGattDescriptors"),
+    cmd!(33, "AcquireBleMtuConfigEvent"),
+    cmd!(34, "ConfigureBleMtu"),
+    cmd!(35, "GetBleMtu"),
+    cmd!(36, "RegisterBleGattDataPath"),
+    cmd!(37, "UnregisterBleGattDataPath"),
+];
+
 const BCAT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(10100, "RequestSyncDeliveryCache"),
     cmd!(10101, "RequestSyncDeliveryCacheWithDirectoryName"),
@@ -1924,6 +1961,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "btm:u",
+        root_interface: "nn::btm::IBtmUser",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "caps:a",
         root_interface: "nn::capsrv::sf::IAlbumAccessorService",
         tipc_interface: None,
@@ -2607,6 +2649,14 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "nn::bluetooth::IBluetoothUser",
         commands: BT_USER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::btm::IBtmUser",
+        commands: BTM_USER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::btm::IBtmUserCore",
+        commands: BTM_USER_CORE_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "nn::capsrv::sf::IAlbumAccessorService",

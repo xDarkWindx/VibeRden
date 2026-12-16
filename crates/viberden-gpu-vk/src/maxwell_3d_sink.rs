@@ -8511,6 +8511,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.step_rdc_capture();
         let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
@@ -8719,7 +8720,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         });
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.step_rdc_capture();
         let send_res = self.ensure_worker()?.send(WorkerMsg::Draw {
             req,
             reply: reply_tx,
@@ -25413,6 +25413,59 @@ mod tests {
             snaps.len() <= 98,
             "[D1] 75% watermark trim should keep resident count <= 98 after 122 clears, got {}",
             snaps.len()
+        );
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_draw_without_clear_triggers_rdc_capture_start() {
+        let mut bus = ResidentTestBus::new(0x9_0000_0000);
+        let (w, h) = (16u32, 16u32);
+        let _ = setup_texs_depth_blend_bus(&mut bus.inner, w, h);
+        let rt_va = 0x0030_0000u64;
+        let bytes = (w * h * 4) as usize;
+        bus.inner.map_zero(rt_va, bytes);
+
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let capture = std::sync::Arc::new(crate::rdc_capture::RdcCapture::default());
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        sink.set_rdc_capture(Some(std::sync::Arc::clone(&capture)));
+        // Warm up session so `vk_instance()` is live on the first draw without clear.
+        let _ = sink
+            .query_resident_surfaces(&super::ActiveSessionKey {
+                width: w,
+                height: h,
+                formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
+                depth_format: None,
+                sample_count: super::Maxwell3dSampleCount::S1,
+            })
+            .unwrap();
+        assert!(capture.request());
+        capture.on_guest_present();
+        assert_eq!(
+            capture.state(),
+            crate::rdc_capture::RdcCaptureState::Starting
+        );
+
+        let draw_cmd = sample_draw_snapshot(rt);
+        sink.draw(&draw_cmd, &mut bus).unwrap();
+        assert_ne!(
+            capture.state(),
+            crate::rdc_capture::RdcCaptureState::Starting,
+            "#385 [D1]: resident draw without clear must step RdcCapture out of Starting"
         );
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }

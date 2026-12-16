@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
-use viberden_policy::MemoryLayoutMode;
+use viberden_policy::{GpuResidencyMode, MemoryLayoutMode};
 use viberden_types::Platform;
 
 /// Maximum persisted settings file size (`64 KiB`).
@@ -468,6 +468,8 @@ pub struct GuiSettings {
     pub platform: Platform,
     /// Selected guest RAM layout (validated against `platform`).
     pub memory_layout: MemoryLayoutMode,
+    /// Selected GPU residency policy mode (`exact`, `resident`, or `verify`).
+    pub gpu_residency: GpuResidencyMode,
     /// Optional host SD card root folder (`--sd-dir`).
     pub sd_dir: Option<String>,
     /// Whether to enable Vulkan validation layers.
@@ -513,6 +515,7 @@ impl Default for GuiSettings {
             cpu_backend: GuiCpuBackend::Dynarmic,
             platform: Platform::Switch1,
             memory_layout: MemoryLayoutMode::Auto,
+            gpu_residency: GpuResidencyMode::Exact,
             sd_dir: None,
             vulkan_validation: false,
             log_level: GuiLogLevel::Off,
@@ -707,6 +710,7 @@ impl GuiSettings {
         let _ = writeln!(out, "cpu_backend={}", self.cpu_backend.as_str());
         let _ = writeln!(out, "platform={}", platform_to_str(self.platform));
         let _ = writeln!(out, "memory_layout={}", self.memory_layout.as_str());
+        let _ = writeln!(out, "gpu_residency={}", self.gpu_residency.as_str());
         if let Some(ref sd) = self.sd_dir {
             let _ = writeln!(out, "sd_dir={sd}");
         }
@@ -825,6 +829,13 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
                 MemoryLayoutMode::from_mode_name(val).ok_or_else(|| SettingsError {
                     line,
                     message: format!("invalid memory_layout `{val}`"),
+                })?;
+        }
+        "gpu_residency" => {
+            cfg.gpu_residency =
+                GpuResidencyMode::from_mode_name(val).ok_or_else(|| SettingsError {
+                    line,
+                    message: format!("invalid gpu_residency `{val}`"),
                 })?;
         }
         "sd_dir" => cfg.sd_dir = opt_nonempty(val),
@@ -1008,5 +1019,28 @@ mod tests {
         assert!(GuiSettings::from_kv_str("gamepad_slot=9\n").is_err());
         assert!(GuiSettings::from_kv_str("gamepad_layout=ps5\n").is_err());
         assert!(GuiSettings::from_kv_str("key_unknown=Z\n").is_err());
+    }
+
+    #[test]
+    fn gpu_residency_roundtrip_and_invalid_rejected() {
+        let mut cfg = GuiSettings::default();
+        assert_eq!(cfg.gpu_residency, GpuResidencyMode::Exact);
+        assert_eq!(
+            GuiSettings::from_kv_str("").unwrap().gpu_residency,
+            GpuResidencyMode::Exact
+        );
+
+        for mode in [
+            GpuResidencyMode::Exact,
+            GpuResidencyMode::Resident,
+            GpuResidencyMode::Verify,
+        ] {
+            cfg.gpu_residency = mode;
+            let kv = cfg.to_kv_string();
+            let parsed = GuiSettings::from_kv_str(&kv).unwrap();
+            assert_eq!(parsed.gpu_residency, mode);
+        }
+
+        assert!(GuiSettings::from_kv_str("gpu_residency=turbo\n").is_err());
     }
 }

@@ -40,12 +40,14 @@
     .\tools\windows\viberden.ps1 replay -Filter nearest -Frames 3
     .\tools\windows\viberden.ps1 replay -Trace C:\traces\sample.vrtrace
     .\tools\windows\viberden.ps1 run -Profile base,guestdbg -Game C:\games\demo.nro
+    .\tools\windows\viberden.ps1 run -Profile play,resident -Game C:\games\demo.nro
     .\tools\windows\viberden.ps1 perf -Game C:\games\demo.nsp -Keys C:\keys\prod.keys -Seconds 40
     .\tools\windows\viberden.ps1 perf -DelaySeconds 5
     .\tools\windows\viberden.ps1 build -DebugBuild
     .\tools\windows\viberden.ps1 gui
     .\tools\windows\viberden.ps1 gui -Update
     .\tools\windows\viberden.ps1 play
+    .\tools\windows\viberden.ps1 play -Residency resident
     .\tools\windows\viberden.ps1 checkout -Ref work/w30-perf-lote3b
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -66,6 +68,8 @@ param(
 
     [string]$Trace = '',
     [string]$Policy = '',
+    [ValidateSet('exact', 'resident', 'verify')]
+    [string]$Residency = 'exact',
     [string]$Profile = 'play',
     [string]$Game = '',
     [string]$SdDir = '',
@@ -731,12 +735,65 @@ function Test-GuiBinaryUpToDate {
     }
 }
 
+function Merge-PolicySpec {
+    param(
+        [string]$BasePolicy = '',
+        [string]$ResidencyMode = 'exact'
+    )
+    $tokens = New-Object System.Collections.Generic.List[string]
+    $keys = New-Object System.Collections.Generic.List[string]
+    if ($BasePolicy) {
+        foreach ($raw in @($BasePolicy.Split(','))) {
+            $tok = $raw.Trim()
+            if (-not $tok) { continue }
+            $eq = $tok.IndexOf('=')
+            $k = if ($eq -ge 0) { $tok.Substring(0, $eq).Trim() } else { $tok }
+            $idx = $keys.IndexOf($k)
+            if ($idx -ge 0) {
+                $tokens[$idx] = $tok
+            } else {
+                $keys.Add($k)
+                $tokens.Add($tok)
+            }
+        }
+    }
+    if ($ResidencyMode -and ($ResidencyMode -ne 'exact')) {
+        $resTok = "gpu_residency=$ResidencyMode"
+        $idx = $keys.IndexOf('gpu_residency')
+        if ($idx -ge 0) {
+            $tokens[$idx] = $resTok
+        } else {
+            $keys.Add('gpu_residency')
+            $tokens.Add($resTok)
+        }
+    }
+    return ($tokens -join ',')
+}
+
+function Start-GuiProcess {
+    param(
+        [string]$GuiExe,
+        [string]$RepoRoot,
+        [string]$PolicySpec = ''
+    )
+    if ($PolicySpec) {
+        Write-Ok ("Launching GUI (VIBERDEN_POLICY={0}): {1} (WorkingDirectory={2})" -f $PolicySpec, $GuiExe, $RepoRoot)
+        Invoke-WithScopedEnv -Overrides @{ VIBERDEN_POLICY = $PolicySpec } -Body {
+            Start-Process -FilePath $GuiExe -WorkingDirectory $RepoRoot
+        }
+    } else {
+        Write-Ok ("Launching GUI: {0} (WorkingDirectory={1})" -f $GuiExe, $RepoRoot)
+        Start-Process -FilePath $GuiExe -WorkingDirectory $RepoRoot
+    }
+}
+
 function Invoke-Gui {
     param(
         [string]$RepoRoot,
         [switch]$UseDebug,
         [switch]$PullFirst,
-        [switch]$SkipLaunch
+        [switch]$SkipLaunch,
+        [string]$PolicySpec = ''
     )
     if ($PullFirst) {
         Invoke-Update -RepoRoot $RepoRoot
@@ -769,8 +826,7 @@ function Invoke-Gui {
     Write-Ok ("Built CLI: {0}" -f $cliExe)
     if (-not $SkipLaunch) {
         if ($PSCmdlet.ShouldProcess($guiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
-            Write-Ok ("Launching GUI: {0} (WorkingDirectory={1})" -f $guiExe, $RepoRoot)
-            Start-Process -FilePath $guiExe -WorkingDirectory $RepoRoot
+            Start-GuiProcess -GuiExe $guiExe -RepoRoot $RepoRoot -PolicySpec $PolicySpec
         }
     }
 }
@@ -778,18 +834,19 @@ function Invoke-Gui {
 function Invoke-Play {
     param(
         [string]$RepoRoot,
-        [switch]$UseDebug
+        [switch]$UseDebug,
+        [string]$PolicySpec = ''
     )
     $check = Test-GuiBinaryUpToDate -RepoRoot $RepoRoot -UseDebug:$UseDebug
     if ($check.UpToDate) {
         Write-Section 'Play (Current Binary)'
         Write-Ok ("Binaries up to date ({0}); launching GUI without rebuilding." -f $check.HeadStamp)
         if ($PSCmdlet.ShouldProcess($check.GuiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
-            Start-Process -FilePath $check.GuiExe -WorkingDirectory $RepoRoot
+            Start-GuiProcess -GuiExe $check.GuiExe -RepoRoot $RepoRoot -PolicySpec $PolicySpec
         }
     } else {
         Write-Warn ("Rebuilding GUI ({0})..." -f $check.Reason)
-        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug
+        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug -PolicySpec $PolicySpec
     }
 }
 
@@ -798,7 +855,8 @@ function Invoke-CheckoutBuild {
         [string]$RepoRoot,
         [string]$RefSpec,
         [switch]$UseDebug,
-        [switch]$SkipLaunch
+        [switch]$SkipLaunch,
+        [string]$PolicySpec = ''
     )
     Write-Section 'Checkout & Build'
     $dirtyRes = Invoke-Captured -Exe 'git' -CmdArgs @('status', '--porcelain', '--untracked-files=no') -WorkingDir $RepoRoot -Quiet
@@ -862,11 +920,11 @@ function Invoke-CheckoutBuild {
         Write-Ok ("Binaries already match {0}; skipping rebuild." -f $check.HeadStamp)
         if (-not $SkipLaunch) {
             if ($PSCmdlet.ShouldProcess($check.GuiExe, ("Launch VibeRden GUI (WorkingDirectory={0})" -f $RepoRoot))) {
-                Start-Process -FilePath $check.GuiExe -WorkingDirectory $RepoRoot
+                Start-GuiProcess -GuiExe $check.GuiExe -RepoRoot $RepoRoot -PolicySpec $PolicySpec
             }
         }
     } else {
-        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug -SkipLaunch:$SkipLaunch
+        Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$UseDebug -SkipLaunch:$SkipLaunch -PolicySpec $PolicySpec
     }
 }
 
@@ -1034,8 +1092,23 @@ function Resolve-RunProfiles {
     }
 
     if ($ExtraPolicy) {
-        foreach ($tok in @($ExtraPolicy.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })) {
-            if (-not $policyTokens.Contains($tok)) {
+        foreach ($rawTok in @($ExtraPolicy.Split(','))) {
+            $tok = $rawTok.Trim()
+            if (-not $tok) { continue }
+            $eq = $tok.IndexOf('=')
+            $k = if ($eq -ge 0) { $tok.Substring(0, $eq).Trim() } else { $tok }
+            $replaced = $false
+            for ($i = 0; $i -lt $policyTokens.Count; $i++) {
+                $cur = $policyTokens[$i]
+                $curEq = $cur.IndexOf('=')
+                $curK = if ($curEq -ge 0) { $cur.Substring(0, $curEq).Trim() } else { $cur }
+                if ($curK -eq $k) {
+                    $policyTokens[$i] = $tok
+                    $replaced = $true
+                    break
+                }
+            }
+            if (-not $replaced) {
                 $policyTokens.Add($tok)
             }
         }
@@ -1084,7 +1157,8 @@ function Invoke-Run {
     if (-not $script:ResolvedGame) {
         throw "Action 'run' requires -Game <path>."
     }
-    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $Policy
+    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency
+    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
         throw ("Action 'run' requires a single GPU target (got '{0}')." -f $GpuSpec)
@@ -1301,7 +1375,8 @@ function Invoke-Perf {
         }
         $attached = $running[0]
     }
-    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $Policy
+    $mergedPolicy = Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency
+    $resolved = Resolve-RunProfiles -ProfileSpec $ProfileSpec -ExtraPolicy $mergedPolicy
     $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
     if ($targets.Count -ne 1) {
         throw ("Action 'perf' requires a single GPU target (got '{0}')." -f $GpuSpec)
@@ -1555,6 +1630,8 @@ function Show-Menu {
         Write-Host ' 8) list / open saved runs folder'
         Write-Host ' 9) gui (build Release viberden-cli + viberden-gui and launch GUI)'
         Write-Host ' p) play (launch GUI without rebuilding if binary matches HEAD)'
+        Write-Host ' r) play-resident (launch GUI with gpu_residency=resident - fast/experimental)'
+        Write-Host ' v) play-verify (launch GUI with gpu_residency=verify - oracle vs exact)'
         Write-Host '10) checkout (fetch origin, choose branch/hash, build & launch GUI)  0) exit'
         $rawChoice = Read-Host 'Choice'
         if ($null -eq $rawChoice) {
@@ -1611,10 +1688,14 @@ function Show-Menu {
                         }
                     }
                 }
-                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch }
-                'p' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild }
-                'P' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild }
-                '10' { Invoke-CheckoutBuild -RepoRoot $RepoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch }
+                '9' { Invoke-Gui -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+                'p' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+                'P' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+                'r' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident') }
+                'R' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'resident') }
+                'v' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify') }
+                'V' { Invoke-Play -RepoRoot $RepoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode 'verify') }
+                '10' { Invoke-CheckoutBuild -RepoRoot $RepoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
                 '0' { return }
                 default { Write-Warn 'Unknown choice.' }
             }
@@ -1655,9 +1736,9 @@ try {
             $runDir = New-RunDir -Prefix 'build' -RepoRoot $repoRoot
             [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
         }
-        'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch }
-        'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild }
-        'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch }
+        'gui'      { Invoke-Gui -RepoRoot $repoRoot -UseDebug:$DebugBuild -PullFirst:$Update -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+        'play'     { Invoke-Play -RepoRoot $repoRoot -UseDebug:$DebugBuild -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
+        'checkout' { Invoke-CheckoutBuild -RepoRoot $repoRoot -RefSpec $Ref -UseDebug:$DebugBuild -SkipLaunch:$NoLaunch -PolicySpec (Merge-PolicySpec -BasePolicy $Policy -ResidencyMode $Residency) }
         'replay' {
             $runDir = New-RunDir -Prefix 'replay' -RepoRoot $repoRoot
             $exe = Resolve-CliExeForReplay -RepoRoot $repoRoot -RunDir $runDir

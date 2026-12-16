@@ -107,6 +107,7 @@ pub(crate) fn show_standard_view(
     render_top_bar(ctx, settings, catalog, search, &pal, &mut actions);
     render_bottom_status_bar(
         ctx,
+        settings,
         runtime,
         runner,
         telemetry,
@@ -992,6 +993,7 @@ fn tree_has_hidden_details(node: &LayoutNode) -> bool {
 )]
 fn render_bottom_status_bar(
     ctx: &egui::Context,
+    settings: &GuiSettings,
     runtime: &RuntimeSettings,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
@@ -1028,6 +1030,25 @@ fn render_bottom_status_bar(
                 }
                 ui.separator();
                 ui.label(RichText::new("Vulkan").small().strong().color(pal.accent));
+                ui.separator();
+                let residency = crate::runner::effective_gpu_residency(
+                    settings,
+                    crate::runner::inherited_env_policy(),
+                );
+                let (res_label, res_color, res_strong) = match residency {
+                    viberden_policy::GpuResidencyMode::Exact => ("Exact", pal.muted, false),
+                    viberden_policy::GpuResidencyMode::Resident => {
+                        ("Resident", Color32::from_rgb(80, 235, 130), true)
+                    }
+                    viberden_policy::GpuResidencyMode::Verify => {
+                        ("Verify", Color32::from_rgb(245, 195, 70), true)
+                    }
+                };
+                let mut res_rich = RichText::new(res_label).small().color(res_color);
+                if res_strong {
+                    res_rich = res_rich.strong();
+                }
+                ui.label(res_rich);
                 ui.separator();
                 ui.label(
                     RichText::new(runtime.docked_label())

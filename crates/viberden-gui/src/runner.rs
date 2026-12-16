@@ -10,12 +10,14 @@ use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode, PresentFilterMode};
+use viberden_policy::{
+    ENV_POLICY_VAR, GpuResidencyMode, MemoryLayoutMode, PresentFilterMode, read_env_policy,
+};
 use viberden_session::{
     AspectRatioMode, ControllerStyle, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode,
     ResolutionScale, SystemLanguage, SystemLocaleConfig, SystemRegion, UserDataDirs, UserDataEnv,
@@ -836,7 +838,7 @@ impl CliRunner {
         let args = build_cli_run_args(target, settings, runtime, &extras);
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
-        let env_vars = build_cli_env_vars(settings);
+        let env_vars = build_cli_env_vars_with_inherited(settings, inherited_env_policy());
         for (k, v) in &env_vars {
             cmd.env(k, v);
         }
@@ -851,6 +853,9 @@ impl CliRunner {
             cli_bin.display(),
             args_display.join(" ")
         ));
+        if let Some((_, val)) = env_vars.iter().find(|(k, _)| *k == ENV_POLICY_VAR) {
+            self.push_line(format!("[VibeRden] {ENV_POLICY_VAR}={val}"));
+        }
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -1249,17 +1254,92 @@ fn sanitize_log_slug(title: &str) -> String {
     }
 }
 
+/// Returns the startup `VIBERDEN_POLICY` inherited from the launcher environment, if any.
+pub(crate) fn inherited_env_policy() -> Option<&'static str> {
+    static INHERITED: OnceLock<Option<String>> = OnceLock::new();
+    INHERITED
+        .get_or_init(|| read_env_policy().ok().flatten())
+        .as_deref()
+}
+
+/// Resolves the effective [`GpuResidencyMode`] from GUI settings and optional inherited policy.
+#[must_use]
+pub(crate) fn effective_gpu_residency(
+    settings: &GuiSettings,
+    inherited_policy: Option<&str>,
+) -> GpuResidencyMode {
+    if settings.gpu_residency != GpuResidencyMode::Exact {
+        return settings.gpu_residency;
+    }
+    if let Some(raw) = inherited_policy {
+        for tok in raw.split(',') {
+            let trimmed = tok.trim();
+            if let Some((key, val)) = trimmed.split_once('=')
+                && key.trim() == "gpu_residency"
+                && let Some(mode) = GpuResidencyMode::from_mode_name(val.trim())
+            {
+                return mode;
+            }
+        }
+    }
+    GpuResidencyMode::Exact
+}
+
+/// Builds environment variables passed to `viberden-cli`, merging inherited `VIBERDEN_POLICY`
+/// tokens with explicit GUI overrides without emitting duplicate policy keys.
+#[must_use]
+pub(crate) fn build_cli_env_vars_with_inherited(
+    settings: &GuiSettings,
+    inherited_policy: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut overrides = Vec::new();
+    if settings.memory_layout != MemoryLayoutMode::Auto {
+        overrides.push(("memory_layout", settings.memory_layout.as_str(), false));
+    }
+    if settings.gpu_residency != GpuResidencyMode::Exact {
+        overrides.push(("gpu_residency", settings.gpu_residency.as_str(), false));
+    }
+
+    let mut tokens = Vec::new();
+    if let Some(raw) = inherited_policy {
+        for tok in raw.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k.trim());
+            if let Some((_, val, applied)) = overrides.iter_mut().find(|(k, _, _)| *k == key) {
+                tokens.push(format!("{key}={val}"));
+                *applied = true;
+            } else {
+                tokens.push(trimmed.to_owned());
+            }
+        }
+    }
+    for (key, val, applied) in overrides {
+        if !applied {
+            tokens.push(format!("{key}={val}"));
+        }
+    }
+
+    if tokens.is_empty() {
+        Vec::new()
+    } else {
+        vec![(ENV_POLICY_VAR, tokens.join(","))]
+    }
+}
+
 /// Builds environment variables passed to `viberden-cli` from the active [`GuiSettings`].
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper kept for unit tests and call sites without inherited policy"
+    )
+)]
 pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, String)> {
-    let mut vars = Vec::new();
-    if settings.memory_layout != MemoryLayoutMode::Auto {
-        vars.push((
-            ENV_POLICY_VAR,
-            format!("memory_layout={}", settings.memory_layout.as_str()),
-        ));
-    }
-    vars
+    build_cli_env_vars_with_inherited(settings, None)
 }
 
 /// Builds the `viberden-cli run ...` argument list for `.nro`, `.nsp`, `ExeFS`, or game-root folders.
@@ -1918,14 +1998,86 @@ mod tests {
 
     #[test]
     fn build_cli_env_vars_emits_policy_only_when_non_auto() {
+        use super::{GpuResidencyMode, build_cli_env_vars_with_inherited, effective_gpu_residency};
+
         let mut settings = GuiSettings::default();
         assert_eq!(build_cli_env_vars(&settings), Vec::<(&str, String)>::new());
 
         settings.memory_layout = MemoryLayoutMode::Gb6;
-        let vars = build_cli_env_vars(&settings);
         assert_eq!(
-            vars,
+            build_cli_env_vars(&settings),
             vec![(ENV_POLICY_VAR, String::from("memory_layout=6gb"))]
+        );
+
+        settings.memory_layout = MemoryLayoutMode::Auto;
+        settings.gpu_residency = GpuResidencyMode::Resident;
+        assert_eq!(
+            build_cli_env_vars(&settings),
+            vec![(ENV_POLICY_VAR, String::from("gpu_residency=resident"))]
+        );
+
+        settings.gpu_residency = GpuResidencyMode::Verify;
+        assert_eq!(
+            build_cli_env_vars(&settings),
+            vec![(ENV_POLICY_VAR, String::from("gpu_residency=verify"))]
+        );
+
+        settings.memory_layout = MemoryLayoutMode::Gb6;
+        settings.gpu_residency = GpuResidencyMode::Resident;
+        assert_eq!(
+            build_cli_env_vars(&settings),
+            vec![(
+                ENV_POLICY_VAR,
+                String::from("memory_layout=6gb,gpu_residency=resident")
+            )]
+        );
+
+        // Inherited policy merging & deduplication:
+        let default_settings = GuiSettings::default();
+        assert_eq!(
+            build_cli_env_vars_with_inherited(&default_settings, Some("gpu_residency=resident")),
+            vec![(ENV_POLICY_VAR, String::from("gpu_residency=resident"))]
+        );
+
+        let ram6 = GuiSettings {
+            memory_layout: MemoryLayoutMode::Gb6,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            build_cli_env_vars_with_inherited(&ram6, Some("gpu_residency=resident")),
+            vec![(
+                ENV_POLICY_VAR,
+                String::from("gpu_residency=resident,memory_layout=6gb")
+            )]
+        );
+
+        let verify_gui = GuiSettings {
+            gpu_residency: GpuResidencyMode::Verify,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            build_cli_env_vars_with_inherited(
+                &verify_gui,
+                Some("gpu_threading=split,gpu_residency=resident")
+            ),
+            vec![(
+                ENV_POLICY_VAR,
+                String::from("gpu_threading=split,gpu_residency=verify")
+            )]
+        );
+
+        // Effective GPU residency resolution:
+        assert_eq!(
+            effective_gpu_residency(&default_settings, None),
+            GpuResidencyMode::Exact
+        );
+        assert_eq!(
+            effective_gpu_residency(&default_settings, Some("gpu_residency=resident")),
+            GpuResidencyMode::Resident
+        );
+        assert_eq!(
+            effective_gpu_residency(&verify_gui, Some("gpu_residency=resident")),
+            GpuResidencyMode::Verify
         );
     }
 

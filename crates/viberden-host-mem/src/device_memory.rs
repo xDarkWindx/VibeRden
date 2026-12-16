@@ -219,8 +219,11 @@ impl DeviceMemory {
         })?);
         let (start, end) = self.validate_physical_range(paddr, len)?;
         if let Some(src) = self.atomic_slice().get(start..end) {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d = s.load(Ordering::Relaxed);
+            // SAFETY: `src` is a validated `start..end` subslice of `self.atomic_slice()` with
+            // length `dst.len()`, and `dst` is a disjoint `&mut [u8]` slice of the same length.
+            // Both pointers are valid, non-null, and non-overlapping for `dst.len()` bytes.
+            unsafe {
+                atomic_copy_from_backing(src.as_ptr(), dst.as_mut_ptr(), dst.len());
             }
         }
         Ok(())
@@ -240,8 +243,12 @@ impl DeviceMemory {
         })?);
         let (start, end) = self.validate_physical_range(paddr, len)?;
         if let Some(dst) = self.atomic_slice().get(start..end) {
-            for (d, &s) in dst.iter().zip(src.iter()) {
-                d.store(s, Ordering::Relaxed);
+            // SAFETY: `dst` is a validated `start..end` subslice of `self.atomic_slice()` with
+            // length `src.len()`, and `src` is a disjoint `&[u8]` slice of the same length. Both
+            // pointers are valid, non-null, and non-overlapping for `src.len()` bytes, and no
+            // `&mut [u8]` reference is created over `DeviceMemory` backing.
+            unsafe {
+                atomic_copy_to_backing(src.as_ptr(), dst.as_ptr(), src.len());
             }
         }
         Ok(())
@@ -255,11 +262,134 @@ impl DeviceMemory {
     ) -> Result<(), HostMemoryError> {
         let (start, end) = self.validate_physical_range(paddr, len)?;
         if let Some(dst) = self.atomic_slice().get(start..end) {
-            for d in dst {
-                d.store(0, Ordering::Relaxed);
+            // SAFETY: `dst` is a validated `start..end` subslice of `self.atomic_slice()` of
+            // length `dst.len()`, so `dst.as_ptr()` is valid and non-null for `dst.len()` bytes
+            // and no `&mut [u8]` reference is created over `DeviceMemory` backing.
+            unsafe {
+                atomic_zero_backing(dst.as_ptr(), dst.len());
             }
         }
         Ok(())
+    }
+}
+
+/// Copies `len` bytes from `DeviceMemory` atomic backing `src` into `dst`.
+///
+/// # Safety
+///
+/// - `src` must be valid for reading `len` bytes from `DeviceMemory` backing (`start..end`
+///   validated by `validate_physical_range`).
+/// - `dst` must be valid for writing `len` bytes and uniquely owned by the caller.
+/// - `src` and `dst` must be non-null and must not overlap.
+/// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
+unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usize) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if len >= 64 {
+        let src_ptr = src.cast::<u8>();
+        let dst_ptr = dst;
+        let count = len;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid and non-null for `count` bytes (`start..end`
+        // validated by `validate_physical_range`), `src_ptr` and `dst_ptr` do not overlap (`dst`
+        // caller slice is disjoint from `DeviceMemory` backing), no `&mut [u8]` reference is
+        // created over `DeviceMemory` backing, and `rep movsb` performs byte-level loads/stores
+        // matching `Ordering::Relaxed` `AtomicU8` semantics.
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rsi") src_ptr => _,
+                inout("rdi") dst_ptr => _,
+                inout("rcx") count => _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
+
+    // SAFETY: Caller guarantees `src` is valid for `len` `AtomicU8` reads and all accesses to
+    // the backing use `AtomicU8` uniformly.
+    let src_slice = unsafe { slice::from_raw_parts(src, len) };
+    // SAFETY: Caller guarantees `dst` is valid for `len` `u8` writes and is uniquely borrowed.
+    let dst_slice = unsafe { slice::from_raw_parts_mut(dst, len) };
+    for (d, s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+        *d = s.load(Ordering::Relaxed);
+    }
+}
+
+/// Copies `len` bytes from `src` into `DeviceMemory` atomic backing `dst`.
+///
+/// # Safety
+///
+/// - `src` must be valid for reading `len` bytes.
+/// - `dst` must be valid for writing `len` bytes into `DeviceMemory` backing (`start..end`
+///   validated by `validate_physical_range`).
+/// - `src` and `dst` must be non-null and must not overlap.
+/// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
+unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usize) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if len >= 64 {
+        let src_ptr = src;
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        let count = len;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid and non-null for `count` bytes (`start..end`
+        // validated by `validate_physical_range`), `src_ptr` and `dst_ptr` do not overlap (`src`
+        // caller slice is disjoint from `DeviceMemory` backing), no `&mut [u8]` reference is
+        // created over `DeviceMemory` backing, and `rep movsb` performs byte-level reads/writes
+        // matching `Ordering::Relaxed` `AtomicU8` semantics.
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rsi") src_ptr => _,
+                inout("rdi") dst_ptr => _,
+                inout("rcx") count => _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
+
+    // SAFETY: Caller guarantees `src` is valid for `len` `u8` reads.
+    let src_slice = unsafe { slice::from_raw_parts(src, len) };
+    // SAFETY: Caller guarantees `dst` is valid for `len` `AtomicU8` writes and all accesses to
+    // the backing use `AtomicU8` uniformly (zero `&mut [u8]`).
+    let dst_slice = unsafe { slice::from_raw_parts(dst, len) };
+    for (d, &s) in dst_slice.iter().zip(src_slice.iter()) {
+        d.store(s, Ordering::Relaxed);
+    }
+}
+
+/// Zero-fills `len` bytes of `DeviceMemory` atomic backing `dst`.
+///
+/// # Safety
+///
+/// - `dst` must be valid and non-null for writing `len` bytes into `DeviceMemory` backing
+///   (`start..end` validated by `validate_physical_range`).
+/// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
+unsafe fn atomic_zero_backing(dst: *const AtomicU8, len: usize) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if len >= 64 {
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        let count = len;
+        // SAFETY: `dst_ptr` is valid and non-null for `count` bytes (`start..end` validated by
+        // `validate_physical_range`), no `&mut [u8]` reference is created over `DeviceMemory`
+        // backing, and `rep stosb` performs byte-level zero writes matching `Ordering::Relaxed`
+        // `AtomicU8` semantics.
+        unsafe {
+            core::arch::asm!(
+                "rep stosb",
+                inout("rdi") dst_ptr => _,
+                inout("rcx") count => _,
+                in("al") 0u8,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
+
+    // SAFETY: Caller guarantees `dst` is valid for `len` `AtomicU8` writes and all accesses to
+    // the backing use `AtomicU8` uniformly (zero `&mut [u8]`).
+    let dst_slice = unsafe { slice::from_raw_parts(dst, len) };
+    for d in dst_slice {
+        d.store(0, Ordering::Relaxed);
     }
 }
 
@@ -291,5 +421,122 @@ impl fmt::Debug for DeviceMemory {
             .field("len", &self.len)
             .field("align", &self.align)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device_memory(pages: u64) -> Result<DeviceMemory, HostMemoryError> {
+        let dram_bytes_u64 =
+            pages
+                .checked_mul(GUEST_PAGE_SIZE)
+                .ok_or(HostMemoryError::InvalidDramSize {
+                    bytes: ByteLen::new(u64::MAX),
+                })?;
+        let align =
+            HostPageSize::new(GUEST_PAGE_SIZE).ok_or(HostMemoryError::InvalidDramSize {
+                bytes: ByteLen::new(0),
+            })?;
+        DeviceMemory::new_aligned(ByteLen::new(dram_bytes_u64), align)
+    }
+
+    #[test]
+    fn physical_write_read_zero_boundary_lengths_and_guards() -> Result<(), HostMemoryError> {
+        const GUARD_LEN: usize = 32;
+        const GUARD_LEN_U64: u64 = 32;
+
+        let mem = test_device_memory(32)?;
+        assert_eq!(mem.len().get(), 131_072);
+
+        let sentinel: u8 = 0xA5;
+        let scratch_fill: u8 = 0x5A;
+        let lengths: [usize; 9] = [0, 1, 63, 64, 65, 127, 128, 4096, 65539];
+        let offsets: [u64; 3] = [32, 95, 4113];
+
+        for &offset in &offsets {
+            let before_addr_u64 =
+                offset
+                    .checked_sub(GUARD_LEN_U64)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
+                        paddr: GuestPAddr::new(offset),
+                        len: ByteLen::new(GUARD_LEN_U64),
+                    })?;
+            let before_addr = GuestPAddr::new(before_addr_u64);
+            let target_addr = GuestPAddr::new(offset);
+
+            for &len in &lengths {
+                let len_u64 =
+                    u64::try_from(len).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                        paddr: target_addr,
+                        len: ByteLen::new(u64::MAX),
+                    })?;
+                let after_addr_u64 =
+                    offset
+                        .checked_add(len_u64)
+                        .ok_or(HostMemoryError::PhysicalRangeOverflow {
+                            paddr: target_addr,
+                            len: ByteLen::new(len_u64),
+                        })?;
+                let after_addr = GuestPAddr::new(after_addr_u64);
+
+                let guard_init = vec![sentinel; GUARD_LEN];
+                mem.write_physical(before_addr, &guard_init)?;
+                mem.write_physical(after_addr, &guard_init)?;
+
+                let mut pattern = Vec::with_capacity(len);
+                for idx in 0..len {
+                    let byte = u8::try_from(idx % 251).unwrap_or(0);
+                    pattern.push(byte ^ 0x3C);
+                }
+
+                mem.write_physical(target_addr, &pattern)?;
+
+                let mut read_back = vec![scratch_fill; len];
+                mem.read_physical(target_addr, &mut read_back)?;
+                assert_eq!(read_back, pattern);
+
+                let mut before_guard = vec![0u8; GUARD_LEN];
+                let mut after_guard = vec![0u8; GUARD_LEN];
+                mem.read_physical(before_addr, &mut before_guard)?;
+                mem.read_physical(after_addr, &mut after_guard)?;
+                assert!(before_guard.iter().all(|&b| b == sentinel));
+                assert!(after_guard.iter().all(|&b| b == sentinel));
+
+                mem.zero_physical(target_addr, ByteLen::new(len_u64))?;
+
+                let mut zero_back = vec![scratch_fill; len];
+                mem.read_physical(target_addr, &mut zero_back)?;
+                assert!(zero_back.iter().all(|&b| b == 0));
+
+                mem.read_physical(before_addr, &mut before_guard)?;
+                mem.read_physical(after_addr, &mut after_guard)?;
+                assert!(before_guard.iter().all(|&b| b == sentinel));
+                assert!(after_guard.iter().all(|&b| b == sentinel));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_ops_preserve_bounds_validation() -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(2)?;
+        let oob_addr = GuestPAddr::new(mem.len().get());
+        let mut buf = [0u8; 64];
+
+        assert!(matches!(
+            mem.read_physical(oob_addr, &mut buf),
+            Err(HostMemoryError::PhysicalRangeOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            mem.write_physical(oob_addr, &buf),
+            Err(HostMemoryError::PhysicalRangeOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            mem.zero_physical(oob_addr, ByteLen::new(64)),
+            Err(HostMemoryError::PhysicalRangeOutOfBounds { .. })
+        ));
+        Ok(())
     }
 }

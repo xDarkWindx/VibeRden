@@ -102,7 +102,7 @@ const OUT_RES_U32_U32: &[SvcRegSlot] = &[
     SvcRegSlot::same(K_U32, 2),
 ];
 
-/// Single declarative SVC ABI table for all 38 Horizon OS [`SvcId`]s (A64 + A32 `*64From32`).
+/// Single declarative SVC ABI table for all 53 Horizon OS [`SvcId`]s (A64 + A32 `*64From32`).
 pub const SVC_ABI_TABLE: &[SvcAbiSpec] = &[
     SvcAbiSpec {
         id: SvcId::SetHeapSize,
@@ -396,6 +396,123 @@ pub const SVC_ABI_TABLE: &[SvcAbiSpec] = &[
         a32_supported: true,
         inputs: &[],
         outputs: OUT_RES_U32_U32,
+    },
+    SvcAbiSpec {
+        id: SvcId::SendSyncRequestWithUserBuffer,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_USIZE, 0),
+            SvcRegSlot::same(K_USIZE, 1),
+            SvcRegSlot::same(K_U32, 2),
+        ],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::FlushEntireDataCache,
+        a32_supported: true,
+        inputs: &[],
+        outputs: &[],
+    },
+    SvcAbiSpec {
+        id: SvcId::FlushDataCache,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_USIZE, 0), SvcRegSlot::same(K_USIZE, 1)],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::MapPhysicalMemory,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_USIZE, 0), SvcRegSlot::same(K_USIZE, 1)],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::UnmapPhysicalMemory,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_USIZE, 0), SvcRegSlot::same(K_USIZE, 1)],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::GetResourceLimitLimitValue,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_U32, 1), SvcRegSlot::same(K_U32, 2)],
+        outputs: OUT_RES_U64,
+    },
+    SvcAbiSpec {
+        id: SvcId::GetResourceLimitCurrentValue,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_U32, 1), SvcRegSlot::same(K_U32, 2)],
+        outputs: OUT_RES_U64,
+    },
+    SvcAbiSpec {
+        id: SvcId::SetThreadActivity,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_U32, 0), SvcRegSlot::same(K_U32, 1)],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::GetThreadContext3,
+        a32_supported: true,
+        inputs: &[SvcRegSlot::same(K_USIZE, 0), SvcRegSlot::same(K_U32, 1)],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::WaitForAddress,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_USIZE, 0),
+            SvcRegSlot::same(K_U32, 1),
+            SvcRegSlot::wide(K_I64, 2, 2, 3),
+            SvcRegSlot::wide(K_I64, 3, 4, 5),
+        ],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::SignalToAddress,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_USIZE, 0),
+            SvcRegSlot::same(K_U32, 1),
+            SvcRegSlot::same(K_I32, 2),
+            SvcRegSlot::same(K_I32, 3),
+        ],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::SynchronizePreemptionState,
+        a32_supported: true,
+        inputs: &[],
+        outputs: &[],
+    },
+    SvcAbiSpec {
+        id: SvcId::MapTransferMemory,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_U32, 0),
+            SvcRegSlot::same(K_USIZE, 1),
+            SvcRegSlot::same(K_USIZE, 2),
+            SvcRegSlot::same(K_U32, 3),
+        ],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::UnmapTransferMemory,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_U32, 0),
+            SvcRegSlot::same(K_USIZE, 1),
+            SvcRegSlot::same(K_USIZE, 2),
+        ],
+        outputs: OUT_RES,
+    },
+    SvcAbiSpec {
+        id: SvcId::FlushProcessDataCache,
+        a32_supported: true,
+        inputs: &[
+            SvcRegSlot::same(K_U32, 0),
+            SvcRegSlot::wide(K_U64, 1, 2, 3),
+            SvcRegSlot::wide(K_U64, 2, 1, 4),
+        ],
+        outputs: OUT_RES,
     },
 ];
 
@@ -732,11 +849,86 @@ mod tests {
             in_regs: &[],
             out_regs: &[(0, None), (1, None), (2, None)],
         },
+        Wrapper64From32Fixture {
+            id: SvcId::SendSyncRequestWithUserBuffer,
+            in_regs: &[(0, None), (1, None), (2, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::FlushEntireDataCache,
+            in_regs: &[],
+            out_regs: &[],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::FlushDataCache,
+            in_regs: &[(0, None), (1, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::MapPhysicalMemory,
+            in_regs: &[(0, None), (1, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::UnmapPhysicalMemory,
+            in_regs: &[(0, None), (1, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::GetResourceLimitLimitValue,
+            in_regs: &[(1, None), (2, None)],
+            out_regs: &[(0, None), (1, Some(2))],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::GetResourceLimitCurrentValue,
+            in_regs: &[(1, None), (2, None)],
+            out_regs: &[(0, None), (1, Some(2))],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::SetThreadActivity,
+            in_regs: &[(0, None), (1, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::GetThreadContext3,
+            in_regs: &[(0, None), (1, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::WaitForAddress,
+            in_regs: &[(0, None), (1, None), (2, Some(3)), (4, Some(5))],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::SignalToAddress,
+            in_regs: &[(0, None), (1, None), (2, None), (3, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::SynchronizePreemptionState,
+            in_regs: &[],
+            out_regs: &[],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::MapTransferMemory,
+            in_regs: &[(0, None), (1, None), (2, None), (3, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::UnmapTransferMemory,
+            in_regs: &[(0, None), (1, None), (2, None)],
+            out_regs: &[(0, None)],
+        },
+        Wrapper64From32Fixture {
+            id: SvcId::FlushProcessDataCache,
+            in_regs: &[(0, None), (2, Some(3)), (1, Some(4))],
+            out_regs: &[(0, None)],
+        },
     ];
 
     #[test]
     fn declarative_table_matches_vibeden_64from32_wrapper_fixture() {
-        assert_eq!(SVC_ABI_TABLE.len(), 38);
+        assert_eq!(SVC_ABI_TABLE.len(), 53);
         assert_eq!(VIBEDEN_64FROM32_FIXTURE.len(), SVC_ABI_TABLE.len());
 
         for expected in VIBEDEN_64FROM32_FIXTURE {

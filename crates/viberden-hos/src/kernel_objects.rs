@@ -246,6 +246,66 @@ pub struct KClientSession {
     pub closed: bool,
 }
 
+/// Horizon OS kernel resource-limit object (`KResourceLimit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KResourceLimit {
+    /// Configured resource limits indexed by [`LimitableResource`].
+    pub limits: [i64; 5],
+}
+
+/// Horizon OS limitable kernel resources (`Svc::LimitableResource`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitableResource {
+    /// Physical memory limit (`0`).
+    PhysicalMemoryMax = 0,
+    /// Thread count limit (`1`).
+    ThreadCountMax = 1,
+    /// Event count limit (`2`).
+    EventCountMax = 2,
+    /// Transfer memory count limit (`3`).
+    TransferMemoryCountMax = 3,
+    /// Session count limit (`4`).
+    SessionCountMax = 4,
+}
+
+impl LimitableResource {
+    /// Decodes a raw `u32` into a [`LimitableResource`], returning `None` for unknown values.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::PhysicalMemoryMax),
+            1 => Some(Self::ThreadCountMax),
+            2 => Some(Self::EventCountMax),
+            3 => Some(Self::TransferMemoryCountMax),
+            4 => Some(Self::SessionCountMax),
+            _ => None,
+        }
+    }
+}
+
+/// Horizon OS thread activity state (`Svc::ThreadActivity`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadActivity {
+    /// Thread is runnable (`0`).
+    Runnable = 0,
+    /// Thread is paused (`1`).
+    Paused = 1,
+}
+
+impl ThreadActivity {
+    /// Decodes a raw `u32` into a [`ThreadActivity`], returning `None` for unknown values.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Runnable),
+            1 => Some(Self::Paused),
+            _ => None,
+        }
+    }
+}
+
 /// Tagged union of all HOS kernel objects stored in [`KernelObjectStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KObject {
@@ -263,6 +323,8 @@ pub enum KObject {
     ClientPort(KClientPort),
     /// Client IPC session (`KClientSession`).
     ClientSession(KClientSession),
+    /// Resource limit (`KResourceLimit`).
+    ResourceLimit(KResourceLimit),
 }
 
 impl KObject {
@@ -277,7 +339,8 @@ impl KObject {
             | Self::TransferMemory(_)
             | Self::SharedMemory(_)
             | Self::ClientPort(_)
-            | Self::ClientSession(_) => None,
+            | Self::ClientSession(_)
+            | Self::ResourceLimit(_) => None,
         }
     }
 
@@ -385,5 +448,28 @@ mod tests {
         });
         assert_eq!(wev.is_signaled(), None);
         assert!(wev.as_event().is_none());
+
+        let rl = KObject::ResourceLimit(super::KResourceLimit {
+            limits: [1024, 64, 256, 64, 256],
+        });
+        assert_eq!(rl.is_signaled(), None);
+        assert_eq!(
+            super::LimitableResource::from_raw(0),
+            Some(super::LimitableResource::PhysicalMemoryMax)
+        );
+        assert_eq!(
+            super::LimitableResource::from_raw(4),
+            Some(super::LimitableResource::SessionCountMax)
+        );
+        assert_eq!(super::LimitableResource::from_raw(5), None);
+        assert_eq!(
+            super::ThreadActivity::from_raw(0),
+            Some(super::ThreadActivity::Runnable)
+        );
+        assert_eq!(
+            super::ThreadActivity::from_raw(1),
+            Some(super::ThreadActivity::Paused)
+        );
+        assert_eq!(super::ThreadActivity::from_raw(2), None);
     }
 }

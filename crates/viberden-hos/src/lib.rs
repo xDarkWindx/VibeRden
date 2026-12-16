@@ -60,9 +60,10 @@ pub use ipc::{
 };
 pub use kernel_objects::{
     DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,
-    IDEAL_CORE_USE_PROCESS_VALUE, KClientPort, KClientSession, KEvent, KObject, KSharedMemory,
-    KThread, KTransferMemory, KernelObjectStore, MAX_THREAD_PRIORITY, MIN_THREAD_PRIORITY,
-    ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
+    IDEAL_CORE_USE_PROCESS_VALUE, KClientPort, KClientSession, KEvent, KObject, KResourceLimit,
+    KSharedMemory, KThread, KTransferMemory, KernelObjectStore, LimitableResource,
+    MAX_THREAD_PRIORITY, MIN_THREAD_PRIORITY, ThreadActivity, ThreadState, valid_core_mask,
+    validate_core_affinity, validate_thread_priority,
 };
 pub use loader::{
     AciHeader, AcidHeader, AcidLayout, EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsLoadResult,
@@ -132,6 +133,7 @@ pub use svc_table::{
     svc_abi_spec,
 };
 pub use user_mutex::{
-    HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,
-    arbitrate_unlock, signal_process_wide_key, wait_process_wide_key_atomic,
+    ArbitrationType, HANDLE_WAIT_MASK, MAX_CAS_RETRIES, SignalType, UserWordMemory,
+    WaitForAddressParams, WaitProcessWideKeyParams, arbitrate_lock, arbitrate_unlock,
+    signal_process_wide_key, signal_to_address, wait_for_address, wait_process_wide_key_atomic,
 };

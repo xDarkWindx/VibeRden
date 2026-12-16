@@ -4,7 +4,7 @@
 //! deterministic priority selection (lower value = higher priority, `ideal_core` preference,
 //! FIFO tie-breaking), `affinity_mask` filtering, timer wakeups, and `WaitSynchronization`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_types::{GuestVAddr, KernelObjectHandle};
@@ -60,6 +60,7 @@ pub struct KernelScheduler {
     timed_waiters: Vec<KernelObjectHandle>,
     mutex_waiters: Vec<KernelObjectHandle>,
     condvar_waiters: Vec<KernelObjectHandle>,
+    paused_threads: BTreeSet<KernelObjectHandle>,
     next_thread_id: u64,
 }
 
@@ -76,6 +77,7 @@ impl KernelScheduler {
             timed_waiters: Vec::new(),
             mutex_waiters: Vec::new(),
             condvar_waiters: Vec::new(),
+            paused_threads: BTreeSet::new(),
             next_thread_id: 1,
         }
     }
@@ -175,8 +177,61 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
         thread.state = ThreadState::Runnable;
-        self.ready_queue.push_back(handle);
-        self.reschedule(objects);
+        if !self.paused_threads.contains(&handle) {
+            self.ready_queue.push_back(handle);
+            self.reschedule(objects);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `handle` is currently paused via `svcSetThreadActivity`.
+    #[must_use]
+    pub fn is_paused(&self, handle: KernelObjectHandle) -> bool {
+        self.paused_threads.contains(&handle)
+    }
+
+    /// Pauses `handle`, detaching it from any running core or ready queue until resumed.
+    pub fn pause_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let state = get_thread(objects, handle)?.state;
+        if state == ThreadState::Terminated {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if !self.paused_threads.insert(handle) {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if matches!(state, ThreadState::Running | ThreadState::Runnable) {
+            self.detach_from_running_and_ready(handle);
+            let thread = get_thread_mut(objects, handle)?;
+            thread.state = ThreadState::Runnable;
+            thread.current_core = None;
+            self.reschedule(objects);
+        }
+        Ok(())
+    }
+
+    /// Resumes a paused thread, re-enqueuing it onto the ready queue if it is `Runnable`.
+    pub fn resume_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let state = get_thread(objects, handle)?.state;
+        if state == ThreadState::Terminated {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if !self.paused_threads.remove(&handle) {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if state == ThreadState::Runnable {
+            if !self.ready_queue.contains(&handle) {
+                self.ready_queue.push_back(handle);
+            }
+            self.reschedule(objects);
+        }
         Ok(())
     }
 
@@ -287,7 +342,9 @@ impl KernelScheduler {
                         thread.state = ThreadState::Runnable;
                         thread.wake_tick = None;
                         thread.wait_result = ResultCode::SUCCESS;
-                        self.ready_queue.push_back(handle);
+                        if !self.paused_threads.contains(&handle) {
+                            self.ready_queue.push_back(handle);
+                        }
                         woken = woken.saturating_add(1);
                     }
                     ThreadState::WaitingSync => {
@@ -297,7 +354,9 @@ impl KernelScheduler {
                         thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
                         thread.wait_index = None;
                         self.sync_waiters.retain(|&h| h != handle);
-                        self.ready_queue.push_back(handle);
+                        if !self.paused_threads.contains(&handle) {
+                            self.ready_queue.push_back(handle);
+                        }
                         woken = woken.saturating_add(1);
                     }
                     ThreadState::WaitingCondVar => {
@@ -307,7 +366,9 @@ impl KernelScheduler {
                         thread.waiting_mutex_addr = None;
                         thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
                         self.condvar_waiters.retain(|&h| h != handle);
-                        self.ready_queue.push_back(handle);
+                        if !self.paused_threads.contains(&handle) {
+                            self.ready_queue.push_back(handle);
+                        }
                         woken = woken.saturating_add(1);
                     }
                     _ => {}
@@ -460,7 +521,9 @@ impl KernelScheduler {
             thread.wait_index = None;
             self.sync_waiters.retain(|&h| h != target);
             self.timed_waiters.retain(|&h| h != target);
-            self.ready_queue.push_back(target);
+            if !self.paused_threads.contains(&target) {
+                self.ready_queue.push_back(target);
+            }
             self.reschedule(objects);
         } else {
             thread.cancel_sync = true;
@@ -734,7 +797,9 @@ impl KernelScheduler {
         t.waiting_condvar_addr = None;
         t.wait_objects.clear();
         t.wait_result = result;
-        self.ready_queue.push_back(thread);
+        if !self.paused_threads.contains(&thread) {
+            self.ready_queue.push_back(thread);
+        }
         self.reschedule(objects);
         Ok(())
     }
@@ -890,6 +955,9 @@ impl KernelScheduler {
         let core_bit = 1u64 << core;
         let mut best: Option<(usize, u8, bool)> = None;
         for (pos, &handle) in self.ready_queue.iter().enumerate() {
+            if self.paused_threads.contains(&handle) {
+                continue;
+            }
             let Ok(thread) = get_thread(objects, handle) else {
                 continue;
             };
@@ -943,7 +1011,9 @@ impl KernelScheduler {
                 t.wait_objects.clear();
                 t.wait_result = ResultCode::SUCCESS;
                 t.wait_index = Some(idx);
-                self.ready_queue.push_back(waiter);
+                if !self.paused_threads.contains(&waiter) {
+                    self.ready_queue.push_back(waiter);
+                }
             }
         }
     }
@@ -963,6 +1033,7 @@ impl KernelScheduler {
         self.timed_waiters.retain(|&h| h != handle);
         self.mutex_waiters.retain(|&h| h != handle);
         self.condvar_waiters.retain(|&h| h != handle);
+        let _ = self.paused_threads.remove(&handle);
     }
 }
 
@@ -1937,5 +2008,45 @@ mod tests {
         assert_eq!(sched.running_thread(2), Some(high));
         assert_eq!(sched.running_thread(1), Some(low));
         assert_eq!(sched.running_thread(0), Some(very_low));
+    }
+
+    #[test]
+    fn paused_thread_is_descheduled_until_resumed() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        let t1 = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b0001))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+
+        // Pausing t1 deschedules it and allows t2 to run on core 0.
+        sched.pause_thread(&mut objects, t1).unwrap();
+        assert!(sched.is_paused(t1));
+        assert_eq!(sched.running_thread(0), Some(t2));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Runnable
+        );
+
+        // Yielding t2 does NOT schedule paused t1.
+        sched
+            .sleep_thread(&mut objects, t2, 0, 0, PlatformFacts::SWITCH1)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), Some(t2));
+
+        // Resuming t1 makes it eligible again (and runs once t2 yields).
+        sched.resume_thread(&mut objects, t1).unwrap();
+        assert!(!sched.is_paused(t1));
+        sched
+            .sleep_thread(&mut objects, t2, 0, 0, PlatformFacts::SWITCH1)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
     }
 }

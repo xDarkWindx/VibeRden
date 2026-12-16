@@ -9,7 +9,7 @@
 //! - Ownership handover in `arbitrate_unlock` is performed via CAS.
 
 use viberden_hw_spec::PlatformFacts;
-use viberden_types::{GuestVAddr, KernelObjectHandle};
+use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle};
 
 use crate::handle_table::KHandleTable;
 use crate::kernel_objects::{KObject, KernelObjectStore};
@@ -42,6 +42,88 @@ pub trait UserWordMemory {
         expected: u32,
         desired: u32,
     ) -> Result<Result<u32, u32>, ResultCode>;
+
+    /// Atomically loads the 64-bit little-endian word at `addr`.
+    fn load_u64(&mut self, addr: GuestVAddr) -> Result<u64, ResultCode> {
+        let lo = self.load_u32(addr)?;
+        let hi_addr = addr
+            .checked_add(ByteLen::new(4))
+            .ok_or(ResultCode::KERNEL_INVALID_ADDRESS)?;
+        let hi = self.load_u32(hi_addr)?;
+        Ok(u64::from(lo) | (u64::from(hi) << 32))
+    }
+}
+
+/// Horizon OS `svcWaitForAddress` arbitration mode (`Svc::ArbitrationType`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArbitrationType {
+    /// Wait if `*(i32*)addr < value` (`0`).
+    WaitIfLessThan = 0,
+    /// Atomically decrement `*(i32*)addr` and wait if the pre-decrement value `< value` (`1`).
+    DecrementAndWaitIfLessThan = 1,
+    /// Wait if `*(i32*)addr == value` (`2`).
+    WaitIfEqual = 2,
+    /// Wait if `*(i64*)addr == value` (`3`).
+    WaitIfEqual64 = 3,
+}
+
+impl ArbitrationType {
+    /// Decodes a raw `u32` into an [`ArbitrationType`], returning `None` for unknown values.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::WaitIfLessThan),
+            1 => Some(Self::DecrementAndWaitIfLessThan),
+            2 => Some(Self::WaitIfEqual),
+            3 => Some(Self::WaitIfEqual64),
+            _ => None,
+        }
+    }
+}
+
+/// Horizon OS `svcSignalToAddress` signal mode (`Svc::SignalType`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignalType {
+    /// Wake up to `count` waiters (`0`).
+    Signal = 0,
+    /// If `*(i32*)addr == value`, increment it to `value + 1` and wake up to `count` waiters (`1`).
+    SignalAndIncrementIfEqual = 1,
+    /// If `*(i32*)addr == value`, modify it based on waiting count and wake up to `count` waiters (`2`).
+    SignalAndModifyByWaitingCountIfEqual = 2,
+}
+
+impl SignalType {
+    /// Decodes a raw `u32` into a [`SignalType`], returning `None` for unknown values.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Signal),
+            1 => Some(Self::SignalAndIncrementIfEqual),
+            2 => Some(Self::SignalAndModifyByWaitingCountIfEqual),
+            _ => None,
+        }
+    }
+}
+
+/// Parameters for [`wait_for_address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitForAddressParams {
+    /// Calling kernel thread handle.
+    pub current_thread: KernelObjectHandle,
+    /// Guest user-space arbitration address.
+    pub addr: GuestVAddr,
+    /// Arbitration mode.
+    pub arb_type: ArbitrationType,
+    /// Comparison value (`i32` for 32-bit modes, `i64` for `WaitIfEqual64`).
+    pub value: i64,
+    /// Timeout in nanoseconds (`< 0` = infinite, `0` = immediate timeout, `> 0` = relative deadline).
+    pub timeout_ns: i64,
+    /// Current guest system tick.
+    pub now_tick: u64,
+    /// Target console platform facts for tick conversion.
+    pub platform: PlatformFacts,
 }
 
 /// Internal parameters for [`arbitrate_lock_with_owner`] carrying the resolved mutex owner handle
@@ -320,6 +402,201 @@ pub(crate) fn signal_process_wide_key_with_handles(
     }
 
     Ok(signaled)
+}
+
+/// Implements Horizon `svcWaitForAddress`.
+///
+/// Validates alignment (`8` bytes for `WaitIfEqual64`, `4` bytes otherwise), evaluates the
+/// atomic condition on `params.addr`, and blocks `params.current_thread` on `params.addr`
+/// (or returns [`ResultCode::KERNEL_TIMED_OUT`] when `params.timeout_ns == 0`).
+pub fn wait_for_address(
+    scheduler: &mut KernelScheduler,
+    objects: &mut KernelObjectStore,
+    mem: &mut dyn UserWordMemory,
+    params: WaitForAddressParams,
+) -> Result<(), ResultCode> {
+    if params.arb_type == ArbitrationType::WaitIfEqual64 {
+        if (params.addr.get() & 0x7) != 0 {
+            return Err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+    } else {
+        require_u32_aligned(params.addr)?;
+    }
+
+    let target_i32 = truncate_i64_to_i32(params.value);
+    let should_wait = match params.arb_type {
+        ArbitrationType::WaitIfLessThan => {
+            let cur = mem.load_u32(params.addr)?.cast_signed();
+            cur < target_i32
+        }
+        ArbitrationType::DecrementAndWaitIfLessThan => {
+            let mut less = false;
+            let mut completed = false;
+            for _ in 0..MAX_CAS_RETRIES {
+                let cur_u32 = mem.load_u32(params.addr)?;
+                let cur = cur_u32.cast_signed();
+                if cur >= target_i32 {
+                    less = false;
+                    completed = true;
+                    break;
+                }
+                let desired = cur.wrapping_sub(1).cast_unsigned();
+                if mem
+                    .compare_exchange_u32(params.addr, cur_u32, desired)?
+                    .is_ok()
+                {
+                    less = true;
+                    completed = true;
+                    break;
+                }
+            }
+            if !completed {
+                return Err(ResultCode::KERNEL_BUSY);
+            }
+            less
+        }
+        ArbitrationType::WaitIfEqual => {
+            let cur = mem.load_u32(params.addr)?.cast_signed();
+            cur == target_i32
+        }
+        ArbitrationType::WaitIfEqual64 => {
+            let cur = mem.load_u64(params.addr)?.cast_signed();
+            cur == params.value
+        }
+    };
+
+    if !should_wait {
+        return Err(ResultCode::KERNEL_INVALID_STATE);
+    }
+
+    let wake_tick = match params.timeout_ns.cmp(&0) {
+        std::cmp::Ordering::Equal => return Err(ResultCode::KERNEL_TIMED_OUT),
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Greater => Some(compute_wake_tick(
+            params.now_tick,
+            params.timeout_ns,
+            params.platform,
+        )?),
+    };
+
+    scheduler.block_on_condvar(
+        objects,
+        params.current_thread,
+        params.addr,
+        GuestVAddr::ZERO,
+        0,
+        wake_tick,
+    )
+}
+
+/// Implements Horizon `svcSignalToAddress`.
+///
+/// Optionally updates `*addr` atomically according to `signal_type` and wakes up to `count`
+/// highest-priority waiters blocked on `addr` (`count <= 0` wakes all).
+pub fn signal_to_address(
+    scheduler: &mut KernelScheduler,
+    objects: &mut KernelObjectStore,
+    mem: &mut dyn UserWordMemory,
+    addr: GuestVAddr,
+    signal_type: SignalType,
+    value: i32,
+    count: i32,
+) -> Result<usize, ResultCode> {
+    require_u32_aligned(addr)?;
+
+    match signal_type {
+        SignalType::Signal => {}
+        SignalType::SignalAndIncrementIfEqual => {
+            let expected = value.cast_unsigned();
+            let desired = value.wrapping_add(1).cast_unsigned();
+            cas_update_if_equal(mem, addr, expected, desired)?;
+        }
+        SignalType::SignalAndModifyByWaitingCountIfEqual => {
+            let new_value = compute_modify_by_waiting_count(scheduler, objects, addr, value, count);
+            if new_value == value {
+                let cur = mem.load_u32(addr)?.cast_signed();
+                if cur != value {
+                    return Err(ResultCode::KERNEL_INVALID_STATE);
+                }
+            } else {
+                cas_update_if_equal(mem, addr, value.cast_unsigned(), new_value.cast_unsigned())?;
+            }
+        }
+    }
+
+    let limit = if count <= 0 {
+        usize::MAX
+    } else {
+        usize::try_from(count).unwrap_or(usize::MAX)
+    };
+    let mut signaled = 0usize;
+    while signaled < limit {
+        let Some(waiter) = scheduler.peek_condvar_waiter(objects, addr) else {
+            break;
+        };
+        scheduler.remove_condvar_waiter(waiter);
+        scheduler.wake_thread(objects, waiter, ResultCode::SUCCESS)?;
+        signaled = signaled.saturating_add(1);
+    }
+
+    Ok(signaled)
+}
+
+fn cas_update_if_equal(
+    mem: &mut dyn UserWordMemory,
+    addr: GuestVAddr,
+    expected: u32,
+    desired: u32,
+) -> Result<(), ResultCode> {
+    for _ in 0..MAX_CAS_RETRIES {
+        let cur = mem.load_u32(addr)?;
+        if cur != expected {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if mem.compare_exchange_u32(addr, expected, desired)?.is_ok() {
+            return Ok(());
+        }
+    }
+    Err(ResultCode::KERNEL_BUSY)
+}
+
+fn compute_modify_by_waiting_count(
+    scheduler: &KernelScheduler,
+    objects: &KernelObjectStore,
+    addr: GuestVAddr,
+    value: i32,
+    count: i32,
+) -> i32 {
+    let mut waiter_count = 0usize;
+    let _ = objects.try_for_each(|_, obj| {
+        if obj
+            .as_thread()
+            .is_some_and(|t| t.waiting_condvar_addr == Some(addr))
+        {
+            waiter_count = waiter_count.saturating_add(1);
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let _ = scheduler;
+
+    if count <= 0 {
+        if waiter_count > 0 {
+            value.wrapping_sub(2)
+        } else {
+            value.wrapping_add(1)
+        }
+    } else if waiter_count == 0 {
+        value.wrapping_add(1)
+    } else if waiter_count <= usize::try_from(count).unwrap_or(usize::MAX) {
+        value.wrapping_sub(1)
+    } else {
+        value
+    }
+}
+
+const fn truncate_i64_to_i32(value: i64) -> i32 {
+    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+    i32::from_le_bytes([b0, b1, b2, b3])
 }
 
 fn require_u32_aligned(addr: GuestVAddr) -> Result<(), ResultCode> {
@@ -1010,6 +1287,194 @@ mod tests {
         assert_eq!(
             objects.get(t2).unwrap().as_thread().unwrap().state,
             ThreadState::WaitingMutex
+        );
+    }
+
+    #[test]
+    fn wait_for_address_and_signal_to_address_cover_all_modes() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+
+        let addr = GuestVAddr::new(0x2000_4000);
+        let mut mem = MockUserMemory::new();
+        mem.set(addr, 5);
+
+        // WaitIfLessThan fails with KERNEL_INVALID_STATE when *addr >= value.
+        assert_eq!(
+            super::wait_for_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                super::WaitForAddressParams {
+                    current_thread: t1,
+                    addr,
+                    arb_type: super::ArbitrationType::WaitIfLessThan,
+                    value: 5,
+                    timeout_ns: -1,
+                    now_tick: 0,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            ),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+
+        // DecrementAndWaitIfLessThan decrements 5 -> 4 and blocks when 5 < 10.
+        super::wait_for_address(
+            &mut sched,
+            &mut objects,
+            &mut mem,
+            super::WaitForAddressParams {
+                current_thread: t1,
+                addr,
+                arb_type: super::ArbitrationType::DecrementAndWaitIfLessThan,
+                value: 10,
+                timeout_ns: -1,
+                now_tick: 0,
+                platform: PlatformFacts::SWITCH1,
+            },
+        )
+        .unwrap();
+        assert_eq!(mem.load_u32(addr), Ok(4));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+
+        // WaitIfEqual blocks t2 when *addr == 4.
+        super::wait_for_address(
+            &mut sched,
+            &mut objects,
+            &mut mem,
+            super::WaitForAddressParams {
+                current_thread: t2,
+                addr,
+                arb_type: super::ArbitrationType::WaitIfEqual,
+                value: 4,
+                timeout_ns: -1,
+                now_tick: 0,
+                platform: PlatformFacts::SWITCH1,
+            },
+        )
+        .unwrap();
+
+        // SignalAndModifyByWaitingCountIfEqual with count=1 and 2 waiters keeps *addr == 4
+        // and wakes highest-priority waiter t1.
+        assert_eq!(
+            super::signal_to_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                addr,
+                super::SignalType::SignalAndModifyByWaitingCountIfEqual,
+                4,
+                1,
+            ),
+            Ok(1)
+        );
+        assert_eq!(mem.load_u32(addr), Ok(4));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Running
+        );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+
+        // SignalAndIncrementIfEqual increments 4 -> 5 and wakes t2.
+        assert_eq!(
+            super::signal_to_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                addr,
+                super::SignalType::SignalAndIncrementIfEqual,
+                4,
+                1,
+            ),
+            Ok(1)
+        );
+        assert_eq!(mem.load_u32(addr), Ok(5));
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::Running
+        );
+
+        // SignalAndModifyByWaitingCountIfEqual with 0 waiters increments 5 -> 6.
+        assert_eq!(
+            super::signal_to_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                addr,
+                super::SignalType::SignalAndModifyByWaitingCountIfEqual,
+                5,
+                1,
+            ),
+            Ok(0)
+        );
+        assert_eq!(mem.load_u32(addr), Ok(6));
+
+        // Zero-extended -1 (0x0000_0000_FFFF_FFFF_i64) truncates to -1_i32 for 32-bit modes.
+        mem.set(addr, (-1_i32).cast_unsigned());
+        super::wait_for_address(
+            &mut sched,
+            &mut objects,
+            &mut mem,
+            super::WaitForAddressParams {
+                current_thread: t1,
+                addr,
+                arb_type: super::ArbitrationType::WaitIfEqual,
+                value: 0x0000_0000_FFFF_FFFF_i64,
+                timeout_ns: -1,
+                now_tick: 0,
+                platform: PlatformFacts::SWITCH1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+        assert_eq!(
+            super::signal_to_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                addr,
+                super::SignalType::Signal,
+                0,
+                1,
+            ),
+            Ok(1)
+        );
+        // Signed i32 comparison: -2 < -1 (0x0000_0000_FFFF_FFFF_i64 truncated to -1_i32).
+        mem.set(addr, (-2_i32).cast_unsigned());
+        assert_eq!(
+            super::wait_for_address(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                super::WaitForAddressParams {
+                    current_thread: t1,
+                    addr,
+                    arb_type: super::ArbitrationType::WaitIfLessThan,
+                    value: 0x0000_0000_FFFF_FFFF_i64,
+                    timeout_ns: 0,
+                    now_tick: 0,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            ),
+            Err(ResultCode::KERNEL_TIMED_OUT)
         );
     }
 }

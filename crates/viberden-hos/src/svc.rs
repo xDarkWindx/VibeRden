@@ -10,14 +10,19 @@ use std::collections::BTreeMap;
 
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::MappingEpochClock;
-use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, SlotMap, TitleId};
-
-use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
-use crate::kernel_objects::{
-    KClientPort, KClientSession, KEvent, KObject, KSharedMemory, KTransferMemory, KWritableEvent,
-    KernelObjectStore, ThreadState, valid_core_mask,
+use viberden_types::{
+    ByteLen, GUEST_PAGE_MASK, GuestVAddr, KernelObjectHandle, MappingEpoch, SlotMap, TitleId,
 };
-use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
+
+use crate::handle_table::{
+    GuestHandle, HandleTableError, INVALID_GUEST_HANDLE, KHandleTable, ResolvedHandle,
+};
+use crate::kernel_objects::{
+    KClientPort, KClientSession, KEvent, KObject, KResourceLimit, KSharedMemory, KTransferMemory,
+    KWritableEvent, KernelObjectStore, LimitableResource, ThreadActivity, ThreadState,
+    valid_core_mask,
+};
+use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo};
 use crate::page_table::{
     HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
 };
@@ -25,8 +30,9 @@ use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 use crate::user_mutex::{
-    ArbitrateLockRequest, HANDLE_WAIT_MASK, UserWordMemory, WaitProcessWideKeyParams,
-    arbitrate_lock_with_owner, arbitrate_unlock, signal_process_wide_key_with_handles,
+    ArbitrateLockRequest, ArbitrationType, HANDLE_WAIT_MASK, SignalType, UserWordMemory,
+    WaitForAddressParams, WaitProcessWideKeyParams, arbitrate_lock_with_owner, arbitrate_unlock,
+    signal_process_wide_key_with_handles, signal_to_address, wait_for_address,
     wait_process_wide_key_atomic,
 };
 
@@ -107,6 +113,8 @@ pub enum SvcId {
     ConnectToNamedPort = 0x1F,
     /// `svcSendSyncRequest` (`0x21`).
     SendSyncRequest = 0x21,
+    /// `svcSendSyncRequestWithUserBuffer` (`0x22`).
+    SendSyncRequestWithUserBuffer = 0x22,
     /// `svcGetProcessId` (`0x24`).
     GetProcessId = 0x24,
     /// `svcGetThreadId` (`0x25`).
@@ -117,8 +125,36 @@ pub enum SvcId {
     OutputDebugString = 0x27,
     /// `svcGetInfo` (`0x29`).
     GetInfo = 0x29,
+    /// `svcFlushEntireDataCache` (`0x2A`).
+    FlushEntireDataCache = 0x2A,
+    /// `svcFlushDataCache` (`0x2B`).
+    FlushDataCache = 0x2B,
+    /// `svcMapPhysicalMemory` (`0x2C`).
+    MapPhysicalMemory = 0x2C,
+    /// `svcUnmapPhysicalMemory` (`0x2D`).
+    UnmapPhysicalMemory = 0x2D,
+    /// `svcGetResourceLimitLimitValue` (`0x30`).
+    GetResourceLimitLimitValue = 0x30,
+    /// `svcGetResourceLimitCurrentValue` (`0x31`).
+    GetResourceLimitCurrentValue = 0x31,
+    /// `svcSetThreadActivity` (`0x32`).
+    SetThreadActivity = 0x32,
+    /// `svcGetThreadContext3` (`0x33`).
+    GetThreadContext3 = 0x33,
+    /// `svcWaitForAddress` (`0x34`).
+    WaitForAddress = 0x34,
+    /// `svcSignalToAddress` (`0x35`).
+    SignalToAddress = 0x35,
+    /// `svcSynchronizePreemptionState` (`0x36`).
+    SynchronizePreemptionState = 0x36,
     /// `svcCreateEvent` (`0x45`).
     CreateEvent = 0x45,
+    /// `svcMapTransferMemory` (`0x51`).
+    MapTransferMemory = 0x51,
+    /// `svcUnmapTransferMemory` (`0x52`).
+    UnmapTransferMemory = 0x52,
+    /// `svcFlushProcessDataCache` (`0x5F`).
+    FlushProcessDataCache = 0x5F,
 }
 
 impl SvcId {
@@ -159,12 +195,27 @@ impl SvcId {
             0x1E => Some(Self::GetSystemTick),
             0x1F => Some(Self::ConnectToNamedPort),
             0x21 => Some(Self::SendSyncRequest),
+            0x22 => Some(Self::SendSyncRequestWithUserBuffer),
             0x24 => Some(Self::GetProcessId),
             0x25 => Some(Self::GetThreadId),
             0x26 => Some(Self::Break),
             0x27 => Some(Self::OutputDebugString),
             0x29 => Some(Self::GetInfo),
+            0x2A => Some(Self::FlushEntireDataCache),
+            0x2B => Some(Self::FlushDataCache),
+            0x2C => Some(Self::MapPhysicalMemory),
+            0x2D => Some(Self::UnmapPhysicalMemory),
+            0x30 => Some(Self::GetResourceLimitLimitValue),
+            0x31 => Some(Self::GetResourceLimitCurrentValue),
+            0x32 => Some(Self::SetThreadActivity),
+            0x33 => Some(Self::GetThreadContext3),
+            0x34 => Some(Self::WaitForAddress),
+            0x35 => Some(Self::SignalToAddress),
+            0x36 => Some(Self::SynchronizePreemptionState),
             0x45 => Some(Self::CreateEvent),
+            0x51 => Some(Self::MapTransferMemory),
+            0x52 => Some(Self::UnmapTransferMemory),
+            0x5F => Some(Self::FlushProcessDataCache),
             _ => None,
         }
     }
@@ -198,6 +249,10 @@ pub enum InfoType {
     UsedMemorySize = 7,
     /// Whether a debugger is attached (`8`).
     DebuggerAttached = 8,
+    /// Process resource limit handle (`9`).
+    ResourceLimit = 9,
+    /// Idle tick count (`10`).
+    IdleTickCount = 10,
     /// Process random entropy (`11`, `sub_id` in `0..=3`).
     RandomEntropy = 11,
     /// ASLR region base address (`12`).
@@ -208,8 +263,16 @@ pub enum InfoType {
     StackRegionAddress = 14,
     /// Stack region size in bytes (`15`).
     StackRegionSize = 15,
+    /// Total system resource size (`16`).
+    SystemResourceSizeTotal = 16,
+    /// Used system resource size (`17`).
+    SystemResourceSizeUsed = 17,
     /// Title / program identifier (`18`).
     ProgramId = 18,
+    /// Initial process ID range (`19`).
+    InitialProcessIdRange = 19,
+    /// User exception context address (`20`).
+    UserExceptionContextAddress = 20,
     /// Total non-system memory pool size (`21`).
     TotalNonSystemMemorySize = 21,
     /// Used non-system memory size (`22`).
@@ -218,6 +281,10 @@ pub enum InfoType {
     IsApplication = 23,
     /// Number of free thread slots remaining (`24`).
     FreeThreadCount = 24,
+    /// Thread CPU tick count (`25`).
+    ThreadTickCount = 25,
+    /// Alias region extra size (`26`).
+    AliasRegionExtraSize = 26,
 }
 
 impl InfoType {
@@ -234,16 +301,24 @@ impl InfoType {
             6 => Some(Self::TotalMemorySize),
             7 => Some(Self::UsedMemorySize),
             8 => Some(Self::DebuggerAttached),
+            9 => Some(Self::ResourceLimit),
+            10 => Some(Self::IdleTickCount),
             11 => Some(Self::RandomEntropy),
             12 => Some(Self::AslrRegionAddress),
             13 => Some(Self::AslrRegionSize),
             14 => Some(Self::StackRegionAddress),
             15 => Some(Self::StackRegionSize),
+            16 => Some(Self::SystemResourceSizeTotal),
+            17 => Some(Self::SystemResourceSizeUsed),
             18 => Some(Self::ProgramId),
+            19 => Some(Self::InitialProcessIdRange),
+            20 => Some(Self::UserExceptionContextAddress),
             21 => Some(Self::TotalNonSystemMemorySize),
             22 => Some(Self::UsedNonSystemMemorySize),
             23 => Some(Self::IsApplication),
             24 => Some(Self::FreeThreadCount),
+            25 => Some(Self::ThreadTickCount),
+            26 => Some(Self::AliasRegionExtraSize),
             _ => None,
         }
     }
@@ -485,6 +560,119 @@ pub enum SvcRequest {
         /// Raw 32-bit guest session handle.
         session_handle: u32,
     },
+    /// `svcSendSyncRequestWithUserBuffer(message_buffer, message_buffer_size, session_handle)`
+    SendSyncRequestWithUserBuffer {
+        /// Guest user-space IPC message buffer address.
+        message_buffer: GuestVAddr,
+        /// Byte length of the user-space IPC message buffer.
+        message_buffer_size: ByteLen,
+        /// Raw 32-bit guest session handle.
+        session_handle: u32,
+    },
+    /// `svcFlushEntireDataCache()`
+    FlushEntireDataCache,
+    /// `svcFlushDataCache(addr, size)`
+    FlushDataCache {
+        /// Guest virtual base address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcMapPhysicalMemory(addr, size)`
+    MapPhysicalMemory {
+        /// Guest virtual base address inside `alias_region`.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcUnmapPhysicalMemory(addr, size)`
+    UnmapPhysicalMemory {
+        /// Guest virtual base address inside `alias_region`.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcGetResourceLimitLimitValue(handle, resource)`
+    GetResourceLimitLimitValue {
+        /// Raw 32-bit `KResourceLimit` handle.
+        handle: u32,
+        /// Raw `LimitableResource` enum discriminant.
+        resource: u32,
+    },
+    /// `svcGetResourceLimitCurrentValue(handle, resource)`
+    GetResourceLimitCurrentValue {
+        /// Raw 32-bit `KResourceLimit` handle.
+        handle: u32,
+        /// Raw `LimitableResource` enum discriminant.
+        resource: u32,
+    },
+    /// `svcSetThreadActivity(handle, activity)`
+    SetThreadActivity {
+        /// Raw 32-bit target thread handle.
+        handle: u32,
+        /// Raw `ThreadActivity` enum discriminant.
+        activity: u32,
+    },
+    /// `svcGetThreadContext3(out_context, handle)`
+    GetThreadContext3 {
+        /// Guest virtual address of `0x320`-byte output `ThreadContext`.
+        out_context: GuestVAddr,
+        /// Raw 32-bit target thread handle.
+        handle: u32,
+    },
+    /// `svcWaitForAddress(addr, arb_type, value, timeout_ns)`
+    WaitForAddress {
+        /// Guest user-space arbitration address.
+        addr: GuestVAddr,
+        /// Raw `ArbitrationType` enum discriminant.
+        arb_type: u32,
+        /// Comparison value.
+        value: i64,
+        /// Timeout in nanoseconds.
+        timeout_ns: i64,
+    },
+    /// `svcSignalToAddress(addr, signal_type, value, count)`
+    SignalToAddress {
+        /// Guest user-space arbitration address.
+        addr: GuestVAddr,
+        /// Raw `SignalType` enum discriminant.
+        signal_type: u32,
+        /// Comparison value.
+        value: i32,
+        /// Number of waiters to wake (`<= 0` wakes all).
+        count: i32,
+    },
+    /// `svcSynchronizePreemptionState()`
+    SynchronizePreemptionState,
+    /// `svcMapTransferMemory(handle, addr, size, permission)`
+    MapTransferMemory {
+        /// Raw 32-bit `KTransferMemory` handle.
+        handle: u32,
+        /// Target guest virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Mapping permission.
+        permission: MemoryPermission,
+    },
+    /// `svcUnmapTransferMemory(handle, addr, size)`
+    UnmapTransferMemory {
+        /// Raw 32-bit `KTransferMemory` handle.
+        handle: u32,
+        /// Mapped guest virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcFlushProcessDataCache(handle, addr, size)`
+    FlushProcessDataCache {
+        /// Raw 32-bit process handle.
+        handle: u32,
+        /// Guest virtual base address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
     /// `svcGetProcessId(handle)`
     GetProcessId {
         /// Raw 32-bit process or thread handle.
@@ -565,6 +753,25 @@ impl SvcRequest {
             Self::GetSystemTick => SvcId::GetSystemTick.as_u8(),
             Self::ConnectToNamedPort { .. } => SvcId::ConnectToNamedPort.as_u8(),
             Self::SendSyncRequest { .. } => SvcId::SendSyncRequest.as_u8(),
+            Self::SendSyncRequestWithUserBuffer { .. } => {
+                SvcId::SendSyncRequestWithUserBuffer.as_u8()
+            }
+            Self::FlushEntireDataCache => SvcId::FlushEntireDataCache.as_u8(),
+            Self::FlushDataCache { .. } => SvcId::FlushDataCache.as_u8(),
+            Self::MapPhysicalMemory { .. } => SvcId::MapPhysicalMemory.as_u8(),
+            Self::UnmapPhysicalMemory { .. } => SvcId::UnmapPhysicalMemory.as_u8(),
+            Self::GetResourceLimitLimitValue { .. } => SvcId::GetResourceLimitLimitValue.as_u8(),
+            Self::GetResourceLimitCurrentValue { .. } => {
+                SvcId::GetResourceLimitCurrentValue.as_u8()
+            }
+            Self::SetThreadActivity { .. } => SvcId::SetThreadActivity.as_u8(),
+            Self::GetThreadContext3 { .. } => SvcId::GetThreadContext3.as_u8(),
+            Self::WaitForAddress { .. } => SvcId::WaitForAddress.as_u8(),
+            Self::SignalToAddress { .. } => SvcId::SignalToAddress.as_u8(),
+            Self::SynchronizePreemptionState => SvcId::SynchronizePreemptionState.as_u8(),
+            Self::MapTransferMemory { .. } => SvcId::MapTransferMemory.as_u8(),
+            Self::UnmapTransferMemory { .. } => SvcId::UnmapTransferMemory.as_u8(),
+            Self::FlushProcessDataCache { .. } => SvcId::FlushProcessDataCache.as_u8(),
             Self::GetProcessId { .. } => SvcId::GetProcessId.as_u8(),
             Self::GetThreadId { .. } => SvcId::GetThreadId.as_u8(),
             Self::Break { .. } => SvcId::Break.as_u8(),
@@ -576,7 +783,7 @@ impl SvcRequest {
 }
 
 /// Output register payload returned alongside [`ResultCode`] from an SVC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvcPayload {
     /// No additional output values.
     None,
@@ -607,6 +814,8 @@ pub enum SvcPayload {
         /// Page info flags.
         page_info: PageInfo,
     },
+    /// `0x320`-byte `Svc::ThreadContext` returned by `svcGetThreadContext3` (written outside lock).
+    ThreadContext(Box<[u8; 0x320]>),
 }
 
 /// Lock-free post-SVC side effect to execute outside `KernelLock` (`[B2]`).
@@ -620,6 +829,13 @@ pub enum SvcEffect {
         target_size: ByteLen,
         /// Additional bytes to allocate and zero.
         delta_bytes: ByteLen,
+    },
+    /// Caller must run the 3-step `PendingZero` physical memory mapping protocol outside `KernelLock`.
+    PhysicalMemoryMapRequired {
+        /// Target virtual address inside `alias_region`.
+        addr: GuestVAddr,
+        /// Byte length to allocate and zero.
+        size: ByteLen,
     },
     /// Caller must route an IPC `SendSyncRequest` using the guest TLS outside `KernelLock`.
     IpcSendSyncRequest {
@@ -667,7 +883,7 @@ pub struct SvcResponse {
 }
 
 impl SvcResponse {
-    const fn ok(payload: SvcPayload) -> Self {
+    fn ok(payload: SvcPayload) -> Self {
         Self {
             result: ResultCode::SUCCESS,
             payload,
@@ -676,7 +892,7 @@ impl SvcResponse {
         }
     }
 
-    const fn ok_with_batch(payload: SvcPayload, batch: MappingChangeBatch) -> Self {
+    fn ok_with_batch(payload: SvcPayload, batch: MappingChangeBatch) -> Self {
         Self {
             result: ResultCode::SUCCESS,
             payload,
@@ -721,6 +937,8 @@ pub struct KernelState {
     named_ports: BTreeMap<String, KernelObjectHandle>,
     object_ref_counts: BTreeMap<KernelObjectHandle, u32>,
     service_ref_counts: BTreeMap<KernelObjectHandle, u32>,
+    resource_limit_handle: Option<KernelObjectHandle>,
+    mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
 }
 
 impl KernelState {
@@ -756,6 +974,8 @@ impl KernelState {
             named_ports: BTreeMap::new(),
             object_ref_counts: BTreeMap::new(),
             service_ref_counts: BTreeMap::new(),
+            resource_limit_handle: None,
+            mapped_transfer_memories: BTreeMap::new(),
         })
     }
 
@@ -1184,7 +1404,14 @@ impl KernelState {
             | SvcRequest::QueryMemory { .. }
             | SvcRequest::MapSharedMemory { .. }
             | SvcRequest::UnmapSharedMemory { .. }
-            | SvcRequest::CreateTransferMemory { .. } => self.dispatch_memory_svc(&req),
+            | SvcRequest::CreateTransferMemory { .. }
+            | SvcRequest::MapPhysicalMemory { .. }
+            | SvcRequest::UnmapPhysicalMemory { .. }
+            | SvcRequest::MapTransferMemory { .. }
+            | SvcRequest::UnmapTransferMemory { .. }
+            | SvcRequest::FlushEntireDataCache
+            | SvcRequest::FlushDataCache { .. }
+            | SvcRequest::FlushProcessDataCache { .. } => self.dispatch_memory_svc(&req),
             SvcRequest::CreateThread(_)
             | SvcRequest::StartThread { .. }
             | SvcRequest::ExitThread
@@ -1194,7 +1421,9 @@ impl KernelState {
             | SvcRequest::GetThreadCoreMask { .. }
             | SvcRequest::SetThreadCoreMask { .. }
             | SvcRequest::GetCurrentProcessorNumber
-            | SvcRequest::GetThreadId { .. } => self.dispatch_thread_svc(caller, &req),
+            | SvcRequest::GetThreadId { .. }
+            | SvcRequest::SetThreadActivity { .. }
+            | SvcRequest::GetThreadContext3 { .. } => self.dispatch_thread_svc(caller, &req),
             SvcRequest::SignalEvent { .. }
             | SvcRequest::ClearEvent { .. }
             | SvcRequest::ResetSignal { .. }
@@ -1204,7 +1433,9 @@ impl KernelState {
             SvcRequest::ArbitrateLock { .. }
             | SvcRequest::ArbitrateUnlock { .. }
             | SvcRequest::WaitProcessWideKeyAtomic { .. }
-            | SvcRequest::SignalProcessWideKey { .. } => {
+            | SvcRequest::SignalProcessWideKey { .. }
+            | SvcRequest::WaitForAddress { .. }
+            | SvcRequest::SignalToAddress { .. } => {
                 self.dispatch_user_mutex_svc(caller, &req, user_mem)
             }
             SvcRequest::ExitProcess
@@ -1212,10 +1443,14 @@ impl KernelState {
             | SvcRequest::GetSystemTick
             | SvcRequest::ConnectToNamedPort { .. }
             | SvcRequest::SendSyncRequest { .. }
+            | SvcRequest::SendSyncRequestWithUserBuffer { .. }
             | SvcRequest::GetProcessId { .. }
             | SvcRequest::Break { .. }
             | SvcRequest::OutputDebugString { .. }
-            | SvcRequest::GetInfo { .. } => self.dispatch_misc_svc(caller, req),
+            | SvcRequest::GetInfo { .. }
+            | SvcRequest::GetResourceLimitLimitValue { .. }
+            | SvcRequest::GetResourceLimitCurrentValue { .. }
+            | SvcRequest::SynchronizePreemptionState => self.dispatch_misc_svc(caller, req),
             SvcRequest::Unknown { .. } => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
@@ -1288,8 +1523,202 @@ impl KernelState {
                 size,
                 permission,
             } => self.handle_create_transfer_memory(addr, size, permission),
+            SvcRequest::MapPhysicalMemory { addr, size } => {
+                self.handle_map_physical_memory(addr, size)
+            }
+            SvcRequest::UnmapPhysicalMemory { addr, size } => {
+                match self.page_table.unmap_physical_memory(addr, size) {
+                    Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                        Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
+                        Err(e) => SvcResponse::err(e.to_result_code()),
+                    },
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                }
+            }
+            SvcRequest::MapTransferMemory {
+                handle,
+                addr,
+                size,
+                permission,
+            } => self.handle_map_transfer_memory(handle, addr, size, permission),
+            SvcRequest::UnmapTransferMemory { handle, addr, size } => {
+                self.handle_unmap_transfer_memory(handle, addr, size)
+            }
+            SvcRequest::FlushEntireDataCache => SvcResponse::ok(SvcPayload::None),
+            SvcRequest::FlushDataCache { addr, size } => self.handle_flush_data_cache(addr, size),
+            SvcRequest::FlushProcessDataCache { handle, addr, size } => {
+                self.handle_flush_process_data_cache(handle, addr, size)
+            }
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
+    }
+
+    fn handle_map_physical_memory(&self, addr: GuestVAddr, size: ByteLen) -> SvcResponse {
+        match self.page_table.validate_map_physical_memory(addr, size) {
+            Ok(()) => SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::None,
+                effect: SvcEffect::PhysicalMemoryMapRequired { addr, size },
+                mapping_batch: None,
+            },
+            Err(e) => SvcResponse::err(e.to_result_code()),
+        }
+    }
+
+    fn handle_map_transfer_memory(
+        &mut self,
+        handle: u32,
+        addr: GuestVAddr,
+        size: ByteLen,
+        permission: MemoryPermission,
+    ) -> SvcResponse {
+        if (addr.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if size.is_zero() || (size.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        if !permission.is_valid_user_reprotect() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(&KObject::TransferMemory(trmem)) = self.objects.get(obj_h).ok() else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if size != trmem.size {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        if permission != trmem.permission || self.mapped_transfer_memories.contains_key(&obj_h) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        let target_state = if trmem.permission == MemoryPermission::NONE {
+            MemoryState::Transferred
+        } else {
+            MemoryState::SharedTransferred
+        };
+        if !self.page_table.can_contain(addr, size, target_state) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_MEMORY_REGION);
+        }
+        let Ok(runs) = self.page_table.translate_va(trmem.address, trmem.size) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+
+        match self.page_table.map_transfer_memory(
+            addr,
+            &runs,
+            target_state,
+            MemoryPermission::READ_WRITE,
+        ) {
+            Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                Ok(()) => {
+                    self.mapped_transfer_memories.insert(obj_h, addr);
+                    SvcResponse::ok_with_batch(SvcPayload::None, batch)
+                }
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            Err(e) => SvcResponse::err(e.to_result_code()),
+        }
+    }
+
+    fn handle_unmap_transfer_memory(
+        &mut self,
+        handle: u32,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> SvcResponse {
+        if (addr.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if size.is_zero() || (size.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(&KObject::TransferMemory(trmem)) = self.objects.get(obj_h).ok() else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if size != trmem.size {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        if self.mapped_transfer_memories.get(&obj_h) != Some(&addr) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        let target_state = if trmem.permission == MemoryPermission::NONE {
+            MemoryState::Transferred
+        } else {
+            MemoryState::SharedTransferred
+        };
+        if !self.page_table.can_contain(addr, size, target_state) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_MEMORY_REGION);
+        }
+
+        match self
+            .page_table
+            .unmap_transfer_memory(addr, size, target_state)
+        {
+            Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                Ok(()) => {
+                    let _ = self.mapped_transfer_memories.remove(&obj_h);
+                    SvcResponse::ok_with_batch(SvcPayload::None, batch)
+                }
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            Err(e) => SvcResponse::err(e.to_result_code()),
+        }
+    }
+
+    fn handle_flush_data_cache(&self, addr: GuestVAddr, size: ByteLen) -> SvcResponse {
+        if size.is_zero() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        SvcResponse::ok(SvcPayload::None)
+    }
+
+    fn handle_flush_process_data_cache(
+        &self,
+        handle: u32,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> SvcResponse {
+        if size.is_zero() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if !matches!(
+            self.handle_table.resolve(handle),
+            Ok(ResolvedHandle::CurrentProcess)
+        ) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        SvcResponse::ok(SvcPayload::None)
     }
 
     fn handle_set_heap_size(&mut self, size: ByteLen) -> SvcResponse {
@@ -1298,11 +1727,13 @@ impl KernelState {
             if !size.get().is_multiple_of(HOS_REGION_ALIGNMENT) {
                 return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
             }
-            let effective_limit = self
-                .page_table
-                .heap_region()
-                .size
-                .min(self.page_table.application_memory_limit());
+            let available_pool = ByteLen::new(
+                self.page_table
+                    .application_memory_limit()
+                    .get()
+                    .saturating_sub(self.page_table.mapped_physical_memory_size().get()),
+            );
+            let effective_limit = self.page_table.heap_region().size.min(available_pool);
             if size > effective_limit {
                 return SvcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
             }
@@ -1492,8 +1923,73 @@ impl KernelState {
             SvcRequest::GetThreadId { handle } => {
                 self.query_thread_field(caller, handle, |t| SvcPayload::U64(t.thread_id))
             }
+            SvcRequest::SetThreadActivity { handle, activity } => {
+                self.handle_set_thread_activity(caller, handle, activity)
+            }
+            SvcRequest::GetThreadContext3 { handle, .. } => {
+                self.handle_get_thread_context3(caller, handle)
+            }
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
+    }
+
+    fn handle_set_thread_activity(
+        &mut self,
+        caller: KernelObjectHandle,
+        handle: u32,
+        raw_activity: u32,
+    ) -> SvcResponse {
+        let Some(activity) = ThreadActivity::from_raw(raw_activity) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let obj_h = match self.handle_table.resolve(handle) {
+            Ok(ResolvedHandle::CurrentThread) => return SvcResponse::err(ResultCode::KERNEL_BUSY),
+            Ok(ResolvedHandle::Object(h)) if h == caller => {
+                return SvcResponse::err(ResultCode::KERNEL_BUSY);
+            }
+            Ok(ResolvedHandle::Object(h)) => h,
+            Ok(ResolvedHandle::CurrentProcess) | Err(_) => {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+        };
+        let Some(thread) = self.objects.get(obj_h).ok().and_then(KObject::as_thread) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if thread.state == ThreadState::Terminated {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        match activity {
+            ThreadActivity::Paused => {
+                result_to_empty_response(self.scheduler.pause_thread(&mut self.objects, obj_h))
+            }
+            ThreadActivity::Runnable => {
+                result_to_empty_response(self.scheduler.resume_thread(&mut self.objects, obj_h))
+            }
+        }
+    }
+
+    fn handle_get_thread_context3(&self, caller: KernelObjectHandle, handle: u32) -> SvcResponse {
+        let obj_h = match self.handle_table.resolve(handle) {
+            Ok(ResolvedHandle::CurrentThread) => return SvcResponse::err(ResultCode::KERNEL_BUSY),
+            Ok(ResolvedHandle::Object(h)) if h == caller => {
+                return SvcResponse::err(ResultCode::KERNEL_BUSY);
+            }
+            Ok(ResolvedHandle::Object(h)) => h,
+            Ok(ResolvedHandle::CurrentProcess) | Err(_) => {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+        };
+        let Some(thread) = self.objects.get(obj_h).ok().and_then(KObject::as_thread) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if thread.state == ThreadState::Terminated || !self.scheduler.is_paused(obj_h) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        let mut ctx = Box::new([0_u8; 0x320]);
+        write_ctx_u64(ctx.as_mut_slice(), 0x00, thread.arg);
+        write_ctx_u64(ctx.as_mut_slice(), 0xF8, thread.stack_top.get());
+        write_ctx_u64(ctx.as_mut_slice(), 0x100, thread.entry.get());
+        SvcResponse::ok(SvcPayload::ThreadContext(ctx))
     }
 
     fn handle_create_thread(&mut self, params: ThreadCreateParams) -> SvcResponse {
@@ -1723,6 +2219,52 @@ impl KernelState {
                 Ok(_) => SvcResponse::ok(SvcPayload::None),
                 Err(rc) => SvcResponse::err(rc),
             },
+            SvcRequest::WaitForAddress {
+                addr,
+                arb_type,
+                value,
+                timeout_ns,
+            } => {
+                let Some(kind) = ArbitrationType::from_raw(arb_type) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                result_to_empty_response(wait_for_address(
+                    &mut self.scheduler,
+                    &mut self.objects,
+                    mem,
+                    WaitForAddressParams {
+                        current_thread: caller,
+                        addr,
+                        arb_type: kind,
+                        value,
+                        timeout_ns,
+                        now_tick: self.system_tick,
+                        platform: self.platform,
+                    },
+                ))
+            }
+            SvcRequest::SignalToAddress {
+                addr,
+                signal_type,
+                value,
+                count,
+            } => {
+                let Some(kind) = SignalType::from_raw(signal_type) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                match signal_to_address(
+                    &mut self.scheduler,
+                    &mut self.objects,
+                    mem,
+                    addr,
+                    kind,
+                    value,
+                    count,
+                ) {
+                    Ok(_) => SvcResponse::ok(SvcPayload::None),
+                    Err(rc) => SvcResponse::err(rc),
+                }
+            }
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
@@ -1744,6 +2286,22 @@ impl KernelState {
             SvcRequest::SendSyncRequest { session_handle } => {
                 self.handle_send_sync_request(session_handle)
             }
+            SvcRequest::SendSyncRequestWithUserBuffer {
+                message_buffer,
+                message_buffer_size,
+                session_handle,
+            } => self.handle_send_sync_request_with_user_buffer(
+                message_buffer,
+                message_buffer_size,
+                session_handle,
+            ),
+            SvcRequest::GetResourceLimitLimitValue { handle, resource } => {
+                self.handle_get_resource_limit_limit_value(handle, resource)
+            }
+            SvcRequest::GetResourceLimitCurrentValue { handle, resource } => {
+                self.handle_get_resource_limit_current_value(handle, resource)
+            }
+            SvcRequest::SynchronizePreemptionState => SvcResponse::ok(SvcPayload::None),
             SvcRequest::GetProcessId { handle } => match self.handle_table.resolve(handle) {
                 Ok(ResolvedHandle::CurrentProcess | ResolvedHandle::CurrentThread) => {
                     SvcResponse::ok(SvcPayload::U64(self.process_id))
@@ -1858,11 +2416,15 @@ impl KernelState {
                 reclaim_object = true;
                 release_paired_readable = Some(w.readable_event);
             }
+            Ok(KObject::TransferMemory(_)) => {
+                reclaim_object = true;
+                let _ = self.mapped_transfer_memories.remove(&obj_h);
+            }
             Ok(
                 KObject::Event(_)
-                | KObject::TransferMemory(_)
                 | KObject::SharedMemory(_)
-                | KObject::ClientPort(_),
+                | KObject::ClientPort(_)
+                | KObject::ResourceLimit(_),
             ) => {
                 reclaim_object = true;
             }
@@ -1958,9 +2520,98 @@ impl KernelState {
         }
     }
 
-    fn handle_get_info(
+    fn handle_send_sync_request_with_user_buffer(
         &self,
-        _caller: KernelObjectHandle,
+        message_buffer: GuestVAddr,
+        message_buffer_size: ByteLen,
+        session_handle: u32,
+    ) -> SvcResponse {
+        if (message_buffer.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if message_buffer_size.is_zero() || (message_buffer_size.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = message_buffer.get().checked_add(message_buffer_size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        let Ok(runs) = self
+            .page_table
+            .translate_va(message_buffer, message_buffer_size)
+        else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if runs
+            .iter()
+            .any(|seg| !seg.permission.contains(MemoryPermission::READ_WRITE))
+        {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        self.handle_send_sync_request(session_handle)
+    }
+
+    fn handle_get_resource_limit_limit_value(&self, handle: u32, raw_resource: u32) -> SvcResponse {
+        let Some(resource) = LimitableResource::from_raw(raw_resource) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Ok(KObject::ResourceLimit(rl)) = self.objects.get(obj_h) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let idx = resource as usize;
+        let val = rl.limits.get(idx).copied().unwrap_or(0);
+        SvcResponse::ok(SvcPayload::U64(val.cast_unsigned()))
+    }
+
+    fn handle_get_resource_limit_current_value(
+        &self,
+        handle: u32,
+        raw_resource: u32,
+    ) -> SvcResponse {
+        let Some(resource) = LimitableResource::from_raw(raw_resource) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Ok(KObject::ResourceLimit(_)) = self.objects.get(obj_h) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let current = match resource {
+            LimitableResource::PhysicalMemoryMax => {
+                i64::try_from(self.page_table.used_memory_size().get()).unwrap_or(i64::MAX)
+            }
+            LimitableResource::ThreadCountMax => i64::from(self.active_thread_count),
+            LimitableResource::EventCountMax => self.count_objects(|o| o.as_event().is_some()),
+            LimitableResource::TransferMemoryCountMax => {
+                self.count_objects(|o| matches!(o, KObject::TransferMemory(_)))
+            }
+            LimitableResource::SessionCountMax => {
+                self.count_objects(|o| matches!(o, KObject::ClientSession(_)))
+            }
+        };
+        SvcResponse::ok(SvcPayload::U64(current.cast_unsigned()))
+    }
+
+    fn count_objects(&self, mut pred: impl FnMut(&KObject) -> bool) -> i64 {
+        let mut count = 0_i64;
+        let _ = self.objects.try_for_each(|_, obj| {
+            if pred(obj) {
+                count = count.saturating_add(1);
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        count
+    }
+
+    fn handle_get_info(
+        &mut self,
+        caller: KernelObjectHandle,
         raw_info_type: u32,
         handle: u32,
         info_sub_id: u64,
@@ -1979,6 +2630,88 @@ impl KernelState {
             let entropy = 0x5649_4245_5244_454Eu64.wrapping_mul(info_sub_id.wrapping_add(1))
                 ^ self.program_id.get();
             return SvcResponse::ok(SvcPayload::U64(entropy));
+        }
+
+        if info_type == InfoType::ResourceLimit {
+            if handle != INVALID_GUEST_HANDLE {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+            if info_sub_id != 0 {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+            }
+            let rl_handle = if let Some(h) = self.resource_limit_handle {
+                h
+            } else {
+                let obj_cap = i64::from(self.max_threads.max(256));
+                let rl = KResourceLimit {
+                    limits: [
+                        i64::try_from(self.page_table.application_memory_limit().get())
+                            .unwrap_or(i64::MAX),
+                        i64::from(self.max_threads),
+                        obj_cap,
+                        obj_cap,
+                        obj_cap,
+                    ],
+                };
+                let Ok(h) = self.objects.insert(KObject::ResourceLimit(rl)) else {
+                    return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                };
+                self.service_ref_counts.insert(h, 1);
+                self.resource_limit_handle = Some(h);
+                h
+            };
+            return match self.insert_guest_handle(rl_handle) {
+                Ok(gh) => SvcResponse::ok(SvcPayload::U64(u64::from(gh.raw()))),
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            };
+        }
+
+        if info_type == InfoType::IdleTickCount {
+            let core_valid =
+                info_sub_id == u64::MAX || info_sub_id < u64::from(self.platform.application_cores);
+            if !core_valid {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+            }
+            if handle != INVALID_GUEST_HANDLE {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+            return SvcResponse::ok(SvcPayload::U64(0));
+        }
+
+        if info_type == InfoType::InitialProcessIdRange {
+            if handle != INVALID_GUEST_HANDLE {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+            return match info_sub_id {
+                0 => SvcResponse::ok(SvcPayload::U64(0)),
+                1 => SvcResponse::ok(SvcPayload::U64(64)),
+                _ => SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION),
+            };
+        }
+
+        if info_type == InfoType::ThreadTickCount {
+            let core_valid =
+                info_sub_id == u64::MAX || info_sub_id < u64::from(self.platform.application_cores);
+            if !core_valid {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+            }
+            let Ok(obj_h) = self.resolve_thread_handle(caller, handle) else {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            };
+            let Some(thread) = self.objects.get(obj_h).ok().and_then(KObject::as_thread) else {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            };
+            let ticks = if obj_h == caller
+                && (info_sub_id == u64::MAX
+                    || thread
+                        .current_core
+                        .is_some_and(|c| u64::from(c) == info_sub_id))
+            {
+                self.system_tick
+            } else {
+                0
+            };
+            return SvcResponse::ok(SvcPayload::U64(ticks));
         }
 
         if info_sub_id != 0 {
@@ -2005,9 +2738,18 @@ impl KernelState {
                 self.page_table.application_memory_limit().get()
             }
             InfoType::UsedMemorySize | InfoType::UsedNonSystemMemorySize => {
-                self.page_table.current_heap_size().get()
+                self.page_table.used_memory_size().get()
             }
-            InfoType::DebuggerAttached | InfoType::RandomEntropy => 0,
+            InfoType::DebuggerAttached
+            | InfoType::RandomEntropy
+            | InfoType::ResourceLimit
+            | InfoType::IdleTickCount
+            | InfoType::SystemResourceSizeTotal
+            | InfoType::SystemResourceSizeUsed
+            | InfoType::InitialProcessIdRange
+            | InfoType::UserExceptionContextAddress
+            | InfoType::ThreadTickCount
+            | InfoType::AliasRegionExtraSize => 0,
             InfoType::AslrRegionAddress => self.page_table.aslr_region().start.get(),
             InfoType::AslrRegionSize => self.page_table.aslr_region().size.get(),
             InfoType::StackRegionAddress => self.page_table.stack_region().start.get(),
@@ -2034,7 +2776,13 @@ impl KernelState {
     }
 }
 
-const fn result_to_empty_response(res: Result<(), ResultCode>) -> SvcResponse {
+fn write_ctx_u64(buf: &mut [u8], offset: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn result_to_empty_response(res: Result<(), ResultCode>) -> SvcResponse {
     match res {
         Ok(()) => SvcResponse::ok(SvcPayload::None),
         Err(rc) => SvcResponse::err(rc),
@@ -2425,6 +3173,21 @@ mod tests {
             SvcId::OutputDebugString,
             SvcId::GetInfo,
             SvcId::CreateEvent,
+            SvcId::SendSyncRequestWithUserBuffer,
+            SvcId::FlushEntireDataCache,
+            SvcId::FlushDataCache,
+            SvcId::MapPhysicalMemory,
+            SvcId::UnmapPhysicalMemory,
+            SvcId::GetResourceLimitLimitValue,
+            SvcId::GetResourceLimitCurrentValue,
+            SvcId::SetThreadActivity,
+            SvcId::GetThreadContext3,
+            SvcId::WaitForAddress,
+            SvcId::SignalToAddress,
+            SvcId::SynchronizePreemptionState,
+            SvcId::MapTransferMemory,
+            SvcId::UnmapTransferMemory,
+            SvcId::FlushProcessDataCache,
         ];
         for id in all_svcs {
             assert_eq!(SvcId::from_imm(id.as_u8()), Some(id));
@@ -4961,5 +5724,284 @@ mod tests {
         let fail_obj_full = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
         assert_eq!(fail_obj_full.result, ResultCode::KERNEL_OUT_OF_RESOURCE);
         assert_eq!(k2.objects().len(), 3);
+    }
+
+    #[test]
+    fn new_svcs_and_get_info_types_validate_and_dispatch() {
+        use crate::kernel_objects::{LimitableResource, ThreadActivity};
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        // InfoType::ResourceLimit + GetResourceLimitLimitValue / CurrentValue.
+        let rl_resp = get_info(&mut k, main_t, InfoType::ResourceLimit as u32, 0, 0);
+        assert_eq!(rl_resp.result, ResultCode::SUCCESS);
+        let SvcPayload::U64(rl_raw) = rl_resp.payload else {
+            panic!("expected U64 handle");
+        };
+        let rl_handle = u32::try_from(rl_raw).unwrap();
+        let lim = k.dispatch_svc(
+            main_t,
+            SvcRequest::GetResourceLimitLimitValue {
+                handle: rl_handle,
+                resource: LimitableResource::ThreadCountMax as u32,
+            },
+            None,
+        );
+        assert_eq!(lim.result, ResultCode::SUCCESS);
+        assert_eq!(lim.payload, SvcPayload::U64(64));
+        let cur = k.dispatch_svc(
+            main_t,
+            SvcRequest::GetResourceLimitCurrentValue {
+                handle: rl_handle,
+                resource: LimitableResource::ThreadCountMax as u32,
+            },
+            None,
+        );
+        assert_eq!(cur.result, ResultCode::SUCCESS);
+        assert_eq!(cur.payload, SvcPayload::U64(1));
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::GetResourceLimitLimitValue {
+                    handle: rl_handle,
+                    resource: 99,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        // New GetInfo types: IdleTickCount, SystemResourceSizeTotal/Used, InitialProcessIdRange,
+        // UserExceptionContextAddress, ThreadTickCount, AliasRegionExtraSize.
+        assert_eq!(
+            get_info(
+                &mut k,
+                main_t,
+                InfoType::IdleTickCount as u32,
+                0,
+                u64::MAX
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            get_info(&mut k, main_t, InfoType::IdleTickCount as u32, 0, 99).result,
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+        assert_eq!(
+            get_info(
+                &mut k,
+                main_t,
+                InfoType::InitialProcessIdRange as u32,
+                0,
+                1
+            )
+            .payload,
+            SvcPayload::U64(64)
+        );
+        k.set_system_tick(777);
+        assert_eq!(
+            get_info(
+                &mut k,
+                main_t,
+                InfoType::ThreadTickCount as u32,
+                PSEUDO_HANDLE_CURRENT_THREAD,
+                u64::MAX,
+            )
+            .payload,
+            SvcPayload::U64(777)
+        );
+        for ty in [
+            InfoType::SystemResourceSizeTotal,
+            InfoType::SystemResourceSizeUsed,
+            InfoType::UserExceptionContextAddress,
+            InfoType::AliasRegionExtraSize,
+        ] {
+            assert_eq!(
+                get_info(&mut k, main_t, ty as u32, PSEUDO_HANDLE_CURRENT_PROCESS, 0).result,
+                ResultCode::SUCCESS
+            );
+        }
+
+        // FlushEntireDataCache, FlushDataCache, FlushProcessDataCache, SynchronizePreemptionState.
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::FlushEntireDataCache, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::SynchronizePreemptionState, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::FlushDataCache {
+                    addr: GuestVAddr::new(0x1000),
+                    size: ByteLen::ZERO,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::FlushProcessDataCache {
+                    handle: PSEUDO_HANDLE_CURRENT_PROCESS,
+                    addr: GuestVAddr::new(0x1000),
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // SetThreadActivity & GetThreadContext3 on a second thread.
+        let t2_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: GuestVAddr::new(HOS_ASLR_START_39),
+                arg: 0xDEAD_BEEF,
+                stack_top: GuestVAddr::new(0x1_0000_0000),
+                tls_addr: GuestVAddr::new(0x1_0001_0000),
+                priority: 44,
+                ideal_core: 1,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(t2_gh) = t2_resp.payload else {
+            panic!("expected thread handle");
+        };
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadActivity {
+                    handle: PSEUDO_HANDLE_CURRENT_THREAD,
+                    activity: ThreadActivity::Paused as u32,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_BUSY
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::GetThreadContext3 {
+                    out_context: GuestVAddr::new(0x2000_0000),
+                    handle: t2_gh.raw(),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadActivity {
+                    handle: t2_gh.raw(),
+                    activity: ThreadActivity::Paused as u32,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let ctx_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::GetThreadContext3 {
+                out_context: GuestVAddr::new(0x2000_0000),
+                handle: t2_gh.raw(),
+            },
+            None,
+        );
+        assert_eq!(ctx_resp.result, ResultCode::SUCCESS);
+        assert!(matches!(ctx_resp.payload, SvcPayload::ThreadContext(_)));
+
+        // MapTransferMemory & UnmapTransferMemory.
+        let src_va = GuestVAddr::new(HOS_ASLR_START_39);
+        let res = k
+            .page_table_mut()
+            .reserve_fresh_pages(
+                src_va,
+                GuestPAddr::new(0x100_0000),
+                ByteLen::new(0x1000),
+                MemoryState::CodeData,
+                MemoryPermission::READ_WRITE,
+                viberden_memory_model::KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let batch = k
+            .page_table_mut()
+            .commit_fresh_pages(
+                res,
+                crate::page_table::ZeroedPhysicalReceipt {
+                    paddr: res.paddr,
+                    len: res.len,
+                    kind: res.zero_kind,
+                },
+            )
+            .unwrap();
+        k.published_page_table_mut().apply_batch(&batch).unwrap();
+
+        let SvcPayload::Handle(tmem_gh) = k
+            .dispatch_svc(
+                main_t,
+                SvcRequest::CreateTransferMemory {
+                    addr: src_va,
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .payload
+        else {
+            panic!("expected tmem handle");
+        };
+        let dst_va = GuestVAddr::new(
+            k.page_table()
+                .aslr_region()
+                .start
+                .get()
+                .saturating_add(0x100_0000),
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapTransferMemory {
+                    handle: tmem_gh.raw(),
+                    addr: dst_va,
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let (q_info, _) = k.page_table().query_memory(dst_va);
+        assert_eq!(q_info.state(), Some(MemoryState::SharedTransferred));
+        assert_eq!(q_info.permission, MemoryPermission::READ_WRITE);
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::UnmapTransferMemory {
+                    handle: tmem_gh.raw(),
+                    addr: dst_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
     }
 }

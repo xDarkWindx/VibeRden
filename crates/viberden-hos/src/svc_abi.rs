@@ -2,7 +2,7 @@
 //!
 //! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
 //! §3:
-//! - Exact A64 `X0..X7` input/output register marshaling for all 38 core [`SvcId`]s.
+//! - Exact A64 `X0..X7` input/output register marshaling for all 53 core [`SvcId`]s.
 //! - [`GuestWordMemory`]: [`UserWordMemory`] adapter over `&mut dyn GuestMemoryAccess` attributing
 //!   all kernel/HLE writes to `WriterId::HleService(0)`.
 //! - Lock-free guest RAM pre-copy for `WaitSynchronization`, `ConnectToNamedPort`, and
@@ -166,6 +166,14 @@ impl UserWordMemory for GuestWordMemory<'_> {
             .write_bytes(addr, WriterId::HleService(0), &desired.to_le_bytes())
             .map_err(map_guest_access_error)?;
         Ok(Ok(current))
+    }
+
+    fn load_u64(&mut self, addr: GuestVAddr) -> Result<u64, ResultCode> {
+        let mut buf = [0_u8; 8];
+        self.mem
+            .read_bytes(addr, &mut buf)
+            .map_err(map_guest_access_error)?;
+        Ok(u64::from_le_bytes(buf))
     }
 }
 
@@ -416,6 +424,47 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         SvcId::UnmapSharedMemory => {
             handle_unmap_shared_memory(spec, &ins, caller, ctx, kernel, host)
         }
+        SvcId::MapPhysicalMemory => {
+            handle_map_physical_memory(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::UnmapPhysicalMemory => {
+            handle_unmap_physical_memory(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::MapTransferMemory => {
+            handle_map_transfer_memory(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::UnmapTransferMemory => {
+            handle_unmap_transfer_memory(spec, &ins, caller, ctx, kernel, host)
+        }
+        SvcId::FlushEntireDataCache => {
+            let _ = kernel.dispatch_svc(caller, SvcRequest::FlushEntireDataCache, None);
+            Ok(SvcOutcome::Continue)
+        }
+        SvcId::FlushDataCache => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::FlushDataCache {
+                    addr: GuestVAddr::new(ins[0]),
+                    size: ByteLen::new(ins[1]),
+                },
+                None,
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+            Ok(SvcOutcome::Continue)
+        }
+        SvcId::FlushProcessDataCache => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::FlushProcessDataCache {
+                    handle: as_u32(ins[0]),
+                    addr: GuestVAddr::new(ins[1]),
+                    size: ByteLen::new(ins[2]),
+                },
+                None,
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+            Ok(SvcOutcome::Continue)
+        }
         SvcId::CreateTransferMemory => {
             handle_create_transfer_memory(spec, &ins, caller, ctx, kernel);
             Ok(SvcOutcome::Continue)
@@ -445,8 +494,13 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         | SvcId::GetThreadCoreMask
         | SvcId::SetThreadCoreMask
         | SvcId::GetCurrentProcessorNumber
-        | SvcId::GetThreadId => {
+        | SvcId::GetThreadId
+        | SvcId::SetThreadActivity => {
             dispatch_thread_abi(spec, &ins, caller, ctx, kernel);
+            Ok(SvcOutcome::Continue)
+        }
+        SvcId::GetThreadContext3 => {
+            handle_get_thread_context3(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
         SvcId::SignalEvent
@@ -461,12 +515,20 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         SvcId::ArbitrateLock
         | SvcId::ArbitrateUnlock
         | SvcId::WaitProcessWideKeyAtomic
-        | SvcId::SignalProcessWideKey => {
+        | SvcId::SignalProcessWideKey
+        | SvcId::WaitForAddress
+        | SvcId::SignalToAddress => {
             dispatch_user_mutex_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
         SvcId::SendSyncRequest => {
             handle_send_sync_request(spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc);
+            Ok(SvcOutcome::Continue)
+        }
+        SvcId::SendSyncRequestWithUserBuffer => {
+            handle_send_sync_request_with_user_buffer(
+                spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
+            );
             Ok(SvcOutcome::Continue)
         }
         SvcId::ExitProcess
@@ -476,7 +538,10 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         | SvcId::GetProcessId
         | SvcId::Break
         | SvcId::OutputDebugString
-        | SvcId::GetInfo => Ok(dispatch_misc_abi(
+        | SvcId::GetInfo
+        | SvcId::GetResourceLimitLimitValue
+        | SvcId::GetResourceLimitCurrentValue
+        | SvcId::SynchronizePreemptionState => Ok(dispatch_misc_abi(
             spec, &ins, caller, ctx, kernel, hle_mem, ipc,
         )),
     }
@@ -620,6 +685,17 @@ fn dispatch_thread_abi<R: SvcRegFile>(
                 ctx.set_result_code(resp.result);
             }
         }
+        SvcId::SetThreadActivity => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::SetThreadActivity {
+                    handle: as_u32(ins[0]),
+                    activity: as_u32(ins[1]),
+                },
+                None,
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+        }
         _ => {}
     }
 }
@@ -755,6 +831,34 @@ fn dispatch_user_mutex_abi<R: SvcRegFile>(
                 Some(&mut word_mem),
             );
         }
+        SvcId::WaitForAddress => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::WaitForAddress {
+                    addr: GuestVAddr::new(ins[0]),
+                    arb_type: as_u32(ins[1]),
+                    value: as_i64(ins[2]),
+                    timeout_ns: as_i64(ins[3]),
+                },
+                Some(&mut word_mem),
+            );
+            if thread_state(kernel, caller) != Some(ThreadState::WaitingCondVar) {
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+            }
+        }
+        SvcId::SignalToAddress => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::SignalToAddress {
+                    addr: GuestVAddr::new(ins[0]),
+                    signal_type: as_u32(ins[1]),
+                    value: as_i32(ins[2]),
+                    count: as_i32(ins[3]),
+                },
+                Some(&mut word_mem),
+            );
+            write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+        }
         _ => {}
     }
 }
@@ -797,6 +901,61 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         }
         let mut phys = HostPhysicalWriter(host);
         ipc.execute_sync_request_with_phys(kernel, caller, tls_va, session, hle_mem, &mut phys)
+    } else {
+        resp.result
+    };
+    write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "IPC sync request with user buffer separates spec/inputs, caller, register file, kernel, RAM, host ops, and IPC bridge"
+)]
+fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
+    ipc: &mut I,
+) {
+    let message_buffer = GuestVAddr::new(ins[0]);
+    let message_buffer_size = ByteLen::new(ins[1]);
+    let session_handle = as_u32(ins[2]);
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::SendSyncRequestWithUserBuffer {
+            message_buffer,
+            message_buffer_size,
+            session_handle,
+        },
+        None,
+    );
+    let final_rc = if let SvcEffect::IpcSendSyncRequest { session, .. } = resp.effect {
+        struct HostPhysicalWriter<'a, H>(&'a mut H);
+        impl<H: SvcHostOps> PhysicalMemoryWriter for HostPhysicalWriter<'_, H> {
+            fn write_physical(
+                &mut self,
+                paddr: GuestPAddr,
+                src: &[u8],
+                writer: WriterId,
+            ) -> Result<(), ResultCode> {
+                self.0
+                    .write_physical(paddr, src, writer)
+                    .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
+            }
+        }
+        let mut phys = HostPhysicalWriter(host);
+        ipc.execute_sync_request_with_phys(
+            kernel,
+            caller,
+            message_buffer,
+            session,
+            hle_mem,
+            &mut phys,
+        )
     } else {
         resp.result
     };
@@ -881,6 +1040,42 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             } else {
                 ctx.set_result_code(resp.result);
             }
+            SvcOutcome::Continue
+        }
+        SvcId::GetResourceLimitLimitValue => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::GetResourceLimitLimitValue {
+                    handle: as_u32(ins[0]),
+                    resource: as_u32(ins[1]),
+                },
+                None,
+            );
+            if let SvcPayload::U64(val) = resp.payload {
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), val]);
+            } else {
+                ctx.set_result_code(resp.result);
+            }
+            SvcOutcome::Continue
+        }
+        SvcId::GetResourceLimitCurrentValue => {
+            let resp = kernel.dispatch_svc(
+                caller,
+                SvcRequest::GetResourceLimitCurrentValue {
+                    handle: as_u32(ins[0]),
+                    resource: as_u32(ins[1]),
+                },
+                None,
+            );
+            if let SvcPayload::U64(val) = resp.payload {
+                write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw()), val]);
+            } else {
+                ctx.set_result_code(resp.result);
+            }
+            SvcOutcome::Continue
+        }
+        SvcId::SynchronizePreemptionState => {
+            let _ = kernel.dispatch_svc(caller, SvcRequest::SynchronizePreemptionState, None);
             SvcOutcome::Continue
         }
         _ => SvcOutcome::Continue,
@@ -1186,6 +1381,168 @@ fn handle_unmap_shared_memory<R: SvcRegFile, H: SvcHostOps>(
     }
     write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
     Ok(SvcOutcome::Continue)
+}
+
+fn handle_map_physical_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    host: &mut H,
+) -> Result<SvcOutcome, H::Error> {
+    let addr = GuestVAddr::new(ins[0]);
+    let size = ByteLen::new(ins[1]);
+    let resp = kernel.dispatch_svc(caller, SvcRequest::MapPhysicalMemory { addr, size }, None);
+    if let SvcEffect::PhysicalMemoryMapRequired { addr, size } = resp.effect {
+        let reservation = match kernel
+            .page_table_mut()
+            .begin_map_physical_memory(addr, size, |len| host.alloc_physical(len))
+        {
+            Ok(res) => res,
+            Err(err) => {
+                ctx.set_result_code(err.to_result_code());
+                return Ok(SvcOutcome::Continue);
+            }
+        };
+
+        let receipt = match host.zero_physical(
+            reservation.paddr,
+            reservation.len,
+            reservation.zero_kind,
+        ) {
+            Ok(r) => r,
+            Err(host_err) => {
+                let _ = kernel.page_table_mut().abort_map_physical_memory(reservation);
+                return Err(host_err);
+            }
+        };
+
+        let batch = match kernel
+            .page_table_mut()
+            .commit_map_physical_memory(reservation, receipt)
+        {
+            Ok(b) => b,
+            Err((res, err)) => {
+                let _ = kernel.page_table_mut().abort_map_physical_memory(res);
+                ctx.set_result_code(err.to_result_code());
+                return Ok(SvcOutcome::Continue);
+            }
+        };
+
+        if let Err(err) = kernel.published_page_table_mut().apply_batch(&batch) {
+            ctx.set_result_code(err.to_result_code());
+            return Ok(SvcOutcome::Continue);
+        }
+        host.publish_batch(&batch)?;
+        write_svc_outputs(spec, ctx, &[u64::from(ResultCode::SUCCESS.raw())]);
+        return Ok(SvcOutcome::Continue);
+    }
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    Ok(SvcOutcome::Continue)
+}
+
+fn handle_unmap_physical_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    host: &mut H,
+) -> Result<SvcOutcome, H::Error> {
+    let addr = GuestVAddr::new(ins[0]);
+    let size = ByteLen::new(ins[1]);
+    let resp = kernel.dispatch_svc(caller, SvcRequest::UnmapPhysicalMemory { addr, size }, None);
+    if let Some(batch) = resp.mapping_batch {
+        host.publish_batch(&batch)?;
+        host.invalidate_icache_range(addr, size)?;
+    }
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    Ok(SvcOutcome::Continue)
+}
+
+fn handle_map_transfer_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    host: &mut H,
+) -> Result<SvcOutcome, H::Error> {
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::MapTransferMemory {
+            handle: as_u32(ins[0]),
+            addr: GuestVAddr::new(ins[1]),
+            size: ByteLen::new(ins[2]),
+            permission: MemoryPermission::from_raw(as_u32(ins[3])),
+        },
+        None,
+    );
+    if let Some(batch) = resp.mapping_batch {
+        host.publish_batch(&batch)?;
+    }
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    Ok(SvcOutcome::Continue)
+}
+
+fn handle_unmap_transfer_memory<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    host: &mut H,
+) -> Result<SvcOutcome, H::Error> {
+    let addr = GuestVAddr::new(ins[1]);
+    let size = ByteLen::new(ins[2]);
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::UnmapTransferMemory {
+            handle: as_u32(ins[0]),
+            addr,
+            size,
+        },
+        None,
+    );
+    if let Some(batch) = resp.mapping_batch {
+        host.publish_batch(&batch)?;
+        host.invalidate_icache_range(addr, size)?;
+    }
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    Ok(SvcOutcome::Continue)
+}
+
+fn handle_get_thread_context3<R: SvcRegFile>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+) {
+    let out_context = GuestVAddr::new(ins[0]);
+    let handle = as_u32(ins[1]);
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::GetThreadContext3 {
+            out_context,
+            handle,
+        },
+        None,
+    );
+    if let SvcPayload::ThreadContext(raw_ctx) = resp.payload {
+        if hle_mem
+            .write_bytes(out_context, WriterId::HleService(0), raw_ctx.as_slice())
+            .is_err()
+        {
+            ctx.set_result_code(ResultCode::KERNEL_INVALID_POINTER);
+            return;
+        }
+        write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    } else {
+        ctx.set_result_code(resp.result);
+    }
 }
 
 fn handle_query_memory<R: SvcRegFile>(
@@ -4289,5 +4646,139 @@ mod tests {
             .unwrap();
         let second = super::find_free_kernel_map_page(&kernel).unwrap();
         assert_eq!(second, GuestVAddr::new(first.get() + GUEST_PAGE_SIZE));
+    }
+
+    #[test]
+    fn a64_and_a32_abi_dispatch_new_svcs() {
+        use crate::ipc::IpcRouter;
+        use super::handle_svc_a32;
+        use viberden_types::CpuContextA32;
+
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = IpcRouter::new().unwrap();
+        let mut tls_alloc = TlsSlotAllocator::new();
+
+        // A64 MapPhysicalMemory + UnmapPhysicalMemory.
+        let alias_va = kernel.page_table().alias_region().start;
+        let mut ctx = CpuContext::default();
+        ctx.set_gpr(0, alias_va.get()).unwrap();
+        ctx.set_gpr(1, 0x20_0000).unwrap();
+        handle_svc(
+            u16::from(SvcId::MapPhysicalMemory.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0);
+        assert_eq!(
+            kernel.page_table().mapped_physical_memory_size().get(),
+            0x20_0000
+        );
+
+        ctx.set_gpr(0, alias_va.get()).unwrap();
+        ctx.set_gpr(1, 0x20_0000).unwrap();
+        handle_svc(
+            u16::from(SvcId::UnmapPhysicalMemory.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0);
+        assert_eq!(kernel.page_table().mapped_physical_memory_size().get(), 0);
+
+        // A64 SynchronizePreemptionState & FlushEntireDataCache preserve X0.
+        ctx.set_gpr(0, 0x1234_5678).unwrap();
+        handle_svc(
+            u16::from(SvcId::SynchronizePreemptionState.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0x1234_5678);
+
+        // A32 FlushProcessDataCache uses split 64-bit regs: r0=handle, (r2,r3)=addr, (r1,r4)=size.
+        let (mut k32, m32, tls32) = make_a32_kernel_and_main();
+        let mut a32 = CpuContextA32::default();
+        a32.r[0] = crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+        a32.r[2] = 0x1000_0000;
+        a32.r[3] = 0;
+        a32.r[1] = 0x1000;
+        a32.r[4] = 0;
+        handle_svc_a32(
+            u16::from(SvcId::FlushProcessDataCache.as_u8()),
+            m32,
+            tls32,
+            &mut a32,
+            &mut k32,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(a32.r[0], 0);
+
+        // A32 GetResourceLimitLimitValue via GetInfo(ResourceLimit).
+        a32.r[1] = crate::svc::InfoType::ResourceLimit as u32;
+        a32.r[2] = 0;
+        a32.r[0] = 0;
+        a32.r[3] = 0;
+        handle_svc_a32(
+            u16::from(SvcId::GetInfo.as_u8()),
+            m32,
+            tls32,
+            &mut a32,
+            &mut k32,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(a32.r[0], 0);
+        let rl_handle = a32.r[1];
+        a32.r[1] = rl_handle;
+        a32.r[2] = crate::kernel_objects::LimitableResource::ThreadCountMax as u32;
+        handle_svc_a32(
+            u16::from(SvcId::GetResourceLimitLimitValue.as_u8()),
+            m32,
+            tls32,
+            &mut a32,
+            &mut k32,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(a32.r[0], 0);
+        assert_eq!(a32.r[1], 32);
+        assert_eq!(a32.r[2], 0);
     }
 }

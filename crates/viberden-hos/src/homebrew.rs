@@ -317,14 +317,31 @@ const IMPLEMENTED_SVCS_LO: &[SvcId] = &[
     SvcId::GetSystemTick,
     SvcId::ConnectToNamedPort,
     SvcId::SendSyncRequest,
+    SvcId::SendSyncRequestWithUserBuffer,
     SvcId::GetProcessId,
     SvcId::GetThreadId,
     SvcId::Break,
     SvcId::OutputDebugString,
     SvcId::GetInfo,
+    SvcId::FlushEntireDataCache,
+    SvcId::FlushDataCache,
+    SvcId::MapPhysicalMemory,
+    SvcId::UnmapPhysicalMemory,
+    SvcId::GetResourceLimitLimitValue,
+    SvcId::GetResourceLimitCurrentValue,
+    SvcId::SetThreadActivity,
+    SvcId::GetThreadContext3,
+    SvcId::WaitForAddress,
+    SvcId::SignalToAddress,
+    SvcId::SynchronizePreemptionState,
 ];
 
-const IMPLEMENTED_SVCS_HI: &[SvcId] = &[SvcId::CreateEvent];
+const IMPLEMENTED_SVCS_HI: &[SvcId] = &[
+    SvcId::CreateEvent,
+    SvcId::MapTransferMemory,
+    SvcId::UnmapTransferMemory,
+    SvcId::FlushProcessDataCache,
+];
 
 const fn svc_bitmask(mut ids: &[SvcId], base: u8) -> u64 {
     let mut mask = 0_u64;
@@ -1064,10 +1081,12 @@ mod tests {
         assert_eq!(h0 & 1_u64, 0); // 0x00 is not an SVC
         assert_eq!(h0 & (1_u64 << 0x20), 0); // 0x20 not implemented
         assert_eq!(h0 & (1_u64 << 0x28), 0); // 0x28 not implemented
-        assert_eq!(h0.count_ones(), 37);
+        assert_eq!(h0.count_ones(), 49);
         assert_ne!(h1 & (1_u64 << (SvcId::CreateEvent as u8 - 64)), 0);
-        assert_eq!(h1, 1_u64 << 5);
-        assert_eq!(h1.count_ones(), 1);
+        assert_ne!(h1 & (1_u64 << (SvcId::MapTransferMemory as u8 - 64)), 0);
+        assert_ne!(h1 & (1_u64 << (SvcId::UnmapTransferMemory as u8 - 64)), 0);
+        assert_ne!(h1 & (1_u64 << (SvcId::FlushProcessDataCache as u8 - 64)), 0);
+        assert_eq!(h1.count_ones(), 4);
         assert_eq!(h2, 0);
     }
 

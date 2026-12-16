@@ -526,6 +526,7 @@ pub struct KPageTable {
     kernel_map_region: RegionBounds,
     application_memory_limit: ByteLen,
     current_heap_size: ByteLen,
+    mapped_physical_memory_size: ByteLen,
     max_regions: usize,
     high_water_regions: usize,
     capacity_rejections: u64,
@@ -628,6 +629,7 @@ impl KPageTable {
             kernel_map_region,
             application_memory_limit,
             current_heap_size: ByteLen::ZERO,
+            mapped_physical_memory_size: ByteLen::ZERO,
             max_regions: config.max_regions,
             high_water_regions: 0,
             capacity_rejections: 0,
@@ -734,6 +736,22 @@ impl KPageTable {
     #[must_use]
     pub const fn current_heap_size(&self) -> ByteLen {
         self.current_heap_size
+    }
+
+    /// Returns the currently mapped physical memory size in `alias_region` (`svcMapPhysicalMemory`).
+    #[must_use]
+    pub const fn mapped_physical_memory_size(&self) -> ByteLen {
+        self.mapped_physical_memory_size
+    }
+
+    /// Returns total used application memory (`current_heap_size + mapped_physical_memory_size`).
+    #[must_use]
+    pub const fn used_memory_size(&self) -> ByteLen {
+        ByteLen::new(
+            self.current_heap_size
+                .get()
+                .saturating_add(self.mapped_physical_memory_size.get()),
+        )
     }
 
     /// Returns the platform application memory pool limit in bytes.
@@ -1495,7 +1513,12 @@ impl KPageTable {
         if new_size <= self.current_heap_size {
             return Err(HeapGrowthError::pre_alloc(PageTableError::EmptyRange));
         }
-        let effective_limit = self.heap_region.size.min(self.application_memory_limit);
+        let available_pool = ByteLen::new(
+            self.application_memory_limit
+                .get()
+                .saturating_sub(self.mapped_physical_memory_size.get()),
+        );
+        let effective_limit = self.heap_region.size.min(available_pool);
         if new_size > effective_limit {
             return Err(HeapGrowthError::pre_alloc(PageTableError::OutOfMemory {
                 requested: new_size,
@@ -1698,6 +1721,280 @@ impl KPageTable {
                 released_physical,
             }),
         ))
+    }
+
+    /// Validates preconditions for `svcMapPhysicalMemory(addr, size)` without allocating physical
+    /// frames.
+    pub fn validate_map_physical_memory(
+        &self,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<(), PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if !self.alias_region.contains_range(addr, size) {
+            return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
+        }
+        if !self.is_range_completely_free(start, end) {
+            return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+        }
+        let used = self.used_memory_size().get();
+        let remaining = self.application_memory_limit.get().saturating_sub(used);
+        if size.get() > remaining {
+            return Err(PageTableError::OutOfMemory {
+                requested: size,
+                limit: ByteLen::new(remaining),
+            });
+        }
+        if self.regions.len().saturating_add(1) > self.max_regions {
+            return Err(PageTableError::CapacityExceeded {
+                max_regions: self.max_regions,
+            });
+        }
+        Ok(())
+    }
+
+    /// Step 1 of `svcMapPhysicalMemory`: validates `[addr, addr + size)` inside `alias_region`,
+    /// checks the application memory pool limit, allocates physical backing via `alloc_paddr`,
+    /// and reserves `PendingZero`.
+    pub fn begin_map_physical_memory(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        alloc_paddr: impl FnOnce(ByteLen) -> Option<GuestPAddr>,
+    ) -> Result<FreshMapReservation, HeapGrowthError> {
+        self.validate_map_physical_memory(addr, size)
+            .map_err(HeapGrowthError::pre_alloc)?;
+        self.check_capacity(self.regions.len().saturating_add(1))
+            .map_err(HeapGrowthError::pre_alloc)?;
+
+        let remaining = self
+            .application_memory_limit
+            .get()
+            .saturating_sub(self.used_memory_size().get());
+        let Some(paddr) = alloc_paddr(size) else {
+            return Err(HeapGrowthError::pre_alloc(PageTableError::OutOfMemory {
+                requested: size,
+                limit: ByteLen::new(remaining),
+            }));
+        };
+
+        self.reserve_fresh_pages(
+            addr,
+            paddr,
+            size,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+            KernelZeroKind::FreshAllocationZero,
+        )
+        .map_err(|error| HeapGrowthError {
+            error,
+            unmapped_paddr: Some(paddr),
+        })
+    }
+
+    /// Step 3 (success) of `svcMapPhysicalMemory`: commits `reservation` and updates
+    /// `mapped_physical_memory_size`.
+    pub fn commit_map_physical_memory(
+        &mut self,
+        reservation: FreshMapReservation,
+        receipt: ZeroedPhysicalReceipt,
+    ) -> Result<MappingChangeBatch, (FreshMapReservation, PageTableError)> {
+        let batch = self.commit_fresh_pages(reservation, receipt)?;
+        self.mapped_physical_memory_size = ByteLen::new(
+            self.mapped_physical_memory_size
+                .get()
+                .saturating_add(reservation.len.get()),
+        );
+        Ok(batch)
+    }
+
+    /// Step 3 (failure) of `svcMapPhysicalMemory`: aborts `reservation` cleanly.
+    pub fn abort_map_physical_memory(
+        &mut self,
+        reservation: FreshMapReservation,
+    ) -> Result<MappingEpoch, PageTableError> {
+        self.abort_fresh_pages(reservation)
+    }
+
+    /// Implements `svcUnmapPhysicalMemory(addr, size)` inside `alias_region`.
+    pub fn unmap_physical_memory(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if !self.alias_region.contains_range(addr, size) {
+            return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
+        }
+
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            if run.region.state != MemoryState::Normal
+                || (run.region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end))
+            .saturating_sub(runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        let mut released_physical = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let _ = self.regions.remove(&run.va_start);
+            let range = (run.paddr, ByteLen::new(run.len));
+            physical_stamps.push(range);
+            released_physical.push(range);
+        }
+        self.mapped_physical_memory_size = ByteLen::new(
+            self.mapped_physical_memory_size
+                .get()
+                .saturating_sub(size.get()),
+        );
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: addr,
+                len: size,
+            }],
+            physical_stamps,
+            released_physical,
+        })
+    }
+
+    /// Maps physical runs from a `KTransferMemory` object at `[addr, addr + total_size)` with
+    /// `state` (`Transferred` or `SharedTransferred`) and `permission`.
+    pub fn map_transfer_memory(
+        &mut self,
+        addr: GuestVAddr,
+        runs: &[VaTranslation],
+        state: MemoryState,
+        permission: MemoryPermission,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        if !matches!(state, MemoryState::Transferred | MemoryState::SharedTransferred) {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr,
+                len: ByteLen::ZERO,
+            });
+        }
+        let total_bytes = runs
+            .iter()
+            .try_fold(0_u64, |acc, r| acc.checked_add(r.len.get()))
+            .ok_or(PageTableError::AddressOverflow {
+                addr,
+                len: ByteLen::new(u64::MAX),
+            })?;
+        let total_size = ByteLen::new(total_bytes);
+        let (start, end) = self.validate_page_aligned_range(addr, total_size)?;
+        if !self.can_contain(addr, total_size, state) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr,
+                len: total_size,
+            });
+        }
+        if !self.is_range_completely_free(start, end) {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr,
+                len: total_size,
+            });
+        }
+        self.check_capacity(self.regions.len().saturating_add(runs.len()))?;
+
+        let epoch = self.advance_epoch()?;
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        let mut cursor = start;
+
+        for run in runs {
+            self.regions.insert(
+                cursor,
+                VmRegion {
+                    len: run.len.get(),
+                    paddr: run.paddr,
+                    backing: RegionBacking::Mapped,
+                    state,
+                    permission,
+                    original_permission: MemoryPermission::NONE,
+                    attribute: MemoryAttribute::NONE,
+                    ipc_count: 0,
+                    device_count: 0,
+                },
+            );
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(cursor),
+                len: run.len,
+                paddr: run.paddr,
+                perms: permission,
+            });
+            physical_stamps.push((run.paddr, run.len));
+            cursor = cursor.saturating_add(run.len.get());
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
+    /// Unmaps a previously mapped `expected_state` (`Transferred` or `SharedTransferred`) range
+    /// `[addr, addr + size)`.
+    pub fn unmap_transfer_memory(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        expected_state: MemoryState,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if !self.can_contain(addr, size, expected_state) {
+            return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
+        }
+
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            if run.region.state != expected_state
+                || run.region.attribute != MemoryAttribute::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end))
+            .saturating_sub(runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let _ = self.regions.remove(&run.va_start);
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: addr,
+                len: size,
+            }],
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
     }
 
     /// Translates `[addr, addr + len)` directly against live `Mapped` regions.
@@ -4354,5 +4651,92 @@ mod tests {
             ),
             Some(GuestVAddr::new(limit - GUEST_PAGE_SIZE))
         );
+    }
+
+    #[test]
+    fn map_and_unmap_physical_memory_and_transfer_memory_enforce_bounds_and_pool_limits() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        let alias_va = pt.alias_region().start;
+        let map_size = ByteLen::new(0x20_0000);
+
+        // Outside alias_region fails with InvalidMemoryRegion.
+        let heap_va = pt.heap_region().start;
+        assert!(matches!(
+            pt.validate_map_physical_memory(heap_va, map_size),
+            Err(PageTableError::InvalidMemoryRegion { .. })
+        ));
+
+        // Misaligned address fails.
+        assert!(matches!(
+            pt.validate_map_physical_memory(
+                GuestVAddr::new(alias_va.get().saturating_add(4)),
+                map_size
+            ),
+            Err(PageTableError::MisalignedAddress { .. })
+        ));
+
+        // Exceeding application_memory_limit fails with OutOfMemory.
+        let over_pool = ByteLen::new(
+            pt.application_memory_limit()
+                .get()
+                .saturating_add(GUEST_PAGE_SIZE),
+        );
+        assert!(matches!(
+            pt.validate_map_physical_memory(alias_va, over_pool),
+            Err(PageTableError::OutOfMemory { .. })
+        ));
+
+        // Valid 3-step map_physical_memory and unmap_physical_memory.
+        let res = pt
+            .begin_map_physical_memory(alias_va, map_size, |_| Some(GuestPAddr::new(0x8000_0000)))
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: res.paddr,
+            len: res.len,
+            kind: res.zero_kind,
+        };
+        let batch = pt.commit_map_physical_memory(res, receipt).unwrap();
+        published.apply_batch(&batch).unwrap();
+        assert_eq!(pt.mapped_physical_memory_size(), map_size);
+        assert_eq!(pt.used_memory_size(), map_size);
+
+        let unmap_batch = pt.unmap_physical_memory(alias_va, map_size).unwrap();
+        published.apply_batch(&unmap_batch).unwrap();
+        assert_eq!(pt.mapped_physical_memory_size(), ByteLen::ZERO);
+
+        // TransferMemory map & unmap in ASLR region.
+        let tmem_va = GuestVAddr::new(pt.aslr_region().start.get().saturating_add(0x100_0000));
+        let tmem_runs = [VaTranslation {
+            paddr: GuestPAddr::new(0x9000_0000),
+            len: ByteLen::new(0x2000),
+            permission: MemoryPermission::READ_WRITE,
+            epoch: pt.epoch(),
+        }];
+        let t_batch = pt
+            .map_transfer_memory(
+                tmem_va,
+                &tmem_runs,
+                MemoryState::SharedTransferred,
+                MemoryPermission::READ_WRITE,
+            )
+            .unwrap();
+        published.apply_batch(&t_batch).unwrap();
+        let (info, _) = pt.query_memory(tmem_va);
+        assert_eq!(info.state(), Some(MemoryState::SharedTransferred));
+        assert_eq!(info.permission, MemoryPermission::READ_WRITE);
+
+        let tu_batch = pt
+            .unmap_transfer_memory(tmem_va, ByteLen::new(0x2000), MemoryState::SharedTransferred)
+            .unwrap();
+        published.apply_batch(&tu_batch).unwrap();
+        let (free_info, _) = pt.query_memory(tmem_va);
+        assert_eq!(free_info.state(), Some(MemoryState::Free));
     }
 }

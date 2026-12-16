@@ -4549,6 +4549,7 @@ pub fn resolve_msaa_sample_count(
 
 /// Classifies whether ZETA `(z_width, z_height)` matches RT `(rt_width, rt_height)` directly
 /// (`S1`) or under a valid Maxwell MSAA surface scale (`2x1`, `2x2`, `4x2`).
+#[cfg(test)]
 pub(crate) fn classify_zeta_msaa_scale(
     z_width: u32,
     z_height: u32,
@@ -4572,8 +4573,8 @@ pub(crate) fn classify_zeta_msaa_scale(
 
 fn validate_zeta_matches(
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
-    width: u32,
-    height: u32,
+    _width: u32,
+    _height: u32,
     rt_range: viberden_gpu_core::GpuVAddrRange,
     need_depth: bool,
     need_stencil: bool,
@@ -4581,16 +4582,8 @@ fn validate_zeta_matches(
 ) -> Result<MaxwellZetaFormat, GpuExecError> {
     let z = zeta.ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
     let fmt = validate_zeta_capabilities(z.format, need_depth, need_stencil)?;
-    match classify_zeta_msaa_scale(z.width, z.height, width, height) {
-        Some(Maxwell3dSampleCount::S1) => {}
-        Some(_) => {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_msaa_mismatch",
-            });
-        }
-        None => {
-            return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
-        }
+    if z.width == 0 || z.height == 0 {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
     }
     if gpu_ranges_alias(rt_range, z.range, bus)? {
         return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
@@ -5278,10 +5271,67 @@ type InitialZetaState = (
     MaxwellDepthFormat,
 );
 
+fn crop_linear_rect(
+    bytes: &[u8],
+    src_w: u32,
+    dst_w: u32,
+    dst_h: u32,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    if src_w == dst_w {
+        let len = (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(elem_bytes);
+        return bytes.get(..len).unwrap_or(bytes).to_vec();
+    }
+    let row_src = (src_w as usize).saturating_mul(elem_bytes);
+    let row_dst = (dst_w as usize).saturating_mul(elem_bytes);
+    let mut out = vec![0u8; row_dst.saturating_mul(dst_h as usize)];
+    for y in 0..dst_h as usize {
+        let s_off = y.saturating_mul(row_src);
+        let d_off = y.saturating_mul(row_dst);
+        if let (Some(src_row), Some(dst_row)) = (
+            bytes.get(s_off..s_off.saturating_add(row_dst)),
+            out.get_mut(d_off..d_off.saturating_add(row_dst)),
+        ) {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    out
+}
+
+fn merge_linear_rect(
+    dst: &mut [u8],
+    dst_w: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    elem_bytes: usize,
+) {
+    if dst_w == src_w && dst.len() == src.len() {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let row_dst = (dst_w as usize).saturating_mul(elem_bytes);
+    let row_src = (src_w as usize).saturating_mul(elem_bytes);
+    for y in 0..src_h as usize {
+        let d_off = y.saturating_mul(row_dst);
+        let s_off = y.saturating_mul(row_src);
+        if let (Some(dst_row), Some(src_row)) = (
+            dst.get_mut(d_off..d_off.saturating_add(row_src)),
+            src.get(s_off..s_off.saturating_add(row_src)),
+        ) {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+}
+
 fn fetch_initial_zeta_for_draw(
     cmd: &Maxwell3dDrawSnapshot,
     depth_state: DepthState,
     stencil_enable: bool,
+    fb_w: u32,
+    fb_h: u32,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<InitialZetaState, GpuExecError> {
     let need_depth =
@@ -5292,7 +5342,21 @@ fn fetch_initial_zeta_for_draw(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
         let (zeta_fmt, raw_zeta) = read_zeta_raw_from_bus(&zeta, bus)?;
         let (d32, s8) = unpack_zeta_depth_stencil(zeta_fmt, &raw_zeta, need_depth, stencil_enable)?;
-        (Some((zeta, zeta_fmt, raw_zeta)), d32, s8)
+        let cropped_d32 = d32.map(|v| {
+            if zeta.width == fb_w && zeta.height == fb_h {
+                v
+            } else {
+                crop_linear_rect(&v, zeta.width, fb_w, fb_h, 4)
+            }
+        });
+        let cropped_s8 = s8.map(|v| {
+            if zeta.width == fb_w && zeta.height == fb_h {
+                v
+            } else {
+                crop_linear_rect(&v, zeta.width, fb_w, fb_h, 1)
+            }
+        });
+        (Some((zeta, zeta_fmt, raw_zeta)), cropped_d32, cropped_s8)
     } else {
         (None, None, None)
     };
@@ -5491,13 +5555,10 @@ fn validate_draw_preconditions(
         let rt = opt_rt.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
         let (w, raw_format) = rt_pixel_width_and_format(&rt)?;
         let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
-        match target_dims {
-            None => target_dims = Some((w, rt.height)),
-            Some((w0, h0)) if w != w0 || rt.height != h0 => {
-                return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_dims_mismatch"));
-            }
-            Some(_) => {}
-        }
+        target_dims = Some(match target_dims {
+            None => (w, rt.height),
+            Some((w0, h0)) => (w0.min(w), h0.min(rt.height)),
+        });
         for prev in &rts {
             if gpu_ranges_alias(prev.range, rt.range, bus)? {
                 return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
@@ -5506,7 +5567,7 @@ fn validate_draw_preconditions(
         rts.push(rt);
         formats.push(format);
     }
-    let (pixel_width, height) =
+    let (mut pixel_width, mut height) =
         target_dims.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
     let need_depth = cmd.depth_state.test_enable
         || cmd.depth_state.write_enable
@@ -5526,6 +5587,8 @@ fn validate_draw_preconditions(
             bus,
         )?;
         if let Some(z) = cmd.zeta {
+            pixel_width = pixel_width.min(z.width);
+            height = height.min(z.height);
             for rt in rts.iter().skip(1) {
                 if gpu_ranges_alias(rt.range, z.range, bus)? {
                     return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
@@ -5562,13 +5625,25 @@ fn map_draw_blend_states(
 
 fn read_all_rt_pixels(
     rts: &[Maxwell3dRenderTarget],
+    fb_w: u32,
+    fb_h: u32,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<Vec<Vec<u8>>, GpuExecError> {
-    let mut initial_rt_pixels = Vec::with_capacity(rts.len());
+) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), GpuExecError> {
+    let mut full_rt_pixels = Vec::with_capacity(rts.len());
+    let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
     for rt in rts {
-        initial_rt_pixels.push(read_rt_pixels_from_bus(rt, bus)?);
+        let full = read_rt_pixels_from_bus(rt, bus)?;
+        let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
+        let cropped = if rt_w == fb_w && rt.height == fb_h {
+            full.clone()
+        } else {
+            let bpp = usize::try_from(fmt.bytes_per_pixel()).unwrap_or(4);
+            crop_linear_rect(&full, rt_w, fb_w, fb_h, bpp)
+        };
+        full_rt_pixels.push(full);
+        cropped_rt_pixels.push(cropped);
     }
-    Ok(initial_rt_pixels)
+    Ok((full_rt_pixels, cropped_rt_pixels))
 }
 
 const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
@@ -5789,7 +5864,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &self.null_texture_bindings,
         )?;
         let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
-            fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
+            fetch_initial_zeta_for_draw(
+                cmd,
+                depth_state,
+                ctx.stencil_state.enable,
+                ctx.pixel_width,
+                ctx.height,
+                bus,
+            )?;
         check_cross_class_storage_image_aliases(
             &storage_img_ranges,
             &fetched_ssbos.ranges,
@@ -5812,7 +5894,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 op: "maxwell3d_sink_msaa_draw",
             });
         }
-        let initial_rt_pixels = read_all_rt_pixels(&ctx.rts, bus)?;
+        let (mut full_rt_pixels, initial_rt_pixels) =
+            read_all_rt_pixels(&ctx.rts, ctx.pixel_width, ctx.height, bus)?;
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
@@ -5878,6 +5961,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.finish_worker_reply(reply_rx.recv())?;
         write_draw_readbacks_to_bus(
             &ctx.rts,
+            &mut full_rt_pixels,
+            ctx.pixel_width,
+            ctx.height,
             zeta_state,
             &ssbo_writebacks,
             (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks),
@@ -5910,8 +5996,15 @@ type DrawReplyPayload = (
     Vec<(u32, Vec<u8>)>,
 );
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes back color, depth/stencil, and SSBO readbacks with min-extent subrect merging"
+)]
 fn write_draw_readbacks_to_bus(
     rts: &[Maxwell3dRenderTarget],
+    full_rt_pixels: &mut [Vec<u8>],
+    fb_w: u32,
+    fb_h: u32,
     zeta_state: Option<(
         viberden_gpu_core::maxwell::Maxwell3dZetaTarget,
         MaxwellZetaFormat,
@@ -5939,18 +6032,50 @@ fn write_draw_readbacks_to_bus(
             })?;
         }
     }
-    for (rt, raw) in rts.iter().zip(rt_pixels_out.iter()) {
-        write_rt_readback_to_bus(rt, raw, bus)?;
+    for ((rt, raw), full) in rts
+        .iter()
+        .zip(rt_pixels_out.iter())
+        .zip(full_rt_pixels.iter_mut())
+    {
+        let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
+        if rt_w == fb_w && rt.height == fb_h {
+            write_rt_readback_to_bus(rt, raw, bus)?;
+        } else {
+            let bpp = usize::try_from(fmt.bytes_per_pixel()).unwrap_or(4);
+            merge_linear_rect(full, rt_w, raw, fb_w, fb_h, bpp);
+            write_rt_readback_to_bus(rt, full, bus)?;
+        }
     }
     if let Some((zeta, zeta_fmt, mut raw_zeta)) = zeta_state
         && (depth_out.is_some() || stencil_out.is_some())
     {
-        pack_zeta_depth_stencil(
-            zeta_fmt,
-            &mut raw_zeta,
-            depth_out.as_deref(),
-            stencil_out.as_deref(),
-        )?;
+        if zeta.width == fb_w && zeta.height == fb_h {
+            pack_zeta_depth_stencil(
+                zeta_fmt,
+                &mut raw_zeta,
+                depth_out.as_deref(),
+                stencil_out.as_deref(),
+            )?;
+        } else {
+            let (mut full_d, mut full_s) = unpack_zeta_depth_stencil(
+                zeta_fmt,
+                &raw_zeta,
+                depth_out.is_some(),
+                stencil_out.is_some(),
+            )?;
+            if let (Some(dst_d), Some(src_d)) = (full_d.as_mut(), depth_out.as_deref()) {
+                merge_linear_rect(dst_d, zeta.width, src_d, fb_w, fb_h, 4);
+            }
+            if let (Some(dst_s), Some(src_s)) = (full_s.as_mut(), stencil_out.as_deref()) {
+                merge_linear_rect(dst_s, zeta.width, src_s, fb_w, fb_h, 1);
+            }
+            pack_zeta_depth_stencil(
+                zeta_fmt,
+                &mut raw_zeta,
+                full_d.as_deref(),
+                full_s.as_deref(),
+            )?;
+        }
         write_zeta_raw_to_bus(&zeta, &raw_zeta, bus)?;
     }
     Ok(())
@@ -13585,10 +13710,8 @@ mod tests {
         };
         let mut cmd = sample_draw_snapshot(rt0);
         cmd.render_targets = vec![Some(rt0), Some(rt1_diff_dims)];
-        assert_eq!(
-            super::validate_draw_preconditions(&cmd, &bus),
-            Err(GpuExecError::InvalidSurface("maxwell3d_mrt_dims_mismatch"))
-        );
+        let pre = super::validate_draw_preconditions(&cmd, &bus).unwrap();
+        assert_eq!((pre.pixel_width, pre.height), (4, 4));
 
         let rt1_overlap = Maxwell3dRenderTarget {
             slot: 1,
@@ -17151,6 +17274,9 @@ mod tests {
         updated[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         write_draw_readbacks_to_bus(
             &[],
+            &mut [],
+            0,
+            0,
             None,
             &all_wb,
             (Vec::new(), None, None, vec![(ssbo.binding, updated)]),
@@ -17613,6 +17739,9 @@ mod tests {
         gpu_readback[0..4].copy_from_slice(&a_gpu);
         write_draw_readbacks_to_bus(
             &[],
+            &mut [],
+            0,
+            0,
             None,
             &writebacks,
             (
@@ -17775,6 +17904,9 @@ mod tests {
         rb1[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
         write_draw_readbacks_to_bus(
             &[],
+            &mut [],
+            0,
+            0,
             None,
             &writebacks,
             (
@@ -19003,12 +19135,14 @@ mod tests {
         );
         assert_eq!(
             super::validate_zeta_matches(Some(mk_zeta(8, 8)), 4, 4, rt_range, true, false, &bus),
-            Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_zeta_msaa_mismatch"
-            })
+            Ok(MaxwellZetaFormat::Z32Float)
         );
         assert_eq!(
             super::validate_zeta_matches(Some(mk_zeta(6, 4)), 4, 4, rt_range, true, false, &bus),
+            Ok(MaxwellZetaFormat::Z32Float)
+        );
+        assert_eq!(
+            super::validate_zeta_matches(Some(mk_zeta(0, 4)), 4, 4, rt_range, true, false, &bus),
             Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"))
         );
     }
@@ -19293,7 +19427,7 @@ mod tests {
                 .unwrap(),
         });
         let (none_z, _, _, _) =
-            super::fetch_initial_zeta_for_draw(&cmd, DepthState::default(), false, &mut bus)
+            super::fetch_initial_zeta_for_draw(&cmd, DepthState::default(), false, 2, 2, &mut bus)
                 .unwrap();
         assert!(none_z.is_none());
         for (ds, stencil) in [
@@ -19324,7 +19458,7 @@ mod tests {
                 cmd.zeta.as_mut().unwrap().format = MaxwellZetaFormat::S8Z24Unorm as u32;
             }
             let (some_z, _, _, _) =
-                super::fetch_initial_zeta_for_draw(&cmd, ds, stencil, &mut bus).unwrap();
+                super::fetch_initial_zeta_for_draw(&cmd, ds, stencil, 2, 2, &mut bus).unwrap();
             assert!(some_z.is_some());
         }
 

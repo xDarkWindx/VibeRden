@@ -61,6 +61,21 @@ pub(crate) fn find_memory_type(
     ))
 }
 
+/// Pure memory-type selector over `VkPhysicalDeviceMemoryProperties` that prefers `preferred`
+/// flags and falls back to `required` (with optional `HOST_VISIBLE` fallback).
+pub(crate) fn find_memory_type_preferred(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    preferred: Mpf,
+    required: Mpf,
+    allow_host_fallback: bool,
+) -> Res<u32> {
+    if let Some(i) = scan_memory_type(mem_props, type_filter, preferred) {
+        return Ok(i);
+    }
+    find_memory_type(mem_props, type_filter, required, allow_host_fallback)
+}
+
 fn is_host_coherent_mapping(requested: Mpf, allocated: Mpf) -> bool {
     let required = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
     requested.contains(required) && allocated.contains(required)
@@ -70,11 +85,12 @@ const fn valid_image_extent(width: u32, height: u32, max_dim: u32) -> bool {
     width > 0 && height > 0 && width <= max_dim && height <= max_dim
 }
 
-fn alloc_mem(
+fn alloc_mem_preferred(
     h: &VkContextHandles,
     dev: &ash::Device,
     req: vk::MemoryRequirements,
-    flags: Mpf,
+    preferred: Mpf,
+    required: Mpf,
     allow_fallback: bool,
 ) -> Res<(vk::DeviceMemory, Mpf)> {
     if req.size == 0 {
@@ -83,10 +99,11 @@ fn alloc_mem(
             vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
         ));
     }
-    let idx = find_memory_type(
+    let idx = find_memory_type_preferred(
         &h.memory_properties,
         req.memory_type_bits,
-        flags,
+        preferred,
+        required,
         allow_fallback,
     )?;
     let allocated_flags = usize::try_from(idx)
@@ -100,6 +117,16 @@ fn alloc_mem(
     let memory =
         unsafe { dev.allocate_memory(&info, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
     Ok((memory, allocated_flags))
+}
+
+fn alloc_mem(
+    h: &VkContextHandles,
+    dev: &ash::Device,
+    req: vk::MemoryRequirements,
+    flags: Mpf,
+    allow_fallback: bool,
+) -> Res<(vk::DeviceMemory, Mpf)> {
+    alloc_mem_preferred(h, dev, req, flags, flags, allow_fallback)
 }
 
 fn checked_host_map(host_coherent: bool, len: usize, cap: u64, reason: &'static str) -> Res<u64> {
@@ -122,11 +149,12 @@ pub(crate) struct VkBufferEntry {
 }
 
 impl VkBufferEntry {
-    pub(crate) fn create(
+    fn create_with_preferred(
         ctx: &VkHeadlessContext,
         size_bytes: u64,
         usage: vk::BufferUsageFlags,
-        mem_flags: vk::MemoryPropertyFlags,
+        preferred_flags: vk::MemoryPropertyFlags,
+        required_flags: vk::MemoryPropertyFlags,
         allow_host_fallback: bool,
     ) -> Res<Self> {
         if size_bytes == 0 {
@@ -142,8 +170,14 @@ impl VkBufferEntry {
             unsafe { dev.create_buffer(&info, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
         // SAFETY: `dev` and `buffer` are live handles.
         let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
-        let (memory, allocated_flags) = match alloc_mem(h, dev, req, mem_flags, allow_host_fallback)
-        {
+        let (memory, allocated_flags) = match alloc_mem_preferred(
+            h,
+            dev,
+            req,
+            preferred_flags,
+            required_flags,
+            allow_host_fallback,
+        ) {
             Ok(pair) => pair,
             Err(e) => {
                 // SAFETY: `buffer` is unbound and no GPU work references it.
@@ -163,8 +197,36 @@ impl VkBufferEntry {
             buffer,
             memory,
             size_bytes,
-            host_coherent: is_host_coherent_mapping(mem_flags, allocated_flags),
+            host_coherent: is_host_coherent_mapping(required_flags, allocated_flags),
         })
+    }
+
+    pub(crate) fn create(
+        ctx: &VkHeadlessContext,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+        mem_flags: vk::MemoryPropertyFlags,
+        allow_host_fallback: bool,
+    ) -> Res<Self> {
+        Self::create_with_preferred(
+            ctx,
+            size_bytes,
+            usage,
+            mem_flags,
+            mem_flags,
+            allow_host_fallback,
+        )
+    }
+
+    /// Allocates a host-coherent readback buffer, preferring `HOST_CACHED` when available.
+    pub(crate) fn create_readback(
+        ctx: &VkHeadlessContext,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Res<Self> {
+        let required = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let preferred = required.bitor(Mpf::HOST_CACHED);
+        Self::create_with_preferred(ctx, size_bytes, usage, preferred, required, false)
     }
 
     pub(crate) fn write_host(&self, ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
@@ -203,16 +265,18 @@ impl VkBufferEntry {
             return Ok(Vec::new());
         }
         let (_, dev) = dev_handles(ctx)?;
-        let mut out = vec![0_u8; len];
+        let mut out = Vec::with_capacity(len);
         // SAFETY: `self.host_coherent` is verified, `self.memory` belongs to `dev` with exclusive
         // unmapped access (`!Sync`, immediately unmapped below, no concurrent GPU access), and
         // `0 < len_u64 <= self.size_bytes`.
         let mapped =
             unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
                 .map_err(|e| vk_err("vkMapMemory", e))?;
-        // SAFETY: `mapped` covers `len` readable host-coherent bytes, does not overlap `out`,
-        // and no GPU work writes to `self.memory` concurrently.
+        // SAFETY: `mapped` covers `len` readable host-coherent bytes, does not overlap `out`
+        // (which has capacity >= `len`), and no GPU work writes to `self.memory` concurrently.
         unsafe { ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len) };
+        // SAFETY: `copy_nonoverlapping` initialized all `len` bytes of `out` within its capacity.
+        unsafe { out.set_len(len) };
         // SAFETY: `self.memory` belongs to `dev` and is exclusively mapped by the call above.
         unsafe { dev.unmap_memory(self.memory) };
         Ok(out)
@@ -796,5 +860,45 @@ mod tests {
         bgra.destroy(&ctx);
 
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn find_memory_type_preferred_selects_cached_or_falls_back() {
+        use super::{find_memory_type_preferred, is_host_coherent_mapping, vk_err};
+
+        let hv_hc = vk::MemoryPropertyFlags::HOST_VISIBLE
+            .bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let cached = hv_hc.bitor(vk::MemoryPropertyFlags::HOST_CACHED);
+
+        // Both uncached coherent (index 0) and cached coherent (index 1) present -> prefers index 1.
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            ..Default::default()
+        };
+        props.memory_types[0].property_flags = hv_hc;
+        props.memory_types[1].property_flags = cached;
+        assert_eq!(
+            find_memory_type_preferred(&props, 0b11, cached, hv_hc, false),
+            Ok(1)
+        );
+        assert!(is_host_coherent_mapping(hv_hc, cached));
+
+        // Only uncached coherent (index 0) present -> falls back to index 0.
+        props.memory_type_count = 1;
+        assert_eq!(
+            find_memory_type_preferred(&props, 0b11, cached, hv_hc, false),
+            Ok(0)
+        );
+        assert!(is_host_coherent_mapping(hv_hc, hv_hc));
+
+        // Neither coherent type matches -> fails when allow_host_fallback is false.
+        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        assert_eq!(
+            find_memory_type_preferred(&props, 0b11, cached, hv_hc, false),
+            Err(vk_err(
+                "find_memory_type",
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            ))
+        );
     }
 }

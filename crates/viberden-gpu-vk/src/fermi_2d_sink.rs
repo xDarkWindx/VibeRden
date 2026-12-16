@@ -842,7 +842,7 @@ fn execute_vk_fermi2d_blit(
         if let Some(b) = tr.dst_init_buf.as_ref() {
             b.write_host(ctx, &req.dst_initial_pixels)?;
         }
-        let dst_rb = VkBufferEntry::create(ctx, dst_len, BufUse::TRANSFER_DST, host_flags, false)?;
+        let dst_rb = VkBufferEntry::create_readback(ctx, dst_len, BufUse::TRANSFER_DST)?;
         tr.dst_rb_buf = Some(dst_rb);
         let src_img =
             VkTransferImage::create(ctx, req.src_width, req.src_height, req.src_vk_format)?;

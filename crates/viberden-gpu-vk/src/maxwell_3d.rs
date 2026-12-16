@@ -4028,26 +4028,59 @@ fn validate_vertex_bounds(
     Ok(true)
 }
 
-/// Returns `Ok(true)` if all index buffer accesses are within bounds, `Ok(false)` if OOB
-/// (hardware `robustBufferAccess` returns 0), or `Err` on integer overflow.
-fn validate_index_bounds(
-    indices_len: usize,
+/// Slices the index buffer range `[first_index .. first_index + index_count]` for an indexed draw.
+/// Returns `(Cow::Borrowed(slice), true)` when in bounds (no allocation or prefix bytes), or
+/// `(Cow::Owned(zero_padded), false)` when OOB within `DEFAULT_MAX_SURFACE_BYTES` (matching
+/// hardware `robustBufferAccess` zero-fill semantics).
+fn slice_indexed_draw_buffer(
+    indices: &[u8],
     index_type: Maxwell3dIndexType,
     first_index: u32,
     index_count: u32,
-) -> Res<bool> {
+) -> Res<(std::borrow::Cow<'_, [u8]>, bool)> {
     if index_count == 0 {
-        return Ok(true);
+        return Ok((
+            std::borrow::Cow::Borrowed(&DUMMY_ZERO_VERTEX_INDEX_BYTES[..]),
+            true,
+        ));
     }
     let oob = || E::RecorderStateViolation("draw_index_buffer_oob");
-    let end_idx = u64::from(first_index)
-        .checked_add(u64::from(index_count))
-        .ok_or_else(oob)?;
-    let required = end_idx
-        .checked_mul(index_type.byte_size())
-        .ok_or_else(oob)?;
-    let actual = u64::try_from(indices_len).map_err(|_| oob())?;
-    Ok(required <= actual)
+    let elem_size = index_type.byte_size();
+    let start_byte = u64::from(first_index).checked_mul(elem_size).ok_or_else(oob)?;
+    let draw_bytes = u64::from(index_count).checked_mul(elem_size).ok_or_else(oob)?;
+    let end_byte = start_byte.checked_add(draw_bytes).ok_or_else(oob)?;
+    let actual = u64::try_from(indices.len()).map_err(|_| oob())?;
+    if end_byte <= actual {
+        let start_usize = usize::try_from(start_byte).map_err(|_| oob())?;
+        let end_usize = usize::try_from(end_byte).map_err(|_| oob())?;
+        let slice = indices.get(start_usize..end_usize).ok_or_else(oob)?;
+        if slice.is_empty() {
+            return Ok((
+                std::borrow::Cow::Borrowed(&DUMMY_ZERO_VERTEX_INDEX_BYTES[..]),
+                true,
+            ));
+        }
+        return Ok((std::borrow::Cow::Borrowed(slice), true));
+    }
+    let draw_usize = usize::try_from(draw_bytes).map_err(|_| oob())?;
+    if draw_usize > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES {
+        return Err(oob());
+    }
+    let mut buf = vec![0_u8; draw_usize];
+    let overlap_start = usize::try_from(start_byte.min(actual)).map_err(|_| oob())?;
+    let overlap_end = usize::try_from(end_byte.min(actual)).map_err(|_| oob())?;
+    if let Some(src) = indices.get(overlap_start..overlap_end)
+        && let Some(dst) = buf.get_mut(..src.len())
+    {
+        dst.copy_from_slice(src);
+    }
+    if buf.is_empty() {
+        return Ok((
+            std::borrow::Cow::Borrowed(&DUMMY_ZERO_VERTEX_INDEX_BYTES[..]),
+            false,
+        ));
+    }
+    Ok((std::borrow::Cow::Owned(buf), false))
 }
 
 #[cfg(test)]
@@ -4271,7 +4304,6 @@ fn record_draw_invocation(
             index_type,
             index_count,
             instance_count,
-            first_index,
             vertex_offset,
             first_instance,
             ..
@@ -4280,7 +4312,7 @@ fn record_draw_invocation(
                 .ib
                 .as_ref()
                 .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
-            // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range.
+            // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range starting at `first_index`.
             unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
             // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
             unsafe {
@@ -4288,7 +4320,7 @@ fn record_draw_invocation(
                     cb,
                     index_count,
                     instance_count,
-                    first_index,
+                    0,
                     vertex_offset,
                     first_instance,
                 );
@@ -4353,9 +4385,13 @@ fn prepare_graphics_storage_images(
                 return Err(vk_err("vkCreateImageView", e));
             }
         };
+        let writable = spec.writable && input.writable;
         let staging_len = u64::try_from(expected_bytes.max(4)).unwrap_or(4);
-        let staging = match VkBufferEntry::create(ctx, staging_len, STAGING_USAGE, host_flags, true)
-        {
+        let staging = match if writable {
+            VkBufferEntry::create_readback(ctx, staging_len, STAGING_USAGE)
+        } else {
+            VkBufferEntry::create(ctx, staging_len, STAGING_USAGE, host_flags, true)
+        } {
             Ok(s) => s,
             Err(e) => {
                 // SAFETY: Staging creation failed; roll back `view`, `image`, `memory`.
@@ -4552,7 +4588,11 @@ fn prepare_ssbo_descriptors(
         let group_len = u64::try_from(group.bytes.len())
             .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
         validate_shared_ssbo_group_bounds(group_len, group.members, min_ssbo_offset_align)?;
-        let sb = VkBufferEntry::create(ctx, group_len, BufUse::STORAGE_BUFFER, host_flags, false)?;
+        let sb = if group.writable {
+            VkBufferEntry::create_readback(ctx, group_len, BufUse::STORAGE_BUFFER)?
+        } else {
+            VkBufferEntry::create(ctx, group_len, BufUse::STORAGE_BUFFER, host_flags, false)?
+        };
         if let Err(e) = sb.write_host(ctx, group.bytes) {
             sb.destroy(ctx);
             return Err(e);
@@ -4586,7 +4626,11 @@ fn prepare_ssbo_descriptors(
         }
         let (data, len_u64) =
             validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
-        let sb = VkBufferEntry::create(ctx, len_u64, BufUse::STORAGE_BUFFER, host_flags, false)?;
+        let sb = if spec.writable {
+            VkBufferEntry::create_readback(ctx, len_u64, BufUse::STORAGE_BUFFER)?
+        } else {
+            VkBufferEntry::create(ctx, len_u64, BufUse::STORAGE_BUFFER, host_flags, false)?
+        };
         if let Err(e) = sb.write_host(ctx, data) {
             sb.destroy(ctx);
             return Err(e);
@@ -6426,10 +6470,9 @@ impl Maxwell3dVkSession {
             .ok_or_else(rb_err)?;
         let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
 
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let staging = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+            VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?
         };
         let copy_res = self.record_and_submit_depth_stencil_readback(
             image,
@@ -6475,10 +6518,9 @@ impl Maxwell3dVkSession {
             .ok_or_else(rb_err)?;
         let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
 
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let staging = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+            VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?
         };
         let copy_res = self.record_and_submit_depth_stencil_readback(
             image,
@@ -7212,7 +7254,7 @@ impl Maxwell3dVkSession {
             &self.device_limits,
         )?;
         desc.vertex_layout.validate_against(&self.device_limits)?;
-        match kind {
+        let prepared_ib = match kind {
             DrawKind::Arrays {
                 vertex_count,
                 instance_count,
@@ -7232,6 +7274,7 @@ impl Maxwell3dVkSession {
                 )? {
                     self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
                 }
+                None
             }
             DrawKind::Indexed {
                 indices,
@@ -7245,8 +7288,8 @@ impl Maxwell3dVkSession {
                 if index_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
                 }
-                let ib_ok =
-                    validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
+                let (ib_slice, ib_ok) =
+                    slice_indexed_draw_buffer(indices, index_type, first_index, index_count)?;
                 let vb_ok = validate_indexed_vertex_bounds_with_restart(
                     desc.vertex_layout,
                     desc.vertex_buffers,
@@ -7262,8 +7305,9 @@ impl Maxwell3dVkSession {
                 if !ib_ok || !vb_ok {
                     self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
                 }
+                Some(ib_slice)
             }
-        }
+        };
 
         let mut blend_states = Vec::with_capacity(extra_blend_states.len().saturating_add(1));
         blend_states.push(desc.blend_state);
@@ -7296,6 +7340,7 @@ impl Maxwell3dVkSession {
             shared_ssbos,
             storage_images,
             kind,
+            prepared_ib.as_deref(),
             &pipe,
             vk_vp,
             vk_sc,
@@ -7312,10 +7357,6 @@ impl Maxwell3dVkSession {
         clippy::too_many_arguments,
         reason = "internal draw submission helper takes validated dynamic state alongside transient resources"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "records full graphics draw with transient VB/IB zero-padding and descriptors"
-    )]
     fn execute_draw_with_transient(
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
@@ -7323,6 +7364,7 @@ impl Maxwell3dVkSession {
         shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
         storage_images: &[Maxwell3dStorageImageInput<'_>],
         kind: DrawKind<'_>,
+        prepared_ib: Option<&[u8]>,
         pipe: &Maxwell3dVkPipeline,
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
@@ -7369,41 +7411,7 @@ impl Maxwell3dVkSession {
                 host_flags,
                 transient,
             )?;
-            if let DrawKind::Indexed {
-                indices,
-                index_type,
-                index_count,
-                first_index,
-                ..
-            } = kind
-            {
-                let padded_buf;
-                let ib_bytes: &[u8] =
-                    if !validate_index_bounds(indices.len(), index_type, first_index, index_count)?
-                    {
-                        let required = u64::from(first_index)
-                            .checked_add(u64::from(index_count))
-                            .and_then(|end| end.checked_mul(index_type.byte_size()))
-                            .ok_or(E::RecorderStateViolation("draw_index_buffer_oob"))?;
-                        let required_usize = usize::try_from(required)
-                            .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
-                        if required_usize > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES {
-                            return Err(E::RecorderStateViolation("draw_index_buffer_oob"));
-                        }
-                        let mut v = vec![0u8; required_usize];
-                        let copy_len = indices.len().min(required_usize);
-                        if let (Some(dst), Some(src)) =
-                            (v.get_mut(..copy_len), indices.get(..copy_len))
-                        {
-                            dst.copy_from_slice(src);
-                        }
-                        padded_buf = v;
-                        &padded_buf
-                    } else if indices.is_empty() {
-                        &DUMMY_ZERO_VERTEX_INDEX_BYTES[..]
-                    } else {
-                        indices
-                    };
+            if let Some(ib_bytes) = prepared_ib {
                 let ib_len = u64::try_from(ib_bytes.len())
                     .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
                 let ib =
@@ -7590,10 +7598,9 @@ impl Maxwell3dVkSession {
             .ok_or_else(rb_err)?;
         let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
 
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let staging = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+            VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?
         };
         let copy_res = self.record_and_submit_readback(
             image,
@@ -7677,11 +7684,9 @@ impl Maxwell3dVkSession {
             .ok_or_else(rb_err)?;
         let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
 
-        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let (staging, native_img) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let staging =
-                VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?;
+            let staging = VkBufferEntry::create_readback(ctx, rb_u64, BufUse::TRANSFER_DST)?;
             let native_img = match VkTransferImage::create(ctx, dst_w, dst_h, vk_format) {
                 Ok(img) => img,
                 Err(e) => {
@@ -18886,5 +18891,50 @@ mod tests {
             assert_eq!(pixel_at(&rgba, 4, 3, 1), [0, 255, 0, 255]);
             assert_eq!(s.finish().unwrap().error_count, 0);
         }
+    }
+
+    #[test]
+    fn slice_indexed_draw_buffer_handles_offset_oob_and_oversized() {
+        use std::borrow::Cow;
+
+        // Four u32 indices: [10, 20, 30, 40].
+        let indices: Vec<u8> = [10_u32, 20, 30, 40]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+
+        // 1) In-bounds offset slice (`first_index > 0`): borrows exact range without prefix bytes.
+        let (sliced, ok) =
+            super::slice_indexed_draw_buffer(&indices, Maxwell3dIndexType::U32, 1, 2).unwrap();
+        assert!(ok);
+        assert!(matches!(sliced, Cow::Borrowed(_)));
+        assert_eq!(sliced.as_ref(), &indices[4..12]);
+
+        // 2) Partial OOB tail zero-pad: `first_index = 2, index_count = 4` -> [30, 40, 0, 0].
+        let (padded, ok) =
+            super::slice_indexed_draw_buffer(&indices, Maxwell3dIndexType::U32, 2, 4).unwrap();
+        assert!(!ok);
+        assert!(matches!(padded, Cow::Owned(_)));
+        let expected_partial: Vec<u8> = [30_u32, 40, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(padded.as_ref(), expected_partial.as_slice());
+
+        // 3) Completely OOB zero-pad: `first_index = 6, index_count = 2` -> [0, 0].
+        let (zeros, ok) =
+            super::slice_indexed_draw_buffer(&indices, Maxwell3dIndexType::U32, 6, 2).unwrap();
+        assert!(!ok);
+        assert!(matches!(zeros, Cow::Owned(_)));
+        assert_eq!(zeros.as_ref(), &[0_u8; 8]);
+
+        // 4) Oversized `index_count` exceeding DEFAULT_MAX_SURFACE_BYTES is rejected.
+        let err = super::slice_indexed_draw_buffer(&indices, Maxwell3dIndexType::U32, 0, u32::MAX);
+        assert_eq!(
+            err,
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_index_buffer_oob"
+            ))
+        );
     }
 }

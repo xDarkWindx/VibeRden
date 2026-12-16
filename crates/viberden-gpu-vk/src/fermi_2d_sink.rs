@@ -1183,7 +1183,8 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
     use super::{
-        VkFermi2dSink, VkFermi2dSinkConfig, compute_fermi2d_blit_regions, map_fermi2d_format_to_vk,
+        VkFermi2dSink, VkFermi2dSinkConfig, compute_fermi2d_blit_regions,
+        fermi2d_surface_footprint_bytes, map_fermi2d_format_to_vk,
     };
 
     #[derive(Default)]
@@ -2106,5 +2107,56 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, GpuExecError::UnmappedGpuVa { .. }));
         assert_eq!(s2d.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn fermi2d_surface_footprint_bytes_linear_block_linear_and_errors() {
+        let linear = Fermi2dSurface {
+            address: GpuVAddr::new(0x1000),
+            width: 64,
+            height: 32,
+            depth: 1,
+            layer: 0,
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 512 },
+        };
+        assert_eq!(fermi2d_surface_footprint_bytes(&linear).unwrap(), 512 * 32);
+
+        let block_linear = Fermi2dSurface {
+            address: GpuVAddr::new(0x2000),
+            width: 64,
+            height: 32,
+            depth: 1,
+            layer: 0,
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            layout: Fermi2dSurfaceLayout::BlockLinear {
+                block_height_log2: 4,
+                block_depth_log2: 0,
+            },
+        };
+        assert_eq!(
+            fermi2d_surface_footprint_bytes(&block_linear).unwrap(),
+            64 * 128 * 4
+        );
+
+        let width_overflow = Fermi2dSurface {
+            width: u32::MAX,
+            ..linear
+        };
+        assert!(matches!(
+            fermi2d_surface_footprint_bytes(&width_overflow),
+            Err(GpuExecError::InvalidSurface("fermi2d_size_overflow"))
+        ));
+
+        let bad_fmt = Fermi2dSurface {
+            format: 0xFFFF_FFFF,
+            ..linear
+        };
+        assert!(matches!(
+            fermi2d_surface_footprint_bytes(&bad_fmt),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_format"
+            })
+        ));
     }
 }

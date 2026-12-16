@@ -4636,9 +4636,10 @@ fn w5b_shared_fastmem_partial_unmap_split_preserves_readonly_protection() {
 #[test]
 fn w5b_shared_fastmem_unaligned_and_subgranularity_stay_no_access_cleanly() {
     let hp = probe_host_page_size().unwrap();
-    let gran = probe_allocation_granularity().unwrap();
-    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let alloc_gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(4));
     let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let gran = arena.view_granularity();
     let cfg = HostMemoryConfig {
         dram_bytes,
         host_page_size: hp,
@@ -4703,15 +4704,19 @@ fn w5b_shared_fastmem_unaligned_and_subgranularity_stay_no_access_cleanly() {
     host.read_physical_bytes(pa_aligned, &mut check).unwrap();
     assert_eq!(check, [0xAB; 4]);
 
-    // On platforms where `gran > 4 KiB` (Windows 64 KiB), the 4 KiB partial granule stays
-    // cleanly unmapped (`UncommittedRange`) without error so Dynarmic falls back to callbacks.
+    // On platforms where `gran > 4 KiB`, the 4 KiB partial granule stays cleanly unmapped
+    // (`UncommittedRange`); an unmapped granule also stays `UncommittedRange` cleanly.
+    let mut partial_buf = [0_u8; 4];
     if gran > GUEST_PAGE_SIZE {
-        let mut partial_buf = [0_u8; 4];
         assert!(matches!(
             arena.read_committed(va_partial.get(), &mut partial_buf),
             Err(OsVmError::UncommittedRange { .. })
         ));
     }
+    assert!(matches!(
+        arena.read_committed(gran.saturating_mul(3), &mut partial_buf),
+        Err(OsVmError::UncommittedRange { .. })
+    ));
 
     host.begin_shutdown();
     host.drain_and_close();
@@ -5306,11 +5311,12 @@ fn w5b_shared_fastmem_prevalidation_edges() {
 #[test]
 fn w5b_shared_fastmem_remap_eligibility_and_exclusive_disarm() {
     let hp = probe_host_page_size().unwrap();
-    let gran = probe_allocation_granularity().unwrap();
-    let arena_bits = gran.trailing_zeros() + 2;
-    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let alloc_gran = probe_allocation_granularity().unwrap();
+    let arena_bits = alloc_gran.trailing_zeros() + 2;
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
     let (dev_mem, arena) =
         DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, arena_bits).unwrap();
+    let gran = arena.view_granularity();
     let cfg = HostMemoryConfig {
         dram_bytes,
         host_page_size: hp,
@@ -6005,6 +6011,114 @@ fn access_guard_translate_guest_range_returns_physical_segments_and_rejects_unma
 
     drop(guard);
     host.unregister_writer(w).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+#[test]
+fn w30_fastmem_callback_cause_counters_and_split_count() {
+    let hp = probe_host_page_size().unwrap();
+    let alloc_gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let gran = arena.view_granularity();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let cpu = WriterId::CpuCore(0);
+    host.register_writer(cpu).unwrap();
+
+    // Arm write-watch on page 2 (PA = 2*gran) before mapping so it is ReadOnly in FastmemArena.
+    let va_armed = GuestVAddr::new(gran.saturating_mul(2));
+    let pa_armed = GuestPAddr::new(gran.saturating_mul(2));
+    host.with_ledger_mut(|l| {
+        l.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(91)),
+            &[(pa_armed, ByteLen::new(GUEST_PAGE_SIZE))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    // Map 3 contiguous 4 KiB granules [0, 3*gran) in both FlatGuestMap and FastmemArena,
+    // plus a 4th granule [3*gran, 4*gran) ONLY in FlatGuestMap (unmapped in FastmemArena).
+    let va_base = GuestVAddr::new(0);
+    let pa_base = GuestPAddr::new(0);
+    let pages_per_gran = gran / GUEST_PAGE_SIZE;
+    host.apply_va_backing_change(
+        &[],
+        &[VaBackingUpdate {
+            va_start: va_base,
+            len: ByteLen::new(gran.saturating_mul(3)),
+            mapping: Some((pa_base, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| {
+            tr.prepare_map_pages(
+                va_base,
+                pa_base,
+                pages_per_gran.saturating_mul(4),
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    // Unmap the middle granule [gran, 2*gran) to force a placeholder split on Windows.
+    host.apply_va_backing_change(
+        &[],
+        &[VaBackingUpdate {
+            va_start: GuestVAddr::new(gran),
+            len: ByteLen::new(gran),
+            mapping: None,
+        }],
+        MappingEpoch::new(2),
+        |_| Ok(()),
+        |_, ()| {},
+    )
+    .unwrap();
+    #[cfg(windows)]
+    assert_eq!(host.counters().fastmem_splits, 1);
+
+    {
+        let mut adapter = HostCpuMemoryAdapter::new(&host, 0, 100, 19_200_000).unwrap();
+        // 1. Unmapped in FastmemArena (VA = 3*gran):
+        let va_unmapped = GuestVAddr::new(gran.saturating_mul(3));
+        adapter.write_u32(va_unmapped, 0x1122_3344).unwrap();
+        assert_eq!(adapter.read_u32(va_unmapped).unwrap(), 0x1122_3344);
+
+        // 2. Protected in FastmemArena (VA = 2*gran, Armed -> ReadOnly):
+        adapter.write_u32(va_armed, 0x5566_7788).unwrap();
+
+        // 3. Marked/permitting in FastmemArena (VA = 0, ReadWrite):
+        adapter.write_u32(va_base, 0x99AA_BBCC).unwrap();
+        assert_eq!(adapter.read_u32(va_base).unwrap(), 0x99AA_BBCC);
+    }
+
+    let c = host.counters();
+    assert_eq!(c.fastmem_cb_unmapped, 2);
+    assert_eq!(c.fastmem_cb_protected, 1);
+    assert_eq!(c.fastmem_cb_marked, 2);
+
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(cpu).unwrap();
     host.begin_shutdown();
     host.drain_and_close();
 }

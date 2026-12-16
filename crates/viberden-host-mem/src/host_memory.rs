@@ -1361,17 +1361,19 @@ impl<T, L> HostMemory<T, L> {
     }
 
     /// Validates under `SessionCoherenceGate` that every `(PageIndex, ContentEpoch)` in `stamps`
-    /// still matches the current `PageLedger` epoch (`Lote 3B`).
+    /// still matches the current `PageLedger` epoch and has no active GPU producer (`Lote 3B`,
+    /// `#381 [B1]`).
     #[must_use]
     pub fn validate_physical_page_epochs(&self, stamps: &[(PageIndex, ContentEpoch)]) -> bool {
         let Ok(state) = self.lock_gate() else {
             return false;
         };
         stamps.iter().all(|&(page, expected_epoch)| {
-            state
-                .ledger
-                .page_snapshot(page)
-                .is_ok_and(|snap| snap.content_epoch == expected_epoch)
+            state.ledger.page_snapshot(page).is_ok_and(|snap| {
+                snap.content_epoch == expected_epoch
+                    && !snap.has_any_producer()
+                    && !snap.protection_state.is_producer_or_landing()
+            })
         })
     }
 
@@ -1834,7 +1836,7 @@ impl<T, L> HostMemory<T, L> {
 
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
-        for (start, end) in merged {
+        for &(start, end) in &merged {
             let _ = state.ledger.mark_gpu_producer(
                 owner,
                 GuestPAddr::new(start),
@@ -1855,6 +1857,13 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             )?;
         }
+        for &(start, end) in &merged {
+            self.bump_region_write_epochs(
+                GuestPAddr::new(start),
+                ByteLen::new(end.saturating_sub(start)),
+            );
+        }
+        self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

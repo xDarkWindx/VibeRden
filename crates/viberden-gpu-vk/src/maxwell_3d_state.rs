@@ -1457,6 +1457,7 @@ pub(crate) struct BoundTextureSlot {
     pub(crate) image: vk::Image,
     pub(crate) view: vk::ImageView,
     pub(crate) sampler: vk::Sampler,
+    pub(crate) layout: vk::ImageLayout,
 }
 
 /// Resident GPU texture image + device memory + per-swizzle cached `VkImageView`s (`Lote 3B`).
